@@ -26,7 +26,6 @@ use crate::service::{lock, new_id, receipt_lookup, receipt_store, stable_id, Wor
 use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate, NewTask};
 
 /// The review could not find a signed-in account other than the author's.
-const NO_SECOND_ACCOUNT: &str = "workflow.review.no_second_account";
 /// Bookmark gate of the "No independent reviewer" question.
 const REVIEWER_GATE: &str = "reviewer";
 
@@ -178,6 +177,54 @@ impl StageDef {
             StageDef::VisualVerify { role, .. } => role,
             StageDef::Effect { .. } => "forge",
         }
+    }
+}
+
+impl WorkflowDefinition {
+    /// The routing roles this workflow's steps run as: each stage's producer, a reviewer when
+    /// a stage is reviewed, the implementer and its debugger, and Chat (the completion check
+    /// asks it). Starting the workflow needs a ranking for these, and only these.
+    pub fn routing_roles(&self) -> Vec<&str> {
+        let mut roles = vec!["orchestrator"];
+        let add = |r: &'static str, roles: &mut Vec<&str>| {
+            if !roles.contains(&r) {
+                roles.push(r);
+            }
+        };
+        for stage in &self.stages {
+            match stage {
+                StageDef::Lifecycle { spec, .. } => {
+                    if !roles.contains(&spec.role.as_str()) {
+                        roles.push(&spec.role);
+                    }
+                    if spec.reviewers > 0 {
+                        add("reviewer", &mut roles);
+                    }
+                }
+                StageDef::Implement { .. } => {
+                    add("implementer", &mut roles);
+                    add("debugger", &mut roles);
+                }
+                StageDef::VisualVerify { role, .. } => {
+                    if !roles.contains(&role.as_str()) {
+                        roles.push(role);
+                    }
+                }
+                // Tamma AI dispatches its steps back to this computer's accounts, as any of
+                // these roles.
+                StageDef::Cloud { .. } => {
+                    for r in tamma_providers::roles::TAMMA_AI_ROUTING_ROLES {
+                        add(r, &mut roles);
+                    }
+                }
+                StageDef::Effect { .. } => {}
+            }
+        }
+        // The design step for interface work joins a run before code is written.
+        if crate::ux_design::can_run_in(&self.stages) {
+            add(crate::ux_design::ROLE, &mut roles);
+        }
+        roles
     }
 }
 
@@ -737,6 +784,14 @@ impl Workflows {
                 return Ok(status);
             }
         }
+        // Nothing starts on accounts nobody chose, whatever path started it. A dry run only
+        // previews, so it never asks.
+        if !p.dry_run.unwrap_or(false) {
+            self.cfg.ports.agent.ready(
+                p.project_id.as_deref().unwrap_or("default"),
+                &def.routing_roles(),
+            )?;
+        }
         if def
             .stages
             .iter()
@@ -1226,16 +1281,6 @@ impl Workflows {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
-                Err(e)
-                    if e.stable_code() == Some(NO_SECOND_ACCOUNT) && !self.user_reviews(&wf)? =>
-                {
-                    // No independent reviewer: ask the person instead of failing.
-                    match self.ask_for_reviewer(&wf)? {
-                        Some(_) if !claim.finish(true) => continue,
-                        Some(status) => return Ok(status.into()),
-                        None => continue,
-                    }
-                }
                 Err(mut e) => {
                     match self.triage_failure(&wf, &mut e)? {
                         Some("retry") => {
@@ -1363,12 +1408,7 @@ impl Workflows {
             && data["retryable"] == true
             && matches!(code, "rate_limited" | "unavailable");
         let ask = evaluation.chosen_action == "ask"
-            && matches!(
-                code,
-                "auth_expired"
-                    | "provider_turn.no_ready_provider"
-                    | "workflow.review.no_second_account"
-            );
+            && matches!(code, "auth_expired" | "provider_turn.no_ready_provider");
         if !retry && !ask {
             return Ok(None);
         }
@@ -1437,15 +1477,14 @@ impl Workflows {
         })
     }
 
-    /// "Try again" on the open reviewer question: check again. Still no reviewer → the same
-    /// card stays open (`false`). Otherwise the card closes as answered and the run goes on.
-    fn retry_reviewer_question(&self, wf: &WorkflowRow, bookmark_id: &str) -> Result<bool> {
+    /// Closes a "Who should review this work?" question left open by an earlier version. A
+    /// review no longer needs a second provider (it falls back to another model or a fresh
+    /// session), so the run goes on with an automatic reviewer.
+    fn close_reviewer_question(&self, bookmark_id: &str) -> Result<bool> {
         let Some(task) = self.read(|c| crate::tasks::task_for_bookmark(c, bookmark_id))? else {
             return Ok(false);
         };
-        let requested = task.state == "pending"
-            && task.response.as_ref().and_then(|r| r["decision"].as_str()) == Some("retry");
-        if !requested {
+        if task.state != "pending" {
             return Ok(false);
         }
         let by = task
@@ -1454,16 +1493,8 @@ impl Workflows {
             .and_then(|r| r["by"].as_str())
             .unwrap_or("local")
             .to_owned();
-        let still_missing = self.reviewer_check(wf) == Some(false);
         let now = self.now();
         self.tx(|tx| {
-            if still_missing {
-                tx.execute(
-                    "UPDATE tasks SET response = NULL WHERE task_id = ?1 AND state = 'pending'",
-                    [&task.task_id],
-                )?;
-                return Ok(false);
-            }
             let decision = json!({"decision": "retry", "by": by});
             let changed = tx.execute(
                 "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?2,
@@ -1492,110 +1523,6 @@ impl Workflows {
             .tag("workflowId", &task.workflow_id)
             .emit(tx)?;
             Ok(true)
-        })
-    }
-
-    /// Whether any account could review the rest of this run (`None` = cannot tell, or no
-    /// review is needed).
-    fn reviewer_check(&self, wf: &WorkflowRow) -> Option<bool> {
-        let next_review = wf
-            .graph
-            .get(wf.stage_index..)?
-            .iter()
-            .find_map(|s| match s {
-                StageDef::Lifecycle { spec, review_of }
-                    if spec.reviewers > 0 || review_of.is_some() =>
-                {
-                    Some((spec.reviewers > 0).then(|| spec.role.clone()))
-                }
-                _ => None,
-            })?;
-        self.cfg
-            .ports
-            .agent
-            .reviewer_available(&wf.project_id, next_review.as_deref())
-    }
-
-    /// Before a lifecycle stage starts, whether the rest of the run needs an independent
-    /// review that no signed-in account can give — detected before any turn is spent.
-    fn reviewer_missing_before(&self, wf: &WorkflowRow, stage: &StageDef) -> Result<bool> {
-        let StageDef::Lifecycle { spec, .. } = stage else {
-            return Ok(false);
-        };
-        let needs_review = wf.graph[wf.stage_index..].iter().any(|s| {
-            matches!(s, StageDef::Lifecycle { spec, review_of } if spec.reviewers > 0 || review_of.is_some())
-        });
-        if !needs_review {
-            return Ok(false);
-        }
-        let started: bool = self.read(|c| {
-            Ok(c.query_row(
-                "SELECT 1 FROM lifecycle_runs WHERE workflow_id = ?1 AND generation = ?2
-                   AND (stage_id = ?3 OR stage_id LIKE ?3 || '-r%') LIMIT 1",
-                params![wf.workflow_id, wf.generation, spec.stage_id],
-                |_| Ok(()),
-            )
-            .optional()?
-            .is_some())
-        })?;
-        if started || self.user_reviews(wf)? {
-            return Ok(false);
-        }
-        Ok(self.reviewer_check(wf) == Some(false))
-    }
-
-    /// Opens the "No independent reviewer" question: review it yourself, add another account
-    /// (then try again), or cancel. The run waits until the person answers.
-    fn ask_for_reviewer(&self, wf: &WorkflowRow) -> Result<Option<&'static str>> {
-        let Some(stage) = wf.graph.get(wf.stage_index) else {
-            return Ok(None);
-        };
-        let now = self.now();
-        self.tx(|tx| {
-            let cur = load_workflow(tx, &wf.workflow_id)?;
-            if cur.generation != wf.generation
-                || cur.stage_index != wf.stage_index
-                || !matches!(cur.status.as_str(), "running" | "waiting")
-            {
-                return Ok(None);
-            }
-            let asked: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND generation = ?2 AND gate = ?3",
-                params![wf.workflow_id, wf.generation, REVIEWER_GATE],
-                |r| r.get(0),
-            )?;
-            let gate = Gate {
-                workflow_id: &wf.workflow_id,
-                generation: wf.generation,
-                gate: REVIEWER_GATE,
-                subject_id: stage.id(),
-                subject_revision: "reviewer",
-                attempt: asked,
-            };
-            let request = json!({"stage_id": stage.id(), "code": NO_SECOND_ACCOUNT});
-            let (bm, _) = open_bookmark(tx, &gate, &request, "reviewer-decision/v1", &now)?;
-            let task = NewTask {
-                kind: crate::tasks::REVIEWER_TASK,
-                workflow_id: wf.workflow_id.clone(),
-                issue_id: wf.issue_id.clone(),
-                project_id: wf.project_id.clone(),
-                title: "Who should review this work?".into(),
-                summary: "No independent reviewer is available. Review it yourself, or add another account.".into(),
-                subject: json!({"stage_id": stage.id()}),
-                action_key: stage.action_key(),
-                reason: "no independent reviewer".into(),
-                always_escalate: false,
-            };
-            create_task(tx, &bm.bookmark_id, &task, &now)?;
-            let escalation = json!({"reviewer_bookmark": bm.bookmark_id});
-            tx.execute(
-                "UPDATE workflows SET status='waiting', escalation=?2, updated_at=?3 WHERE workflow_id=?1",
-                params![wf.workflow_id, escalation.to_string(), now],
-            )?;
-            wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({
-                "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": REVIEWER_GATE
-            }))?;
-            Ok(Some("waiting"))
         })
     }
 
@@ -2016,7 +1943,7 @@ impl Workflows {
             let bm = self
                 .read(|c| get_bookmark(c, id))?
                 .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
-            if bm.is_open() && !self.retry_reviewer_question(wf, &bm.bookmark_id)? {
+            if bm.is_open() && !self.close_reviewer_question(&bm.bookmark_id)? {
                 return Ok(Some("waiting".into()));
             }
             let bm = self
@@ -2031,14 +1958,12 @@ impl Workflows {
                 )?;
                 return Ok(Some("cancelled".into()));
             }
-            // "Review it myself" is recorded on the bookmark; "Try again" checks again below.
+            // "Review it myself" is recorded on the bookmark; otherwise the run goes on with an
+            // automatic reviewer.
             self.tx(|tx| {
                 tx.execute("UPDATE workflows SET escalation=NULL WHERE workflow_id=?1 AND generation=?2 AND status='waiting'", params![wf.workflow_id, wf.generation])?;
                 Ok(())
             })?;
-        }
-        if self.reviewer_missing_before(wf, &stage)? {
-            return self.ask_for_reviewer(wf).map(|s| s.map(str::to_owned));
         }
         if wf.status == "waiting" {
             self.tx(|tx| {
@@ -2109,6 +2034,9 @@ impl Workflows {
                         }
                         ctx.review_authors =
                             serde_json::from_value(output["authors"].clone()).unwrap_or_default();
+                        ctx.review_author_models =
+                            serde_json::from_value(output["author_models"].clone())
+                                .unwrap_or_default();
                     }
                     let round = review_of
                         .as_ref()
@@ -2571,6 +2499,7 @@ impl Workflows {
             approval_policy: self.approval_policy(wf)?,
             cwd,
             review_authors: Vec::new(),
+            review_author_models: Vec::new(),
             user_reviews: self.user_reviews(wf)?,
             workflow_id: wf.workflow_id.clone(),
             issue_id: wf.issue_id.clone(),
@@ -3265,7 +3194,7 @@ impl Workflows {
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
             Ok(
-                json!({"derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
+                json!({"derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "model": report.model, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
             )
         };
         // 2. Red: failing tests first.
@@ -3292,7 +3221,7 @@ impl Workflows {
             state["passed"] = fix["passed"].clone();
             state["last_failure"] = fix["output_tail"].clone();
             let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "verification":fix}));
+            fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "model":fix["model"], "verification":fix}));
             state["fixes"] = json!(fixes);
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }
@@ -3346,7 +3275,7 @@ impl Workflows {
             state["fix_attempt"] = json!(attempt + 1);
             let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
             fixes.push(
-                json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "verification": fix}),
+                json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "model": fix["model"], "verification": fix}),
             );
             state["fixes"] = json!(fixes);
             self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
@@ -3358,11 +3287,26 @@ impl Workflows {
                 .checkpoint_end(&checkpoint.checkpoint_id)
                 .map_err(git_err)?,
         };
-        let authors: std::collections::BTreeSet<_> = [&state["red"], &state["green"]]
+        // Who wrote the change, and with which model: the reviewer is chosen against both.
+        let mut authors: Vec<String> = Vec::new();
+        let mut author_models: Vec<String> = Vec::new();
+        for step in [&state["red"], &state["green"]]
             .into_iter()
             .chain(state["fixes"].as_array().into_iter().flatten())
-            .filter_map(|step| step["provider_instance_id"].as_str())
-            .collect();
+        {
+            // One account that wrote with two models is two authors: neither model reviews.
+            if let Some(id) = step["provider_instance_id"].as_str() {
+                let model = step["model"].as_str().unwrap_or_default();
+                if !authors
+                    .iter()
+                    .zip(&author_models)
+                    .any(|(a, m)| a.eq_ignore_ascii_case(id) && m == model)
+                {
+                    authors.push(id.to_owned());
+                    author_models.push(model.to_owned());
+                }
+            }
+        }
         let tree = &sealed
             .after
             .as_ref()
@@ -3432,6 +3376,7 @@ impl Workflows {
             .text();
         ws.pin_reviewed(&sealed, &head).map_err(git_err)?;
         state["authors"] = json!(authors);
+        state["author_models"] = json!(author_models);
         state["checkpoint_id"] = json!(sealed.checkpoint_id);
         state["head"] = json!(head);
         state["subject"] = json!({"kind": "diff", "id": format!("wt-{worktree_id}").chars().take(128).collect::<String>(), "revision": head});

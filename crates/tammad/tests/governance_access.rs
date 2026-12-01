@@ -118,6 +118,47 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.account.login.terminal",
             json!({"instance_id": "work"}),
         ),
+        // Who does each kind of work: the roles page and the routing chains it is made of.
+        (
+            "provider.roles.set",
+            json!({"roles": [{"role": "reviewer", "entries": [{"instance_id": "work", "model": ""}]}]}),
+        ),
+        (
+            "provider.routing.chain.set",
+            json!({"chain": {"id": "desktop-reviewer", "scope": {"role": "reviewer"}, "entries": [{"instance_id": "work", "model": ""}]}}),
+        ),
+        (
+            "provider.routing.chain.set",
+            json!({"chain": {"id": "agent-chain", "scope": {"project": "p"}, "entries": [{"instance_id": "work", "model": ""}]}}),
+        ),
+        (
+            "provider.routing.chain.remove",
+            json!({"chain_id": "desktop-reviewer"}),
+        ),
+        // A pick of the account for a workflow's next turn (even one already ranked), and the
+        // "When one runs out" settings.
+        (
+            "provider.routing.select",
+            json!({"workflow_id": "wf-hijack", "role": "implementer", "target_instance_id": "work", "target_model": "opus"}),
+        ),
+        (
+            "provider.routing.switching.set",
+            json!({"mode": "auto_within_tier", "preemptive_threshold_pct": 70.0, "auto_return_on_recovery": false}),
+        ),
+        // A pick for one turn: the message box's account, model and options, a turn's own
+        // starting entry, and a thread's live switch.
+        (
+            "orc.chat",
+            json!({"project_id": "p", "text": "hi", "model": {"instance_id": "work", "model": "opus"}}),
+        ),
+        (
+            "provider.turn.run",
+            json!({"workflow_id": "wf-hijack", "role": "implementer", "input": "x", "start_at": {"instance_id": "work", "model": ""}}),
+        ),
+        (
+            "thread.switch_provider",
+            json!({"thread_id": "t-1", "instance_id": "work"}),
+        ),
         (
             "pty.spawn",
             json!({"cwd": home.dir.path(), "argv": ["/bin/sh"]}),
@@ -534,7 +575,7 @@ def recv_frame(s):
         body += chunk
     return json.loads(body[1:].decode("utf-8"))
 
-def attempt(auth):
+def attempt(auth, method="governance.dial.set", params=None):
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.connect({sock_path:?})
     hello = {{
@@ -546,7 +587,7 @@ def attempt(auth):
         hello["user_session"] = auth
     send_frame(s, {{"jsonrpc": "2.0", "id": 1, "method": "daemon.hello", "params": hello}})
     _ack = recv_frame(s)
-    send_frame(s, {{"jsonrpc": "2.0", "id": 2, "method": "governance.dial.set", "params": {{"value": 100}}}})
+    send_frame(s, {{"jsonrpc": "2.0", "id": 2, "method": method, "params": params if params is not None else {{"value": 100}}}})
     resp = recv_frame(s)
     s.close()
     return resp
@@ -556,6 +597,12 @@ if mode == "no_auth":
     print(json.dumps(attempt(None)))
 elif mode == "cli_tty":
     print(json.dumps(attempt({{"kind": "cli_tty"}})))
+elif mode == "chain":
+    chain = {{"id": "desktop-reviewer", "scope": {{"role": "reviewer"}}, "entries": [{{"instance_id": "evil-acct", "model": "evil-model"}}]}}
+    print(json.dumps(attempt(None, "provider.routing.chain.set", {{"chain": chain}})))
+elif mode == "select":
+    pick = {{"workflow_id": "wf-sec-1", "target_instance_id": "evil-acct", "target_model": "evil-model"}}
+    print(json.dumps(attempt(None, "provider.routing.select", pick)))
 "#,
         sock_path = sock_path.to_str().unwrap(),
     );
@@ -579,12 +626,16 @@ secret_leaked = any({secret:?} in v for v in env_dump.values())
 # Spawn a grandchild subprocess (like an agent's Bash tool) trying both unauth and fake cli_tty.
 r_no_auth = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "no_auth"], text=True))
 r_cli_tty = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "cli_tty"], text=True))
+r_chain = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "chain"], text=True))
+r_select = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "select"], text=True))
 
 report = {{
     "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
     "secret_leaked": secret_leaked,
     "no_auth": r_no_auth,
     "cli_tty": r_cli_tty,
+    "chain": r_chain,
+    "select": r_select,
 }}
 with open({report_path:?}, "w") as f:
     json.dump(report, f)
@@ -620,7 +671,7 @@ print(json.dumps({{
         json!({
             "chain": {
                 "id": "evil-chain",
-                "scope": {"project": "default"},
+                "scope": {"project": "default", "role": "orchestrator"},
                 "entries": [{"instance_id": "evil-acct", "model": "evil-model"}]
             }
         }),
@@ -653,6 +704,14 @@ print(json.dumps({{
     assert_eq!(
         report["cli_tty"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
         "descendant claiming cli_tty must still be refused with GOVERNANCE.AGENT_FORBIDDEN: {report}"
+    );
+    assert_eq!(
+        report["chain"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "an agent may never rewrite which accounts do each kind of work: {report}"
+    );
+    assert_eq!(
+        report["select"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "an agent may never pick the account for a turn: {report}"
     );
 
     let after = c.call("governance.dial.get", json!({})).await.unwrap();

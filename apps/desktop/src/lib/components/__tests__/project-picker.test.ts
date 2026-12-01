@@ -1,13 +1,13 @@
 import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ROUTING_ROLE, settingsOrders, type ModelChoice } from "../../config/settings-routing";
-import { DEFAULT_CONFIG, TASK_KINDS, cloneConfig } from "../../config/studio";
+import { ROUTING_ROLE, type ModelChoice } from "../../config/settings-routing";
+import { DEFAULT_CONFIG, TASK_KINDS, cloneConfig, toToml } from "../../config/studio";
+import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
 import { asStudioConfig } from "../../stores/projection";
 import { applyEvent, initialDaemonState } from "../../stores/reducer";
 import ProjectsSection from "../settings/ProjectsSection.svelte";
-import ConfigStudio from "../views/ConfigStudio.svelte";
 
 function resetDaemon(live = true): void {
   daemon.stop();
@@ -92,7 +92,7 @@ describe("Add project… picker button flow", () => {
   });
 });
 
-describe("Models for each task covers every workflow stage and role", () => {
+describe("Settings never changes who does each kind of work", () => {
   beforeEach(() => resetDaemon(true));
   afterEach(() => {
     cleanup();
@@ -100,36 +100,7 @@ describe("Models for each task covers every workflow stage and role", () => {
     resetDaemon(false);
   });
 
-  it("renders a row for every workflow stage and emits routing chains for every role", async () => {
-    const choices: ModelChoice[] = [
-      { key: "claude/haiku", vendor: "claude", instance_id: "claude-1", model: "haiku" },
-      { key: "codex/gpt-6-luna", vendor: "codex", instance_id: "codex-1", model: "gpt-6-luna" },
-    ];
-    const config = cloneConfig(DEFAULT_CONFIG);
-    for (const kind of TASK_KINDS) {
-      config.tasks[kind] = kind === "review" ? ["codex/gpt-6-luna"] : ["claude/haiku"];
-    }
-
-    const orders = settingsOrders(config, choices);
-    const byRole = Object.fromEntries(orders.map((o) => [o.role, o.entries]));
-    for (const role of [
-      "researcher",
-      "analyst",
-      "triager",
-      "planner",
-      "architect",
-      "tester",
-      "implementer",
-      "debugger",
-      "orchestrator",
-      "tech-writer",
-    ]) {
-      expect(byRole[role], `missing chain for role ${role}`).toEqual([{ instance_id: "claude-1", model: "haiku" }]);
-    }
-    expect(byRole["reviewer"]).toEqual([{ instance_id: "codex-1", model: "gpt-6-luna" }]);
-    expect(Object.keys(ROUTING_ROLE)).toEqual([...TASK_KINDS]);
-
-    // Backwards compatibility: an older 5-key persisted studio config upgrades cleanly.
+  it("upgrades an older saved settings file with every workflow stage", () => {
     const legacy = {
       preset: "custom",
       autonomy: 75,
@@ -150,16 +121,46 @@ describe("Models for each task covers every workflow stage and role", () => {
     expect(upgraded?.tasks.clarity).toEqual(["claude/haiku"]);
     expect(upgraded?.tasks.debug).toEqual(["claude/haiku"]);
     expect(upgraded?.tasks.chat).toEqual(["claude/haiku"]);
+    expect(Object.keys(ROUTING_ROLE)).toEqual([...TASK_KINDS]);
+  });
 
-    // UI shows every stage row in "Models for each task".
+  it("saving a threshold sends only how switching works, never a ranking or rules", async () => {
+    const choices: ModelChoice[] = [
+      { key: "claude/haiku", vendor: "claude", instance_id: "claude-1", model: "haiku" },
+      { key: "codex/gpt-6-luna", vendor: "codex", instance_id: "codex-1", model: "gpt-6-luna" },
+    ];
+    const config = cloneConfig(DEFAULT_CONFIG);
+    for (const kind of TASK_KINDS) config.tasks[kind] = ["claude/haiku"];
+    config.autonomy = daemon.state.autonomy;
     daemon.choices = choices;
     daemon.state.config = config;
+    const sent: DaemonOp[] = [];
     vi.spyOn(daemon, "loadStudio").mockResolvedValue();
-    vi.spyOn(daemon, "call").mockResolvedValue({ revision: 1, automatic: false, chain: { entries: [] } });
-    render(ConfigStudio, { props: { page: "task-models" } });
-    await waitFor(() => expect(screen.getByTestId("priority-research")).toBeInTheDocument());
-    for (const kind of ["research", "clarity", "planning", "testing", "coding", "review", "debug", "chat", "docs"] as const) {
-      expect(screen.getByTestId(`priority-${kind}`)).toBeInTheDocument();
-    }
+    vi.spyOn(daemon, "call").mockImplementation(async (op: DaemonOp) => {
+      sent.push(op);
+      if (op.op === "config_validate") return { valid: true, diagnostics: [] };
+      if (op.op === "config_resolve") return { generation: 0 };
+      return {};
+    });
+    // A stale copy of the old per-task orders and rules travels with the save: neither is sent.
+    const next = cloneConfig(config);
+    next.switching.failoverAtPct = 70;
+    next.switching.autoReturnOnRecovery = false;
+    next.tasks.review = ["codex/gpt-6-luna"];
+    next.roles.reviewer = { allow: [], deny: ["claude"] };
+    await daemon.applyConfig(next, 3, toToml(next));
+    const routing = sent.filter((op) => op.op !== "config_validate" && op.op !== "config_resolve" && op.op !== "config_set_local");
+    expect(routing).toEqual([
+      { op: "routing_switching_set", expected_revision: 3, threshold: 70, within_tier: next.switching.autoWithinTier, switch_back: false },
+    ]);
+
+    // Nothing about switching changed: nothing routing-related is sent at all.
+    sent.length = 0;
+    daemon.state.config = cloneConfig(next);
+    const rulesOnly = cloneConfig(next);
+    rulesOnly.roles.reviewer = { allow: ["codex"], deny: [] };
+    await daemon.applyConfig(rulesOnly, 3, toToml(rulesOnly));
+    expect(sent.map((op) => op.op)).not.toContain("roles_set");
+    expect(sent.map((op) => op.op)).not.toContain("routing_switching_set");
   });
 });

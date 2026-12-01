@@ -40,7 +40,7 @@ import { appendChatTurnEvents, settleCommittedTurn, type ChatStream } from "./ch
 import { asStudioConfig, plainDecisionSummary, plainDecisionTitle, pushThread } from "./projection";
 import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
-import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
+import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
 import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
@@ -86,10 +86,12 @@ export interface DecisionAnswerResult {
   reason?: string;
 }
 
-/** Options of the "No independent reviewer" question (mirrors `tasks.rs` `options_for`). */
+/**
+ * Options of the retired "Who should review this work?" question, for a card left open by an
+ * earlier version (mirrors `tasks.rs` `options_for`). Reviews no longer ask.
+ */
 export const REVIEWER_OPTIONS = [
   { id: "accept", label: "Review it myself", votes: 0, recommended: true },
-  { id: "add_account", label: "Add an account", votes: 0, recommended: false },
   { id: "retry", label: "Try again", votes: 0, recommended: false },
   { id: "reject", label: "Cancel", votes: 0, recommended: false },
 ] as const;
@@ -1320,15 +1322,14 @@ export class DaemonStore {
     const generation = this.configGeneration;
     if (before["generation"] !== generation) throw new Error("Settings changed. Reopen Settings to review the latest values.");
     const previous = this.state.config;
-    const changedRouting = config.preset !== previous.preset || ["switching", "tasks", "roles"].some(
-      key => JSON.stringify(config[key as keyof StudioConfig]) !== JSON.stringify(previous[key as keyof StudioConfig]),
-    );
+    // Who does each kind of work (and its allow / deny rules) is saved only on the Roles page.
+    // Settings changes only how switching works (saved even before anything is ranked).
+    const changedSwitching = JSON.stringify(config.switching) !== JSON.stringify(previous.switching);
     const saved: string[] = [];
     try {
-      if (changedRouting) {
+      if (changedSwitching) {
         await this.call({
-          op: "routing_order_set",
-          orders: settingsOrders(config, this.choices),
+          op: "routing_switching_set",
           expected_revision: revision,
           threshold: config.switching.failoverAtPct,
           within_tier: config.switching.autoWithinTier,

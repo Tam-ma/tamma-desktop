@@ -179,7 +179,11 @@ impl From<ClientError> for CliError {
                     .as_deref()
                     .and_then(exit_for_code)
                     .unwrap_or(exit);
-                let mut err = CliError::new(exit, rpc.message.clone());
+                let message = match daemon_code.as_deref() {
+                    Some("ROLES.NEEDS_RANKING") => needs_ranking_message(rpc.data.as_ref()),
+                    _ => rpc.message.clone(),
+                };
+                let mut err = CliError::new(exit, message);
                 err.daemon_code = daemon_code;
                 err
             }
@@ -191,6 +195,30 @@ impl From<ClientError> for CliError {
             }
         }
     }
+}
+
+/// What to do when no accounts are chosen for some kind of work: Tamma never picks them.
+fn needs_ranking_message(data: Option<&serde_json::Value>) -> String {
+    let roles: Vec<&str> = data
+        .and_then(|d| d.get("roles"))
+        .and_then(serde_json::Value::as_array)
+        .map(|r| r.iter().filter_map(serde_json::Value::as_str).collect())
+        .unwrap_or_default();
+    let project = data
+        .and_then(|d| d.get("project_id"))
+        .and_then(serde_json::Value::as_str);
+    let mut message = String::from(
+        "No accounts are chosen for this work yet. Open Tamma → Settings → Providers → Roles \
+         and choose which accounts do each kind of work",
+    );
+    if !roles.is_empty() {
+        message.push_str(&format!(" (missing: {})", roles.join(", ")));
+    }
+    if let Some(project) = project {
+        message.push_str(&format!(" for project `{project}`"));
+    }
+    message.push_str(", then try again.");
+    message
 }
 
 /// Refines the exit code from a daemon machine code (design §9).
@@ -278,6 +306,26 @@ mod tests {
             assert_eq!(err.daemon_code.as_deref(), Some(code));
         }
         assert_eq!(exit_for_code("POLICY.DIAL.OUT_OF_RANGE"), None);
+    }
+
+    #[test]
+    fn a_missing_ranking_names_the_roles_page() {
+        let rpc = RpcError::new(ErrorCode::Conflict, "x").with_data(serde_json::json!({
+            "code": "ROLES.NEEDS_RANKING", "project_id": "shop", "roles": ["chat", "tester"]
+        }));
+        let err: CliError = ClientError::Rpc(rpc).into();
+        assert_eq!(err.daemon_code.as_deref(), Some("ROLES.NEEDS_RANKING"));
+        assert!(
+            err.message.contains("Settings → Providers → Roles"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("missing: chat, tester"),
+            "{}",
+            err.message
+        );
+        assert!(err.message.contains("`shop`"), "{}", err.message);
     }
 
     #[test]

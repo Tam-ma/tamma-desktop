@@ -1,0 +1,190 @@
+/**
+ * Roles: the kinds of work Tamma routes, each with an ordered list of accounts and
+ * models (`provider.roles.get` / `provider.roles.set`). The first available entry does the
+ * work; when it runs out of quota, is unavailable or keeps failing, the next one takes over.
+ *
+ * Pure: parsing, keyboard and drag reordering, and the save payload. The page and the
+ * first-run prompt share it.
+ */
+import { arr, obj, type SettingsEntry } from "../ipc/daemon-ops";
+import type { ModelChoice } from "../config/settings-routing";
+
+/** The kinds of work, Chat (the project's Tamma) first. Mirrors `tamma_providers::roles::WORK_ROLES`. */
+export const WORK_ROLE_IDS = ["chat", "developer", "tester", "architect", "reviewer", "writer", "ux_designer", "lead"] as const;
+export type WorkRoleId = (typeof WORK_ROLE_IDS)[number];
+
+export interface RoleRules {
+  allow: string[];
+  deny: string[];
+}
+
+export interface RoleRow {
+  id: WorkRoleId;
+  /** False when no ranking is saved yet (the suggested order is shown instead). */
+  saved: boolean;
+  entries: SettingsEntry[];
+  rules: RoleRules | null;
+  /** Steps of this role that had their own order before roles existed. */
+  olderOrders: string[];
+}
+
+export interface RolesView {
+  revision: number;
+  roles: RoleRow[];
+  /** The order suggested for roles without one: the Chat account first, then the others. */
+  suggested: SettingsEntry[];
+  /** Some role has no ranking yet: ask before the first run. */
+  needsRanking: boolean;
+  /** Kinds of work Tamma set up from the person's existing choices when it was upgraded, until they save. */
+  setupNotice: WorkRoleId[];
+  /** Projects whose own order without a role the upgrade left unused (the roles decide), until they save. */
+  unusedProjectOrders: string[];
+}
+
+const entry = (v: unknown): SettingsEntry | null => {
+  const o = obj(v);
+  return typeof o["instance_id"] === "string" ? { instance_id: o["instance_id"], model: typeof o["model"] === "string" ? o["model"] : "" } : null;
+};
+const entries = (v: unknown): SettingsEntry[] => arr(v).flatMap((e) => entry(e) ?? []);
+const strings = (v: unknown): string[] => arr(v).filter((s): s is string => typeof s === "string");
+
+export function isWorkRole(id: unknown): id is WorkRoleId {
+  return typeof id === "string" && (WORK_ROLE_IDS as readonly string[]).includes(id);
+}
+
+/** Reads `provider.roles.get`. Unknown roles are dropped; the known ones keep the fixed order. */
+export function parseRolesView(raw: unknown): RolesView {
+  const o = obj(raw);
+  const byId = new Map<WorkRoleId, RoleRow>();
+  for (const r of arr(o["roles"]).map(obj)) {
+    if (!isWorkRole(r["id"])) continue;
+    const rules = r["rules"] && typeof r["rules"] === "object" ? { allow: strings(obj(r["rules"])["allow"]), deny: strings(obj(r["rules"])["deny"]) } : null;
+    byId.set(r["id"], { id: r["id"], saved: r["saved"] === true, entries: entries(r["entries"]), rules, olderOrders: strings(r["older_orders"]) });
+  }
+  const roles = WORK_ROLE_IDS.flatMap((id) => byId.get(id) ?? []);
+  return {
+    revision: typeof o["revision"] === "number" ? o["revision"] : 0,
+    roles,
+    suggested: entries(o["suggested"]),
+    needsRanking: o["needs_ranking"] === true || roles.some((r) => !r.saved),
+    setupNotice: arr(o["setup_notice"]).filter(isWorkRole),
+    unusedProjectOrders: strings(o["setup_unused_projects"]),
+  };
+}
+
+export const entryKey = (e: SettingsEntry): string => `${e.instance_id}\u0000${e.model}`;
+
+/** Moves one item; out-of-range targets clamp. Returns a new list. */
+export function moveEntry<T>(list: readonly T[], from: number, to: number): T[] {
+  const next = [...list];
+  if (from < 0 || from >= next.length) return next;
+  const target = Math.max(0, Math.min(next.length - 1, to));
+  const [item] = next.splice(from, 1);
+  next.splice(target, 0, item!);
+  return next;
+}
+
+/**
+ * Keyboard reordering for a focused entry: ↑/↓ move it one place, Home/End to the top or
+ * bottom. Returns the new list and the entry's new index, or null when the key does nothing.
+ */
+export function reorderByKey<T>(list: readonly T[], index: number, key: string): { list: T[]; index: number } | null {
+  const target = key === "ArrowUp" ? index - 1 : key === "ArrowDown" ? index + 1 : key === "Home" ? 0 : key === "End" ? list.length - 1 : null;
+  if (target === null || target < 0 || target >= list.length || target === index) return null;
+  return { list: moveEntry(list, index, target), index: target };
+}
+
+/**
+ * Whether a role's allow / deny rules keep an entry out. Mirrors the hub
+ * (`RoleModels::permits`): a rule names a provider (`claude`, `anthropic`), a provider's model
+ * (`claude/opus`), a model id that already names its provider (`openai/gpt-5`), optionally
+ * one account (`claude/opus#work`). An entry on the account's default model cannot be checked
+ * against model rules, so any rule naming a model keeps it out.
+ */
+export function deniedByRules(
+  rules: RoleRules | null,
+  choice: Pick<ModelChoice, "provider" | "vendor" | "model" | "instance_id" | "defaultModel">,
+): boolean {
+  if (!rules) return false;
+  const model = choice.model;
+  if (model === "" && [...rules.allow, ...rules.deny].some((r) => r.includes("/"))) return true;
+  const prefixes = [choice.vendor, choice.provider].filter((n): n is string => Boolean(n));
+  const same = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+  const matches = (rule: string) => {
+    const hash = rule.indexOf("#");
+    const base = hash < 0 ? rule : rule.slice(0, hash);
+    const account = hash < 0 ? null : rule.slice(hash + 1);
+    if (account?.endsWith("#default")) {
+      const id = account.slice(0, -"#default".length);
+      return same(id, choice.instance_id) && choice.defaultModel === model && prefixes.some((p) => base === `${p}/default`);
+    }
+    if (account !== null && !same(account, choice.instance_id)) return false;
+    if (prefixes.some((p) => base === p || base === `${p}/${model}`)) return true;
+    return model.includes("/") && (base === model || base === model.slice(0, model.indexOf("/")));
+  };
+  if (rules.deny.some(matches)) return true;
+  return rules.allow.length > 0 && !rules.allow.some(matches);
+}
+
+/**
+ * What a role will use: what is saved for it (even when only some of its steps had an order),
+ * else the suggested order.
+ */
+export function effectiveEntries(row: RoleRow, suggested: readonly SettingsEntry[]): SettingsEntry[] {
+  return row.entries.length ? [...row.entries] : [...suggested];
+}
+
+/**
+ * The `roles_set` payload that saves every role without a ranking: the order already shown
+ * for it (an older order of one of its steps), else the suggested order.
+ */
+export function suggestedRankings(view: RolesView): { role: WorkRoleId; entries: SettingsEntry[] }[] {
+  return view.roles.flatMap((r) => {
+    if (r.saved) return [];
+    const entries = effectiveEntries(r, view.suggested);
+    return entries.length ? [{ role: r.id, entries }] : [];
+  });
+}
+
+const sameRules = (a: RoleRules | null, b: RoleRules | null | undefined): boolean =>
+  JSON.stringify(a ?? { allow: [], deny: [] }) === JSON.stringify(b ?? a ?? { allow: [], deny: [] });
+
+/** The choice an entry names, if that account is still signed in with that model. */
+export function choiceFor(entry: SettingsEntry, choices: readonly ModelChoice[]): ModelChoice | undefined {
+  return choices.find((c) => c.instance_id === entry.instance_id && c.model === entry.model);
+}
+
+/** "Claude Code (work) · sonnet"; an entry whose account is gone shows its id. */
+export function entryLabel(entry: SettingsEntry, choices: readonly ModelChoice[], defaultModel: string): string {
+  const account = choices.find((c) => c.instance_id === entry.instance_id)?.accountLabel ?? entry.instance_id;
+  return `${account} · ${entry.model || defaultModel}`;
+}
+
+/**
+ * Roles to save: a list that differs from what is saved, a role not saved yet (or whose steps
+ * still have different older orders) once it has entries, and changed allow / deny rules.
+ */
+export function changedRoles(
+  view: RolesView,
+  draft: Readonly<Partial<Record<WorkRoleId, readonly SettingsEntry[]>>>,
+  rules: Readonly<Partial<Record<WorkRoleId, RoleRules>>> = {},
+): { role: WorkRoleId; entries: SettingsEntry[]; rules?: RoleRules }[] {
+  return view.roles.flatMap((row) => {
+    const list = draft[row.id] ?? [];
+    const sameList = list.length === row.entries.length && list.every((e, i) => entryKey(e) === entryKey(row.entries[i]!));
+    const rulesChanged = !sameRules(row.rules, rules[row.id]);
+    // A role the upgrade set up (or any role while it notes a project's unused order) is
+    // pending until the person saves: saving keeps them and retires the note.
+    const noted = view.setupNotice.includes(row.id) || view.unusedProjectOrders.length > 0;
+    const pending = !row.saved || row.olderOrders.length > 0 || (noted && list.length > 0);
+    if (!pending && sameList && !rulesChanged) return [];
+    // A role with no ranking yet and nothing in its list has nothing to save. (A saved role
+    // emptied out is sent so the save can refuse it.)
+    if (!row.saved && list.length === 0) return [];
+    return [{ role: row.id, entries: [...list], ...(rulesChanged ? { rules: { ...rules[row.id]! } } : {}) }];
+  });
+}
+
+/** Catalog keys of a role's name and one-line help. */
+export const roleNameKey = (id: WorkRoleId) => `roles.${id}` as const;
+export const roleHelpKey = (id: WorkRoleId) => `roles.${id}.help` as const;

@@ -1,0 +1,959 @@
+//! Roles: workflows name a kind of work, and each role resolves through its ranked accounts
+//! and models, falling back down the list. Reviews pick the most independent reviewer that is
+//! available — a different provider, else a different model, else the same model in a fresh
+//! session — and never block for want of a second provider.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+
+use serde_json::{json, Value};
+use tamma_providers::clock::SystemClock;
+use tamma_providers::driver::ProviderError;
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::usage::WindowKind;
+use tamma_providers::{AmbientEnv, EventSink, HubConfig, ProviderHub};
+
+type Events = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn spec<T: serde::de::DeserializeOwned>(v: Value) -> T {
+    serde_json::from_value(v).unwrap()
+}
+
+fn open(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>, Events) {
+    let factory = ScriptedFactory::new();
+    let events: Events = Arc::default();
+    let seen = events.clone();
+    let sink: EventSink = Arc::new(move |e| {
+        seen.lock()
+            .unwrap()
+            .push((e.event_type.to_owned(), e.payload));
+    });
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: dir.join("providers"),
+                factory: factory.clone(),
+                clock: Arc::new(SystemClock),
+                ambient: AmbientEnv::Fixed(vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    (
+                        "CODEX_HOME".into(),
+                        dir.join("codex-home").display().to_string(),
+                    ),
+                ]),
+                default_mcp_servers: Vec::new(),
+            },
+            sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    (factory, hub, events)
+}
+
+fn add(factory: &ScriptedFactory, hub: &Arc<ProviderHub>, id: &str, driver: &str, models: &[&str]) {
+    // The tool reports exactly these models (no built-in list is merged in).
+    factory
+        .account(id)
+        .set_models(Ok(models.iter().map(|m| (*m).to_owned()).collect()));
+    hub.register(spec(json!({
+        "instance_id": id, "driver": driver, "account": id, "account_home": "isolated",
+        "billing": "subscription", "models": models
+    })))
+    .unwrap();
+    hub.models_refresh(id).unwrap();
+}
+
+fn of_type(events: &Events, ty: &str) -> Vec<Value> {
+    events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(t, _)| t == ty)
+        .map(|(_, p)| p.clone())
+        .collect()
+}
+
+fn turn(hub: &ProviderHub, wf: &str, role: &str) -> Value {
+    hub.run_turn(spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": role, "task": "work", "input": "do it"
+    })))
+    .unwrap()
+}
+
+fn review(hub: &ProviderHub, wf: &str, author: &str, model: &str) -> Value {
+    hub.run_turn(spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
+        "input": "review it", "review_authors": [author], "review_author_models": [model]
+    })))
+    .expect("a review never fails for want of a second provider")
+}
+
+fn developer_ranking(hub: &ProviderHub, entries: Value) {
+    hub.set_roles(spec(
+        json!({"roles": [{"role": "developer", "entries": entries}]}),
+    ))
+    .unwrap();
+}
+
+#[test]
+fn a_role_resolves_its_first_entry_then_falls_back_down_the_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    developer_ranking(
+        &hub,
+        json!([{"instance_id": "codex-1", "model": "gpt-5"}, {"instance_id": "claude-1", "model": "opus"}]),
+    );
+
+    // Every routing role of the work role follows the same ranking.
+    for role in ["implementer", "debugger"] {
+        let out = turn(&hub, &format!("wf-{role}"), role);
+        assert_eq!(out["selected"]["instance_id"], "codex-1", "{out}");
+    }
+
+    // The first entry runs out of quota: the next one in the list takes the turn.
+    factory
+        .account("codex-1")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(4_102_444_800_000),
+        ));
+    let out = turn(&hub, "wf-fallback", "implementer");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["selected"]["model"], "opus");
+
+    // Run history: role → account / model actually used, with its place in the ranking.
+    let history: Vec<Value> = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
+        .into_iter()
+        .filter(|e| e["runId"] == "wf-fallback")
+        .collect();
+    assert_eq!(history.len(), 1, "{history:?}");
+    let h = &history[0];
+    assert_eq!(h["role"], "implementer");
+    assert_eq!(h["workRole"], "developer");
+    assert_eq!(h["accountId"], "claude-1");
+    assert_eq!(h["provider"], "claude");
+    assert_eq!(h["model"], "opus");
+    assert_eq!(h["rankPosition"], 1);
+    assert_eq!(h["fellBack"], true);
+    assert!(h["reviewer_independence"].is_null());
+}
+
+#[test]
+fn saving_a_role_keeps_the_switching_policy_and_rules_already_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    // An older per-task order with an allow rule and a custom threshold.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-implementer", "scope": {"role": "implementer"},
+        "entries": [{"instance_id": "claude-1", "model": "haiku"}],
+        "policy": {"preemptive_threshold_pct": 80.0, "role_models": {"allow": ["claude"], "deny": []}}
+    }})))
+    .unwrap();
+    let before = hub.roles(spec(json!({})));
+    let developer = before["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "developer")
+        .unwrap()
+        .clone();
+    // Only one of developer's steps has an order: not saved until the role is saved.
+    assert_eq!(developer["saved"], false);
+    assert_eq!(developer["entries"][0]["model"], "haiku");
+    assert_eq!(developer["rules"]["allow"], json!(["claude"]));
+    // The other developer routing roles had no order of their own: shown as older orders.
+    assert_eq!(
+        developer["older_orders"],
+        json!(["debugger", "repairer", "devops"])
+    );
+
+    developer_ranking(&hub, json!([{"instance_id": "claude-1", "model": "opus"}]));
+    let chain = hub.effective_chain(spec(json!({"role": "implementer"})));
+    assert_eq!(chain["chain"]["entries"][0]["model"], "opus");
+    assert_eq!(chain["chain"]["policy"]["preemptive_threshold_pct"], 80.0);
+    assert_eq!(
+        chain["chain"]["policy"]["role_models"]["allow"],
+        json!(["claude"])
+    );
+    let after = hub.roles(spec(json!({})));
+    let developer = after["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["id"] == "developer")
+        .unwrap()
+        .clone();
+    assert_eq!(developer["older_orders"], json!([]), "combined once saved");
+    assert_eq!(developer["saved"], true);
+}
+
+#[test]
+fn with_no_ranking_the_roles_view_asks_for_one_and_suggests_the_chat_account_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let view = hub.roles(spec(json!({})));
+    assert_eq!(view["needs_ranking"], true, "{view}");
+    assert!(view["roles"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["saved"] == false));
+    assert_eq!(view["roles"][0]["id"], "chat", "Chat comes first");
+    // #119 default: the main coding tools in a fixed order, never one account only.
+    let suggested: Vec<&str> = view["suggested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["instance_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(suggested, ["claude-1", "codex-1"]);
+
+    // With a Chat account chosen, it leads the suggestion.
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "chat", "entries": [{"instance_id": "codex-1", "model": ""}]}
+    ]})))
+    .unwrap();
+    let view = hub.roles(spec(json!({})));
+    assert_eq!(view["suggested"][0]["instance_id"], "codex-1", "{view}");
+    assert_eq!(view["needs_ranking"], true, "other roles still have none");
+
+    let all: Vec<Value> = [
+        "developer",
+        "tester",
+        "architect",
+        "reviewer",
+        "writer",
+        "ux_designer",
+        "lead",
+    ]
+    .iter()
+    .map(|r| json!({"role": r, "entries": view["suggested"]}))
+    .collect();
+    hub.set_roles(spec(json!({"roles": all}))).unwrap();
+    assert_eq!(hub.roles(spec(json!({})))["needs_ranking"], false);
+}
+
+#[test]
+fn unknown_roles_and_stale_revisions_are_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let entry = json!([{"instance_id": "claude-1", "model": "opus"}]);
+    assert!(hub
+        .set_roles(spec(
+            json!({"roles": [{"role": "pilot", "entries": entry}]})
+        ))
+        .is_err());
+    assert!(hub
+        .set_roles(spec(json!({"roles": [{"role": "tester", "entries": []}]})))
+        .is_err());
+    assert!(hub
+        .set_roles(spec(
+            json!({"roles": [{"role": "tester", "entries": entry}], "expected_revision": 9}),
+        ))
+        .is_err());
+}
+
+#[test]
+fn several_providers_review_across_providers() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "haiku"}, {"instance_id": "codex-1", "model": "gpt-5"}
+    ]}]})))
+    .unwrap();
+    let out = review(&hub, "wf-cross", "claude-1", "opus");
+    assert_eq!(out["selected"]["instance_id"], "codex-1", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_provider");
+    let recorded = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED");
+    let last = recorded.last().unwrap();
+    assert_eq!(last["reviewer_independence"], "cross_provider");
+    assert_eq!(last["workRole"], "reviewer");
+    let done = of_type(&events, "PROVIDER_RUN.FINISH.SUCCEEDED");
+    assert_eq!(
+        done.last().unwrap()["reviewer_independence"],
+        "cross_provider"
+    );
+}
+
+#[test]
+fn one_provider_with_several_models_reviews_with_another_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    // The ranking only names the author's own model: another model is still found.
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "opus"}
+    ]}]})))
+    .unwrap();
+    let out = review(&hub, "wf-model", "claude-1", "opus");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["selected"]["model"], "haiku", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model");
+    let last = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
+        .pop()
+        .unwrap();
+    assert_eq!(last["reviewer_independence"], "cross_model");
+    assert_eq!(last["model"], "haiku");
+}
+
+#[test]
+fn one_provider_with_one_model_reviews_in_a_fresh_session_without_the_authors_context() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let only = json!([{"instance_id": "claude-1", "model": "opus"}]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "developer", "entries": only}, {"role": "reviewer", "entries": only}
+    ]})))
+    .unwrap();
+    // The author works on the run's route: a native session and lineage now exist for it.
+    let wf = "wf-fresh";
+    let authored = turn(&hub, wf, "implementer");
+    assert_eq!(authored["selected"]["instance_id"], "claude-1");
+    let author_session = authored["native_thread_id"].as_str().unwrap().to_owned();
+    turn(&hub, wf, "implementer");
+    let resumed = factory.account("claude-1").requests();
+    assert_eq!(
+        resumed.last().unwrap().native_thread_id.as_deref(),
+        Some(author_session.as_str()),
+        "the author's own turns resume its session"
+    );
+
+    let out = review(&hub, wf, "claude-1", "opus");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert!(request.native_thread_id.is_none(), "fresh session");
+    assert!(
+        request.handoff.is_none(),
+        "no handoff of the author's turns"
+    );
+    assert!(!request.input.contains("do it"), "{}", request.input);
+    assert_ne!(out["native_thread_id"], json!(author_session));
+
+    // The author's next turn resumes its own session, not the reviewer's.
+    turn(&hub, wf, "implementer");
+    let next = factory.account("claude-1").requests().pop().unwrap();
+    assert_eq!(
+        next.native_thread_id.as_deref(),
+        Some(author_session.as_str())
+    );
+
+    let last = of_type(&events, "PROVIDER_RUN.ROLE.RESOLVED")
+        .into_iter()
+        .rfind(|e| e["role"] == "reviewer")
+        .unwrap();
+    assert_eq!(last["reviewer_independence"], "fresh_session");
+}
+
+#[test]
+fn a_second_account_of_the_same_provider_and_model_reviews_before_the_authors_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    add(&factory, &hub, "claude-2", "claude", &["opus"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "claude-1", "model": "opus"},
+        {"instance_id": "claude-2", "model": "opus"}
+    ]}]})))
+    .unwrap();
+    let out = review(&hub, "wf-second", "claude-1", "opus");
+    assert_eq!(out["selected"]["instance_id"], "claude-2", "{out}");
+    // Same provider and model: recorded honestly as a fresh session.
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+}
+
+#[test]
+fn a_review_never_blocks_whatever_accounts_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    // One account, the author model unknown.
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [{"instance_id": "claude-1", "model": ""}]}]})))
+        .unwrap();
+    let out = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-any", "role": "reviewer", "task": "review", "input": "review",
+            "review_authors": ["claude-1"]
+        })))
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+    // An author account that no longer exists: its provider is unknown, so the review can only
+    // claim a fresh session (never "another provider").
+    let out = review(&hub, "wf-gone", "removed-account", "opus");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+}
+
+fn review_by(hub: &ProviderHub, wf: &str, authors: &[(&str, &str)]) -> Value {
+    let (ids, models): (Vec<&str>, Vec<&str>) = authors.iter().copied().unzip();
+    hub.run_turn(spec(json!({
+        "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
+        "input": "review it", "review_authors": ids, "review_author_models": models
+    })))
+    .expect("a review never fails for want of a second provider")
+}
+
+fn reviewer_ranking(hub: &ProviderHub, entries: Value, rules: Option<Value>) {
+    hub.set_roles(spec(
+        json!({"roles": [{"role": "reviewer", "entries": entries}]}),
+    ))
+    .unwrap();
+    if let Some(rules) = rules {
+        for (id, role) in [
+            ("desktop-reviewer", "reviewer"),
+            ("desktop-security", "security"),
+        ] {
+            hub.set_chain(spec(json!({"chain": {
+                "id": id, "scope": {"role": role}, "entries": entries,
+                "policy": {"role_models": rules}
+            }})))
+            .unwrap();
+        }
+    }
+}
+
+#[test]
+fn every_model_an_author_wrote_with_is_avoided() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(
+        &factory,
+        &hub,
+        "claude-1",
+        "claude",
+        &["opus", "sonnet", "haiku"],
+    );
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        None,
+    );
+    // The same account wrote with two models: the review takes the third.
+    let out = review_by(
+        &hub,
+        "wf-two-models",
+        &[("claude-1", "opus"), ("CLAUDE-1", "haiku")],
+    );
+    assert_eq!(out["selected"]["model"], "sonnet", "{out}");
+    assert_eq!(out["reviewer_independence"], "cross_model");
+    // Every model was used to write: a fresh session.
+    let out = review_by(
+        &hub,
+        "wf-all-models",
+        &[
+            ("claude-1", "opus"),
+            ("claude-1", "sonnet"),
+            ("claude-1", "haiku"),
+        ],
+    );
+    assert_eq!(out["reviewer_independence"], "fresh_session", "{out}");
+    assert!(out["native_thread_id"].is_string());
+}
+
+#[test]
+fn another_model_the_rules_deny_is_never_tried_and_the_review_runs_fresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        Some(json!({"allow": [], "deny": ["claude/haiku", "anthropic/haiku"]})),
+    );
+    let out = review(&hub, "wf-denied", "claude-1", "opus");
+    assert_eq!(out["selected"]["model"], "opus", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+    let models: Vec<String> = factory
+        .account("claude-1")
+        .requests()
+        .iter()
+        .map(|r| r.model.clone())
+        .collect();
+    assert!(!models.iter().any(|m| m == "haiku"), "{models:?}");
+}
+
+#[test]
+fn another_model_that_cannot_review_gives_way_to_a_fresh_session() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    reviewer_ranking(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        None,
+    );
+    factory
+        .account("claude-1")
+        .fail_next_turn(ProviderError::unsupported(
+            "this model cannot take the review",
+        ));
+    let out = review(&hub, "wf-unsupported", "claude-1", "opus");
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(out["selected"]["model"], "opus", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+    let requests = factory.account("claude-1").requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].model, "haiku", "another model was tried first");
+    assert!(requests[1].native_thread_id.is_none(), "fresh session");
+}
+
+#[test]
+fn a_reviewer_turn_never_resumes_an_authors_session_even_unnamed() {
+    // Tamma AI and other callers may not say who wrote the work: a reviewer turn on the same
+    // run still starts a fresh session with none of the author's conversation.
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let only = json!([{"instance_id": "claude-1", "model": "opus"}]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "architect", "entries": only}, {"role": "reviewer", "entries": only}
+    ]})))
+    .unwrap();
+    let wf = "wf-tamma-ai";
+    let authored = turn(&hub, wf, "planner");
+    let author_session = authored["native_thread_id"].as_str().unwrap().to_owned();
+    let out = hub
+        .run_turn(spec(json!({
+            "workflow_id": wf, "run_id": wf, "role": "reviewer", "task": "review",
+            "input": "review it"
+        })))
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert!(request.native_thread_id.is_none(), "fresh session");
+    assert!(
+        request.handoff.is_none(),
+        "no handoff of the author's turns"
+    );
+    assert_ne!(out["native_thread_id"], json!(author_session));
+    // The planner's next turn still resumes its own session.
+    turn(&hub, wf, "planner");
+    let request = factory.account("claude-1").requests().pop().unwrap();
+    assert_eq!(
+        request.native_thread_id.as_deref(),
+        Some(author_session.as_str())
+    );
+}
+
+#[test]
+fn switching_back_after_recovery_keeps_avoiding_the_authors_model() {
+    use tamma_providers::usage::{Provenance, UsageSnapshot, UsageWindow};
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, events) = open(dir.path());
+    // The author wrote with claude-1 on haiku; claude-1's default model is opus.
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    // A pay-per-use account of the same provider, so the run may move back off it.
+    factory
+        .account("claude-2")
+        .set_models(Ok(vec!["haiku".to_owned()]));
+    hub.register(spec(json!({
+        "instance_id": "claude-2", "driver": "claude", "account": "claude-2",
+        "account_home": "isolated", "billing": "api", "models": ["haiku"]
+    })))
+    .unwrap();
+    hub.update(spec(
+        json!({"instance_id": "claude-1", "default_model": "opus"}),
+    ))
+    .unwrap();
+    let entries = json!([{"instance_id": "claude-2", "model": "haiku"}, {"instance_id": "claude-1", "model": "opus"}]);
+    for (id, role) in [
+        ("desktop-reviewer", "reviewer"),
+        ("desktop-security", "security"),
+    ] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": id, "scope": {"role": role}, "entries": entries,
+            "policy": {"auto_return_on_recovery": true}
+        }})))
+        .unwrap();
+    }
+    let now = || {
+        i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+    };
+    // Another model (claude-1 on opus) reviews first; it runs out, so claude-2 (the author's
+    // model, in a fresh session) takes over.
+    factory
+        .account("claude-1")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(now() + 86_400_000),
+        ));
+    let wf = "wf-recover";
+    let out = review_by(&hub, wf, &[("claude-1", "haiku")]);
+    assert_eq!(out["selected"]["instance_id"], "claude-2", "{out}");
+    assert_eq!(out["reviewer_independence"], "fresh_session");
+
+    // claude-1 recovers while the run is idle: the run switches back to it on opus, which
+    // the author never used. (Forgetting the author's model would treat opus — the account
+    // default — as the author's and keep the review on haiku.)
+    events.lock().unwrap().clear();
+    factory.account("claude-1").set_probe(Ok(UsageSnapshot {
+        checked_at_ms: now(),
+        full: true,
+        windows: vec![UsageWindow {
+            id: "weekly".into(),
+            kind: WindowKind::Weekly,
+            label: "weekly".into(),
+            used_percent: 5.0,
+            resets_at_ms: Some(now() + 86_400_000),
+            window_duration_mins: Some(10_080),
+            model_scope: None,
+            provenance: Provenance::UpstreamProbe,
+        }],
+        reset_credits: Vec::new(),
+        zero_spend_cap: None,
+        source: Provenance::UpstreamProbe,
+        runtime: None,
+        renewal: None,
+    }));
+    assert_eq!(hub.probe("claude-1").unwrap()["recovered"], true);
+    let back = of_type(&events, "PROVIDER.SWITCHBACK.COMPLETED");
+    let back = back
+        .iter()
+        .find(|e| e["workflowId"] == wf)
+        .unwrap_or_else(|| panic!("no switch-back: {events:?}"));
+    assert_eq!(back["to"], "claude-1", "{back}");
+    assert_eq!(back["model"], "opus", "{back}");
+}
+
+#[test]
+fn saving_a_threshold_leaves_every_ranking_untouched() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "haiku"]);
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    let developer = json!([{"instance_id": "codex-1", "model": "gpt-5"}, {"instance_id": "claude-1", "model": "opus"}]);
+    let reviewer = json!([{"instance_id": "claude-1", "model": "haiku"}]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "developer", "entries": developer},
+        {"role": "reviewer", "entries": reviewer, "rules": {"allow": ["claude"], "deny": []}}
+    ]})))
+    .unwrap();
+    let before = hub.roles(spec(json!({})));
+
+    hub.set_switching(spec(json!({
+        "mode": "auto_any_in_chain", "preemptive_threshold_pct": 70.0, "auto_return_on_recovery": false
+    })))
+    .unwrap();
+    let after = hub.roles(spec(json!({})));
+    for role in ["developer", "reviewer"] {
+        let find = |v: &Value| {
+            v["roles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["id"] == role)
+                .unwrap()
+                .clone()
+        };
+        let (b, a) = (find(&before), find(&after));
+        assert_eq!(
+            a["entries"], b["entries"],
+            "{role}: the ranking never changes"
+        );
+        assert_eq!(a["rules"], b["rules"], "{role}: the rules never change");
+        assert_eq!(
+            a["older_orders"],
+            json!([]),
+            "{role}: every step keeps one ranking"
+        );
+    }
+    // Every step of every ranked role got the new policy.
+    for routing in [
+        "implementer",
+        "debugger",
+        "repairer",
+        "devops",
+        "reviewer",
+        "security",
+    ] {
+        let chain = hub.effective_chain(spec(json!({"role": routing})));
+        assert_eq!(
+            chain["chain"]["policy"]["preemptive_threshold_pct"], 70.0,
+            "{routing}"
+        );
+        assert_eq!(
+            chain["chain"]["policy"]["mode"], "auto_any_in_chain",
+            "{routing}"
+        );
+        assert_eq!(
+            chain["chain"]["policy"]["auto_return_on_recovery"], false,
+            "{routing}"
+        );
+    }
+
+    // Rules change on their own: the ranking stays, every step of the role gets them.
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "reviewer", "entries": reviewer, "rules": {"allow": [], "deny": ["codex"]}}
+    ]})))
+    .unwrap();
+    for routing in ["reviewer", "security"] {
+        let chain = hub.effective_chain(spec(json!({"role": routing})));
+        assert_eq!(
+            chain["chain"]["policy"]["role_models"]["deny"],
+            json!(["codex"]),
+            "{routing}"
+        );
+        assert_eq!(
+            chain["chain"]["policy"]["preemptive_threshold_pct"], 70.0,
+            "{routing}"
+        );
+        assert_eq!(chain["chain"]["entries"][0]["model"], "haiku", "{routing}");
+        assert_eq!(
+            chain["chain"]["entries"].as_array().unwrap().len(),
+            1,
+            "{routing}"
+        );
+    }
+    // Empty rules clear them.
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "reviewer", "entries": reviewer, "rules": {"allow": [], "deny": []}}
+    ]})))
+    .unwrap();
+    let chain = hub.effective_chain(spec(json!({"role": "security"})));
+    assert!(chain["chain"]["policy"]["role_models"].is_null());
+    // A bad threshold is refused.
+    assert!(hub
+        .set_switching(spec(json!({
+            "mode": "auto_within_tier", "preemptive_threshold_pct": 0.0, "auto_return_on_recovery": true
+        })))
+        .is_err());
+}
+
+/// "When one runs out" is saved even before anything is ranked, and every ranking saved later
+/// starts with it (it used to be dropped until a role was ranked). Rankings never carry it.
+#[test]
+fn switching_saved_before_any_ranking_applies_to_later_rankings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    let saved = hub
+        .set_switching(spec(json!({
+            "mode": "auto_within_tier", "preemptive_threshold_pct": 70.0, "auto_return_on_recovery": false
+        })))
+        .unwrap();
+    assert_eq!(saved["policy"]["preemptive_threshold_pct"], 70.0, "{saved}");
+    // Nothing is ranked yet, yet the setting is kept (shown for unranked work too).
+    let unranked = hub.effective_chain(spec(json!({"role": "implementer"})));
+    assert_eq!(unranked["automatic"], true);
+    assert_eq!(
+        unranked["chain"]["policy"]["preemptive_threshold_pct"], 70.0,
+        "{unranked}"
+    );
+
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "developer", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
+    ]})))
+    .unwrap();
+    for routing in ["implementer", "debugger", "repairer", "devops"] {
+        let chain = hub.effective_chain(spec(json!({"role": routing})));
+        assert_eq!(chain["automatic"], false, "{routing}");
+        assert_eq!(
+            chain["chain"]["policy"]["preemptive_threshold_pct"], 70.0,
+            "{routing}"
+        );
+        assert_eq!(
+            chain["chain"]["policy"]["auto_return_on_recovery"], false,
+            "{routing}"
+        );
+    }
+    // Switching rides only on its own method.
+    let mixed: Result<tamma_providers::hub::RolesSetSpec, _> = serde_json::from_value(json!({
+        "roles": [], "switching": {"preemptive_threshold_pct": 70.0}
+    }));
+    assert!(mixed.is_err());
+}
+
+fn needs_ranking_roles(e: tamma_providers::HubError) -> Value {
+    let data = e.data.expect("refusal data");
+    assert_eq!(data["code"], "ROLES.NEEDS_RANKING", "{data}");
+    data["roles"].clone()
+}
+
+/// "Ranked" means one thing everywhere: a chain saved for the kind of work itself. A chain
+/// without a role (global or a project's) still routes nothing on the person's behalf: the
+/// Roles view, the start check and the turn all ask.
+#[test]
+fn a_chain_without_a_role_is_never_a_ranking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    for (id, scope) in [("global", json!({})), ("shop", json!({"project": "shop"}))] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": id, "scope": scope, "entries": [{"instance_id": "claude-1", "model": "opus"}]
+        }})))
+        .unwrap();
+    }
+    let view = hub.roles(spec(json!({"project_id": "shop"})));
+    assert_eq!(view["needs_ranking"], true, "{view}");
+    let missing = hub.missing_rankings(Some("shop"), None);
+    assert_eq!(missing.len(), tamma_providers::roles::WORK_ROLES.len());
+    assert!(hub.require_rankings(Some("shop"), None).is_err());
+    let err = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf", "project_id": "shop", "role": "implementer", "task": "t", "input": "go"
+        })))
+        .unwrap_err();
+    assert_eq!(needs_ranking_roles(err), json!(["developer"]));
+    // A role name of the same kind of work is ranked with it.
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "developer", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
+    ]})))
+    .unwrap();
+    assert!(hub
+        .missing_rankings(Some("shop"), Some(&["developer"]))
+        .is_empty());
+    assert_eq!(turn(&hub, "wf-coder", "coder")["status"], "completed");
+}
+
+/// An account that bills per use is never picked unasked either: the turn asks for a ranking
+/// (it used to say no provider was ready), exactly like a subscription account.
+#[test]
+fn an_unranked_pay_per_use_account_asks_for_a_ranking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    factory
+        .account("api-1")
+        .set_models(Ok(vec!["opus".to_owned()]));
+    hub.register(spec(json!({
+        "instance_id": "api-1", "driver": "claude", "account": "api-1",
+        "account_home": "isolated", "billing": "api", "models": ["opus"]
+    })))
+    .unwrap();
+    let err = hub
+        .run_turn(spec(
+            json!({"workflow_id": "wf", "role": "implementer", "task": "t", "input": "go"}),
+        ))
+        .unwrap_err();
+    assert_eq!(needs_ranking_roles(err), json!(["developer"]));
+    // With no account at all, nothing is ready (and work that spends money says so up front).
+    let empty = tempfile::tempdir().unwrap();
+    let (_, bare, _) = open(empty.path());
+    let err = bare
+        .run_turn(spec(
+            json!({"workflow_id": "wf", "role": "implementer", "task": "t", "input": "go"}),
+        ))
+        .unwrap_err();
+    assert_eq!(
+        err.data.unwrap()["reason"],
+        "provider_turn.no_ready_provider"
+    );
+    let err = bare.require_ready(Some("shop"), None).unwrap_err();
+    assert_eq!(
+        err.data.unwrap()["reason"],
+        "provider_turn.no_ready_provider"
+    );
+    assert!(
+        bare.require_rankings(Some("shop"), None).is_ok(),
+        "chat explains it itself"
+    );
+}
+
+/// A person's pick (`provider.routing.select`) is one of the role's ranked entries and does
+/// the next turn only; an unranked role is refused even with an explicit target.
+#[test]
+fn a_picked_account_does_one_turn_then_the_ranking_decides() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "claude-1", "claude", &["opus"]);
+    add(&factory, &hub, "codex-1", "codex", &["gpt-5"]);
+    let err = hub
+        .select(spec(json!({
+            "workflow_id": "wf", "role": "implementer", "target_instance_id": "codex-1", "target_model": "gpt-5"
+        })))
+        .unwrap_err();
+    assert_eq!(needs_ranking_roles(err), json!(["developer"]));
+
+    hub.set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+        {"instance_id": "claude-1", "model": "opus"}, {"instance_id": "codex-1", "model": "gpt-5"}
+    ]}]})))
+    .unwrap();
+    assert_eq!(
+        turn(&hub, "wf", "implementer")["selected"]["instance_id"],
+        "claude-1"
+    );
+    let picked = hub
+        .select(spec(json!({
+            "workflow_id": "wf", "role": "implementer", "target_instance_id": "codex-1", "target_model": "gpt-5"
+        })))
+        .unwrap();
+    assert_eq!(picked["switch"]["reason"], "manual", "{picked}");
+    assert_eq!(
+        turn(&hub, "wf", "implementer")["selected"]["instance_id"],
+        "codex-1"
+    );
+    assert_eq!(
+        turn(&hub, "wf", "implementer")["selected"]["instance_id"],
+        "claude-1",
+        "the pick is never pinned"
+    );
+    // An account outside the ranking cannot be picked.
+    add(&factory, &hub, "gemini-1", "gemini", &["pro"]);
+    assert!(hub
+        .select(spec(
+            json!({"workflow_id": "wf", "role": "implementer", "target_instance_id": "gemini-1"})
+        ))
+        .is_err());
+}
+
+/// A chain without a role never outranks a role's ranking, even scoped to the project: the
+/// Roles view, turns, `chain.get` and a pick all see the same ranking.
+#[test]
+fn a_chain_without_a_role_never_outranks_a_ranking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "acct-a", "claude", &["opus"]);
+    add(&factory, &hub, "acct-b", "codex", &["gpt"]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "chat", "entries": [{"instance_id": "acct-a", "model": "opus"}]}
+    ]})))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "shop-everything", "scope": {"project": "shop"},
+        "entries": [{"instance_id": "acct-b", "model": "gpt"}]
+    }})))
+    .unwrap();
+    let view = hub.roles(spec(json!({"project_id": "shop"})));
+    assert_eq!(
+        view["roles"][0]["entries"][0]["instance_id"], "acct-a",
+        "{view}"
+    );
+    let route = json!({"project_id": "shop", "role": "orchestrator"});
+    let effective = hub.effective_chain(spec(route.clone()));
+    assert_eq!(
+        effective["chain"]["entries"][0]["instance_id"], "acct-a",
+        "{effective}"
+    );
+    assert_eq!(effective["automatic"], false);
+    let ran = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-shop", "project_id": "shop", "role": "orchestrator", "task": "t", "input": "hi"
+        })))
+        .unwrap();
+    assert_eq!(ran["selected"]["instance_id"], "acct-a", "{ran}");
+    // A pick can name only the ranking's accounts.
+    let mut pick = route.clone();
+    pick["workflow_id"] = json!("wf-pick");
+    pick["target_instance_id"] = json!("acct-b");
+    assert!(hub.select(spec(pick.clone())).is_err());
+    pick["target_instance_id"] = json!("acct-a");
+    hub.select(spec(pick)).unwrap();
+}

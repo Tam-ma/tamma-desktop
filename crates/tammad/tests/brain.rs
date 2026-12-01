@@ -53,6 +53,21 @@ async fn daemon_with_providers(home: &Home, factory: &Arc<ScriptedFactory>) -> R
     tammad::start(cfg).await.unwrap()
 }
 
+/// One signed-in-looking account ranked for every kind of work (Tamma AI runs need rankings).
+async fn rank_an_account(c: &mut Client) {
+    register_an_account(c).await;
+    common::rank_every_role(c, &[("ranked", "")]).await;
+}
+
+async fn register_an_account(c: &mut Client) {
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": "ranked", "driver": "claude", "account_home": "isolated", "account": "ranked", "models": ["claude-opus-5-5"]}),
+    )
+    .await
+    .unwrap();
+}
+
 /// Every file under `dir` (recursively) that contains `needle`.
 fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<String> {
     let mut hits = Vec::new();
@@ -239,6 +254,39 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert_eq!(reg["device_id"], st["device_id"]);
     assert_eq!(reg["key_thumbprint"], st["key_thumbprint"]);
 
+    // No account at all: nothing could do the run's steps, so it refuses before contacting
+    // Tamma AI (a paid run never starts on nothing).
+    let before = mock.request_count();
+    let e = c
+        .call("brain.run.start", start_params(true))
+        .await
+        .unwrap_err();
+    let ClientError::Rpc(rpc) = &e else {
+        panic!("{e:?}")
+    };
+    assert_eq!(
+        rpc.data.as_ref().unwrap()["reason"],
+        "provider_turn.no_ready_provider",
+        "{rpc:?}"
+    );
+    assert!(
+        rpc.message.contains("Settings → Providers"),
+        "{}",
+        rpc.message
+    );
+    assert_eq!(mock.request_count(), before, "nothing reached Tamma AI");
+
+    // An account exists but nobody ranked it yet: the run refuses before contacting Tamma AI
+    // and names what is missing.
+    register_an_account(&mut c).await;
+    let e = c
+        .call("brain.run.start", start_params(true))
+        .await
+        .unwrap_err();
+    assert_eq!(code_of(&e), "ROLES.NEEDS_RANKING");
+    assert_eq!(mock.request_count(), before, "nothing reached Tamma AI");
+    common::rank_every_role(&mut c, &[("ranked", "")]).await;
+
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_eq!(run["status"], "completed", "{run}");
     assert!(run["completion_check"].is_null(), "{run}");
@@ -348,6 +396,11 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         .await
         .unwrap();
     }
+    common::rank_every_role(
+        &mut c,
+        &[("lax", "claude-opus-5-5"), ("strict", "claude-opus-5-5")],
+    )
+    .await;
     c.call(
         "provider.routing.chain.set",
         json!({"chain": {"id": "brain-planner", "scope": {"role": "planner"},
@@ -424,7 +477,9 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         receipt["documents"][0]["sha256"],
         tamma_brain_client::device::sha256_hex(MARKER.as_bytes())
     );
-    assert!(mock.orc_calls() > 0);
+    // The step names a role and routes through that role's ranking here; the service is
+    // never offered accounts to choose from.
+    assert_eq!(mock.orc_calls(), 0);
     for body in mock.request_bodies() {
         assert!(!body.to_string().contains(MARKER));
     }
@@ -589,6 +644,7 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     responses.push(st);
 
     // Silent refresh before expiry, then after the Brain rejects an expired seat.
+    rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_eq!(run["status"], "completed", "{run}");
@@ -991,6 +1047,7 @@ async fn provider_turn_without_project_folder_refuses_before_running_provider() 
     )
     .await
     .unwrap();
+    common::rank_every_role(&mut c, &[("claude-ok", "")]).await;
     c.call(
         "brain.configure",
         json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
@@ -1073,7 +1130,7 @@ async fn provider_turn_without_project_folder_refuses_before_running_provider() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn non_enforcing_default_chain_surfaces_restrictions_unenforced() {
+async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
     let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
     let fixture = ["h.", claims.as_str(), ".s"].concat();
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
@@ -1108,13 +1165,14 @@ async fn non_enforcing_default_chain_surfaces_restrictions_unenforced() {
     let d = tammad::start(cfg).await.unwrap();
     let mut c = client(&d).await;
 
-    // Register only a non-enforcing Codex account with NO custom routing chain (default chain).
+    // Register only a non-enforcing Codex account, ranked for every kind of work.
     c.call(
         "provider.account.register",
         json!({"instance_id": "codex-only", "driver": "codex", "account_home": "isolated", "account": "codex-only", "models": ["gpt-5"]}),
     )
     .await
     .unwrap();
+    common::rank_every_role(&mut c, &[("codex-only", "")]).await;
     c.call(
         "brain.configure",
         json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
@@ -1150,5 +1208,132 @@ async fn non_enforcing_default_chain_surfaces_restrictions_unenforced() {
         "provider_turn.restrictions_unenforced"
     );
     assert_eq!(factory.account("codex-only").counters().turns, 0);
+    d.shutdown().await;
+}
+
+/// The roles a Tamma AI run's steps run as on this computer are exactly the Brain protocol's.
+#[test]
+fn tamma_ai_routing_roles_are_the_brain_protocols_roles() {
+    use tamma_brain_client::protocol::Role;
+    // Exhaustive: a new protocol role does not compile here until it is listed.
+    let listed = |r: Role| match r {
+        Role::Planner
+        | Role::Implementer
+        | Role::Tester
+        | Role::Repairer
+        | Role::Reviewer
+        | Role::Orchestrator => r.as_str(),
+    };
+    let protocol = [
+        Role::Planner,
+        Role::Implementer,
+        Role::Tester,
+        Role::Repairer,
+        Role::Reviewer,
+        Role::Orchestrator,
+    ]
+    .map(listed);
+    assert_eq!(
+        protocol.as_slice(),
+        tamma_providers::roles::TAMMA_AI_ROUTING_ROLES
+    );
+}
+
+/// With only Chat ranked, neither a `tamma-ai.*` workflow nor `brain.run.start` reaches Tamma
+/// AI: both need the roles its steps run as, and name the missing ones. Once those are ranked
+/// (and nothing else), both start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tamma_ai_work_needs_the_roles_its_steps_run_as() {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let factory = ScriptedFactory::new();
+    let d = daemon_with_providers(&home, &factory).await;
+    let mut c = client(&d).await;
+    register_an_account(&mut c).await;
+    let rank = |roles: &[&str]| {
+        let roles: Vec<Value> = roles
+            .iter()
+            .map(|r| json!({"role": r, "entries": [{"instance_id": "ranked", "model": ""}]}))
+            .collect();
+        json!({"roles": roles})
+    };
+    c.call("provider.roles.set", rank(&["chat"])).await.unwrap();
+    let repo = init_git_repo(&home.dir.path().join("shop"));
+    c.call(
+        "thread.create",
+        json!({"project_id": "shop", "repo_path": repo, "title": "shop", "command_id": "bind-shop"}),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "brain.configure",
+        json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
+    )
+    .await
+    .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": fixture, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    let before = mock.request_count();
+    let start = json!({
+        "definition_id": "tamma-ai.issue-to-pr",
+        "project_id": "shop",
+        "brief": "Fix the retry bug",
+        "wait": false,
+    });
+
+    let missing = |e: &ClientError| {
+        let ClientError::Rpc(rpc) = e else {
+            panic!("{e:?}")
+        };
+        let data = rpc.data.clone().unwrap();
+        assert_eq!(data["code"], "ROLES.NEEDS_RANKING", "{rpc:?}");
+        let mut roles: Vec<String> = data["roles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r.as_str().unwrap().to_owned())
+            .collect();
+        roles.sort();
+        roles
+    };
+    let e = c.call("workflow.start", start.clone()).await.unwrap_err();
+    assert_eq!(
+        missing(&e),
+        ["architect", "developer", "reviewer", "tester"]
+    );
+    let e = c
+        .call("brain.run.start", start_params(false))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        missing(&e),
+        ["architect", "developer", "reviewer", "tester"]
+    );
+    assert_eq!(mock.request_count(), before, "nothing reached Tamma AI");
+    assert_eq!(factory.account("ranked").counters().turns, 0);
+
+    // The roles its steps run as, and nothing else (writer, UX designer and lead stay
+    // unranked): both start.
+    c.call(
+        "provider.roles.set",
+        rank(&["chat", "developer", "tester", "architect", "reviewer"]),
+    )
+    .await
+    .unwrap();
+    let started = c.call("workflow.start", start).await.unwrap();
+    assert!(started["workflow_id"].is_string(), "{started}");
+    c.call("brain.run.start", start_params(false))
+        .await
+        .unwrap();
     d.shutdown().await;
 }

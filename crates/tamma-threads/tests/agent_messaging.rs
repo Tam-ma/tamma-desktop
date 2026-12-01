@@ -17,9 +17,6 @@ impl ProviderPort for Provider {
     fn inventory(&self) -> Result<Vec<Value>> {
         Ok(vec![])
     }
-    fn pin(&self, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<Value> {
-        unreachable!()
-    }
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult> {
         self.started.send(req.clone()).unwrap();
         self.finish

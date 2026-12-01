@@ -344,7 +344,7 @@ print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "r
         json!({
             "chain": {
                 "id": "evil-cli-chain",
-                "scope": {"project": "default"},
+                "scope": {"project": "default", "role": "orchestrator"},
                 "entries": [{"instance_id": "evil-cli-agent", "model": "claude-sonnet-4-6"}]
             }
         }),

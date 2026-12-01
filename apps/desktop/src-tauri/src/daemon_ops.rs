@@ -68,14 +68,6 @@ const MAX_TURN_INPUT: usize = 64 * 1024;
 const MAX_STEER: usize = 16 * 1024;
 
 /// The complete set of operations the desktop may run against tammad.
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct SettingsOrder {
-    role: String,
-    #[serde(default)]
-    role_models: Option<SettingsRoleModels>,
-    entries: Vec<SettingsEntry>,
-}
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct SettingsRoleModels {
@@ -160,6 +152,29 @@ fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, Comm
         })
         .transpose()
 }
+
+/// One kind of work's ranking (Settings → Providers → Roles).
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRanking {
+    pub role: String,
+    pub entries: Vec<SettingsEntry>,
+    /// The role's allow / deny rules; omitted keeps the rules already saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rules: Option<SettingsRoleModels>,
+}
+
+/// The kinds of work the Roles page ranks (mirrors `tamma_providers::roles::WORK_ROLES`).
+const WORK_ROLES: &[&str] = &[
+    "chat",
+    "developer",
+    "tester",
+    "architect",
+    "reviewer",
+    "writer",
+    "ux_designer",
+    "lead",
+];
 
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -563,6 +578,27 @@ pub enum DaemonOp {
         #[serde(default)]
         expected_revision: Option<u64>,
     },
+    /// Each kind of work (role) with its ranked accounts and models, and the suggested order
+    /// for roles without one.
+    RolesGet {
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// Saves one or more roles' rankings.
+    RolesSet {
+        roles: Vec<RoleRanking>,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    /// "When one runs out": switching settings only. Never sends rankings, so Roles stays the
+    /// only place that orders accounts and models.
+    RoutingSwitchingSet {
+        threshold: u8,
+        within_tier: bool,
+        switch_back: bool,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
     /// Drops a project's own Tamma chat model so it follows the global order again.
     ProjectTammaModelClear {
         project_id: String,
@@ -571,13 +607,6 @@ pub enum DaemonOp {
     TammaStatus {
         #[serde(default)]
         project_id: Option<String>,
-    },
-    RoutingOrderSet {
-        orders: Vec<SettingsOrder>,
-        threshold: u8,
-        within_tier: bool,
-        switch_back: bool,
-        expected_revision: u64,
     },
     RoutingSimulate {
         #[serde(default)]
@@ -616,8 +645,6 @@ pub enum DaemonOp {
         parent_thread_id: String,
         role: String,
         task: String,
-        #[serde(default)]
-        target_instance_id: Option<String>,
     },
     ThreadCancel {
         thread_id: String,
@@ -2185,6 +2212,65 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "expected_revision", *expected_revision);
             "provider.routing.chain.set"
         }
+        DaemonOp::RolesGet { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "provider.roles.get"
+        }
+        DaemonOp::RolesSet {
+            roles,
+            expected_revision,
+        } => {
+            if roles.is_empty() || roles.len() > WORK_ROLES.len() {
+                return Err(bad("choose a ranking for 1-8 roles"));
+            }
+            for ranking in roles {
+                if !WORK_ROLES.contains(&ranking.role.as_str()) {
+                    return Err(bad("unknown role"));
+                }
+                if ranking.entries.is_empty() || ranking.entries.len() > 64 {
+                    return Err(bad("choose 1–64 models per role"));
+                }
+                for entry in &ranking.entries {
+                    id("instance_id", &entry.instance_id)?;
+                }
+                if let Some(rules) = &ranking.rules {
+                    if rules.allow.len() + rules.deny.len() > 64
+                        || rules
+                            .allow
+                            .iter()
+                            .chain(&rules.deny)
+                            .any(|r| r.trim().is_empty() || r.len() > 200)
+                    {
+                        return Err(bad("invalid allow / deny rules"));
+                    }
+                }
+            }
+            m.insert("roles".into(), json!(roles));
+            put(&mut m, "expected_revision", *expected_revision);
+            "provider.roles.set"
+        }
+        DaemonOp::RoutingSwitchingSet {
+            threshold,
+            within_tier,
+            switch_back,
+            expected_revision,
+        } => {
+            if !(50..=100).contains(threshold) {
+                return Err(bad("invalid threshold"));
+            }
+            m.insert(
+                "mode".into(),
+                json!(if *within_tier {
+                    "auto_within_tier"
+                } else {
+                    "auto_any_in_chain"
+                }),
+            );
+            m.insert("preemptive_threshold_pct".into(), json!(threshold));
+            m.insert("auto_return_on_recovery".into(), json!(switch_back));
+            put(&mut m, "expected_revision", *expected_revision);
+            "provider.routing.switching.set"
+        }
         DaemonOp::ProjectTammaModelClear { project_id } => {
             let project = id("project_id", project_id)?;
             m.insert("chain_id".into(), json!(project_tamma_chain(&project)?));
@@ -2193,34 +2279,6 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::TammaStatus { project_id } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "orc.status"
-        }
-        DaemonOp::RoutingOrderSet {
-            orders,
-            threshold,
-            within_tier,
-            switch_back,
-            expected_revision,
-        } => {
-            if orders.is_empty() || orders.len() > 32 || !(50..=100).contains(threshold) {
-                return Err(bad("invalid fallback order or threshold"));
-            }
-            let mut chains = Vec::new();
-            for order in orders {
-                let role = id("role", &order.role)?;
-                if order.entries.is_empty() || order.entries.len() > 64 {
-                    return Err(bad("choose 1–64 models per role"));
-                }
-                let mut chain = json!({"id": format!("desktop-{role}"), "scope": {"role":role}, "entries":order.entries,
-                    "policy":{"mode":if *within_tier {"auto_within_tier"} else {"auto_any_in_chain"}, "auto_return_on_recovery":switch_back, "preemptive_threshold_pct":threshold}});
-                if let Some(policy) = &order.role_models {
-                    chain["policy"]["role_models"] = json!(policy);
-                }
-                chains.push(chain);
-            }
-            m.insert("chain".into(), chains.remove(0));
-            m.insert("additional_chains".into(), json!(chains));
-            m.insert("expected_revision".into(), json!(expected_revision));
-            "provider.routing.chain.set"
         }
         DaemonOp::RoutingSimulate {
             role,
@@ -2259,7 +2317,6 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             parent_thread_id,
             role,
             task,
-            target_instance_id,
         } => {
             m.insert(
                 "parent_thread_id".into(),
@@ -2273,11 +2330,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 json!(id("parent_thread_id", parent_thread_id)?),
             );
             m.insert("command_id".into(), json!(new_command_id()));
-            put(
-                &mut m,
-                "target_instance_id",
-                opt_id("target_instance_id", target_instance_id)?,
-            );
+            // A fork names a role; the role's ranking picks the account.
             "thread.delegate"
         }
         DaemonOp::ThreadCancel { thread_id, reason } => {
@@ -3078,8 +3131,10 @@ where
     Ok((method, params))
 }
 
-/// Daemon error families surfaced to the UI for account, connector, governance and pairing guidance.
-const SURFACED_CODE_FAMILIES: [&str; 10] = [
+/// Daemon error families surfaced to the UI for account, connector, governance, pairing and
+/// role-ranking guidance.
+const SURFACED_CODE_FAMILIES: [&str; 11] = [
+    "ROLES.",
     "ENTITLEMENT.",
     "WORKFLOW.",
     "CELL.",
@@ -3112,7 +3167,9 @@ fn client_error(e: ClientError) -> CommandError {
     let code = surfaced_code(&e).unwrap_or_else(|| e.code().to_owned());
     let message = match &e {
         ClientError::Rpc(rpc)
-            if code == "PROJECT.GIT_IDENTITY_MISSING" || code.starts_with("CONNECTOR.") =>
+            if code == "PROJECT.GIT_IDENTITY_MISSING"
+                || code.starts_with("CONNECTOR.")
+                || code.starts_with("ROLES.") =>
         {
             rpc.message.clone()
         }
@@ -3279,8 +3336,8 @@ mod tests {
                 "provider.routing.chain.get",
             ),
             (
-                json!({"op":"routing_order_set","threshold":90,"within_tier":true,"switch_back":true,"expected_revision":0,"orders":[{"role":"implementer","entries":[{"instance_id":"a","model":"model"}]}]}),
-                "provider.routing.chain.set",
+                json!({"op":"routing_switching_set","threshold":90,"within_tier":true,"switch_back":true,"expected_revision":0}),
+                "provider.routing.switching.set",
             ),
             (
                 json!({"op":"orc_chat","project_id":"p","text":"hi"}),
@@ -3321,6 +3378,11 @@ mod tests {
             (
                 json!({"op":"project_tamma_model_clear","project_id":"p"}),
                 "provider.routing.chain.remove",
+            ),
+            (json!({"op":"roles_get"}), "provider.roles.get"),
+            (
+                json!({"op":"roles_set","roles":[{"role":"developer","entries":[{"instance_id":"a","model":"m"}]}],"expected_revision":3}),
+                "provider.roles.set",
             ),
             (json!({"op":"tamma_status"}), "orc.status"),
             (json!({"op":"tamma_status","project_id":"p"}), "orc.status"),
@@ -4466,41 +4528,70 @@ mod tests {
     }
 
     #[test]
-    fn routing_order_set_accepts_all_workflow_role_orders() {
-        let roles = [
-            "researcher",
-            "analyst",
-            "planner",
-            "tester",
-            "implementer",
-            "reviewer",
-            "debugger",
-            "orchestrator",
-            "tech-writer",
-            "architect",
-            "triager",
-        ];
-        let orders: Vec<Value> = roles
-            .iter()
-            .map(|r| json!({"role": r, "role_models":{"allow":["claude/haiku"],"deny":[]}, "entries": [{"instance_id": "claude-1", "model": "haiku"}]}))
-            .collect();
-        let parsed = op(json!({
-            "op": "routing_order_set",
-            "orders": orders,
-            "threshold": 90,
-            "within_tier": true,
-            "switch_back": true,
+    fn settings_can_no_longer_rewrite_role_rankings() {
+        // Rankings are saved only from the Roles page; the old per-task order op is gone.
+        assert!(op(json!({
+            "op": "routing_order_set", "threshold": 90, "within_tier": true, "switch_back": true,
             "expected_revision": 0,
+            "orders": [{"role": "implementer", "entries": [{"instance_id": "a", "model": "m"}]}]
         }))
+        .is_err());
+        // A threshold save names no account at all, and has its own method.
+        let (method, params) = plan(
+            &op(json!({"op": "routing_switching_set", "threshold": 90, "within_tier": false, "switch_back": true}))
+                .unwrap(),
+        )
         .unwrap();
-        let (method, params) = plan(&parsed).expect("all workflow role orders must validate");
-        assert_eq!(method, "provider.routing.chain.set");
-        assert_eq!(params["chain"]["scope"]["role"], "researcher");
+        assert_eq!(method, "provider.routing.switching.set");
         assert_eq!(
-            params["chain"]["policy"]["role_models"]["allow"],
-            json!(["claude/haiku"])
+            params,
+            json!({"mode": "auto_any_in_chain", "preemptive_threshold_pct": 90, "auto_return_on_recovery": true})
         );
-        assert_eq!(params["additional_chains"].as_array().unwrap().len(), 10);
+        // Rankings cannot ride along, and roles_set no longer carries switching.
+        assert!(op(json!({"op": "routing_switching_set", "threshold": 90, "within_tier": true, "switch_back": true, "orders": []})).is_err());
+        assert!(op(json!({"op": "roles_set", "roles": [], "switching": {"threshold": 70, "within_tier": false, "switch_back": true}})).is_err());
+        for bad in [
+            json!({"op": "routing_switching_set", "threshold": 10, "within_tier": true, "switch_back": true}),
+            json!({"op": "roles_set", "roles": []}),
+            json!({"op": "roles_set", "roles": [{"role": "reviewer", "entries": [{"instance_id": "a", "model": ""}], "rules": {"allow": [" "], "deny": []}}]}),
+        ] {
+            assert!(plan(&op(bad.clone()).unwrap()).is_err(), "{bad}");
+        }
+        // Rules travel with their role.
+        let (_, params) = plan(
+            &op(json!({"op": "roles_set", "roles": [{"role": "reviewer",
+                "entries": [{"instance_id": "a", "model": ""}], "rules": {"allow": ["claude"], "deny": []}}]}))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(params["roles"][0]["rules"]["allow"], json!(["claude"]));
+    }
+
+    #[test]
+    fn roles_set_names_roles_never_unknown_ones_and_forks_name_no_account() {
+        let set = op(json!({"op": "roles_set", "roles": [
+            {"role": "reviewer", "entries": [{"instance_id": "codex-1", "model": ""}]},
+            {"role": "chat", "entries": [{"instance_id": "claude-1", "model": "opus"}]}
+        ]}))
+        .unwrap();
+        let (method, params) = plan(&set).unwrap();
+        assert_eq!(method, "provider.roles.set");
+        assert_eq!(params["roles"][0]["role"], "reviewer");
+        assert_eq!(params["roles"][1]["entries"][0]["model"], "opus");
+        assert!(params.get("expected_revision").is_none());
+        for bad in [
+            json!({"op": "roles_set", "roles": []}),
+            json!({"op": "roles_set", "roles": [{"role": "pilot", "entries": [{"instance_id": "a", "model": ""}]}]}),
+            json!({"op": "roles_set", "roles": [{"role": "tester", "entries": []}]}),
+        ] {
+            assert!(plan(&op(bad.clone()).unwrap()).is_err(), "{bad}");
+        }
+        // A fork follows the role's ranking: an account cannot be named.
+        assert!(op(
+            json!({"op": "thread_fork", "parent_thread_id": "t", "role": "tester",
+            "task": "x", "target_instance_id": "codex-1"})
+        )
+        .is_err());
     }
 
     #[test]

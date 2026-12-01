@@ -1,0 +1,760 @@
+//! Roles: the kinds of work Tamma routes, and the ordered account + model list behind each.
+//!
+//! Workflows, delegations and Tamma AI runs name a *role* (`implementer`, `reviewer`, …),
+//! never an account. Each role resolves through its saved ranking (a [`ProviderChain`] with
+//! id `desktop-<routing role>`): the first available entry runs the turn and the hub falls
+//! back down the list when one is out of quota, unavailable or failing.
+//!
+//! The Roles settings page groups the routing roles into a short list of kinds of work
+//! ([`WORK_ROLES`]). Saving a work role writes the same ranking to each of its routing roles,
+//! keeping any switching policy and allow / deny rules already saved for them.
+//!
+//! Reviews add one rule ([`ReviewerIndependence`]): the reviewer is the first entry from a
+//! different provider than the author, else a different model from the same provider, else
+//! the same model in a fresh session that sees none of the author's conversation. A review
+//! never blocks because a second provider is missing.
+
+use serde::{Deserialize, Serialize};
+
+use crate::chains::{ChainConfig, ChainEntry, ProviderChain, RoutingRequest, SwitchPolicy};
+use crate::registry::{ProviderInstance, Registry};
+
+/// Stable code (in `data.code`) when work needs a role that has no saved ranking. Nothing is
+/// ever routed to an account the person did not put in order: the caller asks instead (the
+/// app opens Settings → Providers → Roles; the command line says where to choose).
+pub const NEEDS_RANKING: &str = "ROLES.NEEDS_RANKING";
+
+/// What a person reads when a role has no ranking yet.
+pub const NEEDS_RANKING_MESSAGE: &str = "Choose which accounts do each kind of work first: in Tamma, open Settings → Providers → Roles.";
+
+/// The [`NEEDS_RANKING`] error for these work roles (ids from [`WORK_ROLES`]).
+pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubError {
+    crate::HubError::new(tamma_core::ErrorCode::Conflict, NEEDS_RANKING_MESSAGE).with_data(
+        serde_json::json!({
+            "code": NEEDS_RANKING,
+            "reason": NEEDS_RANKING,
+            "project_id": project_id,
+            "roles": roles,
+        }),
+    )
+}
+
+/// The work role id a routing role belongs to, or the routing role itself when unknown.
+pub fn work_role_id(routing_role: Option<&str>) -> &str {
+    match routing_role {
+        Some(r) => work_role_of(r).map_or(r, |w| w.id),
+        None => "chat",
+    }
+}
+
+/// One kind of work on the Roles page and the routing roles it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WorkRole {
+    pub id: &'static str,
+    /// Routing roles (as workflows and agents name them). The first one is primary: its saved
+    /// ranking is what the page shows.
+    pub routing_roles: &'static [&'static str],
+}
+
+/// The kinds of work, Chat (the project's Tamma) first.
+pub const WORK_ROLES: &[WorkRole] = &[
+    WorkRole {
+        id: "chat",
+        routing_roles: &["orchestrator"],
+    },
+    WorkRole {
+        id: "developer",
+        routing_roles: &["implementer", "debugger", "repairer", "devops"],
+    },
+    WorkRole {
+        id: "tester",
+        routing_roles: &["tester"],
+    },
+    WorkRole {
+        id: "architect",
+        routing_roles: &["architect", "planner"],
+    },
+    WorkRole {
+        id: "reviewer",
+        routing_roles: &["reviewer", "security"],
+    },
+    WorkRole {
+        id: "writer",
+        routing_roles: &["tech-writer"],
+    },
+    WorkRole {
+        id: "ux_designer",
+        routing_roles: &["ux-designer"],
+    },
+    WorkRole {
+        id: "lead",
+        routing_roles: &["researcher", "analyst", "triager"],
+    },
+];
+
+/// The work role by its page id.
+pub fn work_role(id: &str) -> Option<&'static WorkRole> {
+    WORK_ROLES.iter().find(|r| r.id == id)
+}
+
+/// The work role a routing role belongs to (aliases such as `coder` or `orc` included).
+pub fn work_role_of(routing_role: &str) -> Option<&'static WorkRole> {
+    let role = canonical_role(routing_role);
+    WORK_ROLES
+        .iter()
+        .find(|w| w.routing_roles.contains(&role.as_str()))
+}
+
+/// The routing role a role name stands for (`orc` is `orchestrator`, `coder` is
+/// `implementer`, ...): names of the same kind of work route, and count as ranked, alike.
+pub fn canonical_role(role: &str) -> String {
+    let role = role.trim().to_ascii_lowercase();
+    match role.as_str() {
+        "orc" => "orchestrator".into(),
+        "coder" | "developer" | "senior_developer" => "implementer".into(),
+        "writer" | "tech_writer" => "tech-writer".into(),
+        "ux_designer" => "ux-designer".into(),
+        "qa" | "qa-lead" => "tester".into(),
+        r if r.starts_with("reviewer-") => "reviewer".into(),
+        _ => role,
+    }
+}
+
+/// The id of the saved ranking for one routing role (shared with the per-task settings).
+pub fn chain_id(routing_role: &str) -> String {
+    format!("desktop-{routing_role}")
+}
+
+/// The kind of work whose ranking a kind of work with none of its own starts from when roles
+/// are set up from someone's existing choices (UX design is closest to development).
+fn closest_work_role(id: &str) -> Option<&'static str> {
+    match id {
+        "ux_designer" => Some("developer"),
+        _ => None,
+    }
+}
+
+/// The routing roles a Tamma AI run's steps run as on this computer (the Brain protocol's
+/// `Role`): a `tamma-ai.*` workflow and `brain.run.start` both need every one ranked before
+/// anything reaches Tamma AI.
+pub const TAMMA_AI_ROUTING_ROLES: &[&str] = &[
+    "planner",
+    "implementer",
+    "tester",
+    "repairer",
+    "reviewer",
+    "orchestrator",
+];
+
+/// What setting up roles from someone's existing choices does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RolesSetup {
+    /// Rankings added for routing roles that had none.
+    pub added: Vec<ProviderChain>,
+    /// Projects with their own order saved without a role. Those orders are not turned into
+    /// rankings (the Roles page shows and edits only the global ones), and they route no work.
+    pub unused_project_orders: Vec<String>,
+}
+
+/// An entry copied from `from`'s ranking to `to`'s: rules that named the source role now name
+/// the target, so the copy is allowed (or refused) for the new role as it was for the old one.
+fn entry_for(entry: &ChainEntry, from: Option<&str>, to: &str) -> ChainEntry {
+    let mut entry = entry.clone();
+    if let Some(from) = from {
+        let from = canonical_role(from);
+        for list in [&mut entry.allow_roles, &mut entry.deny_roles] {
+            let mut seen = Vec::new();
+            list.retain_mut(|r| {
+                if canonical_role(r) == from {
+                    *r = to.to_owned();
+                }
+                let fresh = !seen.contains(r);
+                seen.push(r.clone());
+                fresh
+            });
+        }
+    }
+    entry
+}
+
+/// Rankings that setting up roles adds from the choices a person already saved (v0.1.12
+/// saved an order for 11 routing roles; `repairer`, `devops`, `security` and `ux-designer`
+/// came later). For each routing role with no ranking, globally and then per project, the
+/// source is, in order:
+/// 1. another routing role of the same kind of work saved for that scope (`security` takes
+///    `reviewer`'s, `repairer` takes `implementer`'s);
+/// 2. globally only, the chain without a role: before roles, it routed this kind of work;
+/// 3. the closest kind of work ([`closest_work_role`]).
+///
+/// A project's own order without a role is never expanded: it would add rankings the Roles
+/// page cannot show or remove, shadowing what the person later saves there. It is reported in
+/// [`RolesSetup::unused_project_orders`] instead.
+///
+/// Copied entries keep their rules, with the source role's name replaced by the new role's.
+/// Nothing is invented: a role with no source stays unranked and work that needs it asks.
+/// Running it again adds nothing, since every role it fills is then ranked.
+pub fn inherited_rankings(saved: &ChainConfig) -> RolesSetup {
+    // Sources and "already ranked" are read from what the person saved, never from the
+    // rankings this pass adds: a step set up a moment ago is not a sibling to copy from.
+    let cfg = saved;
+    let mut taken: std::collections::BTreeSet<String> = cfg.chains.keys().cloned().collect();
+    let mut projects: Vec<Option<String>> = vec![None];
+    let mut named: Vec<String> = cfg
+        .chains
+        .values()
+        .filter_map(|c| c.scope.project.clone())
+        .collect();
+    named.sort();
+    named.dedup();
+    projects.extend(named.into_iter().map(Some));
+    let mut setup = RolesSetup::default();
+    for project in &projects {
+        let request = |role: &str| RoutingRequest {
+            project: project.clone(),
+            role: Some(role.to_owned()),
+            ..RoutingRequest::default()
+        };
+        // A ranking saved for exactly this scope (a project's own, or the global one).
+        let saved_here = |cfg: &ChainConfig, role: &str| {
+            cfg.resolve_role_ranking(&request(role))
+                .filter(|c| c.scope.project == *project)
+                .cloned()
+        };
+        let roleless = cfg
+            .chains
+            .values()
+            .filter(|c| {
+                c.scope.role.is_none()
+                    && c.scope.project == *project
+                    && c.scope.task_type.is_none()
+                    && c.scope.phase.is_none()
+            })
+            .min_by(|a, b| a.id.cmp(&b.id))
+            .cloned();
+        let roleless = match project {
+            None => roleless,
+            Some(p) => {
+                if roleless.is_some() {
+                    setup.unused_project_orders.push(p.clone());
+                }
+                None
+            }
+        };
+        for work in WORK_ROLES {
+            for routing in work.routing_roles {
+                if cfg.is_ranked(&request(routing)) {
+                    continue;
+                }
+                let sibling = |cfg: &ChainConfig, w: &WorkRole| {
+                    w.routing_roles.iter().find_map(|r| saved_here(cfg, r))
+                };
+                let source = sibling(cfg, work).or_else(|| roleless.clone()).or_else(|| {
+                    closest_work_role(work.id)
+                        .and_then(work_role)
+                        .and_then(|w| sibling(cfg, w))
+                });
+                let Some(source) = source else {
+                    continue;
+                };
+                let base = chain_id(routing);
+                let mut id = match project {
+                    Some(p) => format!("{base}@{p}"),
+                    None => base,
+                };
+                while taken.contains(&id) {
+                    id.push_str("-set-up");
+                }
+                let from = source.scope.role.as_deref();
+                let chain = ProviderChain {
+                    id: id.clone(),
+                    scope: crate::chains::ChainScope {
+                        project: project.clone(),
+                        role: Some((*routing).to_owned()),
+                        ..Default::default()
+                    },
+                    entries: source
+                        .entries
+                        .iter()
+                        .map(|e| entry_for(e, from, routing))
+                        .collect(),
+                    policy: source.policy.clone(),
+                };
+                taken.insert(id);
+                setup.added.push(chain);
+            }
+        }
+    }
+    setup
+}
+
+/// One work role's ranking written to each of its routing roles. An existing chain keeps its
+/// switching policy and allow / deny rules; a new one gets the default policy.
+pub fn ranking_chains(
+    role: &WorkRole,
+    entries: &[ChainEntry],
+    existing: impl Fn(&str) -> Option<SwitchPolicy>,
+) -> Vec<ProviderChain> {
+    role.routing_roles
+        .iter()
+        .map(|routing| {
+            let id = chain_id(routing);
+            ProviderChain {
+                policy: existing(&id).unwrap_or_default(),
+                id,
+                scope: crate::chains::ChainScope {
+                    role: Some((*routing).to_owned()),
+                    ..Default::default()
+                },
+                entries: entries.to_vec(),
+            }
+        })
+        .collect()
+}
+
+/// How independent a reviewer is from the work's author. The wire names match the Tamma AI
+/// decision service (`cross_provider_unavailable` there means the run fell back past
+/// [`ReviewerIndependence::CrossProvider`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerIndependence {
+    /// A different provider (company) than every author.
+    CrossProvider,
+    /// The same provider as an author, but a different model.
+    CrossModel,
+    /// The same model, in a fresh session holding none of the author's conversation.
+    FreshSession,
+}
+
+impl ReviewerIndependence {
+    pub const fn wire(self) -> &'static str {
+        match self {
+            ReviewerIndependence::CrossProvider => "cross_provider",
+            ReviewerIndependence::CrossModel => "cross_model",
+            ReviewerIndependence::FreshSession => "fresh_session",
+        }
+    }
+}
+
+/// A model name as it can be compared: lower case, without a `provider/` prefix. Empty means
+/// "the account's default".
+fn comparable(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    m.rsplit_once('/')
+        .map_or(m.clone(), |(_, tail)| tail.to_owned())
+}
+
+/// Whether two model names can be the same model (an alias such as `sonnet` matches
+/// `claude-sonnet-4-5`). Unknown (empty) matches everything: never claim more independence
+/// than is known.
+fn same_model(a: &str, b: &str) -> bool {
+    let (a, b) = (comparable(a), comparable(b));
+    a.is_empty() || b.is_empty() || a == b || a.contains(&b) || b.contains(&a)
+}
+
+/// An author of the work under review: the account and the model it actually used.
+#[derive(Debug, Clone)]
+pub struct Author<'a> {
+    pub account: &'a ProviderInstance,
+    pub model: String,
+}
+
+/// The authors of the work under review. An author whose account is gone (removed, or never
+/// known here) cannot be compared, so no reviewer can claim to be independent of it.
+#[derive(Debug, Clone, Default)]
+pub struct Authors<'a> {
+    pub known: Vec<Author<'a>>,
+    /// Some author could not be found: a review records at most [`ReviewerIndependence::FreshSession`].
+    pub unknown: bool,
+}
+
+impl<'a> Authors<'a> {
+    /// Authors from parallel lists of account ids and models (a missing model is the
+    /// account's default).
+    pub fn resolve(registry: &'a Registry, accounts: &[String], models: &[String]) -> Self {
+        let mut out = Authors::default();
+        for (i, id) in accounts.iter().enumerate() {
+            let Some(account) = registry.get(id) else {
+                out.unknown = true;
+                continue;
+            };
+            let model = models
+                .get(i)
+                .filter(|m| !m.trim().is_empty())
+                .cloned()
+                .or_else(|| account.default_model.clone())
+                .unwrap_or_default();
+            out.known.push(Author { account, model });
+        }
+        out
+    }
+
+    fn wrote_with(&self, account: &str) -> bool {
+        self.known
+            .iter()
+            .any(|a| a.account.instance_id.as_str().eq_ignore_ascii_case(account))
+    }
+}
+
+/// How independent `account` running `model` is from the known authors (ordering only).
+fn class_of(
+    account: &ProviderInstance,
+    model: &str,
+    authors: &[Author<'_>],
+) -> ReviewerIndependence {
+    let vendor = account.driver.vendor();
+    let model = if model.trim().is_empty() {
+        account.default_model.as_deref().unwrap_or_default()
+    } else {
+        model
+    };
+    let same_company: Vec<_> = authors
+        .iter()
+        .filter(|a| a.account.driver.vendor() == vendor)
+        .collect();
+    if same_company.is_empty() {
+        ReviewerIndependence::CrossProvider
+    } else if same_company.iter().all(|a| !same_model(model, &a.model)) {
+        ReviewerIndependence::CrossModel
+    } else {
+        ReviewerIndependence::FreshSession
+    }
+}
+
+/// How independent `account` running `model` is from `authors` — what a review records. With
+/// an author that cannot be found, never more than a fresh session.
+pub fn classify(
+    account: &ProviderInstance,
+    model: &str,
+    authors: &Authors<'_>,
+) -> ReviewerIndependence {
+    if authors.unknown {
+        return ReviewerIndependence::FreshSession;
+    }
+    class_of(account, model, &authors.known)
+}
+
+/// The reviewer order for a ranking: different provider first, then a different model from
+/// the same provider, then the same model in a fresh session — each group in ranking order,
+/// another account before the author's own. When the ranking names no different model, each
+/// ranked account's first other model that the role's rules allow (`permits`) is added, so a
+/// single-provider setup still gets a second opinion. Never empty when `entries` is not.
+pub fn reviewer_order(
+    registry: &Registry,
+    entries: Vec<ChainEntry>,
+    authors: &Authors<'_>,
+    permits: impl Fn(&ProviderInstance, &str) -> bool,
+) -> Vec<ChainEntry> {
+    let class = |e: &ChainEntry| {
+        registry
+            .get(&e.instance_id)
+            .map_or(ReviewerIndependence::FreshSession, |account| {
+                class_of(account, &e.model, &authors.known)
+            })
+    };
+    let mut out = entries;
+    if !out
+        .iter()
+        .any(|e| class(e) == ReviewerIndependence::CrossModel)
+    {
+        let mut extra: Vec<ChainEntry> = Vec::new();
+        for e in &out {
+            let Some(account) = registry.get(&e.instance_id) else {
+                continue;
+            };
+            let other = account.models.iter().find(|m| {
+                !m.trim().is_empty()
+                    && permits(account, m)
+                    && class_of(account, m, &authors.known) == ReviewerIndependence::CrossModel
+                    && !out.iter().chain(&extra).any(|x| {
+                        x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == **m
+                    })
+            });
+            if let Some(model) = other {
+                extra.push(ChainEntry {
+                    instance_id: e.instance_id.clone(),
+                    model: model.clone(),
+                    tier: None,
+                    allow_roles: e.allow_roles.clone(),
+                    deny_roles: e.deny_roles.clone(),
+                });
+            }
+        }
+        out.extend(extra);
+    }
+    // Stable: ranking order is kept within each group. Within a group another signed-in
+    // account goes before the author's own (its sessions and history are separate).
+    out.sort_by_key(|e| (class(e), authors.wrote_with(&e.instance_id)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn saved(id: &str, project: Option<&str>, role: Option<&str>, account: &str) -> ProviderChain {
+        ProviderChain {
+            id: id.into(),
+            scope: crate::chains::ChainScope {
+                project: project.map(Into::into),
+                role: role.map(Into::into),
+                ..Default::default()
+            },
+            entries: vec![ChainEntry {
+                instance_id: account.into(),
+                model: String::new(),
+                tier: None,
+                allow_roles: vec![],
+                deny_roles: vec![],
+            }],
+            policy: SwitchPolicy::default(),
+        }
+    }
+
+    fn config(chains: Vec<ProviderChain>) -> ChainConfig {
+        ChainConfig {
+            chains: chains.into_iter().map(|c| (c.id.clone(), c)).collect(),
+            ..ChainConfig::default()
+        }
+    }
+
+    fn account_for(added: &[ProviderChain], id: &str) -> String {
+        added
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| c.entries[0].instance_id.clone())
+            .unwrap_or_else(|| panic!("{id} not set up: {added:?}"))
+    }
+
+    /// v0.1.12 saved 11 steps: the four added later take their own kind of work's order
+    /// (UX design the developer's), and running it again adds nothing.
+    #[test]
+    fn roles_added_since_v0_1_12_take_their_kind_of_works_order_once() {
+        let v0_1_12 = [
+            "researcher",
+            "analyst",
+            "planner",
+            "tester",
+            "implementer",
+            "reviewer",
+            "debugger",
+            "orchestrator",
+            "tech-writer",
+            "architect",
+            "triager",
+        ];
+        let cfg = config(
+            v0_1_12
+                .iter()
+                .map(|r| {
+                    let account = if *r == "reviewer" { "spare" } else { "work" };
+                    saved(&chain_id(r), None, Some(r), account)
+                })
+                .collect(),
+        );
+        let added = inherited_rankings(&cfg).added;
+        let mut ids: Vec<&str> = added.iter().map(|c| c.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                "desktop-devops",
+                "desktop-repairer",
+                "desktop-security",
+                "desktop-ux-designer"
+            ]
+        );
+        assert_eq!(account_for(&added, "desktop-security"), "spare");
+        assert_eq!(account_for(&added, "desktop-ux-designer"), "work");
+        let mut after = cfg.clone();
+        for c in added {
+            after.chains.insert(c.id.clone(), c);
+        }
+        assert_eq!(
+            inherited_rankings(&after),
+            RolesSetup::default(),
+            "runs once"
+        );
+    }
+
+    /// A global chain without a role routed every unranked kind of work before roles: setup
+    /// turns it into global rankings for exactly those, and nothing else. A project's own
+    /// order without a role is left unused (the Roles page could neither show nor remove the
+    /// rankings it would become) and reported.
+    #[test]
+    fn a_chain_without_a_role_becomes_rankings_for_the_work_it_routed() {
+        let cfg = config(vec![
+            saved("everything", None, None, "cli"),
+            saved("desktop-orchestrator", None, Some("orchestrator"), "chat"),
+            saved("shop-all", Some("shop"), None, "shop-acct"),
+        ]);
+        let setup = inherited_rankings(&cfg);
+        let added = &setup.added;
+        // Chat keeps its own ranking; every other step takes the global chain's account.
+        assert!(added
+            .iter()
+            .all(|c| c.scope.role.as_deref() != Some("orchestrator")));
+        assert_eq!(account_for(added, "desktop-implementer"), "cli");
+        assert_eq!(account_for(added, "desktop-security"), "cli");
+        assert!(added.iter().all(|c| c.scope.project.is_none()), "{added:?}");
+        assert_eq!(added.len(), 14, "every step but Chat: {added:?}");
+        assert_eq!(setup.unused_project_orders, ["shop"]);
+        // With nothing to inherit from, nothing is invented.
+        assert_eq!(inherited_rankings(&config(vec![])), RolesSetup::default());
+        let only_chat = config(vec![saved(
+            "desktop-orchestrator",
+            None,
+            Some("orchestrator"),
+            "a",
+        )]);
+        assert_eq!(inherited_rankings(&only_chat), RolesSetup::default());
+    }
+
+    /// Only a project's order without a role: no ranking is added for the project, so the
+    /// global rankings the person saves later on the Roles page decide its work.
+    #[test]
+    fn a_projects_order_without_a_role_never_becomes_rankings() {
+        let cfg = config(vec![saved("shop-all", Some("shop"), None, "shop-acct")]);
+        let setup = inherited_rankings(&cfg);
+        assert!(setup.added.is_empty(), "{:?}", setup.added);
+        assert_eq!(setup.unused_project_orders, ["shop"]);
+    }
+
+    /// A new step takes its own kind of work's order before a chain without a role: security
+    /// takes the reviewer's, not the global default's.
+    #[test]
+    fn a_new_step_takes_its_own_kinds_order_before_a_chain_without_a_role() {
+        let cfg = config(vec![
+            saved("default", None, None, "cli"),
+            saved("desktop-reviewer", None, Some("reviewer"), "spare"),
+        ]);
+        let added = inherited_rankings(&cfg).added;
+        assert_eq!(account_for(&added, "desktop-security"), "spare");
+        // A kind of work with no saved step of its own still takes the chain without a role.
+        assert_eq!(account_for(&added, "desktop-implementer"), "cli");
+        assert_eq!(account_for(&added, "desktop-ux-designer"), "cli");
+    }
+
+    /// Rules on a copied entry that named the source role name the new role, so the copy is
+    /// allowed (and refused) for the new step as it was for the old one; other rules stay.
+    #[test]
+    fn copied_entries_carry_their_rules_over_to_the_new_step() {
+        let mut reviewer = saved("desktop-reviewer", None, Some("reviewer"), "spare");
+        reviewer.entries[0].allow_roles = vec!["reviewer".into(), "reviewer-security".into()];
+        reviewer.entries[0].deny_roles = vec!["coding".into()];
+        let mut barred = reviewer.entries[0].clone();
+        barred.instance_id = "barred".into();
+        barred.allow_roles = vec![];
+        barred.deny_roles = vec!["reviewer".into()];
+        reviewer.entries.push(barred);
+        let mut cfg = config(vec![reviewer]);
+        let added = inherited_rankings(&cfg).added;
+        let security = added.iter().find(|c| c.id == "desktop-security").unwrap();
+        assert_eq!(security.entries[0].allow_roles, ["security"]);
+        assert_eq!(security.entries[0].deny_roles, ["coding"]);
+        assert_eq!(security.entries[1].deny_roles, ["security"]);
+        // Entry rules compare the role name exactly (`chains::evaluate`), so these now apply
+        // to security, whose own ranking this is.
+        for c in &added {
+            cfg.chains.insert(c.id.clone(), c.clone());
+        }
+        let req = RoutingRequest {
+            role: Some("security".into()),
+            ..RoutingRequest::default()
+        };
+        assert_eq!(
+            cfg.resolve_role_ranking(&req).map(|c| c.id.as_str()),
+            Some("desktop-security")
+        );
+        // A chain without a role keeps its rules exactly: they applied to every step already.
+        let mut roleless = saved("default", None, None, "cli");
+        roleless.entries[0].deny_roles = vec!["implementer".into()];
+        let added = inherited_rankings(&config(vec![roleless])).added;
+        let developer = added
+            .iter()
+            .find(|c| c.id == "desktop-implementer")
+            .unwrap();
+        assert_eq!(developer.entries[0].deny_roles, ["implementer"]);
+    }
+
+    /// A step set up in this pass is never a source for its siblings. With only a chain
+    /// without a role, whose entries carry per-step rules (cheap never implements, strong only
+    /// implements), every developer step takes that chain's rules as they are: rewriting the
+    /// new implementer ranking's rules for debugger, repairer and devops would invert them.
+    #[test]
+    fn steps_set_up_in_one_pass_never_copy_each_other() {
+        let mut roleless = saved("default", None, None, "cheap");
+        roleless.entries[0].deny_roles = vec!["implementer".into()];
+        let mut strong = roleless.entries[0].clone();
+        strong.instance_id = "strong".into();
+        strong.deny_roles = vec![];
+        strong.allow_roles = vec!["implementer".into()];
+        roleless.entries.push(strong);
+        let added = inherited_rankings(&config(vec![roleless])).added;
+        for step in ["implementer", "debugger", "repairer", "devops"] {
+            let chain = added
+                .iter()
+                .find(|c| c.id == chain_id(step))
+                .unwrap_or_else(|| panic!("{step} not set up: {added:?}"));
+            assert_eq!(chain.entries[0].deny_roles, ["implementer"], "{step}");
+            assert_eq!(chain.entries[1].allow_roles, ["implementer"], "{step}");
+        }
+        // A project's own developer order sets up its other developer steps for that project,
+        // even when the global pass just set those steps up from another source.
+        let cfg = config(vec![
+            saved("default", None, None, "cli"),
+            saved(
+                "desktop-implementer@shop",
+                Some("shop"),
+                Some("implementer"),
+                "shop-acct",
+            ),
+        ]);
+        let added = inherited_rankings(&cfg).added;
+        assert_eq!(account_for(&added, "desktop-repairer"), "cli");
+        assert_eq!(account_for(&added, "desktop-repairer@shop"), "shop-acct");
+    }
+
+    /// A project's own steps are set up for that project from its own choices.
+    #[test]
+    fn a_projects_own_orders_set_up_its_new_steps() {
+        let cfg = config(vec![saved(
+            "desktop-implementer@shop",
+            Some("shop"),
+            Some("implementer"),
+            "shop-acct",
+        )]);
+        let added = inherited_rankings(&cfg).added;
+        assert_eq!(account_for(&added, "desktop-repairer@shop"), "shop-acct");
+        assert_eq!(account_for(&added, "desktop-ux-designer@shop"), "shop-acct");
+        assert!(added
+            .iter()
+            .all(|c| c.scope.project.as_deref() == Some("shop")));
+    }
+
+    #[test]
+    fn every_routing_role_belongs_to_exactly_one_work_role() {
+        let mut seen = std::collections::BTreeSet::new();
+        for role in WORK_ROLES {
+            for r in role.routing_roles {
+                assert!(seen.insert(*r), "{r} is listed twice");
+            }
+        }
+        assert_eq!(WORK_ROLES[0].id, "chat", "Chat is always first");
+        assert_eq!(work_role_of("reviewer-security").unwrap().id, "reviewer");
+        assert_eq!(work_role_of("coder").unwrap().id, "developer");
+        assert_eq!(work_role_of("orc").unwrap().id, "chat");
+        assert_eq!(work_role_of("ux_designer").unwrap().id, "ux_designer");
+        assert!(work_role_of("unknown").is_none());
+    }
+
+    #[test]
+    fn model_aliases_compare_as_the_same_model() {
+        assert!(same_model("sonnet", "claude-sonnet-4-5"));
+        assert!(same_model("anthropic/claude-opus-5-5", "claude-opus-5-5"));
+        assert!(!same_model("claude-haiku-5-5", "claude-opus-5-5"));
+        assert!(
+            same_model("", "claude-opus-5-5"),
+            "unknown is never independent"
+        );
+    }
+}

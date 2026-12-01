@@ -57,10 +57,14 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
         return mcp_serve(root, args.tools.as_deref()).map(|()| None);
     }
     if let Some(Command::Daemon {
-        action: DaemonAction::Run { log_stderr },
+        action:
+            DaemonAction::Run {
+                log_stderr,
+                user_session_stdin,
+            },
     }) = &cli.command
     {
-        return daemon_run(root, *log_stderr).map(|()| None);
+        return daemon_run(root, *log_stderr, *user_session_stdin).map(|()| None);
     }
     let ctx = Ctx { root, bootstrap };
     let json_mode = cli.json;
@@ -179,10 +183,23 @@ fn mcp_serve(root: StateRoot, tools: Option<&str>) -> Result<(), CliError> {
 }
 
 /// `tamma daemon run`: the embedded tammad entry mode, in the foreground.
-fn daemon_run(root: StateRoot, log_stderr: bool) -> Result<(), CliError> {
+fn daemon_run(root: StateRoot, log_stderr: bool, user_session_stdin: bool) -> Result<(), CliError> {
     if let Err(e) = tammad::logging::init(&root, log_stderr) {
         eprintln!("warning: logging disabled: {e}");
     }
+    let user_session_secret = if user_session_stdin {
+        use std::io::Read as _;
+        let mut raw = String::new();
+        std::io::stdin()
+            .take(512)
+            .read_to_string(&mut raw)
+            .map_err(|e| {
+                CliError::usage(format!("cannot read the session secret from stdin: {e}"))
+            })?;
+        Some(tammad::UserSessionSecret::from_raw(&raw).map_err(CliError::usage)?)
+    } else {
+        None
+    };
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -191,7 +208,9 @@ fn daemon_run(root: StateRoot, log_stderr: bool) -> Result<(), CliError> {
     // Desktop's consent surface may be named through the environment (same as `tammad`).
     let consent =
         tammad::resolve_consent_executable(None, std::env::var_os(tammad::CONSENT_EXECUTABLE_ENV));
-    let config = DaemonConfig::new(root.clone()).with_native_consent_executable(consent);
+    let config = DaemonConfig::new(root.clone())
+        .with_native_consent_executable(consent)
+        .with_user_session_secret(user_session_secret);
     rt.block_on(async move {
         let daemon = match tammad::start(config).await {
             Ok(d) => d,

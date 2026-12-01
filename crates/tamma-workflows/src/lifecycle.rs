@@ -70,6 +70,8 @@ pub(crate) struct StageCtx {
     pub approval_policy: tamma_providers::approvals::ReadPolicy,
     pub cwd: Option<std::path::PathBuf>,
     pub review_authors: Vec<String>,
+    /// The model each of `review_authors` used (same order).
+    pub review_author_models: Vec<String>,
     /// The person chose "Review it myself": their accept / reject replaces the AI review.
     pub user_reviews: bool,
     pub workflow_id: String,
@@ -272,6 +274,8 @@ fn op_complete(conn: &Connection, op_id: &str, output: &AgentOutput, now: &str) 
         "provider_instance_id": output.provider_instance_id,
         "native_thread_id": output.native_thread_id,
         "output_tokens": output.output_tokens,
+        "model": output.model,
+        "reviewer_independence": output.reviewer_independence,
     });
     conn.execute(
         "UPDATE lifecycle_ops SET status = 'done', output = ?2, provider = ?3, updated_at = ?4
@@ -648,6 +652,7 @@ impl Workflows {
             approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
             review_authors: ctx.review_authors.clone(),
+            review_author_models: ctx.review_author_models.clone(),
             sub_thread_id: format!("{}:{}", ctx.workflow_id, spec.stage_id),
             op_id: op_id.clone(),
             workflow_id: ctx.workflow_id.clone(),
@@ -924,12 +929,13 @@ impl Workflows {
             return Ok(None);
         }
         let doc = self.read(|c| require_document(c, &doc_id))?;
-        let review_author: Option<String> = self.read(|conn| {
+        let author: Option<(Option<String>, Option<String>)> = self.read(|conn| {
             Ok(conn.query_row(
-            "SELECT provider FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
-            [&doc_id], |row| row.get(0),
-        ).optional()?.flatten())
+            "SELECT provider, json_extract(output, '$.model') FROM lifecycle_ops WHERE document_id = ?1 AND kind = 'produce'",
+            [&doc_id], |row| Ok((row.get(0)?, row.get(1)?)),
+        ).optional()?)
         })?;
+        let (review_author, review_author_model) = author.unwrap_or_default();
         let subject = Subject {
             kind: "document".into(),
             id: doc_id.clone(),
@@ -937,12 +943,18 @@ impl Workflows {
         };
         let mut verdicts: Vec<Option<(String, bool)>> = Vec::new();
         let mut bodies: Vec<Value> = Vec::new();
+        // Run history: which account and model reviewed, and how independent it was.
+        let mut reviewer_routes: Vec<Value> = Vec::new();
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             let req = AgentRequest {
                 approval_policy: ctx.approval_policy.clone(),
                 cwd: ctx.cwd.clone(),
                 review_authors: review_author.iter().cloned().collect(),
+                review_author_models: review_author
+                    .iter()
+                    .map(|_| review_author_model.clone().unwrap_or_default())
+                    .collect(),
                 sub_thread_id: format!("{}:{}:review:{}", ctx.workflow_id, spec.stage_id, i + 1),
                 op_id: op_id.clone(),
                 workflow_id: ctx.workflow_id.clone(),
@@ -967,7 +979,15 @@ impl Workflows {
                 attempt: 0,
                 round: run.round,
             };
+            let role = req.role.clone();
             let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;
+            reviewer_routes.push(json!({
+                "role": role,
+                "account_id": out["provider_instance_id"],
+                "provider": out["provider"],
+                "model": out["model"],
+                "reviewer_independence": out["reviewer_independence"],
+            }));
             let body = out.get("body").filter(|b| b.is_object()).cloned();
             let valid = body.as_ref().is_some_and(|b| {
                 validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
@@ -1105,7 +1125,15 @@ impl Workflows {
                 &now,
             )?;
             let mut review_event =
-                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id});
+                json!({"verdict": verdict_wire, "subject_id": doc_id, "reviewers": spec.reviewers, "projectId": ctx.project_id, "reviewer_routes": reviewer_routes});
+            // The least independent reviewer used (metadata only).
+            if let Some(weakest) = reviewer_routes
+                .iter()
+                .filter_map(|r| r["reviewer_independence"].as_str())
+                .max_by_key(|c| ["cross_provider", "cross_model", "fresh_session"].iter().position(|x| x == c))
+            {
+                review_event["reviewer_independence"] = json!(weakest);
+            }
             if !triage_operations.is_empty() {
                 review_event["triage_operation_ids"] = json!(triage_operations);
             }

@@ -167,7 +167,7 @@ async fn multi_account_isolation_registry_and_restart() {
     ] {
         c.call(
             "provider.routing.chain.set",
-            json!({"chain": {"id": format!("{project}-chain"), "scope": {"project": project}, "entries": [{"instance_id": id, "model": model}]}}),
+            json!({"chain": {"id": format!("{project}-chain"), "scope": {"project": project, "role": "orchestrator"}, "entries": [{"instance_id": id, "model": model}]}}),
         )
         .await
         .unwrap();
@@ -449,13 +449,13 @@ async fn hard_budget_veto_and_ledger_buckets() {
     .await;
     c.call(
         "provider.routing.chain.set",
-        json!({"chain": {"id": "paid", "scope": {"project": "billing"}, "entries": [{"instance_id": "api-work", "model": "claude-sonnet-5-5"}]}}),
+        json!({"chain": {"id": "paid", "scope": {"project": "billing", "role": "orchestrator"}, "entries": [{"instance_id": "api-work", "model": "claude-sonnet-5-5"}]}}),
     )
     .await
     .unwrap();
     c.call(
         "provider.routing.chain.set",
-        json!({"chain": {"id": "sub", "scope": {"project": "sub"}, "entries": [{"instance_id": "claude-work", "model": "claude-sonnet-5-5"}]}}),
+        json!({"chain": {"id": "sub", "scope": {"project": "sub", "role": "orchestrator"}, "entries": [{"instance_id": "claude-work", "model": "claude-sonnet-5-5"}]}}),
     )
     .await
     .unwrap();
@@ -695,7 +695,7 @@ async fn same_company_switches_only_on_exhaustion_or_manual_selection() {
     .await;
     c.call(
         "provider.routing.chain.set",
-        json!({"chain": {"id": "solo", "entries": [
+        json!({"chain": {"id": "solo", "scope": {"role": "orchestrator"}, "entries": [
             {"instance_id": "claude-work", "model": "claude-opus-5-5"},
             {"instance_id": "claude-personal", "model": "claude-opus-5-5"},
             {"instance_id": "claude-third", "model": "claude-opus-5-5"}
@@ -826,7 +826,8 @@ async fn desktop_settings_reach_dispatch_and_catalog() {
     }
     let cases: Value =
         serde_json::from_str(include_str!("fixtures/desktop-settings.json")).unwrap();
-    for name in ["order", "config", "dial"] {
+    // Switching is saved before any ranking and still applies to the rankings saved after.
+    for name in ["switching", "order", "config", "dial"] {
         let req = &cases[name];
         c.call(req["method"].as_str().unwrap(), req["params"].clone())
             .await
@@ -872,7 +873,7 @@ async fn threshold_and_return_apply_to_other_companies_and_paid_keys() {
         }
         c.call(
             "provider.routing.chain.set",
-            json!({"chain": {"id": "test", "entries": [
+            json!({"chain": {"id": "test", "scope": {"role": "orchestrator"}, "entries": [
                 {"instance_id": "first", "model": "claude-sonnet-5-5"}, {"instance_id": "second", "model": "claude-sonnet-5-5"}
             ]}}),
         )

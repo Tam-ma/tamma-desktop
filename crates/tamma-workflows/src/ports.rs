@@ -96,6 +96,10 @@ pub struct AgentRequest {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
+    /// The model each of `review_authors` used (same order). Lets a same-provider reviewer
+    /// use a different model.
+    #[serde(default)]
+    pub review_author_models: Vec<String>,
     #[serde(default)]
     pub sub_thread_id: String,
     /// Stable operation id: retries of the same logical turn reuse it.
@@ -206,10 +210,23 @@ pub struct AgentOutput {
     pub native_thread_id: Option<String>,
     #[serde(default)]
     pub output_tokens: u64,
+    /// The model that actually did the turn.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// For a review: `cross_provider`, `cross_model` or `fresh_session`.
+    #[serde(default)]
+    pub reviewer_independence: Option<String>,
 }
 
 /// Produces or reviews typed documents.
 pub trait Agent: Send + Sync + Debug {
+    /// Whether a workflow may start in this project: accounts exist and each routing role its
+    /// steps use has a ranking (`ROLES.NEEDS_RANKING` otherwise). Checked once when any
+    /// workflow starts, whatever started it (Chat, an approval, a schedule, the CLI).
+    /// Injected agents are ready.
+    fn ready(&self, _project_id: &str, _routing_roles: &[&str]) -> crate::Result<()> {
+        Ok(())
+    }
     /// Outstanding provider turns and human approvals for this workflow.
     fn outstanding(&self, _workflow: &str) -> (bool, bool) {
         (false, false)
@@ -218,12 +235,6 @@ pub trait Agent: Send + Sync + Debug {
     fn end_drive(&self, _workflow: &str) {}
     fn cancel(&self, _workflow: &str) {}
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError>;
-    /// Whether an independent reviewer (a different signed-in account) exists for work
-    /// written by `author_role` (any role when `None`). `Some(false)` means every review would
-    /// fail, so the workflow asks the person before spending turns; `None` = cannot tell.
-    fn reviewer_available(&self, _project_id: &str, _author_role: Option<&str>) -> Option<bool> {
-        None
-    }
 }
 
 /// Extracts the outermost JSON object from model output.
@@ -277,6 +288,17 @@ impl HubAgent {
 }
 
 impl Agent for HubAgent {
+    fn ready(&self, project_id: &str, routing_roles: &[&str]) -> crate::Result<()> {
+        self.hub
+            .require_ready_for(Some(project_id), routing_roles)
+            .map_err(|e| {
+                let error = crate::WorkflowError::new(e.code, e.message);
+                match e.data {
+                    Some(data) => error.with_data(data),
+                    None => error,
+                }
+            })
+    }
     fn outstanding(&self, workflow: &str) -> (bool, bool) {
         self.turns.list()["turns"]
             .as_array()
@@ -289,22 +311,6 @@ impl Agent for HubAgent {
                     waiting || turn["pending_approvals"].as_u64().unwrap_or(0) > 0,
                 )
             })
-    }
-    fn reviewer_available(&self, project_id: &str, author_role: Option<&str>) -> Option<bool> {
-        // Sign-in status checks may be slow; never hold the run on them. Past the bound the
-        // answer is "cannot tell" and the review itself reports a missing reviewer.
-        const BOUND: Duration = Duration::from_secs(8);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let hub = self.hub.clone();
-        let (project, role) = (project_id.to_owned(), author_role.map(str::to_owned));
-        std::thread::Builder::new()
-            .name("tamma-reviewer-check".into())
-            .spawn(move || {
-                let _ =
-                    tx.send(hub.independent_reviewer_available(Some(&project), role.as_deref()));
-            })
-            .ok()?;
-        rx.recv_timeout(BOUND).ok()
     }
     fn begin_drive(&self, workflow: &str) {
         self.turns.begin_drive(workflow);
@@ -327,6 +333,7 @@ impl Agent for HubAgent {
             "project_id": req.project_id,
             "role": if req.role.starts_with("reviewer-") { "reviewer" } else { &req.role },
             "review_authors": req.review_authors,
+            "review_author_models": req.review_author_models,
             "task_type": req.document_type.wire(),
             "phase": req.action,
             "task": format!("{} {} (attempt {})", req.action, req.document_type, req.attempt),
@@ -350,6 +357,12 @@ impl Agent for HubAgent {
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
             native_thread_id: v["native_thread_id"].as_str().map(str::to_owned),
             output_tokens: v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            model: v["model_used"]
+                .as_str()
+                .or(v["selected"]["model"].as_str())
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned),
+            reviewer_independence: v["reviewer_independence"].as_str().map(str::to_owned),
         })
     }
 }
@@ -389,12 +402,18 @@ pub enum Scripted {
 pub struct ScriptedAgent {
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
-    reviewer_available: Mutex<Option<bool>>,
+    reviewer_independence: Mutex<Option<String>>,
+    not_ready: Mutex<Option<crate::WorkflowError>>,
 }
 
 impl ScriptedAgent {
     pub fn new() -> Arc<Self> {
         Arc::new(ScriptedAgent::default())
+    }
+
+    /// Every workflow start is refused with `error` (as when no ranking is saved).
+    pub fn set_not_ready(&self, error: Option<crate::WorkflowError>) {
+        *lock(&self.not_ready) = error;
     }
 
     pub fn push(&self, key: DocumentTypeKey, s: Scripted) {
@@ -405,14 +424,14 @@ impl ScriptedAgent {
         self.push(key, Scripted::Body(body));
     }
 
-    /// What [`Agent::reviewer_available`] answers (`None` = cannot tell, the default).
-    pub fn set_reviewer_available(&self, available: Option<bool>) {
-        *lock(&self.reviewer_available) = available;
-    }
-
     /// Every request received, in order.
     pub fn calls(&self) -> Vec<AgentRequest> {
         lock(&self.calls).clone()
+    }
+
+    /// What reviews report as the reviewer's independence (as the provider hub would).
+    pub fn set_reviewer_independence(&self, independence: Option<&str>) {
+        *lock(&self.reviewer_independence) = independence.map(str::to_owned);
     }
 
     /// Default contract-valid body for a request.
@@ -467,8 +486,8 @@ impl ScriptedAgent {
 }
 
 impl Agent for ScriptedAgent {
-    fn reviewer_available(&self, _project_id: &str, _author_role: Option<&str>) -> Option<bool> {
-        *lock(&self.reviewer_available)
+    fn ready(&self, _project_id: &str, _routing_roles: &[&str]) -> crate::Result<()> {
+        lock(&self.not_ready).clone().map_or(Ok(()), Err)
     }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         lock(&self.calls).push(req.clone());
@@ -507,6 +526,12 @@ impl Agent for ScriptedAgent {
             provider_instance_id: Some("scripted".into()),
             native_thread_id: Some(format!("scripted-{}", req.op_id)),
             output_tokens: 16,
+            model: Some("scripted-model".into()),
+            reviewer_independence: if req.review_authors.is_empty() {
+                None
+            } else {
+                lock(&self.reviewer_independence).clone()
+            },
         })
     }
 }
@@ -568,6 +593,9 @@ pub struct ImplementReport {
     pub provider: Option<String>,
     #[serde(default)]
     pub provider_instance_id: Option<String>,
+    /// The model that actually made the edits (reviewers compare against it).
+    #[serde(default)]
+    pub model: Option<String>,
     pub changed_files: Vec<String>,
     pub summary: String,
 }
@@ -617,12 +645,18 @@ impl Implementer for HubAgent {
                     summary: String::new(),
                     provider: None,
                     provider_instance_id: None,
+                    model: None,
                 })
             }
         };
         report.provider = result["provider"].as_str().map(str::to_owned);
         report.provider_instance_id = result["selected"]["instance_id"]
             .as_str()
+            .map(str::to_owned);
+        report.model = result["model_used"]
+            .as_str()
+            .or(result["selected"]["model"].as_str())
+            .filter(|m| !m.is_empty())
             .map(str::to_owned);
         Ok(report)
     }
@@ -702,6 +736,7 @@ impl Implementer for ScriptedImplementer {
             derived: false,
             provider: Some("Scripted implementer".into()),
             provider_instance_id: Some("scripted-implementer".into()),
+            model: None,
             summary: format!("{:?} wrote {} file(s)", req.phase, changed.len()),
             changed_files: changed,
         })

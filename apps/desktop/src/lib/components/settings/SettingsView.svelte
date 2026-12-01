@@ -26,13 +26,12 @@
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
+  import RolesPanel from "./RolesPanel.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
 
   /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
   const STUDIO_PAGES = {
     "providers/fallback": "fallback",
-    "providers/task-models": "task-models",
-    "providers/roles": "roles",
     "agents/approvals": "approvals",
     "advanced/presets": "presets",
     "advanced/file": "file",
@@ -224,6 +223,8 @@
         <FastDecisionsPanel />
       {:else if key === "providers/accounts"}
         <ProvidersSettingsPanel />
+      {:else if key === "providers/work-roles"}
+        <RolesPanel />
       {:else if section.id === "git"}
         <ProjectsSection show={page.id === "worktrees" ? "worktrees" : "projects"} />
       {:else if section.id === "connectors"}

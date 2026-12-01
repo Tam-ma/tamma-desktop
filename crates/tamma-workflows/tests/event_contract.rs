@@ -26,6 +26,7 @@ impl Implementer for Escaping {
             derived: false,
             provider: None,
             provider_instance_id: None,
+            model: None,
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),
         })

@@ -65,3 +65,20 @@ pub fn task_event(task_id: &str, workflow: &str) -> Value {
         "tags": [{"key": "workflowId", "value": workflow}],
     })
 }
+
+/// Ranks these accounts (`(instance_id, model)`, best first) for every kind of work, as the
+/// person does once on the Roles page. Work refuses to start until then.
+pub async fn rank_every_role(client: &mut Client, entries: &[(&str, &str)]) {
+    let entries: Vec<Value> = entries
+        .iter()
+        .map(|(id, model)| json!({"instance_id": id, "model": model}))
+        .collect();
+    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .map(|w| json!({"role": w.id, "entries": entries}))
+        .collect();
+    client
+        .call("provider.roles.set", json!({"roles": roles}))
+        .await
+        .unwrap();
+}

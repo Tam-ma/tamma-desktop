@@ -153,8 +153,13 @@ impl ChainScope {
         fn m(scope: &Option<String>, actual: &Option<String>) -> bool {
             scope.is_none() || scope == actual
         }
+        let role = match (&self.role, &req.role) {
+            (None, _) => true,
+            (Some(scope), Some(actual)) => same_role(scope, actual),
+            (Some(_), None) => false,
+        };
         m(&self.project, &req.project)
-            && m(&self.role, &req.role)
+            && role
             && m(&self.task_type, &req.task_type)
             && m(&self.phase, &req.phase)
     }
@@ -200,6 +205,31 @@ pub struct ChainConfig {
     pub revision: u64,
     pub tiers: BTreeMap<String, ModelTier>,
     pub chains: BTreeMap<String, ProviderChain>,
+    /// The switching settings ("When one runs out") for routing without a saved chain, and
+    /// for every role ranking saved later.
+    #[serde(default)]
+    pub default_policy: SwitchPolicy,
+    /// The one-time roles setup ([`crate::roles::inherited_rankings`]) has run.
+    #[serde(default)]
+    pub roles_set_up: bool,
+    /// Kinds of work (work role ids) that setup ranked from the person's existing choices,
+    /// until they save their roles: the app says so once and points to the Roles page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_setup_notice: Vec<String>,
+    /// Projects whose own order without a role was left unused when roles were set up, until
+    /// the person saves their roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_setup_unused_projects: Vec<String>,
+}
+
+/// The switching settings people choose under "When one runs out". They apply to every chain
+/// and leave each chain's accounts, models and role rules alone.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchingSettings {
+    pub mode: SwitchMode,
+    pub preemptive_threshold_pct: f64,
+    pub auto_return_on_recovery: bool,
 }
 
 /// What a selection is for.
@@ -213,6 +243,11 @@ pub struct RoutingRequest {
     pub task_type: Option<String>,
     #[serde(default)]
     pub phase: Option<String>,
+}
+
+/// Two role names of the same kind of work (see [`crate::roles::canonical_role`]).
+fn same_role(a: &str, b: &str) -> bool {
+    a == b || crate::roles::canonical_role(a) == crate::roles::canonical_role(b)
 }
 
 fn valid_ref(s: &str) -> bool {
@@ -344,17 +379,69 @@ impl ChainConfig {
         Ok(true)
     }
 
-    /// The most specific chain matching `req` (ties broken by chain id).
-    pub fn resolve(&self, req: &RoutingRequest) -> Option<&ProviderChain> {
+    /// Sets the switching settings on every chain and on routing without a saved chain, under
+    /// CAS. Entries (rankings) and role rules are never touched.
+    pub fn set_switching(
+        &mut self,
+        settings: &SwitchingSettings,
+        expected_revision: Option<u64>,
+    ) -> Result<u64, HubError> {
+        if let Some(r) = expected_revision {
+            if r != self.revision {
+                return Err(HubError::conflict(format!(
+                    "stale chain configuration: revision is {}, not {r}",
+                    self.revision
+                ))
+                .with_data(serde_json::json!({"current_revision": self.revision})));
+            }
+        }
+        let pct = settings.preemptive_threshold_pct;
+        if !pct.is_finite() || !(1.0..=100.0).contains(&pct) {
+            return Err(HubError::invalid(
+                "preemptive_threshold_pct must be within [1, 100]",
+            ));
+        }
+        let apply = |p: &mut SwitchPolicy| {
+            p.mode = settings.mode;
+            p.preemptive_threshold_pct = pct;
+            p.auto_return_on_recovery = settings.auto_return_on_recovery;
+        };
+        apply(&mut self.default_policy);
+        for chain in self.chains.values_mut() {
+            apply(&mut chain.policy);
+        }
+        self.revision += 1;
+        Ok(self.revision)
+    }
+
+    /// Whether this kind of work (`req.role`) has a ranking saved for it. The one predicate
+    /// for "ranked": the Roles view, the start checks and turn routing all use it.
+    pub fn is_ranked(&self, req: &RoutingRequest) -> bool {
+        self.resolve_role_ranking(req).is_some()
+    }
+
+    /// The most specific saved chain scoped to `req.role` itself (a ranking for that kind of
+    /// work). A chain without a role never counts, even though it would route the turn.
+    pub fn resolve_role_ranking(&self, req: &RoutingRequest) -> Option<&ProviderChain> {
+        let role = req.role.as_deref()?;
         self.chains
             .values()
-            .filter(|c| c.scope.matches(req))
+            .filter(|c| {
+                c.scope.role.as_deref().is_some_and(|r| same_role(r, role)) && c.scope.matches(req)
+            })
             .max_by(|a, b| {
                 a.scope
                     .specificity()
                     .cmp(&b.scope.specificity())
                     .then_with(|| b.id.cmp(&a.id))
             })
+    }
+
+    /// The chain that routes `req`: its role's ranking ([`Self::resolve_role_ranking`]).
+    /// Turns, `chain.get`, picks, model sizing and the Roles view all resolve through this one
+    /// predicate, so a chain without a role never outranks (or stands in for) a ranking.
+    pub fn resolve(&self, req: &RoutingRequest) -> Option<&ProviderChain> {
+        self.resolve_role_ranking(req)
     }
 }
 
@@ -602,6 +689,59 @@ pub fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn switching_settings_never_touch_rankings_or_role_rules() {
+        let entry = |id: &str, model: &str| ChainEntry {
+            instance_id: id.into(),
+            model: model.into(),
+            tier: None,
+            allow_roles: vec![],
+            deny_roles: vec!["reviewer".into()],
+        };
+        let mut cfg = ChainConfig::default();
+        let mut chain = ProviderChain {
+            id: "desktop-developer".into(),
+            scope: ChainScope {
+                role: Some("developer".into()),
+                ..Default::default()
+            },
+            entries: vec![entry("claude_work", "opus"), entry("codex_pro", "")],
+            policy: SwitchPolicy::default(),
+        };
+        chain.policy.role_models = Some(RoleModels {
+            allow: vec!["claude".into()],
+            deny: vec![],
+        });
+        cfg.chains.insert(chain.id.clone(), chain.clone());
+        cfg.revision = 4;
+        let settings = SwitchingSettings {
+            mode: SwitchMode::AutoAnyInChain,
+            preemptive_threshold_pct: 85.0,
+            auto_return_on_recovery: false,
+        };
+        assert!(
+            cfg.set_switching(&settings, Some(3)).is_err(),
+            "stale revision is refused"
+        );
+        assert_eq!(cfg.set_switching(&settings, Some(4)).unwrap(), 5);
+        let saved = &cfg.chains["desktop-developer"];
+        assert_eq!(saved.entries, chain.entries, "rankings untouched");
+        assert_eq!(
+            saved.policy.role_models, chain.policy.role_models,
+            "role rules untouched"
+        );
+        assert_eq!(saved.policy.mode, SwitchMode::AutoAnyInChain);
+        assert!((saved.policy.preemptive_threshold_pct - 85.0).abs() < f64::EPSILON);
+        assert!(!saved.policy.auto_return_on_recovery);
+        // Routing without a saved order follows the same settings.
+        assert!((cfg.default_policy.preemptive_threshold_pct - 85.0).abs() < f64::EPSILON);
+        let bad = SwitchingSettings {
+            preemptive_threshold_pct: 0.0,
+            ..settings
+        };
+        assert!(cfg.set_switching(&bad, None).is_err());
+    }
     use crate::registry::InstanceSpec;
 
     struct O<'a> {
@@ -731,10 +871,8 @@ mod tests {
             cfg.resolve(&req(Some("p2"), Some("coder"))).unwrap().id,
             "coder"
         );
-        assert_eq!(
-            cfg.resolve(&req(None, Some("reviewer"))).unwrap().id,
-            "default"
-        );
+        // A chain without a role never routes a kind of work: only a ranking does.
+        assert!(cfg.resolve(&req(None, Some("reviewer"))).is_none());
         // Structured configuration errors.
         let err = cfg
             .upsert(

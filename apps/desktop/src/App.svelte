@@ -21,6 +21,8 @@
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
   import QuitDialog from "./lib/components/shell/QuitDialog.svelte";
+  import RolesPrompt from "./lib/components/settings/RolesPrompt.svelte";
+  import { rolesPrompt } from "./lib/stores/rolesPrompt.svelte";
   import TitleBar from "./lib/components/shell/TitleBar.svelte";
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
@@ -55,6 +57,11 @@
 
   $effect(() => {
     if (daemon.isLive) return daemon.watchApprovals();
+  });
+
+  // After an upgrade set up new kinds of work from the person's choices, say so once.
+  $effect(() => {
+    if (daemon.isLive) untrack(() => void rolesPrompt.announceSetup());
   });
 
   $effect(() => {
@@ -206,4 +213,5 @@
 <ActionHistoryDrawer />
 <CommandPalette />
 <QuitDialog />
+<RolesPrompt />
 <NewWorkflowConfirm />

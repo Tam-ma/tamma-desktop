@@ -333,6 +333,133 @@ fn quota_failover_switches_accounts_with_an_inspectable_handoff() {
 }
 
 #[test]
+fn a_live_switch_lasts_one_turn_then_the_ranking_decides_again() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API", "one_shot": false}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let served = |t: &tamma_threads::Threads| {
+        get(t, &child)["thread"]["provider_instance_id"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+    assert_eq!(served(&t), "claude-work", "the ranking's first account");
+
+    // An account outside the role's ranking is refused.
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.switch_provider",
+            json!({"thread_id": child, "instance_id": "gemini-work"})
+        ),
+        "DELEGATION.ADMISSION_DENIED"
+    );
+    // A ranked account takes the next turn only.
+    ok(
+        &t,
+        "thread.switch_provider",
+        json!({"thread_id": child, "instance_id": "codex-work"}),
+    );
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add pagination"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(served(&t), "codex-work", "the switch applies to one turn");
+    assert!(
+        get(&t, &child)["thread"]["target_instance_id"].is_null(),
+        "never a lasting pin"
+    );
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add tests"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(served(&t), "claude-work", "back to the role's ranking");
+    assert!(
+        fx.rejected().is_empty(),
+        "store rejected: {:?}",
+        fx.rejected()
+    );
+}
+
+#[test]
+fn panels_and_turns_without_a_ranking_ask_instead_of_choosing() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    // Delegated while developer work was still ranked.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API"}),
+    );
+    for chain in ["review", "impl"] {
+        fx.hub
+            .remove_chain(serde_json::from_value(json!({"chain_id": chain})).unwrap())
+            .unwrap();
+    }
+    // A panel needs the reviewer ranking: no account is chosen on the person's behalf.
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.panel",
+            json!({"parent_thread_id": parent, "subject": "PR #12 ledger", "members": 2})
+        ),
+        "ROLES.NEEDS_RANKING"
+    );
+    // A new child for unranked work is refused at once…
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API"})
+        ),
+        "ROLES.NEEDS_RANKING"
+    );
+    // …and one delegated before the ranking was removed never runs on any account.
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    let _ = t.call("thread.drive", "test", json!({"thread_id": child}));
+    for acct in [
+        "claude-work",
+        "claude-personal",
+        "codex-work",
+        "gemini-work",
+    ] {
+        assert_eq!(fx.factory.account(acct).counters().turns, 0, "{acct}");
+    }
+    let thread = get(&t, &child)["thread"].clone();
+    assert!(thread["provider_instance_id"].is_null(), "{thread}");
+    assert!(
+        thread["last_error"]
+            .as_str()
+            .is_some_and(|e| e.contains("Settings → Providers → Roles")),
+        "{thread}"
+    );
+    // Restarting it, or sending it a message that would start a turn, is refused at once.
+    for mode in ["restart", "auto"] {
+        assert_eq!(
+            err_code(
+                &t,
+                "thread.send",
+                json!({"thread_id": child, "text": "Try again", "mode": mode})
+            ),
+            "ROLES.NEEDS_RANKING",
+            "{mode}"
+        );
+    }
+}
+
+#[test]
 fn restart_redelivers_child_wakeups_and_keeps_pending_approvals() {
     let fx = Fx::new();
     let parent;
@@ -548,17 +675,57 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
         err_code(&t, "thread.delegate", del(json!({"project_id": "other"}))),
         "THREAD.SCOPE_MISMATCH"
     );
-    assert_eq!(
-        err_code(
-            &t,
-            "thread.delegate",
-            del(json!({"role": "implementer", "target_instance_id": "gemini-work"}))
-        ),
-        "DELEGATION.ADMISSION_DENIED",
-        "an explicit target outside the role chain is refused, never rerouted"
+    // An account named by an older caller is ignored (once with a notice): the role's ranking
+    // decides.
+    let old_pin = ok(
+        &t,
+        "thread.delegate",
+        del(json!({"role": "implementer", "target_instance_id": "gemini-work"})),
+    );
+    assert_eq!(old_pin["ignored_pin"], true, "{old_pin}");
+    assert!(
+        old_pin["notice"]
+            .as_str()
+            .is_some_and(|n| n.contains("Settings → Providers → Roles")),
+        "{old_pin}"
+    );
+    assert!(
+        old_pin["thread"]["target_instance_id"].is_null(),
+        "{old_pin}"
+    );
+    assert!(
+        old_pin["thread"]["provider_instance_id"].is_null(),
+        "{old_pin}"
+    );
+    let again = ok(
+        &t,
+        "thread.delegate",
+        del(json!({"role": "implementer", "target_instance_id": "codex-work"})),
+    );
+    assert_eq!(again["ignored_pin"], true);
+    assert!(
+        again.get("notice").is_none(),
+        "the notice is shown once: {again}"
+    );
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": old_pin["thread"]["thread_id"]}),
+    );
+    ok(
+        &t,
+        "thread.cancel",
+        json!({"thread_id": again["thread"]["thread_id"]}),
     );
 
-    // Live governance: floors are re-resolved at every admission.
+    // Live governance: floors are re-resolved at every admission. Governance answers before the
+    // ranking check, and a confirmed child starts only on ranked work.
+    fx.hub
+        .set_chain(
+            serde_json::from_value(json!({"chain": {"id": "test", "scope": {"role": "tester"}, "entries": [{"instance_id": "claude-work", "model": "claude-opus-5-5"}]}}))
+                .unwrap(),
+        )
+        .unwrap();
     ok(
         &t,
         "config.set_local",
@@ -584,16 +751,13 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
         "GOVERNANCE.DENIED"
     );
 
-    // Explicit, admitted target.
-    let pinned = ok(
-        &t,
-        "thread.delegate",
-        del(json!({"role": "implementer", "target_instance_id": "codex-work"})),
-    );
-    let id = pinned["thread"]["thread_id"].as_str().unwrap().to_owned();
-    assert_eq!(pinned["thread"]["provider_instance_id"], "codex-work");
+    // A child names a role, never an account: its turn runs on the role's ranking.
+    let routed = ok(&t, "thread.delegate", del(json!({"role": "implementer"})));
+    let id = routed["thread"]["thread_id"].as_str().unwrap().to_owned();
+    assert!(routed["thread"]["target_instance_id"].is_null());
     ok(&t, "thread.drive", json!({"thread_id": id}));
-    assert_eq!(fx.factory.account("codex-work").requests().len(), 1);
+    let used = ok(&t, "thread.get", json!({"thread_id": id}));
+    assert!(used["thread"]["provider_instance_id"].is_string(), "{used}");
 
     // Depth.
     ok(

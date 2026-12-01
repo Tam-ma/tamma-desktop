@@ -31,6 +31,9 @@ pub const SWITCHBACK_COMPLETED: &str = "PROVIDER.SWITCHBACK.COMPLETED";
 pub const ROUTING_SELECTED: &str = "PROVIDER_FAILOVER.SELECT.SUCCEEDED";
 pub const ROUTING_SUSPENDED: &str = "PROVIDER_FAILOVER.CHAIN.EXHAUSTED";
 pub const CHAIN_UPDATED: &str = "PROVIDER_FAILOVER.CHAIN.UPDATED";
+/// Upgrading ranked the kinds of work added since the person's choices were saved, from
+/// those choices (metadata only: which roles, how many chains, the revision).
+pub const ROLES_SET_UP: &str = "PROVIDER_FAILOVER.ROLES_SETUP.COMPLETED";
 pub const HANDOFF_PREPARED: &str = "CONTEXT_HANDOFF.PREPARE.SUCCEEDED";
 pub const TURN_COMPLETED: &str = "PROVIDER_RUN.FINISH.SUCCEEDED";
 pub const TURN_FAILED: &str = "PROVIDER_RUN.FINISH.FAILED";
@@ -42,6 +45,9 @@ pub const BUDGET_ALERTED: &str = "BUDGET.ALERT.TRIGGERED";
 pub const COST_RECORDED: &str = "COST.USAGE.RECORDED";
 /// One per completed turn: usage and API-equivalent cost ([`crate::turn_usage::TurnUsageRecord`]).
 pub const TURN_USAGE_RECORDED: &str = "COST.TURN.RECORDED";
+/// Run history: which account and model actually did a role's turn (metadata only). Not a
+/// `PROVIDER.*` type: those merge-patch into the account read model.
+pub const ROLE_RESOLVED: &str = "PROVIDER_RUN.ROLE.RESOLVED";
 /// Streamed turn events (`provider.turn.start`). A non-projected aggregate on purpose: a
 /// `PROVIDER.*` type would merge-patch text deltas into the account read model.
 pub const TURN_STREAMED: &str = "PROVIDER_RUN.TURN.STREAMED";

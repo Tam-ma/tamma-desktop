@@ -1,4 +1,4 @@
-import { obj, type SettingsEntry, type SettingsOrder } from "../ipc/daemon-ops";
+import { obj, type SettingsEntry } from "../ipc/daemon-ops";
 import { eligibleForRole, TASK_KINDS, TASK_ROLE, type StudioConfig, type TaskKind } from "./studio";
 
 import { getDriverMeta } from "../components/settings/providers/providerDriverMeta";
@@ -53,20 +53,3 @@ export function adaptPreset(config: StudioConfig, choices: ModelChoice[]): Studi
   return config;
 }
 
-export function settingsOrders(config: StudioConfig, choices: ModelChoice[]): SettingsOrder[] {
-  const roles = TASK_KINDS.map(kind => ({kind, role:ROUTING_ROLE[kind], policy:TASK_ROLE[kind]}));
-  roles.push(
-    {kind:"planning", role:"architect", policy:"architect"},
-    {kind:"clarity", role:"triager", policy:"analyst"},
-  );
-  return roles.map(({kind, role, policy}) => {
-    const entries = config.tasks[kind].flatMap(key => {
-      const matching = choices.filter(c => c.key === key || c.legacyKey === key);
-      if (!matching.length) throw new Error(`${kind}: ${key} is unavailable.`);
-      return matching.filter(c => !eligibleForRole(config, policy, c.key, c)).map(({instance_id, model}) => ({instance_id, model}));
-    });
-    if (!entries.length) throw new Error(`${kind}: choose a model allowed for this role.`);
-    const rules = config.roles[policy];
-    return {role, entries, ...(rules.allow.length || rules.deny.length ? {role_models: rules} : {})};
-  });
-}

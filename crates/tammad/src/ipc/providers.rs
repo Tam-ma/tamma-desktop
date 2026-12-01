@@ -12,7 +12,9 @@
 //! | `provider.account.register` / `list` / `remove` / `status` | Isolated multi-account registry (D3-1/2) |
 //! | `provider.account.credential.set` / `signout` | Staged credential replacement and per-account sign-out |
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
-//! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and manual switch (D3-4) |
+//! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
+//! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
+//! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with the suggested order when none is saved |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
@@ -31,7 +33,7 @@ use serde_json::Value;
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
     BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
-    RegisterSpec, RouteSpec, TurnSpec,
+    RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec, TurnSpec,
 };
 use tamma_providers::registry::InstanceUpdateSpec;
 use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
@@ -49,6 +51,57 @@ fn hub_error(e: HubError) -> RpcError {
     match e.data {
         Some(d) => err.with_data(d),
         None => err,
+    }
+}
+
+/// Chat may not start a turn while the Chat ranking is missing: the caller gets
+/// [`tamma_providers::roles::NEEDS_RANKING`] (with the project and the role) and asks the
+/// person, instead of Tamma picking an account on their behalf. A workflow (whatever starts
+/// it, an approval included) is checked for the roles its steps use where every workflow
+/// starts (`Agent::ready`), and Tamma AI runs in `brain.run.start`.
+pub(crate) fn require_rankings(
+    state: &ServerState,
+    method: &str,
+    raw: Option<&Value>,
+) -> Result<(), RpcError> {
+    // Injected workflow ports (not the accounts) do this work.
+    let only: Option<&[&str]> = match method {
+        "orc.chat" => Some(&["chat"]),
+        _ => return Ok(()),
+    };
+    if !state.workflows_use_accounts {
+        return Ok(());
+    }
+    // Chat without a project belongs to the default one.
+    let project = raw
+        .and_then(|r| r.get("project_id"))
+        .and_then(Value::as_str)
+        .unwrap_or("default");
+    require_ranking(state, Some(project), only)
+}
+
+/// For a Tamma AI run, which calls out and can spend money: an account must exist and every
+/// kind of work must have a ranking.
+/// Fails unless an account exists and each of `routing_roles` is ranked for the project
+/// (`None`: globally). Without the accounts state nothing could do the work: refuse, never skip.
+pub(crate) fn require_ready_for(
+    state: &ServerState,
+    project: Option<&str>,
+    routing_roles: &[&str],
+) -> Result<(), RpcError> {
+    hub_of(state)?
+        .require_ready_for(project, routing_roles)
+        .map_err(hub_error)
+}
+
+fn require_ranking(
+    state: &ServerState,
+    project: Option<&str>,
+    only: Option<&[&str]>,
+) -> Result<(), RpcError> {
+    match &state.providers {
+        Some(hub) => hub.require_rankings(project, only).map_err(hub_error),
+        None => Ok(()),
     }
 }
 
@@ -297,8 +350,11 @@ fn call(
         "provider.quota.redeem" => hub.redeem(params::<RedeemSpec>(raw)?),
         "provider.routing.chain.get" => Ok(hub.effective_chain(params::<RouteSpec>(raw)?)),
         "provider.routing.chain.set" => hub.set_chain(params::<ChainSetSpec>(raw)?),
+        "provider.routing.switching.set" => hub.set_switching(params::<SwitchingSetSpec>(raw)?),
         "provider.routing.chain.remove" => hub.remove_chain(params::<ChainRemoveSpec>(raw)?),
         "provider.routing.simulate" => hub.simulate(params::<RouteSpec>(raw)?),
+        "provider.roles.get" => Ok(hub.roles(params::<RolesGetSpec>(raw)?)),
+        "provider.roles.set" => hub.set_roles(params::<RolesSetSpec>(raw)?),
         "provider.routing.select" => hub.select(params::<RouteSpec>(raw)?),
         "provider.turn.run" => hub.run_turn(params::<TurnSpec>(raw)?),
         "provider.handoff.plan" => {

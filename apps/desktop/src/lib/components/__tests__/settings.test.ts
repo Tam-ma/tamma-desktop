@@ -51,6 +51,8 @@ describe("Settings: one home, two levels", () => {
     await userEvent.keyboard("{ArrowDown}");
     expect(within(hub).getByTestId("settings-page-providers-accounts")).toHaveFocus();
     await userEvent.keyboard("{ArrowDown}");
+    expect(within(hub).getByTestId("settings-page-providers-work-roles")).toHaveFocus();
+    await userEvent.keyboard("{ArrowDown}");
     expect(within(hub).getByTestId("settings-page-providers-fallback")).toHaveFocus();
     await userEvent.keyboard("{Enter}");
     at("providers", "fallback");
@@ -231,11 +233,6 @@ describe("Settings: one home, two levels", () => {
     expect(within(studio).getByTestId("simulate-routing")).toBeInTheDocument();
     expect(within(studio).queryByRole("region", { name: "Role policy" })).toBeNull();
     expect(within(studio).queryByRole("radiogroup", { name: "Smart presets" })).toBeNull();
-
-    ui.setSettingsSection("providers", "roles");
-    await waitFor(() => expect(within(studio).getByRole("region", { name: "Role policy" })).toBeInTheDocument());
-    expect(within(studio).queryByRole("region", { name: "Model switching" })).toBeNull();
-    expect(within(studio).queryByTestId("simulate-routing")).toBeNull();
 
     ui.setSettingsSection("advanced", "file");
     await waitFor(() => expect(within(studio).getByRole("textbox", { name: "Config TOML" })).toBeInTheDocument());

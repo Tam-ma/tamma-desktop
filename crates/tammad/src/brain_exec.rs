@@ -5,7 +5,8 @@
 //!   hub routes only to accounts whose driver genuinely enforces them and otherwise fails
 //!   closed (`provider_turn.restrictions_unenforced`). The turn is marked `ephemeral`, so
 //!   the compiled brief and the model output are kept out of the hub's persisted lineage;
-//!   only a SHA-256 digest of the output goes into the receipt. The hub's account list is also the `orc/decide` provider offer.
+//!   only a SHA-256 digest of the output goes into the receipt. Each step names a role; the
+//!   hub resolves it through that role's ranking (never an account named by the service).
 //!
 //! Verification and delivery run inside a project-managed checkout. Only the immutable,
 //! locally verified and approved commit can enter the normal forge effect ledger.
@@ -18,9 +19,7 @@ use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, FnApprovals};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
 use serde_json::Value;
-use tamma_brain_client::protocol::{
-    DocumentKind, ExactCall, ModelOffer, ModelTier, ProviderOffer, Role,
-};
+use tamma_brain_client::protocol::{DocumentKind, ExactCall, Role};
 use tamma_brain_client::{Artifact, CallOutcome, CallStatus, ExactCallExecutor, StepContext};
 use tamma_providers::driver::{valid_tool_name, MAX_ALLOWED_TOOLS};
 use tamma_providers::hub::{TurnSpec, RESTRICTIONS_UNENFORCED};
@@ -34,6 +33,8 @@ const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 struct Delivery {
     change: Option<Value>,
     authors: Vec<String>,
+    /// The model each of `authors` used (same order).
+    author_models: Vec<String>,
     verified: bool,
     approved: bool,
     check_output: Zeroizing<String>,
@@ -230,6 +231,12 @@ Return a JSON object with:
             } else {
                 Vec::new()
             },
+            review_author_models: if role == Role::Reviewer {
+                delivery.author_models.clone()
+            } else {
+                Vec::new()
+            },
+            start_at: None,
             ephemeral: true,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
@@ -293,11 +300,21 @@ Return a JSON object with:
                         .pointer("/selected/instance_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
+                    // Every step that produced content (a plan, a spec, a change, a test) is an
+                    // author: a later review must not be one of them, nor resume their session.
+                    if role != Role::Reviewer {
                         if let Some(author) = &provider {
-                            if !delivery.authors.contains(author) {
-                                delivery.authors.push(author.clone());
-                            }
+                            let model = v
+                                .get("model_used")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_owned();
+                            record_author(
+                                &mut delivery.authors,
+                                &mut delivery.author_models,
+                                author,
+                                model,
+                            );
                         }
                     }
                     let review_details =
@@ -576,55 +593,9 @@ Return a JSON object with:
 }
 
 impl ExactCallExecutor for DaemonExecutor {
-    fn provider_offers(&self) -> Vec<ProviderOffer> {
-        let Some(hub) = &self.hub else {
-            return Vec::new();
-        };
-        let listed = hub.list(false);
-        listed
-            .get("accounts")
-            .and_then(Value::as_array)
-            .map(|accounts| {
-                accounts
-                    .iter()
-                    .filter(|a| a.get("enabled").and_then(Value::as_bool).unwrap_or(false))
-                    .filter_map(|a| {
-                        let provider = a.get("instance_id")?.as_str()?.to_owned();
-                        let healthy = !matches!(
-                            a.get("status").and_then(Value::as_str),
-                            Some("exhausted" | "cooldown")
-                        );
-                        let models = a
-                            .get("models")
-                            .and_then(Value::as_array)
-                            .map(|ms| {
-                                ms.iter()
-                                    .filter_map(|m| {
-                                        m.as_str()
-                                            .or_else(|| m.get("model_id").and_then(Value::as_str))
-                                            .or_else(|| m.get("id").and_then(Value::as_str))
-                                    })
-                                    .take(32)
-                                    .map(|id| ModelOffer {
-                                        model_id: id.to_owned(),
-                                        tier: ModelTier::Balanced,
-                                        cost_weight: None,
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some(ProviderOffer {
-                            provider,
-                            healthy,
-                            models,
-                        })
-                    })
-                    .take(16)
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
+    // No `provider_offers`: a Tamma AI step names a role, never an account. Each role turn
+    // routes through that role's ranking on this computer (Settings → Providers → Roles), so the decision
+    // service is never offered or asked to pick a provider account.
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
@@ -956,8 +927,36 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     }
 }
 
+/// Adds `(account, model)` to the authors unless that exact pair is already there: one account
+/// that wrote with two models is two authors (each model is excluded from reviewing).
+fn record_author(
+    authors: &mut Vec<String>,
+    models: &mut Vec<String>,
+    account: &str,
+    model: String,
+) {
+    let known = authors
+        .iter()
+        .zip(models.iter())
+        .any(|(a, m)| a.eq_ignore_ascii_case(account) && *m == model);
+    if !known {
+        authors.push(account.to_owned());
+        models.push(model);
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn an_account_that_wrote_with_two_models_is_two_authors() {
+        let (mut authors, mut models) = (Vec::new(), Vec::new());
+        super::record_author(&mut authors, &mut models, "claude-1", "sonnet".into());
+        super::record_author(&mut authors, &mut models, "claude-1", "opus".into());
+        super::record_author(&mut authors, &mut models, "CLAUDE-1", "sonnet".into());
+        assert_eq!(authors, ["claude-1", "claude-1"]);
+        assert_eq!(models, ["sonnet", "opus"]);
+    }
     use super::*;
 
     #[test]

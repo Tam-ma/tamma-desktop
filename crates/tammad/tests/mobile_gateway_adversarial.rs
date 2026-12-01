@@ -1056,6 +1056,9 @@ async fn remote_allowlist_refuses_every_local_or_terminal_method() {
         json!({"thread_id": "t", "text": "hi", "mode": "yolo"}),
         json!({"text": "hi", "agent_token": "forged"}),
         json!({"text": "hi", "mode": "restart"}),
+        // Choosing the account, model or options for a turn is Desktop's alone.
+        json!({"text": "hi", "model": {"instance_id": "work", "model": "opus"}}),
+        json!({"text": "hi", "options": {"fast_mode": true}}),
     ] {
         assert_eq!(
             wire_cmd(&mut wa, &mut sa, "orc.prompt", params.clone(), now)

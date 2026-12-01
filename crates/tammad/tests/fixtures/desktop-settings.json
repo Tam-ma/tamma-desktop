@@ -1,10 +1,24 @@
 {
+  "switching": {
+    "op": {
+      "op": "routing_switching_set",
+      "threshold": 88,
+      "within_tier": true,
+      "switch_back": true
+    },
+    "method": "provider.routing.switching.set",
+    "params": {
+      "mode": "auto_within_tier",
+      "preemptive_threshold_pct": 88,
+      "auto_return_on_recovery": true
+    }
+  },
   "order": {
     "op": {
-      "op": "routing_order_set",
-      "orders": [
+      "op": "roles_set",
+      "roles": [
         {
-          "role": "implementer",
+          "role": "developer",
           "entries": [
             {
               "instance_id": "codex-work",
@@ -29,41 +43,13 @@
             }
           ]
         }
-      ],
-      "within_tier": true,
-      "switch_back": true,
-      "expected_revision": 0,
-      "threshold": 88
+      ]
     },
-    "method": "provider.routing.chain.set",
+    "method": "provider.roles.set",
     "params": {
-      "chain": {
-        "id": "desktop-implementer",
-        "scope": {
-          "role": "implementer"
-        },
-        "entries": [
-          {
-            "instance_id": "codex-work",
-            "model": "gpt-test"
-          },
-          {
-            "instance_id": "claude-work",
-            "model": "claude-test"
-          }
-        ],
-        "policy": {
-          "mode": "auto_within_tier",
-          "auto_return_on_recovery": true,
-          "preemptive_threshold_pct": 88
-        }
-      },
-      "additional_chains": [
+      "roles": [
         {
-          "id": "desktop-tester",
-          "scope": {
-            "role": "tester"
-          },
+          "role": "developer",
           "entries": [
             {
               "instance_id": "codex-work",
@@ -73,15 +59,22 @@
               "instance_id": "claude-work",
               "model": "claude-test"
             }
-          ],
-          "policy": {
-            "mode": "auto_within_tier",
-            "auto_return_on_recovery": true,
-            "preemptive_threshold_pct": 88
-          }
+          ]
+        },
+        {
+          "role": "tester",
+          "entries": [
+            {
+              "instance_id": "codex-work",
+              "model": "gpt-test"
+            },
+            {
+              "instance_id": "claude-work",
+              "model": "claude-test"
+            }
+          ]
         }
-      ],
-      "expected_revision": 0
+      ]
     }
   },
   "dial": {

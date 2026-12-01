@@ -468,6 +468,22 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 "Switch a thread's provider account.",
             ),
             d(
+                "platform-task:roles.ranking.update",
+                "model-invocation",
+                "mutating",
+                true,
+                ALWAYS_HUMAN,
+                "Change which accounts and models do each kind of work.",
+            ),
+            d(
+                "platform-task:roles.switching.update",
+                "model-invocation",
+                "mutating",
+                true,
+                ALWAYS_HUMAN,
+                "Change how Tamma switches accounts when one runs out.",
+            ),
+            d(
                 "effect:secret.rotate",
                 "secrets",
                 "destructive",
@@ -1092,6 +1108,24 @@ mod tests {
 
         let unknown = resolve_threshold(cat, &policy, "tool:nope", 100);
         assert_eq!(unknown.decision, Decision::Denied);
+    }
+
+    #[test]
+    fn changing_who_does_each_kind_of_work_always_asks() {
+        let cat = shipped_catalog();
+        let policy = AutonomyPolicy {
+            global_dial: 100,
+            ..AutonomyPolicy::default()
+        };
+        // Even at the highest dial, a person decides.
+        for action in [
+            "platform-task:roles.ranking.update",
+            "platform-task:roles.switching.update",
+        ] {
+            let r = resolve_threshold(cat, &policy, action, 100);
+            assert_eq!(r.decision, Decision::Human, "{action}");
+            assert!(!r.automated, "{action}");
+        }
     }
 
     #[test]

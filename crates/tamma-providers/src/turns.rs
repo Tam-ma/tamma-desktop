@@ -148,6 +148,8 @@ fn yes() -> bool {
 impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
+            review_author_models: Vec::new(),
+            start_at: None,
             required_session: None,
             approval_policy: Default::default(),
             cwd: None,
@@ -805,6 +807,8 @@ impl ActiveTurnRegistry {
         let timeout = spec.approval_timeout();
         let interactive = spec.interactive;
         let spec = spec.turn_spec();
+        // Work nobody ranked never starts: the caller hears it now, not from the worker.
+        hub.require_turn_ranked(&spec)?;
         let (turn, exec) = self.register(
             hub.decisions.clone(),
             &spec,

@@ -66,20 +66,34 @@ fn reason(e: &tamma_providers::HubError) -> Option<&str> {
 }
 
 #[test]
-fn signed_in_account_serves_turns_without_a_matching_chain() {
+fn turns_without_a_saved_ranking_ask_and_never_run() {
     let dir = tempfile::tempdir().unwrap();
     let (factory, hub) = hub(dir.path(), &["only"]);
+    // Only the implementer has a ranking: a Chat turn is refused, never routed for the person.
     let request = json!({"workflow_id":"fresh","input":"hello"});
-    let result = hub.run_turn(spec(request.clone())).unwrap();
+    let error = hub.run_turn(spec(request.clone())).unwrap_err();
+    let data = error.data.clone().unwrap();
+    assert_eq!(
+        data["code"],
+        tamma_providers::roles::NEEDS_RANKING,
+        "{data}"
+    );
+    assert_eq!(data["roles"], json!(["chat"]), "{data}");
+    assert!(
+        error.message.contains("Settings → Providers → Roles"),
+        "{error:?}"
+    );
+    assert_eq!(factory.account("only").counters().turns, 0);
+
+    // With a ranking, the turn runs on the ranked account.
+    hub.set_chain(spec(json!({"chain": {
+        "id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+        "entries": [{"instance_id": "only", "model": "m"}]
+    }})))
+    .unwrap();
+    let result = hub.run_turn(spec(request)).unwrap();
     assert_eq!(result["status"], "completed");
     assert_eq!(result["selected"]["instance_id"], "only");
-    use tamma_providers::setup::{AuthState, AuthStatus};
-    factory
-        .account("only")
-        .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
-    let error = hub.run_turn(spec(request)).unwrap_err();
-    assert_eq!(reason(&error), Some("provider_turn.no_ready_provider"));
-    assert!(error.message.contains("Settings → Providers"));
     assert_eq!(factory.account("only").counters().turns, 1);
 }
 
@@ -237,7 +251,7 @@ fn legacy_subscription_policy_loads_and_is_removed_on_save() {
 }
 
 #[test]
-fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
+fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
     let dir = tempfile::tempdir().unwrap();
     let factory = ScriptedFactory::new();
     let sink: EventSink = Arc::new(|_| {});
@@ -262,12 +276,24 @@ fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
         .unwrap(),
     );
 
-    // Only a non-enforcing account signed in, with no custom chain (uses default automatic chain).
+    // Only a non-enforcing account signed in and ranked for every kind of work.
     hub.register(spec(json!({
         "instance_id": "codex-only", "driver": "codex", "account": "codex-only",
         "account_home": "isolated", "models": ["m"]
     })))
     .unwrap();
+    let rank = |ids: &[&str]| {
+        let entries: Vec<Value> = ids
+            .iter()
+            .map(|id| json!({"instance_id": id, "model": "m"}))
+            .collect();
+        let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+            .iter()
+            .map(|w| json!({"role": w.id, "entries": entries}))
+            .collect();
+        hub.set_roles(spec(json!({"roles": roles}))).unwrap();
+    };
+    rank(&["codex-only"]);
     factory
         .account("codex-only")
         .set_enforces_restrictions(false);
@@ -285,14 +311,15 @@ fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
     assert_eq!(reason(&err), Some(RESTRICTIONS_UNENFORCED), "{err:?}");
     assert_eq!(factory.account("codex-only").counters().turns, 0);
 
-    // Add an enforcing Claude account: implementer runs on Claude, but on review
-    // (`review_authors = ["claude-1"]`) only non-enforcing Codex remains, so the gate must
-    // still fail closed with `RESTRICTIONS_UNENFORCED`.
+    // Add an enforcing Claude account: implementer runs on Claude. On review
+    // (`review_authors = ["claude-1"]`) the non-enforcing Codex account is never used: the
+    // review stays on the enforcing Claude account (another model or a fresh session).
     hub.register(spec(json!({
         "instance_id": "claude-1", "driver": "claude", "account": "claude-1",
         "account_home": "isolated", "models": ["m"]
     })))
     .unwrap();
+    rank(&["codex-only", "claude-1"]);
 
     let ok = hub
         .run_turn(spec(json!({
@@ -307,7 +334,7 @@ fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
     assert_eq!(ok["status"], "completed", "{ok}");
     assert_eq!(ok["selected"]["instance_id"], "claude-1", "{ok}");
 
-    let err = hub
+    let review = hub
         .run_turn(spec(json!({
             "workflow_id": "wf-review-gate",
             "role": "reviewer",
@@ -317,14 +344,18 @@ fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
             "allowed_tools": ["Read"],
             "max_turns": 2
         })))
-        .unwrap_err();
-    assert_eq!(reason(&err), Some(RESTRICTIONS_UNENFORCED), "{err:?}");
+        .unwrap();
+    assert_eq!(review["status"], "completed", "{review}");
+    assert_eq!(review["selected"]["instance_id"], "claude-1", "{review}");
+    assert_ne!(
+        review["reviewer_independence"], "cross_provider",
+        "{review}"
+    );
     assert_eq!(factory.account("codex-only").counters().turns, 0);
 
-    // When no second reviewer exists at all, report `workflow.review.no_second_account`, not
-    // `restrictions_unenforced`.
+    // With only the author's account left, the review still runs (never blocks).
     hub.remove("codex-only", None).unwrap();
-    let err = hub
+    let single = hub
         .run_turn(spec(json!({
             "workflow_id": "wf-single-reviewer",
             "role": "reviewer",
@@ -334,10 +365,6 @@ fn default_chain_and_review_authors_fail_closed_with_restrictions_unenforced() {
             "allowed_tools": ["Read"],
             "max_turns": 2
         })))
-        .unwrap_err();
-    assert_eq!(
-        reason(&err),
-        Some("workflow.review.no_second_account"),
-        "{err:?}"
-    );
+        .unwrap();
+    assert_eq!(single["status"], "completed", "{single}");
 }

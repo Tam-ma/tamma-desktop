@@ -1,10 +1,12 @@
 //! Dry-run findings on v0.1.10:
-//! - default stage routing must follow the Chat account and the user's saved order, never the
+//! - a stage with no saved order is never routed for the person (it asks: `ROLES.NEEDS_RANKING`);
+//!   the order it suggests follows the Chat account and the user's saved order, never the
 //!   account id order;
 //! - the Claude built-in catalog lists the full model ids next to the aliases, and role rules
 //!   accept them;
-//! - an "independent" reviewer is a different signed-in identity, not just a different folder;
-//! - a missing independent reviewer is detectable before any turn is spent.
+//! - the signed-in identity is stored only as a salted hash.
+//!
+//! Who reviews whom is covered in `roles_routing.rs` (a review never blocks).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::sync::Arc;
@@ -52,10 +54,6 @@ fn add(hub: &Arc<ProviderHub>, id: &str, driver: &str) {
     .unwrap();
 }
 
-fn reason(e: &tamma_providers::HubError) -> Option<&str> {
-    e.data.as_ref()?.get("reason")?.as_str()
-}
-
 fn planner_turn(hub: &ProviderHub, wf: &str) -> Value {
     hub.run_turn(spec(json!({
         "workflow_id": wf, "role": "planner", "task": "plan", "input": "plan it"
@@ -63,8 +61,36 @@ fn planner_turn(hub: &ProviderHub, wf: &str) -> Value {
     .unwrap()
 }
 
+/// A planner turn with no saved ranking is refused: Tamma asks instead of choosing.
+fn refused(hub: &ProviderHub, wf: &str, project: Option<&str>) {
+    let err = hub
+        .run_turn(spec(json!({
+            "workflow_id": wf, "project_id": project, "role": "planner", "task": "plan",
+            "input": "plan it"
+        })))
+        .expect_err("no ranking: never routed for the person");
+    let data = err.data.unwrap();
+    assert_eq!(
+        data["code"],
+        tamma_providers::roles::NEEDS_RANKING,
+        "{data}"
+    );
+    assert_eq!(data["roles"], json!(["architect"]), "{data}");
+    assert_eq!(data["project_id"], json!(project), "{data}");
+}
+
+/// The order the Roles page and the first-run question suggest.
+fn suggested(hub: &ProviderHub, project: Option<&str>) -> Vec<String> {
+    hub.roles(spec(json!({"project_id": project})))["suggested"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["instance_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
 #[test]
-fn stages_without_an_order_follow_the_chat_account_not_id_order() {
+fn stages_without_an_order_ask_and_suggest_the_chat_account_not_id_order() {
     let dir = tempfile::tempdir().unwrap();
     let (_factory, hub) = open(dir.path());
     // "antigravity-1" sorts before "claude-1"; the user picked Claude for Chat.
@@ -75,12 +101,12 @@ fn stages_without_an_order_follow_the_chat_account_not_id_order() {
         "entries": [{"instance_id": "claude-1", "model": ""}]
     }})))
     .unwrap();
-    let out = planner_turn(&hub, "wf-chat-default");
-    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    refused(&hub, "wf-chat-default", None);
+    assert_eq!(suggested(&hub, None)[0], "claude-1");
 }
 
 #[test]
-fn stages_without_an_order_follow_the_saved_order_of_other_roles() {
+fn stages_without_an_order_suggest_the_saved_order_of_other_roles() {
     let dir = tempfile::tempdir().unwrap();
     let (_factory, hub) = open(dir.path());
     add(&hub, "antigravity-1", "antigravity");
@@ -91,19 +117,21 @@ fn stages_without_an_order_follow_the_saved_order_of_other_roles() {
         "entries": [{"instance_id": "codex-1", "model": ""}, {"instance_id": "antigravity-1", "model": ""}]
     }})))
     .unwrap();
-    let out = planner_turn(&hub, "wf-saved-order");
-    assert_eq!(out["selected"]["instance_id"], "codex-1", "{out}");
+    refused(&hub, "wf-saved-order", None);
+    assert_eq!(suggested(&hub, None), ["codex-1", "antigravity-1"]);
 }
 
 #[test]
-fn with_no_saved_order_the_main_coding_tools_come_before_id_order() {
+fn with_no_saved_order_the_main_coding_tools_are_suggested_before_id_order() {
     let dir = tempfile::tempdir().unwrap();
     let (_factory, hub) = open(dir.path());
     add(&hub, "antigravity-1", "antigravity");
     add(&hub, "claude-1", "claude");
-    let out = planner_turn(&hub, "wf-no-order");
-    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    refused(&hub, "wf-no-order", None);
+    assert_eq!(suggested(&hub, None), ["claude-1", "antigravity-1"]);
+    // The effective-order view shows the same suggestion, marked automatic.
     let effective = hub.effective_chain(spec(json!({"role": "planner"})));
+    assert_eq!(effective["automatic"], true);
     let order: Vec<&str> = effective["chain"]["entries"]
         .as_array()
         .unwrap()
@@ -172,61 +200,6 @@ fn signed_in_as(factory: &ScriptedFactory, id: &str, identity: &str) {
     let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
     status.identity = tamma_providers::setup::identity_key(Some(identity), None);
     factory.account(id).set_auth(status);
-}
-
-fn review(hub: &ProviderHub, wf: &str, author: &str) -> Result<Value, tamma_providers::HubError> {
-    hub.run_turn(spec(json!({
-        "workflow_id": wf, "role": "reviewer", "task": "review", "input": "review it",
-        "review_authors": [author]
-    })))
-}
-
-#[test]
-fn two_folders_signed_in_to_the_same_account_are_not_independent() {
-    let dir = tempfile::tempdir().unwrap();
-    let (factory, hub) = open(dir.path());
-    add(&hub, "claude-a", "claude");
-    add(&hub, "claude-b", "claude");
-    signed_in_as(&factory, "claude-a", "same@example.invalid");
-    signed_in_as(&factory, "claude-b", "same@example.invalid");
-    // The sign-in check records the identity on each account.
-    hub.setup_check("claude-a").unwrap();
-    hub.setup_check("claude-b").unwrap();
-    let err = review(&hub, "wf-same", "claude-a").unwrap_err();
-    assert_eq!(reason(&err), Some("workflow.review.no_second_account"));
-    assert!(!hub.independent_reviewer_available(None, Some("planner")));
-    // The identity is stored as a hash, never as the raw email.
-    let listed = hub.list(false).to_string();
-    assert!(!listed.contains("same@example.invalid"), "{listed}");
-
-    // A different signed-in identity in the second folder is independent.
-    signed_in_as(&factory, "claude-b", "other@example.invalid");
-    hub.setup_check("claude-b").unwrap();
-    let ok = review(&hub, "wf-other", "claude-a").unwrap();
-    assert_eq!(ok["selected"]["instance_id"], "claude-b", "{ok}");
-    assert!(hub.independent_reviewer_available(None, Some("planner")));
-}
-
-#[test]
-fn unknown_identity_falls_back_to_a_different_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_factory, hub) = open(dir.path());
-    add(&hub, "claude-a", "claude");
-    add(&hub, "claude-b", "claude");
-    let ok = review(&hub, "wf-unknown", "claude-a").unwrap();
-    assert_eq!(ok["selected"]["instance_id"], "claude-b", "{ok}");
-}
-
-#[test]
-fn a_single_account_is_known_to_have_no_reviewer_before_any_turn() {
-    let dir = tempfile::tempdir().unwrap();
-    let (factory, hub) = open(dir.path());
-    add(&hub, "claude-1", "claude");
-    assert!(!hub.independent_reviewer_available(None, Some("planner")));
-    assert!(!hub.independent_reviewer_available(None, None));
-    assert_eq!(factory.account("claude-1").counters().turns, 0);
-    add(&hub, "codex-1", "codex");
-    assert!(hub.independent_reviewer_available(None, Some("planner")));
 }
 
 #[test]
@@ -305,27 +278,14 @@ fn another_projects_chat_account_never_leaks_into_this_projects_order() {
         }})))
         .unwrap();
     }
-    let planner = |project: &str, wf: &str| {
-        hub.run_turn(spec(json!({
-            "workflow_id": wf, "project_id": project, "role": "planner", "task": "plan",
-            "input": "plan it"
-        })))
-        .unwrap()
-    };
-    assert_eq!(
-        planner("shop", "wf-shop")["selected"]["instance_id"],
-        "antigravity-1"
-    );
-    assert_eq!(
-        planner("blog", "wf-blog")["selected"]["instance_id"],
-        "codex-1"
-    );
+    refused(&hub, "wf-shop", Some("shop"));
+    assert_eq!(suggested(&hub, Some("shop"))[0], "antigravity-1");
+    assert_eq!(suggested(&hub, Some("blog"))[0], "codex-1");
     // Blog's Chat account is signed out: the next choice must not be the shop's.
     factory
         .account("codex-1")
         .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
-    let out = planner("blog", "wf-blog-2");
-    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    assert_eq!(suggested(&hub, Some("blog")), ["claude-1", "antigravity-1"]);
     let order: Vec<String> = hub
         .effective_chain(spec(json!({"role": "planner", "project_id": "blog"})))["chain"]
         ["entries"]

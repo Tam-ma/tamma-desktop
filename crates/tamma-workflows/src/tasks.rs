@@ -322,7 +322,8 @@ pub(crate) struct NewTask {
     pub always_escalate: bool,
 }
 
-/// Task kind for "No independent reviewer is available" (see `engine::ask_for_reviewer`).
+/// Task kind of the retired "Who should review this work?" question (see
+/// `engine::close_reviewer_question`).
 pub(crate) const REVIEWER_TASK: &str = "reviewer";
 
 fn options_for(kind: &str, escalated: bool) -> Value {
@@ -333,11 +334,10 @@ fn options_for(kind: &str, escalated: bool) -> Value {
         ]);
     }
     if kind == REVIEWER_TASK {
-        // `add_account` only opens Settings → AI accounts; the card stays open until the
-        // person reviews it themselves, tries again, or cancels.
+        // Only a question left open by an earlier version (reviews no longer ask): the run
+        // closes it itself on its next step.
         return json!([
             {"id": "accept", "label": "Review it myself", "votes": 0, "recommended": true},
-            {"id": "add_account", "label": "Add an account", "votes": 0, "recommended": false},
             {"id": "retry", "label": "Try again", "votes": 0, "recommended": false},
             {"id": "reject", "label": "Cancel", "votes": 0, "recommended": false},
         ]);
@@ -649,7 +649,7 @@ impl Workflows {
                     return Err(WorkflowError::invalid("only a reviewer question can be tried again"));
                 }
                 TaskResponse::RequestRevision | TaskResponse::Escalate if task.kind == REVIEWER_TASK => {
-                    return Err(WorkflowError::invalid("review it yourself, try again after adding an account, or cancel"));
+                    return Err(WorkflowError::invalid("accept the work as it is, try the review again, or reject it"));
                 }
                 _ => {}
             }

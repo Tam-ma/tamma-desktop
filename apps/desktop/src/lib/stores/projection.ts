@@ -1096,7 +1096,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         status: existing?.status ?? "pending",
         at: at(ev),
         severity: oneOf(p["severity"], ["normal", "always_escalate"] as const) ?? "normal",
-        options: options(p["options"]),
+        // A reviewer question saved by an earlier version may still offer "Add an account";
+        // reviews never need a second account now, so that choice is dropped.
+        options: options(p["options"]).filter((o) => !(taskKind === "reviewer" && o.id === "add_account")),
         myVote: existing?.myVote ?? null,
         lockedOption: existing?.lockedOption ?? null,
         source: isTask ? "task" : (existing?.source ?? "lawh"),

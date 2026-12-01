@@ -1015,20 +1015,32 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
             }
         })
     };
+    let mut chains = vec![
+        role_chains("analyst", "fixture", "model-clarity"),
+        role_chains("planner", "fixture", "model-plan"),
+        role_chains("tester", "fixture", "model-test-plan"),
+        role_chains("implementer", "fixture", "model-implement"),
+        role_chains("reviewer", "fixture-reviewer", "model-review"),
+        role_chains("debugger", "fixture", "model-debug"),
+        role_chains("orchestrator", "fixture", "model-chat"),
+    ];
+    // Every other kind of work is ranked on the decoy: a stage that missed its own ranking
+    // would show up as the decoy model.
+    for role in tamma_providers::roles::WORK_ROLES
+        .iter()
+        .flat_map(|w| w.routing_roles.iter())
+    {
+        let id = format!("desktop-{role}");
+        if *role != "researcher" && !chains.iter().any(|c| c["id"] == id) {
+            chains.push(role_chains(role, "fixture", "decoy-default-sonnet"));
+        }
+    }
     call(
         &mut c,
         "provider.routing.chain.set",
         json!({
             "chain": role_chains("researcher", "fixture", "model-research"),
-            "additional_chains": [
-                role_chains("analyst", "fixture", "model-clarity"),
-                role_chains("planner", "fixture", "model-plan"),
-                role_chains("tester", "fixture", "model-test-plan"),
-                role_chains("implementer", "fixture", "model-implement"),
-                role_chains("reviewer", "fixture-reviewer", "model-review"),
-                role_chains("debugger", "fixture", "model-debug"),
-                role_chains("orchestrator", "fixture", "model-chat"),
-            ],
+            "additional_chains": chains,
             "expected_revision": 0,
         }),
     )

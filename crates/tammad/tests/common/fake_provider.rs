@@ -24,7 +24,33 @@ pub async fn register_pair(
         &["fixture-model"],
     )
     .await;
-    client.call("provider.routing.chain.set",json!({"chain":{"id":"fixture-chain","scope":{"project":project},"entries":[{"instance_id":"fixture","model":"fixture-model"},{"instance_id":"fixture-reviewer","model":"fixture-model"}]}})).await.unwrap();
+    rank_project(
+        client,
+        project,
+        json!([{"instance_id":"fixture","model":"fixture-model"},{"instance_id":"fixture-reviewer","model":"fixture-model"}]),
+    )
+    .await;
+}
+
+/// The person ranked `entries` for every kind of work in `project` (one chain per routing
+/// role, scoped to the project, saved in one change).
+pub async fn rank_project(client: &mut Client, project: &str, entries: Value) {
+    let mut chains: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .flat_map(|w| w.routing_roles.iter())
+        .map(|role| {
+            json!({"id": format!("fixture-{project}-{role}"), "scope": {"project": project, "role": role},
+                   "entries": entries})
+        })
+        .collect();
+    let first = chains.remove(0);
+    client
+        .call(
+            "provider.routing.chain.set",
+            json!({"chain": first, "additional_chains": chains}),
+        )
+        .await
+        .unwrap();
 }
 
 pub async fn register_with_models(

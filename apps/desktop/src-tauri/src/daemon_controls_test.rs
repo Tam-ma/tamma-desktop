@@ -87,6 +87,19 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
         .unwrap()
         .contains("No AI provider is ready"));
     invoke(&client, json!({"op":"provider_account_register","instance_id":"work","driver":"claude","models":["claude-opus-5-5"]})).await;
+    // An account exists but nobody chose it for Chat: Tamma asks instead of choosing.
+    let op: DaemonOp =
+        serde_json::from_value(json!({"op":"orc_chat","project_id":"work","text":"Plan it"}))
+            .unwrap();
+    let asked = execute_with_client(&client, &op)
+        .await
+        .expect_err("no Chat ranking yet");
+    assert_eq!(asked.code, "ROLES.NEEDS_RANKING", "{asked:?}");
+    let every_role: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "work", "model": ""}]}))
+        .collect();
+    invoke(&client, json!({"op":"roles_set","roles":every_role})).await;
     let driver = factory.account("work");
     driver.next_interactive_turn(InteractiveTurn {
         text_before: "Model reply".into(),
@@ -383,6 +396,11 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
             "billing": "subscription",
             "models": []
         }),
+    )
+    .await;
+    invoke(
+        &client,
+        json!({"op":"roles_set","roles":[{"role":"chat","entries":[{"instance_id":"claude-sub","model":""}]}]}),
     )
     .await;
     let driver = factory.account("claude-sub");

@@ -27,6 +27,8 @@
 //! * [`pricing`] / [`turn_usage`] / [`session_usage`] — the shipped API price table, per-turn
 //!   usage and equivalent-cost records (`COST.TURN.RECORDED`) and their totals, and usage read
 //!   from a tool's own session log when its protocol reports none.
+//! * [`roles`] — the kinds of work (roles) and their ranked accounts, and how independent a
+//!   reviewer is from the author.
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
 
 mod account_folder;
@@ -54,6 +56,7 @@ pub mod pricing;
 pub mod probers;
 pub mod profiles;
 pub mod registry;
+pub mod roles;
 pub mod session_usage;
 pub mod setup;
 pub mod turn_usage;

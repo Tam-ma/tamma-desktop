@@ -657,7 +657,12 @@ async fn project_conversation_fork_review_and_merge() {
         ]),
     )
     .await;
-    call(&mut c,"provider.routing.chain.set",json!({"chain":{"id":"project-test","scope":{"project":id},"entries":[{"instance_id":"fixture","model":"fixture-model"}]}})).await;
+    fake_provider::rank_project(
+        &mut c,
+        id,
+        json!([{"instance_id":"fixture","model":"fixture-model"}]),
+    )
+    .await;
     call(
         &mut c,
         "orc.chat",

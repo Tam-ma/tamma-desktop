@@ -215,6 +215,31 @@ async fn tamma_ai_free_and_paid_flows() {
     c.call("brain.workflow_consent", json!({})).await.unwrap();
     let v = ok(&tamma_async(p, &["ai", "device", "register", "--label", "ci", "--json"]).await);
     assert_eq!(v["device_registered"], true);
+    let before_ranking = mock.request_count();
+
+    // An account exists but nobody chose it for any kind of work yet: the run refuses before
+    // contacting Tamma AI and says where to choose them.
+    c.call(
+        "provider.account.register",
+        json!({"instance_id": "work", "driver": "claude", "account_home": "isolated", "models": ["opus"]}),
+    )
+    .await
+    .unwrap();
+    let unranked = tamma_async(p, &["ai", "run", "start", "feature.v1", "--title", "Fix"]).await;
+    assert_ne!(code(&unranked), 0);
+    let said = String::from_utf8_lossy(&unranked.stderr);
+    assert!(
+        said.contains("Settings → Providers → Roles") && said.contains("missing: chat"),
+        "{said}"
+    );
+    assert_eq!(mock.request_count(), before_ranking);
+    let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "work", "model": ""}]}))
+        .collect();
+    c.call("provider.roles.set", json!({"roles": roles}))
+        .await
+        .unwrap();
 
     // Without a registered project folder, `tamma ai run start` fails closed with a plain
     // message and non-zero exit code (exit 8 / `BRAIN.NO_WORKSPACE`).

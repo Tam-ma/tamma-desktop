@@ -103,6 +103,8 @@ pub struct ThreadRow {
     pub updated_at: String,
 }
 
+/// `threads.options` key holding the entry a person switched to for the next turn only.
+pub(crate) const NEXT_TURN_START: &str = "next_turn_start";
 pub(crate) const THREAD_COLS: &str = "thread_id, parent_thread_id, root_thread_id, root_workflow_id, project_id, kind, role_id, title, task, provider_instance_id, model_id, target_instance_id, options, workspace_mode, workspace_state, repo_path, base_ref, worktree_id, worktree_path, branch, work_state, autonomy_level, depth, generation, cancel_fenced, requires_approval, one_shot, panel_id, family, fork_of, fork_point, turns, tokens, summary, last_error, created_at, updated_at";
 
 impl ThreadRow {
@@ -817,14 +819,25 @@ impl Threads {
         if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
             return Err(ThreadsError::invalid("agents cannot restart threads"));
         }
-        if requested == "restart" {
-            return self.interrupt(&p.thread_id, Some(text), "restart", receipt);
-        }
         let running = self
             .driving
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&p.thread_id);
+        // A message that would start a turn for a kind of work nobody ranked is refused now,
+        // not later from the turn. A restart always starts one; a message into a running turn
+        // starts nothing new.
+        if requested == "restart" || !running {
+            let row = self.read(|c| load_thread(c, &p.thread_id))?;
+            let resolved = self.resolve_for(row.repo_path.as_deref())?;
+            self.cfg.providers.ready(
+                &crate::delegation::routing_role_of(&resolved, &row.role_id),
+                &row.project_id,
+            )?;
+        }
+        if requested == "restart" {
+            return self.interrupt(&p.thread_id, Some(text), "restart", receipt);
+        }
         let mut acknowledgement = None;
         let mut out = self.delivery_tx(receipt, |tx| {
             let mut row = load_thread(tx, &p.thread_id)?;
@@ -1428,6 +1441,19 @@ impl Threads {
                 .unwrap_or_else(|| row.role_id.clone());
             let agent_token = if resolved.value["agents"]["messaging"]["enabled"] == true { Some(crate::messaging::AgentToken::mint(tx,&row,&attempt_id)?) } else { None };
             let execution=self.steer_execution(&row.thread_id,&attempt_id);
+            // Where this one turn starts in the role's ranking: a person's live switch (used
+            // once, then cleared), or a review panel member's model family. Never a pin.
+            let start_at = match row.options.get(NEXT_TURN_START) {
+                Some(next) => {
+                    let start = next["instance_id"].as_str().map(|i| (i.to_owned(), next["model"].as_str().unwrap_or_default().to_owned()));
+                    let mut options = row.options.clone();
+                    if let Some(o) = options.as_object_mut() { o.remove(NEXT_TURN_START); }
+                    tx.execute("UPDATE threads SET options = ?2 WHERE thread_id = ?1", params![row.thread_id, options.to_string()])?;
+                    start
+                }
+                None if row.panel_id.is_some() => row.provider_instance_id.clone().map(|i| (i, row.model_id.clone().unwrap_or_default())),
+                None => None,
+            };
             Ok(Some(AttemptIntent {
                 message_id,
                 attempt_id,
@@ -1444,6 +1470,7 @@ impl Threads {
                     agent_token,
                     execution,
                     route: row.thread_id.clone(),
+                    start_at,
                     role: routing_role,
                     run_id: row.root_workflow_id.clone(),
                     project_id: row.project_id.clone(),
