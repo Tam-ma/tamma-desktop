@@ -881,3 +881,23 @@ fn validate_project_key(key: &str) -> Result<()> {
         ))
     }
 }
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+    use crate::testing::{assert_redacted_failure, Scripted};
+
+    #[test]
+    fn jira_search_error_redacts_credentials() {
+        assert_redacted_failure(&Scripted::new(), "POST", "/search", |api| {
+            post_read(api, "/search", &json!({})).map(drop)
+        });
+    }
+
+    #[test]
+    fn jira_effect_error_redacts_credentials() {
+        assert_redacted_failure(&Scripted::new(), "POST", "/transitions", |api| {
+            post_effect(api, "/transitions", &json!({}))
+        });
+    }
+}

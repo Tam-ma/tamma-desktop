@@ -184,6 +184,49 @@ mod tests {
     }
 
     #[test]
+    fn git_advertisement_error_redacts_credentials() {
+        let git = Git::system().unwrap();
+        crate::testing::assert_redacted_failure(
+            &crate::testing::Scripted::new(),
+            "GET",
+            "/info/refs",
+            |api| publish(api, &git, Path::new("."), "refs/heads/topic", "", "main"),
+        );
+    }
+
+    #[test]
+    fn git_receive_error_redacts_credentials() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path();
+        let git = Git::system().unwrap();
+        git.cmd(repo).args(["init", "-b", "main"]).run().unwrap();
+        git.cmd(repo)
+            .checkpoint_identity()
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "base",
+            ])
+            .run()
+            .unwrap();
+        let head = git.head(repo).unwrap().unwrap();
+        let line = format!("{head} refs/heads/main\n");
+        let advertisement = format!("{:04x}{line}0000", line.len() + 4);
+        let transport = crate::testing::Scripted::new();
+        transport.on(
+            "GET",
+            "/info/refs",
+            HttpResponse::new(200, advertisement.into_bytes()),
+        );
+        crate::testing::assert_redacted_failure(&transport, "POST", "/git-receive-pack", |api| {
+            publish(api, &git, repo, "refs/heads/topic", &head, "main")
+        });
+    }
+
+    #[test]
     fn receives_reviewed_commit_and_replays_without_force() {
         let tmp = tempfile::tempdir().unwrap();
         let repo = tmp.path();

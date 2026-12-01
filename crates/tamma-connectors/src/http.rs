@@ -711,56 +711,6 @@ mod tests {
             .contains("fake-echoed-secret-7777"));
     }
 
-    fn check_rejected_request(method: &str, path: &str, git: bool, mutation: bool) {
-        #[derive(Debug)]
-        struct Echo;
-        impl HttpTransport for Echo {
-            fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
-                let value = &req.headers[0].1;
-                Ok(HttpResponse::json(
-                    400,
-                    &json!({"message":format!("{} {value}", "x".repeat(260))}),
-                ))
-            }
-        }
-        let secret = Secret::new("fixture-opaque-prefix-extends-beyond-the-budget").unwrap();
-        let api = Api {
-            transport: &Echo,
-            base: "https://example.invalid".into(),
-            auth: Auth::Raw,
-            secret: &secret,
-            budgets: &Budgets::new(),
-            budget_key: "fixture".into(),
-        };
-        let response = if git {
-            api.send_bytes(method, path, "application/octet-stream", None, None)
-        } else {
-            api.send_checked(method, path, Some(&json!({})), mutation)
-        };
-        let error = response.unwrap_err();
-        assert!(!error.data.unwrap().to_string().contains("fixture-opaque"));
-    }
-
-    #[test]
-    fn jira_search_error_redacts_credentials() {
-        check_rejected_request("POST", "/search", false, false);
-    }
-
-    #[test]
-    fn jira_effect_error_redacts_credentials() {
-        check_rejected_request("POST", "/transitions", false, true);
-    }
-
-    #[test]
-    fn git_advertisement_error_redacts_credentials() {
-        check_rejected_request("GET", "/info/refs", true, false);
-    }
-
-    #[test]
-    fn git_receive_error_redacts_credentials() {
-        check_rejected_request("POST", "/git-receive-pack", true, true);
-    }
-
     #[test]
     fn redacts_opaque_secret_straddling_truncation_boundary() {
         #[derive(Debug)]
