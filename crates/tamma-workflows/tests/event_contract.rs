@@ -362,7 +362,7 @@ fn every_emitted_event_appends_to_a_real_store() {
         .filter(|e| e.event_type == "POLICY.AUTONOMY.CHANGED")
     {
         let v = e.payload["value"].as_i64().unwrap();
-        assert!((70..=100).contains(&v));
+        assert!((0..=100).contains(&v));
     }
     let d = first("LAWH.DECISION.PUBLISHED");
     assert!(

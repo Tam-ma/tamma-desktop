@@ -15,7 +15,7 @@ pub const MAX_URL_LEN: usize = 2048;
 pub const MAX_PROMPT_CHARS: usize = 4000;
 pub const MAX_ID_LEN: usize = 128;
 pub const MAX_SOURCE_LEN: usize = 64;
-pub const AUTONOMY_MIN: u8 = 70;
+pub const AUTONOMY_MIN: u8 = 0;
 pub const AUTONOMY_MAX: u8 = 100;
 
 /// Prefill for an externally requested new workflow. Never auto-executed.
@@ -337,7 +337,7 @@ fn parse_new(url: &Url) -> Result<DeepLinkRoute, DeepLinkError> {
         if !(AUTONOMY_MIN..=AUTONOMY_MAX).contains(&n) {
             return Err(DeepLinkError::InvalidValue(
                 "autonomy",
-                "must be within 70-100",
+                "must be within 0-100",
             ));
         }
         prefill.autonomy = Some(n);
@@ -554,7 +554,11 @@ mod tests {
 
     #[test]
     fn rejects_out_of_range_autonomy() {
-        for bad in ["69", "101", "-1", "eighty"] {
+        let DeepLinkRoute::New { prefill } = parse("tamma://new?autonomy=0").unwrap() else {
+            panic!("expected new route");
+        };
+        assert_eq!(prefill.autonomy, Some(0));
+        for bad in ["101", "-1", "eighty"] {
             assert!(
                 matches!(
                     parse(&format!("tamma://new?autonomy={bad}")),

@@ -40,9 +40,9 @@ public data class DialTick(val actionClass: String, val label: String, val allow
 
 public data class AutonomyPolicy(val value: Int, val ticks: List<DialTick>)
 
-/** Autonomy Dial bounds (70–100); the domain never lets a value outside escape. */
+/** Autonomy Dial bounds (0–100); the domain never lets a value outside escape. */
 public object AutonomyDial {
-    public const val MIN: Int = 70
+    public const val MIN: Int = 0
     public const val MAX: Int = 100
 
     public fun effectLine(value: Int, policy: AutonomyPolicy): String {

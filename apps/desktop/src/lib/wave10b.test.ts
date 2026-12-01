@@ -27,13 +27,15 @@ describe("policy dial (D6-2)", () => {
   ];
 
   it("ticks and the effect summary come from one read model and agree", () => {
-    for (const v of [70, 75, 84, 85, 100]) {
+    for (const v of [0, 70, 75, 84, 85, 100]) {
       const s = effectSummary(catalog, v);
       const reached = ticksFor(catalog, v).filter((t) => t.reached).flatMap((t) => t.labels);
       expect(s.auto).toEqual(reached);
       expect(s.floor).toEqual(["Deploy prod"]);
       expect(s.auto).not.toContain("Deploy prod");
     }
+    expect(effectSummary(catalog, 0).auto).toEqual([]);
+    expect(ticksFor(catalog, 0).map((t) => t.pos)).toEqual([75, 85, 95]);
     expect(nextUnlock(catalog, 80)).toEqual({ at: 85, labels: ["Bump deps"] });
     expect(nextUnlock(catalog, 100)).toBeNull();
   });
@@ -42,9 +44,11 @@ describe("policy dial (D6-2)", () => {
     expect(effectSummary([], 80).unavailable).toBe(true);
   });
 
-  it("clamps keyboard steps to 70–100 with Shift ±5", () => {
+  it("clamps keyboard steps to 0–100 with Shift ±5", () => {
     expect(stepDial(98, "ArrowUp", true)).toBe(100);
-    expect(stepDial(72, "ArrowDown", true)).toBe(70);
+    expect(stepDial(2, "ArrowDown", true)).toBe(0);
+    expect(stepDial(0, "ArrowDown", false)).toBe(0);
+    expect(stepDial(80, "Home", false)).toBe(0);
     expect(stepDial(80, "ArrowRight", false)).toBe(81);
     expect(stepDial(80, "x", false)).toBeNull();
   });

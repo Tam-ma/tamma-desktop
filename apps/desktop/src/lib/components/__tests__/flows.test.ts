@@ -142,7 +142,7 @@ describe("Global views & interactive panes", () => {
     await userEvent.click(screen.getByTestId("settings-page-advanced-file"));
     const toml = within(studio).getByRole("textbox", { name: "Config TOML" }) as HTMLTextAreaElement;
     expect(toml.value).toMatch(/autonomy = 100/);
-    await fireEvent.input(toml, { target: { value: toml.value.replace("autonomy = 100", "autonomy = 12") } });
+    await fireEvent.input(toml, { target: { value: toml.value.replace("autonomy = 100", "autonomy = 101") } });
     await waitFor(() => expect(within(studio).getByTestId("toml-issues")).toHaveTextContent(/L\d+\s*autonomy must be/));
     expect(within(studio).getByRole("button", { name: /^Apply$/ })).toBeDisabled();
     await userEvent.click(within(studio).getByRole("button", { name: "Discard" }));

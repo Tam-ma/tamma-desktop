@@ -26,6 +26,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     localStorage.clear();
     ui.load();
     ui.zen = false;
+    ui.dialOpen = false;
     ui.closeView();
     i18n.setLocale("en");
     announcer.reset();
@@ -53,6 +54,9 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     expect(within(pop).getAllByTestId("dial-tick").length).toBeGreaterThan(0);
     expect(within(pop).getByTestId("dial-midrun")).toHaveTextContent(/Approvals already given stay valid/);
     expect(within(pop).getByTestId("dial-floor")).toBeInTheDocument();
+    const slider = within(pop).getByRole("slider", { name: "Autonomy level" });
+    expect(slider).toHaveAttribute("aria-valuemin", "0");
+    expect(slider).toHaveAttribute("aria-valuemax", "100");
   });
 
   it("records a dial change from the status bar as an audited POLICY.CHANGED entry", async () => {
@@ -63,6 +67,14 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     const last = daemon.state.policyHistory.at(-1)!;
     expect(last).toMatchObject({ new: 90, surface: "status-bar" });
     expect(screen.getByRole("button", { name: "Autonomy dial 90" })).toBeInTheDocument();
+
+    ui.dispatch("openDial");
+    const pop = await screen.findByTestId("dial-popover");
+    const typed = within(pop).getByLabelText("Exact value");
+    await fireEvent.input(typed, { target: { value: "0" } });
+    await fireEvent.submit(typed.closest("form")!);
+    await waitFor(() => expect(screen.getByRole("button", { name: "Autonomy dial 0" })).toBeInTheDocument());
+    await waitFor(() => expect(daemon.state.policyHistory.at(-1)).toMatchObject({ new: 0, surface: "status-bar" }));
   });
 
   it("snoozing a pending decision never hides the pending badge, and undo lasts 8 s", async () => {

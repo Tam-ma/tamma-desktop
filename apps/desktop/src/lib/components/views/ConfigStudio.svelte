@@ -320,7 +320,7 @@
           <!-- In Settings the autonomy level has one home: Agents → Autonomy. -->
           <label class="block" hidden={page !== undefined}>
             <span class="mb-1 flex items-center justify-between text-[13px]">Autonomy dial <span class="font-mono font-semibold tabular-nums">{draft.autonomy}</span></span>
-            <input type="range" min="70" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
+            <input type="range" min="0" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
           </label>
           <Toggle label="Humans approve breaking changes" hint="A person is always asked about breaking changes, whatever the autonomy level." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
           <div class="flex items-center justify-between gap-4 py-1.5">

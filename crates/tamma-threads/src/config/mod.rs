@@ -245,7 +245,7 @@ impl Resolved {
         self.value["governance"]["min_autonomy"]
             .as_u64()
             .and_then(|v| u8::try_from(v).ok())
-            .unwrap_or(70)
+            .unwrap_or(0)
     }
 
     /// Live governance for a set of action keys: `denied` beats `human` beats `automated`.
@@ -739,7 +739,7 @@ fn merge(
                         let floor = match (child.as_str(), d.get(k), v) {
                             ("governance.min_autonomy", Some(old), new) => Some(json!(old
                                 .as_u64()
-                                .unwrap_or(70)
+                                .unwrap_or(0)
                                 .max(new.as_u64().unwrap_or(0)))),
                             ("governance.max_autonomy", Some(old), new) => Some(json!(old
                                 .as_u64()
@@ -1061,25 +1061,25 @@ fn layer_checks(l: &LayerDoc) -> Vec<Diagnostic> {
             .in_layer(l.layer),
         );
     }
-    if let Some(m) = g["min_autonomy"].as_u64() {
-        if m < 70 {
+    if let Some(m) = g["min_autonomy"].as_i64() {
+        if !(0..=100).contains(&m) {
             out.push(
                 Diagnostic::error(
                     "CONFIG.GOVERNANCE_FLOOR",
                     "governance.min_autonomy",
-                    "the autonomy floor cannot be lowered below the platform minimum of 70",
+                    "the autonomy floor must be an integer from 0 to 100",
                 )
                 .in_layer(l.layer),
             );
         }
     }
     if let Some(a) = l.doc["config"]["autonomy"].as_i64() {
-        if !(70..=100).contains(&a) {
+        if !(0..=100).contains(&a) {
             out.push(
                 Diagnostic::error(
                     "CONFIG.GOVERNANCE_FLOOR",
                     "config.autonomy",
-                    "autonomy must be an integer from 70 to 100",
+                    "autonomy must be an integer from 0 to 100",
                 )
                 .in_layer(l.layer),
             );
@@ -1179,7 +1179,7 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             ));
         }
     }
-    let min = v["governance"]["min_autonomy"].as_u64().unwrap_or(70);
+    let min = v["governance"]["min_autonomy"].as_u64().unwrap_or(0);
     let max = v["governance"]["max_autonomy"].as_u64().unwrap_or(100);
     match v["config"]["autonomy"].as_u64() {
         Some(a) if (min..=max).contains(&a) => {}

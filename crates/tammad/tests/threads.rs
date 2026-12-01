@@ -320,7 +320,7 @@ async fn d9_and_legacy_import_release_demo() {
         call(
             &mut c,
             "config.validate",
-            json!({"repo_path": repo, "content": "[governance]\nmin_autonomy = 5\n"})
+            json!({"repo_path": repo, "content": "[governance]\nmin_autonomy = -1\n"})
         )
         .await["valid"],
         false

@@ -2,7 +2,7 @@
   "$id": "urn:tamma:document-contracts:v1:autonomy-policy",
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "additionalProperties": false,
-  "description": "Autonomy Dial (70-100) policy snapshot with per-document, group and action overrides and always-escalate floors.",
+  "description": "Autonomy Dial (0-100) policy snapshot with per-document, group and action overrides and always-escalate floors.",
   "properties": {
     "actionAssignments": {
       "items": {
@@ -18,7 +18,7 @@
           },
           "minAutonomy": {
             "maximum": 101,
-            "minimum": 70,
+            "minimum": 0,
             "type": "integer"
           }
         },
@@ -77,7 +77,7 @@
           },
           "autonomy": {
             "maximum": 100,
-            "minimum": 70,
+            "minimum": 0,
             "type": "integer"
           },
           "documentType": {
@@ -118,7 +118,7 @@
     },
     "globalDial": {
       "maximum": 100,
-      "minimum": 70,
+      "minimum": 0,
       "type": "integer"
     },
     "groupAssignments": {
@@ -151,7 +151,7 @@
           },
           "minAutonomy": {
             "maximum": 101,
-            "minimum": 70,
+            "minimum": 0,
             "type": "integer"
           }
         },

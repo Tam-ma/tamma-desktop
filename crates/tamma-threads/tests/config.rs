@@ -168,7 +168,7 @@ fn invalid_changes_keep_the_last_valid_config() {
         err_code(
             &t,
             "config.set_local",
-            json!({"repo_path": repo, "path": "governance.min_autonomy", "value": 50})
+            json!({"repo_path": repo, "path": "governance.min_autonomy", "value": -1})
         ),
         "CONFIG.GOVERNANCE_FLOOR"
     );
@@ -215,9 +215,26 @@ fn invalid_changes_keep_the_last_valid_config() {
         err_code(
             &t,
             "config.set_local",
-            json!({"scope": "runtime", "path": "config.autonomy", "value": 60})
+            json!({"scope": "runtime", "path": "config.autonomy", "value": -1})
         ),
         "CONFIG.GOVERNANCE_FLOOR"
+    );
+    assert_eq!(
+        err_code(
+            &t,
+            "config.set_local",
+            json!({"scope": "runtime", "path": "config.autonomy", "value": 101})
+        ),
+        "CONFIG.GOVERNANCE_FLOOR"
+    );
+    ok(
+        &t,
+        "config.set_local",
+        json!({"scope": "runtime", "path": "config.autonomy", "value": 0}),
+    );
+    assert_eq!(
+        ok(&t, "config.resolve", json!({"section": "config.autonomy"}))["value"],
+        0
     );
     ok(
         &t,
@@ -245,7 +262,7 @@ fn validate_reports_lines_and_round_trips_toml_and_json() {
     let floor = ok(
         &t,
         "config.validate",
-        json!({"repo_path": repo, "content": "[governance]\nmin_autonomy = 10\n"}),
+        json!({"repo_path": repo, "content": "[governance]\nmin_autonomy = -1\n"}),
     );
     assert_eq!(floor["valid"], false);
     assert!(floor["diagnostics"]

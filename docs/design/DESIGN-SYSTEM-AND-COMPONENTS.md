@@ -190,17 +190,17 @@ Every primitive is unit-tested for states + a11y contract (D6-6 CI).
 
 ### 4.3 `AutonomyDial`
 
-- **Purpose:** the 70–100 autonomy policy control (status bar compact, popover
+- **Purpose:** the 0–100 autonomy policy control (status bar compact, popover
   full, mobile Settings full) — D6-2 owns the UX story.
-- **Props:** `value: 70..100; tickMarks: PolicyTick[]; overrides?: OverrideRow[];
+- **Props:** `value: 0..100; tickMarks: PolicyTick[]; overrides?: OverrideRow[];
   onChange(value)` (daemon-gated; emits `POLICY.CHANGED` via the command surface).
-- **Anatomy (full):** slider 70–100 · labeled notches at each always-escalate
+- **Anatomy (full):** slider 0–100 · labeled notches at each always-escalate
   class's allowed-from level · live effect summary line · per-doc-type override
   list. Compact: numeric + mini-gauge.
 - **States:** idle · dragging (value announced live) · `policy-pending` (daemon
   round-trip, ≤ 50 ms — disabled visual only during round-trip, never optimistic
   value).
-- **A11y:** role `slider` with `aria-valuemin=70 max=100`, arrow-key operable in 1
+- **A11y:** role `slider` with `aria-valuemin=0 max=100`, arrow-key operable in 1
   (⇧: 5); live region announces "autonomy 84 — deployments escalate, reviews
   auto-accepted" (verbosity-aware, §6).
 - **Notes:** the UI cannot render a tick below the Epic-43-style always-escalate

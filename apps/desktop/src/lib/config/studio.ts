@@ -223,8 +223,8 @@ export function eligibleForRole(config: StudioConfig, role: Role, model: string,
 
 export function validateConfig(c: StudioConfig, choices?: ModelChoice[]): ConfigIssue[] {
   const issues: ConfigIssue[] = [];
-  if (!Number.isInteger(c.autonomy) || c.autonomy < 70 || c.autonomy > 100) {
-    issues.push({ path: "autonomy", message: "autonomy must be an integer from 70 to 100" });
+  if (!Number.isInteger(c.autonomy) || c.autonomy < 0 || c.autonomy > 100) {
+    issues.push({ path: "autonomy", message: "autonomy must be an integer from 0 to 100" });
   }
   const f = c.switching.failoverAtPct;
   if (!Number.isInteger(f) || f < 50 || f > 100) {

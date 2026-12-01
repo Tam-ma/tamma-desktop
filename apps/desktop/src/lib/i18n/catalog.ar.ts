@@ -178,7 +178,7 @@ export const ar: Record<MessageKey, string> = {
   "dial.title": "مؤشر الاستقلالية",
   "dial.slider": "مستوى الاستقلالية",
   "dial.valuetext": "استقلالية {value} بالمئة",
-  "dial.min": "70 · اسأل كثيرًا",
+  "dial.min": "0 · اسأل دائمًا",
   "dial.max": "100 · اسأل نادرًا",
   "dial.typed": "قيمة محددة",
   "dial.set": "تعيين",

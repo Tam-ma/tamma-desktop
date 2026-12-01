@@ -854,5 +854,5 @@ export const DAEMON_COMMANDS = [
   "daemon_call",
 ] as const satisfies readonly CommandName[];
 
-export const AUTONOMY_MIN = 70;
+export const AUTONOMY_MIN = 0;
 export const AUTONOMY_MAX = 100;

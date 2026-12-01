@@ -428,7 +428,7 @@ fun OrcComposer(vm: CompanionViewModel, threadId: String, onToggleTools: (() -> 
     }
 }
 
-/** 70–100 dial; shows the daemon's value and a separate pending edit (never optimistic). */
+/** 0–100 dial; shows the daemon's value and a separate pending edit (never optimistic). */
 @Composable
 fun AutonomyDialControl(vm: CompanionViewModel) {
     vm.version

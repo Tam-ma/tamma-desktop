@@ -226,7 +226,7 @@ Bottom tab bar (thumb zone), 5 tabs, badge-bearing, persistent across navigation
   fingerprint prefix, last-seen, transport) with revoke actions.
 - **Connection**: current transport (LAN / Tailscale / Relay / offline), seq cursor
   position, relay region, reconnect controls, "sync now".
-- **Autonomy**: read + edit of the dial (70–100) with the same always-escalate tick
+- **Autonomy**: read + edit of the dial (0–100) with the same always-escalate tick
   semantics as desktop (D6-2) — policy edits from mobile are audited
   `POLICY.CHANGED` events like any other.
 - **Notifications**: per-category toggles (decisions, escalations, quota, PR/CI),

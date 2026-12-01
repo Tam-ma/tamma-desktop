@@ -96,7 +96,8 @@ struct ThreadsFlowTests {
         m.applyPolicyChanged(95)
         #expect(m.autonomy.confirmed == 95)
         #expect(!m.autonomy.isPending)
-        #expect(AutonomyDial.clamp(10) == 70)
+        #expect(AutonomyDial.clamp(-5) == 0)
+        #expect(AutonomyDial.clamp(0) == 0)
 
         let offline = ThreadsModel(outbox: makeOutbox(live: false))
         #expect(throws: SaqrError.self) { try offline.requestAutonomy(90) }

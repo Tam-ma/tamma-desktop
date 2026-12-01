@@ -67,7 +67,7 @@
           },
           "shippedMinAutonomy": {
             "maximum": 101,
-            "minimum": 70,
+            "minimum": 0,
             "type": "integer"
           }
         },

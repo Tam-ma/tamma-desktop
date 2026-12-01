@@ -208,7 +208,7 @@ public object DaemonProjections {
                 DecisionSource.TaskView
             }
             val alwaysEscalate = if (severity == "always_escalate") actionKey.ifBlank { "always_escalate" } else null
-            val dial = subjectObj?.int("dial") ?: t.int("dial_at_escalation") ?: 70
+            val dial = subjectObj?.int("dial") ?: t.int("dial_at_escalation") ?: 0
             val resolution = if (state != "pending") {
                 Resolution(by = t.str("resolved_by") ?: "workstation", atMs = updatedAtMs)
             } else {

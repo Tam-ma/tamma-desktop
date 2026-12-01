@@ -41,6 +41,8 @@ import { arr, b, n, obj, s, sOrNull, type DaemonOp } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import {
+  AUTONOMY_MAX,
+  AUTONOMY_MIN,
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AgentMessagingSettings,
   type CommandArgs,
@@ -707,7 +709,7 @@ export class DaemonStore {
 
   async readAutonomy(): Promise<number> {
     const { value } = obj(await this.call({op: "governance_dial_get"}));
-    if (typeof value !== "number" || !Number.isInteger(value) || value < 70 || value > 100) throw new Error("Invalid autonomy value from daemon.");
+    if (typeof value !== "number" || !Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) throw new Error("Invalid autonomy value from daemon.");
     this.policyReadError = null;
     this.state.autonomy = value;
     return value;

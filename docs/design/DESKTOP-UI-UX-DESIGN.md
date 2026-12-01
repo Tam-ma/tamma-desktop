@@ -27,7 +27,7 @@ daemon (`tammad`) does the working. Five principles govern every screen:
    can never be silently dispatched, at any dial setting.
 3. **The user is in charge of attention.** Unread watermarks, snooze, pin, and the
    decision badge exist so autonomy escalations pull the user in *only* when policy
-   says a human must decide. The Autonomy Dial (70–100) is always visible and always
+   says a human must decide. The Autonomy Dial (0–100) is always visible and always
    one interaction away.
 4. **Latency is a feature.** Local IPC event-to-render ≤ 50 ms (p95), palette open
    < 50 ms, workflow switch < 100 ms, 60 fps floor with 120 Hz-capable motion (see
@@ -435,7 +435,7 @@ mode; available in other modes via `/` (slash) or focusing the composer region.
 |---|---|---|
 | **Account** (`ProviderAccountChip`) | eligible provider instances: name, accent dot, live quota (`QuotaBar` popover: session/weekly), "auto — chain follows role" default | per-conversation default `auto`; explicit pick sticks for the conversation |
 | **Role** | agent role for the next turn (architect / implementer / reviewer / triage / tech-writer) — maps to the role/action taxonomy | per-conversation |
-| **Autonomy** (`AutonomyDial` compact) | current dial 70–100 + per-document-type override indicator; opens the full dial popover (D6-2) | daemon-level policy (never silently per-conversation) |
+| **Autonomy** (`AutonomyDial` compact) | current dial 0–100 + per-document-type override indicator; opens the full dial popover (D6-2) | daemon-level policy (never silently per-conversation) |
 | **Worktree** | workspaces for this project: daemon-registered worktrees + scratch + "new worktree…" | per-conversation, defaults to the workflow's worktree |
 
 Changing account/role/worktree mid-conversation emits a visible system chip in the
@@ -569,10 +569,10 @@ are ambient truths, not optional chrome). Left → right:
 └─────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### 10.1 Autonomy Dial (70–100)
+### 10.1 Autonomy Dial (0–100)
 
 - Compact control: numeric value + mini-gauge; click (or `⌘L`) opens the dial
-  popover — a horizontal slider **70–100** with:
+  popover — a horizontal slider **0–100** with:
   - **Tick marks for the always-escalate policy classes** (force-push, prod deploy,
     destructive delete, breaking changes, secret read…) — each tick is a labeled
     notch at the *level from which the class is allowed*, so the user sees exactly

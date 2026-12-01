@@ -35,10 +35,19 @@ describe("presets", () => {
 
 describe("Power TOML", () => {
   it("reports issues with line numbers", () => {
-    const text = toToml(DEFAULT_CONFIG).replace(/autonomy = \d+/, "autonomy = 12");
+    const text = toToml(DEFAULT_CONFIG).replace(/autonomy = \d+/, "autonomy = 101");
     const { config, issues } = fromToml(text);
     expect(config).toBeNull();
     expect(issues[0]?.line).toBe(text.split("\n").findIndex((l) => l.startsWith("autonomy")) + 1);
+  });
+
+  it("accepts autonomy 0 and rejects -1", () => {
+    const zero = fromToml(toToml(DEFAULT_CONFIG).replace(/autonomy = \d+/, "autonomy = 0"));
+    expect(zero.issues).toEqual([]);
+    expect(zero.config?.autonomy).toBe(0);
+    const neg = fromToml(toToml(DEFAULT_CONFIG).replace(/autonomy = \d+/, "autonomy = -1"));
+    expect(neg.config).toBeNull();
+    expect(neg.issues.length).toBeGreaterThan(0);
   });
 
   it("rejects syntax errors without throwing", () => {
