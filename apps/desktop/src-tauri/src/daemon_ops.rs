@@ -369,6 +369,21 @@ pub enum DaemonOp {
         #[serde(default)]
         scope: Option<String>,
     },
+    /// Per-turn usage and API-equivalent cost totals (`provider.usage.totals`).
+    UsageTotals {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        account_id: Option<String>,
+        #[serde(default)]
+        since_ms: Option<i64>,
+        #[serde(default)]
+        until_ms: Option<i64>,
+        #[serde(default)]
+        group_by: Vec<String>,
+    },
     /// D6-4 manual switch: plan a `ContextHandoff` to the target account (receipted).
     HandoffPlan {
         workflow_id: String,
@@ -1742,6 +1757,34 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "scope", opt_id("scope", scope)?);
             "provider.budget.status"
         }
+        DaemonOp::UsageTotals {
+            project_id,
+            run_id,
+            account_id,
+            since_ms,
+            until_ms,
+            group_by,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "run_id", opt_id("run_id", run_id)?);
+            put(&mut m, "account_id", opt_id("account_id", account_id)?);
+            put(&mut m, "since_ms", *since_ms);
+            put(&mut m, "until_ms", *until_ms);
+            const DIMENSIONS: &[&str] = &[
+                "run", "role", "agent", "account", "project", "model", "day", "week",
+            ];
+            if group_by.len() > DIMENSIONS.len()
+                || group_by.iter().any(|g| !DIMENSIONS.contains(&g.as_str()))
+            {
+                return Err(bad(
+                    "group_by takes run, role, agent, account, project, model, day or week",
+                ));
+            }
+            if !group_by.is_empty() {
+                m.insert("group_by".into(), json!(group_by));
+            }
+            "provider.usage.totals"
+        }
         DaemonOp::HandoffPlan {
             workflow_id,
             target_instance_id,
@@ -2971,6 +3014,10 @@ mod tests {
                 "provider.turn.events",
             ),
             (json!({"op": "budget_status"}), "provider.budget.status"),
+            (
+                json!({"op": "usage_totals", "run_id": "wf-1", "group_by": ["role", "account"]}),
+                "provider.usage.totals",
+            ),
             (
                 json!({"op": "routing_simulate", "role": "coder"}),
                 "provider.routing.simulate",

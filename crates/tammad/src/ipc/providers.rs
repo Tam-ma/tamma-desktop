@@ -22,6 +22,7 @@
 //! | `provider.turn.steer` / `cancel` / `approval.respond` / `list` | Mid-turn steering, cancellation, fail-closed interactive approvals |
 //! | `provider.handoff.plan` | Context a switch would inject (D3-5) |
 //! | `provider.budget.status` / `set` | Ledger buckets, budgets and price book (D3-6) |
+//! | `provider.usage.totals` / `turns` | Per-turn usage and equivalent-cost totals from `COST.TURN.RECORDED` (see `usage.rs`) |
 
 use std::sync::Arc;
 
@@ -322,6 +323,23 @@ pub(crate) async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    if super::usage::is_usage_method(method) {
+        // Reads the event store only: works even when provider state failed to open.
+        let store = state.store.clone();
+        let version = state
+            .providers
+            .as_ref()
+            .map(|h| h.pricing().version().to_owned());
+        let method = method.to_owned();
+        return match tokio::task::spawn_blocking(move || {
+            super::usage::call(&store, version, &method, raw)
+        })
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => Err(RpcError::new(ErrorCode::Internal, "usage task failed")),
+        };
+    }
     let hub = hub_of(state)?;
     let permit = probe_permit(method)?;
     let method = method.to_owned();

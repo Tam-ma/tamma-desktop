@@ -45,6 +45,7 @@ pub(crate) struct DecisionService {
     store: Store,
     catalog: std::sync::OnceLock<std::sync::Weak<tamma_threads::Threads>>,
     key_cache: Mutex<KeyCache>,
+    pricing: tamma_providers::pricing::Pricing,
 }
 impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
@@ -61,6 +62,8 @@ impl DecisionService {
             store,
             catalog: Default::default(),
             key_cache: Mutex::default(),
+            pricing: tamma_providers::pricing::Pricing::load(&config.providers.providers_dir)
+                .unwrap_or_default(),
         }
     }
     pub fn attach_catalog(&self, catalog: &Arc<tamma_threads::Threads>) {
@@ -160,11 +163,65 @@ impl DecisionService {
         payload["kind"] = json!(DECISION_EVALUATED);
         let mut events = vec![event(tamma_decide::DECISION_EVENT_TYPE, payload)];
         if e.input_tokens > 0 {
-            events.push(event(tamma_providers::events::TURN_COMPLETED,json!({"accountId":"TypeSafe/Jev","model":e.model,"usage":{"input_tokens":e.input_tokens,"output_tokens":0,"cost_usd":e.cost_usd}})));
+            events.push(event(tamma_providers::events::TURN_COMPLETED,json!({"accountId":"TypeSafe/Jev","model":e.model,"usage":{"input_tokens":e.input_tokens,"output_tokens":e.output_tokens.unwrap_or(0),"cost_usd":e.cost_usd}})));
+            events.push(event(
+                tamma_providers::events::TURN_USAGE_RECORDED,
+                json!(decision_usage_record(&self.pricing, correlation, e)),
+            ));
         }
         self.store.append(AppendRequest::events(events)).is_ok()
     }
 }
+/// The usage record for one fast decision, priced like any other turn.
+pub(crate) fn decision_usage_record(
+    pricing: &tamma_providers::pricing::Pricing,
+    correlation: uuid::Uuid,
+    e: &Evaluation,
+) -> tamma_providers::turn_usage::TurnUsageRecord {
+    use tamma_providers::turn_usage::{
+        price_turn, ModelSource, TokenCount, TurnFacts, TurnTokens, UsageSource,
+    };
+    let (model, model_source) = match e.model.as_deref().filter(|m| !m.trim().is_empty()) {
+        Some(m) => (m.to_owned(), ModelSource::Reported),
+        None => ("jev-default".to_owned(), ModelSource::Unresolved),
+    };
+    let now = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0),
+    )
+    .unwrap_or(0);
+    price_turn(
+        pricing,
+        TurnFacts {
+            turn_id: format!("decision:{correlation}:{}", e.inputs_hash),
+            at_ms: now,
+            project_id: None,
+            run_id: None,
+            role: "decisions".into(),
+            agent_id: "jev".into(),
+            account_id: "TypeSafe/Jev".into(),
+            provider: "typesafe".into(),
+            billing: "api".into(),
+            model,
+            model_source,
+            tokens: TurnTokens {
+                input: TokenCount::reported(e.input_tokens),
+                output: TokenCount(e.output_tokens),
+                cache_read: TokenCount::NOT_REPORTED,
+                cache_write: TokenCount::NOT_REPORTED,
+                reasoning: TokenCount::NOT_REPORTED,
+            },
+            usage_source: UsageSource::Turn,
+            duration_ms: Some(e.latency_ms),
+            provider_reported_cost_micros: None,
+            // One request per decision.
+            single_request: true,
+        },
+    )
+}
+
 impl DecisionEngine for DecisionService {
     fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
         let settings = self.settings().filter(|s| s.consent)?;
@@ -415,12 +472,25 @@ mod tests {
             .read_page(&tamma_store::EventQuery::after(Seq::ZERO))
             .unwrap()
             .events;
-        let ledger = &events[events.len() - 2];
+        let ledger = &events[events.len() - 3];
         assert_eq!(ledger.event_type.as_str(), DECISION_EVENT_TYPE);
         assert_eq!(ledger.payload["kind"], DECISION_EVALUATED);
         assert_eq!(ledger.payload["mode"], "observe");
         assert_eq!(ledger.payload["chosen_action"], "baseline");
-        let usage = events.last().unwrap();
+        let usage = &events[events.len() - 2];
+        // Fast decisions are recorded and priced like every other turn.
+        let record = events.last().unwrap();
+        assert_eq!(
+            record.event_type.as_str(),
+            tamma_providers::events::TURN_USAGE_RECORDED
+        );
+        assert_eq!(record.payload["role"], "decisions");
+        assert_eq!(record.payload["model"], "jev-1.14.0");
+        assert_eq!(record.payload["tokens"]["input"], 250);
+        assert_eq!(record.payload["tokens"]["output"], "not_reported");
+        assert_eq!(record.payload["cost_basis"], "list_price");
+        assert_eq!(record.payload["unit_prices_per_mtok"]["input"], 0.042);
+        assert!(record.payload["price_table_version"].is_string());
         assert_eq!(Some(usage.correlation_id), point.correlation_id);
         assert_eq!(ledger.correlation_id, usage.correlation_id);
         assert_eq!(usage.payload["usage"]["input_tokens"], 250);

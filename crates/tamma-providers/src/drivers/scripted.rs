@@ -481,6 +481,10 @@ impl ProviderDriver for ScriptedDriver {
             reported_cost_micros: s.reported_cost_micros,
             headers: s.headers.clone(),
             usage_id: Some(format!("usage-{}", req.attempt_id)),
+            model: None,
+            usage_reported: None,
+            usage_from_session_log: false,
+            single_request: false,
         })
     }
 
@@ -623,6 +627,10 @@ impl ScriptedDriver {
             reported_cost_micros: None,
             headers: Vec::new(),
             usage_id: Some(format!("usage-{}", req.attempt_id)),
+            model: None,
+            usage_reported: None,
+            usage_from_session_log: false,
+            single_request: false,
         };
         sink.on_event(TurnEvent::TurnCompleted(outcome.clone()));
         Ok(outcome)

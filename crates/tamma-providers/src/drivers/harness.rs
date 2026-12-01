@@ -259,6 +259,42 @@ pub fn claude_usage(usage: &Value) -> TokenUsage {
     }
 }
 
+/// Which Claude usage fields were present.
+pub fn claude_usage_reported(usage: &Value) -> crate::driver::UsageReported {
+    crate::driver::UsageReported::from_keys(
+        usage,
+        "input_tokens",
+        "output_tokens",
+        Some("cache_read_input_tokens"),
+        Some("cache_creation_input_tokens"),
+    )
+}
+
+/// The model a Claude `result` says did the work: the `modelUsage` entry with the most output
+/// tokens (Claude Code may also bill a small helper model), or a top-level `model`.
+pub fn claude_result_model(v: &Value) -> Option<String> {
+    let by_usage = v
+        .get("modelUsage")
+        .and_then(Value::as_object)
+        .and_then(|m| {
+            m.iter()
+                .max_by_key(|(_, u)| {
+                    u.get("outputTokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .saturating_add(u.get("inputTokens").and_then(Value::as_u64).unwrap_or(0))
+                })
+                .map(|(name, _)| name.clone())
+        });
+    by_usage
+        .or_else(|| v.get("model").and_then(Value::as_str).map(str::to_owned))
+        .and_then(|m| {
+            // `claude-opus-4-5[1m]` → `claude-opus-4-5`.
+            let base = m.split('[').next().unwrap_or_default();
+            safe_token("model", base).ok().map(str::to_owned)
+        })
+}
+
 /// Maps one Claude `result` object (single-shot JSON or the final `stream-json` frame).
 pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError> {
     let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
@@ -296,6 +332,10 @@ pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError>
         reported_cost_micros: cost,
         headers: Vec::new(),
         usage_id: v.get("uuid").and_then(Value::as_str).map(str::to_owned),
+        model: claude_result_model(v),
+        usage_reported: Some(claude_usage_reported(&usage)),
+        usage_from_session_log: false,
+        single_request: false,
     })
 }
 
@@ -304,6 +344,7 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
     let mut thread = None;
     let mut messages = Vec::new();
     let mut usage = TokenUsage::default();
+    let mut reported = crate::driver::UsageReported::default();
     let mut completed = false;
     for line in stdout.lines() {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
@@ -327,13 +368,21 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
             Some("turn.completed") => {
                 completed = true;
                 let u = v.get("usage").cloned().unwrap_or(Value::Null);
-                usage = TokenUsage {
-                    input_tokens: u64_at(&u, "input_tokens"),
-                    output_tokens: u64_at(&u, "output_tokens"),
-                    cached_input_tokens: u64_at(&u, "cached_input_tokens"),
-                    reasoning_tokens: u64_at(&u, "reasoning_output_tokens"),
-                    cache_write_input_tokens: 0,
-                };
+                // Inclusive counts, like the OpenAI API: normalize to disjoint buckets.
+                usage = TokenUsage::from_inclusive(
+                    u64_at(&u, "input_tokens"),
+                    u64_at(&u, "cached_input_tokens"),
+                    u64_at(&u, "output_tokens"),
+                    u64_at(&u, "reasoning_output_tokens"),
+                    0,
+                );
+                reported = crate::driver::UsageReported::from_keys(
+                    &u,
+                    "input_tokens",
+                    "output_tokens",
+                    Some("cached_input_tokens"),
+                    None,
+                );
             }
             Some("turn.failed") => {
                 let msg = v
@@ -362,6 +411,10 @@ pub fn parse_codex_events(stdout: &str) -> Result<TurnOutcome, ProviderError> {
         reported_cost_micros: None,
         headers: Vec::new(),
         usage_id: None,
+        model: None,
+        usage_reported: Some(reported),
+        usage_from_session_log: false,
+        single_request: false,
     })
 }
 
@@ -671,7 +724,8 @@ mod tests {
             (o.output.as_str(), o.native_thread_id.as_deref()),
             ("done", Some("t-9"))
         );
-        assert_eq!(o.usage.input_tokens, 7);
+        assert_eq!(o.usage.input_tokens, 6, "7 inclusive of 1 cached read");
+        assert_eq!(o.usage.cached_input_tokens, 1);
         let failed = r#"{"type":"turn.failed","error":{"message":"You've hit your usage limit"}}"#;
         assert_eq!(
             parse_codex_events(failed).unwrap_err().kind,

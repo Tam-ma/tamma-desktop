@@ -55,6 +55,15 @@ export type DaemonOp =
   | { op: "pty_kill"; terminal_id: string }
   // Usage & Limits
   | { op: "quota_snapshot"; instance_id?: string }
+  | {
+      op: "usage_totals";
+      project_id?: string;
+      run_id?: string;
+      account_id?: string;
+      since_ms?: number;
+      until_ms?: number;
+      group_by?: ("run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week")[];
+    }
   | { op: "quota_probe"; instance_id: string }
   | { op: "provider_quota_probe"; instance_id: string }
   // Wave 13D provider setup / official sign-in / streaming turns & BYOK account management.

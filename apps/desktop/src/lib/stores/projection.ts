@@ -1149,7 +1149,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const usage = p["usage"] && typeof p["usage"] === "object" ? (p["usage"] as Payload) : null;
       const account = str(p, "accountId");
       if (!usage || !account) return;
-      const model = str(p, "model") ?? "Default model";
+      // The model that actually ran (CLI-reported or the resolved account default).
+      const model = str(p, "actualModel") ?? str(p, "model") ?? "Default model";
       const cached = num(usage, "cached_input_tokens") ?? 0;
       const cacheWrite = num(usage, "cache_write_input_tokens") ?? 0;
       state.usage.push({

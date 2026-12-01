@@ -5,7 +5,10 @@
   let { id, disabled = false }: { id: string; disabled?: boolean } = $props();
   const account = $derived(usage.accounts.find((a) => a.id === id));
   const windows = $derived(account?.windows.filter((w) => w.usedPct !== null) ?? []);
-  const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : account?.failure);
+  const lapsed = $derived(account?.stale === true && account.staleReason === "sign_in_lapsed");
+  const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : lapsed ? null : account?.failure);
+  const renewal = $derived(account?.renewal ?? null);
+  const renewalDate = $derived(renewal ? new Date(renewal.at).toLocaleDateString() : "");
 </script>
 
 <div class="space-y-1 text-xs text-muted">
@@ -13,6 +16,12 @@
     <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - (w.usedPct ?? 0))})}
       · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>
   {/each}
+  {#if renewal}
+    <p data-testid="plan-renewal">{renewal.kind === "active_until"
+      ? i18n.t("limits.activeUntil", {date: renewalDate})
+      : renewal.estimated ? i18n.t("limits.renewsEstimated", {date: renewalDate}) : i18n.t("limits.renews", {date: renewalDate})}</p>
+  {/if}
+  {#if lapsed}<p class="text-faint" role="status" data-testid="limits-stale-lapsed">{i18n.t("limits.staleLapsed")}</p>{/if}
   {#if error}<p class="text-warn" role="status">{error}</p>
   {:else if account?.reason === "auth_required"}<p>{i18n.t("limits.auth")}</p>
   {:else if account?.reason === "unsupported"}

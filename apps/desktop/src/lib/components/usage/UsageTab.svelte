@@ -9,9 +9,10 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { filterRecords, fmtPct, fmtTokens, fmtUsd, modelBreakdown, summarize, trend, type ModelRow } from "../../usage/model";
+  import { filterRecords, fmtPct, fmtTokens, fmtUsd, modelBreakdown, RANGE_MS, summarize, trend, type ModelRow } from "../../usage/model";
   import ModelDrawer from "./ModelDrawer.svelte";
   import TrendChart from "./TrendChart.svelte";
+  import TurnCostsSection from "./TurnCostsSection.svelte";
 
   let { now }: { now: number } = $props();
 
@@ -19,6 +20,8 @@
   const sum = $derived(summarize(records, usage.overrides));
   const points = $derived(trend(records, ui.usageRange, now, usage.overrides));
   const rows = $derived(modelBreakdown(records, usage.overrides));
+  // Hour-aligned so the per-turn totals re-read on range changes, not on every clock tick.
+  const turnsSince = $derived(Math.floor((now - RANGE_MS[ui.usageRange]) / 3_600_000) * 3_600_000);
   let openModel = $state<string | null>(null);
   const openRow = $derived<ModelRow | null>(openModel ? (rows.find((r) => r.model === openModel) ?? null) : null);
   const tokenSplit = $derived([
@@ -85,6 +88,8 @@
       <p class="text-xs text-faint">{usage.loading ? "Reading the ledger…" : i18n.t("usage.ledgerUnavailable")}</p>
     {/if}
   </section>
+
+  <TurnCostsSection since={turnsSince} />
 
   <section class="rounded-xl border border-line bg-surface-2 p-3" aria-label="Trend">
     <h3 class="mb-1 text-[13px] font-semibold">{ui.usageRange === "24h" ? "Hourly" : "Daily"} trend</h3>

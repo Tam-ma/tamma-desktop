@@ -1,0 +1,125 @@
+/**
+ * Per-turn usage and API-equivalent cost totals (`provider.usage.totals`).
+ *
+ * Every completed turn — agents, Tamma's own chat turns, Tamma AI steps and
+ * quick decisions — is recorded once in the local event store with the price
+ * table it was priced with. These helpers read the totals tammad sums; they
+ * never re-price anything. A token kind a tool did not report is counted in
+ * `*NotReported`, never as 0.
+ */
+import { arr, n, obj, s } from "../ipc/daemon-ops";
+import type { MessageKey } from "../i18n/catalog.en";
+
+export type TotalsDimension = "run" | "role" | "agent" | "account" | "project" | "model" | "day" | "week";
+
+export interface TurnTotals {
+  key: string;
+  turns: number;
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  reasoning: number;
+  inputNotReported: number;
+  outputNotReported: number;
+  cacheReadNotReported: number;
+  cacheWriteNotReported: number;
+  costUsd: number;
+  listPriceTurns: number;
+  estimatedTurns: number;
+  notReportedTurns: number;
+  /** Turns whose model has no price in the table yet (their cost is left out). */
+  priceUnknownTurns: number;
+  unpricedModels: string[];
+  durationMs: number;
+  priceTableVersions: string[];
+}
+
+export interface TotalsResult {
+  priceTableVersion: string | null;
+  total: TurnTotals;
+  groups: Partial<Record<TotalsDimension, TurnTotals[]>>;
+}
+
+export interface TotalsQuery {
+  project_id?: string;
+  run_id?: string;
+  account_id?: string;
+  since_ms?: number;
+  until_ms?: number;
+  group_by?: TotalsDimension[];
+}
+
+const DIMENSIONS: readonly TotalsDimension[] = ["run", "role", "agent", "account", "project", "model", "day", "week"];
+
+function totals(raw: unknown): TurnTotals {
+  const o = obj(raw);
+  const t = obj(o["tokens"]);
+  const micros = n(o["equivalent_cost_micros"]);
+  return {
+    key: s(o["key"]),
+    turns: n(o["turns"]),
+    input: n(t["input"]),
+    output: n(t["output"]),
+    cacheRead: n(t["cache_read"]),
+    cacheWrite: n(t["cache_write"]),
+    reasoning: n(t["reasoning"]),
+    inputNotReported: n(t["input_not_reported"]),
+    outputNotReported: n(t["output_not_reported"]),
+    cacheReadNotReported: n(t["cache_read_not_reported"]),
+    cacheWriteNotReported: n(t["cache_write_not_reported"]),
+    costUsd: micros / 1e6,
+    listPriceTurns: n(o["list_price_turns"]),
+    estimatedTurns: n(o["estimated_turns"]),
+    notReportedTurns: n(o["not_reported_turns"]),
+    priceUnknownTurns: n(o["price_unknown_turns"]),
+    unpricedModels: arr(o["unpriced_models"]).filter((v): v is string => typeof v === "string"),
+    durationMs: n(o["duration_ms"]),
+    priceTableVersions: arr(o["price_table_versions"]).filter((v): v is string => typeof v === "string"),
+  };
+}
+
+/** `provider.usage.totals` result (untrusted JSON, every field checked). */
+export function normalizeTotals(raw: unknown): TotalsResult {
+  const o = obj(raw);
+  const groups: TotalsResult["groups"] = {};
+  const g = obj(o["groups"]);
+  for (const d of DIMENSIONS) {
+    if (Array.isArray(g[d])) groups[d] = arr(g[d]).map(totals).sort((a, b) => b.costUsd - a.costUsd || b.turns - a.turns);
+  }
+  const version = s(o["price_table_version"]);
+  return { priceTableVersion: version || null, total: totals(o["total"]), groups };
+}
+
+/** Tokens the tools reported (input + output + cache read + cache write + separate reasoning). */
+export function reportedTokens(t: TurnTotals): number {
+  return t.input + t.output + t.cacheRead + t.cacheWrite + t.reasoning;
+}
+
+/** True when at least one turn left a token kind unreported (the totals may be low). */
+export function hasUnreported(t: TurnTotals): boolean {
+  return t.inputNotReported + t.outputNotReported > 0 || t.notReportedTurns > 0;
+}
+
+const ROLE_KEYS: Record<string, MessageKey> = {
+  orchestrator: "role.orchestrator",
+  orc: "role.orchestrator",
+  implementer: "role.implementer",
+  developer: "role.developer",
+  reviewer: "role.reviewer",
+  tester: "role.tester",
+  qa: "role.qa",
+  planner: "role.planner",
+  architect: "role.architect",
+  repairer: "role.repairer",
+  decisions: "role.decisions",
+  agent: "role.agent",
+};
+
+/** Plain role name; Tamma's own turns are "Tamma". */
+export function roleLabel(role: string, t: (key: MessageKey) => string): string {
+  const key = ROLE_KEYS[role.toLowerCase()];
+  if (key) return t(key);
+  const words = role.replace(/[-_]+/g, " ").trim();
+  return words ? words[0]!.toUpperCase() + words.slice(1) : t("role.agent");
+}

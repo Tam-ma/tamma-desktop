@@ -446,9 +446,11 @@ fn codex_handshake_thread_start_streaming_and_mcp_injection() {
         (
             out.usage.input_tokens,
             out.usage.cached_input_tokens,
-            out.usage.output_tokens
+            out.usage.output_tokens,
+            out.usage.reasoning_tokens
         ),
-        (10, 2, 5)
+        // Inclusive Codex counts normalized to disjoint buckets.
+        (8, 2, 4, 1)
     );
     assert_eq!(sink.text(), "Hello");
     let events = sink.events();
@@ -969,7 +971,8 @@ fn codex_exec_transport_and_auto_fallback() {
         .unwrap();
     assert_eq!(out.output, "done");
     assert_eq!(out.native_thread_id.as_deref(), Some("th-exec"));
-    assert_eq!(out.usage.input_tokens, 7);
+    assert_eq!(out.usage.input_tokens, 6, "7 inclusive of 1 cached");
+    assert_eq!(out.usage.cached_input_tokens, 1);
     assert_eq!(sink.text(), "done");
     assert!(sink
         .events()

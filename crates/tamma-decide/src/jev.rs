@@ -194,6 +194,7 @@ impl JevEngine {
                         serde_json::from_slice(&response.body).map_err(|_| "invalid_response")?;
                     result.model = Some(parsed.model);
                     result.input_tokens = parsed.usage.input_tokens;
+                    result.output_tokens = parsed.usage.output_tokens;
                     result.cost_usd = result.input_tokens as f64 * 0.042 / 1_000_000.;
                     if result.model.as_deref() != Some(MODEL) {
                         return Err("model_mismatch");
@@ -300,6 +301,8 @@ struct WireResponse {
 #[derive(Deserialize)]
 struct Usage {
     input_tokens: u64,
+    #[serde(default)]
+    output_tokens: Option<u64>,
 }
 fn prob(v: f64) -> bool {
     (0.0..=1.0).contains(&v)

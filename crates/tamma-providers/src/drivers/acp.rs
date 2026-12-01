@@ -341,6 +341,17 @@ pub fn acp_usage(u: &Value) -> TokenUsage {
     }
 }
 
+/// Which ACP `Usage` fields were present.
+pub fn acp_usage_reported(u: &Value) -> crate::driver::UsageReported {
+    crate::driver::UsageReported::from_keys(
+        u,
+        "inputTokens",
+        "outputTokens",
+        Some("cachedReadTokens"),
+        Some("cachedWriteTokens"),
+    )
+}
+
 fn has_token_counts(u: &Value) -> bool {
     u.get("inputTokens").is_some() || u.get("outputTokens").is_some()
 }
@@ -415,6 +426,8 @@ struct AcpTurn {
     done: std::collections::HashSet<String>,
     prompt_usage: TokenUsage,
     streamed_usage: Option<TokenUsage>,
+    prompt_reported: crate::driver::UsageReported,
+    streamed_reported: crate::driver::UsageReported,
 }
 
 impl AcpTurn {
@@ -470,6 +483,7 @@ impl AcpTurn {
                 if has_token_counts(u) {
                     let usage = acp_usage(u);
                     self.streamed_usage = Some(usage);
+                    self.streamed_reported = acp_usage_reported(u);
                     exec.sink.on_event(TurnEvent::UsageUpdated(usage));
                 }
             }
@@ -482,6 +496,14 @@ impl AcpTurn {
             self.streamed_usage.unwrap_or_default()
         } else {
             self.prompt_usage
+        }
+    }
+
+    fn reported(&self) -> crate::driver::UsageReported {
+        if self.prompt_usage == TokenUsage::default() {
+            self.streamed_reported
+        } else {
+            self.prompt_reported
         }
     }
 }
@@ -815,6 +837,36 @@ impl AcpDriver {
         }
     }
 
+    /// Agents that report no per-turn usage over ACP: read the tool's own session log
+    /// (read-only) for this turn's counts and model.
+    fn fill_from_session_log(
+        &self,
+        ctx: &DriverContext,
+        session_id: &str,
+        since_ms: i64,
+        outcome: &mut TurnOutcome,
+    ) {
+        let DriverKind::AcpRegistry(slug) = &self.kind else {
+            return;
+        };
+        if slug != "kimi-code" && slug != "kimi" {
+            return;
+        }
+        let home = ctx
+            .env
+            .get("KIMI_CODE_HOME")
+            .or_else(|| ctx.env.get("KIMI_SHARE_DIR"))
+            .map(PathBuf::from)
+            .or_else(|| ctx.env.get("HOME").map(|h| Path::new(h).join(".kimi-code")));
+        let Some(home) = home else { return };
+        if let Some(logged) = crate::session_usage::kimi_turn_usage(&home, session_id, since_ms) {
+            outcome.usage = logged.usage;
+            outcome.usage_reported = Some(logged.reported);
+            outcome.model = logged.model;
+            outcome.usage_from_session_log = true;
+        }
+    }
+
     /// Runs the prompt loop. Returns the result and whether `conn` is reusable.
     fn turn(
         &self,
@@ -824,6 +876,7 @@ impl AcpDriver {
         exec: &TurnExecutionContext,
     ) -> (Result<TurnOutcome, ProviderError>, bool) {
         let started = Instant::now();
+        let started_wall_ms = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
         let cwd = ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone());
         if !cwd.is_absolute() {
             return (
@@ -937,6 +990,7 @@ impl AcpDriver {
                     }
                     if let Some(u) = v.get("usage").filter(|u| has_token_counts(u)) {
                         st.prompt_usage = add_usage(st.prompt_usage, acp_usage(u));
+                        st.prompt_reported = st.prompt_reported.union(acp_usage_reported(u));
                     }
                     exec.sink.on_event(TurnEvent::UsageUpdated(st.usage()));
                     match str_at(&v, "stopReason") {
@@ -970,13 +1024,23 @@ impl AcpDriver {
                 Frame::Response { .. } => {}
             }
         };
-        let outcome = result.map(|()| TurnOutcome {
-            output: st.output.clone(),
-            native_thread_id: Some(st.session_id.clone()),
-            usage: st.usage(),
-            reported_cost_micros: None,
-            headers: Vec::new(),
-            usage_id: None,
+        let outcome = result.map(|()| {
+            let mut outcome = TurnOutcome {
+                output: st.output.clone(),
+                native_thread_id: Some(st.session_id.clone()),
+                usage: st.usage(),
+                reported_cost_micros: None,
+                headers: Vec::new(),
+                usage_id: None,
+                model: None,
+                usage_reported: Some(st.reported()),
+                usage_from_session_log: false,
+                single_request: false,
+            };
+            if !st.reported().any() {
+                self.fill_from_session_log(ctx, &st.session_id, started_wall_ms, &mut outcome);
+            }
+            outcome
         });
         let reusable = conn.alive();
         (outcome, reusable)
@@ -1151,6 +1215,38 @@ impl ProviderDriver for AcpDriver {
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
+        if let DriverKind::AcpRegistry(slug) = &self.kind {
+            let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+            let home = |var: &str, fallback: &str| {
+                ctx.env
+                    .get(var)
+                    .map(PathBuf::from)
+                    .or_else(|| ctx.env.get("HOME").map(|h| Path::new(h).join(fallback)))
+            };
+            match slug.as_str() {
+                "kimi-code" => {
+                    let home = home("KIMI_CODE_HOME", ".kimi-code").ok_or_else(|| {
+                        ProviderError::unsupported("Kimi's folder is unknown for this account")
+                    })?;
+                    return crate::plan_sources::kimi_plan(
+                        &home,
+                        now,
+                        &crate::plan_sources::https_get,
+                    );
+                }
+                "glm-acp-agent" => {
+                    return crate::plan_sources::zai_plan(
+                        ctx.env.get("Z_AI_API_KEY"),
+                        home("XDG_CONFIG_HOME", ".config").as_deref(),
+                        ctx.env.get("ACP_GLM_BASE_URL"),
+                        now,
+                        &crate::plan_sources::https_get,
+                    );
+                }
+                _ => {}
+            }
+        }
         let cancel = crate::driver::TurnControl::new();
         let timeout = self.limits.request_timeout;
         self.with_agent(ctx, &cancel, |conn, init| {

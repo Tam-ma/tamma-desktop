@@ -224,6 +224,12 @@ export class DemoOps {
       case "quota_redeem":
         this.redeemed.add(op.credit_id);
         return { status: "redeemed", credit_id: op.credit_id };
+      case "usage_totals":
+        return {
+          price_table_version: "test-table",
+          total: { key: "total", turns: 0, tokens: {}, equivalent_cost_micros: 0, equivalent_cost_usd: "0.000000", price_table_versions: [] },
+          groups: Object.fromEntries((op.group_by ?? []).map((g) => [g, []])),
+        };
       case "budget_status":
         return {
           currency: "USD",

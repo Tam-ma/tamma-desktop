@@ -19,6 +19,8 @@ pub struct TurnRequest {
     pub route: String,
     pub cwd: Option<std::path::PathBuf>,
     pub role: String,
+    /// The workflow run this thread belongs to, for usage totals.
+    pub run_id: Option<String>,
     pub project_id: String,
     pub task: String,
     pub input: String,
@@ -191,6 +193,8 @@ impl ProviderPort for HubProviders {
             "input": req.input,
             "project_id": req.project_id,
             "role": req.role,
+            "run_id": req.run_id,
+            "agent_id": req.route,
             "task": tamma_core::redact::sanitize(&req.task, 120),
             "max_output_tokens": 8192,
         }))

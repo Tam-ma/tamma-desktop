@@ -40,6 +40,8 @@ pub const BUDGET_UPDATED: &str = "BUDGET.POLICY.UPDATED";
 pub const BUDGET_DENIED: &str = "BUDGET.RESERVE.DENIED";
 pub const BUDGET_ALERTED: &str = "BUDGET.ALERT.TRIGGERED";
 pub const COST_RECORDED: &str = "COST.USAGE.RECORDED";
+/// One per completed turn: usage and API-equivalent cost ([`crate::turn_usage::TurnUsageRecord`]).
+pub const TURN_USAGE_RECORDED: &str = "COST.TURN.RECORDED";
 /// Streamed turn events (`provider.turn.start`). A non-projected aggregate on purpose: a
 /// `PROVIDER.*` type would merge-patch text deltas into the account read model.
 pub const TURN_STREAMED: &str = "PROVIDER_RUN.TURN.STREAMED";

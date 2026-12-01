@@ -104,7 +104,23 @@ impl ProviderError {
         self.outcome_uncertain = true;
         self
     }
+
+    /// A short-lived sign-in token expired; the tool renews it the next time it runs. Not a
+    /// signed-out account: last-good readings stay, marked stale.
+    pub fn token_lapsed(tool: &str) -> Self {
+        Self::new(
+            ErrorKind::Unavailable,
+            format!("{TOKEN_LAPSED}: {tool} renews it the next time it runs"),
+        )
+    }
+
+    pub fn is_token_lapsed(&self) -> bool {
+        self.kind == ErrorKind::Unavailable && self.message.starts_with(TOKEN_LAPSED)
+    }
 }
+
+/// Message prefix of [`ProviderError::token_lapsed`].
+pub const TOKEN_LAPSED: &str = "sign-in token lapsed";
 
 impl std::fmt::Display for ProviderError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -394,6 +410,20 @@ impl TurnRequest {
     }
 }
 
+/// Token counts in **disjoint** buckets: `input_tokens` excludes cache reads and cache writes,
+/// `output_tokens` excludes `reasoning_tokens`. Drivers normalize at their boundary:
+///
+/// | Source | Reports | Normalization |
+/// |---|---|---|
+/// | Claude Code / Anthropic API | disjoint (`input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, `output_tokens`) | none |
+/// | OpenAI APIs (chat, responses) | prompt incl. cached, completion incl. reasoning | [`TokenUsage::from_inclusive`] |
+/// | Codex (`exec --json`, app-server) | same inclusive semantics as the OpenAI API | [`TokenUsage::from_inclusive`] |
+/// | Ollama | prompt / eval counts, no cache or reasoning | none |
+/// | Kimi Code session log | disjoint (`inputOther`, `inputCacheRead`, `inputCacheCreation`, `output`) | none |
+/// | Gemini CLI | `stats.input` excludes `cached` | uses `input`, not `input_tokens` |
+/// | OpenCode | disjoint `tokens.input` / `cache.read` / `cache.write`, `output` / `reasoning` | none |
+/// | Cursor / Pi | input and output only | none |
+/// | ACP `Usage` | the spec does not say whether `inputTokens` includes cached reads; agents seen so far report disjoint counts | none |
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
@@ -407,7 +437,87 @@ pub struct TokenUsage {
     pub cache_write_input_tokens: u64,
 }
 
+/// Which [`TokenUsage`] fields the tool actually reported (a reported zero is a real zero).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct UsageReported {
+    pub input: bool,
+    pub output: bool,
+    pub cache_read: bool,
+    pub cache_write: bool,
+}
+
+impl UsageReported {
+    pub fn all() -> Self {
+        UsageReported {
+            input: true,
+            output: true,
+            cache_read: true,
+            cache_write: true,
+        }
+    }
+
+    /// The fields present (as numbers) in a usage object, under the given key names.
+    pub fn from_keys(
+        usage: &serde_json::Value,
+        input: &str,
+        output: &str,
+        cache_read: Option<&str>,
+        cache_write: Option<&str>,
+    ) -> Self {
+        let has = |k: Option<&str>| k.is_some_and(|k| usage.get(k).is_some_and(|v| v.is_u64()));
+        UsageReported {
+            input: has(Some(input)),
+            output: has(Some(output)),
+            cache_read: has(cache_read),
+            cache_write: has(cache_write),
+        }
+    }
+
+    /// Fallback when a driver does not say: a non-zero field was reported, a zero is unknown.
+    pub fn inferred(u: &TokenUsage) -> Self {
+        UsageReported {
+            input: u.input_tokens > 0,
+            output: u.output_tokens > 0 || u.reasoning_tokens > 0,
+            cache_read: u.cached_input_tokens > 0,
+            cache_write: u.cache_write_input_tokens > 0,
+        }
+    }
+
+    pub fn union(self, o: Self) -> Self {
+        UsageReported {
+            input: self.input || o.input,
+            output: self.output || o.output,
+            cache_read: self.cache_read || o.cache_read,
+            cache_write: self.cache_write || o.cache_write,
+        }
+    }
+
+    pub fn any(&self) -> bool {
+        self.input || self.output || self.cache_read || self.cache_write
+    }
+}
+
 impl TokenUsage {
+    /// Normalizes OpenAI-style *inclusive* counts (prompt tokens that include cached reads,
+    /// output tokens that include reasoning) into the disjoint buckets every consumer bills:
+    /// `input_tokens` excludes cache reads and `output_tokens` excludes reasoning, so each token
+    /// is billed exactly once (cache reads at the cache rate, reasoning at the output rate).
+    pub fn from_inclusive(
+        input_incl_cached: u64,
+        cached: u64,
+        output_incl_reasoning: u64,
+        reasoning: u64,
+        cache_write: u64,
+    ) -> Self {
+        TokenUsage {
+            input_tokens: input_incl_cached.saturating_sub(cached),
+            output_tokens: output_incl_reasoning.saturating_sub(reasoning),
+            cached_input_tokens: cached,
+            reasoning_tokens: reasoning,
+            cache_write_input_tokens: cache_write,
+        }
+    }
+
     pub fn total(&self) -> u64 {
         self.input_tokens
             .saturating_add(self.output_tokens)
@@ -434,6 +544,19 @@ pub struct TurnOutcome {
     /// Stable provider usage id for idempotent ledger entries.
     #[serde(default)]
     pub usage_id: Option<String>,
+    /// The model the tool says it ran (may differ from the one requested, e.g. an account
+    /// default or a CLI alias).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Which usage fields the tool reported. `None`: inferred (zeros are unknown).
+    #[serde(default)]
+    pub usage_reported: Option<UsageReported>,
+    /// Where the counts came from when not the turn itself (e.g. the tool's session log).
+    #[serde(default)]
+    pub usage_from_session_log: bool,
+    /// The turn was exactly one model request (its prompt size is known per request).
+    #[serde(default)]
+    pub single_request: bool,
 }
 
 /// Confirmed reset-credit redemption outcomes.
@@ -974,6 +1097,10 @@ mod streaming_tests {
                 reported_cost_micros: None,
                 headers: Vec::new(),
                 usage_id: None,
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
             })
         }
     }

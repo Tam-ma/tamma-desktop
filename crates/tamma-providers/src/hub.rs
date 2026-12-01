@@ -395,6 +395,13 @@ pub struct TurnSpec {
     pub project_id: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    /// The run (workflow) the turn belongs to, for usage totals. Defaults to none: a route
+    /// (`workflow_id`) is not necessarily a run (threads are their own routes).
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// The agent taking the turn (thread id, Tamma AI role, …). Defaults to the route.
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub task_type: Option<String>,
     #[serde(default)]
@@ -1439,6 +1446,8 @@ pub struct ProviderHub {
     logins: LoginRegistry,
     /// Random per-install salt for stored sign-in identity hashes (`identity-salt`).
     identity_salt: [u8; 32],
+    /// API list prices for per-turn equivalent cost (shipped table + this install's overrides).
+    pricing: crate::pricing::Pricing,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -1458,6 +1467,8 @@ struct Dispatch {
     model_explanation: Option<Value>,
     selection: Selection,
     credential_generation: u64,
+    /// When the driver was handed the turn (for the usage record's duration).
+    started_at_ms: i64,
 }
 
 impl ProviderHub {
@@ -1496,6 +1507,10 @@ impl ProviderHub {
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
         let identity_salt = load_identity_salt(&config.providers_dir.join("identity-salt"))?;
+        let pricing = crate::pricing::Pricing::load(&config.providers_dir).unwrap_or_else(|e| {
+            tracing::warn!(error = %e.message, "ignoring the price override file");
+            crate::pricing::Pricing::shipped()
+        });
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
@@ -1515,6 +1530,7 @@ impl ProviderHub {
             default_mcp_servers: config.default_mcp_servers,
             logins: LoginRegistry::default(),
             identity_salt,
+            pricing,
         };
         {
             let mut inner = hub.lock();
@@ -2148,6 +2164,8 @@ impl ProviderHub {
             "checked_at_ms": u.last_checked_ms.max(u.passive_observed_ms),
             "last_success_ms": u.last_success_ms,
             "stale": u.stale,
+            "stale_reason": u.stale_reason,
+            "renewal": u.renewal,
             "unavailable": u.unavailable,
             "probe_supported": u.probe_supported,
             "windows": windows,
@@ -2196,7 +2214,16 @@ impl ProviderHub {
             inner.probing.insert(key);
             (inst, ctx)
         };
-        let result = self.factory.driver(&inst).probe_usage(&ctx);
+        let result = self
+            .factory
+            .driver(&inst)
+            .probe_usage(&ctx)
+            .map(|mut snap| {
+                if snap.renewal.is_none() {
+                    snap.renewal = self.plan_renewal(&inst, self.now());
+                }
+                snap
+            });
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -2253,6 +2280,10 @@ impl ProviderHub {
                         i.state = InstanceState::AuthRequired;
                     }
                 }
+                _ if e.is_token_lapsed() => inner
+                    .state
+                    .usage_mut(&current)
+                    .probe_token_lapsed(gen, &e.message, now),
                 _ => inner
                     .state
                     .usage_mut(&current)
@@ -2982,6 +3013,7 @@ impl ProviderHub {
                     selection,
                     credential_generation: inst.credential_generation,
                     model_explanation: explanation,
+                    started_at_ms: self.now(),
                 }
             };
 
@@ -3293,7 +3325,18 @@ impl ProviderHub {
             completed.payload["why_this_model"] = payload["why_this_model"].clone();
             completed.payload["operation_id"] = payload["operation_id"].clone();
         }
+        let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
+        completed.payload["actualModel"] = json!(record.model);
         events.push(completed);
+        let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
+            .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+        if let Some(run) = &record.run_id {
+            recorded = recorded.tag(ev::TAG_WORKFLOW, run.clone());
+        }
+        if let Some(p) = &spec.project_id {
+            recorded = recorded.tag(ev::TAG_PROJECT, p.clone());
+        }
+        events.push(recorded);
         if let Some((bucket, amount)) = ledger {
             let mut e = ProviderEvent::new(
                 ev::COST_RECORDED,
@@ -3329,6 +3372,86 @@ impl ProviderHub {
             "usage": outcome.usage,
             "handoff": d.request.handoff,
         }))
+    }
+
+    /// The usage and equivalent-cost record for one completed turn.
+    fn turn_usage_record(
+        &self,
+        spec: &TurnSpec,
+        d: &Dispatch,
+        inst: &ProviderInstance,
+        outcome: &TurnOutcome,
+        now: i64,
+    ) -> crate::turn_usage::TurnUsageRecord {
+        use crate::turn_usage::{
+            canonical_role, price_turn, resolve_model, TurnFacts, TurnTokens, UsageSource,
+        };
+        let (model, model_source) = resolve_model(
+            outcome.model.as_deref(),
+            &d.selection.model,
+            inst.default_model.as_deref(),
+            &inst.models,
+            &inst.driver.display_provider(),
+        );
+        let tokens = TurnTokens::from_usage(&outcome.usage, outcome.usage_reported);
+        let usage_source = if !tokens.any_reported() {
+            UsageSource::None
+        } else if outcome.usage_from_session_log {
+            UsageSource::SessionLog
+        } else {
+            UsageSource::Turn
+        };
+        let billing = match inst.billing {
+            Billing::Api => "api",
+            Billing::Subscription => "subscription",
+            Billing::Local => "local",
+        };
+        price_turn(
+            &self.pricing,
+            TurnFacts {
+                turn_id: d.fence.attempt_id.clone(),
+                at_ms: now,
+                project_id: spec.project_id.clone(),
+                run_id: spec.run_id.clone().filter(|r| !r.is_empty()),
+                role: canonical_role(spec.role.as_deref()),
+                agent_id: spec
+                    .agent_id
+                    .clone()
+                    .filter(|a| !a.is_empty())
+                    .unwrap_or_else(|| spec.workflow_id.clone()),
+                account_id: inst.instance_id.to_string(),
+                provider: inst.driver.display_provider(),
+                billing: billing.into(),
+                model,
+                model_source,
+                tokens,
+                usage_source,
+                duration_ms: u64::try_from(now.saturating_sub(d.started_at_ms)).ok(),
+                provider_reported_cost_micros: outcome.reported_cost_micros,
+                single_request: outcome.single_request,
+            },
+        )
+    }
+
+    /// The plan renewal date from the tool's own stored sign-in, where it exposes one.
+    fn plan_renewal(&self, inst: &ProviderInstance, now: i64) -> Option<crate::usage::PlanRenewal> {
+        let folder = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &self.ambient_vars(),
+        }
+        .folder(&inst.account_home, &inst.driver, &inst.instance_id)?;
+        match &inst.driver {
+            crate::ids::DriverKind::Codex => crate::plan_sources::codex_renewal(&folder, now),
+            crate::ids::DriverKind::ClaudeAgent => {
+                crate::plan_sources::claude_renewal(&folder, now)
+            }
+            _ => None,
+        }
+    }
+
+    /// The price table in force (version, models and this install's overrides).
+    pub fn pricing(&self) -> &crate::pricing::Pricing {
+        &self.pricing
     }
 
     /// Applies a failed attempt. Returns whether the coordinator should fail over.

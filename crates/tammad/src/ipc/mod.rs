@@ -15,6 +15,7 @@ mod saqr;
 mod terminal;
 mod threads;
 pub mod transport;
+mod usage;
 #[cfg(windows)]
 pub(crate) mod win_peer;
 mod workflows;

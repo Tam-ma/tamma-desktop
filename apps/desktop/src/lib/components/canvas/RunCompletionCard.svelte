@@ -5,6 +5,8 @@
     asked items ("You asked for: ...").
   - `not_finished` (or partly finished): never shows the stamp; shows
     "Not finished: <reason>" and a button for `next_step.label`.
+  - Both: the run's tokens and API-equivalent cost (all turns, Tamma's own
+    included) with a per-role breakdown, from `provider.usage.totals`.
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
@@ -14,6 +16,7 @@
   import { isCompletionAllDone, notFinishedReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
+  import RunCostLine from "./RunCostLine.svelte";
 
   let {
     completion,
@@ -99,6 +102,8 @@
           {i18n.t("completion.askedFor")} {askedLine}
         </p>
       {/if}
+
+      <RunCostLine runId={completion.workflowId} {compact} />
 
       {#if !allDone && completion.nextStep}
         <div class="mt-1 flex flex-wrap items-center gap-2">

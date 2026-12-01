@@ -202,6 +202,14 @@ Return a JSON object with verdict equal to "approve", "request_changes", or "rej
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
             role: Some(role.as_str().to_owned()),
+            // Usage totals roll up by the workflow run the completion card shows.
+            run_id: Some(
+                self.workflow
+                    .as_ref()
+                    .map(|wf| wf.workflow_id.clone())
+                    .unwrap_or_else(|| ctx.run_id.to_string()),
+            ),
+            agent_id: Some(format!("tamma-ai:{}", role.as_str())),
             task_type: None,
             phase: Some(d.stage_id.clone()),
             // A neutral label: the hub would otherwise derive one from the brief.

@@ -1123,6 +1123,10 @@ fn drive(
                 reported_cost_micros: fin.cost_micros,
                 headers: Vec::new(),
                 usage_id: None,
+                model: None,
+                usage_reported: None,
+                usage_from_session_log: false,
+                single_request: false,
             })
         }
         Some(Err(e)) => Err(e),
