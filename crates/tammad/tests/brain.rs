@@ -213,6 +213,7 @@ async fn brain_ipc_free_then_paid_full_run() {
         .await
         .unwrap_err();
     assert_eq!(code_of(&e), "BRAIN.DEVICE_NOT_REGISTERED");
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
     let reg = c
         .call("brain.device.register", json!({"label": "CI runner"}))
         .await
@@ -342,6 +343,13 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     )
     .await
     .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    factory.account("strict").next_interactive_turn(
+        tamma_providers::drivers::scripted::InteractiveTurn {
+            text_after: MARKER.to_owned(),
+            ..Default::default()
+        },
+    );
     c.call(
         "brain.auth.set_session",
         json!({"seat_jwt": fixture, "auto_register_device": true}),
@@ -391,6 +399,14 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         "{receipt}"
     );
     assert!(!receipt.to_string().contains(MARKER));
+    assert_eq!(
+        receipt["documents"][0]["sha256"],
+        tamma_brain_client::device::sha256_hex(MARKER.as_bytes())
+    );
+    assert!(mock.orc_calls() > 0);
+    for body in mock.request_bodies() {
+        assert!(!body.to_string().contains(MARKER));
+    }
 
     let events = all_events(&mut c).await;
     assert!(!events.contains(MARKER));
@@ -528,7 +544,17 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     };
     assert_eq!(done["status"], "completed", "{done}");
     assert_eq!(done["seat_tier"], "team");
-    assert_eq!(done["device_registered"], true);
+    auth.set_seat_lifetime_ms(3_600_000);
+    assert_eq!(done["device_registered"], false);
+    assert_eq!(
+        mock.request_count(),
+        0,
+        "browser sign-in must wait for consent to register"
+    );
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call("brain.device.register", json!({"label":"CI laptop"}))
+        .await
+        .unwrap();
     assert_eq!(mock.count("/v1/devices/register"), 1);
     let st = c.call("brain.status", json!({})).await.unwrap();
     assert_eq!(st["brain_url"], mock.url(), "portal's Brain origin adopted");
@@ -539,7 +565,7 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     responses.push(st);
 
     // Silent refresh before expiry, then after the Brain rejects an expired seat.
-    auth.set_seat_lifetime_ms(3_600_000);
+
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(auth.count("/api/v1/token/refresh"), 1);
@@ -586,4 +612,308 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
             Vec::<String>::new()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    model.push(ChatReply {
+        text: String::new(), provider_instance_id: None, output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id":"adl.triage","brief":MARKER,"test_command":["cargo","test"]}),
+        }],
+    });
+    let request = "Fix the retry bug";
+    let chat = c
+        .call("orc.chat", json!({"project_id":"shop","text":request}))
+        .await
+        .unwrap();
+    let proposal = &chat["tool_results"][0];
+    assert_eq!(proposal["flow_title"], "bugfix-fast", "{proposal}");
+    assert_eq!(proposal["proposal"]["brief"], request);
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    let consent = c.call("brain.workflow_consent", json!({})).await.unwrap();
+    assert_eq!(consent["accepted"], true);
+    let approval = json!({"project_id":"shop","proposal_id":proposal["proposal_id"]});
+    let run = c.call("orc.approve_start", approval.clone()).await.unwrap();
+    let query = json!({"workflow_id":run["workflow_id"]});
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let s = c.call("workflow.status", query.clone()).await.unwrap();
+            if s["status"] != "running" {
+                assert_eq!(s["status"], "completed", "{s}");
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        c.call("orc.approve_start", approval).await.unwrap()["workflow_id"],
+        run["workflow_id"]
+    );
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+    let events = all_events(&mut c).await;
+    assert!(events.contains("SUBTHREAD.SPAWN.RECORDED"));
+    assert!(events.contains("SUBTHREAD.STATUS.CHANGED"));
+    assert!(events.contains("ORC.TOOL.COMPLETED"));
+    d.shutdown().await;
+}
+
+async fn chat_fixture(
+    factory: &Arc<ScriptedFactory>,
+) -> (
+    Home,
+    RunningDaemon,
+    Client,
+    MockBrain,
+    Arc<tamma_workflows::ports::ScriptedChat>,
+) {
+    use tamma_workflows::ports::ScriptedChat;
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let model = ScriptedChat::new();
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.chat = model.clone();
+    cfg.providers.factory = factory.clone();
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+    c.call("brain.configure", json!({"tamma_ai_enabled":true}))
+        .await
+        .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt":fixture,"auto_register_device":true}),
+    )
+    .await
+    .unwrap();
+
+    (home, d, c, mock, model)
+}
+
+async fn propose(
+    c: &mut Client,
+    model: &tamma_workflows::ports::ScriptedChat,
+    request: &str,
+    mut args: Value,
+) -> Value {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    // An unconfirmed check requests a start card under every supported dial.
+    args["test_command"] = json!(["cargo", "test"]);
+    model.push(ChatReply {
+        text: String::new(),
+        provider_instance_id: None,
+        output_tokens: 1,
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args,
+        }],
+    });
+    let result = c
+        .call("orc.chat", json!({"project_id":"shop","text":request}))
+        .await
+        .unwrap();
+    result["tool_results"][0].clone()
+}
+
+async fn approved(c: &mut Client, proposal: &Value) -> Value {
+    let run = c
+        .call(
+            "orc.approve_start",
+            json!({"project_id":"shop","proposal_id":proposal["proposal_id"]}),
+        )
+        .await
+        .unwrap();
+    json!({"workflow_id":run["workflow_id"]})
+}
+
+async fn terminal(c: &mut Client, query: Value) -> Value {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let s = c.call("workflow.status", query.clone()).await.unwrap();
+            if s["status"] != "running" {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_dry_run_never_starts_remote_work() {
+    let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    let p = propose(
+        &mut c,
+        &model,
+        "Plan the fix",
+        json!({"definition_id":"adl.triage","dry_run":true}),
+    )
+    .await;
+    assert_eq!(p["proposal"]["dry_run"], true);
+    let q = approved(&mut c, &p).await;
+    assert_eq!(terminal(&mut c, q).await["status"], "dry_run_completed");
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_request_limits_precede_proposals_and_direct_starts() {
+    let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    let args = json!({"definition_id":"adl.triage"});
+    let p = propose(&mut c, &model, &"x".repeat(4257), args.clone()).await;
+    assert_eq!(p["status"], "failed", "{p}");
+    assert!(p["reason"].as_str().unwrap().contains("4,256"));
+    let direct = c
+        .call(
+            "workflow.start",
+            json!({"definition_id":"tamma-ai.issue-to-pr","brief":"x".repeat(4257),"wait":false}),
+        )
+        .await;
+    assert!(direct.is_err());
+    let p = propose(&mut c, &model, &"é".repeat(4256), args).await;
+    assert_eq!(p["status"], "approval_required", "{p}");
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_terminal_auth_error_reaches_dock() {
+    let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    mock.inject(
+        "/v1/workflows/next-step",
+        401,
+        tamma_brain_client::protocol::ErrorCode::Unauthorized,
+    );
+    let p = propose(
+        &mut c,
+        &model,
+        "Fix this bug",
+        json!({"definition_id":"adl.triage"}),
+    )
+    .await;
+    c.call("governance.dial.set", json!({"value":70}))
+        .await
+        .unwrap();
+    let q = approved(&mut c, &p).await;
+    let s = terminal(&mut c, q).await;
+    assert_eq!(s["escalation"]["code"], "TAMMA_AI.UNAUTHORIZED", "{s}");
+    assert!(all_events(&mut c).await.contains("TAMMA_AI.UNAUTHORIZED"));
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_implementation_requires_its_own_policy_approval() {
+    let (_home, d, mut c, mock, model) = chat_fixture(&ScriptedFactory::new()).await;
+    let p = propose(
+        &mut c,
+        &model,
+        "Implement a new feature",
+        json!({"definition_id":"adl.triage","playbook":"issue-to-pr"}),
+    )
+    .await;
+    c.call("governance.dial.set", json!({"value":70}))
+        .await
+        .unwrap();
+    let q = approved(&mut c, &p).await;
+    let task = tokio::time::timeout(WAIT, async {
+        loop {
+            let inbox = c.call("task.inbox", q.clone()).await.unwrap();
+            if let Some(t) = inbox["tasks"].as_array().unwrap().first() {
+                break t.clone();
+            }
+            let s = c.call("workflow.status", q.clone()).await.unwrap();
+            assert_eq!(
+                s["status"], "running",
+                "implementation ran without an approval"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(task["action_key"], "agent-action:implement-task");
+    assert!(mock.receipts().is_empty());
+    c.call("task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"response":"reject","command_id":"reject-cloud-action"})).await.unwrap();
+    terminal(&mut c, q).await;
+    assert_eq!(mock.receipts()[0]["status"], "blocked");
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cloud_cancel_stops_active_child_provider_turn() {
+    let factory = ScriptedFactory::new();
+    let (_home, d, mut c, mock, model) = chat_fixture(&factory).await;
+    c.call(
+        "provider.account.register",
+        json!({"instance_id":"parent","driver":"claude","account":"parent","models":["model"]}),
+    )
+    .await
+    .unwrap();
+    c.call("provider.routing.chain.set",json!({"chain":{"id":"planning","scope":{"role":"planner"},"entries":[{"instance_id":"parent","model":"model"}]}})).await.unwrap();
+    c.call(
+        "provider.account.register",
+        json!({"instance_id":"child","driver":"claude","account_home":"isolated","account":"child","models":["model"]}),
+    )
+    .await
+    .unwrap();
+    c.call("provider.routing.chain.set",json!({"chain":{"id":"implementation","scope":{"role":"implementer"},"entries":[{"instance_id":"child","model":"model"}]}})).await.unwrap();
+    factory.account("child").next_interactive_turn(
+        tamma_providers::drivers::scripted::InteractiveTurn {
+            wait_for_steer: true,
+            ..Default::default()
+        },
+    );
+    let p = propose(
+        &mut c,
+        &model,
+        "Split this feature",
+        json!({"definition_id":"adl.triage","playbook":"parallel-feature"}),
+    )
+    .await;
+    c.call("governance.dial.set", json!({"value":100}))
+        .await
+        .unwrap();
+    let q = approved(&mut c, &p).await;
+    let started = tokio::time::timeout(WAIT, async {
+        while factory.account("child").requests().is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    // The scripted child waits for steering; a non-interactive turn would already have exited.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let cancelled = c.call("workflow.cancel", q).await;
+    assert!(started.is_ok(), "child never started");
+    cancelled.unwrap();
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let runs = c.call("brain.run.list", json!({})).await.unwrap();
+            if runs["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["depth"] == 0 && r["status"] == "cancelled" && r["active"] == false)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        mock.count("/v1/workflows/next-step"),
+        1,
+        "only the parent may have sent a receipt"
+    );
+    d.shutdown().await;
 }

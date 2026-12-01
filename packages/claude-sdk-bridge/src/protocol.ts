@@ -43,6 +43,8 @@ export interface StartFrame {
   readonly cwd: string | null;
   readonly claudeBinary: string | null;
   readonly includePartialMessages: boolean;
+  /** An older bridge must reject turns that require local argument checks. */
+  readonly requireToolApproval: boolean;
   /**
    * Tool allowlist (`[]` = no tools). `null` = unrestricted. Only sent on restricted turns;
    * when present it becomes the SDK's `tools` (available built-ins), `allowedTools`
@@ -160,11 +162,15 @@ function parseStart(o: Json): StartFrame {
     "claudeBinary",
     "includePartialMessages",
     "allowedTools",
+    "requireToolApproval",
     "maxTurns",
   ]);
   const protocol = o["protocol"];
   if (protocol !== PROTOCOL_VERSION) {
     throw new ProtocolError(`unsupported protocol version ${String(protocol)}`);
+  }
+  if (o["requireToolApproval"] !== undefined && o["requireToolApproval"] !== true) {
+    throw new ProtocolError("requireToolApproval must be true when supplied");
   }
   const forkSession = o["forkSession"] ?? false;
   const partial = o["includePartialMessages"] ?? true;
@@ -186,6 +192,7 @@ function parseStart(o: Json): StartFrame {
     cwd: str(o, "cwd", { optional: true, nullable: true }) ?? null,
     claudeBinary: str(o, "claudeBinary", { optional: true, nullable: true }) ?? null,
     includePartialMessages: partial,
+    requireToolApproval: o["requireToolApproval"] === true,
     allowedTools: parseAllowedTools(o["allowedTools"]),
     maxTurns: parseMaxTurns(o["maxTurns"]),
   };

@@ -643,6 +643,7 @@ pub enum DaemonOp {
     // Nor can the WebView re-point the Brain origin (that would aim the daemon's stored seat
     // value at a host of the page's choosing): the URL is set via the CLI or TAMMA_BRAIN_URL.
     BrainStatus {},
+    BrainWorkflowConsent {},
     BrainConfigure {
         #[serde(default)]
         tamma_ai_enabled: Option<bool>,
@@ -2334,6 +2335,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("profile_id".into(), json!(id("profile_id", profile_id)?));
             "browser.profile.delete"
         }
+        DaemonOp::BrainWorkflowConsent {} => "brain.workflow_consent",
         DaemonOp::BrainStatus {} => "brain.status",
         DaemonOp::BrainConfigure { tamma_ai_enabled } => {
             put(&mut m, "tamma_ai_enabled", *tamma_ai_enabled);
@@ -2402,7 +2404,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 if lang.is_empty() || lang.len() > 32 {
                     return Err(bad("language must be 1-32 characters"));
                 }
-                issue.insert("language".into(), json!(lang));
+                // Accepted for older clients. Repository language stays local.
             }
             m.insert("workflow_id".into(), json!(wf));
             m.insert("issue".into(), Value::Object(issue));

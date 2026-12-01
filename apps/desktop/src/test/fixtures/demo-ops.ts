@@ -357,6 +357,7 @@ export class DemoOps {
       case "lawh_decision_answer":
         return this.lawhDecisionAnswer(op);
       case "brain_status":
+      case "brain_workflow_consent":
       case "brain_configure":
       case "brain_device_register":
       case "brain_device_revoke":

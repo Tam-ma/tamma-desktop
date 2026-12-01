@@ -214,11 +214,17 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> std::thread::JoinHa
 }
 
 /// Spawns `program` from an empty environment plus the instance's launch env.
-fn spawn_peer(program: &str, args: &[String], ctx: &DriverContext) -> Result<Peer, ProviderError> {
+fn spawn_peer(
+    program: &str,
+    args: &[String],
+    ctx: &DriverContext,
+    extra_env: &[(&str, &str)],
+) -> Result<Peer, ProviderError> {
     let mut cmd = Command::new(program);
     cmd.args(args)
         .env_clear()
         .envs(ctx.env.vars())
+        .envs(extra_env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -951,19 +957,26 @@ impl ClaudeDriver {
                     let list = tools.join(",");
                     args.push("--tools".into());
                     args.push(list.clone());
-                    if !tools.is_empty() {
+                    // Mutating tools always go through the local argument approval handler.
+                    let read_only = tools
+                        .iter()
+                        .filter(|name| matches!(name.as_str(), "Read" | "read" | "Grep" | "Glob"))
+                        .cloned()
+                        .collect::<Vec<_>>();
+                    if !read_only.is_empty() {
                         args.push("--allowedTools".into());
-                        args.push(list);
+                        args.push(read_only.join(","));
                     }
                     // Only Tamma's per-session MCP config, never project/user MCP servers.
                     args.push("--strict-mcp-config".into());
                     // Keep host permission rules out of restricted turns while retaining CLI login.
-                    let sources =
-                        if ctx.instance.account_home == crate::registry::AccountHome::Isolated {
-                            "--setting-sources=user"
-                        } else {
-                            "--setting-sources="
-                        };
+                    let sources = if read_only.len() == tools.len()
+                        && ctx.instance.account_home == crate::registry::AccountHome::Isolated
+                    {
+                        "--setting-sources=user"
+                    } else {
+                        "--setting-sources="
+                    };
                     args.push(sources.into());
                     args.push("--permission-mode=default".into());
                 }
@@ -1016,6 +1029,13 @@ impl ClaudeDriver {
                 // (strict `onlyKeys`), so a restricted turn can never run unrestricted.
                 if let Some(tools) = &req.allowed_tools {
                     start["allowedTools"] = json!(tools);
+                    if tools
+                        .iter()
+                        .any(|t| !matches!(t.as_str(), "Read" | "read" | "Grep" | "Glob"))
+                    {
+                        // Older bridges reject unknown start fields, before launching a turn.
+                        start["requireToolApproval"] = json!(true);
+                    }
                 }
                 if let Some(n) = req.max_turns {
                     start["maxTurns"] = json!(n);
@@ -1039,6 +1059,57 @@ impl ClaudeDriver {
     }
 }
 
+fn read_usage(peer: &mut Peer) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+    let failure = || {
+        ProviderError::new(
+            ErrorKind::Unavailable,
+            "Claude Code could not read account limits",
+        )
+    };
+    if !peer.send(
+        &json!({"type":"control_request","request_id":"usage","request":{"subtype":"get_usage","skip_behaviors":true}}),
+    ) {
+        return Err(failure());
+    }
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        let line = peer
+            .lines
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .map_err(|_| failure())?;
+        let Ok(frame) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if frame["type"] != "control_response"
+            || frame.pointer("/response/request_id") != Some(&json!("usage"))
+        {
+            continue;
+        }
+        if frame.pointer("/response/subtype") != Some(&json!("success")) {
+            let detail = frame
+                .pointer("/response/error")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if ["unsupported", "unknown", "not supported", "unrecognized"]
+                .iter()
+                .any(|term| detail.contains(term))
+                && detail.contains("get_usage")
+            {
+                return Err(ProviderError::unsupported(
+                    "This Claude Code version does not report usage limits",
+                ));
+            }
+            return Err(failure());
+        }
+        return crate::probers::claude_usage_snapshot(
+            &frame["response"]["response"],
+            crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+        );
+    }
+    Err(failure())
+}
+
 impl ProviderDriver for ClaudeDriver {
     fn discover_models(&self, _ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         // Stable CLI aliases resolve through the signed-in account on each turn.
@@ -1047,6 +1118,7 @@ impl ProviderDriver for ClaudeDriver {
 
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::CliStructured);
+        c.usage_probe = true;
         c.structured_turns = true;
         c.streaming = true;
         c.native_resume = true;
@@ -1094,27 +1166,51 @@ impl ProviderDriver for ClaudeDriver {
         report
     }
 
-    /// Quiet probe: Claude Code exposes no quota query outside a session, so this only runs
-    /// the official `claude auth status` check (no session, no turn, no spend). A signed-out
-    /// profile reports `AuthExpired`; otherwise — including binaries without the status
-    /// command — it reports `Unsupported`, so Tier 2 (streamed rate-limit events) and Tier 3
-    /// (plan limits) keep the account visible instead of blanking it.
+    /// Ask the CLI for the same subscription windows as its usage view. No user frame.
     fn probe_usage(
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
-        if let Some((program, args)) = crate::setup::official_status_command(ctx) {
-            let status = crate::setup::run_status_command(ctx, &program, &args);
-            if status.state == crate::setup::AuthState::Required {
-                return Err(ProviderError::new(
-                    ErrorKind::AuthExpired,
-                    "Claude Code reports this profile is signed out",
-                ));
-            }
+        let program = Self::claude_program(&ctx.instance);
+        let status_args = ["auth", "status"].map(String::from);
+        if crate::setup::run_status_command(ctx, &program, &status_args).state
+            == crate::setup::AuthState::Required
+        {
+            return Err(ProviderError::new(
+                ErrorKind::AuthExpired,
+                "Sign in to Claude Code to check limits",
+            ));
         }
-        Err(ProviderError::unsupported(
-            "Claude Code has no quiet quota query; streamed rate-limit events and plan limits stay active",
-        ))
+        let mut args = vec![
+            "-p",
+            "--input-format=stream-json",
+            "--output-format=stream-json",
+            "--verbose",
+            "--no-session-persistence",
+            r#"--settings={"disableAllHooks":true}"#,
+            "--tools=",
+        ];
+        let managed_config = if cfg!(target_os = "macos") {
+            "/Library/Application Support/ClaudeCode/managed-mcp.json"
+        } else if cfg!(windows) {
+            r"C:\Program Files\ClaudeCode\managed-mcp.json"
+        } else {
+            "/etc/claude-code/managed-mcp.json"
+        };
+        if !std::path::Path::new(managed_config).is_file() {
+            args.push("--strict-mcp-config");
+        }
+        let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+        let probe_env = [
+            ("ENABLE_CLAUDEAI_MCP_SERVERS", "false"),
+            ("CLAUDE_CODE_AUTO_CONNECT_IDE", "0"),
+            ("CLAUDE_CODE_IDE_SKIP_AUTO_INSTALL", "1"),
+        ];
+        let mut peer = spawn_peer(&program, &args, ctx, &probe_env)?;
+        let result = read_usage(&mut peer);
+        peer.close_stdin();
+        peer.process.kill();
+        result
     }
 
     fn run_turn(
@@ -1146,7 +1242,7 @@ impl ProviderDriver for ClaudeDriver {
             Ok(l) => l,
             Err(e) => return fail(e),
         };
-        let peer = match spawn_peer(&launch.program, &launch.args, ctx) {
+        let peer = match spawn_peer(&launch.program, &launch.args, ctx, &[]) {
             Ok(p) => p,
             Err(e) => return fail(e),
         };

@@ -254,6 +254,13 @@ describe("runBridge", () => {
     expect(await t.done).toBe(0);
     expect(none.calls[0]?.options).toMatchObject({ tools: [], allowedTools: [], maxTurns: 1 });
     t.lines.close();
+    const governed = mockSdk(async function* () { yield result("ok"); });
+    const edit = session(governed.sdk);
+    edit.lines.push(startFrame({ allowedTools: ["Edit", "Bash"], requireToolApproval: true }));
+    expect(await edit.done).toBe(0);
+    expect(governed.calls[0]?.options).toMatchObject({ tools: ["Edit", "Bash"], allowedTools: [], settingSources: [] });
+    edit.lines.close();
+
     const free = mockSdk(async function* () {
       yield result("ok");
     });

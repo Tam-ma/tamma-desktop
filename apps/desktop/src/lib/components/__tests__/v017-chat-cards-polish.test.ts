@@ -68,6 +68,17 @@ describe("v0.1.7 copy polish", () => {
     expect(screen.getByTestId("composer-provider").textContent).not.toContain("claude Claude");
   });
 
+  it("shows the chosen Tamma AI playbook on the start card and project dock", () => {
+    const state = initialDaemonState();
+    applyStoredEvents(state, [
+      ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", proposalId: "p1", flowTitle: "issue-to-pr" }),
+      ev("SUBTHREAD.SPAWN.RECORDED", { projectId: "shop", subThreadId: "wf1:issue-to-pr", workflowId: "wf1", agent: "Tamma AI", title: "issue-to-pr", status: "running" }),
+    ], false, []);
+    const label = "Plan: Tamma AI · Issue to pull request";
+    expect(state.threads["shop"]?.[0]).toMatchObject({proposalId: "p1", details: [label]});
+    expect(state.subThreads.find(t => t.workflowId === "wf1")).toMatchObject({projectId: "shop", title: label, status: "running"});
+  });
+
   it("formats start card commands cleanly, uses plain copy, and maps legacy stage/review titles", () => {
     const state = initialDaemonState();
     applyStoredEvents(

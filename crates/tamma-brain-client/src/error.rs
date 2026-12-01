@@ -15,6 +15,8 @@ pub enum BrainClientError {
     NotSignedIn,
     #[error("this device is not registered with Tamma AI: run `tamma ai device register`")]
     DeviceNotRegistered,
+    #[error("Review and accept the Tamma AI data notice in Tamma Desktop before connecting this computer.")]
+    ConsentRequired,
     /// A structured error response from the Brain.
     #[error("Tamma AI Brain refused the request ({status}): {message}")]
     Api {
@@ -45,6 +47,7 @@ impl BrainClientError {
     pub fn stable_code(&self) -> String {
         match self {
             BrainClientError::TammaAiDisabled => ENTITLEMENT_REQUIRED.to_owned(),
+            BrainClientError::ConsentRequired => "BRAIN.CONSENT_REQUIRED".to_owned(),
             BrainClientError::NotSignedIn => "BRAIN.NOT_SIGNED_IN".to_owned(),
             BrainClientError::DeviceNotRegistered => "BRAIN.DEVICE_NOT_REGISTERED".to_owned(),
             BrainClientError::Api { code: Some(c), .. } => c.stable(),

@@ -5096,7 +5096,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-desktop"
-version = "0.1.9"
+version = "0.1.10"
 dependencies = [
  "command-group",
  "libc",
@@ -5105,6 +5105,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tamma-brain-client",
  "tamma-connectors",
  "tamma-core",
  "tamma-decide",
@@ -5175,6 +5176,7 @@ dependencies = [
  "thiserror 2.0.21",
  "time",
  "tokio",
+ "tokio-util",
  "uuid",
 ]
 

@@ -4,6 +4,7 @@
  * wiring is unit-testable and registered exactly once.
  */
 import { addProjectFromWindow } from "./shell/add-project";
+import { usage } from "./stores/usage.svelte";
 import { updates } from "./stores/updates.svelte";
 import type { DaemonStore } from "./stores/daemon.svelte";
 import { openThread } from "./threads/navigate";
@@ -16,6 +17,12 @@ import { affectedWorkflows } from "./policy/dial";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
+    case "limits.check":
+      void usage.checkAccount(effect.id);
+      return;
+    case "limits.read":
+      void usage.refresh({force: true});
+      return;
     case "attention":
       ui.attention(effect.tab);
       return;

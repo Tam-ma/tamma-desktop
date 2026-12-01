@@ -17,6 +17,7 @@ use crate::protocol::SeatTier;
 pub const DEFAULT_BRAIN_URL: &str = "https://brain.tamma.dev";
 
 const SCHEMA: &str = r"
+CREATE TABLE IF NOT EXISTS workflow_consent (version INTEGER PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS brain_config (
     id                INTEGER PRIMARY KEY CHECK (id = 1),
     tamma_ai_enabled  INTEGER NOT NULL DEFAULT 0,
@@ -172,6 +173,20 @@ impl BrainStore {
             .map_err(|_| BrainClientError::Local("brain store lock poisoned".into()))
     }
 
+    pub fn workflow_consent(&self) -> BrainResult<bool> {
+        Ok(self.lock()?.query_row(
+            "SELECT EXISTS(SELECT 1 FROM workflow_consent WHERE version=1)",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    pub fn accept_workflow_consent(&self) -> BrainResult<()> {
+        self.lock()?
+            .execute("INSERT OR IGNORE INTO workflow_consent VALUES(1)", [])?;
+        Ok(())
+    }
+
     pub fn settings(&self) -> BrainResult<BrainSettings> {
         let c = self.lock()?;
         let s = c.query_row(
@@ -223,15 +238,13 @@ impl BrainStore {
         Ok(())
     }
 
-    pub fn insert_run(&self, run: &NewRun<'_>) -> BrainResult<()> {
+    pub fn insert_run(&self, run: &NewRun<'_>) -> BrainResult<bool> {
         let at = now();
-        self.lock()?.execute(
+        let inserted = self.lock()?.execute(
             "INSERT INTO brain_runs (run_id, parent_run_id, depth, workflow_id, pack_version,
                 workflow_version, status, stage_id, step_seq, run_token, created_at, updated_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
-             ON CONFLICT(run_id) DO UPDATE SET status = excluded.status,
-                stage_id = excluded.stage_id, step_seq = excluded.step_seq,
-                run_token = excluded.run_token, updated_at = excluded.updated_at",
+             ON CONFLICT(run_id) DO NOTHING",
             params![
                 run.run_id,
                 run.parent_run_id,
@@ -246,7 +259,7 @@ impl BrainStore {
                 at,
             ],
         )?;
-        Ok(())
+        Ok(inserted == 1)
     }
 
     pub fn update_run(&self, run_id: &str, u: &RunUpdate<'_>) -> BrainResult<()> {

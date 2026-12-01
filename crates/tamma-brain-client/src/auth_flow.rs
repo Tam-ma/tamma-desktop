@@ -737,6 +737,7 @@ impl LoginFlow {
                 brain_origin,
                 self.device.clone(),
                 Some(seat_value),
+                self.store.clone(),
             );
             match brain.register_device(self.label.clone(), None).await {
                 Ok(r)
@@ -746,6 +747,7 @@ impl LoginFlow {
                     self.store.set_device_registered(true)?;
                     done.device_registered = true;
                 }
+                Err(BrainClientError::ConsentRequired) => {}
                 Ok(_) => done.detail = Some("BRAIN.PROTOCOL".into()),
                 Err(e) => done.detail = Some(e.stable_code()),
             }

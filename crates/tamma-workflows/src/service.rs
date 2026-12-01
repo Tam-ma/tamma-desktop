@@ -173,6 +173,16 @@ pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + 
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
 
+/// Remote playbook execution through the host. Only the explicitly submitted request
+/// crosses the service boundary. The repository path stays with the local executor.
+pub trait CloudPlanner: Send + Sync {
+    fn enabled(&self) -> Result<bool>;
+    fn validate_request(&self, request: &str) -> Result<()>;
+    fn start(&self, workflow: &crate::engine::WorkflowRow, playbook: &str) -> Result<String>;
+    fn status(&self, run_id: &str) -> Result<String>;
+    fn cancel(&self, run_id: &str) -> Result<()>;
+}
+
 /// The workflow runtime.
 pub struct Workflows {
     conn: Mutex<Connection>,
@@ -186,6 +196,7 @@ pub struct Workflows {
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
+    pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -212,7 +223,12 @@ impl Workflows {
             project_config: Mutex::new(None),
             project_folder: Mutex::new(None),
             kicker: Mutex::new(None),
+            cloud: Default::default(),
         })
+    }
+
+    pub fn set_cloud_planner(&self, planner: Arc<dyn CloudPlanner>) {
+        let _ = self.cloud.set(planner);
     }
 
     pub fn set_project_folder(&self, resolve: ProjectFolder) {

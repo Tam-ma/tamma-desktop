@@ -599,7 +599,13 @@ impl DaemonClient {
 
     /// Send a request and await its response.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
-        self.call_with_timeout(method, params, CALL_TIMEOUT).await
+        // A quota read may start a CLI and wait for its handshake and quota reply.
+        let timeout = if method == "provider.quota.probe" {
+            Duration::from_secs(75)
+        } else {
+            CALL_TIMEOUT
+        };
+        self.call_with_timeout(method, params, timeout).await
     }
 
     pub async fn call_with_timeout(

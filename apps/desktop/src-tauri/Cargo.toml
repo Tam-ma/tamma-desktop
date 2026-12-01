@@ -1,6 +1,6 @@
 [package]
 name = "tamma-desktop"
-version = "0.1.9"
+version = "0.1.10"
 description = "TammaDesktop native shell (Tauri 2 host for the Svelte 5 control plane)"
 edition = "2021"
 rust-version = "1.80"
@@ -45,6 +45,7 @@ rustix = { version = "1", features = ["fs"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_Registry", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
+tamma-brain-client = { path = "../../../crates/tamma-brain-client", features = ["mock"] }
 tamma-decide = { path = "../../../crates/tamma-decide", features = ["test-fixtures"] }
 tamma-connectors = { path = "../../../crates/tamma-connectors", features = ["test-fixtures"] }
 tammad = { path = "../../../crates/tammad" }

@@ -74,16 +74,17 @@ describe("Wave 14C Tamma AI panel", () => {
     await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toHaveAttribute("data-mode", "paid_tamma_ai"));
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Signed in. Connect this computer to use Tamma AI.");
 
-    await userEvent.click(screen.getByRole("button", { name: "Connect this computer" }));
+    await userEvent.click(screen.getByRole("button", { name: "Accept and connect this computer" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Yes"));
     expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
 
     await userEvent.click(screen.getByRole("button", { name: "Disconnect this computer" }));
     await waitFor(() => expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("No"));
 
+    expect(opsSent(spy).map((op)=>op["op"]).indexOf("brain_workflow_consent")).toBeLessThan(opsSent(spy).map((op)=>op["op"]).indexOf("brain_device_register"));
     const allowed = new Set(["op", "tamma_ai_enabled", "label", "device_id"]);
     const sent = opsSent(spy);
-    expect(sent.map((o) => o["op"])).toEqual(expect.arrayContaining(["brain_status", "brain_configure", "brain_device_register", "brain_device_revoke"]));
+    expect(sent.map((o) => o["op"])).toEqual(expect.arrayContaining(["brain_status", "brain_configure", "brain_workflow_consent", "brain_device_register", "brain_device_revoke"]));
     for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);
   });
 

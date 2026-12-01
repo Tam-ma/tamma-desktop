@@ -37,6 +37,7 @@ fn rpc_error(e: BrainClientError) -> RpcError {
         BrainClientError::Invalid(_) | BrainClientError::InvalidUrl(_) => ErrorCode::InvalidParams,
         BrainClientError::NotFound(_) => ErrorCode::NotFound,
         BrainClientError::TammaAiDisabled
+        | BrainClientError::ConsentRequired
         | BrainClientError::NotSignedIn
         | BrainClientError::DeviceNotRegistered => ErrorCode::InvalidRequest,
         BrainClientError::Api { status: 409, .. } => ErrorCode::Conflict,
@@ -73,6 +74,10 @@ pub(crate) async fn dispatch(
         "brain.status" => {
             params::<Empty>(raw)?;
             brain.status()
+        }
+        "brain.workflow_consent" => {
+            params::<Empty>(raw)?;
+            brain.accept_workflow_consent()
         }
         "brain.configure" => brain.configure(params(raw)?),
         "brain.auth.set_session" => brain.set_session(params(raw)?).await,

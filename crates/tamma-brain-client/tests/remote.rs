@@ -37,7 +37,7 @@ impl ExactCallExecutor for Recorder {
             models: vec![ModelOffer {
                 model_id: "sonnet".into(),
                 tier: ModelTier::Balanced,
-                cost_weight: None,
+                cost_weight: Some(0.5),
             }],
         }]
     }
@@ -54,13 +54,18 @@ impl ExactCallExecutor for Recorder {
                     artifacts: vec![Artifact {
                         kind: DocumentKind::Plan,
                         bytes: Zeroizing::new(ctx.directive.compiled_brief.as_bytes().to_vec()),
-                        summary: "plan drafted".into(),
+                        summary: format!("provider output: {MARKER}"),
                     }],
-                    provider: ctx.selection.map(|s| s.provider.clone()),
+                    provider: Some(if ctx.directive.step_seq == 2 {
+                        "claude-work".into()
+                    } else {
+                        format!("provider diagnostic: {MARKER}")
+                    }),
                     ..Default::default()
                 }
             }
             ExactCall::VerifyGate { .. } => CallOutcome {
+                note: Some(format!("command stderr: {MARKER}")),
                 tests_passed: Some(true),
                 lint_passed: Some(true),
                 ..Default::default()
@@ -109,6 +114,7 @@ async fn paid(
         brain_url: Some(mock.url()),
     })
     .unwrap();
+    svc.accept_workflow_consent().unwrap();
     svc.set_session(session(fixture)).await.unwrap();
     svc.register_device(RegisterParams {
         label: Some("CI laptop".into()),
@@ -222,8 +228,11 @@ async fn paid_mode_runs_exact_calls_and_recursive_sub_workflows() {
     assert_eq!(mock.count("/v1/workflows/next-step"), 4);
 
     // Receipts are compact: digests and flags, never the brief or artifact bytes.
-    for r in mock.receipts() {
-        assert!(!r.to_string().contains(MARKER), "{r}");
+    for body in mock.request_bodies() {
+        assert!(!body.to_string().contains(MARKER), "executor text escaped");
+        assert!(body.pointer("/providers/0/models/0/cost_weight").is_none());
+        assert!(body.get("budget").is_none());
+        assert!(body["issue"].get("language").is_none());
     }
     let first = &mock.receipts()[0];
     assert_eq!(first["status"], "succeeded");
@@ -530,4 +539,128 @@ fn a_session_bound_to_one_origin_is_invisible_to_another() {
     store.save("https://brain.example.test", "a.b.c").unwrap();
     assert!(store.load("https://brain.example.test").unwrap().is_some());
     assert!(store.load("http://127.0.0.1:9").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn chat_consent_is_persistent_and_precedes_the_first_workflow_request() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(Recorder::default());
+    let cfg = config(dir.path());
+    let service = BrainService::open(cfg.clone(), exec.clone()).unwrap();
+    service
+        .configure(ConfigureParams {
+            brain_url: Some(mock.url()),
+            tamma_ai_enabled: Some(true),
+        })
+        .unwrap();
+    let mut login = session(fixture);
+    login.auto_register_device = Some(true);
+    service.set_session(login).await.unwrap();
+    assert_eq!(mock.request_count(), 0, "automatic device registration");
+    assert!(service
+        .register_device(RegisterParams::default())
+        .await
+        .is_err());
+    // Simulate a device registered before consent was introduced.
+    service.store().set_device_registered(true).unwrap();
+    assert!(service
+        .run_start(start_params("feature.v1", true))
+        .await
+        .is_err());
+    assert!(service
+        .run_from_chat(start_params("bugfix-fast", true), exec.clone())
+        .await
+        .is_err());
+    assert!(service
+        .revoke_device(RevokeParams::default())
+        .await
+        .is_err());
+    assert_eq!(mock.request_count(), 0);
+    service.accept_workflow_consent().unwrap();
+    service
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    drop(service);
+    let service = BrainService::open(config(dir.path()), exec.clone()).unwrap();
+    assert_eq!(service.status().unwrap()["workflow_consent"], true);
+    service
+        .run_from_chat(start_params("bugfix-fast", true), exec)
+        .await
+        .unwrap();
+    assert_eq!(mock.count("/v1/workflows/start"), 1);
+}
+
+#[tokio::test]
+async fn repeated_provider_turns_only_send_known_provider_ids() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
+    let run = svc
+        .run_start(start_params("repeat-provider.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "completed");
+    let bodies = mock.request_bodies();
+    let decisions = bodies
+        .iter()
+        .filter(|r| r.get("providers").is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(decisions.len(), 3);
+    assert!(decisions[1].get("previous_provider").is_none());
+    assert_eq!(decisions[2]["previous_provider"], "claude-work");
+    assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
+}
+
+#[tokio::test]
+async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_the_wire() {
+    use tamma_brain_client::{
+        client::{build_http, RemoteWorkflowBrain},
+        device::DeviceIdentity,
+        protocol::*,
+        store::BrainStore,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let store = Arc::new(BrainStore::open(dir.path()).unwrap());
+    let device = Arc::new(DeviceIdentity::load_or_create(dir.path()).unwrap());
+    let client = RemoteWorkflowBrain::new(
+        build_http(&Default::default()).unwrap(),
+        mock.url(),
+        device,
+        Some(Zeroizing::new("h.e30.s".into())),
+        store.clone(),
+    );
+    let req:EvaluateRequest=serde_json::from_value(json!({"run_token":"test","kind":"gate","autonomy":"guided","issue":{"title":"request","language":MARKER},"receipt":{"status":"blocked","notes":MARKER,"documents":[{"kind":"plan","sha256":"a".repeat(64),"byte_len":1,"summary":MARKER}],"child_summaries":[{"child_run_id":"child","outcome":"completed","completion_proof":"proof","summary":MARKER}]}})).unwrap();
+    let next = NextStepRequest {
+        run_token: "test".into(),
+        step_seq: 1,
+        stage_id: "test".into(),
+        receipt: req.receipt.clone().unwrap(),
+    };
+    let decide = OrcDecideRequest {
+        run_token: "test".into(),
+        providers: vec![],
+        budget: None,
+        previous_provider: None,
+    };
+    assert!(client.healthz().await.is_err());
+    assert!(client.register_device(None, None).await.is_err());
+    assert!(client.revoke_device("device").await.is_err());
+    assert!(client.next_step(&next).await.is_err());
+    assert!(client.orc_decide(&decide).await.is_err());
+    assert!(client.evaluate(&req).await.is_err());
+    assert_eq!(mock.request_count(), 0);
+    store.accept_workflow_consent().unwrap();
+    client.register_device(None, None).await.unwrap();
+    client.evaluate(&req).await.unwrap();
+    assert_eq!(mock.count("/v1/workflows/evaluate"), 1);
+    let bodies = mock.request_bodies();
+    assert_eq!(
+        bodies[1]["receipt"]["child_summaries"][0]["child_run_id"],
+        "child"
+    );
+    assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
 }
