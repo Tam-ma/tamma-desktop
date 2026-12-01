@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/svelte";
-import AccountLimits from "../components/usage/AccountLimits.svelte";
+import LimitsTab from "../components/usage/LimitsTab.svelte";
 import type { DaemonStore } from "../stores/daemon.svelte";
 import { AUTO_CHECK_MS, UsageStore, usage } from "../stores/usage.svelte";
 import { normalizeQuotaSnapshot } from "./limits";
@@ -35,7 +35,7 @@ it("shows the check failure beside the last known allowance", () => {
     unavailable: {reason: "probe_failed", message: "Claude Code could not read account limits"},
     windows: [{id: "weekly", label: "Weekly", used_percent: 27}],
   }]});
-  render(AccountLimits, {id: "work"});
+  render(LimitsTab, {now: 1000});
   expect(screen.getByText("Claude Code could not read account limits")).toBeInTheDocument();
   expect(screen.getByText(/Weekly · 73% left/)).toBeInTheDocument();
 });

@@ -304,6 +304,10 @@
       </div>
     </div>
 
+    <div class="px-4 pb-3">
+      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
+    </div>
+
     {#if sectionError}
       <div class="bg-danger/10 px-4 py-2 text-xs text-danger" role="alert">{sectionError}</div>
     {/if}
@@ -459,7 +463,6 @@
     <!-- Models -->
     <div class="flex flex-col gap-2 p-4">
       <p class="text-xs font-medium text-fg">Models</p>
-      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
       <ProviderModelsSection
         instanceId={instance.instanceId}
         driver={instance.driver}

@@ -1666,3 +1666,41 @@ fn acp_fails_closed_on_restricted_turns_before_launching() {
     }
     assert!(launcher.launches().is_empty(), "nothing launched");
 }
+
+#[test]
+fn quota_probes_only_initialize_and_read_limits() {
+    let launcher = MockLauncher::with(vec![script(|a| {
+        codex_handshake(&a);
+        let req = a.expect("account/rateLimits/read");
+        a.reply(
+            &req,
+            json!({"rateLimits":{"limitId":"codex","secondary":{
+                "usedPercent":24,"windowDurationMins":10080,"resetsAt":1784710800
+            }}}),
+        );
+        assert!(a.rx.recv_timeout(WAIT).is_err(), "unexpected extra RPC");
+    })]);
+    let f = fixture("codex", json!({}));
+    let reading = codex(&launcher).probe_usage(&f.ctx).unwrap();
+    assert_eq!(reading.windows[0].used_percent, 24.0);
+    assert_eq!(reading.windows[0].resets_at_ms, Some(1784710800000));
+    launcher.join();
+
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({"_meta":{"quotaMethod":"_account/quota"}}));
+        let req = a.expect("_account/quota");
+        a.reply(
+            &req,
+            json!({"windows":[{"id":"weekly","remainingFraction":0.25,
+            "windowDurationMins":10080,"resetsAt":"2026-07-22T09:00:00Z"}]}),
+        );
+        assert!(a.rx.recv_timeout(WAIT).is_err(), "unexpected extra RPC");
+    })]);
+    let f = fixture("antigravity", json!({}));
+    let reading = acp(DriverKind::Antigravity, &launcher)
+        .probe_usage(&f.ctx)
+        .unwrap();
+    assert_eq!(reading.windows[0].used_percent, 75.0);
+    assert_eq!(reading.windows[0].resets_at_ms, Some(1784710800000));
+    launcher.join();
+}

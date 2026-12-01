@@ -15,7 +15,7 @@
   {/each}
   {#if error}<p class="text-warn" role="status">{error}</p>
   {:else if account?.reason === "auth_required"}<p>{i18n.t("limits.auth")}</p>
-  {:else if account?.reason === "unsupported" || (account?.checkedAt && !windows.length)}
+  {:else if !windows.length && (account?.reason === "unsupported" || account?.checkedAt)}
     <p>{i18n.t("limits.unsupported")}</p>
   {/if}
   <div class="flex items-center gap-2">

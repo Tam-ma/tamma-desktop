@@ -1893,12 +1893,14 @@ impl ProviderHub {
         let (inst, ctx) = {
             let mut inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
-            let ctx = self.context(&inst)?;
-            if inst.state != InstanceState::Active
-                || !inner.probing.insert(inst.instance_id.fold_key())
-            {
-                return Ok(json!({"usage":self.usage_view(&inner.state, &inst, self.now())}));
+            let key = inst.instance_id.fold_key();
+            if inst.state != InstanceState::Active || inner.probing.contains(&key) {
+                return Ok(
+                    json!({"applied": null, "recovered": false, "usage": self.usage_view(&inner.state, &inst, self.now())}),
+                );
             }
+            let ctx = self.context(&inst)?;
+            inner.probing.insert(key);
             (inst, ctx)
         };
         let result = self.factory.driver(&inst).probe_usage(&ctx);
@@ -1908,18 +1910,24 @@ impl ProviderHub {
         inner.probing.remove(&inst.instance_id.fold_key());
         let current = inner.state.registry.live(id)?.clone();
         let gen = inst.credential_generation;
-        if gen != current.credential_generation || current.state != InstanceState::Active {
-            return Ok(json!({"usage":self.usage_view(&inner.state, &current, now)}));
+        if gen != current.credential_generation
+            || inst.config_generation != current.config_generation
+            || current.state != InstanceState::Active
+        {
+            return Ok(
+                json!({"applied": null, "recovered": false, "usage": self.usage_view(&inner.state, &current, now)}),
+            );
         }
         let mut events = Vec::new();
         let mut apply = None;
         let mut recovered = false;
         match result {
             Ok(snap) => {
+                let full = snap.full;
                 let listed: Vec<String> = snap.reset_credits.iter().map(|c| c.id.clone()).collect();
                 let (a, effects) = inner.state.usage_mut(&current).apply_probe(snap, gen)?;
                 apply = Some(a);
-                if a == ProbeApply::Accepted {
+                if full && a == ProbeApply::Accepted {
                     for cmd in
                         inner
                             .state
@@ -1961,7 +1969,7 @@ impl ProviderHub {
             events.extend(inner.state.account_update(id, now));
         }
         self.save(inner)?;
-        let view = self.usage_view(&inner.state, &current, now);
+        let view = self.usage_view(&inner.state, inner.state.registry.live(id)?, now);
         self.emit(events);
         Ok(json!({"applied": apply, "recovered": recovered, "usage": view}))
     }

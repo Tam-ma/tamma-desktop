@@ -1137,15 +1137,15 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
-        if let Some((program, args)) = crate::setup::official_status_command(ctx) {
-            if crate::setup::run_status_command(ctx, &program, &args).state
-                == crate::setup::AuthState::Required
-            {
-                return Err(ProviderError::new(
-                    ErrorKind::AuthExpired,
-                    "Sign in to Claude Code to check limits",
-                ));
-            }
+        let program = Self::claude_program(&ctx.instance);
+        let status_args = ["auth", "status"].map(String::from);
+        if crate::setup::run_status_command(ctx, &program, &status_args).state
+            == crate::setup::AuthState::Required
+        {
+            return Err(ProviderError::new(
+                ErrorKind::AuthExpired,
+                "Sign in to Claude Code to check limits",
+            ));
         }
         let args = [
             "-p",
@@ -1154,9 +1154,11 @@ impl ProviderDriver for ClaudeDriver {
             "--verbose",
             "--strict-mcp-config",
             "--no-session-persistence",
+            r#"--settings={"disableAllHooks":true}"#,
+            "--tools=",
         ]
         .map(String::from);
-        let mut peer = spawn_peer(&Self::claude_program(&ctx.instance), &args, ctx)?;
+        let mut peer = spawn_peer(&program, &args, ctx)?;
         let result = read_usage(&mut peer);
         peer.close_stdin();
         peer.process.kill();
