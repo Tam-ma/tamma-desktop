@@ -9,6 +9,7 @@
 //! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
 
+pub mod agent_pids;
 pub mod command;
 pub mod error;
 pub mod event;
@@ -17,11 +18,14 @@ pub mod protocol;
 pub mod redact;
 pub mod seq;
 
+pub use agent_pids::AGENT_SESSION_ENV;
 pub use command::{CommandId, EventFilter, PrincipalId, RequestDigest};
 pub use error::{CoreError, ErrorCode};
 pub use event::{EventType, NewEvent, StoredEvent, Tag};
 pub use paths::StateRoot;
-pub use protocol::{Capabilities, Hello, HelloAck, ProtocolVersion, PROTOCOL_VERSION};
+pub use protocol::{
+    Capabilities, Hello, HelloAck, ProtocolVersion, UserSessionAuth, PROTOCOL_VERSION,
+};
 pub use seq::Seq;
 
 /// Hard ceiling for any single IPC frame body (kind byte + payload): 1 MiB.

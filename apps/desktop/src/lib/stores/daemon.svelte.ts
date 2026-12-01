@@ -122,6 +122,16 @@ export class DaemonStore {
   );
   /** True when attached to a real tammad. */
   isLive = $derived(this.connection.phase === "connected" && this.state.live?.state === "connected");
+  /**
+   * True when Desktop attached to a CLI-started daemon without a Desktop capability session:
+   * reads work, but settings and governance approvals require restarting Tamma owned by Desktop.
+   */
+  needsDesktopRestart = $derived(
+    this.isLive && this.state.live?.daemon?.userSessionVerified === false,
+  );
+  restartingDaemon = $state(false);
+  restartConfirmCount = $state<number | null>(null);
+  restartError = $state<string | null>(null);
   activeDevices = $derived(sortDevices(this.state.pairedDevices).filter((d) => d.status !== "revoked"));
   revokedDevices = $derived(sortDevices(this.state.pairedDevices).filter((d) => d.status === "revoked"));
   pendingPairingCount = $derived(this.state.pendingPairings.length);
@@ -195,6 +205,41 @@ export class DaemonStore {
     await this.start(transport);
   }
 
+  /**
+   * Gracefully stops a CLI-started daemon (prompting first when active work is running) and
+   * relaunches it owned by Tamma Desktop with a fresh capability session.
+   */
+  async restartOwnedDaemon(confirmed = false): Promise<boolean> {
+    if (this.restartingDaemon) return false;
+    this.restartingDaemon = true;
+    this.restartError = null;
+    try {
+      const res = await this.request("daemon_restart", { confirmed });
+      if (res.outcome === "needs_confirm") {
+        this.restartConfirmCount = res.activeCount;
+        return false;
+      }
+      this.restartConfirmCount = null;
+      this.state.live = { state: "connected", daemon: res.daemon, reason: null };
+      const features = res.daemon.features ?? [];
+      if (features.includes("workflows")) {
+        await this.readAutonomy().catch(() => {});
+        void this.refreshTasks().catch(() => {});
+      }
+      return true;
+    } catch (e) {
+      this.restartError = toTransportError(e).message;
+      return false;
+    } finally {
+      this.restartingDaemon = false;
+    }
+  }
+
+  cancelRestartPrompt(): void {
+    this.restartConfirmCount = null;
+    this.restartError = null;
+  }
+
   stop(): void {
     this.batcher.drain();
     if (this.unsubscribe) {
@@ -207,6 +252,9 @@ export class DaemonStore {
     this.starting = null;
     this.liveChildren = [];
     this.approvals = [];
+    this.restartingDaemon = false;
+    this.restartConfirmCount = null;
+    this.restartError = null;
     this.connection.phase = "idle";
   }
 
@@ -860,7 +908,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -873,12 +921,17 @@ export class DaemonStore {
     const options =
       existing?.options.length
         ? existing.options
-        : [
-            ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
-            { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
-            { id: "reject", label: "Reject", votes: 0, recommended: false },
-            ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
-          ];
+        : taskKind === "governance_change"
+          ? [
+              { id: "accept", label: "Allow", votes: 0, recommended: false },
+              { id: "reject", label: "Deny", votes: 0, recommended: false },
+            ]
+          : [
+              ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
+              { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
+              { id: "reject", label: "Reject", votes: 0, recommended: false },
+              ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
+            ];
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     return {

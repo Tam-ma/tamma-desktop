@@ -1,0 +1,527 @@
+//! Desktop capability user-session and peer-PID enforcement for governance, policy, approval,
+//! terminal, and trust-configuration RPCs.
+//!
+//! Governance mutations (autonomy dial, policy overrides, approval decisions, config/consent
+//! writes, Fast-decisions credentials, `brain.configure`, `confirmed: true` human-gate overrides,
+//! all `pty.*` terminal control methods, and `provider.account.login.terminal`) are accepted
+//! **ONLY** from a verified **Desktop capability session** holding the per-launch 256-bit secret
+//! that Tamma Desktop delivered at daemon startup via `--user-session-stdin` (never written to
+//! disk and never placed in any child-process environment).
+//!
+//! There is **no `CliTty` authority** on any platform. Instead, CLI governance requests (such as
+//! `tamma dial <n>`) call `governance.dial.request` to open a pending approval card in Tamma
+//! Desktop (`Allow` / `Deny`) that only the Desktop capability session can approve via
+//! `task.respond`.
+//!
+//! As defence in depth, every gated call (including `governance.dial.request`) ALSO checks the
+//! caller's peer PID (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID`/`LOCAL_PEERPID` on macOS,
+//! `GetNamedPipeClientProcessId` on Windows) and refuses any caller equal to or descended from a
+//! provider/agent process launched by `tammad` with [`CODE_AGENT_FORBIDDEN`].
+//!
+//! Note on paired mobile devices (Saqr): remote phone approvals arrive over the device-key-
+//! authenticated Noise transport in `ipc::saqr`, not local IPC, so they do not pass through
+//! `enforce_if_required` here; `tamma-workflows` independently restricts `governance_change`
+//! cards to local Desktop principals (`local-uid:*`), so remote devices cannot approve CLI
+//! automation-level requests either.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tamma_core::{ErrorCode, UserSessionAuth};
+
+use super::router::ServerState;
+use super::rpc::RpcError;
+use super::transport::Peer;
+
+/// Plain error code returned when a caller without a Desktop capability session invokes a gated RPC.
+pub const CODE_USER_SESSION_REQUIRED: &str = "GOVERNANCE.USER_SESSION_REQUIRED";
+/// Plain error code returned when a provider/agent process (or any descendant) invokes a gated RPC.
+pub const CODE_AGENT_FORBIDDEN: &str = "GOVERNANCE.AGENT_FORBIDDEN";
+
+/// Verified user-session state attached to one IPC connection.
+///
+/// Only [`UserSessionKind::DesktopCapability`] grants authority for governance, approval,
+/// terminal, or trust-configuration mutations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UserSessionKind {
+    /// Ordinary local IPC peer (read-only governance/status and pending change requests only).
+    #[default]
+    None,
+    /// Tamma Desktop verified via the daemon's per-launch 256-bit capability secret.
+    DesktopCapability,
+}
+
+/// Per-launch capability secret held in memory by `tammad` and Desktop.
+///
+/// Never logged, never serialized to disk, never placed in any child-process environment, and
+/// `Debug` is redacted.
+#[derive(Clone)]
+pub struct UserSessionSecret(Arc<str>);
+
+impl std::fmt::Debug for UserSessionSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSessionSecret(<redacted>)")
+    }
+}
+
+impl UserSessionSecret {
+    /// Generates a fresh 256-bit random hex capability secret from the OS RNG.
+    pub fn generate() -> Self {
+        let minted = format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        );
+        UserSessionSecret(Arc::from(minted))
+    }
+
+    /// Parses a caller-supplied capability secret (e.g. from `--user-session-stdin`).
+    pub fn from_raw(raw: &str) -> Result<Self, String> {
+        let trimmed = raw.trim();
+        let valid = trimmed.len() >= 32
+            && trimmed.len() <= 256
+            && trimmed.bytes().all(|b| b.is_ascii_alphanumeric());
+        if !valid {
+            return Err(
+                "user session capability secret must be 32-256 ASCII alphanumeric chars".into(),
+            );
+        }
+        Ok(UserSessionSecret(Arc::from(trimmed.to_owned())))
+    }
+
+    /// Raw capability secret string for in-process callers (tests and Desktop bootstrap).
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Constant-time comparison against a presented capability secret.
+    pub fn verifies(&self, presented: &str) -> bool {
+        let (a, b) = (self.0.as_bytes(), presented.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    }
+}
+
+/// Evaluates an optional `user_session` proof presented during `daemon.hello`.
+pub(crate) async fn authenticate_hello(
+    state: &ServerState,
+    peer: &Peer,
+    auth: Option<&UserSessionAuth>,
+) -> UserSessionKind {
+    let Some(auth) = auth else {
+        return UserSessionKind::None;
+    };
+    if !peer.principal.as_str().starts_with("local-uid:") {
+        return UserSessionKind::None;
+    }
+    let Some(pid) = peer.pid else {
+        // Fail closed when the OS could not identify the peer process (e.g. Windows
+        // `GetNamedPipeClientProcessId` failure): never grant a Desktop capability session.
+        tracing::warn!(
+            principal = %peer.principal.as_str(),
+            "refusing user_session authentication for peer with unknown PID"
+        );
+        return UserSessionKind::None;
+    };
+    let extra = state.extra_agent_pids_snapshot();
+    let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
+        .await
+        .unwrap_or(true);
+    if is_agent {
+        return UserSessionKind::None;
+    }
+    match auth {
+        UserSessionAuth::Capability { secret } => {
+            if state.user_session_secret.verifies(secret) {
+                UserSessionKind::DesktopCapability
+            } else {
+                UserSessionKind::None
+            }
+        }
+        UserSessionAuth::Unsupported => UserSessionKind::None,
+    }
+}
+
+/// Returns `Some(human_action_description)` when `(method, params)` mutates governance,
+/// policy, overrides, approval decisions, trust configuration, terminals, or login PTYs and
+/// therefore requires a verified Desktop capability session.
+pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'static str> {
+    match method {
+        "governance.dial.set" => Some("change the automation level or policy overrides"),
+        "task.respond" => Some("respond to approval tasks"),
+        "orc.approve_start" => Some("approve workflow starts"),
+        "provider.turn.approval.respond" => Some("respond to tool approvals"),
+        "thread.respond" => Some("respond to thread approvals"),
+        "thread.delegate" if has_confirmed_flag(raw) => Some("confirm a human-gated delegation"),
+        "config.set_local" | "config.reset_section" => {
+            Some("change configuration or consent settings")
+        }
+        "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {
+            Some("manage or verify Fast-decisions credentials")
+        }
+        "brain.workflow_consent" => Some("grant cloud workflow consent"),
+        "brain.configure" => Some("change Tamma AI service configuration"),
+        "remote.config.set" => Some("change remote access settings"),
+        "device.pair.approve" => Some("approve remote device pairing"),
+        "lawh.decision_answer" | "reading_room.decision_answer" => {
+            Some("answer approval decisions")
+        }
+        "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
+        m if m.starts_with("pty.") => Some("control daemon terminals"),
+        "command.submit" if submit_contains_governance_event(raw) => {
+            Some("submit governance or approval events")
+        }
+        m if super::connectors::handles(m) && has_confirmed_flag(raw) => {
+            Some("confirm a human-gated connector action")
+        }
+        _ => None,
+    }
+}
+
+fn has_confirmed_flag(raw: Option<&Value>) -> bool {
+    raw.and_then(|v| v.get("confirmed"))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
+fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
+    let Some(events) = raw.and_then(|v| v.get("events")).and_then(Value::as_array) else {
+        return false;
+    };
+    events.iter().any(|ev| {
+        let ty = ev.get("type").and_then(Value::as_str).unwrap_or("");
+        ty.starts_with("POLICY.")
+            || ty.starts_with("ACTION.POLICY.")
+            || ty.starts_with("APPROVAL.RESPOND.")
+            || ty.starts_with("TASK.GATE.")
+    })
+}
+
+/// Enforces both Layer 3 (peer PID ancestry check) and Layer 1 (Desktop capability session)
+/// for any governance, approval, terminal, or trust-configuration RPC.
+///
+/// `governance.dial.request` is allowed for non-agent local peers so the CLI can file a pending
+/// approval card for Tamma Desktop, but still refuses any agent descendant with
+/// [`CODE_AGENT_FORBIDDEN`].
+pub(crate) async fn enforce_if_required(
+    state: &ServerState,
+    peer: &Peer,
+    method: &str,
+    raw: Option<&Value>,
+) -> Result<(), RpcError> {
+    let action = required_action(method, raw);
+    let is_request_only = method == "governance.dial.request";
+    if action.is_none() && !is_request_only {
+        return Ok(());
+    }
+    let Some(pid) = peer.pid else {
+        // Fail closed when peer PID cannot be determined (never silently skip ancestry checks,
+        // especially on Windows Named Pipes if `GetNamedPipeClientProcessId` fails).
+        let desc = action.unwrap_or("request automation level changes");
+        tracing::warn!(
+            principal = %peer.principal.as_str(),
+            method,
+            "refusing governance or terminal RPC from peer with unknown PID"
+        );
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            format!("cannot verify caller identity to {desc}"),
+        )
+        .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
+    };
+    let extra = state.extra_agent_pids_snapshot();
+    let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
+        .await
+        .unwrap_or(true);
+    if is_agent {
+        let desc = action.unwrap_or("request automation level changes");
+        tracing::warn!(
+            peer_pid = pid,
+            method,
+            "refusing governance or terminal RPC from a provider/agent descendant process"
+        );
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            format!("agent sessions cannot {desc}"),
+        )
+        .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
+    }
+    let Some(action) = action else {
+        return Ok(());
+    };
+    match peer.user_session {
+        UserSessionKind::DesktopCapability => Ok(()),
+        UserSessionKind::None => Err(user_session_required(action)),
+    }
+}
+
+fn user_session_required(action: &str) -> RpcError {
+    RpcError::new(
+        ErrorCode::InvalidRequest,
+        format!("only Tamma Desktop can {action}"),
+    )
+    .with_data(json!({"code": CODE_USER_SESSION_REQUIRED}))
+}
+
+/// Returns `true` when `pid` is a tracked provider/agent process or descends from one.
+pub(crate) fn is_agent_descendant(pid: u32, extra_agent_pids: &HashSet<u32>) -> bool {
+    let mut tracked = tamma_core::agent_pids::snapshot();
+    tracked.extend(extra_agent_pids.iter().copied());
+    if tracked.is_empty() {
+        return false;
+    }
+    if tracked.contains(&pid) {
+        return true;
+    }
+    ancestry_intersects(pid, &tracked)
+}
+
+#[cfg(target_os = "linux")]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(ppid) = linux_ppid(cur) else {
+            return false;
+        };
+        if ppid <= 1 || ppid == cur || !visited.insert(ppid) {
+            return false;
+        }
+        if tracked.contains(&ppid) {
+            return true;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ppid(pid: u32) -> Option<u32> {
+    let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = raw.rsplit_once(')')?.1;
+    // Fields after `(comm)`: 0=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr
+    after_comm.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-A", "-o", "pid=", "-o", "ppid="])
+        .env_clear()
+        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
+        .env("LC_ALL", "C")
+        .output()
+    else {
+        // Fail closed when a provider process is active and ps cannot be inspected.
+        return true;
+    };
+    if !out.status.success() {
+        return true;
+    }
+    let mut parents = std::collections::HashMap::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut it = line.split_whitespace();
+        if let (Some(p), Some(pp)) = (
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+            it.next().and_then(|s| s.parse::<u32>().ok()),
+        ) {
+            parents.insert(p, pp);
+        }
+    }
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(&ppid) = parents.get(&cur) else {
+            return false;
+        };
+        if ppid <= 1 || ppid == cur || !visited.insert(ppid) {
+            return false;
+        }
+        if tracked.contains(&ppid) {
+            return true;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+#[cfg(windows)]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    let Some(parents) = super::win_peer::process_parents() else {
+        // Fail closed when a provider process is active and the process table cannot be read.
+        return true;
+    };
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(&ppid) = parents.get(&cur) else {
+            return false;
+        };
+        if ppid == 0 || ppid == cur || !visited.insert(ppid) {
+            return false;
+        }
+        if tracked.contains(&ppid) {
+            return true;
+        }
+        cur = ppid;
+    }
+    false
+}
+
+#[cfg(not(any(unix, windows)))]
+fn ancestry_intersects(_pid: u32, _tracked: &HashSet<u32>) -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn secret_verifies_and_redacts_debug() {
+        let s = UserSessionSecret::generate();
+        assert!(s.verifies(s.as_str()));
+        assert!(!s.verifies("wrong"));
+        assert!(!format!("{s:?}").contains(s.as_str()));
+    }
+
+    #[test]
+    fn required_action_covers_all_governance_and_terminal_mutations() {
+        for method in [
+            "governance.dial.set",
+            "task.respond",
+            "orc.approve_start",
+            "provider.turn.approval.respond",
+            "thread.respond",
+            "config.set_local",
+            "config.reset_section",
+            "decision.key.set",
+            "decision.key.clear",
+            "decision.key.verify",
+            "brain.workflow_consent",
+            "brain.configure",
+            "remote.config.set",
+            "device.pair.approve",
+            "lawh.decision_answer",
+            "reading_room.decision_answer",
+            "provider.account.login.terminal",
+            "pty.spawn",
+            "pty.write",
+            "pty.resize",
+            "pty.kill",
+            "pty.attach",
+            "pty.detach",
+            "pty.lease.acquire",
+            "pty.lease.release",
+            "pty.remove",
+            "pty.list",
+            "pty.read",
+        ] {
+            assert!(
+                required_action(method, None).is_some(),
+                "{method} must require a Desktop capability session"
+            );
+        }
+        assert!(required_action(
+            "command.submit",
+            Some(&json!({"events": [{"type": "APPROVAL.RESPOND.COMPLETED"}]}))
+        )
+        .is_some());
+        assert!(required_action(
+            "command.submit",
+            Some(&json!({"events": [{"type": "ACTION.POLICY.UPDATED"}]}))
+        )
+        .is_some());
+        assert!(required_action(
+            "command.submit",
+            Some(&json!({"events": [{"type": "POLICY.AUTONOMY.CHANGED"}]}))
+        )
+        .is_some());
+        assert!(required_action(
+            "command.submit",
+            Some(&json!({"events": [{"type": "WORKFLOW.START.COMPLETED"}]}))
+        )
+        .is_none());
+        assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": true}))).is_some());
+        assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": false}))).is_none());
+        assert!(required_action("thread.delegate", Some(&json!({"confirmed": true}))).is_some());
+        assert!(required_action("thread.delegate", Some(&json!({}))).is_none());
+
+        for allowed in [
+            "governance.dial.get",
+            "governance.dial.request",
+            "governance.policy.check",
+            "daemon.status",
+            "task.inbox",
+            "config.resolve",
+            "decision.key.check",
+        ] {
+            assert!(
+                required_action(allowed, None).is_none(),
+                "{allowed} must remain callable without a Desktop capability session"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detects_descendant_of_tracked_parent_pid() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("5")
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let mut extra = HashSet::new();
+        extra.insert(std::process::id());
+        assert!(is_agent_descendant(child_pid, &extra));
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn missing_peer_pid_fails_closed_for_auth_and_enforcement() {
+        let dir = tempfile::Builder::new().prefix("gp").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let peer_without_pid = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: None,
+            consent_surface: false,
+            user_session: UserSessionKind::None,
+        };
+        let valid_auth = UserSessionAuth::Capability {
+            secret: state.user_session_secret.as_str().to_owned(),
+        };
+        assert_eq!(
+            authenticate_hello(&state, &peer_without_pid, Some(&valid_auth)).await,
+            UserSessionKind::None,
+            "missing peer PID must never receive DesktopCapability"
+        );
+        for method in [
+            "governance.dial.set",
+            "governance.dial.request",
+            "pty.spawn",
+        ] {
+            let err = enforce_if_required(&state, &peer_without_pid, method, None)
+                .await
+                .expect_err("missing peer PID must fail closed");
+            assert_eq!(
+                err.data.as_ref().and_then(|d| d["code"].as_str()),
+                Some(CODE_AGENT_FORBIDDEN),
+                "method {method} must fail closed with CODE_AGENT_FORBIDDEN"
+            );
+        }
+    }
+}

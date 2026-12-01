@@ -128,9 +128,15 @@ mod settings_tests {
         let daemon = crate::start(crate::DaemonConfig::new(root.clone()))
             .await
             .unwrap();
-        let mut client = crate::Client::connect_and_hello(daemon.endpoint(), "desktop-test")
-            .await
-            .unwrap();
+        let mut client = crate::Client::connect_with_user_session(
+            daemon.endpoint(),
+            "desktop-test",
+            tamma_core::UserSessionAuth::Capability {
+                secret: daemon.user_session_secret().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
         let requests: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/desktop-settings.json"))
                 .unwrap();

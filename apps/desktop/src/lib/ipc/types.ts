@@ -76,7 +76,13 @@ export interface DaemonInfo {
   endpointSource: "pid_file" | "default";
   pid: number | null;
   features: string[];
+  /** True when Tamma Desktop authenticated its per-launch capability session on this daemon. */
+  userSessionVerified?: boolean;
 }
+
+export type RestartDaemonOutcome =
+  | { outcome: "needs_confirm"; activeCount: number }
+  | { outcome: "restarted"; daemon: DaemonInfo };
 
 export interface DaemonStatus {
   connected: boolean;
@@ -458,7 +464,7 @@ export interface LawhDecision {
   /** Origin of this decision: `"task"` (workflow gate via `task.respond`) or `"lawh"`. */
   source?: "lawh" | "task";
   /** Workflow task gate kind when `source === "task"`. */
-  taskKind?: "acceptance" | "clarification" | "action" | "escalation";
+  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change";
   /** Workflow task revision for `task.respond` compare-and-swap. */
   taskRevision?: number;
   /** Workflow id associated with a task item. */
@@ -814,6 +820,7 @@ export interface CommandMap {
   cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
+  daemon_restart: { args: { confirmed: boolean }; result: RestartDaemonOutcome };
   // tammad commands: each submits ONE typed DCB event live
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
   task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
@@ -839,6 +846,7 @@ export const SHELL_COMMANDS = [
   "cli_install_status",
   "cli_install",
   "daemon_attach",
+  "daemon_restart",
 ] as const satisfies readonly CommandName[];
 
 export type ShellCommand = (typeof SHELL_COMMANDS)[number];

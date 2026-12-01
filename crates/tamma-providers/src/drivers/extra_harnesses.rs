@@ -119,7 +119,10 @@ pub trait PeerConnector: Send + Sync + Debug {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessConnector;
 
-struct ChildControl(Child);
+struct ChildControl(
+    Child,
+    #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
+);
 
 impl PeerControl for ChildControl {
     fn kill(&mut self) {
@@ -200,6 +203,7 @@ impl PeerConnector for ProcessConnector {
             .env_clear()
             .envs(ctx.env.vars())
             .envs(launch.env.iter().map(|(k, v)| (k, v)))
+            .env(tamma_core::AGENT_SESSION_ENV, "1")
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -212,10 +216,12 @@ impl PeerConnector for ProcessConnector {
             };
             ProviderError::new(ErrorKind::Unavailable, msg)
         })?;
+        let pid_guard = tamma_core::agent_pids::register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(ProviderError::new(
                 ErrorKind::Unavailable,
                 "the harness has no stdio pipes",
@@ -224,7 +230,7 @@ impl PeerConnector for ProcessConnector {
         Ok(PeerIo {
             stdin: Some(Box::new(stdin)),
             lines: spawn_line_reader(stdout),
-            control: Box::new(ChildControl(child)),
+            control: Box::new(ChildControl(child, pid_guard)),
             stderr: Some(spawn_stderr_reader(stderr)),
         })
     }

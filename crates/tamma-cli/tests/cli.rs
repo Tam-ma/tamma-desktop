@@ -48,8 +48,12 @@ fn usage_errors_exit_2() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-    // `tamma dial 0` is valid CLI syntax (reaches daemon check -> exit 5, not usage error 2).
+    // `tamma dial 0` is valid CLI syntax (passes argument parsing and hits the interactive-TTY
+    // governance gate before contacting the daemon -> exit 9, not usage error 2).
     let out = tamma(home.path(), &["dial", "0"]);
+    assert_eq!(code(&out), 9, "{}", String::from_utf8_lossy(&out.stderr));
+    // Read-only `tamma dial` (no value) bypasses the governance gate and reaches the daemon check -> exit 5.
+    let out = tamma(home.path(), &["dial"]);
     assert_eq!(code(&out), 5, "{}", String::from_utf8_lossy(&out.stderr));
 }
 

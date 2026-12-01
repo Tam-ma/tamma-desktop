@@ -80,6 +80,32 @@ fn default_encodings() -> Vec<String> {
     vec![ENCODING_JSON.to_owned()]
 }
 
+/// Optional user-session authentication presented during `daemon.hello`.
+///
+/// Only the Desktop app's per-launch capability secret confers governance/terminal authority.
+/// Any other/legacy `kind` deserializes as [`UserSessionAuth::Unsupported`] and receives zero
+/// privilege. `Debug` redacts any capability secret so it can never reach logs or diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UserSessionAuth {
+    /// Desktop app per-launch capability secret (never placed in any child-process environment).
+    Capability { secret: String },
+    /// Any unsupported or removed authentication kind (including legacy self-asserted `cli_tty`).
+    #[serde(other)]
+    Unsupported,
+}
+
+impl std::fmt::Debug for UserSessionAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UserSessionAuth::Capability { .. } => {
+                f.write_str("UserSessionAuth::Capability { secret: <redacted> }")
+            }
+            UserSessionAuth::Unsupported => f.write_str("UserSessionAuth::Unsupported"),
+        }
+    }
+}
+
 /// `daemon.hello` request params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -89,6 +115,8 @@ pub struct Hello {
     pub encodings: Vec<String>,
     #[serde(default)]
     pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_session: Option<UserSessionAuth>,
 }
 
 impl Hello {
@@ -101,7 +129,13 @@ impl Hello {
             },
             encodings: default_encodings(),
             features: Vec::new(),
+            user_session: None,
         }
+    }
+
+    pub fn with_user_session(mut self, auth: UserSessionAuth) -> Self {
+        self.user_session = Some(auth);
+        self
     }
 }
 
@@ -116,6 +150,9 @@ pub struct HelloAck {
     pub store_id: String,
     /// Committed head at negotiation time.
     pub head: Seq,
+    /// `true` when this connection presented and verified the Desktop capability secret.
+    #[serde(default)]
+    pub user_session_verified: bool,
 }
 
 /// Outcome of a successful negotiation.

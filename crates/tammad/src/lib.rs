@@ -7,6 +7,8 @@
 //! * [`client`] — async protocol client.
 //! * [`logging`] — redacted, budgeted structured JSON logs.
 
+#![deny(unsafe_code)]
+
 mod brain_exec;
 pub mod client;
 pub mod daemon;
@@ -20,6 +22,9 @@ pub use client::{Client, ClientError};
 pub use daemon::{
     resolve_consent_executable, resolve_tamma_cli, start, tamma_mcp_spec, DaemonConfig,
     RunningDaemon, StartError, CONSENT_EXECUTABLE_ENV, TAMMA_CLI_ENV,
+};
+pub use ipc::{
+    UserSessionKind, UserSessionSecret, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED,
 };
 
 mod decisions;

@@ -45,6 +45,11 @@ hex.workspace = true
 keyring = { version = "3.6", features = ["apple-native"] }
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Pipes",
+] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", features = ["sync-secret-service","crypto-rust","vendored"] }
 
@@ -57,5 +62,14 @@ ed25519-dalek.workspace = true
 rusqlite.workspace = true
 tempfile.workspace = true
 
-[lints]
-workspace = true
+# Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
+# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`). Both `src/lib.rs` and `src/main.rs`
+# enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
+[lints.rust]
+unsafe_code = "allow"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+unwrap_used = "warn"

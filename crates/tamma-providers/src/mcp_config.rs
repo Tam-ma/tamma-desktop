@@ -56,7 +56,8 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
         }
         for (k, v) in &s.env {
             if (crate::launch_env::is_forbidden_override(k)
-                && !(s.name == "tamma" && k == "TAMMA_AGENT_TOKEN"))
+                && !(s.name == "tamma"
+                    && (k == "TAMMA_AGENT_TOKEN" || k == tamma_core::AGENT_SESSION_ENV)))
                 || k.is_empty()
                 || bad(k)
             {

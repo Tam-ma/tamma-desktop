@@ -156,7 +156,7 @@ async fn scripting_json_contracts_and_exit_codes() {
     assert_eq!(v["pending"], 1);
     assert_eq!(v["items"][0]["pill"], "pending");
     let out = tamma_async(p, &["inbox", "respond", "t-missing", "--option", "accept"]).await;
-    assert_eq!(code(&out), 6);
+    assert_eq!(code(&out), 9, "only Tamma Desktop can respond to tasks");
     let out = tamma_async(p, &["inbox", "respond", "t-1", "--option", "revise"]).await;
     assert_eq!(code(&out), 2, "revise without feedback is a usage error");
 
@@ -223,23 +223,19 @@ async fn scripting_json_contracts_and_exit_codes() {
     );
     let request = pending["requestId"].as_str().unwrap().to_owned();
     let out = tamma_async(p, &["devices", "approve", "req-unknown", "--json"]).await;
-    assert_eq!(code(&out), 6);
+    assert_eq!(
+        code(&out),
+        9,
+        "only Tamma Desktop can approve device pairing"
+    );
     let phone_code = pairing.sas();
-    let v = ok(&tamma_async(
-        p,
-        &[
-            "devices",
-            "approve",
-            "--sas",
-            &phone_code,
-            "--json",
-            // Base64url ids may start with `-`; `--` ends option parsing before the id.
-            "--",
-            &request,
-        ],
-    )
-    .await);
-    assert_eq!(v["state"], "approved");
+    let v = c
+        .call(
+            "device.pair.approve",
+            json!({"requestId": request, "sas": phone_code}),
+        )
+        .await
+        .unwrap();
     assert_eq!(v["deviceId"], json!(phone.device_id));
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
     assert_eq!(v["count"], 1);
@@ -260,7 +256,7 @@ async fn scripting_json_contracts_and_exit_codes() {
         &["lawh", "answer", "dc-missing", "--option", "a", "--json"],
     )
     .await;
-    assert_eq!(code(&out), 6);
+    assert_eq!(code(&out), 9, "only Tamma Desktop can answer decisions");
 
     daemon.shutdown().await;
 }

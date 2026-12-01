@@ -120,6 +120,56 @@
       <Pane id="zone-main" order={2} minSize={mainMinPct}>
         <div class="flex h-full min-h-0 min-w-0 flex-col">
           <TitleBar />
+          {#if daemon.needsDesktopRestart}
+            <div
+              class="flex flex-wrap items-center gap-2 border-b border-warn/40 bg-warn/10 px-3 py-2 text-xs text-fg"
+              role="alert"
+              data-testid="cli-daemon-banner"
+            >
+              <Icon name="alert" size={14} class="shrink-0 text-warn" />
+              <span class="min-w-0 flex-1">
+                Tamma was started from the command line, so settings can't be changed here. Restart Tamma to manage settings.
+              </span>
+              {#if daemon.restartConfirmCount !== null}
+                <span class="text-warn" data-testid="restart-tamma-warning">
+                  {daemon.restartConfirmCount > 0
+                    ? `${daemon.restartConfirmCount} active ${daemon.restartConfirmCount === 1 ? "task is" : "tasks are"} running.`
+                    : "Work may still be running."}
+                </span>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-danger"
+                  disabled={daemon.restartingDaemon}
+                  data-testid="restart-tamma-confirm"
+                  onclick={() => void daemon.restartOwnedDaemon(true)}
+                >
+                  {daemon.restartingDaemon ? "Restarting…" : "Restart anyway"}
+                </button>
+                <button
+                  type="button"
+                  class="btn btn-sm btn-ghost"
+                  disabled={daemon.restartingDaemon}
+                  data-testid="restart-tamma-cancel"
+                  onclick={() => daemon.cancelRestartPrompt()}
+                >
+                  Cancel
+                </button>
+              {:else}
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={daemon.restartingDaemon}
+                  data-testid="restart-tamma-btn"
+                  onclick={() => void daemon.restartOwnedDaemon(false)}
+                >
+                  {daemon.restartingDaemon ? "Restarting…" : "Restart Tamma"}
+                </button>
+              {/if}
+              {#if daemon.restartError}
+                <span class="w-full text-danger" data-testid="restart-tamma-error">{daemon.restartError}</span>
+              {/if}
+            </div>
+          {/if}
           <div class="min-h-0 flex-1">
             <PaneGroup direction="horizontal">
               <Pane id="zone-center" order={1} minSize={centerMinPct}>

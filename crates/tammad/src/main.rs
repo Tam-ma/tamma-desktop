@@ -13,6 +13,8 @@
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
 
+#![deny(unsafe_code)]
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -35,6 +37,7 @@ struct Args {
     experimental: Vec<String>,
     version: bool,
     desktop_child: bool,
+    user_session_stdin: bool,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -58,6 +61,7 @@ fn parse_args_from(
         experimental: Vec::new(),
         version: false,
         desktop_child: false,
+        user_session_stdin: false,
     };
     let mut flag_consent = None;
     let mut it = argv.into_iter();
@@ -84,6 +88,7 @@ fn parse_args_from(
                 .experimental
                 .push(a["--experimental=".len()..].to_owned()),
             "--desktop-child" => args.desktop_child = true,
+            "--user-session-stdin" => args.user_session_stdin = true,
             "--log-stderr" => args.log_stderr = true,
             "-h" | "--help" => return Err(String::new()),
             "-V" | "--version" => args.version = true,
@@ -147,8 +152,26 @@ fn main() -> ExitCode {
             // `--experimental` is accepted harmlessly for backwards compatibility
             // with launch scripts (Fast decisions is controlled in Settings).
             let _ = &args.experimental;
-            let config =
-                DaemonConfig::new(root).with_native_consent_executable(args.consent_executable);
+            let user_session_secret = if args.user_session_stdin {
+                use std::io::Read as _;
+                let mut raw = String::new();
+                if let Err(e) = std::io::stdin().take(512).read_to_string(&mut raw) {
+                    eprintln!("error: failed to read user session secret from stdin: {e}");
+                    return ExitCode::from(EXIT_USAGE);
+                }
+                match tammad::UserSessionSecret::from_raw(&raw) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return ExitCode::from(EXIT_USAGE);
+                    }
+                }
+            } else {
+                None
+            };
+            let config = DaemonConfig::new(root)
+                .with_native_consent_executable(args.consent_executable)
+                .with_user_session_secret(user_session_secret);
             runtime.block_on(run(config, args.desktop_child))
         }
     }

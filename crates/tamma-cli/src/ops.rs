@@ -350,33 +350,9 @@ pub async fn config(ctx: &Ctx, action: &ConfigAction) -> Result<Outcome, CliErro
                 if valid { Exit::Ok } else { Exit::Config },
             ))
         }
-        ConfigAction::Set {
-            path,
-            value,
-            scope,
-            repo: r,
-            expected_generation,
-        } => {
-            let mut p = json!({"path": path, "value": parse_value(value)});
-            if let Some(sc) = scope {
-                p["scope"] = json!(sc);
-            }
-            if let Some(r) = repo(r)? {
-                p["repo_path"] = json!(r);
-            }
-            if let Some(g) = expected_generation {
-                p["expected_generation"] = json!(g);
-            }
-            let v = format::redacted(&s.client.call("config.set_local", p).await?);
-            Ok(Outcome::ok(
-                "config.set",
-                json!({"path": path, "result": v}),
-                format!(
-                    "set {} ({})",
-                    format::clean(path),
-                    cell(&v, &["digest", "generation"])
-                ),
-            ))
+        ConfigAction::Set { .. } => {
+            crate::governance::require_desktop_app("change configuration settings")?;
+            unreachable!()
         }
     }
 }
@@ -563,54 +539,9 @@ pub async fn inbox_respond(
             }
         )));
     }
-    let mut s = ctx.session().await?;
-    require(&s, "workflows", "`tamma inbox respond`")?;
-    let task = task_rows(&mut s, "all")
-        .await?
-        .into_iter()
-        .find(|t| t["task_id"].as_str() == Some(id))
-        .ok_or_else(|| CliError::new(Exit::NotFound, format!("unknown task `{id}`")))?;
-    if task["state"].as_str() != Some("pending") {
-        let mut e = CliError::new(
-            Exit::Conflict,
-            format!(
-                "task `{id}` is already {} (another surface resolved it first)",
-                crate::model::task_status(&task)
-            ),
-        );
-        e.retryable = false;
-        return Err(e);
-    }
-    let expected = revision.or_else(|| task["revision"].as_i64()).unwrap_or(1);
-    let command_id = CommandId::generate().to_string();
-    let mut p = json!({
-        "task_id": id,
-        "expected_revision": expected,
-        "command_id": command_id,
-        "response": option.wire(),
-    });
-    if let Some(f) = feedback {
-        if option == RespondOption::Escalate {
-            p["reason"] = json!(f);
-        } else {
-            p["feedback"] = json!(f);
-        }
-    }
-    let result = s.client.call("task.respond", p).await?;
-    let status = crate::model::pill_for_status(option.wire());
-    Ok(Outcome::ok(
-        "inbox.respond",
-        json!({
-            "id": id,
-            "state": status,
-            "pill": status,
-            "revision": expected,
-            "commandId": command_id,
-            "workflowId": task["workflow_id"],
-            "result": format::redacted(&result),
-        }),
-        format!("{status} {} (revision {expected})", format::clean(id)),
-    ))
+    let _ = (ctx, id, revision);
+    crate::governance::require_desktop_app("respond to approval tasks")?;
+    unreachable!()
 }
 
 // ── accounts setup / login / models / probe (Wave 13D) ──────────────────────────────────────
@@ -1071,29 +1002,9 @@ pub async fn devices(ctx: &Ctx, action: &DevicesAction) -> Result<Outcome, CliEr
                 human,
             ))
         }
-        DevicesAction::Approve { id, sas } => {
-            // Accept either the pairing request id or the requesting device id.
-            let p = s.client.call("device.pair.pending", json!({})).await?;
-            let request = array(&p, "pending")
-                .into_iter()
-                .find(|r| r["requestId"] == json!(id) || r["deviceId"] == json!(id))
-                .and_then(|r| r["requestId"].as_str().map(str::to_owned))
-                .ok_or_else(|| {
-                    CliError::new(
-                        crate::exit::Exit::NotFound,
-                        format!("no pending pairing request for {}", format::clean(id)),
-                    )
-                })?;
-            let mut params = json!({"requestId": request});
-            if let Some(code) = sas {
-                params["sas"] = json!(code);
-            }
-            let v = s.client.call("device.pair.approve", params).await?;
-            Ok(Outcome::ok(
-                "device.approve",
-                json!({"deviceId": v["deviceId"], "requestId": request, "state": "approved", "result": format::redacted(&v)}),
-                format!("approved {}", cell(&v, &["deviceId"])),
-            ))
+        DevicesAction::Approve { .. } => {
+            crate::governance::require_desktop_app("approve device pairing")?;
+            unreachable!()
         }
         DevicesAction::Revoke { id } => {
             let v = s
@@ -1192,67 +1103,9 @@ pub async fn lawh(ctx: &Ctx, action: &LawhAction) -> Result<Outcome, CliError> {
                 human,
             ))
         }
-        LawhAction::Answer {
-            decision_id,
-            option,
-            workspace,
-            notes,
-            revision,
-            expected_seq,
-        } => {
-            // Compare-and-swap inputs default to what the daemon reports right now.
-            let (rev, seq) = match (revision, expected_seq) {
-                (Some(r), Some(q)) => (*r, *q),
-                _ => {
-                    let v = s
-                        .client
-                        .call(
-                            "lawh.decisions",
-                            with_workspace(json!({}), workspace.as_ref()),
-                        )
-                        .await?;
-                    let d = array(&v, "decisions")
-                        .into_iter()
-                        .find(|d| d["decisionId"].as_str() == Some(decision_id.as_str()))
-                        .ok_or_else(|| {
-                            CliError::new(
-                                Exit::NotFound,
-                                format!("unknown decision `{decision_id}`"),
-                            )
-                        })?;
-                    (
-                        revision.unwrap_or_else(|| d["revision"].as_i64().unwrap_or(1)),
-                        expected_seq.unwrap_or_else(|| d["answerSeq"].as_i64().unwrap_or(0)),
-                    )
-                }
-            };
-            let mut p = json!({
-                "decision_id": decision_id,
-                "revision": rev,
-                "option_id": option,
-                "expected_seq": seq,
-                "idempotency_key": CommandId::generate().to_string(),
-            });
-            if let Some(n) = notes {
-                p["notes"] = json!(n);
-            }
-            let v = format::redacted(
-                &s.client
-                    .call(
-                        "lawh.decision_answer",
-                        with_workspace(p, workspace.as_ref()),
-                    )
-                    .await?,
-            );
-            Ok(Outcome::ok(
-                "lawh.answer",
-                json!({"decisionId": decision_id, "option": option, "revision": rev, "result": v}),
-                format!(
-                    "answered {} with `{}` (revision {rev})",
-                    format::clean(decision_id),
-                    format::clean(option)
-                ),
-            ))
+        LawhAction::Answer { .. } => {
+            crate::governance::require_desktop_app("answer decisions")?;
+            unreachable!()
         }
         LawhAction::Comments { page, workspace } => {
             let v = format::redacted(
@@ -1502,17 +1355,8 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
             Ok(Outcome::ok("ai.status", v, human))
         }
         AiAction::Enable | AiAction::Disable => {
-            let on = matches!(action, AiAction::Enable);
-            let v = s
-                .client
-                .call("brain.configure", json!({"tamma_ai_enabled": on}))
-                .await?;
-            let human = ai_mode_line(&v);
-            Ok(Outcome::ok(
-                if on { "ai.enable" } else { "ai.disable" },
-                v,
-                human,
-            ))
+            crate::governance::require_desktop_app("change Tamma AI settings")?;
+            unreachable!()
         }
         AiAction::Login {
             no_wait,

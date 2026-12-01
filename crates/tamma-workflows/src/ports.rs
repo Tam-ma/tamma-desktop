@@ -706,6 +706,7 @@ impl ProcessRunner {
                 cmd.env(key, value);
             }
         }
+        cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
         let child = cmd.spawn();
         let mut child = match child {
             Ok(c) => c,
@@ -717,6 +718,7 @@ impl ProcessRunner {
                 }
             }
         };
+        let _pid_guard = tamma_core::agent_pids::register(child.id());
         let readers: Vec<_> = [
             child
                 .stdout

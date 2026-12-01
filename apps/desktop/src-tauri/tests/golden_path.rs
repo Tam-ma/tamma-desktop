@@ -96,10 +96,11 @@ async fn bridge_requires_consent_for_registration_and_previously_registered_runs
     let brain_dir = cfg.brain.dir.clone();
     let daemon = tammad::start(cfg).await.unwrap();
     let mut ipc = client(&daemon).await;
-    let (desktop, _events) = DaemonClient::connect(
+    let (desktop, _events) = DaemonClient::connect_with_user_session(
         &discover_endpoint(home.dir.path()).unwrap(),
         "0.1.5",
         Duration::from_secs(10),
+        Some(daemon.user_session_secret()),
     )
     .await
     .unwrap();
@@ -235,10 +236,11 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     }
     let daemon = tammad::start(config).await.unwrap();
     let mut c = client(&daemon).await;
-    let (desktop, _events) = DaemonClient::connect(
+    let (desktop, _events) = DaemonClient::connect_with_user_session(
         &discover_endpoint(home.dir.path()).unwrap(),
         "0.1.5",
         Duration::from_secs(10),
+        Some(daemon.user_session_secret()),
     )
     .await
     .unwrap();

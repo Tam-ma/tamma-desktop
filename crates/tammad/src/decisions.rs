@@ -50,9 +50,11 @@ impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
         let root = config.state_root.path();
         let scope = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
-        let vault: Arc<dyn SecretVault> = Arc::new(keychain::Keychain(scope));
-        #[cfg(test)]
-        let vault = config.connectors.vault.clone().unwrap_or(vault);
+        let vault: Arc<dyn SecretVault> = config
+            .connectors
+            .vault
+            .clone()
+            .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
         Self {
             vault,
             transport: config.connectors.transport.clone(),

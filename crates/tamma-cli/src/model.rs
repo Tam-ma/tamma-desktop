@@ -590,6 +590,32 @@ pub fn submit_params(
     Ok((command_id, params))
 }
 
+/// Submits a pending automation-level change request (`governance.dial.request`) that Tamma
+/// Desktop presents as an approval card (`Allow` / `Deny`). Never mutates policy directly.
+pub async fn request_dial_change(
+    client: &mut Client,
+    value: u8,
+    document_type: Option<&str>,
+) -> Result<Value, CliError> {
+    if !DIAL_RANGE.contains(&value) {
+        return Err(CliError::usage(format!(
+            "dial must be between {} and {} (got {value})",
+            DIAL_RANGE.start(),
+            DIAL_RANGE.end()
+        )));
+    }
+    let command_id = CommandId::generate().to_string();
+    let mut params = json!({
+        "value": value,
+        "surface": "cli",
+        "command_id": command_id,
+    });
+    if let Some(dt) = document_type {
+        params["document_type"] = json!(dt);
+    }
+    Ok(client.call("governance.dial.request", params).await?)
+}
+
 /// Persists a new autonomy dial value through the daemon (`governance.dial.set`).
 pub async fn set_dial(
     client: &mut Client,

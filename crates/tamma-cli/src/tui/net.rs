@@ -370,19 +370,23 @@ async fn handle(
             "status refreshed".to_owned()
         }
         NetCommand::SetDial(value) => {
-            model::set_dial(client, value, None).await?;
-            let dial = model::read_dial(client, None).await?;
-            let text = format!("dial set to {}", dial.value);
-            let _ = tx.send(NetEvent::Dial(dial)).await;
-            text
+            if crate::governance::is_agent_session() {
+                crate::governance::require_desktop_app("change the automation level")?;
+            }
+            let req = model::request_dial_change(client, value, None).await?;
+            let task_id = req["task_id"].as_str().unwrap_or("pending");
+            let desktop_connected = req["desktop_connected"].as_bool().unwrap_or(false);
+            if desktop_connected {
+                format!(
+                    "requested dial {value} — confirm Allow or Deny in Tamma Desktop ({task_id})"
+                )
+            } else {
+                format!("Tamma Desktop is not running — open Tamma Desktop to confirm dial {value} ({task_id})")
+            }
         }
-        NetCommand::Decide {
-            item,
-            decision,
-            feedback,
-        } => {
-            model::decide(client, &item, decision, feedback.as_deref()).await?;
-            format!("{} {}", decision.status(), item.id)
+        NetCommand::Decide { .. } => {
+            crate::governance::require_desktop_app("approve or reject inbox decisions")?;
+            unreachable!()
         }
         NetCommand::OpenDesktop { workflow, cursor } => {
             let url = match workflow.as_deref() {

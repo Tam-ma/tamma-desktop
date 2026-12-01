@@ -73,6 +73,7 @@ pub(super) fn call(
         "orc.status" => wf.orc_status(raw),
         "governance.dial.get" => wf.governance_dial_get(),
         "governance.dial.set" => wf.governance_dial_set(raw, principal),
+        "governance.dial.request" => wf.governance_dial_request(raw, principal, false),
         "governance.policy.check" => wf.governance_policy_check(raw),
         "task.inbox" => wf.task_inbox(raw),
         "task.respond" => wf.task_respond(raw, principal),
@@ -104,9 +105,18 @@ pub(crate) async fn dispatch(
     })?;
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
+    let desktop_connected = state
+        .desktop_sessions
+        .load(std::sync::atomic::Ordering::SeqCst)
+        > 0;
     let raw = raw.unwrap_or(Value::Null);
     let threads = state.threads.clone();
     match tokio::task::spawn_blocking(move || {
+        if method == "governance.dial.request" {
+            return wf
+                .governance_dial_request(raw, &principal, desktop_connected)
+                .map_err(rpc_error);
+        }
         let mut raw = raw;
         if let Some(threads) = threads {
             let project = raw["project_id"].as_str().unwrap_or("default");

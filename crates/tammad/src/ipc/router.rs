@@ -74,6 +74,8 @@ pub struct ServerState {
     pub started: Instant,
     pub shutdown: CancellationToken,
     pub connections: AtomicUsize,
+    /// Number of currently connected Desktop capability sessions.
+    pub desktop_sessions: AtomicUsize,
     pub hello_timeout: Duration,
     /// Git workspace service; `None` when system git was unavailable at start.
     pub workspace: Option<Arc<tamma_git::Workspace>>,
@@ -107,6 +109,10 @@ pub struct ServerState {
     pub native_consent: super::ConsentProof,
     /// Canonical path of the consent-surface executable; `None` disables human consent.
     pub native_consent_executable: Option<std::path::PathBuf>,
+    /// Per-launch user-session capability secret for governance/policy changes (redacted `Debug`).
+    pub user_session_secret: super::UserSessionSecret,
+    /// Extra tracked agent PIDs (used in tests alongside the global `tamma_core::agent_pids` set).
+    extra_agent_pids: Mutex<std::collections::HashSet<u32>>,
     /// Tamma AI remote workflow Brain client (Wave 14C); `None` if its state failed to open.
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
@@ -134,6 +140,7 @@ impl ServerState {
             started: Instant::now(),
             shutdown,
             connections: AtomicUsize::new(0),
+            desktop_sessions: AtomicUsize::new(0),
             hello_timeout,
             workspace: None,
             pty: Arc::new(tamma_pty::PtySupervisor::new(
@@ -149,6 +156,8 @@ impl ServerState {
             native: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
+            user_session_secret: super::UserSessionSecret::generate(),
+            extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             turns,
             health: Arc::new(crate::telemetry::HealthEngine::new(
@@ -158,6 +167,13 @@ impl ServerState {
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn extra_agent_pids_snapshot(&self) -> std::collections::HashSet<u32> {
+        self.extra_agent_pids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -369,6 +385,9 @@ pub async fn serve_connection(state: Arc<ServerState>, stream: BoxStream, mut pe
     let pty = state.pty.clone();
     let conn_id = conn.conn_id;
     let _ = tokio::task::spawn_blocking(move || pty.disconnect(conn_id)).await;
+    if conn.peer.user_session == super::UserSessionKind::DesktopCapability {
+        state.desktop_sessions.fetch_sub(1, Ordering::SeqCst);
+    }
     drop(conn);
     let _ = writer_task.await;
     state.connections.fetch_sub(1, Ordering::SeqCst);
@@ -472,21 +491,45 @@ impl Conn {
                 });
                 self.out.respond(id, result).await;
             }
-            "pty.attach" => self.attach(id, request.params),
+            "pty.attach" => {
+                if let Err(e) = super::governance::enforce_if_required(
+                    &self.state,
+                    &self.peer,
+                    "pty.attach",
+                    request.params.as_ref(),
+                )
+                .await
+                {
+                    self.out.respond(id, Err(e)).await;
+                } else {
+                    self.attach(id, request.params);
+                }
+            }
             "pty.detach" => {
-                let result = params::<DetachParams>(request.params).map(|p| {
-                    let removed = self
-                        .attachments
-                        .lock()
-                        .map(|mut a| a.remove(&p.attachment_id))
-                        .ok()
-                        .flatten();
-                    if let Some(token) = &removed {
-                        token.cancel();
-                    }
-                    json!({"detached": removed.is_some()})
-                });
-                self.out.respond(id, result).await;
+                if let Err(e) = super::governance::enforce_if_required(
+                    &self.state,
+                    &self.peer,
+                    "pty.detach",
+                    request.params.as_ref(),
+                )
+                .await
+                {
+                    self.out.respond(id, Err(e)).await;
+                } else {
+                    let result = params::<DetachParams>(request.params).map(|p| {
+                        let removed = self
+                            .attachments
+                            .lock()
+                            .map(|mut a| a.remove(&p.attachment_id))
+                            .ok()
+                            .flatten();
+                        if let Some(token) = &removed {
+                            token.cancel();
+                        }
+                        json!({"detached": removed.is_some()})
+                    });
+                    self.out.respond(id, result).await;
+                }
             }
             m if m == "daemon.activity"
                 || m == "daemon.status"
@@ -590,6 +633,17 @@ impl Conn {
                 return Flow::Close;
             }
         };
+        self.peer.user_session = super::governance::authenticate_hello(
+            &self.state,
+            &self.peer,
+            hello.user_session.as_ref(),
+        )
+        .await;
+        let user_session_verified =
+            self.peer.user_session == super::UserSessionKind::DesktopCapability;
+        if user_session_verified {
+            self.state.desktop_sessions.fetch_add(1, Ordering::SeqCst);
+        }
         let ack = HelloAck {
             protocol: negotiated.version,
             server: PeerInfo {
@@ -605,9 +659,14 @@ impl Conn {
             },
             store_id: self.state.store.store_id().to_owned(),
             head,
+            user_session_verified,
         };
         self.negotiated = true;
-        tracing::debug!(client = %hello.client.name, "client negotiated");
+        tracing::debug!(
+            client = %hello.client.name,
+            user_session = ?self.peer.user_session,
+            "client negotiated"
+        );
         self.out
             .respond(
                 id,
@@ -836,6 +895,7 @@ async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    super::governance::enforce_if_required(state, peer, method, raw.as_ref()).await?;
     if method.starts_with("worktree.") {
         return super::workspace::dispatch(state, method, raw).await;
     }

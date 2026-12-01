@@ -50,6 +50,21 @@ pub struct DaemonInfo {
     pub endpoint_source: EndpointSource,
     pub pid: Option<u32>,
     pub features: Vec<String>,
+    pub user_session_verified: bool,
+}
+
+/// Outcome of `daemon_restart`: either active work needs user confirmation first, or
+/// the daemon was gracefully stopped and relaunched owned by Tamma Desktop.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum RestartOutcome {
+    #[serde(rename_all = "camelCase")]
+    NeedsConfirm {
+        active_count: i64,
+    },
+    Restarted {
+        daemon: DaemonInfo,
+    },
 }
 
 /// `tammad.*` events share the single channel with `shell.*` events.
@@ -117,6 +132,31 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
 // Link state
 // ---------------------------------------------------------------------------
 
+/// Per-launch capability secret shared in memory between this Desktop host and the `tammad`
+/// process it launched (delivered via stdin pipe, never via env var, argv, or disk).
+#[derive(Clone)]
+struct UserSessionSecret(String);
+
+impl std::fmt::Debug for UserSessionSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSessionSecret(<redacted>)")
+    }
+}
+
+impl UserSessionSecret {
+    fn generate() -> Self {
+        UserSessionSecret(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     client: Option<Arc<DaemonClient>>,
@@ -125,9 +165,11 @@ struct Inner {
     endpoint_display: Option<String>,
     last_error: Option<String>,
     exiting: bool,
+    restarting: bool,
     child: Option<std::process::Child>,
     owned_instance: Option<String>,
     publication: Option<(PathBuf, Vec<u8>)>,
+    user_session_secret: Option<UserSessionSecret>,
 }
 
 /// Snapshot of the link for `daemon_status`.
@@ -196,10 +238,13 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
     None
 }
 
-/// Spawn `tammad` detached against `root` with null stdio (and no console
-/// window on Windows). Authorizes the current desktop executable for native
-/// consent automatically.
-fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
+/// Spawn `tammad` detached against `root` (with no console window on Windows).
+/// Authorizes the current desktop executable for native consent and delivers a per-launch
+/// user-session capability secret over a private stdin pipe (never in any env var or argv).
+fn spawn_tammad(
+    root: &std::path::Path,
+    secret: &UserSessionSecret,
+) -> Result<std::process::Child, String> {
     let bin = find_tammad_binary().ok_or_else(|| {
         "A part of Tamma is missing from this installation. Reinstalling should fix it".to_owned()
     })?;
@@ -208,12 +253,13 @@ fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("run")
         .arg("--desktop-child")
+        .arg("--user-session-stdin")
         .arg("--home")
         .arg(root);
     if let Ok(exe) = std::env::current_exe() {
         cmd.arg("--consent-executable").arg(exe);
     }
-    cmd.stdin(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -225,8 +271,16 @@ fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("failed to start {}: {e}", bin.display()))
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(secret.as_str().as_bytes());
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
+    Ok(child)
 }
 
 fn autospawn_allowed() -> bool {
@@ -244,6 +298,7 @@ fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<Daemon
         endpoint_source: endpoint.map_or(EndpointSource::Default, |e| e.source),
         pid: endpoint.and_then(|e| e.pid),
         features: ack.capabilities.features,
+        user_session_verified: ack.user_session_verified,
     })
 }
 
@@ -294,6 +349,7 @@ impl DaemonLink {
     async fn try_dial_once(
         root: &std::path::Path,
         timeout: Duration,
+        user_session_secret: Option<&str>,
     ) -> Result<
         (Endpoint, Arc<DaemonClient>, mpsc::Receiver<Notification>),
         (Option<Endpoint>, ClientError),
@@ -302,7 +358,14 @@ impl DaemonLink {
             Ok(e) => e,
             Err(e) => return Err((None, e)),
         };
-        match DaemonClient::connect(&endpoint, env!("CARGO_PKG_VERSION"), timeout).await {
+        match DaemonClient::connect_with_user_session(
+            &endpoint,
+            env!("CARGO_PKG_VERSION"),
+            timeout,
+            user_session_secret,
+        )
+        .await
+        {
             Ok((client, notes)) => Ok((endpoint, client, notes)),
             Err(e) => Err((Some(endpoint), e)),
         }
@@ -313,7 +376,10 @@ impl DaemonLink {
     /// via `TAMMA_NO_AUTOSPAWN=1`) and waits briefly for it to accept IPC.
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
-        let exiting = self.inner.lock().await.exiting;
+        let (exiting, existing_secret) = {
+            let g = self.inner.lock().await;
+            (g.exiting, g.user_session_secret.clone())
+        };
         if exiting || self.client().await.is_some() {
             return self.status().await;
         }
@@ -326,23 +392,33 @@ impl DaemonLink {
             return self.status().await;
         };
 
-        let mut attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
+        let mut attempt = Self::try_dial_once(
+            &root,
+            CONNECT_TIMEOUT,
+            existing_secret.as_ref().map(UserSessionSecret::as_str),
+        )
+        .await;
         let mut spawn_err: Option<String> = None;
 
         let mut g = self.inner.lock().await;
         if let Some(child) = &mut g.child {
             if child.try_wait().ok().flatten().is_some() {
                 g.child = None;
+                g.user_session_secret = None;
             }
         }
         if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
-            match spawn_tammad(&root) {
+            let secret = UserSessionSecret::generate();
+            match spawn_tammad(&root, &secret) {
                 Ok(child) => {
                     g.child = Some(child);
+                    g.user_session_secret = Some(secret.clone());
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
                         tokio::time::sleep(AUTOSPAWN_POLL).await;
-                        attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
+                        attempt =
+                            Self::try_dial_once(&root, CONNECT_TIMEOUT, Some(secret.as_str()))
+                                .await;
                         if attempt.is_ok() {
                             break;
                         }
@@ -502,19 +578,167 @@ impl DaemonLink {
         Ok(None)
     }
 
+    /// Checks active work and gracefully stops the currently connected daemon (even if it was
+    /// started from the CLI rather than by Desktop) so Desktop can relaunch it with a fresh
+    /// capability session. Returns `Ok(Some(active_count))` without stopping when `!confirmed`
+    /// and active work is running (or activity cannot be determined).
+    async fn stop_current_for_restart(
+        g: &mut Inner,
+        root: &std::path::Path,
+        confirmed: bool,
+    ) -> Result<Option<i64>, CommandError> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
+        let live = g.client.clone().filter(|c| !c.is_closed());
+        if let Some(client) = live {
+            if !confirmed {
+                let count = client
+                    .call("daemon.activity", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(-1);
+                if count != 0 {
+                    return Ok(Some(count));
+                }
+            }
+            let pid_path = root.join("daemon.pid");
+            let prev_pid = std::fs::read(&pid_path).ok();
+            g.restarting = true;
+            g.client = None;
+            g.notes = None;
+            g.owned_instance = None;
+            g.publication = None;
+            g.user_session_secret = None;
+            let _ = client.shutdown().await;
+            let _ = tokio::time::timeout_at(deadline, client.closed()).await;
+            if let Some(child) = &mut g.child {
+                while matches!(child.try_wait(), Ok(None)) {
+                    if tokio::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break;
+                    }
+                    tokio::time::sleep(AUTOSPAWN_POLL).await;
+                }
+                g.child = None;
+            } else if let Some(prev) = prev_pid {
+                while tokio::time::Instant::now() < deadline
+                    && std::fs::read(&pid_path).ok().as_ref() == Some(&prev)
+                {
+                    tokio::time::sleep(AUTOSPAWN_POLL).await;
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Gracefully stops a CLI-started (or existing) `tammad` after checking active work and
+    /// relaunches it owned by Tamma Desktop with a fresh per-launch capability secret.
+    pub async fn restart_owned<R: Runtime>(
+        self: &Arc<Self>,
+        app: &AppHandle<R>,
+        confirmed: bool,
+    ) -> Result<RestartOutcome, CommandError> {
+        let _attempt = self.connecting.lock().await;
+        let home = user_home();
+        let env = std::env::var("TAMMA_HOME").ok();
+        let root = ipc::tamma_home(env.as_deref(), home.as_deref())
+            .ok_or_else(|| err("DAEMON.BAD_HOME", "TAMMA_HOME is not an absolute path"))?;
+
+        let mut g = self.inner.lock().await;
+        if g.exiting {
+            return Err(err("DAEMON.EXITING", "Tamma is shutting down"));
+        }
+        if let Some(active_count) = Self::stop_current_for_restart(&mut g, &root, confirmed).await?
+        {
+            return Ok(RestartOutcome::NeedsConfirm { active_count });
+        }
+
+        let secret = UserSessionSecret::generate();
+        let child = match spawn_tammad(&root, &secret) {
+            Ok(c) => c,
+            Err(e) => {
+                g.restarting = false;
+                g.last_error = Some(format!("Tamma could not restart ({e})"));
+                return Err(err("DAEMON.RESTART_FAILED", e));
+            }
+        };
+        g.child = Some(child);
+        g.user_session_secret = Some(secret.clone());
+
+        let mut attempt = Err((None, ClientError::Closed));
+        let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(AUTOSPAWN_POLL).await;
+            attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT, Some(secret.as_str())).await;
+            if attempt.is_ok() {
+                break;
+            }
+        }
+
+        match attempt {
+            Ok((endpoint, client, notes)) => {
+                g.owned_instance = client
+                    .status()
+                    .await
+                    .ok()
+                    .and_then(|status| owned_instance(&root, &status, g.child.as_mut()));
+                g.publication = g.owned_instance.as_ref().and_then(|_| {
+                    let path = root.join("daemon.pid");
+                    std::fs::read(&path).ok().map(|bytes| (path, bytes))
+                });
+                g.endpoint_display = Some(ipc::redact_home(&endpoint.path, home.as_deref()));
+                g.endpoint = Some(endpoint);
+                g.client = Some(client.clone());
+                g.notes = None;
+                g.last_error = None;
+                g.restarting = false;
+                let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
+                    err("DAEMON.RESTART_FAILED", "Tamma did not finish connecting")
+                })?;
+                drop(g);
+                if let Some(state) = app.try_state::<BridgeState>() {
+                    let _ = state.apply(app, LifecycleEvent::DaemonAttached);
+                }
+                self.spawn_watchdog(app.clone(), client.clone());
+                tauri::async_runtime::spawn(forward(app.clone(), client, notes));
+                emit_bridge(
+                    app,
+                    &BridgeEvent::Connection {
+                        state: ConnectionState::Connected,
+                        daemon: Some(info.clone()),
+                        reason: None,
+                    },
+                );
+                Ok(RestartOutcome::Restarted { daemon: info })
+            }
+            Err((_, e)) => {
+                g.restarting = false;
+                let msg = format!("Tamma could not reconnect after restart ({e})");
+                g.last_error = Some(msg.clone());
+                Err(err("DAEMON.RESTART_FAILED", msg))
+            }
+        }
+    }
+
     /// Detect daemon loss (crash, drain-complete, or shutdown) and drive the
     /// lifecycle honestly.
     fn spawn_watchdog<R: Runtime>(self: &Arc<Self>, app: AppHandle<R>, client: Arc<DaemonClient>) {
         let link = self.clone();
         tauri::async_runtime::spawn(async move {
             client.closed().await;
-            {
+            let restarting = {
                 let mut g = link.inner.lock().await;
-                if g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
+                let r = g.restarting;
+                if !r && g.client.as_ref().is_some_and(|c| Arc::ptr_eq(c, &client)) {
                     g.client = None;
                     g.notes = None;
                     g.last_error = Some("Tamma closed the connection".into());
                 }
+                r
+            };
+            if restarting {
+                return;
             }
             if let Some(state) = app.try_state::<BridgeState>() {
                 let _ = state.apply(&app, LifecycleEvent::DaemonLost);
@@ -813,6 +1037,17 @@ pub async fn daemon_attach<R: Runtime>(
     link.attach(app).await
 }
 
+/// Gracefully stop a CLI-started daemon (after confirming if work is running) and relaunch
+/// it owned by Tamma Desktop with a fresh capability session.
+#[tauri::command]
+pub async fn daemon_restart<R: Runtime>(
+    app: AppHandle<R>,
+    link: Link<'_>,
+    confirmed: bool,
+) -> Result<RestartOutcome, CommandError> {
+    link.inner().restart_owned(&app, confirmed).await
+}
+
 #[tauri::command]
 pub async fn set_project_completed(
     link: Link<'_>,
@@ -914,7 +1149,7 @@ mod tests {
             service.shutdown_seen.store(false, Ordering::SeqCst);
             service.activity.store(count, Ordering::SeqCst);
             std::fs::write(service.root.join("desktop-service"), marker).unwrap();
-            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
                 .await
                 .unwrap();
             let link = DaemonLink::default();
@@ -943,7 +1178,7 @@ mod tests {
         service.activity.store(2, Ordering::SeqCst);
         for (marker, owned) in [("stale", false), ("current", true)] {
             std::fs::write(service.root.join("desktop-service"), marker).unwrap();
-            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
                 .await
                 .unwrap();
             let link = DaemonLink::default();
@@ -1012,6 +1247,54 @@ mod tests {
             .unwrap_err();
         assert_eq!(e.code, "DAEMON.NOT_CONNECTED");
         let _ = std::fs::remove_dir_all(&daemon.root);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cli_started_daemon_restart_checks_activity_and_stops_unowned_service() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("cli_restart").await;
+        service.activity.store(2, Ordering::SeqCst);
+        let (endpoint, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
+            .await
+            .unwrap();
+        let info = info_for(&client, Some(&endpoint)).unwrap();
+        assert!(
+            !info.user_session_verified,
+            "CLI-bootstrapped daemon without Desktop capability must report user_session_verified == false"
+        );
+
+        let link = DaemonLink::default();
+        {
+            let mut g = link.inner.lock().await;
+            g.owned_instance = None; // Not owned by Desktop (CLI-started)
+            g.client = Some(client);
+            g.endpoint = Some(endpoint);
+        }
+
+        // Unconfirmed restart while active work is running must NOT stop the daemon.
+        {
+            let mut g = link.inner.lock().await;
+            let active = DaemonLink::stop_current_for_restart(&mut g, &service.root, false)
+                .await
+                .unwrap();
+            assert_eq!(active, Some(2));
+            assert!(!service.shutdown_seen.load(Ordering::SeqCst));
+            assert!(g.client.is_some());
+        }
+
+        // Confirmed restart gracefully stops the CLI-started daemon and clears state for relaunch.
+        {
+            let mut g = link.inner.lock().await;
+            let active = DaemonLink::stop_current_for_restart(&mut g, &service.root, true)
+                .await
+                .unwrap();
+            assert_eq!(active, None);
+            assert!(service.shutdown_seen.load(Ordering::SeqCst));
+            assert!(g.client.is_none());
+            assert!(g.restarting);
+        }
+        let _ = std::fs::remove_dir_all(service.root);
     }
 
     /// Opt-in smoke test against a REAL running `tammad`:

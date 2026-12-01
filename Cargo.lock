@@ -3257,6 +3257,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "portable-pty",
  "ratatui",
  "serde",
  "serde_json",
@@ -3578,6 +3579,7 @@ dependencies = [
  "tracing-subscriber",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

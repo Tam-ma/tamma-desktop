@@ -153,7 +153,10 @@ pub trait RpcLauncher: Send + Sync + Debug {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ProcessLauncher;
 
-struct ChildProcess(Child);
+struct ChildProcess(
+    Child,
+    #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
+);
 
 impl RpcProcess for ChildProcess {
     fn kill(&mut self) {
@@ -238,6 +241,7 @@ impl RpcLauncher for ProcessLauncher {
         cmd.args(&launch.args)
             .env_clear()
             .envs(&launch.env)
+            .env(tamma_core::AGENT_SESSION_ENV, "1")
             .current_dir(&launch.cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -251,6 +255,7 @@ impl RpcLauncher for ProcessLauncher {
             };
             ProviderError::new(ErrorKind::Unavailable, msg)
         })?;
+        let pid_guard = tamma_core::agent_pids::register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -264,7 +269,7 @@ impl RpcLauncher for ProcessLauncher {
         Ok(RpcChannel::new(
             Box::new(stdin),
             spawn_line_reader(stdout),
-            Box::new(ChildProcess(child)),
+            Box::new(ChildProcess(child, pid_guard)),
             Some(spawn_stderr_reader(stderr)),
         ))
     }

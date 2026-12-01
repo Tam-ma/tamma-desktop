@@ -172,8 +172,18 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_eq!(err["error"]["daemonCode"], "ENTITLEMENT.TAMMA_AI_REQUIRED");
     assert_eq!(mock.request_count(), 0);
 
-    let v = ok(&tamma_async(p, &["ai", "enable", "--json"]).await);
-    assert_eq!(v["mode"], "paid_tamma_ai");
+    // `brain.configure` is gated behind the Desktop capability session; CLI `ai enable` is refused.
+    let cli_enable = tamma_async(p, &["ai", "enable", "--json"]).await;
+    assert_eq!(code(&cli_enable), 9);
+    assert_eq!(
+        stdout_json(&cli_enable)["error"]["daemonCode"],
+        "GOVERNANCE.USER_SESSION_REQUIRED"
+    );
+    let enabled = c
+        .call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    assert_eq!(enabled["mode"], "paid_tamma_ai");
     let reg = tamma_async(p, &["ai", "device", "register", "--label", "ci", "--json"]).await;
     assert_eq!(
         stdout_json(&reg)["error"]["daemonCode"],
@@ -295,8 +305,17 @@ async fn tamma_ai_free_and_paid_flows() {
     let v = ok(&tamma_async(p, &["ai", "run", "cancel", &run_id, "--json"]).await);
     assert_eq!(v["cancelled"], false);
 
-    let v = ok(&tamma_async(p, &["ai", "disable", "--json"]).await);
-    assert_eq!(v["mode"], "free_basic_local");
+    let cli_disable = tamma_async(p, &["ai", "disable", "--json"]).await;
+    assert_eq!(code(&cli_disable), 9);
+    assert_eq!(
+        stdout_json(&cli_disable)["error"]["daemonCode"],
+        "GOVERNANCE.USER_SESSION_REQUIRED"
+    );
+    let disabled = c
+        .call("brain.configure", json!({"tamma_ai_enabled": false}))
+        .await
+        .unwrap();
+    assert_eq!(disabled["mode"], "free_basic_local");
     let v = ok(&tamma_async(p, &["ai", "logout", "--json"]).await);
     assert_eq!(v["signed_in"], false);
 
