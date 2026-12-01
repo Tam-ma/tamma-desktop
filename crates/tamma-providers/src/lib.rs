@@ -24,6 +24,9 @@
 //!   sessions (Wave 13D).
 //! * [`turns`] — the per-daemon `ActiveTurnRegistry`: non-blocking streaming turns, buffered
 //!   cursor-paged events, steering, cancellation and interactive approvals (Wave 13D).
+//! * [`pricing`] / [`turn_usage`] / [`session_usage`] — the shipped API price table, per-turn
+//!   usage and equivalent-cost records (`COST.TURN.RECORDED`) and their totals, and usage read
+//!   from a tool's own session log when its protocol reports none.
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
 
 mod account_folder;
@@ -46,10 +49,14 @@ pub mod launch_env;
 pub mod lease;
 pub mod mcp_config;
 mod persist;
+pub mod plan_sources;
+pub mod pricing;
 pub mod probers;
 pub mod profiles;
 pub mod registry;
+pub mod session_usage;
 pub mod setup;
+pub mod turn_usage;
 pub mod turns;
 pub mod usage;
 

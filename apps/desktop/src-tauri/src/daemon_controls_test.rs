@@ -399,6 +399,9 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
         reported_cost_micros: Some(250_000),
         headers: Vec::new(),
         usage_id: Some("u-empty-model-1".into()),
+        model: None,
+        usage_reported: None,
+        usage_from_session_log: false,
     });
 
     let reply = invoke(

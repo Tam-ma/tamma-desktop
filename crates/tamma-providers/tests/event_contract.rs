@@ -46,6 +46,7 @@ fn weekly(pct: f64, at: i64, credits: Vec<ResetCredit>) -> UsageSnapshot {
         zero_spend_cap: None,
         source: Provenance::UpstreamProbe,
         runtime: None,
+        renewal: None,
     }
 }
 

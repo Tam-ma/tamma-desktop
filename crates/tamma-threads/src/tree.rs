@@ -1445,6 +1445,7 @@ impl Threads {
                     execution,
                     route: row.thread_id.clone(),
                     role: routing_role,
+                    run_id: row.root_workflow_id.clone(),
                     project_id: row.project_id.clone(),
                     task: row.task.clone(),
                     input,

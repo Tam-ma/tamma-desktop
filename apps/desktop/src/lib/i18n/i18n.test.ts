@@ -52,7 +52,7 @@ const englishFallback = new Set([
 
 const keys = Object.keys(en) as MessageKey[];
 /** Keys whose whole value is the product name "Tamma AI" (kept in Latin script in Arabic). */
-const PRODUCT_NAME_KEYS = new Set<string>(["chat.assistant", "tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid"]);
+const PRODUCT_NAME_KEYS = new Set<string>(["chat.assistant", "tammaAi.title", "tammaAi.paid", "tammaAi.pill.paid", "role.orchestrator"]);
 
 describe("EN / AR catalog parity (D6-6)", () => {
   afterEach(() => {

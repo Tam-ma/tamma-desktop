@@ -117,6 +117,7 @@ fn weekly(pct: f64, at: i64) -> UsageSnapshot {
         zero_spend_cap: None,
         source: tamma_providers::usage::Provenance::UpstreamProbe,
         runtime: None,
+        renewal: None,
     }
 }
 

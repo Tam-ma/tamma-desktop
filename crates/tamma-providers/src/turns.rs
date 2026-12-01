@@ -65,6 +65,12 @@ pub struct TurnStartSpec {
     pub project_id: Option<String>,
     #[serde(default)]
     pub role: Option<String>,
+    /// See [`TurnSpec::run_id`].
+    #[serde(default)]
+    pub run_id: Option<String>,
+    /// See [`TurnSpec::agent_id`].
+    #[serde(default)]
+    pub agent_id: Option<String>,
     #[serde(default)]
     pub task_type: Option<String>,
     #[serde(default)]
@@ -106,6 +112,8 @@ impl TurnStartSpec {
             input: self.input.clone(),
             project_id: self.project_id.clone(),
             role: self.role.clone(),
+            run_id: self.run_id.clone(),
+            agent_id: self.agent_id.clone(),
             task_type: self.task_type.clone(),
             phase: self.phase.clone(),
             task: self.task.clone(),

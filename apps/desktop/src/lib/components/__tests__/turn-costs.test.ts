@@ -1,0 +1,141 @@
+/**
+ * Per-turn usage and API-equivalent cost: the run summary beside the stamp,
+ * the Usage page breakdown, "not reported" kept apart from 0, Tamma's own
+ * turns labelled "Tamma", and plan renewal / lapsed sign-in on the limits.
+ */
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { i18n } from "../../i18n/i18n.svelte";
+import type { RunCompletionItem } from "../../ipc/types";
+import { daemon } from "../../stores/daemon.svelte";
+import { normalizeQuotaSnapshot } from "../../usage/limits";
+import { hasUnreported, normalizeTotals, reportedTokens, roleLabel } from "../../usage/turn-costs";
+import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
+import TurnCostsSection from "../usage/TurnCostsSection.svelte";
+
+const row = (key: string, turns: number, micros: number, extra: Record<string, unknown> = {}) => ({
+  key,
+  turns,
+  tokens: { input: 1_000 * turns, output: 100 * turns, cache_read: 0, cache_write: 0, reasoning: 0, input_not_reported: 0, output_not_reported: 0, ...extra },
+  equivalent_cost_micros: micros,
+  list_price_turns: turns,
+  estimated_turns: 0,
+  not_reported_turns: 0,
+  price_table_versions: ["2026-12-01.1"],
+});
+
+const totals = {
+  price_table_version: "2026-12-01.1",
+  total: row("total", 3, 4_500_000),
+  groups: {
+    role: [row("orchestrator", 1, 500_000), row("implementer", 2, 4_000_000)],
+    account: [row("claude-work", 3, 4_500_000)],
+  },
+};
+
+const completion: RunCompletionItem = {
+  kind: "completion",
+  id: "c1",
+  workflowId: "wf-42",
+  projectId: "p1",
+  verdict: "all_done",
+  checks: [],
+  askedItems: [],
+  summary: "All done",
+  nextStep: null,
+  at: 0,
+};
+
+afterEach(() => {
+  cleanup();
+  vi.restoreAllMocks();
+});
+
+describe("turn cost totals model", () => {
+  it("keeps not-reported apart from zero and names Tamma's own turns Tamma", () => {
+    const t = normalizeTotals({
+      total: { ...row("total", 2, 10), tokens: { input: 50, input_not_reported: 1, output_not_reported: 1 } },
+      groups: { role: [row("orchestrator", 1, 10)] },
+    });
+    expect(t.total.input).toBe(50);
+    expect(t.total.inputNotReported).toBe(1);
+    expect(hasUnreported(t.total)).toBe(true);
+    expect(reportedTokens(t.total)).toBe(50);
+    const tr = (k: Parameters<typeof i18n.t>[0]) => i18n.t(k);
+    expect(roleLabel("orchestrator", tr)).toBe("Tamma");
+    expect(roleLabel("orc", tr)).toBe("Tamma");
+    expect(roleLabel("security-reviewer", tr)).toBe("Security reviewer");
+    expect(normalizeTotals(null).total.turns).toBe(0);
+  });
+});
+
+describe("run summary beside the stamp", () => {
+  it("shows the run's tokens, cost and per-role split with Tamma's turns counted", async () => {
+    const req = vi.spyOn(daemon, "request").mockResolvedValue(totals as never);
+    render(RunCompletionCard, { props: { completion } });
+    const summary = await screen.findByTestId("run-cost-summary");
+    expect(req).toHaveBeenCalledWith("daemon_call", { op: { op: "usage_totals", run_id: "wf-42", group_by: ["role"] } });
+    expect(summary.textContent).toContain("$4.50");
+    expect(summary.textContent).toContain("3 turns");
+    const roles = screen.getByTestId("run-cost-roles");
+    expect(roles.textContent).toContain("Tamma · $0.50");
+    expect(roles.textContent).toContain("Developer · $4.00");
+    expect(document.body.textContent ?? "").not.toMatch(/orchestrat/i);
+    expect(screen.getByTestId("tam-stamp")).toBeTruthy();
+  });
+
+  it("says when some turns did not report usage", async () => {
+    vi.spyOn(daemon, "request").mockResolvedValue({
+      ...totals,
+      total: row("total", 3, 4_500_000, { input_not_reported: 1 }),
+    } as never);
+    render(RunCompletionCard, { props: { completion } });
+    expect(await screen.findByTestId("run-cost-unreported")).toBeTruthy();
+  });
+
+  it("stays quiet when totals cannot be read", async () => {
+    vi.spyOn(daemon, "request").mockRejectedValue(new Error("offline"));
+    render(RunCompletionCard, { props: { completion } });
+    await waitFor(() => expect(screen.queryByTestId("run-cost")).toBeNull());
+    expect(screen.getByTestId("completion-summary").textContent).toBe("All done");
+  });
+});
+
+describe("Usage page breakdown", () => {
+  it("groups every turn by role and account", async () => {
+    vi.spyOn(daemon, "request").mockResolvedValue(totals as never);
+    render(TurnCostsSection, { props: { since: null } });
+    await waitFor(() => expect(screen.getAllByTestId("turn-costs-row")).toHaveLength(2));
+    const byRole = screen.getAllByTestId("turn-costs-row").map((r) => r.textContent ?? "");
+    expect(byRole[0]).toContain("Developer"); // most expensive first
+    expect(byRole[1]).toContain("Tamma");
+    await userEvent.click(screen.getByRole("tab", { name: "Account" }));
+    const rows = screen.getAllByTestId("turn-costs-row");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.textContent).toContain("claude-work");
+    expect(rows[0]!.textContent).toContain("$4.50");
+    expect(screen.getByText("Prices from table 2026-12-01.1")).toBeTruthy();
+  });
+});
+
+describe("plan renewal and lapsed sign-in", () => {
+  it("reads renewal dates and the lapsed-token stale reason", () => {
+    const [a] = normalizeQuotaSnapshot({
+      accounts: [
+        {
+          instance_id: "kimi-1",
+          stale: true,
+          stale_reason: "sign_in_lapsed",
+          renewal: { at_ms: 1_800_000_000_000, kind: "renews", source: "reported" },
+          windows: [{ id: "limit_7d", kind: "weekly", used_percent: 40 }],
+          unavailable: { reason: "probe_failed", message: "sign-in token lapsed" },
+        },
+      ],
+    });
+    expect(a!.stale).toBe(true);
+    expect(a!.staleReason).toBe("sign_in_lapsed");
+    expect(a!.renewal).toEqual({ at: 1_800_000_000_000, kind: "renews", estimated: false });
+    expect(a!.windows[0]!.usedPct).toBe(40);
+  });
+});

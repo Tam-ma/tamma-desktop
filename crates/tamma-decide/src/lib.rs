@@ -133,6 +133,9 @@ pub struct Evaluation {
     pub model: Option<String>,
     pub latency_ms: u64,
     pub input_tokens: u64,
+    /// Output tokens, when the service reported them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
     pub cost_usd: f64,
 }
 pub type Decision = Evaluation;
@@ -191,6 +194,7 @@ impl DecisionEngine for RulesEngine {
             model: None,
             latency_ms: 0,
             input_tokens: 0,
+            output_tokens: None,
             cost_usd: 0.0,
         }
     }

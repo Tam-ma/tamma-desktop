@@ -23,7 +23,7 @@ impl AccountFolders<'_> {
         self.env(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
     }
 
-    fn folder(
+    pub(crate) fn folder(
         &self,
         mode: &AccountHome,
         driver: &DriverKind,

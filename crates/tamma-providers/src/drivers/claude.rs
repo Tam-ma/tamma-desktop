@@ -668,6 +668,12 @@ fn merge_outcome(prev: TurnOutcome, next: TurnOutcome) -> TurnOutcome {
         },
         headers: next.headers,
         usage_id: next.usage_id.or(prev.usage_id),
+        model: next.model.or(prev.model),
+        usage_reported: match (prev.usage_reported, next.usage_reported) {
+            (Some(a), Some(b)) => Some(a.union(b)),
+            (a, b) => a.or(b),
+        },
+        usage_from_session_log: false,
     }
 }
 

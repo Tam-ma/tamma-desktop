@@ -884,6 +884,17 @@ pub fn codex_usage(breakdown: &Value) -> TokenUsage {
     }
 }
 
+/// Which Codex breakdown fields were present.
+pub fn codex_usage_reported(breakdown: &Value) -> crate::driver::UsageReported {
+    crate::driver::UsageReported::from_keys(
+        breakdown,
+        "inputTokens",
+        "outputTokens",
+        Some("cachedInputTokens"),
+        Some("cacheWriteInputTokens"),
+    )
+}
+
 const TOOL_ITEMS: &[&str] = &[
     "commandExecution",
     "fileChange",
@@ -1009,6 +1020,7 @@ struct CodexTurn {
     file_changes: HashMap<String, Value>,
     tools_done: HashSet<String>,
     usage: TokenUsage,
+    usage_reported: crate::driver::UsageReported,
     last_error: Option<String>,
 }
 
@@ -1134,6 +1146,7 @@ impl CodexTurn {
             "thread/tokenUsage/updated" => {
                 if let Some(last) = params.pointer("/tokenUsage/last") {
                     self.usage = add_usage(self.usage, codex_usage(last));
+                    self.usage_reported = self.usage_reported.union(codex_usage_reported(last));
                     exec.sink.on_event(TurnEvent::UsageUpdated(self.usage));
                 }
             }
@@ -1387,7 +1400,7 @@ impl CodexDriver {
             .to_owned()
     }
 
-    /// Starts, resumes or forks the native thread; returns its id.
+    /// Starts, resumes or forks the native thread; returns its id and the model it runs.
     fn open_thread(
         &self,
         conn: &mut RpcConn,
@@ -1396,7 +1409,7 @@ impl CodexDriver {
         model: &str,
         servers: &[McpServerSpec],
         exec: &TurnExecutionContext,
-    ) -> Result<String, ProviderError> {
+    ) -> Result<(String, Option<String>), ProviderError> {
         let mut params = Self::thread_params(ctx, model, servers);
         let method = match req.native_thread_id.as_deref() {
             Some(id) => {
@@ -1429,7 +1442,11 @@ impl CodexDriver {
                 )
                 .uncertain()
             })?;
-        Ok(id.to_owned())
+        // The model the thread actually runs (the account default when none was asked for).
+        let model = str_at(&v, "model")
+            .and_then(|m| safe_token("model", m).ok())
+            .map(str::to_owned);
+        Ok((id.to_owned(), model))
     }
 
     /// Runs one app-server turn on `conn`. Returns the result and whether `conn` is reusable.
@@ -1449,9 +1466,9 @@ impl CodexDriver {
         if let Err(e) = validate_servers(&servers) {
             return (Err(e), true);
         }
-        let thread_id =
+        let (thread_id, thread_model) =
             match self.open_thread(conn, ctx, req, model.unwrap_or_default(), &servers, exec) {
-                Ok(id) => id,
+                Ok(opened) => opened,
                 Err(e) => {
                     let reusable = conn.alive();
                     return (Err(e), reusable);
@@ -1568,6 +1585,9 @@ impl CodexDriver {
             reported_cost_micros: None,
             headers: Vec::new(),
             usage_id: (!st.turn_id.is_empty()).then(|| st.turn_id.clone()),
+            model: thread_model,
+            usage_reported: Some(st.usage_reported),
+            usage_from_session_log: false,
         });
         let reusable = conn.alive();
         (result, reusable)

@@ -1016,6 +1016,8 @@ struct Acc {
     usage_id: Option<String>,
     cost: Option<i64>,
     done: bool,
+    reported: crate::driver::UsageReported,
+    model: Option<String>,
 }
 
 impl Acc {
@@ -1041,6 +1043,9 @@ impl Acc {
 
     /// Anthropic usage objects: every field is disjoint; later frames carry cumulative values.
     fn anthropic_usage(&mut self, u: &Value) {
+        self.reported = self
+            .reported
+            .union(crate::drivers::harness::claude_usage_reported(u));
         let set = |slot: &mut u64, key: &str| {
             if let Some(n) = u.get(key).and_then(Value::as_u64) {
                 *slot = (*slot).max(n);
@@ -1061,6 +1066,13 @@ impl Acc {
     /// OpenAI-style usage, normalized to disjoint buckets: cached prompt tokens are split out of
     /// `input_tokens` and reasoning tokens out of `output_tokens` (each is billed once).
     fn openai_usage(&mut self, input: u64, cached: u64, output: u64, reasoning: u64) {
+        // OpenAI-style APIs bill no separate cache writes.
+        self.reported = crate::driver::UsageReported {
+            input: true,
+            output: true,
+            cache_read: true,
+            cache_write: false,
+        };
         self.usage = TokenUsage {
             input_tokens: input.saturating_sub(cached),
             output_tokens: output.saturating_sub(reasoning),
@@ -1243,6 +1255,12 @@ fn decode_ollama(acc: &mut Acc, v: &Value, sink: &dyn TurnEventSink) -> Result<(
             output_tokens: u64_at(v, "/eval_count").unwrap_or(0),
             ..TokenUsage::default()
         };
+        acc.reported = crate::driver::UsageReported {
+            input: v.pointer("/prompt_eval_count").is_some(),
+            output: v.pointer("/eval_count").is_some(),
+            cache_read: false,
+            cache_write: false,
+        };
         acc.done = true;
     }
     Ok(())
@@ -1266,6 +1284,15 @@ fn feed(
     let Ok(v) = serde_json::from_str::<Value>(payload) else {
         return Ok(());
     };
+    if acc.model.is_none() {
+        // The model that answered: chat chunks and Ollama carry `model`, Anthropic carries it
+        // in `message_start`, the Responses API in `response`.
+        acc.model = ["/model", "/message/model", "/response/model"]
+            .iter()
+            .find_map(|p| str_at(&v, p))
+            .and_then(|m| crate::drivers::harness::safe_token("model", m).ok())
+            .map(str::to_owned);
+    }
     match dialect {
         Dialect::Anthropic => decode_anthropic(acc, &v, sink),
         Dialect::Responses => decode_responses(acc, &v, sink),
@@ -1413,6 +1440,9 @@ async fn stream_turn(
         reported_cost_micros: acc.cost,
         headers,
         usage_id: acc.usage_id,
+        model: acc.model,
+        usage_reported: Some(acc.reported),
+        usage_from_session_log: false,
     })
 }
 

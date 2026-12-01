@@ -11,6 +11,7 @@
 import type { ProviderAccount } from "../ipc/types";
 import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
 import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
+import { normalizeTotals, type TotalsQuery, type TotalsResult } from "../usage/turn-costs";
 import { daemon, type DaemonStore } from "./daemon.svelte";
 
 const MAX_ACTIVE_PROBES = 3;
@@ -211,6 +212,12 @@ export class UsageStore {
     };
     tick();
     return () => { stopped = true; clearTimeout(timer); this.reset(); };
+  }
+
+  /** Per-turn usage and API-equivalent cost totals (`provider.usage.totals`), read as stored. */
+  async turnTotals(query: TotalsQuery): Promise<TotalsResult> {
+    const raw = await this.daemon.request("daemon_call", { op: { op: "usage_totals", ...query } });
+    return normalizeTotals(raw);
   }
 
   /** Banked reset credit → `provider.quota.redeem` (idempotent command id host-side). */

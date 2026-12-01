@@ -133,7 +133,23 @@ pub struct UsageSnapshot {
     /// Non-quota runtime metadata (local engine version, loaded models, VRAM, throughput).
     #[serde(default)]
     pub runtime: Option<serde_json::Value>,
+    /// When the plan renews (or stays active until), where the tool exposes it.
+    #[serde(default)]
+    pub renewal: Option<PlanRenewal>,
 }
+
+/// A plan's next renewal, as exposed by the tool.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanRenewal {
+    pub at_ms: i64,
+    /// `renews` (a billing cycle) or `active_until` (a paid-through date).
+    pub kind: String,
+    /// `reported` by the tool, or `estimated` (e.g. a monthly cycle from the sign-up date).
+    pub source: String,
+}
+
+/// Why last-good readings are shown stale.
+pub const STALE_SIGN_IN_LAPSED: &str = "sign_in_lapsed";
 
 impl UsageSnapshot {
     /// An empty full Tier-1 snapshot observed at `checked_at_ms`.
@@ -146,6 +162,7 @@ impl UsageSnapshot {
             zero_spend_cap: None,
             source: Provenance::UpstreamProbe,
             runtime: None,
+            renewal: None,
         }
     }
 
@@ -399,6 +416,12 @@ pub struct UsageState {
     /// Last non-quota runtime metadata reported by a probe (local engines).
     #[serde(default)]
     pub runtime: Option<serde_json::Value>,
+    /// Last plan renewal date reported by a probe.
+    #[serde(default)]
+    pub renewal: Option<PlanRenewal>,
+    /// Why `stale` is set, when known (e.g. [`STALE_SIGN_IN_LAPSED`]).
+    #[serde(default)]
+    pub stale_reason: Option<String>,
 }
 
 impl UsageState {
@@ -434,6 +457,9 @@ impl UsageState {
         if snapshot.runtime.is_some() {
             self.runtime = snapshot.runtime.take();
         }
+        if snapshot.renewal.is_some() {
+            self.renewal = snapshot.renewal.take();
+        }
         if snapshot.source == Provenance::PassiveTelemetry {
             for w in &mut snapshot.windows {
                 w.validate()?;
@@ -452,6 +478,7 @@ impl UsageState {
                 self.probe_supported = Some(false);
             }
             self.stale = false;
+            self.stale_reason = None;
             return Ok((ProbeApply::Accepted, ProbeEffects::default()));
         }
         for w in &mut snapshot.windows {
@@ -467,6 +494,7 @@ impl UsageState {
         self.last_checked_ms = Some(snapshot.checked_at_ms);
         self.last_success_ms = Some(snapshot.checked_at_ms);
         self.stale = false;
+        self.stale_reason = None;
         self.unavailable = None;
         self.probe_supported = Some(true);
         if snapshot.full || !snapshot.reset_credits.is_empty() {
@@ -526,12 +554,23 @@ impl UsageState {
         }
     }
 
+    /// A short-lived sign-in token lapsed (e.g. Kimi's 15-minute token, renewed only when the
+    /// tool itself runs). Unlike a rejected sign-in, the account is fine: keep the last-good
+    /// readings, marked stale, until the next successful check.
+    pub fn probe_token_lapsed(&mut self, generation: u64, message: &str, now_ms: i64) {
+        self.probe_failed(generation, message, now_ms);
+        if generation == self.credential_generation {
+            self.stale_reason = Some(STALE_SIGN_IN_LAPSED.into());
+        }
+    }
+
     /// A failed probe keeps same-generation last-good readings, marked stale.
     pub fn probe_failed(&mut self, generation: u64, message: &str, now_ms: i64) {
         if generation != self.credential_generation {
             return;
         }
         self.stale = true;
+        self.stale_reason = None;
         self.last_checked_ms = Some(now_ms.max(self.last_checked_ms.unwrap_or(i64::MIN)));
         self.unavailable = Some(Unavailability::ProbeFailed {
             message: tamma_core::redact::sanitize(message, 512),
@@ -925,6 +964,7 @@ mod tests {
             zero_spend_cap: None,
             source: Provenance::UpstreamProbe,
             runtime: None,
+            renewal: None,
         }
     }
 
@@ -954,6 +994,39 @@ mod tests {
             parsed.resets_at_ms, None,
             "missing reset instant is allowed"
         );
+    }
+
+    #[test]
+    fn lapsed_sign_in_keeps_last_good_readings_stale_with_renewal() {
+        let mut s = UsageState::new(1);
+        let mut first = snap(10, true, vec![w("weekly", WindowKind::Weekly, 40.0)]);
+        first.renewal = Some(PlanRenewal {
+            at_ms: 99,
+            kind: "renews".into(),
+            source: "reported".into(),
+        });
+        s.apply_probe(first, 1).unwrap();
+        s.probe_token_lapsed(1, "sign-in token lapsed: Kimi renews it", 20);
+        assert!(s.stale);
+        assert_eq!(s.stale_reason.as_deref(), Some(STALE_SIGN_IN_LAPSED));
+        assert_eq!(s.upstream["weekly"].used_percent, 40.0, "last-good kept");
+        assert_eq!(s.renewal.as_ref().map(|r| r.at_ms), Some(99));
+        // The next good reading clears it; an ordinary failure has no lapsed reason.
+        s.apply_probe(
+            snap(30, true, vec![w("weekly", WindowKind::Weekly, 45.0)]),
+            1,
+        )
+        .unwrap();
+        assert!(!s.stale);
+        assert_eq!(s.stale_reason, None);
+        assert_eq!(
+            s.renewal.as_ref().map(|r| r.at_ms),
+            Some(99),
+            "kept until replaced"
+        );
+        s.probe_failed(1, "timeout", 40);
+        assert!(s.stale);
+        assert_eq!(s.stale_reason, None);
     }
 
     #[test]

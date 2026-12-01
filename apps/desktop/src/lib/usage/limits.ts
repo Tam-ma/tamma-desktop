@@ -53,6 +53,23 @@ export interface LimitAccount {
   probeSupported?: boolean;
   reason?: string;
   failure?: string;
+  /** Next plan renewal, where the tool exposes it. */
+  renewal?: PlanRenewal | null;
+  /** Why `stale` is set (`sign_in_lapsed`: a short-lived sign-in token expired). */
+  staleReason?: string | null;
+}
+
+export interface PlanRenewal {
+  at: number;
+  kind: "renews" | "active_until";
+  estimated: boolean;
+}
+
+function renewalOf(raw: unknown): PlanRenewal | null {
+  const r = obj(raw);
+  const at = nOrNull(r["at_ms"]);
+  if (at === null) return null;
+  return { at, kind: r["kind"] === "active_until" ? "active_until" : "renews", estimated: r["source"] === "estimated" };
 }
 
 const KIND_ORDER: Record<WindowKind, number> = { session: 0, weekly: 1, monthly: 2, model: 3 };
@@ -119,6 +136,8 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         checkEnabled: o["check_enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
         failure: s(obj(o["unavailable"])["message"]),
+        renewal: renewalOf(o["renewal"]),
+        staleReason: sOrNull(o["stale_reason"]),
       };
     })
     .filter((a): a is LimitAccount => a !== null);
