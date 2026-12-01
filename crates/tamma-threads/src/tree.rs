@@ -130,7 +130,7 @@ impl ThreadRow {
             worktree_path: r.get(18)?,
             branch: r.get(19)?,
             work_state: r.get(20)?,
-            autonomy_level: u8::try_from(r.get::<_, i64>(21)?).unwrap_or(70),
+            autonomy_level: u8::try_from(r.get::<_, i64>(21)?).unwrap_or(0),
             depth: u32::try_from(r.get::<_, i64>(22)?).unwrap_or(0),
             generation: r.get(23)?,
             cancel_fenced: r.get::<_, i64>(24)? != 0,

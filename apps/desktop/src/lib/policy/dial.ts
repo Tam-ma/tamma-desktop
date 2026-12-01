@@ -25,7 +25,7 @@ export function classesAt(catalog: readonly ActionClassThreshold[], value: numbe
 
 export interface Tick {
   at: number;
-  /** 0–100 % position along the 70–100 track. */
+  /** 0–100 % position along the 0–100 track. */
   pos: number;
   labels: string[];
   reached: boolean;

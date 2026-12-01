@@ -1,5 +1,5 @@
 {
-  "description": "Dial is in [70,100].",
+  "description": "Dial is in [0,100].",
   "layer": "shape",
   "expect": {
     "code": "SHAPE.TOO_SMALL",
@@ -8,7 +8,7 @@
   "input": {
     "policyVersion": 1,
     "policyGeneration": 7,
-    "globalDial": 69,
+    "globalDial": -1,
     "documentOverrides": [
       {
         "documentType": "design",

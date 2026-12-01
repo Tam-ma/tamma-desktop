@@ -559,10 +559,15 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
     let fx = Fx::new();
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
-    for bad in [69, 101] {
+    for bad in [-1, 101] {
         let e = call_err(&mut c, "governance.dial.set", json!({"value": bad})).await;
         assert_eq!(stable(&e), Some("POLICY.DIAL.OUT_OF_RANGE"));
     }
+    call(&mut c, "governance.dial.set", json!({"value": 0})).await;
+    assert_eq!(
+        call(&mut c, "governance.dial.get", json!({})).await["value"],
+        0
+    );
     call(&mut c, "governance.dial.set", json!({"value": 100, "document_overrides": [{"documentType": "plan", "acceptor": "human"}]})).await;
     let floor = call(
         &mut c,

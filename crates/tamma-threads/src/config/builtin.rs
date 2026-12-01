@@ -349,7 +349,7 @@ pub fn document() -> Value {
         "providers": {},
         "chains": {},
         "governance": {
-            "min_autonomy": 70,
+            "min_autonomy": 0,
             "max_autonomy": 100,
             "allow_ci_agent_dispatch": false,
             "always_escalate": ["effect:forge.pr.merge", "effect:git.push.force", "effect:repo.delete", "effect:deploy.production", "effect:secret.rotate"],

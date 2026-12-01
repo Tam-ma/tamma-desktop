@@ -66,7 +66,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
         .call(
             "config.set_local",
             "test",
-            json!({"repo_path": repo, "path": "governance.min_autonomy", "value": 1})
+            json!({"repo_path": repo, "path": "governance.min_autonomy", "value": -1})
         )
         .is_err());
     let root = ok(

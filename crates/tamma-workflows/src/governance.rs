@@ -1,4 +1,4 @@
-//! D4-5 — Autonomy Dial (`70–100`), the exhaustive Action Catalog and monotone threshold
+//! D4-5 — Autonomy Dial (`0–100`), the exhaustive Action Catalog and monotone threshold
 //! resolution with a non-bypassable always-escalate floor.
 //!
 //! Wire shapes and semantics mirror `packages/document-contracts/src/governance.ts`
@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::documents::{DocumentTypeKey, Violation};
 
 /// Lowest user-settable dial value.
-pub const DIAL_MIN: u8 = 70;
+pub const DIAL_MIN: u8 = 0;
 /// Highest user-settable dial value.
 pub const DIAL_MAX: u8 = 100;
 /// Shipped default (owner decision `default-autonomy-dial` = 75, Balanced).
@@ -467,7 +467,7 @@ pub fn validate_catalog(cat: &ActionCatalog) -> Vec<Violation> {
             out.push(violation(
                 "SHAPE.TOO_BIG",
                 format!("/descriptors/{i}/shippedMinAutonomy"),
-                "threshold outside [70, 101]",
+                format!("threshold outside [{DIAL_MIN}, {ALWAYS_HUMAN}]"),
             ));
         }
         if !seen.insert(desc.key.as_str()) {
@@ -622,13 +622,13 @@ pub fn validate_policy(p: &AutonomyPolicy) -> Vec<Violation> {
     let mut out = Vec::new();
     if validate_dial(i64::from(p.global_dial)).is_err() {
         out.push(Violation::new(
-            if p.global_dial < DIAL_MIN {
+            if i64::from(p.global_dial) < i64::from(DIAL_MIN) {
                 "SHAPE.TOO_SMALL"
             } else {
                 "SHAPE.TOO_BIG"
             },
             "/globalDial".into(),
-            "dial must be in [70, 100]",
+            format!("dial must be in [{DIAL_MIN}, {DIAL_MAX}]"),
             true,
         ));
     }
@@ -648,7 +648,7 @@ pub fn validate_policy(p: &AutonomyPolicy) -> Vec<Violation> {
             out.push(Violation::new(
                 "SHAPE.TOO_BIG",
                 format!("/documentOverrides/{i}/autonomy"),
-                "dial must be in [70, 100]",
+                format!("dial must be in [{DIAL_MIN}, {DIAL_MAX}]"),
                 true,
             ));
         }
@@ -902,9 +902,30 @@ mod tests {
             let r = resolve_threshold(cat, &policy, "effect:forge.pr.merge", dial);
             assert_eq!(r.automated, dial >= 95, "{dial}");
         }
-        assert!(validate_dial(69).is_err());
+        assert!(validate_dial(-1).is_err());
         assert!(validate_dial(101).is_err());
+        assert_eq!(validate_dial(0).unwrap(), 0);
         assert_eq!(validate_dial(70).unwrap(), 70);
+        assert_eq!(validate_dial(100).unwrap(), 100);
+    }
+
+    #[test]
+    fn dial_zero_asks_for_every_action() {
+        let cat = shipped_catalog();
+        let policy = AutonomyPolicy {
+            global_dial: 0,
+            ..AutonomyPolicy::default()
+        };
+        assert_eq!(validate_policy(&policy), Vec::<Violation>::new());
+        for desc in &cat.descriptors {
+            let r = resolve_threshold(cat, &policy, &desc.key, 0);
+            assert!(!r.automated, "dial 0 must never automate {}", desc.key);
+            if desc.escalatable {
+                assert_eq!(r.decision, Decision::Human, "{}", desc.key);
+            } else {
+                assert_eq!(r.decision, Decision::Denied, "{}", desc.key);
+            }
+        }
     }
 
     #[test]

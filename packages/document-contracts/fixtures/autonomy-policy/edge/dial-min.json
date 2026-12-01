@@ -1,9 +1,9 @@
 {
-  "description": "Dial at the supervised minimum 70.",
+  "description": "Dial at the minimum 0.",
   "input": {
     "policyVersion": 1,
     "policyGeneration": 7,
-    "globalDial": 70,
+    "globalDial": 0,
     "documentOverrides": [
       {
         "documentType": "design",

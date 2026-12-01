@@ -9,7 +9,7 @@ import { DocumentTypeKey } from "./documents/registry.js";
 
 /** Daemon-published dial constants. Clients bind to these instead of hardcoding modes. */
 export const AUTONOMY_DIAL = {
-  min: 70,
+  min: 0,
   max: 100,
   /** Owner decision `default-autonomy-dial` = 75 (Balanced). */
   default: 75,

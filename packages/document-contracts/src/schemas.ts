@@ -85,7 +85,7 @@ export const CONTRACT_SCHEMAS: readonly ContractSchema[] = [
     name: "autonomy-policy",
     title: "AutonomyPolicy",
     kind: "governance",
-    description: "Autonomy Dial (70-100) policy snapshot with per-document, group and action overrides and always-escalate floors.",
+    description: "Autonomy Dial (0-100) policy snapshot with per-document, group and action overrides and always-escalate floors.",
     schema: AutonomyPolicy,
   },
   {

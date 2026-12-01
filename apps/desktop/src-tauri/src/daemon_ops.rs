@@ -1698,8 +1698,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         }
         DaemonOp::GovernanceDialGet => "governance.dial.get",
         DaemonOp::GovernanceDialSet { value, surface } => {
-            if !(70..=100).contains(value) {
-                return Err(bad("autonomy must be between 70 and 100"));
+            if !(0..=100).contains(value) {
+                return Err(bad("autonomy must be between 0 and 100"));
             }
             m.insert("value".into(), json!(value));
             put(&mut m, "surface", opt_id("surface", surface)?);
@@ -2719,6 +2719,10 @@ mod tests {
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
+            (
+                json!({"op":"governance_dial_set","value":0}),
+                "governance.dial.set",
+            ),
             (
                 json!({"op":"governance_dial_set","value":80}),
                 "governance.dial.set",

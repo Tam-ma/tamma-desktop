@@ -207,7 +207,7 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
 fn dial_bounds_floor_at_100_and_document_overrides() {
     let h = Harness::new();
     let wf = h.open();
-    for bad in [69, 101, -1] {
+    for bad in [-1, 101] {
         let err = wf
             .governance_dial_set(json!({"value": bad}), "local:test")
             .unwrap_err();
@@ -215,13 +215,25 @@ fn dial_bounds_floor_at_100_and_document_overrides() {
     }
     let got = wf.governance_dial_get().unwrap();
     assert_eq!(got["value"], 75);
+    assert_eq!(got["min"], 0);
+    assert_eq!(got["max"], 100);
+    let zero = wf
+        .governance_dial_set(json!({"value": 0, "expected_generation": 0}), "local:test")
+        .unwrap();
+    assert_eq!(zero["value"], 0);
+    assert_eq!(zero["policy_generation"], 1);
+    assert_eq!(
+        wf.governance_policy_check(json!({"action_key": "agent-action:triage-issue"}))
+            .unwrap()["decision"],
+        "human"
+    );
     let set = wf
         .governance_dial_set(
-            json!({"value": 100, "expected_generation": 0}),
+            json!({"value": 100, "expected_generation": 1}),
             "local:test",
         )
         .unwrap();
-    assert_eq!(set["policy_generation"], 1);
+    assert_eq!(set["policy_generation"], 2);
     let stale = wf
         .governance_dial_set(json!({"value": 90, "expected_generation": 0}), "local:test")
         .unwrap_err();

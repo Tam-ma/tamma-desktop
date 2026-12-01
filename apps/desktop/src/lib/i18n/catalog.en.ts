@@ -162,7 +162,7 @@ export const en = {
   "dial.title": "Autonomy dial",
   "dial.slider": "Autonomy level",
   "dial.valuetext": "{value} percent autonomy",
-  "dial.min": "70 · ask often",
+  "dial.min": "0 · always ask",
   "dial.max": "100 · ask rarely",
   "dial.typed": "Exact value",
   "dial.set": "Set",

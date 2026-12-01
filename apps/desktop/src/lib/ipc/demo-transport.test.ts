@@ -55,7 +55,9 @@ describe("DemoTransport", () => {
 
   it("denies invalid autonomy values instead of clamping them", async () => {
     const t = new DemoTransport();
-    await expect(t.request("daemon_call", { op: {op:"governance_dial_set", value:69} })).rejects.toThrow();
+    await expect(t.request("daemon_call", { op: {op:"governance_dial_set", value:-1} })).rejects.toThrow();
+    await expect(t.request("daemon_call", { op: {op:"governance_dial_set", value:101} })).rejects.toThrow();
+    expect(await t.request("daemon_call", {op:{op:"governance_dial_set", value:0}})).toMatchObject({value:0});
     expect(await t.request("daemon_call", {op:{op:"governance_dial_set", value:80}})).toMatchObject({value:80});
   });
 

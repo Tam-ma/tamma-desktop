@@ -13,7 +13,7 @@ The zod definitions in `src/` are the source of truth. From them the package emi
 | DCB event envelope (`AGGREGATE.ACTION.STATUS`, `seq`, tags) | `event-envelope` | `src/event-envelope.ts` |
 | `ContextHandoff`, `PROVIDER.QUOTA.RECOVERED` payload | `context-handoff`, `provider-quota-recovered` | `src/failover.ts` |
 | `ServerProviderUsageLimits` (3-tier), Compatible Model Tiers | `server-provider-usage-limits`, `compatible-model-tiers` | `src/usage-limits.ts` |
-| Action Catalog, Autonomy Dial (`70–100`) policy | `action-catalog`, `autonomy-policy` | `src/governance.ts` |
+| Action Catalog, Autonomy Dial (`0–100`) policy | `action-catalog`, `autonomy-policy` | `src/governance.ts` |
 | IPC `daemon.hello` negotiation | `ipc-client-hello`, `ipc-server-hello` | `src/ipc.ts` |
 
 ## Wire conventions

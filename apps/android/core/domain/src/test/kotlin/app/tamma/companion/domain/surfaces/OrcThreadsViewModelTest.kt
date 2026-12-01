@@ -63,15 +63,18 @@ class OrcThreadsViewModelTest {
     }
 
     @Test
-    fun `dial is bounded 70-100 and live-only`() {
+    fun `dial is bounded 0-100 and live-only`() {
         val g = FakeGateway()
         val vm = OrcThreadsViewModel(g, listOf(thread), policy)
-        assertEquals(DialResult.OutOfRange, vm.setDial(69))
+        assertEquals(DialResult.OutOfRange, vm.setDial(-1))
         assertEquals(DialResult.OutOfRange, vm.setDial(101))
         g.online = false
         assertIs<DialResult.Unreachable>(vm.setDial(90))
         assertEquals("policy edits need a live connection", vm.dialView().disabledReason)
         assertTrue(g.sent.isEmpty())
+        g.online = true
+        assertIs<DialResult.Receipt>(vm.setDial(0))
+        assertEquals(0, vm.dialView().pendingValue)
     }
 
     @Test

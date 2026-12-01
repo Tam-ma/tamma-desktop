@@ -54,7 +54,7 @@ pub enum Command {
     },
     /// Pending decisions and workflow inbox items.
     Inbox(InboxArgs),
-    /// Show or set the autonomy dial (70-100).
+    /// Show or set the autonomy dial (0-100).
     Dial(DialArgs),
     /// Provider instances, health and quota windows.
     Accounts(AccountsArgs),
@@ -230,7 +230,7 @@ pub enum InboxAction {
 #[derive(Debug, Args)]
 pub struct DialArgs {
     /// New global (or per-document) autonomy value.
-    #[arg(value_parser = clap::value_parser!(u8).range(70..=100), value_name = "70-100")]
+    #[arg(value_parser = clap::value_parser!(u8).range(0..=100), value_name = "0-100")]
     pub value: Option<u8>,
 
     /// Show the effective value and its provenance (the default without VALUE).
@@ -812,9 +812,10 @@ mod tests {
 
     #[test]
     fn dial_range_is_enforced_by_the_parser() {
+        assert!(parse(&["dial", "0"]).unwrap().command.is_some());
         assert!(parse(&["dial", "70"]).unwrap().command.is_some());
         assert!(parse(&["dial", "100"]).is_ok());
-        for bad in ["69", "101", "abc", "-5"] {
+        for bad in ["-1", "101", "abc", "-5"] {
             let err = parse(&["dial", bad]).unwrap_err();
             assert_eq!(err.exit_code(), 2, "{bad}");
         }

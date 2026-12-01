@@ -28,7 +28,7 @@ Each release includes `SHA256SUMS.txt` so you can verify the download.
 
 1. **Add a project.** Add a local Git folder as a project, then choose it in the project picker. Tamma lists only folders you add. It does not scan your disk.
 2. **Connect your coding tools.** Open **Settings → Providers → Accounts**. Check a tool and sign in through its official flow. Tamma uses your own subscriptions and never sees your password or token.
-3. **Set the autonomy dial.** The default is **75**. Higher numbers let Tamma do more without asking. Some actions always need you.
+3. **Set the autonomy dial.** The range is **0–100** (default **75**). At **0**, nothing is automatic and every action asks. Higher numbers let Tamma do more without asking. Some actions always need you.
 4. **Send a request.** Use the main message box to describe what you want. Tamma shows plans, reviews, and approval requests as needed. You can send more requests while work is running.
 
 Read the full [Getting started guide](docs/user-guide/getting-started.md) and [Coding tools and accounts](docs/user-guide/coding-tools-and-accounts.md).
@@ -37,6 +37,7 @@ Read the full [Getting started guide](docs/user-guide/getting-started.md) and [C
 
 These are the default rules. Custom approval settings can make more actions ask.
 
+- **0:** Nothing is automatic; every action asks.
 - **75:** Tamma can edit its own working copy, run declared tests, and perform safe reads. It still asks to accept plans and reviews, push branches, update issues, open pull requests, run arbitrary commands, send external messages, and merge pull requests.
 - **94:** Tamma still asks to merge pull requests and for actions that always need approval.
 - **95–100:** Tamma can merge pull requests without asking. Actions that always need approval still ask.

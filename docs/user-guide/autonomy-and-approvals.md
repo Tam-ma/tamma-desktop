@@ -1,10 +1,14 @@
 # Autonomy and approvals
 
-The autonomy dial controls what Tamma may do without asking first. Higher numbers mean fewer questions.
+The autonomy dial runs from **0 to 100** (default **75**) and controls what Tamma may do without asking first. Higher numbers mean fewer questions.
 
 These are the default thresholds. Your custom rules can require approval at a higher level. They cannot remove the approvals listed under [What always asks](#what-always-asks).
 
 ## What still asks at each level
+
+### 0
+
+Nothing is automatic. Every action asks before running.
 
 ### 75
 

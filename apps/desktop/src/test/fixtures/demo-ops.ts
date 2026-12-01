@@ -727,8 +727,8 @@ export function validateDemoToml(content: string): unknown {
     }
     const key = section ? `${section}.${kv[1]}` : (kv[1] ?? "");
     const value = (kv[2] ?? "").trim();
-    if (key === "autonomy" && !(Number(value) >= 70 && Number(value) <= 100)) {
-      diagnostics.push({ severity: "error", code: "CONFIG.OUT_OF_RANGE", path: key, message: "autonomy must be within 70-100", layer: "local", file: "candidate.toml", line: i + 1 });
+    if (key === "autonomy" && !(Number(value) >= 0 && Number(value) <= 100)) {
+      diagnostics.push({ severity: "error", code: "CONFIG.OUT_OF_RANGE", path: key, message: "autonomy must be within 0-100", layer: "local", file: "candidate.toml", line: i + 1 });
     }
     if (key === "switching.failover_at_pct" && !(Number(value) >= 50 && Number(value) <= 100)) {
       diagnostics.push({ severity: "error", code: "CONFIG.OUT_OF_RANGE", path: key, message: "failover_at_pct must be within 50-100", layer: "local", file: "candidate.toml", line: i + 1 });

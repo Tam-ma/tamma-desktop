@@ -149,7 +149,7 @@ impl Workflows {
     }
 
     /// `governance.dial.set`: a local human's policy write (Task View / settings). Values
-    /// outside 70–100 are rejected with the contract code, never clamped.
+    /// outside 0–100 are rejected with the contract code, never clamped.
     pub fn governance_dial_set(&self, raw: Value, principal: &str) -> Result<Value> {
         let normalized = raw.clone();
         let p: DialSetParams = parse(raw)?;

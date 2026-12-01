@@ -17,10 +17,13 @@ const basePolicy = AutonomyPolicy.parse(readJson<{ input: unknown }>(join(FIXTUR
 const policy = (patch: Partial<AutonomyPolicy>): AutonomyPolicy => ({ ...basePolicy, ...patch });
 
 describe("Autonomy Dial constants", () => {
-  it("pins range 70-100, default 75 and AlwaysHuman = max + 1", () => {
-    expect(AUTONOMY_DIAL).toEqual({ min: 70, max: 100, default: 75, alwaysHuman: 101 });
+  it("pins range 0-100, default 75 and AlwaysHuman = max + 1", () => {
+    expect(AUTONOMY_DIAL).toEqual({ min: 0, max: 100, default: 75, alwaysHuman: 101 });
+    expect(AutonomyDialValue.safeParse(0).success).toBe(true);
+    expect(AutonomyDialValue.safeParse(-1).success).toBe(false);
     expect(AutonomyDialValue.safeParse(AUTONOMY_DIAL.default).success).toBe(true);
     expect(AutonomyDialValue.safeParse(AUTONOMY_DIAL.alwaysHuman).success).toBe(false);
+    expect(MinAutonomy.safeParse(0).success).toBe(true);
     expect(MinAutonomy.safeParse(AUTONOMY_DIAL.alwaysHuman).success).toBe(true);
   });
 
@@ -55,6 +58,13 @@ describe("resolveThreshold (monotone, floor-composed)", () => {
     for (let dial = AUTONOMY_DIAL.min; dial <= AUTONOMY_DIAL.max; dial++) {
       const r = resolveThreshold(catalog, policy({ globalDial: dial, actionAssignments: [], groupAssignments: [] }), "tool:shell_execute");
       expect(r.automated, `dial ${dial}`).toBe(dial >= 85);
+    }
+  });
+
+  it("at dial 0 nothing in the shipped catalog is automated", () => {
+    const p = policy({ globalDial: 0, actionAssignments: [], groupAssignments: [] });
+    for (const d of catalog.descriptors) {
+      expect(resolveThreshold(catalog, p, d.key).automated, d.key).toBe(false);
     }
   });
 

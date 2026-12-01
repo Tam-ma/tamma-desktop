@@ -125,7 +125,7 @@ public struct SASCodeView: View {
     }
 }
 
-/// 70–100 dial with always-escalate ticks; shows the pending request without applying it.
+/// 0–100 dial with always-escalate ticks; shows the pending request without applying it.
 public struct AutonomyDialView: View {
     let dial: AutonomyDial
     let onRequest: (Int) -> Void
@@ -144,7 +144,7 @@ public struct AutonomyDialView: View {
                 Spacer()
                 Text("\(dial.confirmed)").font(.headline.monospacedDigit())
             }
-            Slider(value: $draft, in: 70...100, step: 1) { L("Autonomy") } onEditingChanged: { editing in
+            Slider(value: $draft, in: 0...100, step: 1) { L("Autonomy") } onEditingChanged: { editing in
                 if !editing { onRequest(Int(draft)) }
             }
             .tint(Color.orc)
@@ -152,7 +152,7 @@ public struct AutonomyDialView: View {
             GeometryReader { geo in
                 ForEach(dial.escalateTicks, id: \.self) { tick in
                     Rectangle().fill(.token(.warning)).frame(width: 2, height: 8)
-                        .offset(x: geo.size.width * CGFloat(tick - 70) / 30)
+                        .offset(x: geo.size.width * CGFloat(tick) / 100)
                 }
             }
             .frame(height: 8)

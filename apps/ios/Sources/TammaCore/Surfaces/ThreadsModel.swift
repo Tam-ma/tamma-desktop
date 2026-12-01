@@ -1,10 +1,10 @@
 import Foundation
 import Observation
 
-/// The Autonomy Dial (70–100). Requests are never applied optimistically: the confirmed value
+/// The Autonomy Dial (0–100). Requests are never applied optimistically: the confirmed value
 /// changes only when the host's `policy.changed` arrives.
 public struct AutonomyDial: Sendable, Equatable {
-    public static let range = 70...100
+    public static let range = 0...100
     public private(set) var confirmed: Int
     public private(set) var requested: Int?
     /// Positions at which always-escalate floors stay in force (rendered as ticks).

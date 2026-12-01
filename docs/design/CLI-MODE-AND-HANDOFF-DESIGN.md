@@ -116,7 +116,7 @@ Rules:
 | `tamma desktop [--workflow <id>]` | Launches or focuses TammaDesktop and opens the selected workflow; without one, opens the Workflow Inbox. | Returns after Desktop acknowledges the route; workflow keeps running. |
 | `tamma desktop --attach <workflow-id>` | Explicit live Desktop attach/handoff. The daemon routes the workflow and transfers the input lease after Desktop acknowledges. | CLI may remain as a synchronized observer or detach according to `--detach`. |
 | `tamma inbox [--state <pill>] [--json]` | Lists pending decisions and workflow inbox items with state, age, issue, project, and unread count. Supports `open`, `accept`, `revise`, `reject`, and `escalate` subactions without bypassing policy. | Human table by default; stable JSON for scripts. |
-| `tamma dial <70-100> [--document-type <key>]` | Sets global autonomy or a per-document override. `tamma dial --show` displays effective values and provenance. | Daemon-validated integer; always-escalate floors remain effective at `100`. |
+| `tamma dial <0-100> [--document-type <key>]` | Sets global autonomy or a per-document override. `tamma dial --show` displays effective values and provenance. | Daemon-validated integer; always-escalate floors remain effective at `100`. |
 | `tamma accounts [list\|status\|switch\|reauth]` | Lists provider instances, active role bindings, health and session/weekly/monthly quota windows; requests an explicit switch or guided re-auth. | Never prints tokens or profile secrets. |
 | `tamma cost [--period <window>] [--json]` | Shows subscription/API spend, per-workflow and per-provider totals, reset windows, and configured caps. `budget` subactions update budgets through policy. | Distinguishes measured cost, estimate, and unavailable subscription pricing. |
 | `tamma pair [--show] [--revoke <device-id>]` | Creates the short-lived pairing payload for Mobile, displays QR plus four-character confirmation flow, lists approved devices, or revokes one. | Pairing token expires after five minutes and is single-use. |
@@ -167,7 +167,7 @@ Legacy commands are retained alongside new daemon commands. Commands with pendin
 | `/skip` | Skip the current issue during plan approval; outside that context it explains why it is unavailable. |
 | `/pause` | Pause the engine polling/workflow scheduling lease without discarding the current checkpoint. |
 | `/resume` | Resume from the persisted checkpoint and latest cursor. |
-| `/dial <70-100> [document-type]` | Update global or per-document autonomy and display any effective governance floor. |
+| `/dial <0-100> [document-type]` | Update global or per-document autonomy and display any effective governance floor. |
 | `/budget [show\|set <amount>] [scope]` | Display or update the selected budget/spend cap, subject to policy. |
 | `/provider [list\|use <instanceId>\|rotate]` | Inspect accounts/quota, select an eligible instance, or request ContextHandoff failover. |
 | `/desktop` | Launch/focus Desktop on this exact workflow and request live control transfer. |
@@ -242,7 +242,7 @@ TammaDesktop registers `tamma://` with macOS, Windows, and supported Linux deskt
 - `workflow`: catalog definition ID, validated against the installed ADL catalog;
 - `prompt`: bounded UTF-8 text, decoded once and displayed for confirmation;
 - `provider`: an existing `ProviderInstanceId`, never a credential;
-- `autonomy`: integer `70–100`, treated as a requested override subject to policy;
+- `autonomy`: integer `0–100`, treated as a requested override subject to policy;
 - `source`: optional analytics label such as `cli` or `terminal`.
 
 Unknown parameters are rejected or visibly ignored, not forwarded to tools. URLs have a conservative length cap; large prompts/attachments must be staged in the daemon blob store and referenced by an opaque ID. Deep links cannot specify shell commands, environment variables, keychain values, auto-approve flags, merge instructions, or remote JavaScript destinations. External deep-link launches require a confirmation view before any mutation; CLI-initiated same-user routes can focus an already confirmed workflow directly.
@@ -255,7 +255,7 @@ All supported non-interactive commands use this table. Commander parse errors ar
 |---:|---|---|
 | `0` | Requested operation succeeded, or a valid poll found no eligible issue. Dry-run plan printed, detach acknowledged, replay exported, or workflow intentionally skipped. | `status`, successful `process-issue`, no matching issues. |
 | `1` | Unexpected internal/runtime failure not covered by a more specific code. | Unhandled provider bridge crash outside workflow result mapping. |
-| `2` | Command-line usage or input validation error. | Unknown flag, invalid issue number, dial outside `70–100`. |
+| `2` | Command-line usage or input validation error. | Unknown flag, invalid issue number, dial outside `0–100`. |
 | `3` | Configuration is missing, malformed, or fails validation. | Invalid repo layer, unresolved provider chain. |
 | `4` | Authentication/authorization needs user action. | Expired GitHub token, guided re-auth incomplete. |
 | `5` | Daemon unavailable, bootstrap timed out, health check failed, or protocol is incompatible. | Socket cannot be created; upgrade required. |

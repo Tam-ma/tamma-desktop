@@ -116,7 +116,7 @@ pub fn parse_slash(line: &str) -> Result<Slash, String> {
     }
 }
 
-pub const HELP: &str = "/status  /dial <70-100>  /approve [id]  /reject <why>  /steer <text>  \
+pub const HELP: &str = "/status  /dial <0-100>  /approve [id]  /reject <why>  /steer <text>  \
                         /attach <wf>  /stop  /desktop  /inbox  /quit  · Tab: focus inbox · ↑↓ \
                         select · a approve · r reject · q / Ctrl-C detach (daemon keeps running)";
 
@@ -550,9 +550,12 @@ mod tests {
     #[test]
     fn slash_parsing() {
         assert_eq!(parse_slash("/status"), Ok(Slash::Status));
+        assert_eq!(parse_slash("/dial 0"), Ok(Slash::Dial(Some(0))));
+        assert_eq!(parse_slash("/dial 50"), Ok(Slash::Dial(Some(50))));
         assert_eq!(parse_slash("/dial 90"), Ok(Slash::Dial(Some(90))));
         assert_eq!(parse_slash("/dial"), Ok(Slash::Dial(None)));
-        assert!(parse_slash("/dial 50").is_err());
+        assert!(parse_slash("/dial -1").is_err());
+        assert!(parse_slash("/dial 101").is_err());
         assert!(parse_slash("/dial abc").is_err());
         assert_eq!(parse_slash("/approve"), Ok(Slash::Approve(None)));
         assert_eq!(

@@ -16,7 +16,7 @@ Tamma originally supported two operating modes inside one codebase (`TammaMode.S
 
 **Resolution — Clean Two-Product Split:**
 - **`Tamma` (`Tam-ma/tamma`)** becomes **pure multi-tenant SaaS** (Epic 47 extracts and removes all single-user mode branches, bypasses, personal-tenant bootstraps, and null billing/quota shims).
-- **`TammaDesktop`** becomes the dedicated **single-machine product** with **two local modes** (**CLI Mode** and **Desktop Mode**) plus a **Mobile Remote Companion (iOS & Android)**, delivering **every core Tamma capability locally** — DCB event sourcing, multi-provider & multi-account subscription configs, resident orchestrator agent, all Tamma workflows & typed work documents, autonomy dial (`70–100`), Task View decision inbox, and governance — wrapped in a T3 Code/Claude Code/Codex-grade native control-plane UX.
+- **`TammaDesktop`** becomes the dedicated **single-machine product** with **two local modes** (**CLI Mode** and **Desktop Mode**) plus a **Mobile Remote Companion (iOS & Android)**, delivering **every core Tamma capability locally** — DCB event sourcing, multi-provider & multi-account subscription configs, resident orchestrator agent, all Tamma workflows & typed work documents, autonomy dial (`0–100`), Task View decision inbox, and governance — wrapped in a T3 Code/Claude Code/Codex-grade native control-plane UX.
 
 ---
 
@@ -42,7 +42,7 @@ Every flagship Tamma platform capability runs natively on a single machine with 
 - **Direct Local Agent Runtime (No CI-Runner Dispatch):** Unlike Tamma SaaS — where agents execute out-of-process inside ephemeral GitHub Actions / cloud CI runners (`tamma-worker.yml`) — **TammaDesktop executes every agent role (Orchestrator, Researcher, Architect, Planner, Coder, Reviewer, Tester, Debugger, plus parallel fan-out subagents) directly on the user's machine** inside `tammad`-supervised Git worktrees and local PTY/ACP/CLI provider processes. This eliminates CI cold-start latency and CI-minute burn, leverages local personal AI subscriptions and local toolchains/caches/simulators, and enables <50ms live streaming and mid-run interactive steering. Remote CI (GitHub Actions / GitLab CI) is used solely for PR verification checks watched via `tamma-connectors`.
 - **Resident Orchestrator Agent (`orc`) with T3 Code Thread/Sub-Thread Tree:** Long-running local coordinator thread with native access to **all configured multi-account providers** (`orchestrator_capabilities`), spawning parallel isolated sub-threads (`delegate_task` / `thread_launch` / `fork` / `merge_back` / `steer` / `queue`) across Git worktrees with reactive wakeups, multi-provider review panels, and automatic quota-limit `ContextHandoff` failover.
 - **Complete Local Tamma Config, Agents, Templates & Workflows:** Four-layer config hierarchy (`Built-in → ~/.tamma/ → <repo>/.tamma/ → local/runtime`) bringing over **all** Tamma agent roles (`orchestrator`, `analyst`, `researcher`, `architect`, `planner`, `implementer`, `reviewer`, `tester`, `debugger`, `ux-designer`, custom), prompt & 17-document templates, declarative workflow definitions, repo conventions, progressive skills, MCP mounts, and an integrated **Config Studio** UI + `tamma config/agents/templates/workflows` CLI.
-- **Autonomy Dial (`70–100`) & Action Governance:** Continuous admin-editable dial (70 = supervised baseline, 100 = full auto within policy) with per-document-type overrides, always-escalate action classes (e.g., force-push, prod deploy, destructive delete, breaking changes), and the Task View decision inbox.
+- **Autonomy Dial (`0–100`) & Action Governance:** Continuous admin-editable dial (0 = every action asks, default 75 = balanced, 100 = full auto within policy) with per-document-type overrides, always-escalate action classes (e.g., force-push, prod deploy, destructive delete, breaking changes), and the Task View decision inbox.
 
 ### 3.2 Multi-Account Subscriptions & Provider Failover (T3 Code Pattern)
 - **Driver vs. Instance Separation:** Configure unlimited named accounts (`ProviderInstanceId`) per driver (`ProviderDriverKind`): Claude Code (`claudeAgent`), Codex (`codex`), Antigravity (`antigravity`), Kimi Code (`acpRegistry:kimi-code`), GLM Agent (`acpRegistry:glm-agent`), OpenCode (`opencode`), Cursor CLI (`cursor`), Gemini CLI, Pi, plus direct API / OpenRouter / local Ollama/LM Studio BYOK providers.
@@ -53,7 +53,7 @@ Every flagship Tamma platform capability runs natively on a single machine with 
 ### 3.3 Two Local Modes Sharing One Native Daemon (`tammad`)
 - **CLI Mode (Pure-Rust Native CLI & `ratatui` TUI):**
   - Pure-Rust `clap` + `ratatui` binary (`<15 ms` startup, `~10 MiB` RSS, zero Node.js runtime) preserving full CLI workflows (`tamma init`, `tamma start`, `tamma start -i`, `tamma start --mode service`, `tamma status`, `tamma process-issue`, `tamma upgrade`, config precedence, dry-run, TUI approvals & slash commands `/status /approve /reject /skip /pause /resume`).
-  - Adds daemon-backed commands: `tamma desktop [--workflow <id>]`, `tamma inbox`, `tamma dial <70-100>`, `tamma accounts`, `tamma cost`, `tamma pair`, `tamma replay <workflow-id>`.
+  - Adds daemon-backed commands: `tamma desktop [--workflow <id>]`, `tamma inbox`, `tamma dial <0-100>`, `tamma accounts`, `tamma cost`, `tamma pair`, `tamma replay <workflow-id>`.
   - Bidirectional live handoff: `/desktop` in TUI hands the active session to the Desktop window; "Open in terminal" in Desktop attaches the TUI to the exact same daemon session.
 - **Desktop Mode (Tauri 2 + Svelte 5 Native Cross-Platform App):**
   - Native macOS, Windows, and Linux installers built on **Tauri 2 + Svelte 5 (Runes)** (`bits-ui` v1+, `shadcn-svelte` v1+, `paneforge` v1+, `@tanstack/svelte-virtual`, `tauri-specta`) with signed auto-updates, system tray, native notifications, and OS keychain integration.
@@ -81,7 +81,7 @@ Reimagines Tamma's existing source-control & tracker foundation specifically for
 |---|---|---|---|---|---|
 | Multi-account subscriptions + universal usage/limits + auto-failover | Multi-account + partial-provider usage bars | Single vendor | Single vendor | Hook observer | **Multi-account + universal ALL-provider usage/limits (3-tier) + pooled bars + auto-failover w/ ContextHandoff** |
 | Autonomous issue→PR workflows & typed documents | Threads only | Single sessions | Automations | Observer/hooks | **Full 17 typed docs + universal DocumentLifecycle + ADL** |
-| Autonomy Dial (70–100) + Task View Decision Inbox | 4 permission modes | 5 modes | Sandbox rules | Permission queue | **Continuous 70–100 dial + Task View + Action Governance** |
+| Autonomy Dial (0–100) + Task View Decision Inbox | 4 permission modes | 5 modes | Sandbox rules | Permission queue | **Continuous 0–100 dial + Task View + Action Governance** |
 | Local DCB Event Sourcing & Time-Travel Replay | V2 event log | None | None | CQRS file store | **SQLite WAL DCB store + visual timeline scrubber** |
 | Native low-memory desktop shell | Electron (~400MB+) | Electron | Electron/Native | Tauri 2 (bridge) | **Tauri 2 + Rust `tammad` (≤40MB daemon / ≤180MB full tree idle)** |
 | Git worktrees, turn diffs, PTY terminal, live preview | Full | Full | Diff + worktree | Worktree + PTY | **Full (worktree, turn+doc diffs, PTY/ConPTY, preview, PR/CI)** |
@@ -116,7 +116,7 @@ Reimagines Tamma's existing source-control & tracker foundation specifically for
 
 ### Phase 2 — Subscriptions, Workflows & Desktop Alpha (v0.5)
 - **TammaDesktop Epic D3:** Multi-account `ProviderInstanceId` config, subscription CLI & ACP drivers, live quota window polling, automatic quota failover, `ContextHandoff`, local cost/budget monitor.
-- **TammaDesktop Epic D4:** 17 typed work documents, local `DocumentLifecycle`, ADL workflows, resident Orchestrator agent, Autonomy Dial (`70–100`), Task View, scheduled workflows.
+- **TammaDesktop Epic D4:** 17 typed work documents, local `DocumentLifecycle`, ADL workflows, resident Orchestrator agent, Autonomy Dial (`0–100`), Task View, scheduled workflows.
 - **TammaDesktop Epic D5:** Tauri 2 cross-platform desktop app, multi-project sidebar, Workflow Inbox, 4-mode Canvas, Diff/PR/CI/Terminal/Preview/Cost/Events inspector, Command Palette & themes.
 - **TammaDesktop Epic D6:** Design stories & UX polish (Welcome, Dial UX, Decision Cards, Quota Switcher, CLI↔Desktop handoff, Accessibility & 120Hz perf).
 - **TammaDesktop Epic D8:** Local source control, multi-forge PR/CI stacks (GitHub/GitLab/Gitea), and full-fidelity issue tracker connectors (Full Linear with Projects/Milestones/Parent-Child/Docs, GitHub Projects v2, Jira) with local SQLite cache & bidirectional document publishing.

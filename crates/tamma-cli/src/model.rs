@@ -36,7 +36,7 @@ pub const DECISION_EVENT: &str = "APPROVAL.RESPOND.COMPLETED";
 /// Effective dial when nothing was ever set (matches `tamma_workflows::governance::DIAL_DEFAULT`).
 pub const DEFAULT_DIAL: u8 = 75;
 /// Valid dial range.
-pub const DIAL_RANGE: std::ops::RangeInclusive<u8> = 70..=100;
+pub const DIAL_RANGE: std::ops::RangeInclusive<u8> = 0..=100;
 
 /// Projected tables keyed by name, rows keyed by aggregate id.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -851,7 +851,15 @@ mod tests {
         assert!(dial_from_event(&global, Some("prd")).is_none());
         assert_eq!(dial_from_event(&scoped, Some("prd")).unwrap().value, 70);
         assert!(dial_from_event(&scoped, None).is_none());
-        let out_of_range = event(7, POLICY_EVENT, json!({"policy": DIAL_POLICY, "value": 12}));
+        let zero = event(7, POLICY_EVENT, json!({"policy": DIAL_POLICY, "value": 0}));
+        assert_eq!(dial_from_event(&zero, None).unwrap().value, 0);
+        let out_of_range = event(
+            8,
+            POLICY_EVENT,
+            json!({"policy": DIAL_POLICY, "value": 101}),
+        );
         assert!(dial_from_event(&out_of_range, None).is_none());
+        let negative = event(9, POLICY_EVENT, json!({"policy": DIAL_POLICY, "value": -1}));
+        assert!(dial_from_event(&negative, None).is_none());
     }
 }

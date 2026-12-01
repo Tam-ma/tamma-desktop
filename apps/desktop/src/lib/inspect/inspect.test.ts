@@ -163,7 +163,8 @@ describe("D9-4 thread tree & config", () => {
 
   it("validates TOML with line numbers and reports provenance per layer", () => {
     expect(normalizeValidation(ops().handle({ op: "config_validate", content: DEMO_TOML })).valid).toBe(true);
-    const bad = normalizeValidation(ops().handle({ op: "config_validate", content: DEMO_TOML.replace("autonomy = 75", "autonomy = 12") }));
+    expect(normalizeValidation(ops().handle({ op: "config_validate", content: DEMO_TOML.replace("autonomy = 75", "autonomy = 0") })).valid).toBe(true);
+    const bad = normalizeValidation(ops().handle({ op: "config_validate", content: DEMO_TOML.replace("autonomy = 75", "autonomy = 101") }));
     expect(bad.valid).toBe(false);
     expect(diagnosticsByLine(bad.diagnostics).get(2)?.[0]?.message).toMatch(/autonomy/);
     const p = normalizeProvenance(ops().handle({ op: "config_provenance", path: "autonomy" }));

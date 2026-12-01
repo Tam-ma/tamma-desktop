@@ -32,7 +32,7 @@ fn version_and_help() {
 fn usage_errors_exit_2() {
     let home = Home::new();
     for args in [
-        &["dial", "69"][..],
+        &["dial", "-1"][..],
         &["dial", "101"],
         &["status", "--bogus"],
         &["replay"],
@@ -48,6 +48,9 @@ fn usage_errors_exit_2() {
             String::from_utf8_lossy(&out.stderr)
         );
     }
+    // `tamma dial 0` is valid CLI syntax (reaches daemon check -> exit 5, not usage error 2).
+    let out = tamma(home.path(), &["dial", "0"]);
+    assert_eq!(code(&out), 5, "{}", String::from_utf8_lossy(&out.stderr));
 }
 
 #[test]
