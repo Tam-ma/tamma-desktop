@@ -45,6 +45,16 @@ export interface PickerRow {
 
 export const DEFAULT_PICK_KEY = "default";
 
+/** The rows as the list shows them: "Default for this project" alone, then one group per account. */
+export interface PickerGroup {
+  key: string;
+  account: CatalogAccount | null;
+  /** Never empty: a group exists once its first row is seen. */
+  rows: [PickerRow, ...PickerRow[]];
+  /** Index of the group's first row in the flat list (what `aria-activedescendant` points at). */
+  offset: number;
+}
+
 /** Options a model supports, from the discovered account metadata. */
 export function normalizeOptions(raw: unknown): ModelOption[] {
   return arr(raw).flatMap((o): ModelOption[] => {
@@ -135,4 +145,21 @@ export function searchRows(rows: PickerRow[], query: string): PickerRow[] {
   };
   const head = rows.filter((r) => r.account === null);
   return [...head, ...rows.filter((r) => r.account !== null).map((r) => ({ r, s: score(r) })).filter((x) => x.s >= 0).sort((a, b) => b.s - a.s).map((x) => x.r)];
+}
+
+/** Groups rows by account in first-appearance order; flattening the groups gives `rows` back. */
+export function groupedRows(rows: PickerRow[]): PickerGroup[] {
+  const groups: PickerGroup[] = [];
+  const byKey = new Map<string, PickerGroup>();
+  rows.forEach((row, index) => {
+    const key = row.account?.instance_id ?? DEFAULT_PICK_KEY;
+    const group = byKey.get(key);
+    if (group) group.rows.push(row);
+    else {
+      const created: PickerGroup = { key, account: row.account, rows: [row], offset: index };
+      byKey.set(key, created);
+      groups.push(created);
+    }
+  });
+  return groups;
 }

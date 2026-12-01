@@ -235,7 +235,7 @@
       ></textarea>
       <div class="flex items-center gap-1 ps-2 pe-2 pb-2 text-2xs text-muted">
         <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands}><Icon name="slash" size={15} /></button>
-        <ComposerModelPicker {projectId} defaultLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
+        <ComposerModelPicker {projectId} fallbackLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
         {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel}><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}

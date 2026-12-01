@@ -13,17 +13,23 @@
   import { DropdownMenu, Popover } from "bits-ui";
   import { tick } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { findModel, pickerRows, searchRows, type CatalogAccount, type ModelOption, type PickerRow } from "../../chat/model-picker";
+  import { findModel, groupedRows, pickerRows, searchRows, type ModelOption, type PickerRow } from "../../chat/model-picker";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  let { projectId, defaultLabel, disabled = false }: { projectId: string | null; defaultLabel: string; disabled?: boolean } = $props();
+  let {
+    projectId,
+    fallbackLabel,
+    disabled = false,
+  }: { projectId: string | null; fallbackLabel: string; disabled?: boolean } = $props();
 
   let open = $state(false);
   let query = $state("");
   let highlighted = $state(0);
   let search = $state<HTMLInputElement | null>(null);
+  /** The rendered option rows, by key, so the highlighted one can be scrolled into view. */
+  let optionEls = $state<Record<string, HTMLElement>>({});
   const listId = `model-list-${Math.random().toString(36).slice(2, 8)}`;
 
   const catalog = $derived(daemon.modelCatalog);
@@ -32,24 +38,34 @@
     const saved = ui.chatPickFor(projectId);
     return saved && findModel(catalog, saved.instance_id, saved.model) ? saved : null;
   });
+  // The project default is what the routing order resolves to; the fallback label stands in only
+  // until that is known, and the trigger and the options menu always agree on it.
+  const defaultSelection = $derived.by(() => {
+    const resolved = daemon.chatModel;
+    return resolved ? findModel(catalog, resolved.instance_id, resolved.model) : null;
+  });
   const rows = $derived(pickerRows(catalog));
   const shown = $derived(searchRows(rows, query));
-  const current = $derived.by(() => {
-    if (pick) return findModel(catalog, pick.instance_id, pick.model);
-    const fallback = daemon.chatModel;
-    return fallback ? findModel(catalog, fallback.instance_id, fallback.model) : null;
-  });
+  const groups = $derived(groupedRows(shown));
+  const defaultLabel = $derived(
+    defaultSelection
+      ? `${defaultSelection.account.label} · ${defaultSelection.model.label || i18n.t("chat.model.accountDefault")}`
+      : fallbackLabel,
+  );
+  const current = $derived(pick ? findModel(catalog, pick.instance_id, pick.model) : defaultSelection);
   const options = $derived<ModelOption[]>(current?.model.options ?? []);
-  const triggerLabel = $derived(pick ? `${current?.account.label ?? ""} · ${current?.model.label || i18n.t("chat.model.accountDefault")}` : defaultLabel);
+  const currentLabel = $derived(current?.model.label || i18n.t("chat.model.accountDefault"));
+  const triggerLabel = $derived(pick && current ? `${current.account.label} · ${currentLabel}` : defaultLabel);
+  const effortValue = $derived(pick?.options?.reasoning_effort ?? "");
+  const fastValue = $derived(pick?.options?.fast_mode === true ? "on" : pick?.options?.fast_mode === false ? "off" : "");
   const summary = $derived.by(() => {
-    if (!pick?.options) return "";
     const parts: string[] = [];
     const effort = options.find((o) => o.id === "reasoning_effort");
     if (effort && effort.type === "select") {
-      const chosen = effort.choices.find((c) => c.id === pick.options?.reasoning_effort);
+      const chosen = effort.choices.find((c) => c.id === effortValue);
       if (chosen) parts.push(chosen.label);
     }
-    if (pick.options.fast_mode) parts.push(i18n.t("chat.model.fast_mode"));
+    if (fastValue === "on") parts.push(i18n.t("chat.model.fast_mode"));
     return parts.join(" · ");
   });
 
@@ -61,6 +77,12 @@
     void tick().then(() => search?.focus());
     // Refresh the discovered accounts behind the list (a sign-in or a refresh may have changed them).
     void daemon.loadChatProvider().catch(() => {});
+  });
+
+  // The keyboard moves the highlight, not the focus: keep the highlighted row in the viewport.
+  $effect(() => {
+    const row = shown[highlighted];
+    if (row) optionEls[row.key]?.scrollIntoView({ block: "nearest" });
   });
 
   function choose(row: PickerRow | undefined): void {
@@ -92,16 +114,17 @@
     }
   }
 
+  /** `undefined` leaves the option to the tool's own default; Off is an explicit `false`. */
   function setOption(id: ModelOption["id"], value: string | boolean | undefined): void {
     // An option chosen while the project default is shown applies to that model for this conversation.
     const base = pick ?? (current ? { instance_id: current.account.instance_id, model: current.model.id } : null);
     if (!projectId || !base) return;
     const next = { ...(pick?.options ?? {}) };
     if (id === "reasoning_effort") {
-      if (value === undefined) delete next.reasoning_effort;
+      if (value === undefined || value === "") delete next.reasoning_effort;
       else next.reasoning_effort = String(value);
-    } else if (value === undefined || value === false) delete next.fast_mode;
-    else next.fast_mode = true;
+    } else if (value === undefined || value === "") delete next.fast_mode;
+    else next.fast_mode = value === true || value === "on";
     ui.setChatPick(projectId, { instance_id: base.instance_id, model: base.model, ...(Object.keys(next).length ? { options: next } : {}) });
   }
 </script>
@@ -109,7 +132,7 @@
 <Popover.Root bind:open>
   <Popover.Trigger
     type="button"
-    class="flex h-7 max-w-56 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-60"
+    class="flex h-7 max-w-64 min-w-0 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-60"
     aria-label="{i18n.t('chat.model.pick')}: {triggerLabel}"
     title={i18n.t("chat.model.pick")}
     data-testid="composer-provider"
@@ -141,14 +164,17 @@
         <p class="px-2.5 py-3 text-muted" data-testid="model-picker-empty">{i18n.t("chat.model.noMatch")}</p>
       {/if}
       <div role="listbox" id={listId} aria-label={i18n.t("chat.model.groups")} class="max-h-72 overflow-y-auto">
-        {#each shown as row, i (row.key)}
-          {#if row.account === null}
+        {#each groups as group (group.key)}
+          {#if group.account === null}
+            {@const row = group.rows[0]}
+            {@const i = group.offset}
             <button
               type="button"
               id="{listId}-{i}"
               role="option"
               aria-selected={!pick}
               tabindex="-1"
+              bind:this={optionEls[row.key]}
               class="flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-start {i === highlighted ? 'bg-active' : 'hover:bg-hover'}"
               data-testid="model-picker-default"
               onclick={() => choose(row)}
@@ -156,34 +182,37 @@
               <Icon name="route" size={13} class="shrink-0 text-faint" />
               <span class="flex min-w-0 flex-1 flex-col">
                 <span class="truncate">{i18n.t("chat.model.default")}</span>
-                <span class="truncate text-2xs text-faint" data-testid="model-picker-default-detail">{daemon.chatProvider || i18n.t("chat.model.followsSettings")}</span>
+                <span class="truncate text-2xs text-faint" data-testid="model-picker-default-detail">{defaultSelection ? defaultLabel : i18n.t("chat.model.followsSettings")}</span>
               </span>
               {#if !pick}<Icon name="check" size={12} class="shrink-0" />{/if}
             </button>
-          {:else if row.model}
-            <div role="group" aria-label={row.account.label}>
-              {#if i === 0 || shown[i - 1]?.account?.instance_id !== row.account.instance_id}
-                <div class="px-2.5 pt-1.5 pb-1 text-2xs font-semibold text-faint">{row.account.label}</div>
-              {/if}
-              <button
-                type="button"
-                id="{listId}-{i}"
-                role="option"
-                aria-selected={pick?.instance_id === row.account.instance_id && pick.model === row.model.id}
-                aria-disabled={row.disabled}
-                tabindex="-1"
-                class="flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-start disabled:cursor-not-allowed {i === highlighted ? 'bg-active' : 'hover:bg-hover'} {row.disabled ? 'text-faint' : ''}"
-                data-testid="model-picker-model"
-                disabled={row.disabled}
-                onclick={() => choose(row)}
-              >
-                <span class="flex min-w-0 flex-1 flex-col">
-                  <span class="truncate">{row.model.label || i18n.t("chat.model.accountDefault")}</span>
-                  <span class="truncate text-2xs text-faint">{row.account.label}</span>
-                </span>
-                {#if row.disabled}<span class="text-2xs text-faint">{i18n.t("chat.model.unavailable")}</span>{/if}
-                {#if pick?.instance_id === row.account.instance_id && pick.model === row.model.id}<Icon name="check" size={12} class="shrink-0" />{/if}
-              </button>
+          {:else}
+            <div role="group" aria-label={group.account.label} data-testid="model-picker-group">
+              <div class="px-2.5 pt-1.5 pb-1 text-2xs font-semibold text-faint">{group.account.label}</div>
+              {#each group.rows as row, j (row.key)}
+                {@const i = group.offset + j}
+                {@const selected = pick?.instance_id === group.account?.instance_id && pick.model === row.model?.id}
+                <button
+                  type="button"
+                  id="{listId}-{i}"
+                  role="option"
+                  aria-selected={selected}
+                  aria-disabled={row.disabled}
+                  tabindex="-1"
+                  bind:this={optionEls[row.key]}
+                  class="flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-start disabled:cursor-not-allowed {i === highlighted ? 'bg-active' : 'hover:bg-hover'} {row.disabled ? 'text-faint' : ''}"
+                  data-testid="model-picker-model"
+                  disabled={row.disabled}
+                  onclick={() => choose(row)}
+                >
+                  <span class="flex min-w-0 flex-1 flex-col">
+                    <span class="truncate">{row.model?.label || i18n.t("chat.model.accountDefault")}</span>
+                    <span class="truncate text-2xs text-faint">{group.account.label}</span>
+                  </span>
+                  {#if row.disabled}<span class="text-2xs text-faint">{i18n.t("chat.model.unavailable")}</span>{/if}
+                  {#if selected}<Icon name="check" size={12} class="shrink-0" />{/if}
+                </button>
+              {/each}
             </div>
           {/if}
         {/each}
@@ -201,7 +230,7 @@
       type="button"
       class="flex h-7 shrink-0 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg disabled:cursor-not-allowed disabled:opacity-60"
       aria-label="{i18n.t('chat.model.options')}: {summary || i18n.t('chat.model.defaultChoice')}"
-      title={i18n.t("chat.model.optionsFor", { model: current?.model.label || i18n.t("chat.model.accountDefault") })}
+      title={i18n.t("chat.model.optionsFor", { model: currentLabel })}
       data-testid="model-options"
       disabled={disabled}
     >
@@ -211,28 +240,48 @@
       <DropdownMenu.Content class="z-50 min-w-56 pop-surface p-1 text-xs" align="start" side="top" sideOffset={8} data-testid="model-options-menu">
         {#each options as option, index (option.id)}
           {#if index > 0}<DropdownMenu.Separator class="my-1 h-px bg-line" />{/if}
-          <div class="px-2 pt-1.5 pb-1 text-2xs font-semibold text-faint">{option.label}</div>
-          {#if option.type === "select"}
-            <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => setOption(option.id, undefined)} data-testid="model-option-{option.id}-default">
-              <span class="flex-1">{i18n.t("chat.model.defaultChoice")}</span>
-              {#if !pick?.options?.reasoning_effort}<Icon name="check" size={12} />{/if}
-            </DropdownMenu.Item>
-            {#each option.choices as choice (choice.id)}
-              <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => setOption(option.id, choice.id)} data-testid="model-option-{option.id}-{choice.id}">
-                <span class="flex-1">{choice.label}{#if choice.is_default}<span class="ms-1.5 text-2xs text-faint">{i18n.t("chat.model.defaultChoice")}</span>{/if}</span>
-                {#if pick?.options?.reasoning_effort === choice.id}<Icon name="check" size={12} />{/if}
-              </DropdownMenu.Item>
-            {/each}
-          {:else}
-            <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => setOption(option.id, true)} data-testid="model-option-{option.id}-on">
-              <span class="flex-1">{i18n.t("chat.model.on")}</span>
-              {#if pick?.options?.fast_mode}<Icon name="check" size={12} />{/if}
-            </DropdownMenu.Item>
-            <DropdownMenu.Item class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" onSelect={() => setOption(option.id, false)} data-testid="model-option-{option.id}-off">
-              <span class="flex-1">{i18n.t("chat.model.off")}</span>
-              {#if !pick?.options?.fast_mode}<Icon name="check" size={12} />{/if}
-            </DropdownMenu.Item>
-          {/if}
+          <DropdownMenu.Group>
+            <DropdownMenu.GroupHeading class="px-2 pt-1.5 pb-1 text-2xs font-semibold text-faint">{option.label}</DropdownMenu.GroupHeading>
+            {#if option.type === "select"}
+              <DropdownMenu.RadioGroup value={effortValue} onValueChange={(v) => setOption(option.id, v || undefined)}>
+                <DropdownMenu.RadioItem value="" closeOnSelect={false} class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" data-testid="model-option-{option.id}-default">
+                  {#snippet children({ checked })}
+                    <span class="flex-1">{i18n.t("chat.model.defaultChoice")}</span>
+                    {#if checked}<Icon name="check" size={12} />{/if}
+                  {/snippet}
+                </DropdownMenu.RadioItem>
+                {#each option.choices as choice (choice.id)}
+                  <DropdownMenu.RadioItem value={choice.id} closeOnSelect={false} class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" data-testid="model-option-{option.id}-{choice.id}">
+                    {#snippet children({ checked })}
+                      <span class="flex-1">{choice.label}{#if choice.is_default}<span class="ms-1.5 text-2xs text-faint">{i18n.t("chat.model.defaultChoice")}</span>{/if}</span>
+                      {#if checked}<Icon name="check" size={12} />{/if}
+                    {/snippet}
+                  </DropdownMenu.RadioItem>
+                {/each}
+              </DropdownMenu.RadioGroup>
+            {:else}
+              <DropdownMenu.RadioGroup value={fastValue} onValueChange={(v) => setOption(option.id, v === "on" ? true : v === "off" ? false : undefined)}>
+                <DropdownMenu.RadioItem value="" closeOnSelect={false} class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" data-testid="model-option-{option.id}-default">
+                  {#snippet children({ checked })}
+                    <span class="flex-1">{i18n.t("chat.model.defaultChoice")}</span>
+                    {#if checked}<Icon name="check" size={12} />{/if}
+                  {/snippet}
+                </DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="on" closeOnSelect={false} class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" data-testid="model-option-{option.id}-on">
+                  {#snippet children({ checked })}
+                    <span class="flex-1">{i18n.t("chat.model.on")}</span>
+                    {#if checked}<Icon name="check" size={12} />{/if}
+                  {/snippet}
+                </DropdownMenu.RadioItem>
+                <DropdownMenu.RadioItem value="off" closeOnSelect={false} class="flex cursor-default items-center gap-2 rounded px-2 py-1.5 data-highlighted:bg-active" data-testid="model-option-{option.id}-off">
+                  {#snippet children({ checked })}
+                    <span class="flex-1">{i18n.t("chat.model.off")}</span>
+                    {#if checked}<Icon name="check" size={12} />{/if}
+                  {/snippet}
+                </DropdownMenu.RadioItem>
+              </DropdownMenu.RadioGroup>
+            {/if}
+          </DropdownMenu.Group>
         {/each}
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
