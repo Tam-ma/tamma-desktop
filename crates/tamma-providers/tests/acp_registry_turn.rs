@@ -21,7 +21,7 @@ fn fixture() -> (tempfile::TempDir, Arc<ProviderHub>) {
             .map(|k| (k.into(), tmp.path().join(k).display().to_string())),
     );
     cfg.ambient = AmbientEnv::Fixed(env);
-    let hub = ProviderHub::open(cfg, Arc::new(|_| {})).unwrap();
+    let hub = Arc::new(ProviderHub::open(cfg, Arc::new(|_| {})).unwrap());
     let driver = "acpRegistry:kimi-code";
     let detected = hub
         .detect(serde_json::from_value(json!({"driver":driver})).unwrap())
@@ -36,7 +36,7 @@ fn fixture() -> (tempfile::TempDir, Arc<ProviderHub>) {
         .unwrap(),
     )
     .unwrap();
-    (tmp, Arc::new(hub))
+    (tmp, hub)
 }
 
 #[test]
@@ -224,4 +224,29 @@ fn quota_probe_marks_acp_agent_without_quota_method_unsupported() {
     let snap = hub.quota_snapshot(Some("kimi-work")).unwrap();
     assert_eq!(snap["accounts"][0]["probe_supported"], false);
     assert_eq!(snap["accounts"][0]["unavailable"]["reason"], "unsupported");
+}
+
+#[test]
+fn acp_model_discovery_uses_local_bundled_recipe_and_preserves_account_default() {
+    let (_tmp, hub) = fixture();
+    hub.models_refresh("kimi-work").unwrap();
+    let list = hub.list(false);
+    let account = &list["accounts"][0];
+    assert!(account["discovered_at_ms"].as_i64().is_some());
+    assert_eq!(account["catalog_builtin"], true);
+    assert_eq!(
+        account["discovery_error"],
+        "the tool does not provide a model list"
+    );
+    let updated = hub
+        .update(
+            serde_json::from_value(json!({
+                "instance_id": "kimi-work",
+                "default_model": "kimi-k2",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(updated["default_model"], "kimi-k2");
+    assert_eq!(updated["custom_models"], json!(["kimi", "kimi-k2"]));
 }

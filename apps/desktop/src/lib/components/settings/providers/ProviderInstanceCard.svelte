@@ -362,7 +362,7 @@
       {#if instance.enabled && instance.discoveredAtMs === undefined && !daemonOffline}
         <p role="status" class="text-xs text-muted">{i18n.t("accountModel.finding")}</p>
       {/if}
-      {#if instance.discoveryError}<p class="text-xs text-warn">{i18n.t("accountModel.failed", {tool: meta?.shortLabel ?? instance.driver, reason: instance.discoveryError})}</p>{/if}
+      {#if instance.discoveryError}<p class="text-xs text-warn">{i18n.t("accountModel.failed", {tool: meta?.shortLabel ?? instance.displayName, reason: instance.discoveryError})}</p>{/if}
       {#if instance.catalogBuiltin !== undefined && instance.models.some(m => !customModels.includes(m))}
         <p class="text-xs text-muted">{i18n.t(instance.catalogBuiltin ? "accountModel.builtin" : "accountModel.account")}</p>
       {/if}
