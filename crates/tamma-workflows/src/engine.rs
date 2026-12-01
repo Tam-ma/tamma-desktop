@@ -1881,7 +1881,7 @@ impl Workflows {
         let now = self.now();
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
             let assessment = self.completion(wf)?;
-            return self.tx(|tx| {
+            let status = self.tx(|tx| {
                 let cur = load_workflow(tx, &wf.workflow_id)?;
                 if cur.status != "running" || cur.generation != wf.generation {
                     return Ok(Some(cur.status));
@@ -1912,7 +1912,19 @@ impl Workflows {
                 )?;
                 self.finish_occurrence(tx, wf, "completed", &now)?;
                 Ok(Some("completed".into()))
-            });
+            })?;
+            if status.as_deref() == Some("completed") {
+                // An issue Tamma took on acts on the verdict just committed. The intake tick
+                // applies it later if this is cut off.
+                match self.intake_completion_checked(&wf.workflow_id) {
+                    Ok(_) => {}
+                    Err(e) if e.code == tamma_core::ErrorCode::NotFound => {}
+                    Err(e) => {
+                        tracing::warn!(error = %e, "issue completion check was not applied yet")
+                    }
+                }
+            }
+            return Ok(status);
         };
         if wf.dry_run {
             let planned: Vec<Value> = self.read(|c| {

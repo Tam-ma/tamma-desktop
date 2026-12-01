@@ -317,12 +317,13 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
         .unwrap()
         .execute(
-            "UPDATE workflows SET status = 'completed' WHERE workflow_id = ?1",
+            "UPDATE workflows SET status = 'completed',
+                outputs = json_set(outputs, '$.completion_check', json('{\"verdict\":\"all_done\"}'))
+             WHERE workflow_id = ?1",
             [&run],
         )
         .unwrap();
     wf.intake_tick().unwrap();
-    wf.intake_completion_checked(&run, true).unwrap();
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))

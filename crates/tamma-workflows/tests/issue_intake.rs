@@ -167,6 +167,23 @@ fn run_wakes(f: &Fx, woken: &Arc<Mutex<Vec<String>>>) {
     }
 }
 
+/// Records a completion verdict on a run, as the completion check does when the run completes.
+fn record_check(f: &Fx, workflow_id: &str, verdict: &str) {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE workflows SET outputs = json_set(outputs, '$.completion_check', json(?2))
+         WHERE workflow_id = ?1",
+        rusqlite::params![workflow_id, json!({"verdict": verdict}).to_string()],
+    )
+    .unwrap();
+}
+
+fn check(f: &Fx, workflow_id: &str, verdict: &str) -> tamma_workflows::Result<Value> {
+    record_check(f, workflow_id, verdict);
+    f.wf.intake_completion_checked(workflow_id)
+}
+
 fn set_run_status(f: &Fx, workflow_id: &str, status: &str) {
     let conn =
         rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
@@ -286,10 +303,14 @@ fn work_on_an_issue_from_chat_end_to_end() {
     assert_eq!(f.issues.issue("acme/app#12").unwrap().state, "open");
     f.wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    let checked = f.wf.intake_completion_checked(&wf_id, true).unwrap();
-    assert_eq!(checked["closed"], true);
-    assert_eq!(checked["state"], "closed");
+    // The run's completion check lands with "all_done"; the ticker applies it once.
+    record_check(&f, &wf_id, "all_done");
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["checked"][0]["closed"], true, "{tick}");
+    assert_eq!(tick["checked"][0]["state"], "closed");
     assert_eq!(f.issues.issue("acme/app#12").unwrap().state, "closed");
+    let again = f.wf.intake_tick().unwrap();
+    assert_eq!(again["checked"], json!([]));
 }
 
 #[test]
@@ -403,7 +424,7 @@ fn an_issue_is_never_closed_without_done() {
     f.wf.intake_tick().unwrap();
     assert!(close(&agent()).is_err());
     // The completion check says "not done": still open, with a note.
-    f.wf.intake_completion_checked(&wf_id, false).unwrap();
+    check(&f, &wf_id, "not_finished").unwrap();
     assert!(close(&tamma()).is_err());
     assert_eq!(f.issues.issue("acme/app#8").unwrap().state, "open");
     assert!(comments(&f).iter().any(|c| c.contains("stays open")));
@@ -422,7 +443,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
     set_run_status(&f, &wf_id, "completed");
     f.wf.intake_tick().unwrap();
-    let checked = f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    let checked = check(&f, &wf_id, "all_done").unwrap();
     assert_eq!(
         checked["closed"], false,
         "closing needs the person's OK at 90"
@@ -448,7 +469,7 @@ fn a_new_intake_clears_an_earlier_done() {
     let old = first["workflow_id"].as_str().unwrap().to_owned();
     set_run_status(&f, &old, "completed");
     f.wf.intake_tick().unwrap();
-    f.wf.intake_completion_checked(&old, true).unwrap();
+    check(&f, &old, "all_done").unwrap();
 
     // Asked again (under its full name): a new attempt starts and the earlier "done" is gone.
     let again = work(&f, &person(), "acme/app#11");
@@ -459,7 +480,7 @@ fn a_new_intake_clears_an_earlier_done() {
         .unwrap();
     assert!(close_by(&f, &tamma(), "#11").is_err());
     // The earlier run's check no longer speaks for the issue.
-    assert!(f.wf.intake_completion_checked(&old, true).is_err());
+    assert!(check(&f, &old, "all_done").is_err());
     assert_eq!(f.issues.issue("acme/app#11").unwrap().state, "open");
 }
 
@@ -676,15 +697,15 @@ fn the_completion_check_applies_once_and_only_to_a_finished_current_run() {
     f.issues.add(clear_issue("acme/app#41", &[]));
     let r = work(&f, &tamma(), "#41");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    // Still running: there is nothing to check yet.
-    assert!(f.wf.intake_completion_checked(&wf_id, true).is_err());
+    // Still running: a verdict is not applied before the run finishes.
+    assert!(check(&f, &wf_id, "all_done").is_err());
+    f.wf.intake_tick().unwrap();
     assert_eq!(f.issues.issue("acme/app#41").unwrap().state, "open");
     set_run_status(&f, &wf_id, "completed");
-    f.wf.intake_tick().unwrap();
-    let checked = f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    let checked = check(&f, &wf_id, "all_done").unwrap();
     assert_eq!(checked["closed"], true);
     // A replayed check cannot close it again (say after someone reopened it).
-    assert!(f.wf.intake_completion_checked(&wf_id, true).is_err());
+    assert!(check(&f, &wf_id, "all_done").is_err());
     assert_eq!(intake_state(&f, "#41"), "closed");
 
     // A run that stopped is never checked.
@@ -693,7 +714,7 @@ fn the_completion_check_applies_once_and_only_to_a_finished_current_run() {
     let stopped = r["workflow_id"].as_str().unwrap().to_owned();
     set_run_status(&f, &stopped, "failed");
     f.wf.intake_tick().unwrap();
-    assert!(f.wf.intake_completion_checked(&stopped, true).is_err());
+    assert!(check(&f, &stopped, "all_done").is_err());
     assert_eq!(f.issues.issue("acme/app#42").unwrap().state, "open");
 }
 
@@ -784,7 +805,7 @@ fn done_permits_one_close_even_when_a_close_fails_or_is_cut_off() {
 
     // The tracker refuses the close: the permit comes back, the issue stays open.
     *flaky.fail.lock().unwrap() = Some(false);
-    let checked = f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    let checked = check(&f, &wf_id, "all_done").unwrap();
     assert_eq!(checked["closed"], false);
     assert!(chat(&f).iter().any(|t| t.contains("could not post")));
     assert_eq!(intake_state(&f, "#44"), "done");
@@ -842,4 +863,166 @@ fn every_pause_is_posted_on_the_issue() {
         .filter(|c| c.contains("waiting for your decision"))
         .count();
     assert_eq!(pauses, 2);
+}
+
+/// Merges the run's branch into the project's `main` (local only, no remote).
+#[derive(Debug)]
+struct LocalMerge;
+
+impl tamma_workflows::ports::Forge for LocalMerge {
+    fn skip(
+        &self,
+        req: &tamma_workflows::ports::EffectRequest,
+    ) -> Result<Option<Value>, tamma_workflows::ports::PortError> {
+        Ok(matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.create"
+        )
+        .then(|| json!({"mode": "local", "skipped": req.action_key})))
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(
+        &self,
+        req: &tamma_workflows::ports::EffectRequest,
+    ) -> Result<Value, tamma_workflows::ports::PortError> {
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        common::git(repo, &["merge", "--ff-only", head]);
+        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
+    }
+}
+
+/// Tamma's completion check: every asked-for item is done, or one is still missing.
+#[derive(Debug)]
+struct CompletionReview {
+    missing: Option<&'static str>,
+}
+
+impl tamma_workflows::ports::ChatModel for CompletionReview {
+    fn reply(
+        &self,
+        req: &tamma_workflows::ports::ChatRequest,
+    ) -> Result<tamma_workflows::ports::ChatReply, tamma_workflows::ports::PortError> {
+        let (_, raw) = req
+            .prompt
+            .split_once("Evidence:\n")
+            .ok_or_else(|| tamma_workflows::ports::PortError::fatal("not a completion check"))?;
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        let mut groups: Vec<Vec<Value>> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|_| vec![json!({"text": "Saving an empty file works", "done": true})])
+            .collect();
+        if groups.is_empty() {
+            groups.push(vec![json!({"text": "Request", "done": true})]);
+        }
+        if let Some(missing) = self.missing {
+            groups[0].push(json!({"text": missing, "done": false}));
+        }
+        let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
+        Ok(tamma_workflows::ports::ChatReply {
+            text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
+                .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 32,
+        })
+    }
+}
+
+/// A project whose runs really implement, test and merge, then face the completion check.
+fn real_run_fx(missing: Option<&'static str>) -> Fx {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMerge);
+    cfg.ports.chat = Arc::new(CompletionReview { missing });
+    let events = h.events.clone();
+    let wf = Workflows::open(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    let folder = repo.clone();
+    wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({
+            "test_command": ["cargo", "test"],
+            "confirmed_commands": [["cargo", "test"]],
+        }))
+    }));
+    let issues = RecordingIssues::new();
+    wf.set_issue_tracker(issues.clone());
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        tamma_workflows::ports::ImplementPhase::Green,
+        &[("src/lib.rs", "pub fn save() {}\n")],
+    );
+    // The new test fails first, then passes, then passes again after the merge.
+    h.runner.outcomes(&[false, true, true]);
+    Fx {
+        h,
+        wf,
+        issues,
+        _repo: repo,
+    }
+}
+
+#[test]
+fn an_issue_closes_when_its_finished_run_passes_the_completion_check() {
+    let f = real_run_fx(None);
+    f.issues.add(clear_issue("acme/app#60", &[]));
+    let r = work(&f, &tamma(), "#60");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+
+    // The run's own completion check decided "all done", and the issue closed with it.
+    let checked = f.h.events_of(tamma_workflows::completion::EVENT);
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0]["verdict"], "all_done");
+    assert_eq!(f.issues.issue("acme/app#60").unwrap().state, "closed");
+    assert_eq!(intake_state(&f, "#60"), "closed");
+    assert!(comments(&f)
+        .iter()
+        .any(|c| c.contains("confirmed the work on #60 is done")));
+    // A later tick finds nothing left to apply, so the issue is closed once.
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["checked"], json!([]));
+    let closes = f
+        .issues
+        .updates()
+        .iter()
+        .filter(|u| u.change.state == Some(tamma_workflows::issues::IssueState::Closed))
+        .count();
+    assert_eq!(closes, 1);
+}
+
+#[test]
+fn an_issue_stays_open_when_the_completion_check_finds_work_left() {
+    let f = real_run_fx(Some("Show a message when saving fails"));
+    f.issues.add(clear_issue("acme/app#61", &[]));
+    let r = work(&f, &tamma(), "#61");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+
+    let checked = f.h.events_of(tamma_workflows::completion::EVENT);
+    assert_eq!(checked.len(), 1);
+    assert_eq!(checked[0]["verdict"], "not_finished");
+    assert_eq!(f.issues.issue("acme/app#61").unwrap().state, "open");
+    assert_eq!(intake_state(&f, "#61"), "not_done");
+    assert!(comments(&f)
+        .iter()
+        .any(|c| c.contains("found work still to do on #61")));
+    // No later tick or replay can close it on that verdict.
+    f.wf.intake_tick().unwrap();
+    assert!(f.wf.intake_completion_checked(&wf_id).is_err());
+    assert_eq!(f.issues.issue("acme/app#61").unwrap().state, "open");
 }

@@ -19,9 +19,10 @@
 //!    the verdict is a forecast, not a bypass.
 //! 5. **Progress** — [`Workflows::intake_tick`] posts a short update to the chat and the issue
 //!    when the run waits for the person, finishes or stops.
-//! 6. **Close** only when the completion check says the work is done:
-//!    [`Workflows::intake_completion_checked`] is the hook for that check. Until it reports
-//!    `done`, neither Tamma nor an agent can close the issue (see `guard_issue_update`).
+//! 6. **Close** only when the completion check says the work is done: the run's
+//!    `WORKFLOW.COMPLETION.CHECKED` verdict, applied by [`Workflows::intake_completion_checked`]
+//!    from the ticker. Only `all_done` permits one close, taken atomically when the close is
+//!    sent; until then neither Tamma nor an agent can close the issue (a person still can).
 //!
 //! Events carry metadata only (verdict kind, counts, ids); issue text stays in the tracker,
 //! the chat transcript and the run's own brief.
@@ -924,8 +925,53 @@ impl Workflows {
             }
             updated.push(json!({"intake_id": row.intake_id, "status": status, "state": state}));
         }
+        let checked = self.intake_apply_completion_checks()?;
         let settled = self.intake_settle_stale_closes()?;
-        Ok(json!({"updated": updated, "settled": settled}))
+        Ok(json!({"updated": updated, "checked": checked, "settled": settled}))
+    }
+
+    /// Completed runs whose completion check is recorded: apply each verdict once. A run that
+    /// was "not finished" and goes on again is followed again.
+    fn intake_apply_completion_checks(&self) -> Result<Vec<Value>> {
+        let (ready, resumed): (Vec<String>, Vec<(String, String)>) = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT i.workflow_id FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
+                 WHERE i.state IN ('running', 'awaiting_check') AND w.status = 'completed'
+                   AND json_extract(w.outputs, '$.completion_check.verdict') IS NOT NULL",
+            )?;
+            let ready = stmt
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut stmt = c.prepare(
+                "SELECT i.intake_id, w.status FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
+                 WHERE i.state = 'not_done' AND w.status IN ('running', 'waiting', 'escalated')",
+            )?;
+            let resumed = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((ready, resumed))
+        })?;
+        let now = self.now();
+        for (intake_id, status) in resumed {
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE intakes SET state = 'running', last_status = ?2, updated_at = ?3
+                     WHERE intake_id = ?1 AND state = 'not_done'",
+                    params![intake_id, status, now],
+                )?;
+                Ok(())
+            })?;
+        }
+        let mut checked = Vec::new();
+        for workflow_id in ready {
+            match self.intake_completion_checked(&workflow_id) {
+                Ok(v) => checked.push(v),
+                // Another caller applied it first.
+                Err(e) if e.code == tamma_core::ErrorCode::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(checked)
     }
 
     /// A close cut off by a restart: look at the issue. Closed settles it; still open ends
@@ -987,39 +1033,42 @@ impl Workflows {
         Ok(settled)
     }
 
-    /// Step 6, the **completion-check hook**: the completion check (its
-    /// `WORKFLOW.COMPLETION.CHECKED` result, when it lands) calls this for a finished run.
-    /// Only `done == true` lets Tamma close the issue; anything else leaves it open with a note.
-    /// It applies once, to the intake's current run, and only after that run completed: a
-    /// replay, a stale run or a run still going is refused.
-    pub fn intake_completion_checked(&self, workflow_id: &str, done: bool) -> Result<Value> {
+    /// Step 6: applies the run's completion check (`WORKFLOW.COMPLETION.CHECKED`, recorded on
+    /// the run when it completed). Only the verdict `all_done` lets Tamma close the issue;
+    /// `not_finished` leaves it open with a note. It applies once, to the intake's current run,
+    /// and only to a completed run with a recorded verdict: a replay, a stale run or a run
+    /// still going is refused. The engine calls it right after committing a completed run;
+    /// [`Self::intake_tick`] applies any verdict that call missed.
+    pub fn intake_completion_checked(&self, workflow_id: &str) -> Result<Value> {
         let now = self.now();
-        let state = if done { "done" } else { "not_done" };
-        let mut row: IntakeRow = self.tx(|tx| {
-            let row = tx
+        let (mut row, done): (IntakeRow, bool) = self.tx(|tx| {
+            let found = tx
                 .query_row(
                     "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
-                            i.last_status, i.claimed_at_ms
+                            i.last_status, i.claimed_at_ms,
+                            json_extract(w.outputs, '$.completion_check.verdict')
                      FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                      WHERE i.workflow_id = ?1 AND i.state IN ('running', 'awaiting_check')
                        AND w.status = 'completed'",
                     [workflow_id],
-                    intake_row,
+                    |r| Ok((intake_row(r)?, r.get::<_, Option<String>>(8)?)),
                 )
-                .optional()?
-                .ok_or_else(|| {
-                    WorkflowError::not_found(
-                        "no finished issue run is waiting for its completion check",
-                    )
-                })?;
+                .optional()?;
+            let Some((row, Some(verdict))) = found else {
+                return Err(WorkflowError::not_found(
+                    "no finished issue run is waiting for its completion check",
+                ));
+            };
+            let done = verdict == "all_done";
+            let state = if done { "done" } else { "not_done" };
             tx.execute(
                 "UPDATE intakes SET state = ?3, done = ?4, updated_at = ?5
                  WHERE intake_id = ?1 AND workflow_id = ?2",
                 params![row.intake_id, workflow_id, state, i64::from(done), now],
             )?;
-            Ok(row)
+            Ok((row, done))
         })?;
-        row.state = state.to_owned();
+        row.state = if done { "done" } else { "not_done" }.to_owned();
         self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"done": done}))?;
         let caller = self.tamma_caller(&row.project_id)?;
         let (text, close) = if done {
