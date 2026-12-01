@@ -62,6 +62,7 @@ fn request(pin: Option<ModelPin>) -> ChatRequest {
         text: "hello".into(),
         allowed_tools: None,
         workflow_id: None,
+        run_id: None,
         model: pin,
         options: None,
     }
