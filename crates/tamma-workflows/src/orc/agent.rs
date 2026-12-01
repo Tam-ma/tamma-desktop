@@ -136,12 +136,12 @@ impl HelpLabel {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct HelpOptionIn {
-    /// The agent's own wording (local only; never sent to the decision module).
+    /// The agent's own wording (local only; never sent to the decision module). It is shown
+    /// to the user and reduced locally to an abstract label and implied actions; it can only
+    /// raise an option's level, never grant anything.
     pub text: String,
-    /// The agent's abstract label; reduced locally from `text` when absent.
-    #[serde(default)]
-    pub label: Option<HelpLabel>,
-    /// The Action Catalog key this option commits to, when it commits to one.
+    /// The Action Catalog key the agent says this option commits to. It can only raise the
+    /// option's level (an unknown key removes the option).
     #[serde(default)]
     pub action_key: Option<String>,
     #[serde(default)]
@@ -156,26 +156,29 @@ struct AgentRequestParams {
     kind: String,
     /// The agent's idempotency key for this request.
     request_id: String,
-    /// The requesting agent's workflow run (sets the audit `run_id` and the project).
-    workflow_id: String,
-    /// Optional cross-check: must equal the workflow's project.
+    /// The requesting agent's live turn (required; the daemon binds the request to it).
+    turn_id: String,
+    /// Optional cross-checks: must equal the turn's workflow and that workflow's project.
+    #[serde(default)]
+    workflow_id: Option<String>,
     #[serde(default)]
     project_id: Option<String>,
-    /// The requesting agent's role (`developer`, `reviewer`, …).
-    #[serde(default)]
+    /// Filled from the requesting agent's session, never from the caller.
+    #[serde(skip_deserializing, default)]
+    run_id: String,
+    #[serde(skip_deserializing, default)]
     role: Option<String>,
-    #[serde(default)]
+    #[serde(skip_deserializing, default)]
     provider_instance_id: Option<String>,
-    #[serde(default)]
+    #[serde(skip_deserializing, default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(skip_deserializing, default)]
     thread_id: Option<String>,
-    #[serde(default)]
-    turn_id: Option<String>,
     question: String,
     #[serde(default)]
     options: Vec<HelpOptionIn>,
-    /// The action the agent is performing (its level bounds options that name no action).
+    /// The action the agent says it is performing. It can only tighten: the request is always
+    /// bounded by the workflow's current stage action, derived locally.
     #[serde(default)]
     action_key: Option<String>,
     /// The agent says only the user can answer (their intent is needed).
@@ -191,7 +194,107 @@ struct AgentRequestParams {
 #[serde(deny_unknown_fields)]
 struct AgentReplyParams {
     request_id: String,
-    workflow_id: String,
+    turn_id: String,
+    #[serde(default)]
+    workflow_id: Option<String>,
+}
+
+/// The requesting agent as the daemon registered its live turn (never as the caller claims).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentSession {
+    pub turn_id: String,
+    pub workflow_id: String,
+    pub project_id: Option<String>,
+    pub role: Option<String>,
+    pub thread_id: Option<String>,
+}
+
+impl From<tamma_providers::turns::TurnIdentity> for AgentSession {
+    fn from(t: tamma_providers::turns::TurnIdentity) -> Self {
+        Self {
+            turn_id: t.turn_id,
+            workflow_id: t.workflow_id,
+            project_id: t.project_id,
+            role: t.role,
+            thread_id: t.sub_thread_id,
+        }
+    }
+}
+
+/// Actions an option's wording implies (local keyword reduction; only ever raises a level).
+/// `None` marks wording that touches something with no automatable action (secrets, outside
+/// messages): the option is left for the user.
+fn implied_actions(text: &str) -> Option<Vec<&'static str>> {
+    let t = format!(" {} ", text.to_lowercase());
+    let has = |words: &[&str]| words.iter().any(|w| t.contains(w));
+    if has(&[
+        "secret",
+        "token",
+        "password",
+        "credential",
+        "api key",
+        "email",
+        "slack",
+        "tweet",
+        "post to",
+        "message the",
+        "send a message",
+    ]) {
+        return None;
+    }
+    let mut out = Vec::new();
+    if has(&[
+        "force-push",
+        "force push",
+        "push --force",
+        "push -f",
+        "rewrite history",
+    ]) {
+        out.push("effect:git.push.force");
+    }
+    if has(&[
+        "delete the repo",
+        "delete the branch",
+        "delete branch",
+        "remove the repo",
+        "rm -rf",
+        "drop the",
+        "delete ",
+    ]) {
+        out.push("effect:repo.delete");
+    }
+    if has(&["deploy", "production", "release it", "ship it"]) {
+        out.push("effect:deploy.production");
+    }
+    if has(&["merge"]) {
+        out.push("effect:forge.pr.merge");
+    }
+    if has(&["pull request", " pr ", "open a pr", "open the pr"]) {
+        out.push("effect:forge.pr.create");
+    }
+    if has(&["push"]) {
+        out.push("effect:git.push");
+    }
+    if has(&[
+        "run ", "command", "execute", "script", "install", "shell", "terminal", "migrat",
+    ]) {
+        out.push("tool:shell_execute");
+    }
+    if has(&[
+        "edit",
+        "write",
+        "change the code",
+        "modify",
+        "refactor",
+        "rename",
+        "commit",
+    ]) {
+        out.push("tool:file_write");
+    }
+    if has(&["issue", "ticket", "tracker"]) {
+        out.push("effect:tracker.issue.update");
+    }
+    Some(out)
 }
 
 /// One option after local reduction and dial filtering.
@@ -228,6 +331,7 @@ pub struct ActionLevel {
 
 /// Builds the governed decision for a help request. Pure: `level_of` resolves catalog keys
 /// against the current policy and dial.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_help(
     project_id: &str,
     run_id: &str,
@@ -236,17 +340,22 @@ pub fn plan_help(
         ActionCategory,
         BTreeSet<crate::decision::ActionTrait>,
     ),
+    claimed: Option<ActionEntry>,
     dial: u8,
     options: &[HelpOptionIn],
     needs_user_intent: bool,
     level_of: &dyn Fn(&str) -> ActionLevel,
 ) -> HelpPlan {
     let (mut entry, category, traits) = base;
-    let base_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+    // The agent's own claim about its action can only raise the bound.
+    let base_level = entry.level.unwrap_or(ALWAYS_HUMAN).max(
+        claimed
+            .as_ref()
+            .map_or(0, |c| c.level.unwrap_or(ALWAYS_HUMAN)),
+    );
     let open_question = options.is_empty();
     let synthetic = [HelpOptionIn {
         text: "Answer from what is known about the project".into(),
-        label: Some(HelpLabel::Proceed),
         action_key: None,
         recommended: true,
     }];
@@ -255,18 +364,32 @@ pub fn plan_help(
         .iter()
         .enumerate()
         .map(|(i, o)| {
-            let label = o.label.unwrap_or_else(|| HelpLabel::reduce(&o.text));
+            // Never trust agent-supplied levels or labels: the label is reduced locally from the
+            // wording, and the level is the highest of the stage action, every action the
+            // wording implies, and the action the agent names. Unknown → left for the user.
+            let label = if open_question {
+                HelpLabel::Proceed
+            } else {
+                HelpLabel::reduce(&o.text)
+            };
             let level = if label.needs_user() {
                 ALWAYS_HUMAN
-            } else if let Some(key) = &o.action_key {
-                let resolved = level_of(key);
-                if resolved.automated_by_policy {
-                    resolved.level.max(base_level)
-                } else {
-                    ALWAYS_HUMAN
-                }
             } else {
-                base_level
+                let mut keys: Vec<&str> = match implied_actions(&o.text) {
+                    Some(k) => k,
+                    None => vec!["agent-action:unknown"],
+                };
+                if let Some(key) = &o.action_key {
+                    keys.push(key);
+                }
+                keys.iter().fold(base_level, |acc, key| {
+                    let resolved = level_of(key);
+                    if resolved.automated_by_policy {
+                        acc.max(resolved.level)
+                    } else {
+                        ALWAYS_HUMAN
+                    }
+                })
             };
             PlannedOption {
                 choice: format!("option_{}", i + 1),
@@ -312,7 +435,10 @@ pub fn plan_help(
             project_id: project_id.to_owned(),
             run_id: run_id.to_owned(),
             kind: DecisionKind::HelpRequest,
-            action: ActionRef::from_entry(entry),
+            action: match claimed {
+                Some(c) => ActionRef::from_entry(entry).with_additional(c),
+                None => ActionRef::from_entry(entry),
+            },
             concrete: LocalContext {
                 baseline_choice: baseline,
                 baseline_reason: Some(DecisionReason::within_dial(dial)),
@@ -436,15 +562,45 @@ impl Workflows {
     }
 
     /// `orc.agent.request`: a sub-agent asks its project's Tamma for help.
-    pub fn orc_agent_request(&self, raw: Value, principal: &str) -> Result<Value> {
-        let p: AgentRequestParams = parse(raw)?;
+    ///
+    /// `session` is the asking agent's live turn as the daemon registered it: it fixes the
+    /// workflow, project and role; caller-supplied ids are only cross-checked.
+    pub fn orc_agent_request(
+        &self,
+        raw: Value,
+        principal: &str,
+        session: &AgentSession,
+    ) -> Result<Value> {
+        let mut p: AgentRequestParams = parse(raw)?;
+        if p.turn_id != session.turn_id
+            || p.workflow_id
+                .as_deref()
+                .is_some_and(|w| w != session.workflow_id)
+        {
+            return Err(WorkflowError::invalid(
+                "the request does not match the asking agent's own turn",
+            ));
+        }
+        p.run_id = session.workflow_id.clone();
+        p.role = session.role.clone();
+        p.thread_id = session.thread_id.clone();
+        if let Some(attempt) = self
+            .cfg
+            .ports
+            .hub
+            .as_ref()
+            .and_then(|hub| hub.active_attempt(&session.workflow_id))
+        {
+            p.provider_instance_id = Some(attempt.instance_id);
+            p.model = Some(attempt.model);
+        }
         if p.kind != "help" {
             return Err(WorkflowError::invalid(
                 "kind must be `help` (tool approvals and plan/review/merge decisions are routed by the daemon)",
             ));
         }
         stable_id("request_id", &p.request_id)?;
-        stable_id("workflow_id", &p.workflow_id)?;
+        stable_id("workflow_id", &p.run_id)?;
         let question = bounded("question", &p.question, MAX_QUESTION_CHARS)?;
         if p.options.len() > MAX_HELP_OPTIONS {
             return Err(WorkflowError::invalid(format!(
@@ -457,13 +613,16 @@ impl Workflows {
         }
         let now = self.now();
         let routed = self.tx(|tx| {
-            let wf = crate::engine::load_workflow(tx, &p.workflow_id)?;
+            let wf = crate::engine::load_workflow(tx, &p.run_id)?;
             let project_id = if wf.project_id.is_empty() {
                 crate::orc::DEFAULT_PROJECT.to_owned()
             } else {
                 wf.project_id.clone()
             };
-            if p.project_id.as_deref().is_some_and(|claimed| claimed != project_id) {
+            let session_project = session.project_id.as_deref().filter(|s| !s.is_empty());
+            if p.project_id.as_deref().is_some_and(|claimed| claimed != project_id)
+                || session_project.is_some_and(|own| own != project_id)
+            {
                 return Err(WorkflowError::invalid(
                     "project_id does not match the requesting agent's workflow",
                 ));
@@ -479,10 +638,20 @@ impl Workflows {
             let orc = crate::orc::ensure_orc(tx, &project_id, &now)?;
             let catalog = shipped_catalog();
             let policy = crate::policy::load_policy(tx)?;
-            let action_key = p.action_key.clone().unwrap_or_else(|| "agent-action:unknown".into());
+            // The request is bounded by the run's current stage action (derived here, not
+            // claimed by the agent); a claimed action can only tighten.
+            let action_key = wf
+                .graph
+                .get(wf.stage_index)
+                .map_or_else(|| "agent-action:unknown".to_owned(), crate::engine::StageDef::action_key);
             let base_resolved = crate::policy::decide(tx, &action_key)?;
             let dial = base_resolved.dial;
             let base = action_entry_from_catalog(catalog, &policy, &action_key, dial);
+            let claimed = p
+                .action_key
+                .as_deref()
+                .filter(|k| *k != action_key)
+                .map(|k| action_entry_from_catalog(catalog, &policy, k, dial).0);
             let level_of = |key: &str| -> ActionLevel {
                 match crate::policy::decide(tx, key) {
                     Ok(r) if catalog.get(key).is_some() => ActionLevel {
@@ -498,8 +667,9 @@ impl Workflows {
             };
             let plan = plan_help(
                 &project_id,
-                &p.workflow_id,
+                &p.run_id,
                 base,
+                claimed,
                 dial,
                 &options,
                 p.needs_user_intent,
@@ -516,16 +686,17 @@ impl Workflows {
                         "question": question,
                         "options": plan.options,
                         "action_key": action_key,
+                        "claimed_action_key": p.action_key,
                         "needs_user_intent": p.needs_user_intent,
                         "open_question": plan.open_question,
                         "role": p.role,
                         "provider_instance_id": p.provider_instance_id,
                         "model": p.model,
                         "thread_id": p.thread_id,
-                        "turn_id": p.turn_id,
+                        "turn_id": session.turn_id,
                     }),
                     principal: Some(principal),
-                    work_id: Some(&p.workflow_id),
+                    work_id: Some(&p.run_id),
                     dedupe_key: Some(&p.request_id),
                     correlation_id: Some(&p.request_id),
                     causation_id: None,
@@ -562,7 +733,7 @@ impl Workflows {
                             "by": tamma,
                         }),
                         principal: Some(&tamma),
-                        work_id: Some(&p.workflow_id),
+                        work_id: Some(&p.run_id),
                         dedupe_key: None,
                         correlation_id: Some(&p.request_id),
                         causation_id: Some(&inbound),
@@ -583,7 +754,7 @@ impl Workflows {
             // Needs you, in this project only.
             let rev = "1";
             let gate = Gate {
-                workflow_id: &p.workflow_id,
+                workflow_id: &p.run_id,
                 generation: wf.generation,
                 gate: HELP_GATE,
                 subject_id: &p.request_id,
@@ -607,7 +778,7 @@ impl Workflows {
                 &bm.bookmark_id,
                 &NewTask {
                     kind: HELP_GATE,
-                    workflow_id: p.workflow_id.clone(),
+                    workflow_id: p.run_id.clone(),
                     issue_id: wf.issue_id.clone(),
                     project_id: project_id.clone(),
                     title: format!("{who} needs your help"),
@@ -647,7 +818,7 @@ impl Workflows {
                         "level": decision.level,
                     }),
                     principal: Some(&tamma),
-                    work_id: Some(&p.workflow_id),
+                    work_id: Some(&p.run_id),
                     dedupe_key: None,
                     correlation_id: Some(&p.request_id),
                     causation_id: Some(&inbound),
@@ -664,8 +835,8 @@ impl Workflows {
             )))
         })?;
         match routed {
-            Err((project_id, state)) => self.finish_replayed(&p, project_id, state),
-            Ok(routed) => self.write_help_answer(&p, routed),
+            Err((project_id, state)) => self.finish_replayed(&p, project_id, state, true),
+            Ok(routed) => self.write_help_answer(&p, routed, true),
         }
     }
 
@@ -676,6 +847,7 @@ impl Workflows {
         p: &AgentRequestParams,
         project_id: String,
         state: Value,
+        model_allowed: bool,
     ) -> Result<Value> {
         if state["state"] != "deciding" {
             let mut out = state;
@@ -718,12 +890,70 @@ impl Workflows {
                 options,
                 audit_id: route["audit_id"].as_str().unwrap_or_default().to_owned(),
             },
+            model_allowed,
         )
+    }
+
+    /// Boot recovery: a help request whose choice was committed but whose answer was never
+    /// written (a crash in between) gets its answer now, from the committed choice, with the
+    /// fixed reply (no model runs at boot). Returns how many were finished.
+    pub(crate) fn recover_help_answers(&self) -> Result<usize> {
+        let pending: Vec<(String, String, String, Option<String>)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT r.project_id, r.correlation_id, r.work_id, json_extract(q.body, '$.role')
+                 FROM orc_messages r
+                 JOIN orc_messages q ON q.project_id = r.project_id AND q.channel = 'agent'
+                   AND q.kind = 'help.request' AND q.correlation_id = r.correlation_id
+                 WHERE r.channel = 'agent' AND r.kind = 'help.route'
+                   AND json_extract(r.body, '$.decision') = 'tamma_answers'
+                   AND NOT EXISTS (SELECT 1 FROM orc_messages a WHERE a.project_id = r.project_id
+                     AND a.channel = 'agent' AND a.kind = 'help.answer'
+                     AND a.correlation_id = r.correlation_id)
+                 ORDER BY r.seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let mut done = 0;
+        for (project_id, request_id, run_id, role) in pending {
+            let state = self
+                .read(|c| reply_state(c, &project_id, &request_id))?
+                .unwrap_or(Value::Null);
+            let p = AgentRequestParams {
+                kind: "help".into(),
+                request_id,
+                turn_id: String::new(),
+                workflow_id: None,
+                project_id: None,
+                run_id,
+                role,
+                provider_instance_id: None,
+                model: None,
+                thread_id: None,
+                question: String::new(),
+                options: Vec::new(),
+                action_key: None,
+                needs_user_intent: false,
+                wants_reply: false,
+            };
+            match self.finish_replayed(&p, project_id, state, false) {
+                Ok(_) => done += 1,
+                Err(e) => tracing::warn!(error = %e, "finishing a help answer at boot failed"),
+            }
+        }
+        Ok(done)
     }
 
     /// After a committed automated choice: writes the reply (the project's chat model when real
     /// text is needed, else a fixed template) and records `help.answer`.
-    fn write_help_answer(&self, p: &AgentRequestParams, routed: TammaAnswer) -> Result<Value> {
+    fn write_help_answer(
+        &self,
+        p: &AgentRequestParams,
+        routed: TammaAnswer,
+        model_allowed: bool,
+    ) -> Result<Value> {
         let TammaAnswer {
             project_id,
             tamma,
@@ -735,7 +965,7 @@ impl Workflows {
             audit_id,
         } = routed;
         let needs_text = open_question || p.wants_reply;
-        let (reply, writer) = if needs_text {
+        let (reply, writer) = if needs_text && model_allowed {
             let listed: Vec<String> = options
                 .iter()
                 .filter(|_| !open_question)
@@ -766,7 +996,7 @@ impl Workflows {
                 prompt,
                 text: question.clone(),
                 allowed_tools: Some(Vec::new()),
-                workflow_id: Some(format!("orc-help-{}", p.request_id)),
+                workflow_id: Some(help_turn_key(&p.request_id)),
             };
             match self.cfg.ports.chat.reply(&req) {
                 Ok(r) if !r.text.trim().is_empty() => {
@@ -798,7 +1028,7 @@ impl Workflows {
                     kind: "help.answer",
                     body: answer.clone(),
                     principal: Some(&tamma),
-                    work_id: Some(&p.workflow_id),
+                    work_id: Some(&p.run_id),
                     dedupe_key: Some(&format!("{}:answer", p.request_id)),
                     correlation_id: Some(&p.request_id),
                     causation_id: Some(&inbound),
@@ -816,16 +1046,36 @@ impl Workflows {
         Ok(out)
     }
 
-    /// `orc.agent.reply`: the current answer to a help request, read in the requesting
-    /// workflow's project only.
-    pub fn orc_agent_reply(&self, raw: Value) -> Result<Value> {
+    /// `orc.agent.reply`: the current answer to a help request, readable only by a live turn of
+    /// the asking workflow (`session`), in that workflow's project.
+    pub fn orc_agent_reply(&self, raw: Value, session: &AgentSession) -> Result<Value> {
         let p: AgentReplyParams = parse(raw)?;
         stable_id("request_id", &p.request_id)?;
-        stable_id("workflow_id", &p.workflow_id)?;
+        if p.turn_id != session.turn_id
+            || p.workflow_id
+                .as_deref()
+                .is_some_and(|w| w != session.workflow_id)
+        {
+            return Err(WorkflowError::invalid(
+                "the request does not match the asking agent's own turn",
+            ));
+        }
+        let run_id = session.workflow_id.clone();
         self.read(|c| {
-            let project_id = workflow_project(c, &p.workflow_id)?.ok_or_else(|| {
-                WorkflowError::not_found(format!("workflow {} not found", p.workflow_id))
+            let project_id = workflow_project(c, &run_id)?.ok_or_else(|| {
+                WorkflowError::not_found(format!("workflow {run_id} not found"))
             })?;
+            let asked_here: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE project_id = ?1 AND channel = 'agent'
+                 AND kind = 'help.request' AND correlation_id = ?2 AND work_id = ?3)",
+                params![project_id, p.request_id, run_id],
+                |r| r.get(0),
+            )?;
+            if !asked_here {
+                return Err(WorkflowError::not_found(
+                    "no help request with that request_id from this run",
+                ));
+            }
             let mut out = reply_state(c, &project_id, &p.request_id)?.ok_or_else(|| {
                 WorkflowError::not_found("no help request with that request_id in this project")
             })?;
@@ -849,9 +1099,9 @@ impl Workflows {
             .and_then(|hub| hub.active_attempt(&rec.workflow_id));
         let now = self.now();
         self.tx(|tx| {
-            let project_id = Some(rec.project_id.clone())
-                .filter(|p| !p.is_empty())
-                .or(workflow_project(tx, &rec.workflow_id)?)
+            // A known workflow's project wins over whatever the turn was started with.
+            let project_id = workflow_project(tx, &rec.workflow_id)?
+                .or_else(|| Some(rec.project_id.clone()).filter(|p| !p.is_empty()))
                 .unwrap_or_else(|| crate::orc::DEFAULT_PROJECT.to_owned());
             let orc = crate::orc::ensure_orc(tx, &project_id, &now)?;
             let a = &rec.audit;
@@ -996,6 +1246,16 @@ impl Workflows {
     }
 }
 
+/// Whether a workflow action gate was already routed (recorded once per gate identity).
+pub(crate) fn gate_routed(conn: &Connection, gate_key: &str) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orc_messages WHERE channel = 'agent' AND kind = 'decision.route'
+         AND dedupe_key = ?1)",
+        [gate_key],
+        |r| r.get(0),
+    )?)
+}
+
 /// Routes one workflow action gate (push, pull request, merge, implementation start) through
 /// the shared module for the workflow's project and records it in the agent channel. The
 /// outcome equals the policy read the caller already acts on; this adds the governed audit and
@@ -1060,12 +1320,20 @@ pub(crate) fn route_action_gate(
                 "subject": if merge { "merge" } else { "action" },
                 "stage_id": stage_id,
                 "action_key": action_key,
-                "decision": if automated { "self_approve" } else { "route_human" },
+                "decision": match resolved.decision {
+                    GovernanceDecision::Denied => "denied",
+                    _ if automated => "self_approve",
+                    _ => "route_human",
+                },
                 "decisionKind": kind,
                 "auditId": audit.audit_id,
                 "threshold": resolved.min_autonomy,
                 "dial": resolved.dial,
-                "by": if automated { tamma.as_str() } else { "needs_you" },
+                "by": match resolved.decision {
+                    GovernanceDecision::Denied => "policy",
+                    _ if automated => tamma.as_str(),
+                    _ => "needs_you",
+                },
             }),
             principal: Some(&tamma),
             work_id: Some(&wf.workflow_id),
@@ -1094,6 +1362,13 @@ fn needs_you_reason(code: ReasonCode) -> &'static str {
         }
         _ => "This needs your answer at your current automation level.",
     }
+}
+
+/// The reply writer's turn key: bounded well under the 128-byte turn id limit.
+fn help_turn_key(request_id: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(request_id.as_bytes());
+    format!("orc-help-{}", &hex::encode(digest)[..32])
 }
 
 /// Deterministic reply for a pure choice (no model call).

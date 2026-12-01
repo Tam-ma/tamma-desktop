@@ -2230,8 +2230,8 @@ impl Workflows {
         let resolved = self.read(|c| crate::policy::decide(c, action_key))?;
         let revision = format!("g{}", wf.generation);
         // The project's Tamma decides through the shared module (same outcome as the policy
-        // read); the request and its routing are recorded in the project's agent channel once
-        // per gate, not on every poll.
+        // read) and records it in the project's agent channel once per gate, after the final
+        // outcome is known and only for a run that is still active.
         let gate_bookmark = crate::tasks::bookmark_id(
             &wf.workflow_id,
             wf.generation,
@@ -2240,20 +2240,28 @@ impl Workflows {
             &revision,
             0,
         );
-        let routed_before = self
-            .read(|c| crate::tasks::get_bookmark(c, &gate_bookmark))?
-            .is_some();
-        if !routed_before {
+        let route = |tx: &rusqlite::Transaction<'_>| {
+            crate::orc::agent::route_action_gate(
+                tx,
+                wf,
+                stage_id,
+                action_key,
+                &resolved,
+                &gate_bookmark,
+                &now,
+            )
+        };
+        if resolved.decision != Decision::Human
+            && !self.read(|c| crate::orc::agent::gate_routed(c, &gate_bookmark))?
+        {
             self.tx(|tx| {
-                crate::orc::agent::route_action_gate(
-                    tx,
-                    wf,
-                    stage_id,
-                    action_key,
-                    &resolved,
-                    &gate_bookmark,
-                    &now,
-                )
+                let current = load_workflow(tx, &wf.workflow_id)?;
+                if current.generation == wf.generation
+                    && matches!(current.status.as_str(), "running" | "waiting")
+                {
+                    route(tx)?;
+                }
+                Ok(())
             })?;
         }
         match resolved.decision {
@@ -2281,7 +2289,10 @@ impl Workflows {
             if current.generation!=wf.generation || !matches!(current.status.as_str(),"running"|"waiting") {
                 return Err(WorkflowError::conflict("This run is no longer active."));
             }
-            let (bm, _) = open_bookmark(tx, &gate, &json!({"action_key": action_key, "stage_id": stage_id}), "action-approval/v1", &now)?;
+            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"action_key": action_key, "stage_id": stage_id}), "action-approval/v1", &now)?;
+            if fresh {
+                route(tx)?;
+            }
             if bm.is_open() {
                 create_task(tx, &bm.bookmark_id, &NewTask {
                     kind: "action",

@@ -76,6 +76,17 @@ pub struct AgentToolApproval {
     pub audit: AuditEvent,
 }
 
+/// The daemon-registered identity of a running turn (see
+/// [`ActiveTurnRegistry::running_identity`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TurnIdentity {
+    pub turn_id: String,
+    pub workflow_id: String,
+    pub project_id: Option<String>,
+    pub role: Option<String>,
+    pub sub_thread_id: Option<String>,
+}
+
 /// The daemon's link from live provider turns to each project's Tamma (`agent` channel).
 ///
 /// Implementations must not block for long and must not call back into the turn registry:
@@ -690,6 +701,22 @@ impl ActiveTurnRegistry {
     /// report their governed tool-approval decisions to it.
     pub fn set_agent_channel(&self, agent: Arc<dyn AgentChannel>) {
         let _ = self.agent.set(agent);
+    }
+
+    /// Who a **running** turn belongs to, as the daemon registered it (never as a caller
+    /// claims). Agent-channel requests are bound to this identity.
+    pub fn running_identity(&self, turn_id: &str) -> Option<TurnIdentity> {
+        let turn = self.lock().get(turn_id).cloned()?;
+        if turn.lock().status != LiveTurnStatus::Running {
+            return None;
+        }
+        Some(TurnIdentity {
+            turn_id: turn.turn_id.clone(),
+            workflow_id: turn.workflow_id.clone(),
+            project_id: turn.project_id.clone(),
+            role: turn.role.clone(),
+            sub_thread_id: turn.sub_thread_id.clone(),
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<LiveTurn>>> {
