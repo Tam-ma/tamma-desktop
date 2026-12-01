@@ -29,7 +29,6 @@ pub mod paths {
     pub const START: &str = "/v1/workflows/start";
     pub const NEXT_STEP: &str = "/v1/workflows/next-step";
     pub const EVALUATE: &str = "/v1/workflows/evaluate";
-    pub const ORC_DECIDE: &str = "/v1/orc/decide";
     pub const HEALTHZ: &str = "/healthz";
 }
 
@@ -43,8 +42,6 @@ pub mod limits {
     pub const MAX_DOCUMENT_SUMMARY_CHARS: usize = 2_000;
     pub const MAX_NOTES_CHARS: usize = 2_000;
     pub const MAX_ID_CHARS: usize = 128;
-    pub const MAX_PROVIDERS: usize = 16;
-    pub const MAX_MODELS_PER_PROVIDER: usize = 32;
     pub const MAX_BODY_BYTES: usize = 256 * 1024;
     pub const MAX_CHILD_SUMMARIES: usize = 8;
     pub const MAX_EXACT_CALLS: usize = 16;
@@ -540,68 +537,6 @@ pub struct EvaluateResponse {
     pub score: f32,
     pub proceed_autonomously: bool,
     pub findings: Vec<Finding>,
-}
-
-// ---------------------------------------------------------------------------------------------
-// Orc steering
-// ---------------------------------------------------------------------------------------------
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ModelOffer {
-    pub model_id: String,
-    pub tier: ModelTier,
-    #[serde(default, skip_serializing)]
-    pub cost_weight: Option<f32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct ProviderOffer {
-    pub provider: String,
-    #[serde(default = "default_true")]
-    pub healthy: bool,
-    pub models: Vec<ModelOffer>,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum BudgetHint {
-    Economy,
-    Standard,
-    Premium,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct OrcDecideRequest {
-    pub run_token: String,
-    #[serde(default)]
-    pub providers: Vec<ProviderOffer>,
-    #[serde(default, skip_serializing)]
-    pub budget: Option<BudgetHint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub previous_provider: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderSelection {
-    pub provider: String,
-    pub model_id: String,
-    pub tier: ModelTier,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct OrcDecideResponse {
-    pub protocol_version: String,
-    pub stage_id: String,
-    pub role: Role,
-    pub tier: ModelTier,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub selection: Option<ProviderSelection>,
-    pub fallbacks: Vec<ProviderSelection>,
-    pub rationale_code: String,
 }
 
 // ---------------------------------------------------------------------------------------------

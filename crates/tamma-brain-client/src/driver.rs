@@ -21,8 +21,8 @@ use crate::device::sha256_hex;
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode,
-    ExactCall, NextStepRequest, OrcDecideRequest, ProviderOffer, ProviderSelection, ReceiptStatus,
-    SpawnSubWorkflows, StartRunRequest, StartRunResponse, StepDirective, StepReceipt,
+    ExactCall, NextStepRequest, ReceiptStatus, SpawnSubWorkflows, StartRunRequest,
+    StartRunResponse, StepDirective, StepReceipt,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 
@@ -33,8 +33,6 @@ pub struct StepContext<'a> {
     pub run_id: &'a str,
     pub depth: u8,
     pub directive: &'a StepDirective,
-    /// Brain-steered provider choice for this step (`orc/decide`), when available.
-    pub selection: Option<&'a ProviderSelection>,
     pub cancel: &'a CancellationToken,
 }
 
@@ -76,8 +74,6 @@ pub struct CallOutcome {
     pub tests_passed: Option<bool>,
     pub lint_passed: Option<bool>,
     pub review_approved: Option<bool>,
-    /// Provider that served a `provider_turn` (feeds `previous_provider`).
-    pub provider: Option<String>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
 }
@@ -104,11 +100,6 @@ impl CallOutcome {
 /// blocking thread; they must honour `ctx.cancel` cooperatively and must never persist or
 /// log `ctx.directive` content.
 pub trait ExactCallExecutor: Send + Sync + 'static {
-    /// Healthy local providers offered to `orc/decide` (empty skips steering).
-    fn provider_offers(&self) -> Vec<ProviderOffer> {
-        Vec::new()
-    }
-
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
 }
 
@@ -356,7 +347,6 @@ impl RemoteRunDriver {
         depth: u8,
     ) -> BrainResult<RunOutcome> {
         let mut decision = Decision::Execute(first);
-        let mut previous_provider: Option<String> = None;
         loop {
             if self.cancel.is_cancelled() {
                 return Err(BrainClientError::Cancelled);
@@ -375,15 +365,7 @@ impl RemoteRunDriver {
                         },
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
-                    let (receipt, provider) = self
-                        .execute_step(
-                            run_id,
-                            depth,
-                            directive,
-                            &run_token,
-                            previous_provider.take(),
-                        )
-                        .await?;
+                    let receipt = self.execute_step(run_id, depth, directive).await?;
                     let has_note = |code: &str| {
                         receipt
                             .notes
@@ -394,7 +376,6 @@ impl RemoteRunDriver {
                     let no_workspace = has_note("provider_turn.no_workspace")
                         || has_note("verify_gate.no_workspace")
                         || has_note("git_action.no_workspace");
-                    previous_provider = provider;
                     let resp = self
                         .next(NextStepRequest {
                             run_token: run_token.clone(),
@@ -579,19 +560,7 @@ impl RemoteRunDriver {
         run_id: &str,
         depth: u8,
         directive: StepDirective,
-        run_token: &str,
-        previous_provider: Option<String>,
-    ) -> BrainResult<(StepReceipt, Option<String>)> {
-        let wants_turn = directive.exact_calls.is_empty()
-            || directive
-                .exact_calls
-                .iter()
-                .any(|c| matches!(c, ExactCall::ProviderTurn { .. }));
-        let selection = if wants_turn {
-            self.steer(run_token, previous_provider).await?
-        } else {
-            None
-        };
+    ) -> BrainResult<StepReceipt> {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
@@ -611,19 +580,14 @@ impl RemoteRunDriver {
                 run_id: &run_id,
                 depth,
                 directive: &directive,
-                selection: selection.as_ref(),
                 cancel: &cancel,
             };
             let mut outcomes = Vec::with_capacity(calls.len());
-            let mut provider = None;
             for call in &calls {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
-                if o.provider.is_some() {
-                    provider.clone_from(&o.provider);
-                }
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
                 if stop {
@@ -632,60 +596,15 @@ impl RemoteRunDriver {
             }
             drop(calls);
             drop(directive);
-            (build_receipt(outcomes), provider, cancel.is_cancelled())
+            (build_receipt(outcomes), cancel.is_cancelled())
         });
-        let (receipt, provider, cancelled) = task
+        let (receipt, cancelled) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
         }
-        Ok((receipt, provider))
-    }
-
-    /// Optional `orc/decide` steering. Steering is advisory: a failure other than an
-    /// entitlement / auth loss falls back to local routing.
-    async fn steer(
-        &self,
-        run_token: &str,
-        previous_provider: Option<String>,
-    ) -> BrainResult<Option<ProviderSelection>> {
-        let exec = self.exec.clone();
-        let offers = tokio::task::spawn_blocking(move || exec.provider_offers())
-            .await
-            .unwrap_or_default();
-        if offers.is_empty() {
-            return Ok(None);
-        }
-        let mut offers = offers;
-        offers.truncate(limits::MAX_PROVIDERS);
-        for o in &mut offers {
-            o.models.truncate(limits::MAX_MODELS_PER_PROVIDER);
-        }
-        // The executor reports which offer it used. A free-form value must never be
-        // forwarded as provider history.
-        let previous_provider =
-            previous_provider.filter(|id| offers.iter().any(|o| &o.provider == id));
-        let req = OrcDecideRequest {
-            run_token: run_token.to_owned(),
-            providers: offers,
-            budget: None,
-            previous_provider,
-        };
-        match self.cancellable(self.brain.orc_decide(&req)).await {
-            Ok(resp) => Ok(resp.selection),
-            Err(e)
-                if matches!(e, BrainClientError::Cancelled)
-                    || e.is_unauthorized()
-                    || e.code() == Some(ErrorCode::EntitlementTammaAiRequired) =>
-            {
-                Err(e)
-            }
-            Err(e) => {
-                tracing::debug!(error_code = %e.stable_code(), "orc/decide unavailable; routing locally");
-                Ok(None)
-            }
-        }
+        Ok(receipt)
     }
 
     async fn next(&self, req: NextStepRequest) -> BrainResult<crate::protocol::NextStepResponse> {

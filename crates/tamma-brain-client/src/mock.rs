@@ -98,7 +98,6 @@ struct State {
     next_run: u32,
     injected: VecDeque<(String, u16, ErrorCode)>,
     fan_in_verified: bool,
-    orc_calls: u32,
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
@@ -209,7 +208,7 @@ impl MockBrain {
     }
 
     pub fn orc_calls(&self) -> u32 {
-        self.state.lock().map(|s| s.orc_calls).unwrap_or(0)
+        self.count("/v1/orc/decide") as u32
     }
 
     /// Workflow API JSON bodies, excluding authentication headers.
@@ -409,20 +408,6 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         }
         "/v1/workflows/start" => start(ctx, &mut st, &body),
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
-        "/v1/orc/decide" => {
-            st.orc_calls += 1;
-            let first = body["providers"][0].clone();
-            let selection = first["provider"].as_str().map(|p| {
-                json!({"provider": p, "model_id": first["models"][0]["model_id"].as_str().unwrap_or("default"), "tier": "balanced"})
-            });
-            (
-                200,
-                json!({
-                    "protocol_version": PROTOCOL_VERSION, "stage_id": "plan", "role": "planner",
-                    "tier": "balanced", "selection": selection, "fallbacks": [], "rationale_code": "mock.first_healthy",
-                }),
-            )
-        }
         "/v1/workflows/evaluate" => (
             200,
             json!({"protocol_version": PROTOCOL_VERSION, "kind": body["kind"], "verdict": "pass",

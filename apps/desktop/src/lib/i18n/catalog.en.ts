@@ -610,7 +610,7 @@ export const en = {
   "tammaAi.title": "Tamma AI",
   "tammaAi.body": "Who plans each job before the agents start. Either way, your own coding tools do all the work on this computer.",
   "tammaAi.mode": "Planning",
-  "tammaAi.workflowNotice": "Tamma AI never receives your code, diffs, or what your AI tools write. Your computer sends only: the request you type (its title, summary and labels), test, lint and review pass/fail results, fingerprints and sizes of what was produced, short step labels and failure reasons, which AI tools and models you have set up and whether they're available, the run's autonomy setting, and a name for your computer.",
+  "tammaAi.workflowNotice": "Tamma AI never receives your code, diffs, or what your AI tools write. Your computer sends only: the request you type (its title, summary and labels), test, lint and review pass/fail results, fingerprints and sizes of what was produced, short step labels and failure reasons, the run's autonomy setting, and a name for your computer.",
   "tammaAi.pastedRequest": "Anything you paste into your request is sent with it.",
   "tammaAi.acceptSend": "Accept and send",
   "tammaAi.planLabel": "Plan: Tamma AI · {playbook}",
