@@ -328,7 +328,7 @@ pub(crate) const REVIEWER_TASK: &str = "reviewer";
 fn options_for(kind: &str, escalated: bool) -> Value {
     if kind == "governance_change" || kind == crate::orc::peer::PEER_GATE {
         return json!([
-            {"id": "accept", "label": "Allow", "votes": 0, "recommended": kind == crate::orc::peer::PEER_GATE},
+            {"id": "accept", "label": "Allow", "votes": 0, "recommended": false},
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
         ]);
     }
@@ -658,6 +658,13 @@ impl Workflows {
                     tamma_core::ErrorCode::InvalidRequest,
                     "GOVERNANCE.USER_SESSION_REQUIRED",
                     "only Tamma Desktop can approve or deny governance change requests",
+                ));
+            }
+            if task.kind == crate::orc::peer::PEER_GATE && !principal.starts_with("local-uid:") {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "PEER.USER_SESSION_REQUIRED",
+                    "only Tamma Desktop can approve or deny peer message requests",
                 ));
             }
             if task.kind == crate::orc::agent::HELP_GATE {

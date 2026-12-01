@@ -24,11 +24,11 @@ pub(super) fn endpoint(base: &str, handle: &str) -> Result<Url, Error> {
     url.set_path(&format!("/v1/hosts/{handle}/connect"));
     Ok(url)
 }
-pub(super) async fn run(svc: Arc<Saqr>, base: String) {
+pub(super) async fn run(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: String) {
     let mut delay = SECOND;
     loop {
         let started = tokio::time::Instant::now();
-        if let Err(e) = connect(svc.clone(), &base).await {
+        if let Err(e) = connect(saqr_host.clone(), svc.clone(), &base).await {
             tracing::warn!(error=%e,"relay connection ended");
         }
         if started.elapsed() > 60 * SECOND {
@@ -39,7 +39,13 @@ pub(super) async fn run(svc: Arc<Saqr>, base: String) {
         delay = (delay * 2).min(30 * SECOND);
     }
 }
-async fn connect(svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
+struct RelayRegistration(Arc<SaqrHost>);
+impl Drop for RelayRegistration {
+    fn drop(&mut self) {
+        self.0.clear_relay_outbound();
+    }
+}
+async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
     let host = svc.relay_handle()?;
     let url = endpoint(base, &host)?;
     let mut req = format!("{url}?role=host").into_client_request()?;
@@ -72,14 +78,27 @@ async fn connect(svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
     let mut ready = false;
     let mut last_ping = tokio::time::Instant::now();
     let mut last_pong = last_ping;
+    let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    saqr_host.set_relay_outbound(outbound_tx);
+    let _relay_reg = RelayRegistration(saqr_host.clone());
     let _published = Published(svc.clone(), RouteKind::Relay);
     loop {
-        let incoming = tokio::select! {
-            _ = timer.tick()=>None,
-            message = ws.next()=>Some(message.transpose()?),
+        enum Tick {
+            Timer,
+            Outbound(Option<Vec<u8>>),
+            Incoming(Option<Message>),
+        }
+        let event = tokio::select! {
+            _ = timer.tick() => Tick::Timer,
+            frame = outbound_rx.recv() => Tick::Outbound(frame),
+            message = ws.next() => Tick::Incoming(message.transpose()?),
         };
-        match incoming {
-            None => {
+        match event {
+            Tick::Outbound(Some(bytes)) => {
+                ws.send(Message::binary(bytes)).await?;
+            }
+            Tick::Outbound(None) => return Ok(()),
+            Tick::Timer => {
                 if last_pong.elapsed() > 75 * SECOND {
                     return Err("relay heartbeat timed out".into());
                 }
@@ -155,12 +174,22 @@ async fn connect(svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
                     }
                 }
             }
-            Some(message) => match message {
+            Tick::Incoming(message) => match message {
                 Some(Message::Binary(data)) => {
+                    if let Ok(env) = decode_envelope(&data) {
+                        if env.header.frame_type == FrameType::Response {
+                            if let Some(cmd_id) = env.header.command_id.as_deref() {
+                                if saqr_host.complete_relay_receipt(cmd_id, env.body.to_vec()) {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     let runtime = svc.clone();
+                    let host_ref = saqr_host.clone();
                     let expected = host.clone();
                     let (next, result) = tokio::task::spawn_blocking(move || {
-                        let result = route(&runtime, &expected, &mut peers, &data);
+                        let result = route(&host_ref, &runtime, &expected, &mut peers, &data);
                         (peers, result)
                     })
                     .await?;
@@ -188,6 +217,7 @@ async fn connect(svc: Arc<Saqr>, base: &str) -> Result<(), Error> {
 }
 
 fn route(
+    saqr_host: &Arc<SaqrHost>,
     svc: &Arc<Saqr>,
     host: &str,
     peers: &mut HashMap<String, Channel>,
@@ -200,6 +230,7 @@ fn route(
     }
     let mut messages = Vec::new();
     let reply = if header.holdable {
+        let _ = saqr_host.sync_owner(svc);
         let inner = decode_envelope(frame.body)?;
         if inner.header.device_id != header.device_id
             || inner.header.command_id != header.command_id
@@ -219,6 +250,7 @@ fn route(
             .ok_or("missing sealed receipt")?
     } else {
         let mut peer = peers.remove(&header.device_id).unwrap_or_else(|| Channel {
+            host: saqr_host.clone(),
             svc: svc.clone(),
             session: None,
             cursor: None,

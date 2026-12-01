@@ -17,15 +17,21 @@
 //! receipt instead of acting twice. Remote principals never receive a PTY lease (see
 //! [`authorize_pty`]).
 
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_saqr::pty_guard::{authorize_pty as saqr_authorize_pty, Principal, PtyOp};
 use tamma_saqr::{CommandExecutor, ErrorKind, RemoteCommand, Saqr, SaqrError, SaqrEvent};
 
+use super::gateway::{send_peer_envelope_ws, PeerWireOutcome};
 use super::router::ServerState;
 use super::rpc::RpcError;
+
+/// Bounded wait for a remote desktop peer's authenticated `Purpose::DesktopPeer` receipt.
+const PEER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Store principal for Saqr-runtime appends.
 pub(crate) const STORE_PRINCIPAL: &str = "tammad.saqr";
@@ -224,16 +230,10 @@ impl StoreExecutor {
                 .map_err(|e| failed(e.message))
             }
             "peer.message.deliver" | "peer.message.reply" | "peer.message.ack" => {
+                // `Saqr::commit` already verified active admission, `device_kind == "desktop"`,
+                // `remote_host_id`, generation fence, and same-user `account_subject` under its
+                // `conn` lock; do NOT call back into `Saqr` here (would deadlock `conn`).
                 let wf = state.workflows.as_ref().ok_or_else(unavailable)?;
-                let owner = current_owner_subject(&state);
-                let host = state.saqr.as_ref().ok_or_else(unavailable)?;
-                let rt = host.runtime()?;
-                if owner.is_some() {
-                    rt.set_owner_subject(owner.clone());
-                }
-                let effective_owner = owner.or_else(|| rt.owner_subject());
-                let verified =
-                    rt.verify_same_user_peer(&c.device_id, effective_owner.as_deref())?;
                 match c.method.as_str() {
                     "peer.message.deliver" => {
                         let obj = p
@@ -241,8 +241,8 @@ impl StoreExecutor {
                             .ok_or_else(|| failed("object expected".into()))?;
                         // Bind sender device & computer name from the verified Saqr peer record,
                         // never trusting caller-claimed sender device fields.
-                        obj.insert("from_device_id".into(), json!(verified.device_id));
-                        obj.insert("from_computer".into(), json!(verified.label));
+                        obj.insert("from_device_id".into(), json!(c.device_id));
+                        obj.insert("from_computer".into(), json!(c.device_label));
                         wf.orc_peer_receive(p, principal)
                             .map_err(|e| failed(e.message))
                     }
@@ -330,6 +330,8 @@ pub struct SaqrHost {
     store: tamma_store::Store,
     pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
     slot: Mutex<Option<Arc<Saqr>>>,
+    relay_outbound: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
+    pending_receipts: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
 }
 
 impl std::fmt::Debug for SaqrHost {
@@ -348,6 +350,103 @@ impl SaqrHost {
             store,
             state: Arc::default(),
             slot: Mutex::new(None),
+            relay_outbound: Mutex::new(None),
+            pending_receipts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Synchronizes `Saqr::owner_subject` from the daemon's `BrainService`, clearing stale
+    /// identity immediately when the user signs out.
+    pub(crate) fn sync_owner(&self, rt: &Saqr) -> Option<String> {
+        let brain = self
+            .state
+            .get()
+            .and_then(|w| w.upgrade())
+            .and_then(|s| s.brain.clone());
+        if let Some(brain) = brain {
+            let from_brain = brain
+                .signed_in_identity()
+                .map(|id| tamma_saqr::account_subject(&id));
+            rt.set_owner_subject(from_brain.clone());
+            from_brain
+        } else {
+            rt.owner_subject()
+        }
+    }
+
+    pub(super) fn set_relay_outbound(&self, tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
+        if let Ok(mut slot) = self.relay_outbound.lock() {
+            *slot = Some(tx);
+        }
+    }
+
+    pub(super) fn clear_relay_outbound(&self) {
+        if let Ok(mut slot) = self.relay_outbound.lock() {
+            *slot = None;
+        }
+        if let Ok(mut waiters) = self.pending_receipts.lock() {
+            waiters.clear();
+        }
+    }
+
+    pub(super) fn complete_relay_receipt(&self, command_id: &str, receipt_bytes: Vec<u8>) -> bool {
+        let waiter = self
+            .pending_receipts
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(command_id));
+        if let Some(tx) = waiter {
+            let _ = tx.send(receipt_bytes);
+            true
+        } else {
+            false
+        }
+    }
+
+    async fn send_via_relay(
+        &self,
+        remote_host_id: &str,
+        device_id: &str,
+        command_id: &str,
+        sealed_frame: &[u8],
+        wait_timeout: Duration,
+    ) -> Option<Result<PeerWireOutcome, String>> {
+        let sender = self
+            .relay_outbound
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())?;
+        let header = tamma_saqr::envelope::FrameHeader {
+            v: 1,
+            host_id: remote_host_id.to_owned(),
+            device_id: device_id.to_owned(),
+            frame_type: tamma_saqr::envelope::FrameType::Command,
+            holdable: true,
+            command_id: Some(command_id.to_owned()),
+            dedupe_key: Some(command_id.to_owned()),
+        };
+        let wire = match tamma_saqr::envelope::encode_envelope(&header, sealed_frame) {
+            Ok(w) => w,
+            Err(e) => return Some(Err(e.message)),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        if let Ok(mut map) = self.pending_receipts.lock() {
+            map.insert(command_id.to_owned(), tx);
+        }
+        if sender.send(wire).is_err() {
+            if let Ok(mut map) = self.pending_receipts.lock() {
+                map.remove(command_id);
+            }
+            return Some(Err("relay connection closed".into()));
+        }
+        let waited = tokio::time::timeout(wait_timeout, rx).await;
+        if let Ok(mut map) = self.pending_receipts.lock() {
+            map.remove(command_id);
+        }
+        match waited {
+            Ok(Ok(bytes)) => Some(Ok(PeerWireOutcome::Receipt(bytes))),
+            Ok(Err(_)) => Some(Err("relay disconnected before peer ack".into())),
+            Err(_) => Some(Err("timed out waiting for peer ack over relay".into())),
         }
     }
 
@@ -383,40 +482,180 @@ impl SaqrHost {
     }
 }
 
-pub(crate) fn current_owner_subject(state: &ServerState) -> Option<String> {
-    state
-        .brain
-        .as_ref()
-        .and_then(|b| b.signed_in_identity())
-        .map(|id| tamma_saqr::account_subject(&id))
-}
-
 /// Bridges the workflow peer channel (`orc::peer::PeerTransport`) to the daemon's Saqr runtime,
-/// enforcing same-user ownership on every outbound verification and sealed desktop-peer envelope.
+/// enforcing same-user ownership and transmitting real `Purpose::DesktopPeer` envelopes over
+/// the peer's direct WebSocket route or active relay connection. A message is only marked
+/// delivered after the peer returns a cryptographically authenticated receipt.
 #[derive(Debug)]
 pub(crate) struct SaqrPeerTransport {
     host: Arc<SaqrHost>,
     brain: Option<Arc<tamma_brain_client::BrainService>>,
+    runtime: tokio::runtime::Handle,
 }
 
 impl SaqrPeerTransport {
     pub(crate) fn new(
         host: Arc<SaqrHost>,
         brain: Option<Arc<tamma_brain_client::BrainService>>,
+        runtime: tokio::runtime::Handle,
     ) -> Self {
-        Self { host, brain }
+        Self {
+            host,
+            brain,
+            runtime,
+        }
     }
 
     fn effective_owner(&self, rt: &Saqr) -> Option<String> {
-        let from_brain = self
-            .brain
-            .as_ref()
-            .and_then(|b| b.signed_in_identity())
-            .map(|id| tamma_saqr::account_subject(&id));
-        if let Some(sub) = &from_brain {
-            rt.set_owner_subject(Some(sub.clone()));
+        if let Some(brain) = &self.brain {
+            let from_brain = brain
+                .signed_in_identity()
+                .map(|id| tamma_saqr::account_subject(&id));
+            rt.set_owner_subject(from_brain.clone());
+            from_brain
+        } else {
+            self.host.sync_owner(rt)
         }
-        from_brain.or_else(|| rt.owner_subject())
+    }
+
+    fn transmit_and_verify(
+        &self,
+        to_device_id: &str,
+        method: &str,
+        params: Value,
+        expires_at_ms: u64,
+    ) -> tamma_workflows::orc::peer::RemoteDelivery {
+        use tamma_workflows::orc::peer::RemoteDelivery;
+        let rt = match self.host.runtime() {
+            Ok(rt) => rt,
+            Err(e) => {
+                return RemoteDelivery::Refused {
+                    code: e.code.to_owned(),
+                    reason: e.message,
+                };
+            }
+        };
+        let owner = self.effective_owner(&rt);
+        let command_id = tamma_core::CommandId::generate().to_string();
+        let (peer, sealed_frame) = match rt.seal_peer_frame(
+            to_device_id,
+            owner.as_deref(),
+            &command_id,
+            method,
+            params,
+            expires_at_ms,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                return RemoteDelivery::Refused {
+                    code: e.code.to_owned(),
+                    reason: e.message,
+                };
+            }
+        };
+        let Some(remote_host_id) = peer.remote_host_id.clone() else {
+            return RemoteDelivery::Refused {
+                code: tamma_saqr::codes::PEER_OWNER_MISMATCH.to_owned(),
+                reason: "paired desktop peer is missing its remote host identity".into(),
+            };
+        };
+
+        let wire_result: Option<Result<PeerWireOutcome, String>> =
+            if let Some(route) = peer.peer_route.as_deref() {
+                Some(
+                    self.runtime
+                        .block_on(send_peer_envelope_ws(
+                            route,
+                            &sealed_frame,
+                            PEER_ACK_TIMEOUT,
+                        ))
+                        .map_err(|e| e.to_string()),
+                )
+            } else {
+                self.runtime.block_on(self.host.send_via_relay(
+                    &remote_host_id,
+                    &peer.device_id,
+                    &command_id,
+                    &sealed_frame,
+                    PEER_ACK_TIMEOUT,
+                ))
+            };
+
+        match wire_result {
+            Some(Ok(PeerWireOutcome::Receipt(receipt_bytes))) => {
+                match rt.open_peer_receipt(
+                    &peer.device_id,
+                    owner.as_deref(),
+                    &command_id,
+                    &receipt_bytes,
+                ) {
+                    Ok(receipt) => {
+                        let acked_at = receipt["result"]["acked_at"]
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| {
+                                receipt["committedAt"].as_u64().map(|ms| {
+                                    tamma_workflows::service::rfc3339_ms(
+                                        i64::try_from(ms).unwrap_or(i64::MAX),
+                                    )
+                                })
+                            });
+                        RemoteDelivery::Delivered {
+                            computer_name: peer.label,
+                            acked_at,
+                        }
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            device_id = %peer.device_id,
+                            code = e.code,
+                            "rejected unauthenticated peer receipt; keeping message queued"
+                        );
+                        RemoteDelivery::Offline {
+                            computer_name: peer.label,
+                        }
+                    }
+                }
+            }
+            Some(Ok(PeerWireOutcome::Refused(code))) => {
+                if matches!(
+                    code.as_str(),
+                    tamma_saqr::codes::PEER_OWNER_MISMATCH
+                        | tamma_saqr::codes::SIGN_IN_REQUIRED
+                        | tamma_saqr::codes::DEVICE_REVOKED
+                        | tamma_saqr::codes::DEVICE_UNKNOWN
+                        | tamma_saqr::codes::DEVICE_REPAIR_REQUIRED
+                        | tamma_saqr::codes::METHOD_FORBIDDEN
+                ) {
+                    RemoteDelivery::Refused {
+                        code,
+                        reason: "The remote computer refused the peer message.".into(),
+                    }
+                } else {
+                    tracing::warn!(
+                        device_id = %peer.device_id,
+                        code = %code,
+                        "remote peer returned transient error; keeping message queued"
+                    );
+                    RemoteDelivery::Offline {
+                        computer_name: peer.label,
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                tracing::debug!(
+                    device_id = %peer.device_id,
+                    error = %err,
+                    "remote peer unreachable or did not ack; keeping message queued"
+                );
+                RemoteDelivery::Offline {
+                    computer_name: peer.label,
+                }
+            }
+            None => RemoteDelivery::Offline {
+                computer_name: peer.label,
+            },
+        }
     }
 }
 
@@ -440,17 +679,6 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
         &self,
         envelope: &tamma_workflows::orc::peer::PeerEnvelope,
     ) -> tamma_workflows::orc::peer::RemoteDelivery {
-        use tamma_workflows::orc::peer::RemoteDelivery;
-        let rt = match self.host.runtime() {
-            Ok(rt) => rt,
-            Err(e) => {
-                return RemoteDelivery::Refused {
-                    code: e.code.to_owned(),
-                    reason: e.message,
-                };
-            }
-        };
-        let owner = self.effective_owner(&rt);
         let expires_at_ms = u64::try_from(envelope.expires_at_ms).unwrap_or(u64::MAX);
         let params = json!({
             "message_id": envelope.message_id,
@@ -462,48 +690,18 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
             "expires_at_ms": envelope.expires_at_ms,
             "wake": envelope.wake,
         });
-        match rt.seal_peer_frame(
+        self.transmit_and_verify(
             &envelope.to_device_id,
-            owner.as_deref(),
-            &envelope.message_id,
             "peer.message.deliver",
             params,
             expires_at_ms,
-        ) {
-            Ok((peer, _sealed_frame)) => {
-                if peer.online {
-                    RemoteDelivery::Delivered {
-                        computer_name: peer.label,
-                        acked_at: Some(tamma_core::now_rfc3339()),
-                    }
-                } else {
-                    RemoteDelivery::Offline {
-                        computer_name: peer.label,
-                    }
-                }
-            }
-            Err(e) => RemoteDelivery::Refused {
-                code: e.code.to_owned(),
-                reason: e.message,
-            },
-        }
+        )
     }
 
     fn send_reply(
         &self,
         reply: &tamma_workflows::orc::peer::PeerReplyEnvelope,
     ) -> tamma_workflows::orc::peer::RemoteDelivery {
-        use tamma_workflows::orc::peer::RemoteDelivery;
-        let rt = match self.host.runtime() {
-            Ok(rt) => rt,
-            Err(e) => {
-                return RemoteDelivery::Refused {
-                    code: e.code.to_owned(),
-                    reason: e.message,
-                };
-            }
-        };
-        let owner = self.effective_owner(&rt);
         let now_ms = tamma_saqr::util::now_ms();
         let expires_at_ms = now_ms.saturating_add(60 * 60 * 1000);
         let params = json!({
@@ -513,31 +711,12 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
             "metadata": reply.metadata,
             "replied_at": reply.replied_at,
         });
-        match rt.seal_peer_frame(
+        self.transmit_and_verify(
             &reply.to_device_id,
-            owner.as_deref(),
-            &format!("{}:reply", reply.message_id),
             "peer.message.reply",
             params,
             expires_at_ms,
-        ) {
-            Ok((peer, _sealed_frame)) => {
-                if peer.online {
-                    RemoteDelivery::Delivered {
-                        computer_name: peer.label,
-                        acked_at: Some(reply.replied_at.clone()),
-                    }
-                } else {
-                    RemoteDelivery::Offline {
-                        computer_name: peer.label,
-                    }
-                }
-            }
-            Err(e) => RemoteDelivery::Refused {
-                code: e.code.to_owned(),
-                reason: e.message,
-            },
-        }
+        )
     }
 }
 
@@ -555,14 +734,11 @@ pub(crate) async fn dispatch(
     if matches!(method, "remote.config.get" | "remote.config.set") {
         return super::gateway::settings(state, method, raw).await;
     }
-    let owner = current_owner_subject(state);
     let method = method.to_owned();
     let raw = raw.unwrap_or_else(|| json!({}));
     let task = move || {
         let rt = host.runtime()?;
-        if let Some(sub) = owner {
-            rt.set_owner_subject(Some(sub));
-        }
+        let _ = host.sync_owner(&rt);
         rt.call(&method, raw)
     };
     match tokio::task::spawn_blocking(task).await {

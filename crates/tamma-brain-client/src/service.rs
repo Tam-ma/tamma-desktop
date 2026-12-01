@@ -323,11 +323,12 @@ impl BrainService {
         matches!(self.current_session(), Ok(Some(_)))
     }
 
-    /// Stable account identity (user id or email) for the currently signed-in session, if any.
-    /// Used locally to verify same-user ownership across paired devices; never returns tokens.
+    /// Stable account identity (`sub` or `user_id`) for the currently signed-in session, if any.
+    /// Email-only sessions without a stable subject return `None` so peer verification fails closed.
+    /// Never returns tokens.
     pub fn signed_in_identity(&self) -> Option<String> {
         let session = self.current_session().ok().flatten()?;
-        crate::device::unverified_seat_subject(&session.seat_jwt).or(session.email)
+        crate::device::unverified_seat_subject(&session.seat_jwt)
     }
 
     fn login_view(&self) -> Option<LoginView> {

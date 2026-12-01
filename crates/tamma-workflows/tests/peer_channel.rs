@@ -11,14 +11,18 @@
 
 mod common;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use common::{respond, Harness};
-use serde_json::json;
+use common::Harness;
+use serde_json::{json, Value};
+use tamma_core::ErrorCode;
 use tamma_workflows::decision::DECISION_MADE_EVENT;
 use tamma_workflows::governance::PEER_MESSAGE_ACTION_KEY;
-use tamma_workflows::orc::peer::{PeerEnvelope, PeerReplyEnvelope, PeerTransport, RemoteDelivery};
+use tamma_workflows::orc::peer::{
+    PeerEnvelope, PeerReplyEnvelope, PeerTransport, RemoteDelivery, MAX_RETRY_BATCH,
+};
 use tamma_workflows::ports::ChatReply;
 
 const CANARY_TEXT: &str = "CANARY_PEER_BODY_TEXT_DO_NOT_LOG";
@@ -143,10 +147,35 @@ fn dial(wf: &tamma_workflows::Workflows, value: u8) {
         .unwrap();
 }
 
+fn register_projects(wf: &tamma_workflows::Workflows, ids: &[&str]) {
+    let known: HashSet<String> = ids.iter().map(|s| (*s).to_owned()).collect();
+    wf.set_project_folder(Arc::new(move |id| {
+        if known.contains(id) {
+            Ok(Some(PathBuf::from(format!("/tmp/test-project-{id}"))))
+        } else {
+            Ok(None)
+        }
+    }));
+}
+
+fn desktop_respond(wf: &tamma_workflows::Workflows, task: &Value, response: &str) -> Value {
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": format!("cmd-{}-{response}", task["task_id"].as_str().unwrap()),
+            "response": response,
+        }),
+        "local-uid:501",
+    )
+    .unwrap()
+}
+
 #[test]
 fn same_computer_round_trip_and_idle_project_costs_nothing() {
     let h = Harness::new();
     let wf = h.open();
+    register_projects(&wf, &["proj-api", "proj-web"]);
     // Dial 95 automates same-computer peer messages (threshold 90).
     dial(&wf, 95);
 
@@ -236,6 +265,7 @@ fn same_computer_round_trip_and_idle_project_costs_nothing() {
 fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() {
     let h = Harness::new();
     let wf = h.open();
+    register_projects(&wf, &["proj-a", "proj-b"]);
     let mock = MockSaqrTransport::new("MacBook Pro", Some("alice@example.com"));
     mock.add_device("dev-studio", "alice@example.com", "Mac Studio", true);
     wf.set_peer_transport(mock.clone());
@@ -288,7 +318,16 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
         .clone();
     assert_eq!(task["project_id"], "proj-a");
     assert_eq!(task["action_key"], PEER_MESSAGE_ACTION_KEY);
-    let approved = respond(&wf, &task, "accept", json!({}));
+    let decision_created = h.events_of("LAWH.DECISION.PUBLISHED");
+    let created = decision_created
+        .iter()
+        .find(|e| e["decisionId"] == task_id)
+        .expect("LAWH.DECISION.PUBLISHED emitted for peer task");
+    assert_eq!(
+        created["options"][0]["recommended"], false,
+        "peer approval should not pre-recommend Allow: {created}"
+    );
+    let approved = desktop_respond(&wf, &task, "accept");
     assert_eq!(approved["peer"]["state"], "acked", "{approved}");
 
     // 2. Even at dial 100, sending to ANOTHER computer ALWAYS asks the user!
@@ -322,7 +361,7 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
         .unwrap()
         .clone();
     assert_eq!(remote_task["severity"], "always_escalate");
-    respond(&wf, &remote_task, "reject", json!({}));
+    desktop_respond(&wf, &remote_task, "reject");
     assert!(mock.delivered().is_empty());
     let st = wf
         .orc_peer_status(json!({"project_id": "proj-a", "message_id": "pm-gov-remote"}))
@@ -383,7 +422,7 @@ fn saqr_peer_delivers_only_to_same_user_devices_and_refuses_other_user() {
 
     let inbox = wf.task_inbox(json!({})).unwrap();
     let task = &inbox["tasks"][0];
-    let approved = respond(&wf, task, "accept", json!({}));
+    let approved = desktop_respond(&wf, task, "accept");
     assert_eq!(approved["peer"]["state"], "acked", "{approved}");
     assert_eq!(approved["peer"]["to_computer"], "Alice Mac Studio");
 
@@ -429,7 +468,7 @@ fn offline_peer_queues_retries_and_delivers_when_online() {
         .unwrap();
     assert_eq!(pending["state"], "needs_you");
     let inbox = wf.task_inbox(json!({})).unwrap();
-    let approved = respond(&wf, &inbox["tasks"][0], "accept", json!({}));
+    let approved = desktop_respond(&wf, &inbox["tasks"][0], "accept");
     assert_eq!(approved["peer"]["state"], "queued_offline", "{approved}");
     assert_eq!(
         approved["peer"]["waiting_message"],
@@ -462,6 +501,7 @@ fn offline_peer_queues_retries_and_delivers_when_online() {
 fn idempotent_redelivery_never_duplicates_rows_events_or_turns() {
     let h = Harness::new();
     let wf = h.open();
+    register_projects(&wf, &["proj-a", "proj-b"]);
     dial(&wf, 95);
 
     let payload = json!({
@@ -536,6 +576,7 @@ fn idempotent_redelivery_never_duplicates_rows_events_or_turns() {
 fn timeout_expires_unanswered_request() {
     let h = Harness::new();
     let wf = h.open();
+    register_projects(&wf, &["proj-a", "proj-b"]);
     dial(&wf, 95);
 
     wf.orc_peer_send(
@@ -579,6 +620,7 @@ fn timeout_expires_unanswered_request() {
 fn secret_payloads_are_rejected_on_send_and_receive() {
     let h = Harness::new();
     let wf = h.open();
+    register_projects(&wf, &["proj-a", "proj-b"]);
     dial(&wf, 95);
 
     let fake_token = format!("{}_{}", "ghp", "A1b2C3d4E5f6G7h8I9j0K1l2M3n4");
@@ -609,4 +651,148 @@ fn secret_payloads_are_rejected_on_send_and_receive() {
         )
         .unwrap_err();
     assert!(err_meta.message.contains("secret"), "{err_meta:?}");
+}
+
+#[test]
+fn peer_approval_rejects_agent_and_remote_device_principals() {
+    let h = Harness::new();
+    let wf = h.open();
+    register_projects(&wf, &["proj-a", "proj-b"]);
+    let mock = MockSaqrTransport::new("MacBook Pro", Some("usr_alice"));
+    mock.add_device("dev-studio", "usr_alice", "Mac Studio", true);
+    wf.set_peer_transport(mock.clone());
+
+    let pending = wf
+        .orc_peer_send(
+            json!({
+                "message_id": "pm-authz-1",
+                "from_project_id": "proj-a",
+                "to_project_id": "proj-studio",
+                "to_device_id": "dev-studio",
+                "text": "Should require Desktop human approval",
+            }),
+            "orc:proj-a:7",
+        )
+        .unwrap();
+    assert_eq!(pending["state"], "needs_you");
+
+    let inbox = wf.task_inbox(json!({})).unwrap();
+    let task = &inbox["tasks"][0];
+
+    // Agent principal, remote paired device principal, and generic local principal are all refused.
+    for bad_principal in ["orc:proj-a:7", "device:phone-1", "local:test"] {
+        let err = wf
+            .task_respond(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": format!("cmd-bad-{bad_principal}"),
+                    "response": "accept",
+                }),
+                bad_principal,
+            )
+            .unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidRequest, "{err:?}");
+        assert_eq!(
+            err.data
+                .as_ref()
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str),
+            Some("PEER.USER_SESSION_REQUIRED"),
+            "{err:?}"
+        );
+    }
+    assert!(mock.delivered().is_empty());
+
+    // Desktop human session (`local-uid:...`) succeeds.
+    let approved = desktop_respond(&wf, task, "accept");
+    assert_eq!(approved["peer"]["state"], "acked", "{approved}");
+    assert_eq!(mock.delivered().len(), 1);
+}
+
+#[test]
+fn unknown_target_project_is_rejected_on_local_send_and_receive() {
+    let h = Harness::new();
+    let wf = h.open();
+    register_projects(&wf, &["proj-a"]);
+    dial(&wf, 95);
+
+    let send_err = wf
+        .orc_peer_send(
+            json!({
+                "message_id": "pm-missing-target-1",
+                "from_project_id": "proj-a",
+                "to_project_id": "proj-ghost",
+                "text": "Hello ghost project",
+            }),
+            "orc:proj-a:1",
+        )
+        .unwrap_err();
+    assert_eq!(send_err.code, ErrorCode::NotFound, "{send_err:?}");
+
+    let recv_err = wf
+        .orc_peer_receive(
+            json!({
+                "message_id": "pm-missing-target-2",
+                "from_project_id": "proj-remote",
+                "from_computer": "Mac Studio",
+                "from_device_id": "dev-studio",
+                "to_project_id": "proj-ghost",
+                "text": "Hello ghost project",
+            }),
+            "device:dev-studio",
+        )
+        .unwrap_err();
+    assert_eq!(recv_err.code, ErrorCode::NotFound, "{recv_err:?}");
+}
+
+#[test]
+fn offline_retry_is_bounded_per_tick() {
+    let h = Harness::new();
+    let wf = h.open();
+    let mock = MockSaqrTransport::new("MacBook Pro", Some("usr_alice"));
+    mock.add_device("dev-studio", "usr_alice", "Mac Studio", false);
+    wf.set_peer_transport(mock.clone());
+
+    let total = MAX_RETRY_BATCH + 8;
+    for i in 0..total {
+        let pending = wf
+            .orc_peer_send(
+                json!({
+                    "message_id": format!("pm-batch-{i}"),
+                    "from_project_id": "proj-a",
+                    "to_project_id": "proj-b",
+                    "to_device_id": "dev-studio",
+                    "text": format!("Batch message {i}"),
+                    "timeout_ms": 600_000,
+                }),
+                "orc:proj-a:1",
+            )
+            .unwrap();
+        let inbox = wf.task_inbox(json!({})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task_id"] == pending["task_id"])
+            .unwrap();
+        let approved = desktop_respond(&wf, task, "accept");
+        assert_eq!(approved["peer"]["state"], "queued_offline");
+    }
+
+    // Advance past initial backoff: one tick must process at most MAX_RETRY_BATCH messages.
+    h.clock.advance(6_000);
+    let tick1 = wf.orc_peer_retry_offline(json!({})).unwrap();
+    assert_eq!(tick1["still_offline"], MAX_RETRY_BATCH);
+
+    // The remaining 8 messages are processed in the next tick (without waiting for the first 32).
+    let tick2 = wf.orc_peer_retry_offline(json!({})).unwrap();
+    assert_eq!(tick2["still_offline"], 8);
+
+    // Explicit `limit` clamps the batch further.
+    mock.set_online("dev-studio", true);
+    let tick3 = wf
+        .orc_peer_retry_offline(json!({"force": true, "limit": 5}))
+        .unwrap();
+    assert_eq!(tick3["delivered"], 5);
 }

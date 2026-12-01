@@ -37,6 +37,7 @@ mod store;
 pub mod util;
 
 pub use error::{codes, ErrorKind, Result, SaqrError};
+pub use keys::AccountAttestation;
 pub use service::{
     account_subject, null_sink, Clock, CommandExecutor, EventSink, Origin, RemoteCommand, Saqr,
     SaqrConfig, SaqrEvent, VerifiedPeerDevice, EVENT_TYPES,

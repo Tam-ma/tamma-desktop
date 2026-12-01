@@ -421,6 +421,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         wf.set_peer_transport(Arc::new(crate::ipc::SaqrPeerTransport::new(
             saqr_host.clone(),
             server_state.brain.clone(),
+            tokio::runtime::Handle::current(),
         )));
     }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
@@ -617,6 +618,18 @@ async fn open_workflows(
                     if let Some(wf) = weak.upgrade() {
                         if let Err(e) = wf.orc_wake(&project_id, &message_id) {
                             tracing::warn!(error = %e, "wake-up failed");
+                        }
+                    }
+                });
+            }));
+            let wake_handle = tokio::runtime::Handle::current();
+            let wake_weak = Arc::downgrade(&wf);
+            wf.set_peer_waker(Arc::new(move |project_id: String, message_id: String| {
+                let weak = wake_weak.clone();
+                wake_handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.wake_peer_message(&project_id, &message_id) {
+                            tracing::warn!(project_id, message_id, error = %e, "background peer wake failed");
                         }
                     }
                 });
