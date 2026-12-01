@@ -227,7 +227,8 @@ async fn saqr_release_demo() {
         Some(codes::PTY_FORBIDDEN)
     );
 
-    // Offline envelope ingest with idempotent dedup.
+    // Offline envelope ingest is refused over local IPC and accepted only over the remote
+    // gateway/relay transport (`op = 6` on the LAN WebSocket gateway).
     let c2 = cid();
     let frame = s
         .seal_offline(
@@ -238,24 +239,74 @@ async fn saqr_release_demo() {
             60_000,
         )
         .unwrap();
-    let r = call(
+    assert_eq!(
+        code(
+            &mut c,
+            "remote.envelope.ingest",
+            json!({"frame": b64url(&frame)})
+        )
+        .await,
+        codes::METHOD_FORBIDDEN,
+        "remote.envelope.ingest must never be reachable over local IPC"
+    );
+
+    call(
         &mut c,
-        "remote.envelope.ingest",
-        json!({"frame": b64url(&frame)}),
+        "remote.config.set",
+        json!({"lan": {"enabled": true, "bind": "127.0.0.1", "port": 0}}),
     )
     .await;
-    assert_eq!(r["duplicate"], json!(false));
-    let receipt = s
-        .open_receipt(&bytes(&r["sealedReceipt"]), now_ms())
-        .unwrap();
+    let lan_url = tokio::time::timeout(WAIT, async {
+        loop {
+            let st = call(&mut c, "remote.status", json!({})).await;
+            if let Some(addr) = st["routes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["kind"] == "lan"))
+                .and_then(|r| r["address"].as_str())
+                .filter(|a| a.starts_with("ws://127.0.0.1:"))
+            {
+                break addr.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("LAN gateway did not publish a route");
+
+    async fn ingest_via_lan(url: &str, frame: &[u8]) -> Result<Vec<u8>, String> {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::{connect_async, tungstenite::Message};
+        let (mut ws, _) = tokio::time::timeout(WAIT, connect_async(url))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut pkt = Vec::with_capacity(1 + frame.len());
+        pkt.push(6);
+        pkt.extend_from_slice(frame);
+        ws.send(Message::binary(pkt)).await.unwrap();
+        let reply = tokio::time::timeout(WAIT, ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        let _ = ws.close(None).await;
+        if reply.first() == Some(&6) {
+            Ok(reply[1..].to_vec())
+        } else {
+            Err(String::from_utf8_lossy(&reply[1..]).into_owned())
+        }
+    }
+
+    let sealed_r1 = ingest_via_lan(&lan_url, &frame).await.unwrap();
+    let receipt = s.open_receipt(&sealed_r1, now_ms()).unwrap();
     assert_eq!(receipt["commandId"], json!(c2));
-    let r = call(
-        &mut c,
-        "remote.envelope.ingest",
-        json!({"frame": b64url(&frame)}),
-    )
-    .await;
-    assert_eq!(r["duplicate"], json!(true));
+    assert_eq!(receipt["duplicate"], json!(false));
+
+    let sealed_r2 = ingest_via_lan(&lan_url, &frame).await.unwrap();
+    let receipt2 = s.open_receipt(&sealed_r2, now_ms()).unwrap();
+    assert_eq!(receipt2["commandId"], json!(c2));
+    assert_eq!(receipt2["duplicate"], json!(true));
 
     // Both commands landed exactly once in the event store under `device:<id>`.
     let events = store_events(&mut c).await;
@@ -289,12 +340,7 @@ async fn saqr_release_demo() {
     );
     for f in [&held, &frame] {
         assert_eq!(
-            code(
-                &mut c,
-                "remote.envelope.ingest",
-                json!({"frame": b64url(f)})
-            )
-            .await,
+            ingest_via_lan(&lan_url, f).await.unwrap_err(),
             codes::DEVICE_REVOKED
         );
     }
@@ -346,13 +392,24 @@ async fn saqr_release_demo() {
     let status = call(&mut c, "remote.status", json!({})).await;
     assert_eq!(status["hostId"], json!(host_id));
     assert_eq!(status["devices"]["revoked"], json!(1));
+    let lan_url_after = tokio::time::timeout(WAIT, async {
+        loop {
+            let st = call(&mut c, "remote.status", json!({})).await;
+            if let Some(addr) = st["routes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["kind"] == "lan"))
+                .and_then(|r| r["address"].as_str())
+                .filter(|a| a.starts_with("ws://127.0.0.1:"))
+            {
+                break addr.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("LAN gateway did not republish after restart");
     assert_eq!(
-        code(
-            &mut c,
-            "remote.envelope.ingest",
-            json!({"frame": b64url(&frame)})
-        )
-        .await,
+        ingest_via_lan(&lan_url_after, &frame).await.unwrap_err(),
         codes::DEVICE_REVOKED
     );
     assert_eq!(

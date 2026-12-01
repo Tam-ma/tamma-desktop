@@ -181,6 +181,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.approve" => Some("approve remote device pairing"),
+        "device.peer.configure" => Some("configure paired computer settings"),
+        "device.peer.connect" | "device.peer.complete" => Some("pair another computer"),
+        "remote.envelope.ingest" => Some("ingest remote envelopes"),
         "lawh.decision_answer" | "reading_room.decision_answer" => {
             Some("answer approval decisions")
         }
@@ -426,6 +429,10 @@ mod tests {
             "brain.configure",
             "remote.config.set",
             "device.pair.approve",
+            "device.peer.configure",
+            "device.peer.connect",
+            "device.peer.complete",
+            "remote.envelope.ingest",
             "lawh.decision_answer",
             "reading_room.decision_answer",
             "provider.account.login.terminal",

@@ -6,15 +6,19 @@ import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 import type { Locale } from "../i18n/i18n.svelte";
 
 export type DeviceStatus = "active" | "revoked" | "repair_required";
+export type DeviceKind = "phone" | "desktop";
 export type RemoteRouteKind = "lan" | "tailscale" | "tunnel" | "relay";
 
 const DEVICE_STATUSES: readonly DeviceStatus[] = ["active", "revoked", "repair_required"];
+const DEVICE_KINDS: readonly DeviceKind[] = ["phone", "desktop"];
 const ROUTE_KINDS: readonly RemoteRouteKind[] = ["lan", "tailscale", "tunnel", "relay"];
 
 export interface PairedDevice {
   deviceId: string;
   label: string;
   platform: string;
+  deviceKind?: DeviceKind;
+  peerRoute?: string | null;
   jkt: string;
   noiseFingerprint: string;
   generation: number;
@@ -33,11 +37,20 @@ export interface PendingPairingRequest {
   deviceId: string;
   label: string;
   platform: string;
+  deviceKind?: DeviceKind;
   jktPrefix: string;
   /** 4-char Crockford base32 SAS from `device.pair.pending`; null until hydrated from RPC. */
   sas: string | null;
   expiresAt: number | null;
   requestedAt: number;
+}
+
+export interface PeerConnectChallenge {
+  pairingId: string;
+  sas: string;
+  remoteHostId: string;
+  route: string;
+  expiresAt: number;
 }
 
 export interface PairingInvitation {
@@ -104,10 +117,14 @@ export function normalizePairedDevice(raw: unknown): PairedDevice | null {
   const deviceId = sOrNull(o["deviceId"]) ?? sOrNull(o["device_id"]);
   if (!deviceId) return null;
   const status = oneOf(o["status"], DEVICE_STATUSES) ?? "active";
+  const deviceKind = oneOf(o["deviceKind"] ?? o["device_kind"], DEVICE_KINDS) ?? "phone";
+  const peerRoute = sOrNull(o["peerRoute"] ?? o["peer_route"]);
   return {
     deviceId,
     label: s(o["label"], deviceId),
     platform: s(o["platform"], "unknown"),
+    deviceKind,
+    peerRoute,
     jkt: s(o["jkt"]),
     noiseFingerprint: s(o["noiseFingerprint"]),
     generation: Math.max(0, Math.trunc(n(o["generation"], 1))),
@@ -137,11 +154,23 @@ export function normalizePendingPairing(raw: unknown): PendingPairingRequest | n
     deviceId,
     label: s(o["label"], deviceId),
     platform: s(o["platform"], "unknown"),
+    deviceKind: oneOf(o["deviceKind"] ?? o["device_kind"], DEVICE_KINDS) ?? "phone",
     jktPrefix: s(o["jktPrefix"]),
     sas: sOrNull(o["sas"]),
     expiresAt: nOrNull(o["expiresAt"]),
     requestedAt: Math.max(0, n(o["requestedAt"], 0)),
   };
+}
+
+export function normalizePeerConnectChallenge(raw: unknown): PeerConnectChallenge | null {
+  const o = obj(raw);
+  const pairingId = sOrNull(o["pairingId"]);
+  const sas = sOrNull(o["sas"]);
+  const remoteHostId = sOrNull(o["remoteHostId"]);
+  const route = sOrNull(o["route"]);
+  const expiresAt = nOrNull(o["expiresAt"]);
+  if (!pairingId || !sas || !remoteHostId || !route || expiresAt === null) return null;
+  return { pairingId, sas, remoteHostId, route, expiresAt };
 }
 
 export function normalizePendingList(raw: unknown): PendingPairingRequest[] {

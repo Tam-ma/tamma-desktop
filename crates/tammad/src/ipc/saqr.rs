@@ -26,7 +26,7 @@ use tamma_core::ErrorCode;
 use tamma_saqr::pty_guard::{authorize_pty as saqr_authorize_pty, Principal, PtyOp};
 use tamma_saqr::{CommandExecutor, ErrorKind, RemoteCommand, Saqr, SaqrError, SaqrEvent};
 
-use super::gateway::{send_peer_envelope_ws, PeerWireOutcome};
+use super::gateway::{gateway_rpc_ws, send_peer_envelope_ws, PeerWireOutcome};
 use super::router::ServerState;
 use super::rpc::RpcError;
 
@@ -37,7 +37,14 @@ const PEER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 pub(crate) const STORE_PRINCIPAL: &str = "tammad.saqr";
 
 pub(crate) fn handles(method: &str) -> bool {
-    Saqr::handles(method) || matches!(method, "remote.config.get" | "remote.config.set")
+    Saqr::handles(method)
+        || matches!(
+            method,
+            "remote.config.get"
+                | "remote.config.set"
+                | "device.peer.connect"
+                | "device.peer.complete"
+        )
 }
 
 fn error_code(kind: ErrorKind) -> ErrorCode {
@@ -323,6 +330,16 @@ impl CommandExecutor for StoreExecutor {
     }
 }
 
+/// In-flight desktop-to-desktop pairing initiated by this computer (`device.peer.connect` ->
+/// `device.peer.complete`). Held only in memory until completed or expired.
+struct PendingPeerPair {
+    keys: tamma_saqr::keys::DeviceKeys,
+    remote_host_id: String,
+    remote_noise_public: [u8; 32],
+    route: String,
+    expires_at: u64,
+}
+
 /// Lazily opened Saqr runtime bound to the daemon's event store.
 pub struct SaqrHost {
     pub(super) settings_changed: tokio::sync::Notify,
@@ -332,6 +349,7 @@ pub struct SaqrHost {
     slot: Mutex<Option<Arc<Saqr>>>,
     relay_outbound: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
     pending_receipts: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
+    pending_peer_pairs: Mutex<HashMap<String, PendingPeerPair>>,
 }
 
 impl std::fmt::Debug for SaqrHost {
@@ -352,6 +370,7 @@ impl SaqrHost {
             slot: Mutex::new(None),
             relay_outbound: Mutex::new(None),
             pending_receipts: Mutex::new(HashMap::new()),
+            pending_peer_pairs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -720,6 +739,312 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
     }
 }
 
+fn current_platform() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+fn pick_peer_route(
+    qr: &tamma_saqr::qr::PairingQr,
+    explicit: Option<&str>,
+) -> Result<String, RpcError> {
+    if let Some(raw) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.len() <= 256 && (raw.starts_with("ws://") || raw.starts_with("wss://")) {
+            return Ok(raw.to_owned());
+        }
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "route must be a ws:// or wss:// address",
+        ));
+    }
+    for kind in [
+        tamma_saqr::routes::RouteKind::Lan,
+        tamma_saqr::routes::RouteKind::Tailscale,
+        tamma_saqr::routes::RouteKind::Tunnel,
+    ] {
+        if let Some(r) = qr.routes.iter().find(|r| {
+            r.kind == kind && (r.address.starts_with("ws://") || r.address.starts_with("wss://"))
+        }) {
+            return Ok(r.address.clone());
+        }
+    }
+    Err(RpcError::new(
+        ErrorCode::InvalidParams,
+        "Turn on local network access on the other computer first, then create a new link.",
+    )
+    .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE})))
+}
+
+async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError> {
+    let uri = raw["uri"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "Paste a pairing link first."))?;
+    let explicit_route = raw["route"].as_str().map(str::to_owned);
+    let now = tamma_saqr::util::now_ms();
+    let qr = tamma_saqr::qr::PairingQr::parse(uri, now).map_err(rpc_error)?;
+    let route = pick_peer_route(&qr, explicit_route.as_deref())?;
+
+    let host_for_owner = host.clone();
+    let (local_host_id, local_owner) = tokio::task::spawn_blocking(move || {
+        let rt = host_for_owner.runtime()?;
+        let owner = host_for_owner.sync_owner(&rt);
+        let Some(owner) = owner else {
+            return Err(SaqrError::unauthenticated(
+                tamma_saqr::codes::SIGN_IN_REQUIRED,
+                "Sign in before pairing another computer.",
+            ));
+        };
+        Ok((rt.host_id()?, owner))
+    })
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
+    .map_err(rpc_error)?;
+
+    if qr.host_id == local_host_id {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            "This link belongs to this computer. Paste a link from another computer instead.",
+        ));
+    }
+
+    let bundle_bytes = match gateway_rpc_ws(&route, 1, &[], PEER_ACK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            RpcError::new(
+                ErrorCode::InvalidRequest,
+                format!("Could not reach the other computer: {e}"),
+            )
+            .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE}))
+        })? {
+        PeerWireOutcome::Receipt(b) => b,
+        PeerWireOutcome::Refused(code) => {
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "The other computer refused the pairing request.",
+            )
+            .with_data(json!({"code": code})));
+        }
+    };
+    let bundle: tamma_saqr::keys::HostKeyBundle =
+        serde_json::from_slice(&bundle_bytes).map_err(|_| {
+            RpcError::new(
+                ErrorCode::InvalidRequest,
+                "The other computer returned an invalid identity bundle.",
+            )
+            .with_data(json!({"code": tamma_saqr::codes::BUNDLE_INVALID}))
+        })?;
+    let verified_keys = bundle
+        .verify(
+            &qr.host_id,
+            &qr.host_signing_fingerprint,
+            &qr.host_noise_fingerprint,
+        )
+        .map_err(rpc_error)?;
+
+    let peer_keys = tamma_saqr::keys::DeviceKeys::generate();
+    let local_label = tamma_saqr::util::computer_name().unwrap_or_else(|| "This computer".into());
+    let expires_at = qr.expires_at_ms;
+    let remote_host_id = qr.host_id.clone();
+    let pairing = tamma_saqr::client::PairingClient::new(
+        &peer_keys,
+        qr,
+        &bundle,
+        &local_label,
+        current_platform(),
+    )
+    .map_err(rpc_error)?
+    .with_desktop_peer(local_host_id, local_owner);
+    let sas = pairing.sas();
+    let (m1, init) = pairing.request(now).map_err(rpc_error)?;
+
+    let m2 = match gateway_rpc_ws(&route, 2, &m1, PEER_ACK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            RpcError::new(
+                ErrorCode::InvalidRequest,
+                format!("Could not send the pairing request: {e}"),
+            )
+            .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE}))
+        })? {
+        PeerWireOutcome::Receipt(b) => b,
+        PeerWireOutcome::Refused(code) => {
+            let msg = match code.as_str() {
+                tamma_saqr::codes::SIGN_IN_REQUIRED => {
+                    "Sign in on the other computer before pairing."
+                }
+                tamma_saqr::codes::PEER_OWNER_MISMATCH => {
+                    "Both computers must be signed in to the same account."
+                }
+                tamma_saqr::codes::INVITATION_EXPIRED => {
+                    "This pairing link expired. Create a new link on the other computer."
+                }
+                tamma_saqr::codes::INVITATION_USED => {
+                    "This pairing link was already used. Create a new link on the other computer."
+                }
+                _ => "The other computer refused the pairing request.",
+            };
+            return Err(
+                RpcError::new(ErrorCode::InvalidRequest, msg).with_data(json!({"code": code}))
+            );
+        }
+    };
+    let _ = tamma_saqr::client::PairingClient::read_response(init, &m2).map_err(rpc_error)?;
+
+    let pairing_id = uuid::Uuid::now_v7().to_string();
+    if let Ok(mut map) = host.pending_peer_pairs.lock() {
+        map.retain(|_, p| p.expires_at > now);
+        if map.len() >= 16 {
+            if let Some(oldest) = map.keys().next().cloned() {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(
+            pairing_id.clone(),
+            PendingPeerPair {
+                keys: peer_keys,
+                remote_host_id: remote_host_id.clone(),
+                remote_noise_public: verified_keys.noise,
+                route: route.clone(),
+                expires_at,
+            },
+        );
+    }
+
+    Ok(json!({
+        "pairingId": pairing_id,
+        "sas": sas,
+        "remoteHostId": remote_host_id,
+        "route": route,
+        "expiresAt": expires_at,
+    }))
+}
+
+async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError> {
+    let pairing_id = raw["pairingId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| RpcError::new(ErrorCode::InvalidParams, "pairingId is required"))?
+        .to_owned();
+    let custom_label = raw["label"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let now = tamma_saqr::util::now_ms();
+
+    let (m1, pending_sess, route, device_id, jkt, signing_pub, noise_pub, remote_host_id) = {
+        let mut map = host
+            .pending_peer_pairs
+            .lock()
+            .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr lock poisoned"))?;
+        let Some(p) = map.get(&pairing_id) else {
+            return Err(RpcError::new(
+                ErrorCode::NotFound,
+                "This pairing attempt was not found or already finished.",
+            )
+            .with_data(json!({"code": tamma_saqr::codes::REQUEST_UNKNOWN})));
+        };
+        if p.expires_at <= now {
+            map.remove(&pairing_id);
+            return Err(RpcError::new(
+                ErrorCode::InvalidRequest,
+                "This pairing link expired. Start again on the other computer.",
+            )
+            .with_data(json!({"code": tamma_saqr::codes::INVITATION_EXPIRED})));
+        }
+        let (m1, pending_sess) = tamma_saqr::client::open_session(
+            &p.keys,
+            &p.remote_host_id,
+            p.remote_noise_public,
+            now,
+            None,
+        )
+        .map_err(rpc_error)?;
+        (
+            m1,
+            pending_sess,
+            p.route.clone(),
+            p.keys.device_id.clone(),
+            p.keys.jkt(),
+            tamma_saqr::util::b64url(&p.keys.signing_public()),
+            tamma_saqr::util::b64url(&p.keys.noise_public()),
+            p.remote_host_id.clone(),
+        )
+    };
+
+    let m2 = match gateway_rpc_ws(&route, 3, &m1, PEER_ACK_TIMEOUT)
+        .await
+        .map_err(|e| {
+            RpcError::new(
+                ErrorCode::InvalidRequest,
+                format!("Could not reach the other computer: {e}"),
+            )
+            .with_data(json!({"code": tamma_saqr::codes::ROUTE_UNAVAILABLE}))
+        })? {
+        PeerWireOutcome::Receipt(b) => b,
+        PeerWireOutcome::Refused(code) => {
+            if code != tamma_saqr::codes::PAIRING_PENDING {
+                if let Ok(mut map) = host.pending_peer_pairs.lock() {
+                    map.remove(&pairing_id);
+                }
+            }
+            let msg = match code.as_str() {
+                tamma_saqr::codes::PAIRING_PENDING => {
+                    "Approve the 4-character code on the other computer first, then finish connecting."
+                }
+                tamma_saqr::codes::PAIRING_REJECTED => {
+                    "The other computer rejected the pairing request."
+                }
+                _ => "Could not finish connecting to the other computer.",
+            };
+            return Err(
+                RpcError::new(ErrorCode::InvalidRequest, msg).with_data(json!({"code": code}))
+            );
+        }
+    };
+
+    let session = pending_sess.finish(&m2).map_err(rpc_error)?;
+    let secret = *session.envelope_secret();
+    let generation = session.generation;
+    let envelope_epoch = u64::from(session.envelope_epoch);
+    let label = custom_label.unwrap_or_else(|| "Paired computer".to_owned());
+
+    let host_for_reg = host.clone();
+    let registered = tokio::task::spawn_blocking(move || {
+        let rt = host_for_reg.runtime()?;
+        let _ = host_for_reg.sync_owner(&rt);
+        rt.register_outbound_desktop_peer(&tamma_saqr::OutboundDesktopPeer {
+            device_id: &device_id,
+            label: &label,
+            platform: current_platform(),
+            jkt: &jkt,
+            signing_public: &signing_pub,
+            noise_public: &noise_pub,
+            remote_host_id: &remote_host_id,
+            peer_route: &route,
+            generation,
+            envelope_epoch,
+            envelope_secret: &secret,
+        })
+    })
+    .await
+    .map_err(|_| RpcError::new(ErrorCode::Internal, "saqr task failed"))?
+    .map_err(rpc_error)?;
+
+    if let Ok(mut map) = host.pending_peer_pairs.lock() {
+        map.remove(&pairing_id);
+    }
+    Ok(registered)
+}
+
 pub(crate) async fn dispatch(
     state: &Arc<ServerState>,
     method: &str,
@@ -731,8 +1056,23 @@ pub(crate) async fn dispatch(
             "saqr is not configured for this daemon",
         )
     })?;
+    // N1: `remote.envelope.ingest` is accepted ONLY over the authenticated remote gateway or
+    // relay transport, never over local IPC.
+    if method == "remote.envelope.ingest" {
+        return Err(RpcError::new(
+            ErrorCode::InvalidRequest,
+            "remote.envelope.ingest is only accepted over the remote gateway or relay transport",
+        )
+        .with_data(json!({"code": tamma_saqr::codes::METHOD_FORBIDDEN})));
+    }
     if matches!(method, "remote.config.get" | "remote.config.set") {
         return super::gateway::settings(state, method, raw).await;
+    }
+    if method == "device.peer.connect" {
+        return peer_connect(host, raw.unwrap_or_else(|| json!({}))).await;
+    }
+    if method == "device.peer.complete" {
+        return peer_complete(host, raw.unwrap_or_else(|| json!({}))).await;
     }
     let method = method.to_owned();
     let raw = raw.unwrap_or_else(|| json!({}));

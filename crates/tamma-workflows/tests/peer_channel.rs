@@ -796,3 +796,64 @@ fn offline_retry_is_bounded_per_tick() {
         .unwrap();
     assert_eq!(tick3["delivered"], 5);
 }
+
+#[test]
+fn offline_retry_respects_per_tick_time_budget() {
+    #[derive(Debug)]
+    struct SlowOfflineTransport {
+        clock: Arc<tamma_providers::clock::ManualClock>,
+    }
+    impl PeerTransport for SlowOfflineTransport {
+        fn local_computer_name(&self) -> String {
+            "MacBook Pro".into()
+        }
+        fn verify_peer(&self, _to_device_id: &str) -> Result<String, (String, String)> {
+            Ok("Mac Studio".into())
+        }
+        fn send_request(&self, _envelope: &PeerEnvelope) -> RemoteDelivery {
+            // Simulate each unreachable peer attempt consuming 500 ms.
+            self.clock.advance(500);
+            RemoteDelivery::Offline {
+                computer_name: "Mac Studio".into(),
+            }
+        }
+    }
+
+    let h = Harness::new();
+    let wf = h.open();
+    wf.set_peer_transport(Arc::new(SlowOfflineTransport {
+        clock: h.clock.clone(),
+    }));
+
+    for i in 0..8 {
+        let pending = wf
+            .orc_peer_send(
+                json!({
+                    "message_id": format!("pm-time-{i}"),
+                    "from_project_id": "proj-a",
+                    "to_project_id": "proj-b",
+                    "to_device_id": "dev-studio",
+                    "text": format!("Slow peer {i}"),
+                    "timeout_ms": 600_000,
+                }),
+                "orc:proj-a:1",
+            )
+            .unwrap();
+        let inbox = wf.task_inbox(json!({})).unwrap();
+        let task = inbox["tasks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["task_id"] == pending["task_id"])
+            .unwrap();
+        desktop_respond(&wf, task, "accept");
+    }
+
+    // With a 1200 ms time budget and 500 ms per attempt, the tick must stop early after 3 attempts
+    // (0ms -> 500ms -> 1000ms -> 1500ms >= 1200ms) instead of scanning all 8.
+    let res = wf
+        .orc_peer_retry_offline(json!({"force": true, "max_duration_ms": 1_200}))
+        .unwrap();
+    assert_eq!(res["still_offline"], 3, "{res}");
+    assert_eq!(res["stopped_early"], true, "{res}");
+}

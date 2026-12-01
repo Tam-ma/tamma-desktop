@@ -14,7 +14,6 @@ use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
-use ed25519_dalek::VerifyingKey;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -26,7 +25,7 @@ use crate::client::htu;
 use crate::dpop::{ath_for, jwk_thumbprint, verify_proof, ReplayCache, VerifyOptions};
 use crate::envelope::{FrameHeader, FrameType};
 use crate::error::{codes, ErrorKind, Result, SaqrError};
-use crate::keys::{AccountAttestation, HostIdentity};
+use crate::keys::HostIdentity;
 use crate::noise::{prologue, Responder, Transport};
 use crate::qr::{PairingQr, RouteHint, PAIRING_TTL_MS};
 use crate::record::{encode_records, seal_frame, split_records, Reassembler};
@@ -197,6 +196,23 @@ pub struct VerifiedPeerDevice {
     pub online: bool,
 }
 
+/// Parameters for registering a remote desktop computer after this computer completes
+/// SAS-verified pairing and receives a Noise IK session grant from that computer.
+#[derive(Debug, Clone, Copy)]
+pub struct OutboundDesktopPeer<'a> {
+    pub device_id: &'a str,
+    pub label: &'a str,
+    pub platform: &'a str,
+    pub jkt: &'a str,
+    pub signing_public: &'a str,
+    pub noise_public: &'a str,
+    pub remote_host_id: &'a str,
+    pub peer_route: &'a str,
+    pub generation: u64,
+    pub envelope_epoch: u64,
+    pub envelope_secret: &'a [u8; 32],
+}
+
 /// The Saqr host runtime.
 pub struct Saqr {
     cfg: SaqrConfig,
@@ -207,7 +223,6 @@ pub struct Saqr {
     sink: EventSink,
     executor: RwLock<Option<Arc<dyn CommandExecutor>>>,
     owner_subject: RwLock<Option<String>>,
-    account_verifier: RwLock<Option<VerifyingKey>>,
 }
 
 impl std::fmt::Debug for Saqr {
@@ -446,7 +461,6 @@ impl Saqr {
             sink,
             executor: RwLock::new(None),
             owner_subject: RwLock::new(None),
-            account_verifier: RwLock::new(None),
         };
         saqr.expire_pending()?;
         let _ = saqr.flush();
@@ -465,16 +479,106 @@ impl Saqr {
         self.owner_subject.read().ok().and_then(|s| s.clone())
     }
 
-    /// Installs (or clears) the Ed25519 verifying key used to validate [`AccountAttestation`]s
-    /// during desktop peer pairing. When set, unattested desktop peer pairing requests are refused.
-    pub fn set_account_verifier(&self, key: Option<VerifyingKey>) {
-        if let Ok(mut slot) = self.account_verifier.write() {
-            *slot = key;
+    /// Registers a remote desktop peer on the initiating computer after SAS-confirmed pairing
+    /// and a Noise IK session grant returned `(generation, envelope_epoch, envelope_secret)`.
+    ///
+    /// Trust comes from the signed-in host account (`owner_subject`), the 4-character SAS code
+    /// confirmed on both screens, and Desktop-session gating in `tammad`.
+    pub fn register_outbound_desktop_peer(&self, peer: &OutboundDesktopPeer<'_>) -> Result<Value> {
+        let Some(local_owner) = self.owner_subject() else {
+            return Err(SaqrError::unauthenticated(
+                codes::SIGN_IN_REQUIRED,
+                "sign in before pairing another computer",
+            ));
+        };
+        if !is_handle(peer.device_id, 8, 128) || !is_handle(peer.remote_host_id, 4, 128) {
+            return Err(bad_params("desktop peer identifiers are malformed"));
         }
-    }
-
-    fn account_verifier(&self) -> Option<VerifyingKey> {
-        self.account_verifier.read().ok().and_then(|g| *g)
+        let label = clean_label(peer.label)?;
+        let platform = clean_platform(peer.platform)?;
+        let route = validate_peer_route(peer.peer_route)?;
+        let now = self.now();
+        let mut conn = self.db()?;
+        let tx = conn.transaction()?;
+        tx.execute(
+            &format!(
+                "INSERT INTO devices ({DEVICE_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, NULL, ?8, ?9, 1, 0, 'desktop', ?10, ?11, ?12)
+                 ON CONFLICT (device_id) DO UPDATE SET label = excluded.label, platform = excluded.platform, jkt = excluded.jkt,
+                   signing_public = excluded.signing_public, noise_public = excluded.noise_public, generation = excluded.generation,
+                   status = 'active', approved_at = excluded.approved_at, revoked_at = NULL, last_seen_at = excluded.last_seen_at,
+                   envelope_epoch = excluded.envelope_epoch, push_enabled = 1, repair_required = 0, device_kind = 'desktop',
+                   remote_host_id = excluded.remote_host_id, account_subject = excluded.account_subject,
+                   peer_route = excluded.peer_route"
+            ),
+            params![
+                peer.device_id,
+                label,
+                platform,
+                peer.jkt,
+                peer.signing_public,
+                peer.noise_public,
+                i64_of(peer.generation),
+                i64_of(now),
+                i64_of(peer.envelope_epoch),
+                peer.remote_host_id,
+                local_owner,
+                route,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE envelope_keys SET retire_after = ?2 WHERE device_id = ?1 AND epoch != ?3 AND retire_after IS NULL",
+            params![
+                peer.device_id,
+                i64_of(now + sealed::MAX_ENVELOPE_TTL_MS),
+                i64_of(peer.envelope_epoch)
+            ],
+        )?;
+        let wrapped = self.root.wrap(
+            &ctx_envelope(peer.device_id, peer.envelope_epoch),
+            peer.envelope_secret.as_slice(),
+        )?;
+        tx.execute(
+            "INSERT OR REPLACE INTO envelope_keys (device_id, epoch, wrapped_secret, created_at, retire_after) VALUES (?1, ?2, ?3, ?4, NULL)",
+            params![
+                peer.device_id,
+                i64_of(peer.envelope_epoch),
+                wrapped,
+                i64_of(now)
+            ],
+        )?;
+        let noise_fp = b64url_decode(peer.noise_public)
+            .map(|k| fingerprint(&k))
+            .unwrap_or_default();
+        emit(
+            &tx,
+            "DEVICE.PAIRING.APPROVED",
+            json!({
+                "device_id": peer.device_id,
+                "status": "active",
+                "label": label,
+                "platform": platform,
+                "deviceKind": "desktop",
+                "jkt": peer.jkt,
+                "noiseFingerprint": noise_fp,
+                "generation": peer.generation,
+                "approvedAt": now,
+            }),
+            Some(peer.device_id),
+        )?;
+        tx.commit()?;
+        drop(conn);
+        let _ = self.flush();
+        Ok(json!({
+            "deviceId": peer.device_id,
+            "label": label,
+            "platform": platform,
+            "deviceKind": "desktop",
+            "remoteHostId": peer.remote_host_id,
+            "peerRoute": route,
+            "generation": peer.generation,
+            "envelopeEpoch": peer.envelope_epoch,
+            "status": "active",
+        }))
     }
 
     /// Configures a direct WebSocket route (`ws://` or `wss://`) for reaching a paired desktop peer.
@@ -1105,12 +1209,14 @@ impl Saqr {
             .ok_or_else(|| bad_params("`jwk` must be an Ed25519 public JWK"))?;
         let jkt = jwk_thumbprint(&signing_public);
 
-        // Desktop peers must prove same-account ownership while the host is signed in; never
-        // trust or persist a self-asserted wire `accountSubject` claim.
-        let attested_subject = if device_kind == "desktop" {
-            let Some(ref rhost) = remote_host_id else {
+        // Desktop peer trust comes from: (1) signed-in host account identity (`owner_subject`,
+        // fail-closed when signed out), (2) mandatory 4-character SAS confirmation on both screens,
+        // and (3) Desktop-session host vouching at `device.pair.approve`. A self-asserted wire
+        // `accountSubject` is checked only for immediate mismatch rejection and is NEVER persisted.
+        if device_kind == "desktop" {
+            if remote_host_id.is_none() {
                 return Err(bad_params("desktop peer pairing requires `remoteHostId`"));
-            };
+            }
             let Some(local_owner) = self.owner_subject() else {
                 return Err(SaqrError::unauthenticated(
                     codes::SIGN_IN_REQUIRED,
@@ -1125,36 +1231,8 @@ impl Saqr {
                     ));
                 }
             }
-            if let Some(verifier) = self.account_verifier() {
-                let raw_att = v.get("accountAttestation").ok_or_else(|| {
-                    SaqrError::forbidden(
-                        codes::PEER_OWNER_MISMATCH,
-                        "desktop peer pairing requires a signed account attestation",
-                    )
-                })?;
-                let att: AccountAttestation =
-                    serde_json::from_value(raw_att.clone()).map_err(|_| {
-                        SaqrError::forbidden(
-                            codes::PEER_OWNER_MISMATCH,
-                            "account attestation is malformed",
-                        )
-                    })?;
-                let verified = att.verify(&verifier, device_id, rhost, &jkt, now)?;
-                if verified != local_owner {
-                    return Err(SaqrError::forbidden(
-                        codes::PEER_OWNER_MISMATCH,
-                        "cannot pair a computer signed in to a different account",
-                    ));
-                }
-                Some(verified.to_owned())
-            } else {
-                // No attestation verifier installed: never persist the unverified wire claim.
-                // Approval will bind ownership strictly from the signed-in host + confirmed SAS.
-                None
-            }
-        } else {
-            None
-        };
+        }
+        let persisted_request_subject: Option<String> = None;
 
         // Invitation: count the attempt first so failures consume the budget.
         let invitation_id = {
@@ -1245,7 +1323,7 @@ impl Saqr {
             conn.execute(
                 "INSERT INTO pairing_requests (request_id, invitation_id, device_id, label, platform, jkt, signing_public, noise_public, sas, status, created_at, expires_at, device_kind, remote_host_id, account_subject)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11, ?12, ?13, ?14)",
-                params![request_id, invitation_id, device_id, label, platform, jkt, b64url(&signing_public), b64url(&rs), sas, i64_of(now), i64_of(expires_at), device_kind, remote_host_id, attested_subject],
+                params![request_id, invitation_id, device_id, label, platform, jkt, b64url(&signing_public), b64url(&rs), sas, i64_of(now), i64_of(expires_at), device_kind, remote_host_id, persisted_request_subject],
             )?;
             emit(
                 &conn,
@@ -1295,7 +1373,7 @@ impl Saqr {
         self.expire_pending()?;
         let conn = self.db()?;
         let mut stmt = conn.prepare(
-            "SELECT request_id, device_id, label, platform, jkt, sas, expires_at, created_at FROM pairing_requests WHERE status = 'pending' ORDER BY created_at",
+            "SELECT request_id, device_id, label, platform, jkt, sas, expires_at, created_at, device_kind FROM pairing_requests WHERE status = 'pending' ORDER BY created_at",
         )?;
         let rows = stmt.query_map([], |r| {
             let jkt: String = r.get(4)?;
@@ -1304,6 +1382,7 @@ impl Saqr {
                 "deviceId": r.get::<_, String>(1)?,
                 "label": r.get::<_, String>(2)?,
                 "platform": r.get::<_, String>(3)?,
+                "deviceKind": r.get::<_, String>(8)?,
                 "jktPrefix": jkt.chars().take(8).collect::<String>(),
                 "sas": r.get::<_, String>(5)?,
                 "expiresAt": r.get::<_, i64>(6)?,
@@ -1436,23 +1515,9 @@ impl Saqr {
                     ));
                 }
             }
-            if self.account_verifier().is_some() {
-                // `peer_subject` in `pairing_requests` is ONLY populated from a verified
-                // cryptographic `AccountAttestation` during `pair_handshake`.
-                if peer_subject.as_deref() != Some(local_owner.as_str()) {
-                    return Err(SaqrError::forbidden(
-                        codes::PEER_OWNER_MISMATCH,
-                        "cannot approve a computer without a verified same-account attestation",
-                    ));
-                }
-            } else if let Some(attested) = peer_subject.as_deref() {
-                if attested != local_owner {
-                    return Err(SaqrError::forbidden(
-                        codes::PEER_OWNER_MISMATCH,
-                        "cannot approve a computer signed in to a different account",
-                    ));
-                }
-            }
+            // Stamp `account_subject` strictly from the signed-in host's verified `owner_subject`
+            // after mandatory SAS confirmation on both screens (host vouching, never wire claims).
+            let _ = peer_subject;
             Some(local_owner)
         } else {
             // Phones are never stamped with an account subject and may never act as desktop peers.
@@ -1476,7 +1541,7 @@ impl Saqr {
                    status = 'active', approved_at = excluded.approved_at, revoked_at = NULL, envelope_epoch = excluded.envelope_epoch,
                    push_enabled = 1, repair_required = 0, device_kind = excluded.device_kind,
                    remote_host_id = excluded.remote_host_id, account_subject = excluded.account_subject,
-                   peer_route = COALESCE(excluded.peer_route, devices.peer_route)"
+                   peer_route = excluded.peer_route"
             ),
             params![device_id, label, platform, jkt, signing_public, noise_public, i64_of(generation), i64_of(now), i64_of(epoch), device_kind, remote_host_id, approved_subject, peer_route],
         )?;

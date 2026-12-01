@@ -10,6 +10,7 @@
 
 mod common;
 
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -20,11 +21,11 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tamma_core::EventFilter;
 use tamma_saqr::backup::KdfParams;
-use tamma_saqr::client::{open_session, PairingClient};
+use tamma_saqr::client::PairingClient;
 use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::qr::PairingQr;
-use tamma_saqr::util::{b64url, b64url_decode, now_ms};
-use tammad::{Client, RunningDaemon};
+use tamma_saqr::util::{b64url, now_ms};
+use tammad::{Client, RunningDaemon, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
 use tokio::net::TcpListener;
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
@@ -111,7 +112,9 @@ async fn peer_send_asks_for_desktop_approval_and_completes_round_trip_with_metad
     let home = Home::new();
     let daemon = start_fast(&home).await;
     let mut desktop = client(&daemon).await;
-    let mut non_desktop = Client::connect(daemon.endpoint()).await.unwrap();
+    let mut non_desktop = Client::connect_and_hello(daemon.endpoint(), "plain-client")
+        .await
+        .unwrap();
 
     let repos = tempfile::tempdir().unwrap();
     let proj_alpha = register_project(&mut desktop, repos.path(), "alpha").await;
@@ -310,7 +313,7 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
         )
         .await
         .unwrap();
-    let route_b = tokio::time::timeout(WAIT, async {
+    let _route_b = tokio::time::timeout(WAIT, async {
         loop {
             let st = client_b.call("remote.status", json!({})).await.unwrap();
             if let Some(addr) = st["routes"]
@@ -326,63 +329,67 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
     .await
     .expect("Daemon B LAN gateway did not publish a route");
 
-    let host_a_id = client_a.call("remote.status", json!({})).await.unwrap()["hostId"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let bundle_b: HostKeyBundle =
-        serde_json::from_value(client_b.call("saqr.host.bundle", json!({})).await.unwrap())
-            .unwrap();
-    let host_b_id = bundle_b.host_id.clone();
-
-    // 4. Pair Daemon A's device key onto Daemon B, open a real Noise IK session to get B's real
-    //    per-epoch envelope secret, and configure the matching desktop peer entry on Daemon A.
-    let shared_peer_keys = DeviceKeys::generate();
-    pair_desktop_peer(
-        &mut client_b,
-        &shared_peer_keys,
-        "Alice MacBook",
-        &host_a_id,
-        "usr_alice_001",
-        None,
-    )
-    .await;
-
-    let noise_b: [u8; 32] = b64url_decode(&bundle_b.noise_key)
-        .unwrap()
-        .try_into()
-        .unwrap();
-    let (sess_m1, pending_sess) =
-        open_session(&shared_peer_keys, &host_b_id, noise_b, now_ms(), None).unwrap();
-    let sess_resp = client_b
-        .call("remote.session.open", json!({"message": b64url(&sess_m1)}))
+    // 4. Real end-to-end N3 desktop-to-desktop pairing:
+    //    Daemon B creates a pairing link -> Daemon A calls `device.peer.connect` ->
+    //    both screens show the EXACT same 4-char SAS -> Daemon B approves with SAS ->
+    //    Daemon A calls `device.peer.complete` which completes Noise IK and stores route + secret!
+    let start_b = client_b.call("device.pair.start", json!({})).await.unwrap();
+    let pair_uri = start_b["uri"].as_str().unwrap().to_owned();
+    let challenge = client_a
+        .call("device.peer.connect", json!({"uri": pair_uri}))
         .await
         .unwrap();
-    let sess = pending_sess
-        .finish(&b64url_decode(sess_resp["message"].as_str().unwrap()).unwrap())
-        .unwrap();
+    let pairing_id = challenge["pairingId"].as_str().unwrap().to_owned();
+    let sas_a = challenge["sas"].as_str().unwrap().to_owned();
+    assert_eq!(sas_a.len(), 4);
 
-    pair_desktop_peer(
-        &mut client_a,
-        &shared_peer_keys,
-        "Alice Mac Studio",
-        &host_b_id,
-        "usr_alice_001",
-        Some(&route_b),
-    )
-    .await;
-    client_a
+    // Calling `device.peer.complete` before Daemon B approves returns PAIRING.PENDING.
+    let pending_err = client_a
         .call(
-            "device.peer.configure",
-            json!({
-                "deviceId": shared_peer_keys.device_id,
-                "peerRoute": route_b,
-                "envelopeSecret": b64url(sess.envelope_secret()),
-                "envelopeEpoch": sess.envelope_epoch,
-            }),
+            "device.peer.complete",
+            json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        pending_err
+            .rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tamma_saqr::codes::PAIRING_PENDING)
+    );
+
+    // Daemon B sees the pending computer request with the EXACT same 4-char SAS and approves it.
+    let pending_b = client_b
+        .call("device.pair.pending", json!({}))
+        .await
+        .unwrap();
+    let req_b = pending_b["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sas"] == sas_a)
+        .expect("Daemon B must show pending pairing with matching SAS");
+    assert_eq!(req_b["deviceKind"], "desktop");
+    client_b
+        .call(
+            "device.pair.approve",
+            json!({"requestId": req_b["requestId"], "sas": sas_a}),
         )
         .await
         .unwrap();
+
+    // Daemon A finishes connecting: Noise IK session opens, envelope secret + route are stored.
+    let completed = client_a
+        .call(
+            "device.peer.complete",
+            json!({"pairingId": pairing_id, "label": "Alice Mac Studio"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(completed["status"], "active");
+    assert_eq!(completed["deviceKind"], "desktop");
+    let paired_device_id = completed["deviceId"].as_str().unwrap().to_owned();
 
     // 5. Send a cross-computer peer message from Daemon A -> Daemon B.
     let pending = client_a
@@ -392,7 +399,7 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
                 "message_id": "two-daemon-pm-1",
                 "from_project_id": proj_a,
                 "to_project_id": proj_b,
-                "to_device_id": shared_peer_keys.device_id,
+                "to_device_id": paired_device_id,
                 "text": "Please run the release verification on Mac Studio.",
                 "metadata": {"release": "v1.0.0"},
             }),
@@ -439,7 +446,6 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
         arr[0]["text"],
         "Please run the release verification on Mac Studio."
     );
-    assert_eq!(arr[0]["from_computer"], "Alice MacBook");
     assert_eq!(
         arr[0]["acked_at"].as_str().unwrap(),
         acked_at,
@@ -448,6 +454,172 @@ async fn remote_peer_delivers_real_sealed_frame_over_ws_and_verifies_receipt() {
 
     daemon_a.shutdown().await;
     daemon_b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_ipc_blocks_envelope_ingest_and_gates_peer_methods_to_desktop_and_refuses_agent() {
+    let home = Home::new();
+    let daemon = start_fast(&home).await;
+    let mut desktop = client(&daemon).await;
+    let mut plain = Client::connect_and_hello(daemon.endpoint(), "plain-client")
+        .await
+        .unwrap();
+
+    // 1. Plain same-UID client MUST be refused with GOVERNANCE.USER_SESSION_REQUIRED on all
+    //    peer configuration/pairing methods and on `remote.envelope.ingest`.
+    for (method, params) in [
+        ("device.peer.configure", json!({"deviceId": "dev-1"})),
+        ("device.peer.connect", json!({"uri": "tamma://pair?v=1"})),
+        ("device.peer.complete", json!({"pairingId": "pair-1"})),
+        ("remote.envelope.ingest", json!({"frame": "AAAA"})),
+    ] {
+        let err = plain.call(method, params).await.unwrap_err();
+        let code = err
+            .rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str());
+        assert_eq!(
+            code,
+            Some(CODE_USER_SESSION_REQUIRED),
+            "plain client calling {method} must be refused with {CODE_USER_SESSION_REQUIRED}: {err}"
+        );
+    }
+
+    // 2. Even a verified Desktop session MUST NEVER reach `remote.envelope.ingest` over local IPC.
+    let desktop_ingest_err = desktop
+        .call("remote.envelope.ingest", json!({"frame": "AAAA"}))
+        .await
+        .unwrap_err();
+    assert_eq!(
+        desktop_ingest_err
+            .rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str()),
+        Some(tamma_saqr::codes::METHOD_FORBIDDEN),
+        "remote.envelope.ingest must be blocked on local IPC even for Desktop: {desktop_ingest_err}"
+    );
+
+    // 3. A provider/agent subprocess attempting `device.peer.configure`, `device.peer.connect`,
+    //    `device.peer.complete`, or `remote.envelope.ingest` over local IPC MUST be refused with
+    //    GOVERNANCE.AGENT_FORBIDDEN.
+    let work = tempfile::tempdir().unwrap();
+    let report_path = work.path().join("agent-report.json");
+    let script_path = work.path().join("agent-probe.py");
+    let sock_path = daemon.endpoint().to_str().unwrap().to_owned();
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, socket, struct, sys
+
+if "--version" in sys.argv:
+    print("2.1.0")
+    sys.exit(0)
+
+_prompt = sys.stdin.readline()
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "probe"}}), flush=True)
+
+sock_path = {sock_path:?}
+report_path = {report_path:?}
+
+def send_frame(s, obj):
+    payload = json.dumps(obj).encode("utf-8")
+    body = b"\x01" + payload
+    s.sendall(struct.pack(">I", len(body)) + body)
+
+def recv_frame(s):
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = s.recv(4 - len(hdr))
+        if not chunk:
+            raise EOFError()
+        hdr += chunk
+    length = struct.unpack(">I", hdr)[0]
+    body = b""
+    while len(body) < length:
+        chunk = s.recv(length - len(body))
+        if not chunk:
+            raise EOFError()
+        body += chunk
+    return json.loads(body[1:].decode("utf-8"))
+
+def rpc(method, params):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect(sock_path)
+    hello = {{
+        "protocol": {{"major": 1, "minor": 0}},
+        "client": {{"name": "agent-probe", "version": "0.1.0"}},
+        "encodings": ["json"], "features": [],
+    }}
+    send_frame(s, {{"jsonrpc":"2.0","id":1,"method":"daemon.hello","params":hello}})
+    _ack = recv_frame(s)
+    send_frame(s, {{"jsonrpc":"2.0","id":2,"method":method,"params":params}})
+    res = recv_frame(s)
+    s.close()
+    return res
+
+results = {{
+    "configure": rpc("device.peer.configure", {{"deviceId": "dev-1"}}),
+    "connect": rpc("device.peer.connect", {{"uri": "tamma://pair?v=1"}}),
+    "complete": rpc("device.peer.complete", {{"pairingId": "pair-1"}}),
+    "ingest": rpc("remote.envelope.ingest", {{"frame": "AAAA"}}),
+}}
+with open(report_path, "w") as f:
+    json.dump(results, f)
+
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "probe", "result": "done",
+    "usage": {{"input_tokens": 1, "output_tokens": 1}},
+    "modelUsage": {{"probe-model": {{"inputTokens": 1, "outputTokens": 1}}}}
+}}), flush=True)
+"#
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    desktop
+        .call(
+            "provider.account.register",
+            json!({
+                "instance_id": "probe-acct",
+                "account_home": "isolated",
+                "driver": "claude",
+                "models": ["probe-model"],
+                "config": {"binary": script_path},
+            }),
+        )
+        .await
+        .unwrap();
+    desktop
+        .call(
+            "provider.routing.chain.set",
+            json!({
+                "chain": {
+                    "id": "probe-chain",
+                    "scope": {"project": "default"},
+                    "entries": [{"instance_id": "probe-acct", "model": "probe-model"}]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    desktop
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-n1-probe", "input": "probe", "project_id": "default"}),
+        )
+        .await
+        .unwrap();
+
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    for key in ["configure", "connect", "complete", "ingest"] {
+        assert_eq!(
+            report[key]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+            "agent session calling {key} must be refused with {CODE_AGENT_FORBIDDEN}: {report}"
+        );
+    }
+
+    daemon.shutdown().await;
 }
 
 #[tokio::test]

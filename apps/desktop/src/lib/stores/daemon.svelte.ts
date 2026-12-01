@@ -15,11 +15,13 @@ import {
   extractRemoteTransportSettings,
   normalizeDeviceList,
   normalizePairingInvitation,
+  normalizePeerConnectChallenge,
   normalizePendingList,
   normalizeRemoteStatus,
   sortDevices,
   type PairedDevice,
   type PairingInvitation,
+  type PeerConnectChallenge,
   type PendingPairingRequest,
   type RemoteStatus,
   type RemoteTransportSettings,
@@ -699,6 +701,26 @@ export class DaemonStore {
       existing.activeSessions = 0;
       existing.pushEnabled = false;
     }
+    await this.loadDevices().catch(() => {});
+    return result;
+  }
+
+  async connectComputerPeer(uri: string, route?: string): Promise<PeerConnectChallenge> {
+    const raw = await this.request("daemon_call", {
+      op: route ? { op: "device_peer_connect", uri, route } : { op: "device_peer_connect", uri },
+    });
+    const challenge = normalizePeerConnectChallenge(raw);
+    if (!challenge) throw new Error("Could not start pairing with the other computer.");
+    return challenge;
+  }
+
+  async completeComputerPeer(pairingId: string, label?: string): Promise<unknown> {
+    const trimmed = label?.trim();
+    const result = await this.request("daemon_call", {
+      op: trimmed
+        ? { op: "device_peer_complete", pairing_id: pairingId, label: trimmed }
+        : { op: "device_peer_complete", pairing_id: pairingId },
+    });
     await this.loadDevices().catch(() => {});
     return result;
   }

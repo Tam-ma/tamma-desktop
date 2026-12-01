@@ -11,7 +11,7 @@ use zeroize::Zeroizing;
 use crate::dpop::{ath_for, build_proof, ProofClaims};
 use crate::envelope::{FrameHeader, FrameType};
 use crate::error::{codes, Result, SaqrError};
-use crate::keys::{AccountAttestation, DeviceKeys, HostKeyBundle, VerifiedHostKeys};
+use crate::keys::{DeviceKeys, HostKeyBundle, VerifiedHostKeys};
 use crate::noise::{prologue, Initiator, Transport};
 use crate::qr::PairingQr;
 use crate::record::{
@@ -46,7 +46,6 @@ pub struct PairingClient<'a> {
     device_kind: String,
     remote_host_id: Option<String>,
     account_subject: Option<String>,
-    account_attestation: Option<AccountAttestation>,
 }
 
 impl<'a> PairingClient<'a> {
@@ -73,7 +72,6 @@ impl<'a> PairingClient<'a> {
             device_kind: "phone".to_owned(),
             remote_host_id: None,
             account_subject: None,
-            account_attestation: None,
         })
     }
 
@@ -86,15 +84,6 @@ impl<'a> PairingClient<'a> {
         self.device_kind = "desktop".to_owned();
         self.remote_host_id = Some(remote_host_id.into());
         self.account_subject = Some(account_subject.into());
-        self
-    }
-
-    /// Marks this pairing request as a desktop peer carrying a signed [`AccountAttestation`].
-    pub fn with_desktop_peer_attestation(mut self, attestation: AccountAttestation) -> Self {
-        self.device_kind = "desktop".to_owned();
-        self.remote_host_id = Some(attestation.remote_host_id.clone());
-        self.account_subject = Some(attestation.account_subject.clone());
-        self.account_attestation = Some(attestation);
         self
     }
 
@@ -166,9 +155,6 @@ impl<'a> PairingClient<'a> {
         }
         if let Some(account_subject) = &self.account_subject {
             payload["accountSubject"] = json!(account_subject);
-        }
-        if let Some(attestation) = &self.account_attestation {
-            payload["accountAttestation"] = json!(attestation);
         }
         let mut init = Initiator::new(
             self.device.noise_secret(),

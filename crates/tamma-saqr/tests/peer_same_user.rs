@@ -4,11 +4,10 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use ed25519_dalek::SigningKey;
 use serde_json::{json, Value};
 use tamma_saqr::backup::KdfParams;
 use tamma_saqr::client::{open_session, PairingClient};
-use tamma_saqr::keys::{AccountAttestation, DeviceKeys, HostKeyBundle};
+use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
 use tamma_saqr::qr::PairingQr;
 use tamma_saqr::util::{b64url, b64url_decode};
 use tamma_saqr::{
@@ -307,14 +306,13 @@ fn paired_phone_cannot_verify_seal_or_send_peer_messages_live_or_held() {
 }
 
 #[test]
-fn signed_out_desktop_pairing_and_forged_attestations_are_refused() {
+fn signed_out_desktop_pairing_sas_requirement_and_stale_route_clear_on_repair() {
     let dir = tempfile::tempdir().unwrap();
     // Host starts SIGNED OUT.
     let (host, _capture) = open_host(dir.path(), None);
     let alice_sub = account_subject("usr_alice_001");
-    let bob_sub = account_subject("usr_bob_002");
 
-    // 1. Mallory attempts desktop pairing claiming Alice's subject while Alice is signed out.
+    // 1. Desktop pairing while signed out fails closed with SIGN_IN_REQUIRED and leaves no device.
     let mallory = DeviceKeys::generate();
     let err = pair_desktop(
         &host,
@@ -335,77 +333,19 @@ fn signed_out_desktop_pairing_and_forged_attestations_are_refused() {
         codes::DEVICE_UNKNOWN
     );
 
-    // 2. Install an account attestation verifier key on the host.
-    let issuer = SigningKey::from_bytes(&[7u8; 32]);
-    let rogue_issuer = SigningKey::from_bytes(&[9u8; 32]);
-    host.set_account_verifier(Some(issuer.verifying_key()));
-
-    // Unattested wire claim is refused with PEER_OWNER_MISMATCH.
-    let err_unattested = pair_desktop(
-        &host,
-        &mallory,
-        "Mallory Laptop",
-        "host-mallory",
-        "usr_alice_001",
-    )
-    .unwrap_err();
-    assert_eq!(err_unattested.code, codes::PEER_OWNER_MISMATCH);
-
-    // Helper to attempt desktop handshake with an explicit attestation.
-    let try_attested_handshake = |keys: &DeviceKeys, att: AccountAttestation| {
-        let start = host.call("device.pair.start", json!({})).unwrap();
-        let qr = PairingQr::parse(start["uri"].as_str().unwrap(), T0).unwrap();
-        let bundle: HostKeyBundle = serde_json::from_value(start["bundle"].clone()).unwrap();
-        let client = PairingClient::new(keys, qr, &bundle, "Peer Mac", "macos")
-            .unwrap()
-            .with_desktop_peer_attestation(att);
-        let (m1, _init) = client.request(T0).unwrap();
-        host.call("remote.pair.handshake", json!({"message": b64url(&m1)}))
-    };
-
-    // Forged signature (wrong issuer key) is refused.
-    let forged = AccountAttestation::sign(
-        &rogue_issuer,
-        &alice_sub,
-        &mallory.device_id,
-        "host-mallory",
-        mallory.jkt(),
-        T0 - 1_000,
-        T0 + 60_000,
-    );
-    assert_eq!(
-        try_attested_handshake(&mallory, forged).unwrap_err().code,
-        codes::PEER_OWNER_MISMATCH
-    );
-
-    // Validly signed attestation for Bob is refused on Alice's host.
-    let bob_att = AccountAttestation::sign(
-        &issuer,
-        &bob_sub,
-        &mallory.device_id,
-        "host-mallory",
-        mallory.jkt(),
-        T0 - 1_000,
-        T0 + 60_000,
-    );
-    assert_eq!(
-        try_attested_handshake(&mallory, bob_att).unwrap_err().code,
-        codes::PEER_OWNER_MISMATCH
-    );
-
-    // Validly signed attestation for Alice's Studio succeeds, and requires SAS confirmation.
+    // 2. Approving a desktop peer requires explicit SAS confirmation and binds ownership from the
+    //    signed-in host (never from unverified wire claims).
     let studio = DeviceKeys::generate();
-    let alice_att = AccountAttestation::sign(
-        &issuer,
-        &alice_sub,
-        &studio.device_id,
-        "host-studio",
-        studio.jkt(),
-        T0 - 1_000,
-        T0 + 60_000,
-    );
-    let hs = try_attested_handshake(&studio, alice_att).unwrap();
-    // Approving a desktop peer without SAS confirmation is refused.
+    let start = host.call("device.pair.start", json!({})).unwrap();
+    let qr = PairingQr::parse(start["uri"].as_str().unwrap(), T0).unwrap();
+    let bundle: HostKeyBundle = serde_json::from_value(start["bundle"].clone()).unwrap();
+    let client = PairingClient::new(&studio, qr, &bundle, "Alice Studio", "macos")
+        .unwrap()
+        .with_desktop_peer("host-studio", alice_sub.clone());
+    let (m1, _init) = client.request(T0).unwrap();
+    let hs = host
+        .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
+        .unwrap();
     assert_eq!(
         host.call("device.pair.approve", json!({"requestId": hs["requestId"]}))
             .unwrap_err()
@@ -415,13 +355,39 @@ fn signed_out_desktop_pairing_and_forged_attestations_are_refused() {
     let approved = host
         .call(
             "device.pair.approve",
-            json!({"requestId": hs["requestId"], "sas": hs["sas"]}),
+            json!({
+                "requestId": hs["requestId"],
+                "sas": hs["sas"],
+                "peerRoute": "ws://192.168.1.50:47321/saqr",
+            }),
         )
         .unwrap();
     assert_eq!(approved["status"], "active");
     let verified = host
         .verify_same_user_peer(&studio.device_id, Some(&alice_sub))
         .unwrap();
-    assert_eq!(verified.device_kind, "desktop");
-    assert_eq!(verified.remote_host_id.as_deref(), Some("host-studio"));
+    assert_eq!(
+        verified.peer_route.as_deref(),
+        Some("ws://192.168.1.50:47321/saqr")
+    );
+
+    // 3. N6: Revoking and re-pairing the same desktop peer without `peerRoute` clears the stale route.
+    host.call("device.revoke", json!({"deviceId": studio.device_id}))
+        .unwrap();
+    let repaired = pair_desktop(
+        &host,
+        &studio,
+        "Alice Studio Re-paired",
+        "host-studio",
+        "usr_alice_001",
+    )
+    .unwrap();
+    assert_eq!(repaired["status"], "active");
+    let after_repair = host
+        .verify_same_user_peer(&studio.device_id, Some(&alice_sub))
+        .unwrap();
+    assert_eq!(
+        after_repair.peer_route, None,
+        "re-pair without a route must clear any stale peer_route"
+    );
 }

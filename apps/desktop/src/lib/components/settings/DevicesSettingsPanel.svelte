@@ -17,6 +17,7 @@
     validateRelayUrl,
     type PairedDevice,
     type PairingInvitation,
+    type PeerConnectChallenge,
     type PendingPairingRequest,
     type RemoteRouteKind,
   } from "../../devices/model";
@@ -52,6 +53,16 @@
   let startingPair = $state(false);
   let copiedUri = $state(false);
   let nowTick = $state(Date.now());
+
+  // "Add another computer" pairing flow (`device.peer.connect` -> `device.peer.complete`).
+  let addingComputer = $state(false);
+  let peerUriDraft = $state("");
+  let peerLabelDraft = $state("");
+  let connectingPeer = $state(false);
+  let completingPeer = $state(false);
+  let peerChallenge = $state<PeerConnectChallenge | null>(null);
+  let peerError = $state<string | null>(null);
+  let peerStatus = $state<string | null>(null);
 
   // Pending approval & revocation mutations.
   let decidingRequestId = $state<string | null>(null);
@@ -198,6 +209,55 @@
     copiedUri = false;
   }
 
+  function openAddComputer(): void {
+    addingComputer = true;
+    peerError = null;
+    peerStatus = null;
+  }
+
+  function closeAddComputer(): void {
+    addingComputer = false;
+    peerChallenge = null;
+    peerUriDraft = "";
+    peerLabelDraft = "";
+    peerError = null;
+  }
+
+  async function startComputerConnect(): Promise<void> {
+    const uri = peerUriDraft.trim();
+    if (!uri) return;
+    connectingPeer = true;
+    peerError = null;
+    peerStatus = null;
+    try {
+      const challenge = await daemon.connectComputerPeer(uri);
+      nowTick = Date.now();
+      peerChallenge = challenge;
+    } catch (e) {
+      peerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      connectingPeer = false;
+    }
+  }
+
+  async function finishComputerConnect(): Promise<void> {
+    if (!peerChallenge) return;
+    completingPeer = true;
+    peerError = null;
+    try {
+      await daemon.completeComputerPeer(peerChallenge.pairingId, peerLabelDraft);
+      peerStatus = i18n.t("devices.computer.connected");
+      addingComputer = false;
+      peerChallenge = null;
+      peerUriDraft = "";
+      peerLabelDraft = "";
+    } catch (e) {
+      peerError = e instanceof Error ? e.message : String(e);
+    } finally {
+      completingPeer = false;
+    }
+  }
+
   async function copyPairingUri(): Promise<void> {
     if (!invitation) return;
     try {
@@ -286,6 +346,15 @@
       </button>
       <button
         type="button"
+        class="btn btn-sm"
+        disabled={daemonOffline || connectingPeer || completingPeer}
+        data-testid="add-computer-btn"
+        onclick={openAddComputer}
+      >
+        <Icon name="server" size={13} />{i18n.t("devices.addComputer")}
+      </button>
+      <button
+        type="button"
         class="btn btn-sm btn-primary"
         disabled={daemonOffline || startingPair}
         data-testid="pair-phone-btn"
@@ -358,6 +427,9 @@
               <div class="min-w-0 flex-1 space-y-1">
                 <div class="flex flex-wrap items-center gap-2">
                   <span class="text-sm font-semibold text-fg">{req.label}</span>
+                  {#if req.deviceKind === "desktop"}
+                    <span class="chip bg-surface-2 text-fg">{i18n.t("devices.list.kindComputer")}</span>
+                  {/if}
                   <span class="chip bg-surface-2 text-muted">{formatPlatform(req.platform)}</span>
                   {#if req.jktPrefix}
                     <span class="font-mono text-2xs text-faint">
@@ -428,6 +500,117 @@
           </div>
         {/each}
       </div>
+    </section>
+  {/if}
+
+  <!-- Add another computer flow (SAS-confirmed same-account desktop pairing) -->
+  {#if showDevices && (addingComputer || peerStatus)}
+    <section class="space-y-2.5" aria-labelledby="devices-computer-heading" data-testid="pair-computer-section">
+      {#if addingComputer}
+        <div class="flex items-center justify-between px-1">
+          <h3 id="devices-computer-heading" class="text-sm font-semibold text-fg">
+            {i18n.t("devices.computer.heading")}
+          </h3>
+          <button
+            type="button"
+            class="btn btn-sm btn-ghost"
+            data-testid="close-add-computer-btn"
+            onclick={closeAddComputer}
+          >
+            <Icon name="x" size={13} />{i18n.t("devices.computer.close")}
+          </button>
+        </div>
+
+        <div class="card space-y-4 p-4">
+          {#if !peerChallenge}
+            <p class="text-xs leading-relaxed text-muted">{i18n.t("devices.computer.instructions")}</p>
+            <div class="space-y-3">
+              <div class="space-y-1">
+                <label for="peer-pairing-uri" class="text-xs font-medium text-fg">
+                  {i18n.t("devices.computer.uriLabel")}
+                </label>
+                <input
+                  id="peer-pairing-uri"
+                  type="text"
+                  class="field w-full font-mono text-xs"
+                  placeholder={i18n.t("devices.computer.uriPlaceholder")}
+                  bind:value={peerUriDraft}
+                  disabled={daemonOffline || connectingPeer}
+                  data-testid="peer-uri-input"
+                />
+              </div>
+              <div class="space-y-1">
+                <label for="peer-computer-name" class="text-xs font-medium text-fg">
+                  {i18n.t("devices.computer.nameLabel")}
+                </label>
+                <input
+                  id="peer-computer-name"
+                  type="text"
+                  class="field w-full text-xs"
+                  placeholder={i18n.t("devices.computer.namePlaceholder")}
+                  bind:value={peerLabelDraft}
+                  disabled={daemonOffline || connectingPeer}
+                  data-testid="peer-label-input"
+                />
+              </div>
+              <div class="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  class="btn btn-sm btn-primary"
+                  disabled={daemonOffline || connectingPeer || !peerUriDraft.trim()}
+                  data-testid="connect-peer-btn"
+                  onclick={() => void startComputerConnect()}
+                >
+                  <Icon name="link" size={13} />
+                  {connectingPeer ? i18n.t("devices.computer.connecting") : i18n.t("devices.computer.connect")}
+                </button>
+              </div>
+            </div>
+          {:else}
+            {@const sasChars = formatSasChars(peerChallenge.sas)}
+            <p class="text-xs leading-relaxed text-muted">{i18n.t("devices.computer.verifyHint")}</p>
+            <div
+              class="flex flex-col gap-3 rounded-xl border-2 border-sas-border bg-sas-surface p-4 sm:flex-row sm:items-center sm:justify-between"
+              data-testid="peer-sas-box"
+            >
+              <div class="space-y-1.5">
+                <p class="text-2xs font-semibold uppercase tracking-wider text-muted">
+                  {i18n.t("devices.pending.codeLabel")}
+                </p>
+                <div
+                  class="flex items-center gap-2"
+                  aria-label="{i18n.t('devices.pending.codeLabel')}: {peerChallenge.sas}"
+                  data-testid="peer-sas-code"
+                >
+                  {#each sasChars as ch, idx (`peer-${peerChallenge.pairingId}-${idx}`)}
+                    <span
+                      class="flex h-12 w-11 items-center justify-center rounded-lg border border-sas-border bg-bg font-mono text-3xl font-bold tabular-nums text-sas-fg"
+                    >
+                      {ch}
+                    </span>
+                  {/each}
+                </div>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-primary self-end sm:self-center"
+                disabled={daemonOffline || completingPeer}
+                data-testid="complete-peer-btn"
+                onclick={() => void finishComputerConnect()}
+              >
+                <Icon name="check" size={13} />
+                {completingPeer ? i18n.t("devices.computer.finishing") : i18n.t("devices.computer.finish")}
+              </button>
+            </div>
+          {/if}
+
+          {#if peerError}
+            <p class="text-xs text-danger" role="alert" data-testid="peer-connect-error">{peerError}</p>
+          {/if}
+        </div>
+      {:else if peerStatus}
+        <p class="px-1 text-xs text-ok" role="status" data-testid="peer-connect-status">{peerStatus}</p>
+      {/if}
     </section>
   {/if}
 
@@ -638,6 +821,11 @@
                   aria-hidden="true"
                 ></span>
                 <span class="text-sm font-medium text-fg">{device.label}</span>
+                {#if device.deviceKind === "desktop"}
+                  <span class="chip bg-surface-2 text-fg" data-testid="device-kind-computer">
+                    {i18n.t("devices.list.kindComputer")}
+                  </span>
+                {/if}
                 <span class="chip bg-surface-2 text-muted">{formatPlatform(device.platform)}</span>
                 {#if isLive}
                   <span class="chip border-ok/40 bg-ok/15 text-ok">

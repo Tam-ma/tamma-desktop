@@ -936,6 +936,16 @@ pub enum DaemonOp {
     DeviceRevoke {
         device_id: String,
     },
+    DevicePeerConnect {
+        uri: String,
+        #[serde(default)]
+        route: Option<String>,
+    },
+    DevicePeerComplete {
+        pairing_id: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
     // -- Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs) ---------
     // Write/delete/presence/verify only; there is deliberately no key readback op.
     DecisionKeySet {
@@ -2980,6 +2990,37 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("deviceId".into(), json!(id("device_id", device_id)?));
             "device.revoke"
         }
+        DaemonOp::DevicePeerConnect { uri, route } => {
+            let trimmed = uri.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 2_048
+                || trimmed.chars().any(char::is_control)
+                || !trimmed.starts_with("tamma://pair?")
+            {
+                return Err(bad("paste a valid pairing link from your other computer"));
+            }
+            m.insert("uri".into(), json!(trimmed));
+            if let Some(r) = route.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if r.len() > 256
+                    || r.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || !(r.starts_with("ws://") || r.starts_with("wss://"))
+                {
+                    return Err(bad("route must be a ws:// or wss:// address"));
+                }
+                m.insert("route".into(), json!(r));
+            }
+            "device.peer.connect"
+        }
+        DaemonOp::DevicePeerComplete { pairing_id, label } => {
+            m.insert("pairingId".into(), json!(id("pairing_id", pairing_id)?));
+            if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if lbl.chars().count() > 64 || lbl.chars().any(char::is_control) {
+                    return Err(bad("computer name must be 1-64 printable characters"));
+                }
+                m.insert("label".into(), json!(lbl));
+            }
+            "device.peer.complete"
+        }
         DaemonOp::DecisionKeySet { key } => {
             let trimmed = key.0.trim();
             if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.chars().any(char::is_control)
@@ -4121,6 +4162,14 @@ mod tests {
             (
                 json!({"op": "device_revoke", "device_id": "dev-1"}),
                 "device.revoke",
+            ),
+            (
+                json!({"op": "device_peer_connect", "uri": "tamma://pair?v=1&host=h1&sfp=a&nfp=b&inv=c&exp=1"}),
+                "device.peer.connect",
+            ),
+            (
+                json!({"op": "device_peer_complete", "pairing_id": "pair-1", "label": "Mac Studio"}),
+                "device.peer.complete",
             ),
         ];
         for (raw, expected_method) in cases {

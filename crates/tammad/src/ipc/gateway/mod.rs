@@ -226,11 +226,13 @@ pub(super) enum PeerWireOutcome {
     Refused(String),
 }
 
-/// Sends a sealed `Purpose::DesktopPeer` frame to a paired peer's direct WebSocket gateway
-/// (`op = 6`) and waits for the peer's sealed receipt (`[6, ...bytes]`) or refusal (`[255, ...code]`).
-pub(super) async fn send_peer_envelope_ws(
+/// Sends one binary gateway op (`1` bundle, `2` pair handshake, `3` session open, `6` sealed
+/// envelope) to a peer's WebSocket gateway and waits (bounded) for the matching binary reply or
+/// `255` refusal code.
+pub(super) async fn gateway_rpc_ws(
     route_url: &str,
-    sealed_frame: &[u8],
+    op: u8,
+    payload: &[u8],
     wait_timeout: Duration,
 ) -> Result<PeerWireOutcome, Error> {
     let req = route_url.into_client_request()?;
@@ -239,9 +241,9 @@ pub(super) async fn send_peer_envelope_ws(
         connect_async_with_config(req, Some(limits()), true),
     )
     .await??;
-    let mut packet = Vec::with_capacity(1 + sealed_frame.len());
-    packet.push(6);
-    packet.extend_from_slice(sealed_frame);
+    let mut packet = Vec::with_capacity(1 + payload.len());
+    packet.push(op);
+    packet.extend_from_slice(payload);
     timeout(wait_timeout, ws.send(Message::binary(packet))).await??;
     let reply = loop {
         let next = timeout(wait_timeout, ws.next()).await?;
@@ -252,21 +254,33 @@ pub(super) async fn send_peer_envelope_ws(
             }
             Some(Ok(Message::Pong(_))) => continue,
             Some(Ok(Message::Close(_))) | None => {
-                return Err("peer closed connection before acknowledging".into());
+                return Err("peer closed connection before replying".into());
             }
             Some(Ok(_)) => return Err("unexpected non-binary peer reply".into()),
             Some(Err(e)) => return Err(e.into()),
         }
     };
     let _ = ws.close(None).await;
-    let (op, payload) = reply.split_first().ok_or("empty peer gateway reply")?;
-    match *op {
-        6 => Ok(PeerWireOutcome::Receipt(payload.to_vec())),
-        255 => Ok(PeerWireOutcome::Refused(
-            String::from_utf8_lossy(payload).into_owned(),
-        )),
-        _ => Err("unexpected peer gateway op".into()),
+    let (reply_op, reply_payload) = reply.split_first().ok_or("empty peer gateway reply")?;
+    if *reply_op == op {
+        Ok(PeerWireOutcome::Receipt(reply_payload.to_vec()))
+    } else if *reply_op == 255 {
+        Ok(PeerWireOutcome::Refused(
+            String::from_utf8_lossy(reply_payload).into_owned(),
+        ))
+    } else {
+        Err("unexpected peer gateway op".into())
     }
+}
+
+/// Sends a sealed `Purpose::DesktopPeer` frame to a paired peer's direct WebSocket gateway
+/// (`op = 6`) and waits for the peer's sealed receipt (`[6, ...bytes]`) or refusal (`[255, ...code]`).
+pub(super) async fn send_peer_envelope_ws(
+    route_url: &str,
+    sealed_frame: &[u8],
+    wait_timeout: Duration,
+) -> Result<PeerWireOutcome, Error> {
+    gateway_rpc_ws(route_url, 6, sealed_frame, wait_timeout).await
 }
 
 async fn serve(stream: TcpStream, host: Arc<SaqrHost>, svc: Arc<Saqr>) -> Result<(), Error> {

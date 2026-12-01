@@ -234,6 +234,43 @@ class SaqrTestTransport implements Transport {
         }
         return { deviceId: op.device_id, status: "revoked", sessionsClosed: 0 } as CommandResult<K>;
       }
+      case "device_peer_connect": {
+        return {
+          pairingId: "pair-comp-1",
+          sas: "K7M2",
+          remoteHostId: "host-studio-1",
+          route: "ws://192.168.1.40:47321/saqr",
+          expiresAt: this.nowMs() + 5 * 60_000,
+        } as CommandResult<K>;
+      }
+      case "device_peer_complete": {
+        const label = op.label ?? "Paired computer";
+        const approvedAt = this.nowMs();
+        this.devices.push({
+          deviceId: "dev-mac-studio",
+          label,
+          platform: "macos",
+          deviceKind: "desktop",
+          peerRoute: "ws://192.168.1.40:47321/saqr",
+          jkt: "jkt-studio-1",
+          noiseFingerprint: "nfp-studio-1",
+          generation: 1,
+          status: "active",
+          approvedAt,
+          revokedAt: null,
+          lastSeenAt: approvedAt,
+          envelopeEpoch: 1,
+          pushEnabled: true,
+          repairRequired: false,
+          activeSessions: 0,
+        });
+        return {
+          deviceId: "dev-mac-studio",
+          label,
+          deviceKind: "desktop",
+          status: "active",
+        } as CommandResult<K>;
+      }
       default:
         return {} as CommandResult<K>;
     }
@@ -462,5 +499,37 @@ describe("Settings → Devices (mobile pairing UI)", () => {
     } finally {
       unwire();
     }
+  });
+
+  it("pairs another computer with SAS confirmation and shows it with a Computer badge", async () => {
+    render(DevicesSettingsPanel);
+    await screen.findByTestId("devices-empty");
+
+    await userEvent.click(screen.getByTestId("add-computer-btn"));
+    const uriInput = await screen.findByTestId("peer-uri-input");
+    const labelInput = screen.getByTestId("peer-label-input");
+
+    await userEvent.type(uriInput, "tamma://pair?v=1&host=host-studio-1&sfp=a&nfp=b&inv=tok&exp=9999999999999");
+    await userEvent.type(labelInput, "Mac Studio");
+    await userEvent.click(screen.getByTestId("connect-peer-btn"));
+
+    const sasEl = await screen.findByTestId("peer-sas-code");
+    expect(sasEl.textContent?.replace(/\s+/g, "")).toBe("K7M2");
+    expect(daemonCallOps(transport)).toContainEqual({
+      op: "device_peer_connect",
+      uri: "tamma://pair?v=1&host=host-studio-1&sfp=a&nfp=b&inv=tok&exp=9999999999999",
+    });
+
+    await userEvent.click(screen.getByTestId("complete-peer-btn"));
+    expect(await screen.findByTestId("peer-connect-status")).toHaveTextContent("Connected to your other computer.");
+    expect(daemonCallOps(transport)).toContainEqual({
+      op: "device_peer_complete",
+      pairing_id: "pair-comp-1",
+      label: "Mac Studio",
+    });
+
+    const row = await screen.findByTestId("paired-device-row");
+    expect(row).toHaveTextContent("Mac Studio");
+    expect(screen.getByTestId("device-kind-computer")).toHaveTextContent("Computer");
   });
 });
