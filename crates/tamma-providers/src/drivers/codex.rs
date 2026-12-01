@@ -112,14 +112,27 @@ impl RpcChannel {
 }
 
 /// What to start: program, argv, the complete child environment and the working directory.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct RpcLaunch {
     pub program: String,
     pub args: Vec<String>,
     /// The complete environment (the child starts from an empty one).
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    /// Registry tracking spawned child PIDs for governance checks.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
+
+impl PartialEq for RpcLaunch {
+    fn eq(&self, other: &Self) -> bool {
+        self.program == other.program
+            && self.args == other.args
+            && self.env == other.env
+            && self.cwd == other.cwd
+    }
+}
+
+impl Eq for RpcLaunch {}
 
 impl Debug for RpcLaunch {
     // Environment values may carry bound credentials; only names are shown.
@@ -256,7 +269,7 @@ impl RpcLauncher for ProcessLauncher {
             };
             ProviderError::new(ErrorKind::Unavailable, msg)
         })?;
-        let pid_guard = tamma_core::agent_pids::register(child.id());
+        let pid_guard = launch.agent_pids.register(child.id());
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -1304,6 +1317,7 @@ impl CodexDriver {
             env: ctx.env.vars().clone(),
             // One process serves many workspaces: the per-thread `cwd` is sent on the wire.
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
+            agent_pids: ctx.agent_pids.clone(),
         }
     }
 
@@ -1787,6 +1801,7 @@ impl CodexDriver {
             args: Self::exec_args(req, &servers)?,
             env: ctx.env.vars().clone(),
             cwd: ctx.cwd.clone().unwrap_or_else(|| ctx.profile_root.clone()),
+            agent_pids: ctx.agent_pids.clone(),
         };
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, false);
         conn.close_stdin();

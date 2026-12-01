@@ -172,7 +172,12 @@ impl DaemonConfig {
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
             providers: tamma_providers::HubConfig::for_state_root(&state_root),
-            workflows: tamma_workflows::WorkflowsConfig::for_state_root(&state_root),
+            // Placeholder registry on the config template; `tammad::start` always binds
+            // `ServerState`'s fresh per-daemon `AgentPidRegistry` in `open_workflows`.
+            workflows: tamma_workflows::WorkflowsConfig::for_state_root(
+                &state_root,
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
@@ -297,7 +302,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
-    let pty = Arc::new(tamma_pty::PtySupervisor::new(config.pty.clone()));
+    let pty = Arc::new(tamma_pty::PtySupervisor::new(
+        config.pty.clone(),
+        server_state.agent_pids.clone(),
+    ));
     pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
     server_state.pty = pty;
     server_state.workspace = workspace;
@@ -322,7 +330,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     server_state.decisions = Some(decisions.clone());
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);
-    server_state.providers = open_providers(&store, provider_config, decisions.clone()).await;
+    server_state.providers = open_providers(
+        &store,
+        provider_config,
+        decisions.clone(),
+        server_state.agent_pids.clone(),
+    )
+    .await;
     server_state.native = open_native(&store, &config).await;
     let forge_connectors = Arc::new(std::sync::OnceLock::new());
     server_state.workflows = open_workflows(
@@ -334,6 +348,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         forge_connectors.clone(),
         decisions,
         server_state.native.clone(),
+        server_state.agent_pids.clone(),
     )
     .await;
     if let Some(wf) = &server_state.workflows {
@@ -415,6 +430,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             service: service.clone(),
             hub: server_state.providers.clone(),
             runtime: tokio::runtime::Handle::current(),
+            agent_pids: server_state.agent_pids.clone(),
         }));
     }
     if let (Some(wf), Some(saqr_host)) = (&server_state.workflows, &server_state.saqr) {
@@ -516,10 +532,13 @@ async fn open_providers(
     store: &Store,
     config: tamma_providers::HubConfig,
     decisions: Arc<dyn tamma_decide::DecisionEngine>,
+    agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 ) -> Option<Arc<tamma_providers::ProviderHub>> {
     let sink = crate::ipc::provider_event_sink(store.clone());
-    match tokio::task::spawn_blocking(move || tamma_providers::ProviderHub::open(config, sink))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        tamma_providers::ProviderHub::open(config, sink, agent_pids)
+    })
+    .await
     {
         Ok(Ok(mut hub)) => {
             hub.decisions = decisions;
@@ -551,13 +570,15 @@ async fn open_workflows(
     connectors: Arc<std::sync::OnceLock<std::sync::Weak<tamma_connectors::Connectors>>>,
     decisions: Arc<dyn tamma_decide::DecisionEngine>,
     native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 ) -> Option<Arc<tamma_workflows::Workflows>> {
     let mut cfg = config.workflows.clone();
     let workspace_for_issues = workspace.clone();
     if !config.workflow_ports_injected {
-        cfg.ports = tamma_workflows::Ports::default();
+        cfg.ports = tamma_workflows::Ports::with_agent_pids(agent_pids.clone());
         cfg.ports.runner = Arc::new(tamma_workflows::ports::ProcessRunner {
             terminate_tree: Some(tamma_pty::process::terminate_tree),
+            agent_pids: agent_pids.clone(),
         });
         if let Some(ws) = &workspace {
             cfg.ports.forge = Arc::new(crate::workflow_forge::WorkflowForge {
@@ -575,6 +596,7 @@ async fn open_workflows(
             cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
         }
     }
+    cfg.ports.agent_pids = agent_pids;
     if !config.workflow_ports_injected || config.decision_engine.is_some() {
         cfg.ports.decisions = decisions;
     }
@@ -858,6 +880,7 @@ async fn open_brain(
             .map(Arc::downgrade)
             .unwrap_or_default(),
         None,
+        state.agent_pids.clone(),
     );
     exec.projects = state.threads.as_ref().map(Arc::downgrade);
     let exec = Arc::new(exec);

@@ -290,6 +290,14 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 "Run an arbitrary command.",
             ),
             d(
+                "tool:visual_verify.preview_command",
+                "command-execution",
+                "command",
+                true,
+                85,
+                "Start a project preview command for screen checks.",
+            ),
+            d(
                 "tool:test_run",
                 "ci-and-test",
                 "command",

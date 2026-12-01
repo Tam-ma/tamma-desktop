@@ -2893,6 +2893,7 @@ impl Workflows {
             "effect:forge.pr.merge" => "This adds the reviewed commit to the project’s base branch.",
             "agent-action:implement-task" => "This allows implementation to begin in the project worktree.",
             "agent-action:visual-verify" => "This opens the app in a background browser (no visible window), checks layout, links, images, and contrast, and saves screenshots outside the project.",
+            "tool:visual_verify.preview_command" => "This starts the project's local preview command so Tamma can check the app's screens.",
             _ => title,
         };
         let summary_text = summary_override.unwrap_or(default_summary).to_owned();
@@ -3613,7 +3614,10 @@ mod tests {
     fn waiting_driver_hands_off_before_its_guard_drops() {
         let dir = tempfile::tempdir().expect("tempdir");
         let wf = Workflows::open(
-            crate::WorkflowsConfig::new(dir.path().into()),
+            crate::WorkflowsConfig::new(
+                dir.path().into(),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
             std::sync::Arc::new(|_| Ok(())),
         )
         .expect("open workflow store");

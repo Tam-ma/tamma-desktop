@@ -140,7 +140,8 @@ pub struct TerminalInfo {
 pub struct SpawnSpec {
     pub login: bool,
     /// `true` only when opened by a verified Desktop capability session for an interactive user
-    /// terminal. Otherwise `TAMMA_AGENT_SESSION=1` and `agent_pids::register` are applied.
+    /// terminal. Otherwise `TAMMA_AGENT_SESSION=1` and the supervisor's
+    /// `AgentPidRegistry::register` are applied.
     pub user_opened: bool,
     pub cwd: PathBuf,
     pub argv: Vec<String>,
@@ -197,6 +198,7 @@ pub(crate) struct SpawnContext {
     pub max_bytes: usize,
     pub grace: Duration,
     pub events: Option<EventSink>,
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
 impl Terminal {
@@ -263,7 +265,7 @@ impl Terminal {
         drop(pair.slave);
         let pid = child.process_id();
         let agent_pid_guard = if !spec.user_opened {
-            pid.map(tamma_core::agent_pids::register)
+            pid.map(|p| ctx.agent_pids.register(p))
         } else {
             None
         };

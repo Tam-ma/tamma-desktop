@@ -69,20 +69,23 @@ pub struct Ports {
     pub hub: Option<Arc<tamma_providers::ProviderHub>>,
     /// Native runtime hosting the headless browser broker for visual UI verification.
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
+    /// Per-daemon registry where spawned workflow commands and preview servers register their PIDs.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
-impl Default for Ports {
-    fn default() -> Self {
+impl Ports {
+    pub fn with_agent_pids(agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
         Ports {
             decisions: Arc::new(tamma_decide::RulesEngine),
             agent: Arc::new(UnavailableAgent),
             implementer: Arc::new(UnavailableImplementer),
-            runner: Arc::new(ProcessRunner::default()),
+            runner: Arc::new(ProcessRunner::new(agent_pids.clone())),
             forge: Arc::new(NoForge),
             chat: Arc::new(LocalChat),
             workspace: None,
             hub: None,
             native: None,
+            agent_pids,
         }
     }
 }
@@ -155,10 +158,10 @@ pub struct WorkflowsConfig {
 }
 
 impl WorkflowsConfig {
-    pub fn new(dir: PathBuf) -> Self {
+    pub fn new(dir: PathBuf, agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
         WorkflowsConfig {
             dir,
-            ports: Ports::default(),
+            ports: Ports::with_agent_pids(agent_pids),
             clock: Arc::new(SystemClock),
             faults: Faults::new(),
             limits: Limits::default(),
@@ -166,8 +169,11 @@ impl WorkflowsConfig {
         }
     }
 
-    pub fn for_state_root(root: &tamma_core::StateRoot) -> Self {
-        Self::new(root.path().join("workflows"))
+    pub fn for_state_root(
+        root: &tamma_core::StateRoot,
+        agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    ) -> Self {
+        Self::new(root.path().join("workflows"), agent_pids)
     }
 }
 

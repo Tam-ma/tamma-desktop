@@ -112,7 +112,9 @@ pub struct ServerState {
     pub native_consent_executable: Option<std::path::PathBuf>,
     /// Per-launch user-session capability secret for governance/policy changes (redacted `Debug`).
     pub user_session_secret: super::UserSessionSecret,
-    /// Extra tracked agent PIDs (used in tests alongside the global `tamma_core::agent_pids` set).
+    /// Per-daemon registry of live provider/agent/runner child PIDs (isolated per daemon instance).
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// Extra tracked agent PIDs (used in tests alongside `agent_pids`).
     extra_agent_pids: Mutex<std::collections::HashSet<u32>>,
     /// Tamma AI remote workflow Brain client (Wave 14C); `None` if its state failed to open.
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
@@ -133,6 +135,7 @@ impl ServerState {
         let turns = Arc::new(tamma_providers::turns::ActiveTurnRegistry::new(
             super::provider_event_sink(store.clone()),
         ));
+        let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         ServerState {
             notice_cache: Default::default(),
             decisions: None,
@@ -146,6 +149,7 @@ impl ServerState {
             workspace: None,
             pty: Arc::new(tamma_pty::PtySupervisor::new(
                 tamma_pty::SupervisorConfig::default(),
+                agent_pids.clone(),
             )),
             workspace_roots: Vec::new(),
             providers: None,
@@ -158,6 +162,7 @@ impl ServerState {
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
+            agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             turns,

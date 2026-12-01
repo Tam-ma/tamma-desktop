@@ -9,11 +9,52 @@ use std::collections::HashMap;
 use std::os::windows::io::AsRawHandle;
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Threading::{
+    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+
+use super::governance::SnapshotError;
+
+const ERROR_NOT_ENOUGH_MEMORY: i32 = 8;
+const ERROR_NO_MORE_FILES: i32 = 18;
+const ERROR_BAD_LENGTH: i32 = 24;
+const ERROR_INSUFFICIENT_BUFFER: i32 = 122;
+const ERROR_PARTIAL_COPY: i32 = 299;
+
+/// Classifies Win32 errors from Toolhelp32 snapshot/walk APIs.
+///
+/// `ERROR_BAD_LENGTH` is explicitly documented by Microsoft as retryable when the process table
+/// changes during `CreateToolhelp32Snapshot`; the remaining codes are observed transient
+/// conditions under heavy process churn.
+fn is_transient_snapshot_error(code: Option<i32>) -> bool {
+    matches!(
+        code,
+        Some(
+            ERROR_BAD_LENGTH
+                | ERROR_PARTIAL_COPY
+                | ERROR_INSUFFICIENT_BUFFER
+                | ERROR_NOT_ENOUGH_MEMORY
+                | ERROR_NO_MORE_FILES
+        )
+    )
+}
+
+fn classify_os_error(code: Option<i32>) -> SnapshotError {
+    if is_transient_snapshot_error(code) {
+        SnapshotError::Transient(code)
+    } else {
+        SnapshotError::Permanent(code)
+    }
+}
+
+fn classify_last_error() -> SnapshotError {
+    classify_os_error(std::io::Error::last_os_error().raw_os_error())
+}
 
 struct OwnedHandle(HANDLE);
 
@@ -50,11 +91,16 @@ pub(crate) fn client_pid(pipe: &NamedPipeServer) -> Option<u32> {
     (ok != 0 && pid != 0).then_some(pid)
 }
 
-/// Snapshots the Windows process table as `pid -> parent_pid`.
-pub(crate) fn process_parents() -> Option<HashMap<u32, u32>> {
+/// Single attempt to snapshot the Windows process table as `pid -> parent_pid`.
+///
+/// Transient errors such as `ERROR_BAD_LENGTH` (documented by Microsoft as retryable when the
+/// process table changes during snapshot creation) return [`SnapshotError::Transient`] so the
+/// caller can retry a bounded number of times before failing closed.
+pub(crate) fn try_process_parents() -> Result<HashMap<u32, u32>, SnapshotError> {
     // SAFETY: `CreateToolhelp32Snapshot` with `TH32CS_SNAPPROCESS` takes no pointers and returns
     // either a valid snapshot handle or `INVALID_HANDLE_VALUE`.
-    let snap = OwnedHandle::from_raw(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
+    let snap = OwnedHandle::from_raw(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })
+        .ok_or_else(classify_last_error)?;
     let mut entry = PROCESSENTRY32W {
         dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
         ..PROCESSENTRY32W::default()
@@ -63,10 +109,49 @@ pub(crate) fn process_parents() -> Option<HashMap<u32, u32>> {
     // SAFETY: `snap.raw()` is a live toolhelp snapshot handle and `entry.dwSize` is initialized
     // to `size_of::<PROCESSENTRY32W>()`.
     let mut ok = unsafe { Process32FirstW(snap.raw(), &mut entry) };
+    if ok == 0 {
+        return Err(classify_last_error());
+    }
     while ok != 0 {
         parents.insert(entry.th32ProcessID, entry.th32ParentProcessID);
         // SAFETY: same live snapshot handle and valid initialized `PROCESSENTRY32W`.
         ok = unsafe { Process32NextW(snap.raw(), &mut entry) };
     }
-    Some(parents)
+    let err = std::io::Error::last_os_error().raw_os_error();
+    if err != Some(ERROR_NO_MORE_FILES) {
+        return Err(classify_os_error(err));
+    }
+    Ok(parents)
+}
+
+/// Returns a live Windows process's creation timestamp (100ns ticks since 1601-01-01 UTC), if
+/// readable. Used to detect recycled parent PIDs (a real parent cannot be created after its child).
+pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: `OpenProcess` with `PROCESS_QUERY_LIMITED_INFORMATION` takes no pointers and
+    // returns either a valid handle or NULL.
+    let handle =
+        OwnedHandle::from_raw(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })?;
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `handle.raw()` is a valid process handle and all four `FILETIME` pointers are
+    // valid writable stack locals.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.raw(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }

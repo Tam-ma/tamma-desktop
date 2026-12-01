@@ -17,7 +17,7 @@ use serde_json::{json, Value};
 
 use crate::error::{CuError, Result};
 
-const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+const DEFAULT_TIMEOUT: Duration = Duration::from_secs(25);
 const MAX_FRAME_BYTES: usize = 32 * 1024 * 1024;
 
 /// A buffered CDP event received while waiting for a command response.

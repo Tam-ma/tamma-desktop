@@ -31,6 +31,7 @@ fn chat() -> (Arc<ScriptedFactory>, HubChat) {
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );
@@ -119,6 +120,7 @@ fn a_fallback_reply_names_the_options_it_dropped() {
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );

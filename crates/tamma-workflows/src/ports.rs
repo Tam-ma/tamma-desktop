@@ -706,10 +706,21 @@ pub trait CommandRunner: Send + Sync + Debug {
 
 /// `std::process` runner: argv only (no shell interpolation of untrusted text), cleared
 /// environment limited to toolchain paths, stdin closed, bounded output tail, hard timeout.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct ProcessRunner {
     /// Optional host process-tree termination before reaping a timed-out child.
     pub terminate_tree: Option<fn(u32, Duration)>,
+    /// Registry tracking spawned command child PIDs for governance checks.
+    pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+}
+
+impl ProcessRunner {
+    pub fn new(agent_pids: tamma_core::agent_pids::AgentPidRegistry) -> Self {
+        ProcessRunner {
+            terminate_tree: None,
+            agent_pids,
+        }
+    }
 }
 
 const TAIL_BYTES: usize = 8 * 1024;
@@ -778,7 +789,7 @@ impl ProcessRunner {
                 }
             }
         };
-        let _pid_guard = tamma_core::agent_pids::register(child.id());
+        let _pid_guard = self.agent_pids.register(child.id());
         let readers: Vec<_> = [
             child
                 .stdout
@@ -1185,9 +1196,10 @@ mod tests {
     #[test]
     fn process_runner_runs_argv_without_a_shell_and_times_out() {
         let dir = std::env::temp_dir();
-        let ok = ProcessRunner::default().run(&dir, &["true".into()], Duration::from_secs(5));
+        let runner = ProcessRunner::new(tamma_core::agent_pids::AgentPidRegistry::new());
+        let ok = runner.run(&dir, &["true".into()], Duration::from_secs(5));
         assert!(ok.passed());
-        let slow = ProcessRunner::default().run(
+        let slow = runner.run(
             &dir,
             &["sleep".into(), "5".into()],
             Duration::from_millis(100),

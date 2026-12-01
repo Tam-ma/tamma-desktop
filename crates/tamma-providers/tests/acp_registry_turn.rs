@@ -21,7 +21,14 @@ fn fixture() -> (tempfile::TempDir, Arc<ProviderHub>) {
             .map(|k| (k.into(), tmp.path().join(k).display().to_string())),
     );
     cfg.ambient = AmbientEnv::Fixed(env);
-    let hub = Arc::new(ProviderHub::open(cfg, Arc::new(|_| {})).unwrap());
+    let hub = Arc::new(
+        ProviderHub::open(
+            cfg,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
     let driver = "acpRegistry:kimi-code";
     let detected = hub
         .detect(serde_json::from_value(json!({"driver":driver})).unwrap())

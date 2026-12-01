@@ -14,7 +14,9 @@ use tamma_connectors::{
     vault::{MemoryVault, Secret, SecretVault},
 };
 use tamma_core::{CommandId, UserSessionAuth};
-use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
+#[cfg(unix)]
+use tammad::CODE_AGENT_FORBIDDEN;
+use tammad::{Client, CODE_USER_SESSION_REQUIRED};
 
 fn error_code(err: &tammad::ClientError) -> Option<&str> {
     err.rpc()?
@@ -247,7 +249,10 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets() {
     let dir = tempfile::tempdir().unwrap();
-    let sup = tamma_pty::PtySupervisor::new(tamma_pty::SupervisorConfig::default());
+    let sup = tamma_pty::PtySupervisor::new(
+        tamma_pty::SupervisorConfig::default(),
+        tamma_core::agent_pids::AgentPidRegistry::new(),
+    );
     let term = sup
         .spawn(
             dir.path().to_path_buf(),

