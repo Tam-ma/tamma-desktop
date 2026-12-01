@@ -326,7 +326,7 @@ pub(crate) struct NewTask {
 pub(crate) const REVIEWER_TASK: &str = "reviewer";
 
 fn options_for(kind: &str, escalated: bool) -> Value {
-    if kind == "governance_change" {
+    if kind == "governance_change" || kind == crate::orc::peer::PEER_GATE {
         return json!([
             {"id": "accept", "label": "Allow", "votes": 0, "recommended": false},
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
@@ -381,6 +381,7 @@ fn static_task_kind(kind: &str) -> &'static str {
         "clarification" => "clarification",
         "action" => "action",
         "governance_change" => "governance_change",
+        crate::orc::peer::PEER_GATE => crate::orc::peer::PEER_GATE,
         REVIEWER_TASK => REVIEWER_TASK,
         _ => "escalation",
     }
@@ -627,6 +628,11 @@ impl Workflows {
                 TaskResponse::Escalate if task.kind == "governance_change" => {
                     return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));
                 }
+                TaskResponse::RequestRevision | TaskResponse::Escalate | TaskResponse::Retry
+                    if task.kind == crate::orc::peer::PEER_GATE =>
+                {
+                    return Err(WorkflowError::invalid("peer message requests can only be allowed (accept) or denied (reject)"));
+                }
                 TaskResponse::RequestRevision if p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
                     return Err(WorkflowError::invalid("request_revision requires nonempty feedback"));
                 }
@@ -652,6 +658,13 @@ impl Workflows {
                     tamma_core::ErrorCode::InvalidRequest,
                     "GOVERNANCE.USER_SESSION_REQUIRED",
                     "only Tamma Desktop can approve or deny governance change requests",
+                ));
+            }
+            if task.kind == crate::orc::peer::PEER_GATE && !principal.starts_with("local-uid:") {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "PEER.USER_SESSION_REQUIRED",
+                    "only Tamma Desktop can approve or deny peer message requests",
                 ));
             }
             if task.kind == crate::orc::agent::HELP_GATE {
@@ -923,6 +936,22 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
+            if task.kind == crate::orc::peer::PEER_GATE {
+                let approved_peer = Workflows::record_peer_human_decision(
+                    tx,
+                    &task,
+                    p.response,
+                    principal,
+                    &now,
+                )?;
+                let updated = get_task(tx, &task.task_id)?;
+                let mut response = json!({"task": updated, "resumed": false});
+                if let Some((proj, msg_id)) = approved_peer {
+                    response["approved_peer"] = json!({"project_id": proj, "message_id": msg_id});
+                }
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, None, false));
+            }
             let updated = get_task(tx, &task.task_id)?;
             let response = json!({"task": updated, "resumed": true});
             receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
@@ -932,6 +961,17 @@ impl Workflows {
         if replayed {
             response["replayed"] = json!(true);
             return Ok(response);
+        }
+        if let Some(peer) = response
+            .as_object_mut()
+            .and_then(|o| o.remove("approved_peer"))
+        {
+            if let (Some(project_id), Some(message_id)) =
+                (peer["project_id"].as_str(), peer["message_id"].as_str())
+            {
+                let delivered = self.dispatch_approved_peer_message(project_id, message_id)?;
+                response["peer"] = delivered;
+            }
         }
         if let Some(wf) = workflow {
             if p.wait.unwrap_or(true) {

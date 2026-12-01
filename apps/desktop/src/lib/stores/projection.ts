@@ -21,6 +21,8 @@ import {
   type FailoverReason,
   type LawhDecision,
   type OrcItem,
+  type PeerMessageItem,
+  type PeerMessageStatus,
   type Project,
   type ProviderAccount,
   type RunCompletionItem,
@@ -78,6 +80,13 @@ export const PROJECTED_TYPES = [
   "PROJECT.COMPLETION.FLAGGED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
+  "ORC.PEER.APPROVAL_REQUIRED",
+  "ORC.PEER.QUEUED",
+  "ORC.PEER.SENT",
+  "ORC.PEER.RECEIVED",
+  "ORC.PEER.REPLIED",
+  "ORC.PEER.TIMED_OUT",
+  "ORC.PEER.REJECTED",
   "ORC.TOOL.COMPLETED", "ORC.TOOL.APPROVAL_REQUIRED", "ORC.TOOL.DENIED", "ORC.TOOL.FAILED",
   "ORC.BUILTIN_TOOL.COMPLETED", "ORC.TRIGGER.RECEIVED", "ORC.TRIGGER.INTERRUPTED",
   "ORC.FOCUS.REQUESTED",
@@ -757,6 +766,68 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         at: at(ev),
         streaming: false,
       });
+      return;
+    }
+    case "ORC.PEER.APPROVAL_REQUIRED":
+    case "ORC.PEER.QUEUED":
+    case "ORC.PEER.SENT":
+    case "ORC.PEER.RECEIVED":
+    case "ORC.PEER.REPLIED":
+    case "ORC.PEER.TIMED_OUT":
+    case "ORC.PEER.REJECTED": {
+      const messageId = str(p, "messageId") ?? tag(ev, "messageId");
+      if (!messageId) return;
+      const fromProjectId = str(p, "fromProjectId") ?? "";
+      const toProjectId = str(p, "toProjectId") ?? "";
+      const fromComputer = str(p, "fromComputer") ?? "This computer";
+      const toComputer = str(p, "toComputer") ?? "This computer";
+      const isInbound =
+        ev.type === "ORC.PEER.RECEIVED" ||
+        (ev.type === "ORC.PEER.REPLIED" && str(p, "direction") === "outbound");
+      const projectId =
+        str(p, "projectId") ??
+        tag(ev, "projectId") ??
+        (isInbound ? toProjectId : fromProjectId);
+      if (!projectId) return;
+      const direction: "inbound" | "outbound" = isInbound ? "inbound" : "outbound";
+      const id = `peer-${direction}-${messageId}`;
+      const existing = state.threads[projectId]?.find(
+        (item): item is PeerMessageItem => item.kind === "peer_message" && item.id === id,
+      );
+      const status: PeerMessageStatus =
+        ev.type === "ORC.PEER.APPROVAL_REQUIRED"
+          ? "pending_approval"
+          : ev.type === "ORC.PEER.QUEUED"
+            ? "queued_offline"
+            : ev.type === "ORC.PEER.SENT"
+              ? str(p, "status") === "acked" || str(p, "ackedAt") !== null
+                ? "acked"
+                : "sent"
+              : ev.type === "ORC.PEER.RECEIVED"
+                ? "acked"
+                : ev.type === "ORC.PEER.REPLIED"
+                  ? "replied"
+                  : ev.type === "ORC.PEER.TIMED_OUT"
+                    ? "timed_out"
+                    : "rejected";
+      const keys = strList(p["metadataKeys"]);
+      pushThread(state, projectId, {
+        kind: "peer_message",
+        id,
+        messageId,
+        direction,
+        fromProjectId: fromProjectId || existing?.fromProjectId || projectId,
+        fromComputer: fromComputer || existing?.fromComputer || "This computer",
+        toProjectId: toProjectId || existing?.toProjectId || projectId,
+        toComputer: toComputer || existing?.toComputer || "This computer",
+        remote: bool(p, "remote") ?? existing?.remote ?? false,
+        status,
+        metadataKeys: keys.length > 0 ? keys : (existing?.metadataKeys ?? []),
+        text: existing?.text ?? null,
+        reply: existing?.reply ?? null,
+        at: existing?.at ?? at(ev),
+      });
+      effects.push({ type: "peer.hydrate", projectId });
       return;
     }
     case "ORC.FOCUS.REQUESTED": {

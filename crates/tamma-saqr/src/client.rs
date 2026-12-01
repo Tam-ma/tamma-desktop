@@ -34,7 +34,7 @@ fn protocol_error(message: &'static str) -> SaqrError {
     SaqrError::invalid(codes::FRAME_MALFORMED, message)
 }
 
-/// Provisional pairing (phone side).
+/// Provisional pairing (phone or desktop peer side).
 #[derive(Debug)]
 pub struct PairingClient<'a> {
     device: &'a DeviceKeys,
@@ -43,6 +43,9 @@ pub struct PairingClient<'a> {
     nonce: String,
     label: String,
     platform: String,
+    device_kind: String,
+    remote_host_id: Option<String>,
+    account_subject: Option<String>,
 }
 
 impl<'a> PairingClient<'a> {
@@ -66,7 +69,22 @@ impl<'a> PairingClient<'a> {
             nonce: random_id::<16>(),
             label: label.to_owned(),
             platform: platform.to_owned(),
+            device_kind: "phone".to_owned(),
+            remote_host_id: None,
+            account_subject: None,
         })
+    }
+
+    /// Marks this pairing request as coming from another desktop computer owned by `account_subject`.
+    pub fn with_desktop_peer(
+        mut self,
+        remote_host_id: impl Into<String>,
+        account_subject: impl Into<String>,
+    ) -> Self {
+        self.device_kind = "desktop".to_owned();
+        self.remote_host_id = Some(remote_host_id.into());
+        self.account_subject = Some(account_subject.into());
+        self
     }
 
     fn transcript(&self) -> (String, String, String) {
@@ -120,17 +138,24 @@ impl<'a> PairingClient<'a> {
                 ath: Some(&ath),
             },
         );
-        let payload = json!({
+        let mut payload = json!({
             "t": "pair.request",
             "invitation": self.qr.invitation,
             "deviceId": self.device.device_id,
             "label": self.label,
             "platform": self.platform,
+            "deviceKind": self.device_kind,
             "jwk": {"kty": "OKP", "crv": "Ed25519", "x": b64url(&self.device.signing_public())},
             "noiseFingerprint": self.device.noise_fingerprint(),
             "nonce": self.nonce,
             "dpop": proof,
         });
+        if let Some(remote_host_id) = &self.remote_host_id {
+            payload["remoteHostId"] = json!(remote_host_id);
+        }
+        if let Some(account_subject) = &self.account_subject {
+            payload["accountSubject"] = json!(account_subject);
+        }
         let mut init = Initiator::new(
             self.device.noise_secret(),
             self.host.noise,
@@ -258,6 +283,11 @@ impl SessionClient {
     /// The resume plan the host sent in the grant, if any.
     pub fn resume_plan(&self) -> Option<&Value> {
         self.grant.get("resume")
+    }
+
+    /// The per-epoch envelope secret granted by the host over Noise IK.
+    pub fn envelope_secret(&self) -> &[u8; 32] {
+        &self.envelope_secret
     }
 
     /// The DPoP proof for one live command (nonce + Noise channel binding).

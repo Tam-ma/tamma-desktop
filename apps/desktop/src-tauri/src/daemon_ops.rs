@@ -188,6 +188,38 @@ pub enum DaemonOp {
         #[serde(default)]
         options: Option<ChatTurnOptions>,
     },
+    OrcPeerSend {
+        message_id: Option<String>,
+        from_project_id: String,
+        to_project_id: String,
+        to_device_id: Option<String>,
+        to_computer: Option<String>,
+        text: String,
+        metadata: Option<Value>,
+        timeout_ms: Option<u64>,
+        wake: Option<bool>,
+    },
+    OrcPeerStatus {
+        project_id: String,
+        message_id: String,
+    },
+    OrcPeerMessages {
+        project_id: String,
+        limit: Option<u32>,
+    },
+    OrcPeerWake {
+        project_id: String,
+        message_id: Option<String>,
+    },
+    OrcPeerReply {
+        project_id: String,
+        message_id: String,
+        text: String,
+        metadata: Option<Value>,
+    },
+    OrcPeerRetryOffline {
+        force: Option<bool>,
+    },
     ThreadSend {
         thread_id: String,
         text: String,
@@ -904,6 +936,17 @@ pub enum DaemonOp {
     DeviceRevoke {
         device_id: String,
     },
+    DevicePeerConnect {
+        uri: String,
+        #[serde(default)]
+        route: Option<String>,
+    },
+    DevicePeerComplete {
+        pairing_id: String,
+        sas: String,
+        #[serde(default)]
+        label: Option<String>,
+    },
     // -- Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs) ---------
     // Write/delete/presence/verify only; there is deliberately no key readback op.
     DecisionKeySet {
@@ -1381,6 +1424,97 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "model", chat_pick(model)?);
             put(&mut m, "options", chat_options(options)?);
             "orc.chat"
+        }
+        DaemonOp::OrcPeerSend {
+            message_id,
+            from_project_id,
+            to_project_id,
+            to_device_id,
+            to_computer,
+            text,
+            metadata,
+            timeout_ms,
+            wake,
+        } => {
+            m.insert(
+                "message_id".into(),
+                json!(opt_id("message_id", message_id)?.unwrap_or_else(new_command_id)),
+            );
+            m.insert(
+                "from_project_id".into(),
+                json!(id("from_project_id", from_project_id)?),
+            );
+            m.insert(
+                "to_project_id".into(),
+                json!(id("to_project_id", to_project_id)?),
+            );
+            put(
+                &mut m,
+                "to_device_id",
+                opt_id("to_device_id", to_device_id)?,
+            );
+            if let Some(comp) = to_computer
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                m.insert(
+                    "to_computer".into(),
+                    json!(comp.chars().take(128).collect::<String>()),
+                );
+            }
+            m.insert("text".into(), message(text)?);
+            if let Some(meta) = metadata {
+                if !meta.is_object() {
+                    return Err(bad("metadata must be a JSON object"));
+                }
+                m.insert("metadata".into(), meta.clone());
+            }
+            put(&mut m, "timeout_ms", *timeout_ms);
+            put(&mut m, "wake", *wake);
+            "orc.peer.send"
+        }
+        DaemonOp::OrcPeerStatus {
+            project_id,
+            message_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("message_id".into(), json!(id("message_id", message_id)?));
+            "orc.peer.status"
+        }
+        DaemonOp::OrcPeerMessages { project_id, limit } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            put(&mut m, "limit", limit.map(|l| l.clamp(1, 500)));
+            "orc.peer.messages"
+        }
+        DaemonOp::OrcPeerWake {
+            project_id,
+            message_id,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            put(&mut m, "message_id", opt_id("message_id", message_id)?);
+            "orc.peer.wake"
+        }
+        DaemonOp::OrcPeerReply {
+            project_id,
+            message_id,
+            text,
+            metadata,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("message_id".into(), json!(id("message_id", message_id)?));
+            m.insert("text".into(), message(text)?);
+            if let Some(meta) = metadata {
+                if !meta.is_object() {
+                    return Err(bad("metadata must be a JSON object"));
+                }
+                m.insert("metadata".into(), meta.clone());
+            }
+            "orc.peer.reply"
+        }
+        DaemonOp::OrcPeerRetryOffline { force } => {
+            put(&mut m, "force", *force);
+            "orc.peer.retry_offline"
         }
         DaemonOp::ThreadSend { thread_id, text } => {
             m.insert("thread_id".into(), json!(id("thread_id", thread_id)?));
@@ -2857,6 +2991,49 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("deviceId".into(), json!(id("device_id", device_id)?));
             "device.revoke"
         }
+        DaemonOp::DevicePeerConnect { uri, route } => {
+            let trimmed = uri.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 2_048
+                || trimmed.chars().any(char::is_control)
+                || !trimmed.starts_with("tamma://pair?")
+            {
+                return Err(bad("paste a valid pairing link from your other computer"));
+            }
+            m.insert("uri".into(), json!(trimmed));
+            if let Some(r) = route.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if r.len() > 256
+                    || r.chars().any(|c| c.is_control() || c.is_whitespace())
+                    || !(r.starts_with("ws://") || r.starts_with("wss://"))
+                {
+                    return Err(bad("route must be a ws:// or wss:// address"));
+                }
+                m.insert("route".into(), json!(r));
+            }
+            "device.peer.connect"
+        }
+        DaemonOp::DevicePeerComplete {
+            pairing_id,
+            sas,
+            label,
+        } => {
+            m.insert("pairingId".into(), json!(id("pairing_id", pairing_id)?));
+            let trimmed_sas = sas.trim();
+            if trimmed_sas.len() < 4
+                || trimmed_sas.len() > 16
+                || trimmed_sas.chars().any(char::is_control)
+            {
+                return Err(bad("confirm the 4-character verification code first"));
+            }
+            m.insert("sas".into(), json!(trimmed_sas));
+            if let Some(lbl) = label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if lbl.chars().count() > 64 || lbl.chars().any(char::is_control) {
+                    return Err(bad("computer name must be 1-64 printable characters"));
+                }
+                m.insert("label".into(), json!(lbl));
+            }
+            "device.peer.complete"
+        }
         DaemonOp::DecisionKeySet { key } => {
             let trimmed = key.0.trim();
             if trimmed.is_empty() || trimmed.len() > 2_048 || trimmed.chars().any(char::is_control)
@@ -3108,6 +3285,30 @@ mod tests {
             (
                 json!({"op":"orc_chat","project_id":"p","text":"hi"}),
                 "orc.chat",
+            ),
+            (
+                json!({"op":"orc_peer_send","from_project_id":"p1","to_project_id":"p2","text":"hi"}),
+                "orc.peer.send",
+            ),
+            (
+                json!({"op":"orc_peer_status","project_id":"p1","message_id":"m1"}),
+                "orc.peer.status",
+            ),
+            (
+                json!({"op":"orc_peer_messages","project_id":"p1"}),
+                "orc.peer.messages",
+            ),
+            (
+                json!({"op":"orc_peer_wake","project_id":"p2"}),
+                "orc.peer.wake",
+            ),
+            (
+                json!({"op":"orc_peer_reply","project_id":"p2","message_id":"m1","text":"ok"}),
+                "orc.peer.reply",
+            ),
+            (
+                json!({"op":"orc_peer_retry_offline","force":true}),
+                "orc.peer.retry_offline",
             ),
             (
                 json!({"op":"routing_order_get","role":"orchestrator","project_id":"p"}),
@@ -3974,6 +4175,14 @@ mod tests {
             (
                 json!({"op": "device_revoke", "device_id": "dev-1"}),
                 "device.revoke",
+            ),
+            (
+                json!({"op": "device_peer_connect", "uri": "tamma://pair?v=1&host=h1&sfp=a&nfp=b&inv=c&exp=1"}),
+                "device.peer.connect",
+            ),
+            (
+                json!({"op": "device_peer_complete", "pairing_id": "pair-1", "sas": "7K2M", "label": "Mac Studio"}),
+                "device.peer.complete",
             ),
         ];
         for (raw, expected_method) in cases {

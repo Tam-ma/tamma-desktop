@@ -438,6 +438,8 @@ export class DemoOps {
       case "device_pair_approve":
       case "device_pair_reject":
       case "device_revoke":
+      case "device_peer_connect":
+      case "device_peer_complete":
         throw new TransportError("SAQR.UNAVAILABLE", "mobile pairing requires a live tammad");
       case "device_list":
         return { devices: [] };

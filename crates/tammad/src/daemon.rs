@@ -417,6 +417,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             runtime: tokio::runtime::Handle::current(),
         }));
     }
+    if let (Some(wf), Some(saqr_host)) = (&server_state.workflows, &server_state.saqr) {
+        wf.set_peer_transport(Arc::new(crate::ipc::SaqrPeerTransport::new(
+            saqr_host.clone(),
+            server_state.brain.clone(),
+            tokio::runtime::Handle::current(),
+        )));
+    }
     server_state.health = Arc::new(crate::telemetry::HealthEngine::new(config.health.clone()));
     server_state.workspace_roots = config
         .workspace_roots
@@ -615,6 +622,18 @@ async fn open_workflows(
                     }
                 });
             }));
+            let wake_handle = tokio::runtime::Handle::current();
+            let wake_weak = Arc::downgrade(&wf);
+            wf.set_peer_waker(Arc::new(move |project_id: String, message_id: String| {
+                let weak = wake_weak.clone();
+                wake_handle.spawn_blocking(move || {
+                    if let Some(wf) = weak.upgrade() {
+                        if let Err(e) = wf.wake_peer_message(&project_id, &message_id) {
+                            tracing::warn!(project_id, message_id, error = %e, "background peer wake failed");
+                        }
+                    }
+                });
+            }));
             Some(wf)
         }
         Ok(Err(e)) => {
@@ -808,6 +827,9 @@ fn start_workflow_background(
                         }
                         if let Err(e) = wf.watch_tick() {
                             tracing::warn!(error = %e, "watcher tick failed");
+                        }
+                        if let Err(e) = wf.orc_peer_retry_offline(serde_json::Value::Null) {
+                            tracing::warn!(error = %e, "offline peer retry tick failed");
                         }
                     })
                     .await;

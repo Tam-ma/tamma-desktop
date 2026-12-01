@@ -176,6 +176,8 @@ pub type ProjectFolder = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sy
 pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
+/// Asks the host to wake a receiving project's Tamma for a peer message in the background.
+pub type PeerWaker = Arc<dyn Fn(String, String) + Send + Sync>;
 
 /// Remote playbook execution through the host. Only the explicitly submitted request
 /// crosses the service boundary. The repository path stays with the local executor.
@@ -200,11 +202,13 @@ pub struct Workflows {
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
+    peer_waker: Mutex<Option<PeerWaker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
     /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
     /// The issue tracker behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<dyn crate::issues::IssueTracker>>>,
+    pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -233,10 +237,38 @@ impl Workflows {
             project_config: Mutex::new(None),
             project_folder: Mutex::new(None),
             kicker: Mutex::new(None),
+            peer_waker: Mutex::new(None),
             cloud: Default::default(),
             waker: Mutex::new(None),
             issues: Mutex::new(None),
+            peer_transport: Mutex::new(Arc::new(
+                crate::orc::peer::LocalOnlyPeerTransport::default(),
+            )),
         })
+    }
+
+    pub fn set_peer_transport(&self, transport: Arc<dyn crate::orc::peer::PeerTransport>) {
+        *lock(&self.peer_transport) = transport;
+    }
+
+    pub(crate) fn peer_transport(&self) -> Arc<dyn crate::orc::peer::PeerTransport> {
+        lock(&self.peer_transport).clone()
+    }
+
+    /// Installs the background peer waker so `wake: true` does not block approval or ingest RPCs.
+    pub fn set_peer_waker(&self, waker: PeerWaker) {
+        *lock(&self.peer_waker) = Some(waker);
+    }
+
+    /// Requests a background peer wake; returns `false` if no host waker is installed.
+    pub(crate) fn wake_peer(&self, project_id: &str, message_id: &str) -> bool {
+        let waker = lock(&self.peer_waker).clone();
+        if let Some(w) = waker {
+            w(project_id.to_owned(), message_id.to_owned());
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_cloud_planner(&self, planner: Arc<dyn CloudPlanner>) {

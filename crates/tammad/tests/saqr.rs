@@ -62,24 +62,87 @@ fn bytes(v: &Value) -> Vec<u8> {
     b64url_decode(v.as_str().unwrap()).unwrap()
 }
 
-/// QR → provisional handshake → both screens show the same SAS → host approves.
-async fn pair(c: &mut Client, phone: &DeviceKeys) -> (String, String) {
+type LanWs =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+async fn ws_op(ws: &mut LanWs, op: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+    let mut pkt = Vec::with_capacity(1 + body.len());
+    pkt.push(op);
+    pkt.extend_from_slice(body);
+    ws.send(Message::binary(pkt)).await.unwrap();
+    let reply = tokio::time::timeout(WAIT, ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap()
+        .into_data();
+    if reply.first() == Some(&op) {
+        Ok(reply[1..].to_vec())
+    } else {
+        Err(String::from_utf8_lossy(&reply[1..]).into_owned())
+    }
+}
+
+async fn ws_once(url: &str, op: u8, body: &[u8]) -> Result<Vec<u8>, String> {
+    let (mut ws, _) = tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(url))
+        .await
+        .unwrap()
+        .unwrap();
+    let res = ws_op(&mut ws, op, body).await;
+    let _ = ws.close(None).await;
+    res
+}
+
+async fn wait_lan_url(c: &mut Client) -> String {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let st = call(c, "remote.status", json!({})).await;
+            if let Some(addr) = st["routes"]
+                .as_array()
+                .and_then(|arr| arr.iter().find(|r| r["kind"] == "lan"))
+                .and_then(|r| r["address"].as_str())
+                .filter(|a| a.starts_with("ws://127.0.0.1:"))
+            {
+                break addr.to_owned();
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("LAN gateway did not publish a route")
+}
+
+/// QR → provisional handshake over LAN WS → both screens show the same SAS → host approves.
+async fn pair(c: &mut Client, lan_url: &str, phone: &DeviceKeys) -> (String, String) {
     let started = call(c, "device.pair.start", json!({})).await;
     let qr = PairingQr::parse(started["uri"].as_str().unwrap(), now_ms()).unwrap();
     let bundle: HostKeyBundle = serde_json::from_value(started["bundle"].clone()).unwrap();
     let client = PairingClient::new(phone, qr, &bundle, "Demo Phone", "ios").unwrap();
     let (m1, init) = client.request(now_ms()).unwrap();
-    let r = call(c, "remote.pair.handshake", json!({"message": b64url(&m1)})).await;
-    let reply = PairingClient::read_response(init, &bytes(&r["message"])).unwrap();
+    let m2 = ws_once(lan_url, 2, &m1).await.unwrap();
+    let reply = PairingClient::read_response(init, &m2).unwrap();
     assert_eq!(reply["t"], "pair.pending");
-    let host_sas = r["sas"].as_str().unwrap().to_owned();
     let phone_sas = client.sas();
+    let pending = call(c, "device.pair.pending", json!({})).await;
+    let req = pending["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["deviceId"] == phone.device_id)
+        .expect("pending pairing request must appear");
+    let host_sas = req["sas"].as_str().unwrap().to_owned();
     assert_eq!(host_sas, phone_sas, "both screens show the same code");
     assert_eq!(host_sas.len(), 4);
-    (r["requestId"].as_str().unwrap().to_owned(), phone_sas)
+    (req["requestId"].as_str().unwrap().to_owned(), phone_sas)
 }
 
-async fn session(c: &mut Client, phone: &DeviceKeys) -> Result<SessionClient, String> {
+async fn session(
+    c: &mut Client,
+    lan_url: &str,
+    phone: &DeviceKeys,
+) -> Result<(LanWs, SessionClient), String> {
     let bundle: HostKeyBundle =
         serde_json::from_value(call(c, "saqr.host.bundle", json!({})).await).unwrap();
     let noise: [u8; 32] = b64url_decode(&bundle.noise_key)
@@ -87,14 +150,17 @@ async fn session(c: &mut Client, phone: &DeviceKeys) -> Result<SessionClient, St
         .try_into()
         .unwrap();
     let (m1, pending) = open_session(phone, &bundle.host_id, noise, now_ms(), None).unwrap();
-    let r = try_call(c, "remote.session.open", json!({"message": b64url(&m1)})).await?;
-    pending
-        .finish(&bytes(&r["message"]))
-        .map_err(|e| e.code.to_owned())
+    let (mut ws, _) = tokio::time::timeout(WAIT, tokio_tungstenite::connect_async(lan_url))
+        .await
+        .unwrap()
+        .unwrap();
+    let m2 = ws_op(&mut ws, 3, &m1).await?;
+    let sess = pending.finish(&m2).map_err(|e| e.code.to_owned())?;
+    Ok((ws, sess))
 }
 
 async fn send(
-    c: &mut Client,
+    ws: &mut LanWs,
     s: &mut SessionClient,
     method: &str,
     command_id: &str,
@@ -102,13 +168,8 @@ async fn send(
     let wire = s
         .command(method, json!({"text": "hello"}), command_id, now_ms())
         .unwrap();
-    let r = try_call(
-        c,
-        "remote.frame",
-        json!({"sessionId": s.session_id, "records": b64url(&wire)}),
-    )
-    .await?;
-    s.read_reply(&bytes(&r["records"]), now_ms())
+    let reply = ws_op(ws, 4, &wire).await?;
+    s.read_reply(&reply, now_ms())
         .map_err(|e| e.code.to_owned())
 }
 
@@ -172,11 +233,22 @@ async fn saqr_release_demo() {
     .await;
     assert_eq!(routes["selected"]["kind"], "relay");
 
+    // Enable the real LAN WebSocket gateway so pairing, sessions, and offline envelopes use
+    // the remote transport (local IPC refuses remote.pair.handshake, remote.session.open, and
+    // remote.envelope.ingest).
+    call(
+        &mut c,
+        "remote.config.set",
+        json!({"lan": {"enabled": true, "bind": "127.0.0.1", "port": 0}}),
+    )
+    .await;
+    let lan_url = wait_lan_url(&mut c).await;
+
     // QR pairing → SAS → approval (single use).
     let phone = DeviceKeys::generate();
-    let (request_id, sas) = pair(&mut c, &phone).await;
+    let (request_id, sas) = pair(&mut c, &lan_url, &phone).await;
     assert!(
-        session(&mut c, &phone).await.is_err(),
+        session(&mut c, &lan_url, &phone).await.is_err(),
         "no session before approval"
     );
     let approved = call(
@@ -200,34 +272,35 @@ async fn saqr_release_demo() {
 
     // A rejected second phone never becomes a device.
     let intruder = DeviceKeys::generate();
-    let (intruder_request, _) = pair(&mut c, &intruder).await;
+    let (intruder_request, _) = pair(&mut c, &lan_url, &intruder).await;
     call(
         &mut c,
         "device.pair.reject",
         json!({"requestId": intruder_request}),
     )
     .await;
-    assert!(session(&mut c, &intruder).await.is_err());
+    assert!(session(&mut c, &lan_url, &intruder).await.is_err());
 
     // Noise IK + channel-bound DPoP command, committed once under the remote principal.
-    let mut s = session(&mut c, &phone).await.unwrap();
+    let (mut ws, mut s) = session(&mut c, &lan_url, &phone).await.unwrap();
     let c1 = cid();
-    let r = send(&mut c, &mut s, "orc.prompt", &c1).await.unwrap();
+    let r = send(&mut ws, &mut s, "orc.prompt", &c1).await.unwrap();
     assert_eq!(r["status"], "committed");
     assert_eq!(r["duplicate"], json!(false));
-    let r = send(&mut c, &mut s, "orc.prompt", &c1).await.unwrap();
+    let r = send(&mut ws, &mut s, "orc.prompt", &c1).await.unwrap();
     assert_eq!(r["duplicate"], json!(true));
 
     // Remote PTY refusal: raw terminals are never reachable from a phone.
     assert_eq!(
-        send(&mut c, &mut s, "pty.write", &cid())
+        send(&mut ws, &mut s, "pty.write", &cid())
             .await
             .err()
             .as_deref(),
         Some(codes::PTY_FORBIDDEN)
     );
 
-    // Offline envelope ingest with idempotent dedup.
+    // Offline envelope ingest (and pairing/session wire methods) are refused over local IPC and
+    // accepted only over the remote gateway/relay transport (`op = 6` on the LAN WebSocket gateway).
     let c2 = cid();
     let frame = s
         .seal_offline(
@@ -238,24 +311,27 @@ async fn saqr_release_demo() {
             60_000,
         )
         .unwrap();
-    let r = call(
-        &mut c,
-        "remote.envelope.ingest",
-        json!({"frame": b64url(&frame)}),
-    )
-    .await;
-    assert_eq!(r["duplicate"], json!(false));
-    let receipt = s
-        .open_receipt(&bytes(&r["sealedReceipt"]), now_ms())
-        .unwrap();
+    for (method, params) in [
+        ("remote.pair.handshake", json!({"message": "AAAA"})),
+        ("remote.session.open", json!({"message": "AAAA"})),
+        ("remote.envelope.ingest", json!({"frame": b64url(&frame)})),
+    ] {
+        assert_eq!(
+            code(&mut c, method, params).await,
+            codes::METHOD_FORBIDDEN,
+            "{method} must never be reachable over local IPC"
+        );
+    }
+
+    let sealed_r1 = ws_once(&lan_url, 6, &frame).await.unwrap();
+    let receipt = s.open_receipt(&sealed_r1, now_ms()).unwrap();
     assert_eq!(receipt["commandId"], json!(c2));
-    let r = call(
-        &mut c,
-        "remote.envelope.ingest",
-        json!({"frame": b64url(&frame)}),
-    )
-    .await;
-    assert_eq!(r["duplicate"], json!(true));
+    assert_eq!(receipt["duplicate"], json!(false));
+
+    let sealed_r2 = ws_once(&lan_url, 6, &frame).await.unwrap();
+    let receipt2 = s.open_receipt(&sealed_r2, now_ms()).unwrap();
+    assert_eq!(receipt2["commandId"], json!(c2));
+    assert_eq!(receipt2["duplicate"], json!(true));
 
     // Both commands landed exactly once in the event store under `device:<id>`.
     let events = store_events(&mut c).await;
@@ -281,7 +357,7 @@ async fn saqr_release_demo() {
     .await;
     assert_eq!(rev["sessionsClosed"], json!(1));
     assert_eq!(
-        send(&mut c, &mut s, "inbox.list", &cid())
+        send(&mut ws, &mut s, "inbox.list", &cid())
             .await
             .err()
             .as_deref(),
@@ -289,17 +365,12 @@ async fn saqr_release_demo() {
     );
     for f in [&held, &frame] {
         assert_eq!(
-            code(
-                &mut c,
-                "remote.envelope.ingest",
-                json!({"frame": b64url(f)})
-            )
-            .await,
+            ws_once(&lan_url, 6, f).await.unwrap_err(),
             codes::DEVICE_REVOKED
         );
     }
     assert_eq!(
-        session(&mut c, &phone).await.err().as_deref(),
+        session(&mut c, &lan_url, &phone).await.err().as_deref(),
         Some(codes::DEVICE_REVOKED)
     );
 
@@ -346,17 +417,16 @@ async fn saqr_release_demo() {
     let status = call(&mut c, "remote.status", json!({})).await;
     assert_eq!(status["hostId"], json!(host_id));
     assert_eq!(status["devices"]["revoked"], json!(1));
+    let lan_url_after = wait_lan_url(&mut c).await;
     assert_eq!(
-        code(
-            &mut c,
-            "remote.envelope.ingest",
-            json!({"frame": b64url(&frame)})
-        )
-        .await,
+        ws_once(&lan_url_after, 6, &frame).await.unwrap_err(),
         codes::DEVICE_REVOKED
     );
     assert_eq!(
-        session(&mut c, &phone).await.err().as_deref(),
+        session(&mut c, &lan_url_after, &phone)
+            .await
+            .err()
+            .as_deref(),
         Some(codes::DEVICE_REVOKED)
     );
     let replayed = store_events(&mut c).await;
@@ -541,9 +611,13 @@ async fn relay_connects_with_host_proof_and_resyncs_after_disconnect() {
     call(
         &mut c,
         "remote.config.set",
-        json!({"relay":{"enabled":true,"url":base}}),
+        json!({
+            "lan": {"enabled": true, "bind": "127.0.0.1", "port": 0},
+            "relay": {"enabled": true, "url": base},
+        }),
     )
     .await;
+    let lan_url = wait_lan_url(&mut c).await;
     let bundle: HostKeyBundle =
         serde_json::from_value(call(&mut c, "saqr.host.bundle", json!({})).await).unwrap();
     let host =
@@ -615,14 +689,14 @@ async fn relay_connects_with_host_proof_and_resyncs_after_disconnect() {
         );
         if generation == 2 {
             let phone = DeviceKeys::generate();
-            let (request, sas) = pair(&mut c, &phone).await;
+            let (request, sas) = pair(&mut c, &lan_url, &phone).await;
             call(
                 &mut c,
                 "device.pair.approve",
                 json!({"requestId":request,"sas":sas}),
             )
             .await;
-            let session = session(&mut c, &phone).await.unwrap();
+            let (_lan_ws, session) = session(&mut c, &lan_url, &phone).await.unwrap();
             let id = cid();
             let inner = session
                 .seal_offline(

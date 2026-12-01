@@ -180,7 +180,13 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
+        "device.pair.start" => Some("start device pairing"),
         "device.pair.approve" => Some("approve remote device pairing"),
+        "device.peer.configure" => Some("configure paired computer settings"),
+        "device.peer.connect" | "device.peer.complete" => Some("pair another computer"),
+        "remote.pair.handshake" | "remote.session.open" | "remote.envelope.ingest" => {
+            Some("access remote transport methods")
+        }
         "lawh.decision_answer" | "reading_room.decision_answer" => {
             Some("answer approval decisions")
         }
@@ -425,7 +431,14 @@ mod tests {
             "brain.workflow_consent",
             "brain.configure",
             "remote.config.set",
+            "device.pair.start",
             "device.pair.approve",
+            "device.peer.configure",
+            "device.peer.connect",
+            "device.peer.complete",
+            "remote.pair.handshake",
+            "remote.session.open",
+            "remote.envelope.ingest",
             "lawh.decision_answer",
             "reading_room.decision_answer",
             "provider.account.login.terminal",

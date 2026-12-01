@@ -61,6 +61,15 @@ const englishFallback = new Set([
   "visualVerify.skipped",
   "visualVerify.skippedWithReason",
   "visualVerify.blockedCompletion",
+  "peer.fromProjectOnComputer",
+  "peer.toProjectOnComputer",
+  "peer.waitingForComputer",
+  "peer.status.pendingApproval",
+  "peer.status.sent",
+  "peer.status.delivered",
+  "peer.status.replied",
+  "peer.status.timedOut",
+  "peer.status.rejected",
 ]);
 
 const keys = Object.keys(en) as MessageKey[];

@@ -215,19 +215,49 @@ impl Harness {
         (qr, bundle, started)
     }
 
-    /// Pairs `phone` through local IPC: handshake, SAS compared on both sides, approval.
+    /// Sends a provisional pairing handshake (`op = 2`) over the LAN WebSocket gateway,
+    /// temporarily enabling loopback LAN if it is currently disabled, and returns the pending
+    /// request JSON from `device.pair.pending`.
+    async fn pair_handshake_ws(&mut self, m1: &[u8], device_id: &str) -> (Vec<u8>, Value) {
+        let prev_cfg = self.call("remote.config.get", json!({})).await;
+        let had_lan = self.lan_route().await.is_some();
+        let url = if let Some(u) = self.lan_route().await {
+            u
+        } else {
+            let mut next_cfg = prev_cfg.clone();
+            next_cfg["lan"] = json!({"enabled": true, "bind": "127.0.0.1", "port": 0});
+            self.call("remote.config.set", next_cfg).await;
+            self.wait_for_lan(true).await
+        };
+        let mut ws = Lan::connect(&url).await.unwrap();
+        let m2 = ws.exchange(2, m1).await.unwrap();
+        drop(ws);
+        if !had_lan {
+            self.call("remote.config.set", prev_cfg).await;
+            self.wait_for_lan(false).await;
+        }
+        let pending = self.call("device.pair.pending", json!({})).await;
+        let req = pending["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["deviceId"] == device_id)
+            .cloned()
+            .expect("pending pairing request must exist");
+        (m2, req)
+    }
+
+    /// Pairs `phone` through the real LAN WebSocket gateway (`op = 2`), compares SAS, and approves.
     async fn pair(&mut self, phone: &DeviceKeys) -> Value {
         let (qr, bundle, _) = self.qr(json!({})).await;
         let pairing = PairingClient::new(phone, qr, &bundle, "Adversarial Phone", "ios").unwrap();
         let (m1, init) = pairing.request(self.now()).unwrap();
-        let r = self
-            .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
-            .await;
-        PairingClient::read_response(init, &bytes(&r["message"])).unwrap();
-        assert_eq!(r["sas"], pairing.sas());
+        let (m2, req) = self.pair_handshake_ws(&m1, &phone.device_id).await;
+        PairingClient::read_response(init, &m2).unwrap();
+        assert_eq!(req["sas"], pairing.sas());
         self.call(
             "device.pair.approve",
-            json!({"requestId": r["requestId"], "sas": pairing.sas()}),
+            json!({"requestId": req["requestId"], "sas": pairing.sas()}),
         )
         .await
     }
@@ -918,9 +948,7 @@ async fn remote_allowlist_refuses_every_local_or_terminal_method() {
     let pending = PairingClient::new(&c, qr, &bundle, "Pending", "ios").unwrap();
     let (m1, init) = pending.request(h.now()).unwrap();
     drop(init);
-    let pending_id = h
-        .call("remote.pair.handshake", json!({"message": b64url(&m1)}))
-        .await["requestId"]
+    let pending_id = h.pair_handshake_ws(&m1, &c.device_id).await.1["requestId"]
         .as_str()
         .unwrap()
         .to_owned();
@@ -2358,9 +2386,13 @@ impl FakeRelay {
     async fn enable(&self, h: &mut Harness) {
         h.call(
             "remote.config.set",
-            json!({"relay": {"enabled": true, "url": self.base}}),
+            json!({
+                "lan": {"enabled": true, "bind": "127.0.0.1", "port": 0},
+                "relay": {"enabled": true, "url": self.base},
+            }),
         )
         .await;
+        h.wait_for_lan(true).await;
     }
 
     /// Accepts one host connection, sends `hello`, and consumes `allowlist.sync` + `hold.sync`.

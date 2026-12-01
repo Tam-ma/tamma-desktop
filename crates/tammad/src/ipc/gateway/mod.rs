@@ -1,7 +1,7 @@
 //! Opt-in remote transports. Each socket owns its Noise session and accepts four binary operations.
 mod relay;
 
-use super::{router::ServerState, rpc::RpcError};
+use super::{router::ServerState, rpc::RpcError, saqr::SaqrHost};
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -18,8 +18,9 @@ use tokio::{
     time::{sleep, timeout},
 };
 use tokio_tungstenite::{
-    accept_hdr_async_with_config,
+    accept_hdr_async_with_config, connect_async_with_config,
     tungstenite::{
+        client::IntoClientRequest,
         handshake::server::{ErrorResponse, Request, Response},
         protocol::WebSocketConfig,
         Message,
@@ -131,13 +132,17 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
                 let Some(host) = state.saqr.clone() else {
                     return;
                 };
-                if let Ok(Ok(svc)) = tokio::task::spawn_blocking(move || host.runtime()).await {
+                let host_for_open = host.clone();
+                if let Ok(Ok(svc)) =
+                    tokio::task::spawn_blocking(move || host_for_open.runtime()).await
+                {
                     if cfg.lan.enabled {
                         let svc = svc.clone();
+                        let lan_host = host.clone();
                         let lan = cfg.lan.clone();
                         tasks.spawn(async move {
                             loop {
-                                if let Err(e) = listen(svc.clone(), &lan).await {
+                                if let Err(e) = listen(lan_host.clone(), svc.clone(), &lan).await {
                                     tracing::warn!(error=%e,"LAN gateway unavailable");
                                 }
                                 sleep(SECOND).await;
@@ -145,7 +150,7 @@ pub(crate) async fn supervise(state: Arc<ServerState>) {
                         });
                     }
                     if cfg.relay.enabled {
-                        tasks.spawn(relay::run(svc, cfg.relay.url.clone()));
+                        tasks.spawn(relay::run(host.clone(), svc, cfg.relay.url.clone()));
                     }
                     previous = Some(cfg);
                 }
@@ -184,7 +189,7 @@ fn announce(addr: SocketAddr, host: &str) -> Result<Discovery, Error> {
     daemon.0.register(info)?;
     Ok(daemon)
 }
-async fn listen(svc: Arc<Saqr>, lan: &Lan) -> Result<(), Error> {
+async fn listen(host: Arc<SaqrHost>, svc: Arc<Saqr>, lan: &Lan) -> Result<(), Error> {
     let listener = TcpListener::bind(SocketAddr::new(lan.bind, lan.port)).await?;
     let mut addr = listener.local_addr()?;
     if addr.ip().is_unspecified() {
@@ -203,7 +208,7 @@ async fn listen(svc: Arc<Saqr>, lan: &Lan) -> Result<(), Error> {
     let mut peers = JoinSet::new();
     loop {
         tokio::select! {
-            conn=listener.accept()=>{let (stream,_)=conn?; if peers.len()<64 {peers.spawn(serve(stream,svc.clone()));}}
+            conn=listener.accept()=>{let (stream,_)=conn?; if peers.len()<64 {peers.spawn(serve(stream,host.clone(),svc.clone()));}}
             _=peers.join_next(),if !peers.is_empty()=>{}
         }
     }
@@ -213,7 +218,72 @@ fn limits() -> WebSocketConfig {
         .max_message_size(Some(LIMIT))
         .max_frame_size(Some(LIMIT))
 }
-async fn serve(stream: TcpStream, svc: Arc<Saqr>) -> Result<(), Error> {
+
+/// Result of transmitting a sealed `Purpose::DesktopPeer` frame to a remote peer's gateway.
+#[derive(Debug)]
+pub(super) enum PeerWireOutcome {
+    Receipt(Vec<u8>),
+    Refused(String),
+}
+
+/// Sends one binary gateway op (`1` bundle, `2` pair handshake, `3` session open, `6` sealed
+/// envelope) to a peer's WebSocket gateway and waits (bounded) for the matching binary reply or
+/// `255` refusal code.
+pub(super) async fn gateway_rpc_ws(
+    route_url: &str,
+    op: u8,
+    payload: &[u8],
+    wait_timeout: Duration,
+) -> Result<PeerWireOutcome, Error> {
+    let req = route_url.into_client_request()?;
+    let (mut ws, _) = timeout(
+        wait_timeout,
+        connect_async_with_config(req, Some(limits()), true),
+    )
+    .await??;
+    let mut packet = Vec::with_capacity(1 + payload.len());
+    packet.push(op);
+    packet.extend_from_slice(payload);
+    timeout(wait_timeout, ws.send(Message::binary(packet))).await??;
+    let reply = loop {
+        let next = timeout(wait_timeout, ws.next()).await?;
+        match next {
+            Some(Ok(Message::Binary(bytes))) => break bytes,
+            Some(Ok(Message::Ping(p))) => {
+                let _ = timeout(wait_timeout, ws.send(Message::Pong(p))).await;
+            }
+            Some(Ok(Message::Pong(_))) => continue,
+            Some(Ok(Message::Close(_))) | None => {
+                return Err("peer closed connection before replying".into());
+            }
+            Some(Ok(_)) => return Err("unexpected non-binary peer reply".into()),
+            Some(Err(e)) => return Err(e.into()),
+        }
+    };
+    let _ = ws.close(None).await;
+    let (reply_op, reply_payload) = reply.split_first().ok_or("empty peer gateway reply")?;
+    if *reply_op == op {
+        Ok(PeerWireOutcome::Receipt(reply_payload.to_vec()))
+    } else if *reply_op == 255 {
+        Ok(PeerWireOutcome::Refused(
+            String::from_utf8_lossy(reply_payload).into_owned(),
+        ))
+    } else {
+        Err("unexpected peer gateway op".into())
+    }
+}
+
+/// Sends a sealed `Purpose::DesktopPeer` frame to a paired peer's direct WebSocket gateway
+/// (`op = 6`) and waits for the peer's sealed receipt (`[6, ...bytes]`) or refusal (`[255, ...code]`).
+pub(super) async fn send_peer_envelope_ws(
+    route_url: &str,
+    sealed_frame: &[u8],
+    wait_timeout: Duration,
+) -> Result<PeerWireOutcome, Error> {
+    gateway_rpc_ws(route_url, 6, sealed_frame, wait_timeout).await
+}
+
+async fn serve(stream: TcpStream, host: Arc<SaqrHost>, svc: Arc<Saqr>) -> Result<(), Error> {
     #[allow(clippy::result_large_err)]
     fn check(req: &Request, res: Response) -> Result<Response, ErrorResponse> {
         if req.uri().path() == "/saqr" && req.headers().get("origin").is_none() {
@@ -230,6 +300,7 @@ async fn serve(stream: TcpStream, svc: Arc<Saqr>) -> Result<(), Error> {
     )
     .await??;
     let mut peer = Channel {
+        host,
         svc,
         session: None,
         cursor: None,
@@ -263,6 +334,7 @@ async fn serve(stream: TcpStream, svc: Arc<Saqr>) -> Result<(), Error> {
 }
 
 struct Channel {
+    host: Arc<SaqrHost>,
     svc: Arc<Saqr>,
     session: Option<String>,
     cursor: Option<(String, u64)>,
@@ -323,6 +395,7 @@ impl Channel {
                     .into_bytes())
             }
             2 | 3 if body.len() <= 65535 => {
+                let _ = self.host.sync_owner(&self.svc);
                 let method = if op == 2 {
                     "remote.pair.handshake"
                 } else {
@@ -343,6 +416,7 @@ impl Channel {
                 (v, "message")
             }
             4 => {
+                let _ = self.host.sync_owner(&self.svc);
                 let id = self.session.as_ref().ok_or_else(|| {
                     SaqrError::unauthenticated(codes::SESSION_UNKNOWN, "open a session first")
                 })?;
@@ -352,6 +426,14 @@ impl Channel {
                         json!({"sessionId":id,"records":b64url(body)}),
                     )?,
                     "records",
+                )
+            }
+            6 => {
+                let _ = self.host.sync_owner(&self.svc);
+                (
+                    self.svc
+                        .call("remote.envelope.ingest", json!({"frame": b64url(body)}))?,
+                    "sealedReceipt",
                 )
             }
             _ => return Err(bad()),

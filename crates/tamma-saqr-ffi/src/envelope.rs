@@ -56,12 +56,18 @@ pub enum SaqrPurpose {
     LocalStorage,
 }
 
-impl From<Purpose> for SaqrPurpose {
-    fn from(p: Purpose) -> Self {
+impl TryFrom<Purpose> for SaqrPurpose {
+    type Error = tamma_saqr::SaqrError;
+
+    fn try_from(p: Purpose) -> Result<Self, Self::Error> {
         match p {
-            Purpose::PhoneToHost => SaqrPurpose::PhoneToHost,
-            Purpose::HostToPhone => SaqrPurpose::HostToPhone,
-            Purpose::LocalStorage => SaqrPurpose::LocalStorage,
+            Purpose::PhoneToHost => Ok(SaqrPurpose::PhoneToHost),
+            Purpose::HostToPhone => Ok(SaqrPurpose::HostToPhone),
+            Purpose::LocalStorage => Ok(SaqrPurpose::LocalStorage),
+            Purpose::DesktopPeer => Err(tamma_saqr::SaqrError::invalid(
+                tamma_saqr::codes::ENVELOPE_PURPOSE,
+                "desktop peer envelopes are not accepted by mobile clients",
+            )),
         }
     }
 }
@@ -206,10 +212,11 @@ pub fn open_envelope(
             .into());
         }
     }
+    let purpose = SaqrPurpose::try_from(parsed.purpose)?;
     let plain = parsed.open(&ikm, now_ms)?;
     Ok(SaqrOpenedEnvelope {
         header: parsed.header.clone().into(),
-        purpose: parsed.purpose.into(),
+        purpose,
         epoch: parsed.epoch,
         expires_at_ms: parsed.expires_at_ms,
         plaintext: plain.to_vec(),

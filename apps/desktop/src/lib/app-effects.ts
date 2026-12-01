@@ -34,6 +34,7 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       announcer.announce(effect.family, effect.params);
       return;
     case "lawh.refresh":
+    case "peer.hydrate":
       return;
     case "policy": {
       const running = affectedWorkflows(daemon.state.projects);

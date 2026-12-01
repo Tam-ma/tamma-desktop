@@ -613,6 +613,28 @@ pub fn unverified_seat_email(bearer: &str) -> Option<String> {
         .and_then(sanitize_email)
 }
 
+/// Extracts a stable, non-secret account identifier (`sub` or `user_id`) from the stored seat
+/// session payload for same-user peer verification. Never falls back to mutable email claims and
+/// never returns raw credentials.
+pub fn unverified_seat_subject(bearer: &str) -> Option<String> {
+    let payload = bearer.split('.').nth(1)?;
+    if payload.len() > MAX_BEARER_CHARS {
+        return None;
+    }
+    let bytes = Zeroizing::new(b64d(payload)?);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    for key in ["sub", "user_id"] {
+        if let Some(s) = v.get(key).and_then(serde_json::Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() && trimmed.len() <= 256 && !trimmed.chars().any(char::is_control)
+            {
+                return Some(trimmed.to_owned());
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
@@ -825,6 +847,24 @@ mod tests {
         );
         assert_eq!(unverified_seat_tier("opaque"), None);
         assert_eq!(unverified_seat_email("opaque"), None);
+    }
+
+    #[test]
+    fn seat_subject_requires_stable_sub_or_user_id_and_never_uses_email() {
+        let email_only = b64e(br#"{"email":"ada@example.com","seat_tier":"pro"}"#);
+        assert_eq!(unverified_seat_subject(&format!("h.{email_only}.s")), None);
+
+        let with_sub = b64e(br#"{"sub":"usr_01HXYZ","email":"ada@example.com"}"#);
+        assert_eq!(
+            unverified_seat_subject(&format!("h.{with_sub}.s")).as_deref(),
+            Some("usr_01HXYZ")
+        );
+
+        let with_user_id = b64e(br#"{"user_id":"uid-42","email":"ada@example.com"}"#);
+        assert_eq!(
+            unverified_seat_subject(&format!("h.{with_user_id}.s")).as_deref(),
+            Some("uid-42")
+        );
     }
 
     #[test]

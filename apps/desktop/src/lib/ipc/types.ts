@@ -337,6 +337,32 @@ export interface RunCompletionItem {
   at: number;
 }
 
+export type PeerMessageStatus =
+  | "pending_approval"
+  | "queued_offline"
+  | "sent"
+  | "acked"
+  | "replied"
+  | "timed_out"
+  | "rejected";
+
+export interface PeerMessageItem {
+  kind: "peer_message";
+  id: string;
+  messageId: string;
+  direction: "inbound" | "outbound";
+  fromProjectId: string;
+  fromComputer: string;
+  toProjectId: string;
+  toComputer: string;
+  remote: boolean;
+  status: PeerMessageStatus;
+  metadataKeys: string[];
+  text?: string | null;
+  reply?: string | null;
+  at: number;
+}
+
 export type OrcItem =
   | ReviewItem
   | RunCompletionItem
@@ -346,7 +372,8 @@ export type OrcItem =
   | InterventionItem
   | DecisionItem
   | AgentMessageSentItem
-  | AgentWaitItem;
+  | AgentWaitItem
+  | PeerMessageItem;
 
 export type SubThreadStatus = "running" | "waiting" | "error" | "done";
 

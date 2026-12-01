@@ -36,6 +36,23 @@ export type DaemonOp =
   | { op: "routing_order_set"; orders: SettingsOrder[]; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision: number }
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }
+  | {
+      op: "orc_peer_send";
+      message_id?: string;
+      from_project_id: string;
+      to_project_id: string;
+      to_device_id?: string;
+      to_computer?: string;
+      text: string;
+      metadata?: Record<string, unknown>;
+      timeout_ms?: number;
+      wake?: boolean;
+    }
+  | { op: "orc_peer_status"; project_id: string; message_id: string }
+  | { op: "orc_peer_messages"; project_id: string; limit?: number }
+  | { op: "orc_peer_wake"; project_id: string; message_id?: string }
+  | { op: "orc_peer_reply"; project_id: string; message_id: string; text: string; metadata?: Record<string, unknown> }
+  | { op: "orc_peer_retry_offline"; force?: boolean }
   | { op: "workflow_status"; workflow_id: string }
   | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
@@ -214,6 +231,8 @@ export type DaemonOp =
   | { op: "device_pair_reject"; request_id: string }
   | { op: "device_list" }
   | { op: "device_revoke"; device_id: string }
+  | { op: "device_peer_connect"; uri: string; route?: string }
+  | { op: "device_peer_complete"; pairing_id: string; sas: string; label?: string }
   // Epic D12 fast structured decisions (TypeSafe Jev keychain RPCs; write/delete/check/verify only)
   | { op: "decision_key_set"; key: string }
   | { op: "decision_key_clear" }

@@ -35,6 +35,7 @@
 
 pub mod agent;
 mod intent;
+pub mod peer;
 
 use std::{io::Read, path::Path};
 
