@@ -32,6 +32,7 @@ fn open(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>) {
                 ambient: AmbientEnv::Fixed(vec![
                     ("PATH".into(), "/usr/bin:/bin".into()),
                     ("HOME".into(), dir.join("home").display().to_string()),
+                    ("USERPROFILE".into(), dir.join("home").display().to_string()),
                 ]),
                 default_mcp_servers: Vec::new(),
             },

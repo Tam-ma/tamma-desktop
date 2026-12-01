@@ -46,6 +46,23 @@ fn remove_link(link: &Path) -> io::Result<()> {
     }
 }
 
+/// A link to a directory that can be removed without touching its target: a symlink, or on
+/// Windows a directory reparse point (a junction), never a real directory.
+fn is_removable_dir_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const DIRECTORY: u32 = 0x10;
+        const REPARSE_POINT: u32 = 0x400;
+        let attributes = metadata.file_attributes();
+        attributes & REPARSE_POINT != 0 && attributes & DIRECTORY != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
+    }
+}
+
 fn points_to(link: &Path, expected: &Path) -> bool {
     fs::read_link(link).is_ok_and(|target| tamma_core::paths::simplified(&target) == expected)
 }
@@ -90,14 +107,16 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
     for name in SHARED {
         let target = shared.join(name);
         let link = account.join(name);
+        let mut repoint = false;
         match fs::symlink_metadata(&link) {
             Ok(meta) if meta.is_dir() && !is_directory_link(&meta) => continue,
             Ok(_) if points_to(&link, &target) => {}
             // A link of ours to an older normal Codex home (for example one Tamma inherited from
             // CODEX_HOME before it stopped doing so). Repoint only the link; the old folder and
             // everything in it stay where they are.
-            Ok(meta) if is_directory_link(&meta) && is_shared_link_shape(&link, name) => {
-                remove_link(&link)?;
+            // Nothing changes until every entry has been checked.
+            Ok(meta) if is_removable_dir_link(&meta) && is_shared_link_shape(&link, name) => {
+                repoint = true;
             }
             Ok(_) => {
                 return Err(HubError::conflict(format!(
@@ -117,10 +136,13 @@ pub(crate) fn prepare(shared: &Path, account: &Path) -> Result<(), HubError> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
-        links.push((name, link, target));
+        links.push((name, link, target, repoint));
     }
-    for (name, link, target) in links {
+    for (name, link, target, repoint) in links {
         fs::create_dir_all(&target)?;
+        if repoint {
+            remove_link(&link)?;
+        }
         if let Err(e) = link_directory(&target, &link) {
             if e.kind() != io::ErrorKind::AlreadyExists {
                 return Err(HubError::invalid(format!(
@@ -231,7 +253,6 @@ mod tests {
         assert!(prepare(&shared, &account).is_err());
     }
 
-    #[cfg(unix)]
     #[test]
     fn links_to_an_older_normal_home_are_repointed_without_touching_its_data() {
         let tmp = tempfile::tempdir().unwrap();
@@ -257,7 +278,34 @@ mod tests {
         // A user's own link to something else is still refused.
         let other = tmp.path().join("account2");
         fs::create_dir_all(&other).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("elsewhere"), other.join("skills")).unwrap();
+        fs::create_dir_all(tmp.path().join("elsewhere")).unwrap();
+        link_directory(&tmp.path().join("elsewhere"), &other.join("skills")).unwrap();
         assert!(prepare(&normal, &other).is_err());
+    }
+
+    #[test]
+    fn a_conflict_anywhere_leaves_every_link_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let account = tmp.path().join("account");
+        let old_home = tmp.path().join("inherited-codex");
+        let normal = tmp.path().join("normal");
+        fs::create_dir_all(&account).unwrap();
+        prepare(&old_home, &account).unwrap();
+        // `sessions` could be repointed, but `skills` is now a link the user made elsewhere.
+        let elsewhere = tmp.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        remove_link(&account.join("skills")).unwrap();
+        link_directory(&elsewhere, &account.join("skills")).unwrap();
+        assert!(prepare(&normal, &account).is_err());
+        assert_eq!(
+            fs::canonicalize(account.join("sessions")).unwrap(),
+            fs::canonicalize(old_home.join("sessions")).unwrap(),
+            "the repointable link was left as it was"
+        );
+        assert_eq!(
+            fs::canonicalize(account.join("skills")).unwrap(),
+            fs::canonicalize(&elsewhere).unwrap()
+        );
+        assert!(!normal.join("sessions").exists());
     }
 }

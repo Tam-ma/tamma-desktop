@@ -1159,6 +1159,10 @@ async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
                 "HOME".into(),
                 home.root.path().join("home").display().to_string(),
             ),
+            (
+                "USERPROFILE".into(),
+                home.root.path().join("home").display().to_string(),
+            ),
         ]),
         default_mcp_servers: Vec::new(),
     };

@@ -634,8 +634,26 @@ impl DaemonLink {
         Ok(None)
     }
 
-    /// Gracefully stops a CLI-started (or existing) `tammad` after checking active work and
-    /// relaunches it owned by Tamma Desktop with a fresh per-launch capability secret.
+    /// Why Desktop must not stop and relaunch the connected service: only one Desktop started
+    /// and verified may be restarted. A service started from the command line leaves Desktop
+    /// read-only, and relaunching it here would hand Desktop (or a compromised page) the
+    /// capability and native consent without a person deciding. `None` when nothing is
+    /// connected (starting one is not taking one over).
+    fn restart_refusal(g: &Inner) -> Option<CommandError> {
+        let live = g.client.as_ref().filter(|c| !c.is_closed())?;
+        let verified = live.ack().is_some_and(|ack| ack.user_session_verified);
+        if g.owned_instance.is_some() && g.user_session_secret.is_some() && verified {
+            return None;
+        }
+        Some(err(
+            "DAEMON.NOT_OWNED",
+            "Tamma is running from the command line. Restart it there, or quit it and open Tamma again.",
+        ))
+    }
+
+    /// Gracefully stops the `tammad` Desktop started and verified, after checking active work,
+    /// and relaunches it with a fresh per-launch capability secret. A service Desktop does not
+    /// own is never stopped or replaced ([`Self::restart_refusal`]).
     pub async fn restart_owned<R: Runtime>(
         self: &Arc<Self>,
         app: &AppHandle<R>,
@@ -650,6 +668,9 @@ impl DaemonLink {
         let mut g = self.inner.lock().await;
         if g.exiting {
             return Err(err("DAEMON.EXITING", "Tamma is shutting down"));
+        }
+        if let Some(refusal) = Self::restart_refusal(&g) {
+            return Err(refusal);
         }
         if let Some(active_count) = Self::stop_current_for_restart(&mut g, &root, confirmed).await?
         {
@@ -1253,7 +1274,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn cli_started_daemon_restart_checks_activity_and_stops_unowned_service() {
+    async fn cli_started_daemon_is_never_restarted_by_desktop() {
         use std::sync::atomic::Ordering;
         let service = daemon_client::tests::mock::spawn("cli_restart").await;
         service.activity.store(2, Ordering::SeqCst);
@@ -1272,7 +1293,27 @@ mod tests {
             g.owned_instance = None; // Not owned by Desktop (CLI-started)
             g.client = Some(client);
             g.endpoint = Some(endpoint);
+            // Desktop may never stop or replace a service it doesn't own...
+            let refusal = DaemonLink::restart_refusal(&g).expect("unowned must be refused");
+            assert_eq!(refusal.code, "DAEMON.NOT_OWNED");
+            assert_eq!(
+                refusal.message,
+                "Tamma is running from the command line. Restart it there, or quit it and open Tamma again."
+            );
+            // ...nor one it believes it owns that never verified its session.
+            g.owned_instance = Some("tammad".into());
+            g.user_session_secret = Some(UserSessionSecret::generate());
+            assert!(
+                DaemonLink::restart_refusal(&g).is_some(),
+                "unverified must be refused"
+            );
+            g.owned_instance = None;
+            g.user_session_secret = None;
+            assert!(!service.shutdown_seen.load(Ordering::SeqCst));
         }
+        // With nothing connected there is nothing to take over.
+        let idle = DaemonLink::default();
+        assert!(DaemonLink::restart_refusal(&*idle.inner.lock().await).is_none());
 
         // Unconfirmed restart while active work is running must NOT stop the daemon.
         {

@@ -264,6 +264,10 @@ fn default_chain_fails_closed_and_reviews_stay_on_enforcing_accounts() {
                 ambient: AmbientEnv::Fixed(vec![
                     ("PATH".into(), "/usr/bin:/bin".into()),
                     ("HOME".into(), dir.path().join("home").display().to_string()),
+                    (
+                        "USERPROFILE".into(),
+                        dir.path().join("home").display().to_string(),
+                    ),
                 ]),
                 default_mcp_servers: Vec::new(),
             },
