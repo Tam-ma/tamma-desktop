@@ -214,6 +214,7 @@ pub struct Workflows {
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
     /// The issue tracker behind `issue.*` and alert watchers (installed by the host).
     pub(crate) issues: Mutex<Option<Arc<dyn crate::issues::IssueTracker>>>,
+    pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
 }
 
@@ -247,6 +248,7 @@ impl Workflows {
             cloud: Default::default(),
             waker: Mutex::new(None),
             issues: Mutex::new(None),
+            limits: Mutex::new(None),
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
@@ -290,6 +292,21 @@ impl Workflows {
     }
 
     /// Installs the issue tracker behind `issue.read` / `issue.update` and alert watchers.
+    /// Where Tamma's `providers.limits` tool reads account limits.
+    pub fn set_limits_source(&self, source: Arc<dyn crate::tools::LimitsSource>) {
+        *lock(&self.limits) = Some(source);
+    }
+
+    pub(crate) fn limits_source(&self) -> Arc<dyn crate::tools::LimitsSource> {
+        if let Some(source) = lock(&self.limits).clone() {
+            return source;
+        }
+        match self.cfg.ports.hub.clone() {
+            Some(hub) => hub,
+            None => Arc::new(crate::tools::NoLimits),
+        }
+    }
+
     pub fn set_issue_tracker(&self, tracker: Arc<dyn crate::issues::IssueTracker>) {
         *lock(&self.issues) = Some(tracker);
     }

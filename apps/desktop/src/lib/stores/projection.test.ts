@@ -152,6 +152,25 @@ describe("live projection", () => {
     expect(revFx).toContainEqual({ type: "lawh.refresh" });
   });
 
+  it("tells you once when an account runs out and when it is back", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const resets = new Date(2026, 11, 1, 23, 39).getTime();
+    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "glm", provider: "GLM", account: "Work", notice: "out", window: "5h", resetsAt: resets })], false, fx);
+    expect(s.accounts.find((a) => a.id === "glm")?.status).toBe("exhausted");
+    const out = fx.filter((e) => e.type === "notice");
+    expect(out).toHaveLength(1);
+    expect(out[0]).toMatchObject({ level: "error" });
+    expect(out[0]!.type === "notice" && out[0]!.message).toMatch(/^GLM Work is out until \w{3} 23:39$/);
+
+    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "kimi", provider: "Kimi", account: "", notice: "out" })], false, fx);
+    expect(fx.at(-1)).toMatchObject({ type: "notice", message: "Kimi is out of usage. Tamma will check again and say when it's back." });
+
+    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "glm", notice: "back", detection: "early" })], false, fx);
+    expect(s.accounts.find((a) => a.id === "glm")?.status).toBe("standby");
+    expect(fx.at(-1)).toMatchObject({ type: "notice", level: "info", message: "GLM Work is available again" });
+  });
+
   it("fails over on QUOTA.EXHAUSTED and switches back on QUOTA.RECOVERED", () => {
     const s = live();
     const fx: Effect[] = [];

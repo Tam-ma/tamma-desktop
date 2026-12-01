@@ -16,7 +16,10 @@
   import { findModel, groupedRows, pickerRows, searchRows, type ModelOption, type PickerRow } from "../../chat/model-picker";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { usage } from "../../stores/usage.svelte";
+  import { formatResetTime, workResumesAt } from "../../usage/limits";
   import Icon from "../primitives/Icon.svelte";
+  import LimitBar from "../usage/LimitBar.svelte";
 
   let {
     projectId,
@@ -45,6 +48,10 @@
     return resolved ? findModel(catalog, resolved.instance_id, resolved.model) : null;
   });
   const rows = $derived(pickerRows(catalog));
+  /** Each account's limits, by account id (shown under the account's name). */
+  const limitOf = (id: string) => usage.accounts.find((a) => a.id === id)?.limit ?? null;
+  /** Every account is out: when work resumes (null = not known yet). */
+  const resumes = $derived(workResumesAt(usage.accounts));
   const shown = $derived(searchRows(rows, query));
   const groups = $derived(groupedRows(shown));
   const defaultLabel = $derived(
@@ -163,6 +170,11 @@
       {#if shown.length <= 1 && query.trim()}
         <p class="px-2.5 py-3 text-muted" data-testid="model-picker-empty">{i18n.t("chat.model.noMatch")}</p>
       {/if}
+      {#if resumes !== undefined}
+        <p class="mb-1 rounded-control bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="status" data-testid="work-resumes">
+          {resumes === null ? i18n.t("limits.workResumesUnknown") : i18n.t("limits.workResumes", { time: formatResetTime(resumes) })}
+        </p>
+      {/if}
       <div role="listbox" id={listId} aria-label={i18n.t("chat.model.groups")} class="max-h-72 overflow-y-auto">
         {#each groups as group (group.key)}
           {#if group.account === null}
@@ -189,6 +201,7 @@
           {:else}
             <div role="group" aria-label={group.account.label} data-testid="model-picker-group">
               <div class="px-2.5 pt-1.5 pb-1 text-2xs font-semibold text-faint">{group.account.label}</div>
+              <div class="px-2.5 pb-1" data-testid="model-picker-limits"><LimitBar limit={limitOf(group.account.instance_id)} compact /></div>
               {#each group.rows as row, j (row.key)}
                 {@const i = group.offset + j}
                 {@const selected = pick?.instance_id === group.account?.instance_id && pick.model === row.model?.id}

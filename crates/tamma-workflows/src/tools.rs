@@ -93,6 +93,13 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         description: "List this project's watchers and wake-ups.",
     },
     BuiltinTool {
+        name: "providers.limits",
+        action_id: "tool:providers.limits",
+        read_only: true,
+        step: "Check account limits",
+        description: "See every account's limits: state (ok, near, out or unknown), used percent, window (5h, weekly or monthly), when it resets and whether that time is exact, estimated or unknown. Use it to plan work and to tell the person when an account is back. No arguments.",
+    },
+    BuiltinTool {
         name: "watch.cancel",
         action_id: "tool:watch.cancel",
         read_only: false,
@@ -293,6 +300,7 @@ enum Planned {
     Watch(WatchSpec, String),
     List,
     Cancel(String),
+    Limits,
 }
 
 impl Planned {
@@ -304,7 +312,7 @@ impl Planned {
             }
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
-            Planned::List => None,
+            Planned::List | Planned::Limits => None,
         }
     }
 
@@ -490,6 +498,10 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
         "watch.list" => {
             let _: NoArgs = parse(args)?;
             Planned::List
+        }
+        "providers.limits" => {
+            let _: NoArgs = parse(args)?;
+            Planned::Limits
         }
         "watch.cancel" => {
             let a: CancelArgs = parse(args)?;
@@ -778,6 +790,12 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"watchId": id}))?;
                 Ok(out)
             }
+            Planned::Limits => {
+                let out = self.limits_source().limits();
+                let accounts = out["accounts"].as_array().map_or(0, Vec::len);
+                self.tool_event(caller, tool, json!({"accounts": accounts}))?;
+                Ok(out)
+            }
         }
     }
 
@@ -795,6 +813,27 @@ impl Workflows {
     }
 }
 
+/// Where `providers.limits` reads account limits (the daemon wires the provider hub).
+pub trait LimitsSource: Send + Sync {
+    /// Metadata only: per account its state, used share, window, reset time and source.
+    fn limits(&self) -> Value;
+}
+
+impl LimitsSource for tamma_providers::ProviderHub {
+    fn limits(&self) -> Value {
+        self.limits_view()
+    }
+}
+
+/// No provider hub: no accounts known.
+pub(crate) struct NoLimits;
+
+impl LimitsSource for NoLimits {
+    fn limits(&self) -> Value {
+        json!({"accounts": []})
+    }
+}
+
 /// The set of action ids the toolset uses (one per tool).
 pub fn builtin_action_ids() -> BTreeSet<&'static str> {
     BUILTIN_TOOLS.iter().map(|t| t.action_id).collect()
@@ -809,7 +848,14 @@ mod tests {
         assert_eq!(builtin_action_ids().len(), BUILTIN_TOOLS.len());
         for t in BUILTIN_TOOLS {
             let d = shipped_catalog().get(t.action_id).expect("catalogued");
-            assert!(crate::governance::is_provisional(t.action_id), "{}", t.name);
+            // Reading account limits is plain metadata and runs like other reads.
+            let provisional = t.name != "providers.limits";
+            assert_eq!(
+                crate::governance::is_provisional(t.action_id),
+                provisional,
+                "{}",
+                t.name
+            );
             assert_eq!(t.read_only, d.risk == "read-only", "{}", t.name);
         }
     }

@@ -322,6 +322,15 @@ pub static TOOLS: &[ToolDef] = &[
         route: |_| "orc.tool.watch.list",
     },
     ToolDef {
+        name: "tamma_providers_limits",
+        description: "See every account's limits: whether it is out, nearly used up or fine, its used percent and window, and when it resets (exact, estimated or unknown). Read-only.",
+        read_only: true,
+        needs_agent_token: true,
+        wait_timeout: false,
+        args: &[],
+        route: |_| "orc.tool.providers.limits",
+    },
+    ToolDef {
         name: "tamma_watch_cancel",
         description: "Cancel one of the project's watchers or wake-ups.",
         read_only: false,

@@ -172,6 +172,7 @@ impl TurnStartSpec {
             max_turns: self.max_turns,
             model: None,
             options: None,
+            long_task: false,
         }
     }
 

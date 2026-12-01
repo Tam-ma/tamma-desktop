@@ -3408,6 +3408,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "junction",
+ "regex",
  "reqwest",
  "serde",
  "serde_json",

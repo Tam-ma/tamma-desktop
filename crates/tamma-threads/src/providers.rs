@@ -185,6 +185,8 @@ impl ProviderPort for HubProviders {
             "agent_id": req.route,
             "task": tamma_core::redact::sanitize(&req.task, 120),
             "max_output_tokens": 8192,
+            // An agent's task is long work: avoid an account that is nearly used up.
+            "long_task": true,
         }))
         .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();

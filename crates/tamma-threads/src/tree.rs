@@ -1264,6 +1264,56 @@ impl Threads {
         Ok(woken)
     }
 
+    // -------------------------------------------------------------- waiting on limits
+
+    /// Re-drives threads whose last turn waited because every account that could run it was
+    /// out of usage, once the wait is over: the reset time passed, an account came back
+    /// (`account_back`), or — with no reset time known — at most every five minutes. Routing
+    /// applies the normal rules to the resumed turn. Returns the threads resumed.
+    pub fn resume_waiting(&self, now_ms: i64, account_back: bool) -> Result<Vec<String>> {
+        const RETRY_UNKNOWN_MS: i64 = 5 * 60_000;
+        let rows: Vec<(String, Option<String>, Option<i64>)> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT t.thread_id, a.output,
+                        CAST((julianday(a.finished_at) - 2440587.5) * 86400000 AS INTEGER)
+                 FROM threads t
+                 JOIN thread_attempts a ON a.thread_id = t.thread_id
+                 WHERE t.work_state = 'idle' AND t.cancel_fenced = 0
+                   AND a.state = 'suspended'
+                   AND a.ordinal = (SELECT MAX(ordinal) FROM thread_attempts WHERE thread_id = t.thread_id)
+                   AND EXISTS (SELECT 1 FROM thread_messages m WHERE m.thread_id = t.thread_id AND m.state = 'queued')
+                 ORDER BY t.thread_id",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })?;
+        let mut resumed = Vec::new();
+        for (thread_id, output, finished_ms) in rows {
+            let reason: Value = output
+                .as_deref()
+                .and_then(|o| serde_json::from_str(o).ok())
+                .unwrap_or(Value::Null);
+            // Only waits on account limits resume by themselves (an approval waits for a person).
+            if !matches!(
+                reason["reason"].as_str(),
+                Some("all_candidates_unavailable" | "pinned_never_switch")
+            ) {
+                continue;
+            }
+            let due = match reason["next_eligible_at_ms"].as_i64() {
+                Some(at) => at <= now_ms || account_back,
+                None => account_back || finished_ms.is_none_or(|f| now_ms - f >= RETRY_UNKNOWN_MS),
+            };
+            if due {
+                self.kick(&thread_id);
+                resumed.push(thread_id);
+            }
+        }
+        Ok(resumed)
+    }
+
     // -------------------------------------------------------------- drive
 
     pub(crate) fn thread_drive(&self, raw: Value) -> Result<Value> {

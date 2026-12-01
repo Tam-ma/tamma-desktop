@@ -381,6 +381,7 @@ impl RouteSpec {
             role: Some(self.role.clone().unwrap_or_else(|| "orchestrator".into())),
             task_type: self.task_type.clone(),
             phase: self.phase.clone(),
+            long_task: false,
         }
     }
 }
@@ -458,6 +459,10 @@ pub struct TurnSpec {
     /// Reasoning options for that model; checked against the driver's advertised options.
     #[serde(default)]
     pub options: Option<TurnOptions>,
+    /// Long work (an agent's task): avoid an account that is nearly used up when another
+    /// account can run.
+    #[serde(default)]
+    pub long_task: bool,
 }
 
 /// The account and model one turn is pinned to (`TurnSpec::model`). An empty `model` is the
@@ -476,6 +481,7 @@ fn turn_request(spec: &TurnSpec) -> RoutingRequest {
         role: Some(spec.role.clone().unwrap_or_else(|| "orchestrator".into())),
         task_type: spec.task_type.clone(),
         phase: spec.phase.clone(),
+        long_task: spec.long_task,
     }
 }
 
@@ -882,6 +888,36 @@ fn reason_from(exclusions: &[Exclusion]) -> SwitchReason {
     }
 }
 
+/// Accounts routing passed over because of their limits, with the reason (metadata only).
+fn skipped_accounts(decisions: &[CandidateDecision]) -> Vec<Value> {
+    decisions
+        .iter()
+        .filter(|d| !d.eligible)
+        .filter_map(|d| {
+            d.exclusions.iter().find_map(|x| match x {
+                Exclusion::QuotaExhausted {
+                    window,
+                    resets_at_ms,
+                } => Some(json!({
+                    "accountId": d.instance_id, "reason": "out_of_usage",
+                    "window": window, "resetsAt": resets_at_ms,
+                })),
+                Exclusion::OverThreshold {
+                    used_pct,
+                    threshold_pct,
+                } => Some(json!({
+                    "accountId": d.instance_id, "reason": "nearly_used_up",
+                    "usedPct": used_pct.round(), "thresholdPct": threshold_pct,
+                })),
+                Exclusion::CircuitOpen { until_ms } => Some(json!({
+                    "accountId": d.instance_id, "reason": "cooling_down", "until": until_ms,
+                })),
+                _ => None,
+            })
+        })
+        .collect()
+}
+
 fn exclusion_label(e: &Exclusion) -> String {
     match e {
         Exclusion::QuotaExhausted {
@@ -1092,6 +1128,7 @@ impl HubState {
             "billing": inst.billing,
             "credentialGeneration": inst.credential_generation,
             "stale": u.is_some_and(|u| u.stale),
+            "limits": u.map(|u| crate::limits::status(u, &inst.plan_limits, now)),
         })
     }
 
@@ -1109,6 +1146,72 @@ impl HubState {
             }
         }
         ProviderEvent::new(ty, payload).tag(ev::TAG_INSTANCE, inst.instance_id.as_str())
+    }
+
+    /// Posts the "out" notice once when an account runs out and the "back" notice once when it
+    /// comes back (de-duplicated by account and window), and records a detected reset with how
+    /// it was detected. Metadata only.
+    fn limit_notices(
+        &mut self,
+        inst: &ProviderInstance,
+        reset: Option<(crate::limits::ResetDetection, Option<String>, Option<i64>)>,
+        now: i64,
+    ) -> Vec<ProviderEvent> {
+        use crate::limits::LimitState;
+        let Some(u) = self.usage.get_mut(&inst.instance_id.fold_key()) else {
+            return Vec::new();
+        };
+        let status = crate::limits::status(u, &inst.plan_limits, now);
+        let key = status.window_id.clone().unwrap_or_else(|| "any".into());
+        let mut post_out = false;
+        let mut post_back = false;
+        if status.state == LimitState::Out {
+            if u.notices.out.as_deref() != Some(key.as_str()) {
+                u.notices.out = Some(key);
+                u.notices.near = None;
+                post_out = true;
+            }
+        } else {
+            // Back once: an announced "out" cleared, or a reset cleared a warning.
+            if u.notices.out.is_some() || (reset.is_some() && u.notices.near.is_some()) {
+                u.notices = crate::usage::LimitNotices::default();
+                post_back = true;
+            }
+            // A warning, not a notice: the badge shows it; a reset clears it.
+            if status.state == LimitState::Near {
+                u.notices.near = Some(key);
+            }
+        }
+        let mut out = Vec::new();
+        if let Some((how, window, expected)) = &reset {
+            out.push(self.account_event(
+                ev::LIMIT_RESET_DETECTED,
+                inst,
+                now,
+                json!({
+                    "windowId": window,
+                    "detection": how,
+                    "expectedResetsAt": expected,
+                    "detectedAt": now,
+                }),
+            ));
+        }
+        if post_out || post_back {
+            out.push(self.account_event(
+                ev::LIMIT_NOTICE,
+                inst,
+                now,
+                json!({
+                    "notice": if post_out { "out" } else { "back" },
+                    "window": status.window,
+                    "windowId": status.window_id,
+                    "resetsAt": status.resets_at_ms,
+                    "resetSource": status.source,
+                    "detection": reset.as_ref().map(|(how, _, _)| *how),
+                }),
+            ));
+        }
+        out
     }
 
     /// Current account status by id (`removed` for tombstones / unknown ids).
@@ -1626,6 +1729,7 @@ impl HubState {
                                     "model": to.model, "tier": to.tier, "position": to.position,
                                     "chainId": e.chain_id, "chainRevision": e.chain_revision,
                                     "decisions": e.decisions,
+                                    "skipped": skipped_accounts(&e.decisions),
                                 }),
                             )
                             .tag(ev::TAG_WORKFLOW, wf)
@@ -2530,6 +2634,7 @@ impl ProviderHub {
             "live": live,
             "passive": passive,
             "plan_cap": cap.map(|(used, cap, unit)| json!({"used": used, "cap": cap, "unit": unit})),
+            "limits": crate::limits::status(u, &inst.plan_limits, now),
             "projection": payload,
         })
     }
@@ -2549,6 +2654,100 @@ impl ProviderHub {
                 .collect(),
         };
         Ok(json!({"accounts": accounts}))
+    }
+
+    /// `provider.limits`: every account's limits — state, used share, binding window, reset
+    /// time and how sure that time is. Metadata only (no credentials, no message text).
+    pub fn limits_view(&self) -> Value {
+        let inner = self.lock();
+        let now = self.now();
+        let accounts: Vec<Value> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .map(|inst| {
+                let empty = UsageState::new(inst.credential_generation);
+                let u = inner
+                    .state
+                    .usage
+                    .get(&inst.instance_id.fold_key())
+                    .unwrap_or(&empty);
+                let s = crate::limits::status(u, &inst.plan_limits, now);
+                let label = if inst.account_label.is_empty() {
+                    inst.display_name.clone()
+                } else {
+                    inst.account_label.clone()
+                };
+                json!({
+                    "accountId": inst.instance_id,
+                    "account": label,
+                    "provider": inst.driver.display_provider(),
+                    "canRun": inst.enabled && inst.state == InstanceState::Active,
+                    "state": s.state,
+                    "usedPct": s.used_pct.map(f64::round),
+                    "window": s.window,
+                    "resetsAt": s.resets_at_ms.map(rfc3339),
+                    "resetsAtMs": s.resets_at_ms,
+                    "resetSource": s.source,
+                    "checkedAt": s.checked_at_ms.map(rfc3339),
+                    "stale": s.stale,
+                })
+            })
+            .collect();
+        json!({
+            "now": rfc3339(now),
+            "nearlyUsedUpPct": crate::limits::NEAR_PCT,
+            "accounts": accounts,
+        })
+    }
+
+    /// Re-checks every account whose "out" or "nearly used up" reading is stale or whose reset
+    /// time has passed, through its quiet usage read, at most once per
+    /// [`crate::limits::RECHECK_MIN_GAP_MS`] per account. Accounts with no quiet read are
+    /// re-checked by routing's recovery trial instead. Returns the accounts that came back.
+    pub fn recheck_stale(&self) -> Vec<String> {
+        let due: Vec<String> = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let mut due = Vec::new();
+            for inst in inner.state.registry.list(false) {
+                if !inst.enabled || inst.state != InstanceState::Active {
+                    continue;
+                }
+                let key = inst.instance_id.fold_key();
+                let Some(u) = inner.state.usage.get(&key) else {
+                    continue;
+                };
+                if u.probe_supported == Some(true)
+                    && !inner.probing.contains(&key)
+                    && crate::limits::recheck_due(u, &inst.plan_limits, now)
+                {
+                    due.push((key, inst.instance_id.to_string()));
+                }
+            }
+            for (key, _) in &due {
+                if let Some(u) = inner.state.usage.get_mut(key) {
+                    u.last_recheck_ms = Some(now);
+                }
+            }
+            if !due.is_empty() {
+                if let Err(e) = self.save(inner) {
+                    tracing::warn!(error = %e, "could not save limit re-check times");
+                }
+            }
+            due.into_iter().map(|(_, id)| id).collect()
+        };
+        let mut back = Vec::new();
+        for id in due {
+            match self.probe(&id) {
+                Ok(v) if v["recovered"] == true => back.push(id),
+                Ok(_) => {}
+                Err(e) => tracing::debug!(account = %id, error = %e, "limit re-check failed"),
+            }
+        }
+        back
     }
 
     /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
@@ -2602,6 +2801,7 @@ impl ProviderHub {
         let mut events = Vec::new();
         let mut apply = None;
         let mut recovered = false;
+        let mut reset = None;
         match result {
             Ok(snap) => {
                 let full = snap.full;
@@ -2624,6 +2824,9 @@ impl ProviderHub {
                     }
                 }
                 recovered = effects.recovered;
+                reset = effects
+                    .reset
+                    .map(|how| (how, effects.reset_window.clone(), effects.expected_reset_ms));
             }
             Err(e) => match e.kind {
                 ErrorKind::Unsupported => {
@@ -2653,6 +2856,7 @@ impl ProviderHub {
         } else {
             events.extend(inner.state.account_update(id, now));
         }
+        events.extend(inner.state.limit_notices(&current, reset, now));
         self.save(inner)?;
         let view = self.usage_view(&inner.state, inner.state.registry.live(id)?, now);
         self.emit(events);
@@ -3453,6 +3657,8 @@ impl ProviderHub {
         }
         let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
         let req = turn_request(&spec);
+        // Never route on a stale "out" or "nearly used up" reading: re-check it first.
+        self.recheck_stale();
         let task = spec
             .task
             .clone()
@@ -3792,9 +3998,23 @@ impl ProviderHub {
                 None => dispatch.driver.run_turn(&dispatch.ctx, &dispatch.request),
             });
 
+            let observed = exec.map(|e| e.take_rate_limits()).unwrap_or_default();
             let now = self.now();
             let mut guard = self.lock();
             let inner = &mut *guard;
+            if !observed.is_empty() {
+                if let Some(i) = inner
+                    .state
+                    .registry
+                    .get(&dispatch.selection.instance_id)
+                    .cloned()
+                {
+                    inner
+                        .state
+                        .usage_mut(&i)
+                        .observe_rate_limits(&observed, now);
+                }
+            }
             if inner.attempts.finish(&dispatch.fence).is_err() {
                 inner.state.cost.mark_uncertain(&dispatch.fence.attempt_id);
                 self.save(inner)?;
@@ -4003,14 +4223,21 @@ impl ProviderHub {
                 cost_micros: cash,
             });
             u.record_success();
-            let trial = u.hard_block.as_ref().is_some_and(|b| {
-                b.resets_at_ms.is_some_and(|r| r <= now) && u.probe_supported == Some(false)
-            });
-            if trial {
-                u.hard_block = None;
-            }
-            trial
+            // A turn that ran on a blocked account (the recovery trial) proves it is back.
+            let model = d.selection.model.as_str();
+            let cleared = u
+                .hard_block
+                .take_if(|b| b.model.as_deref().is_none_or(|m| m == model));
+            cleared.map(|b| {
+                (
+                    crate::limits::ResetDetection::at(b.resets_at_ms, now),
+                    b.window_id,
+                    b.resets_at_ms,
+                )
+            })
         };
+        let limit_events = inner.state.limit_notices(&inst, recovered.clone(), now);
+        let recovered = recovered.is_some();
         // Lineage: verified consumption advances coverage.
         let run = CanonicalRun {
             ordinal: 0,
@@ -4176,6 +4403,7 @@ impl ProviderHub {
         } else {
             events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
         }
+        events.extend(limit_events);
         self.save(inner)?;
         self.emit(events);
         Ok(json!({
@@ -4327,15 +4555,34 @@ impl ProviderHub {
                 ErrorKind::QuotaExhausted => {
                     let u = inner.state.usage_mut(&inst);
                     let trial_used = u.hard_block.is_some();
+                    // No reset time in the error: fall back to the stored window's own reset.
+                    let (resets, source) = match err.resets_at_ms {
+                        Some(r) => (
+                            Some(r),
+                            err.reset_source
+                                .unwrap_or(crate::limits::ResetSource::Exact),
+                        ),
+                        None => {
+                            match u.stored_reset_for(err.window_id.as_deref(), err.window_kind, now)
+                            {
+                                Some(r) => (Some(r), crate::limits::ResetSource::Estimated),
+                                None => (None, crate::limits::ResetSource::Unknown),
+                            }
+                        }
+                    };
                     u.record_quota_error(
                         err.window_id.clone(),
                         err.window_kind,
                         err.model.clone(),
-                        err.resets_at_ms,
+                        resets,
                         now,
                     );
                     if let Some(b) = &mut u.hard_block {
                         b.recovery_trial_used = trial_used;
+                        b.reset_source = Some(source);
+                        if trial_used {
+                            b.last_trial_ms = Some(now);
+                        }
                     }
                     true
                 }
@@ -4386,6 +4633,9 @@ impl ProviderHub {
         .tag(ev::TAG_WORKFLOW, spec.workflow_id.clone())
         .tag(ev::TAG_INSTANCE, inst.instance_id.as_str())];
         events.extend(inner.state.account_update(inst.instance_id.as_str(), now));
+        if err.kind == ErrorKind::QuotaExhausted && !err.outcome_uncertain {
+            events.extend(inner.state.limit_notices(&inst, None, now));
+        }
         self.save(inner)?;
         self.emit(events);
         Ok(rotate)

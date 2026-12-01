@@ -1,6 +1,7 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import { usage } from "../../stores/usage.svelte";
+  import LimitBar from "./LimitBar.svelte";
 
   let { id, disabled = false }: { id: string; disabled?: boolean } = $props();
   const account = $derived(usage.accounts.find((a) => a.id === id));
@@ -12,6 +13,7 @@
 </script>
 
 <div class="space-y-1 text-xs text-muted">
+  {#if account}<LimitBar limit={account.limit} />{/if}
   {#each windows as w (w.id)}
     <p>{i18n.t("limits.left", {window: w.label, percent: Math.round(100 - (w.usedPct ?? 0))})}
       · {w.resetsAt ? i18n.t("limits.reset", {time: new Date(w.resetsAt).toLocaleString()}) : i18n.t("limits.noReset")}</p>

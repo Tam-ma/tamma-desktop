@@ -65,6 +65,9 @@ pub struct ProviderError {
     pub resets_at_ms: Option<i64>,
     #[serde(default)]
     pub retry_after_ms: Option<i64>,
+    /// How trustworthy `resets_at_ms` is, when it was read from the error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_source: Option<crate::limits::ResetSource>,
     /// The native effect may or may not have happened (e.g. reply lost after send).
     #[serde(default)]
     pub outcome_uncertain: bool,
@@ -80,8 +83,34 @@ impl ProviderError {
             model: None,
             resets_at_ms: None,
             retry_after_ms: None,
+            reset_source: None,
             outcome_uncertain: false,
         }
+    }
+
+    /// Fills the reset time of a limit error from its raw text and response headers (headers
+    /// win; an existing reset time is kept). Other kinds are returned unchanged.
+    pub fn with_reset_from(
+        mut self,
+        text: &str,
+        headers: &[(String, String)],
+        now_ms: i64,
+    ) -> Self {
+        if !matches!(
+            self.kind,
+            ErrorKind::QuotaExhausted | ErrorKind::RateLimited
+        ) || self.resets_at_ms.is_some()
+        {
+            return self;
+        }
+        if let Some(at) = crate::limits::reset_from_headers(headers, now_ms) {
+            self.resets_at_ms = Some(at);
+            self.reset_source = Some(crate::limits::ResetSource::Exact);
+        } else if let Some(hint) = crate::limits::reset_from_text(text, now_ms) {
+            self.resets_at_ms = hint.resets_at_ms;
+            self.reset_source = Some(hint.source);
+        }
+        self
     }
 
     pub fn unsupported(what: impl AsRef<str>) -> Self {
@@ -1055,6 +1084,8 @@ pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 /// Interactive plumbing for one streaming turn.
 pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
+    /// Rate-limit state the tool reported during the turn (copied off the event stream).
+    rate_limits: Arc<Mutex<Vec<ObservedRateLimit>>>,
     /// `None` fails closed: every approval request is denied.
     pub approvals: Option<Arc<dyn ApprovalHandler>>,
     pub cancel: TurnControl,
@@ -1080,9 +1111,54 @@ impl Default for TurnExecutionContext {
     }
 }
 
+/// One rate-limit report a tool streamed during a turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedRateLimit {
+    pub status: String,
+    pub window_id: Option<String>,
+    pub resets_at_ms: Option<i64>,
+    pub utilization: Option<f64>,
+}
+
+/// Passes every event on and keeps a copy of rate-limit reports for the usage store.
+struct RateLimitTap {
+    inner: Arc<dyn TurnEventSink>,
+    seen: Arc<Mutex<Vec<ObservedRateLimit>>>,
+}
+
+impl TurnEventSink for RateLimitTap {
+    fn on_event(&self, event: TurnEvent) {
+        if let TurnEvent::RateLimitObserved {
+            status,
+            window_id,
+            resets_at_ms,
+            utilization,
+        } = &event
+        {
+            if let Ok(mut seen) = self.seen.lock() {
+                if seen.len() < 256 {
+                    seen.push(ObservedRateLimit {
+                        status: status.clone(),
+                        window_id: window_id.clone(),
+                        resets_at_ms: *resets_at_ms,
+                        utilization: *utilization,
+                    });
+                }
+            }
+        }
+        self.inner.on_event(event);
+    }
+}
+
 impl TurnExecutionContext {
     pub fn new(sink: Arc<dyn TurnEventSink>) -> Self {
+        let rate_limits = Arc::new(Mutex::new(Vec::new()));
+        let sink: Arc<dyn TurnEventSink> = Arc::new(RateLimitTap {
+            inner: sink,
+            seen: rate_limits.clone(),
+        });
         TurnExecutionContext {
+            rate_limits,
             sink,
             approvals: None,
             cancel: TurnControl::new(),
@@ -1121,6 +1197,14 @@ impl TurnExecutionContext {
     ) -> Self {
         self.durable_steer = Some(Box::new(next));
         self
+    }
+
+    /// Takes the rate-limit reports streamed since the last call.
+    pub fn take_rate_limits(&self) -> Vec<ObservedRateLimit> {
+        self.rate_limits
+            .lock()
+            .map(|mut v| std::mem::take(&mut *v))
+            .unwrap_or_default()
     }
 
     /// Next pending steer message, if any (non-blocking).

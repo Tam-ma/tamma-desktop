@@ -605,6 +605,16 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 PROVISIONAL_ASK,
                 "Take on an issue: read it, give an up-front verdict and start work on it.",
             ),
+            // Account limits for planning: read-only metadata, so it runs at the default
+            // automation level like other reads.
+            d(
+                "tool:providers.limits",
+                "platform-automation",
+                "read-only",
+                true,
+                70,
+                "See each account's usage, whether it is out or nearly used up, and when it comes back.",
+            ),
         ];
         for k in DocumentTypeKey::ALL {
             v.push(d(

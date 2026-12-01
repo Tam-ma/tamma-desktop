@@ -39,6 +39,7 @@ import {
 import { obj } from "../ipc/daemon-ops";
 import { checkpointFromEvent } from "../inspect/pr";
 import { isDifferentCompanySwitch } from "../usage/handoff";
+import { formatResetTime } from "../usage/limits";
 import {
   DEFAULT_REMOTE_TRANSPORT_SETTINGS,
   type DeviceStatus,
@@ -106,6 +107,7 @@ export const PROJECTED_TYPES = [
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
   "PROVIDER.QUOTA.RECOVERED",
+  "PROVIDER.LIMIT.NOTICE",
   "LAWH.DECISION.PUBLISHED",
   "LAWH.DECISION.LOCKED",
   "TASK.GATE.CANCELLED",
@@ -182,6 +184,7 @@ const BUILTIN_ACTIVITY: Record<string, string> = {
   "wake.schedule": "scheduled a wake-up",
   "watch.list": "checked its watchers",
   "watch.cancel": "cancelled a watcher",
+  "providers.limits": "checked account limits",
 };
 for (const [tool, did] of Object.entries(BUILTIN_ACTIVITY)) TOOL_ACTIVITY[tool] = `Tamma ${did}`;
 
@@ -1058,6 +1061,28 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         }
       } else if (acct && acct.status === "exhausted") {
         acct.status = "standby";
+      }
+      syncQuotaPill(state);
+      return;
+    }
+    case "PROVIDER.LIMIT.NOTICE": {
+      // The hub posts each "out" / "back" once per account and window.
+      const acct = upsertAccount(state, p);
+      if (!acct) return;
+      const name = [acct.provider, acct.account].filter(Boolean).join(" ");
+      const resetsAt = num(p, "resetsAt");
+      if (p["notice"] === "out") {
+        acct.status = "exhausted";
+        effects.push({
+          type: "notice",
+          level: "error",
+          message: resetsAt !== null
+            ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) })
+            : i18n.t("limits.noticeOutUnknown", { account: name }),
+        });
+      } else if (p["notice"] === "back") {
+        if (acct.status === "exhausted") acct.status = "standby";
+        effects.push({ type: "notice", level: "info", message: i18n.t("limits.noticeBack", { account: name }) });
       }
       syncQuotaPill(state);
       return;

@@ -243,6 +243,7 @@ Return a JSON object with:
             max_turns: Some(max_turns),
             model: None,
             options: None,
+            long_task: false,
         };
         drop(input);
         let scope = spec.cwd.clone();

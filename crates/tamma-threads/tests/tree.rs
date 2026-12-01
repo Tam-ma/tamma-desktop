@@ -799,3 +799,55 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
         fx.rejected()
     );
 }
+
+#[test]
+fn work_waits_for_the_only_account_and_resumes_when_its_limit_resets() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let parent = root(&fx, &t, false);
+    // The planner's order lists a single account.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "planner", "task": "Plan the API", "one_shot": false}),
+    );
+    let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    assert_eq!(state(&t, &child), "idle");
+
+    let resets = now_ms() + 1_500;
+    fx.factory
+        .account("claude-work")
+        .fail_next_turn(ProviderError::quota(
+            "session",
+            WindowKind::Session,
+            Some(resets),
+        ));
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": child, "text": "Add the error cases"}),
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let g = get(&t, &child);
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "suspended", "{g}");
+    assert_eq!(fx.count("THREAD.ATTEMPT.SUSPENDED"), 1);
+
+    // Not before the reset, and never silently: the wait is recorded with its time.
+    assert!(t.resume_waiting(now_ms(), false).unwrap().is_empty());
+    let suspended = fx.events_of("THREAD.ATTEMPT.SUSPENDED");
+    assert_eq!(suspended[0]["nextEligibleAtMs"], resets);
+
+    // After the reset the thread resumes by itself and the queued work runs.
+    std::thread::sleep(std::time::Duration::from_millis(1_600));
+    assert_eq!(
+        t.resume_waiting(now_ms(), false).unwrap(),
+        vec![child.clone()]
+    );
+    ok(&t, "thread.drive", json!({"thread_id": child}));
+    let g = get(&t, &child);
+    let last = g["attempts"].as_array().unwrap().last().unwrap().clone();
+    assert_eq!(last["state"], "completed", "{g}");
+    assert!(t.resume_waiting(now_ms(), false).unwrap().is_empty());
+}

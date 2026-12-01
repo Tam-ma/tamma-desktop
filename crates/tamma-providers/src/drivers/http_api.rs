@@ -875,7 +875,8 @@ pub fn classify_http(status: u16, headers: &[(String, String)], body: &str) -> P
     if matches!(e.kind, ErrorKind::RateLimited | ErrorKind::QuotaExhausted) || status == 529 {
         e.retry_after_ms = retry_after_ms(headers);
     }
-    e
+    let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+    e.with_reset_from(&format!("{detail} {body}"), headers, now)
 }
 
 /// Normalizes an error reported inside an otherwise successful stream.

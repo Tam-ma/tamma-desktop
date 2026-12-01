@@ -57,6 +57,70 @@ export interface LimitAccount {
   renewal?: PlanRenewal | null;
   /** Why `stale` is set (`sign_in_lapsed`: a short-lived sign-in token expired). */
   staleReason?: string | null;
+  /** When the account runs out and comes back (`limits` from the hub). */
+  limit?: AccountLimit | null;
+}
+
+export type LimitState = "ok" | "near" | "out" | "unknown";
+export type ResetSource = "exact" | "estimated" | "unknown";
+
+/** One account's limits: state, binding window, reset time and how sure that time is. */
+export interface AccountLimit {
+  state: LimitState;
+  usedPct: number | null;
+  /** `5h`, `daily`, `weekly`, `monthly` or null. */
+  window: string | null;
+  resetsAt: number | null;
+  source: ResetSource;
+  checkedAt: number | null;
+  stale: boolean;
+}
+
+/** An account at or above this share is "nearly used up" (same line as the hub's). */
+export const NEARLY_USED_UP_PCT = 90;
+
+/** The hub's `limits` object (untrusted JSON). */
+export function normalizeLimit(raw: unknown): AccountLimit | null {
+  const o = obj(raw);
+  const state = oneOfState(o["state"]);
+  if (!state) return null;
+  const source = o["source"] === "exact" || o["source"] === "estimated" ? o["source"] : "unknown";
+  return {
+    state,
+    usedPct: clampPct(nOrNull(o["used_pct"])),
+    window: sOrNull(o["window"]),
+    resetsAt: nOrNull(o["resets_at_ms"]),
+    source,
+    checkedAt: nOrNull(o["checked_at_ms"]),
+    stale: b(o["stale"]),
+  };
+}
+
+function oneOfState(v: unknown): LimitState | null {
+  return v === "ok" || v === "near" || v === "out" || v === "unknown" ? v : null;
+}
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+
+/** A reset time in local time: `Tue 23:39`, or `Tue 8 Dec 23:39` when it is a week or more away. */
+export function formatResetTime(ms: number, now: number = Date.now()): string {
+  const d = new Date(ms);
+  const hm = `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const day = WEEKDAYS[d.getDay()];
+  if (Math.abs(ms - now) >= 6 * 86_400_000) return `${day} ${d.getDate()} ${MONTHS[d.getMonth()]} ${hm}`;
+  return `${day} ${hm}`;
+}
+
+/**
+ * When work resumes if every account that could run it is out: the earliest known reset
+ * (null when none is known). `undefined` when some account can still run.
+ */
+export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {
+  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed");
+  if (usable.length === 0 || !usable.every((a) => a.limit?.state === "out")) return undefined;
+  const known = usable.map((a) => a.limit?.resetsAt ?? null).filter((t): t is number => t !== null);
+  return known.length ? Math.min(...known) : null;
 }
 
 export interface PlanRenewal {
@@ -138,6 +202,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         failure: s(obj(o["unavailable"])["message"]),
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),
+        limit: normalizeLimit(o["limits"]),
       };
     })
     .filter((a): a is LimitAccount => a !== null);
