@@ -83,6 +83,9 @@ const ACTIVITY_TYPES: &[&str] = &[
     "PROVIDER.QUOTA.RECOVERED",
     "COST.TURN.RECORDED",
     "WORKFLOW.COMPLETION.CHECKED",
+    "ORC.BUILTIN_TOOL.COMPLETED",
+    "ORC.TRIGGER.RECEIVED",
+    "ORC.TRIGGER.INTERRUPTED",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -880,6 +883,20 @@ fn run_link(run: &Option<String>) -> Option<ActivityLink> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// What one of Tamma's built-in tools did, as "<who> <did what>".
+fn builtin_tool_activity(tool: &str) -> Option<&'static str> {
+    Some(match tool {
+        "issue.read" => "read an issue",
+        "issue.update" => "updated an issue",
+        "watch.file" => "started watching project files",
+        "watch.alert" => "started watching issues or alerts",
+        "wake.schedule" => "scheduled a wake-up",
+        "watch.list" => "checked the watchers",
+        "watch.cancel" => "cancelled a watcher",
+        _ => return None,
+    })
+}
+
 fn item(
     event: &StoredEvent,
     project_id: String,
@@ -1489,6 +1506,49 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             completion.tamma_decided = true;
             completion
         }
+        // Tamma's own built-in tool calls already show as `ORC.TOOL.*`; this adds the calls
+        // agents and the person make. Only the tool's name and who called it are shown.
+        "ORC.BUILTIN_TOOL.COMPLETED" => {
+            let did = builtin_tool_activity(string(p, &["tool"])?)?;
+            let (agent, who) = match string(p, &["caller"])? {
+                "agent" => (None, "An agent"),
+                "person" => (None, "You"),
+                _ => return None,
+            };
+            item(
+                event,
+                project,
+                run,
+                agent,
+                ActivityCategory::Change,
+                format!("{who} {did}"),
+                None,
+            )
+        }
+        "ORC.TRIGGER.RECEIVED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Message,
+            match string(p, &["kind"]) {
+                Some("wake") => "Scheduled wake-up",
+                Some("file") => "Watched files changed",
+                Some("alert") => "Watched issues or alerts changed",
+                _ => "Tamma woke up",
+            },
+            (p.get("late").and_then(Value::as_bool) == Some(true))
+                .then(|| "Ran late: Tamma was offline at the scheduled time".to_owned()),
+        ),
+        "ORC.TRIGGER.INTERRUPTED" => item(
+            event,
+            project,
+            run,
+            Some("orchestrator".into()),
+            ActivityCategory::Error,
+            "A wake-up was interrupted by a restart and was not repeated",
+            None,
+        ),
         _ => return None,
     };
 
@@ -2394,6 +2454,31 @@ mod tests {
     }
 
     #[test]
+    fn built_in_tool_calls_show_who_called_them_once() {
+        let mut context = ProjectionContext::default();
+        let call = |caller: &str, tool: &str| {
+            case(
+                "ORC.BUILTIN_TOOL.COMPLETED",
+                json!({"tool": tool, "caller": caller}),
+            )
+        };
+        let title = |context: &mut ProjectionContext, e: &StoredEvent| {
+            project_event(context, e).map(|i| i.title)
+        };
+        assert_eq!(
+            title(&mut context, &call("person", "watch.cancel")).as_deref(),
+            Some("You cancelled a watcher")
+        );
+        assert_eq!(
+            title(&mut context, &call("agent", "issue.read")).as_deref(),
+            Some("An agent read an issue")
+        );
+        // Tamma's own calls already show as its tool activity, and unknown tools show nothing.
+        assert_eq!(title(&mut context, &call("tamma", "issue.read")), None);
+        assert_eq!(title(&mut context, &call("agent", "shell.run")), None);
+    }
+
+    #[test]
     fn every_supported_event_kind_maps_to_plain_text() {
         let mut context = ProjectionContext::default();
         let mut cases = vec![
@@ -2499,6 +2584,15 @@ mod tests {
                 "WORKFLOW.COMPLETION.CHECKED",
                 json!({"verdict": "all_done", "checks": [{"id": "tests", "ok": true}], "summary": "private summary"}),
             ),
+            case(
+                "ORC.BUILTIN_TOOL.COMPLETED",
+                json!({"tool": "issue.update", "caller": "agent", "detail": {"comment": "not copied"}}),
+            ),
+            case(
+                "ORC.TRIGGER.RECEIVED",
+                json!({"kind": "wake", "late": true, "label": "not copied"}),
+            ),
+            case("ORC.TRIGGER.INTERRUPTED", json!({})),
         ];
         let seen = cases
             .iter()
