@@ -968,8 +968,8 @@ async fn open_native(
 /// (each account is still re-checked at most once per `tamma_providers::limits::RECHECK_MIN_GAP_MS`).
 const LIMITS_TICK: Duration = Duration::from_secs(60);
 
-/// Re-checks stale or expired account limits, then resumes threads that waited for an account
-/// whose limit has reset. Routing applies the normal rules to resumed work.
+/// Re-checks stale or expired account limits, then resumes workflow runs and threads that
+/// waited for an account whose limit has reset. Routing applies the normal rules to resumed work.
 fn start_limits_background(
     state: Arc<ServerState>,
     period: Option<Duration>,
@@ -993,6 +993,15 @@ fn start_limits_background(
                             .as_ref()
                             .map(|hub| hub.recheck_stale())
                             .unwrap_or_default();
+                        if let Some(wf) = &state.workflows {
+                            match wf.limits_tick(!back.is_empty()) {
+                                Ok(resumed) if !resumed.is_empty() => {
+                                    tracing::info!(count = resumed.len(), "resumed runs that waited for an account");
+                                }
+                                Ok(_) => {}
+                                Err(e) => tracing::warn!(error = %e, "resuming waiting runs failed"),
+                            }
+                        }
                         if let Some(threads) = &state.threads {
                             let now = tamma_providers::clock::Clock::now_ms(
                                 &tamma_providers::clock::SystemClock,

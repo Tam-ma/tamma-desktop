@@ -41,7 +41,32 @@ pub struct PortError {
     pub outcome_unknown: bool,
 }
 
+/// Stable code: a step could not run because every account that may do it is out of usage.
+/// The run waits for a reset instead of failing.
+pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
+/// Marks the wait details (JSON) at the end of a [`WAITING_FOR_LIMITS`] message, so they
+/// survive the message prefixes stages add.
+const LIMITS_WAIT_MARKER: &str = " limits-wait:";
+
+/// The wait details carried by a [`WAITING_FOR_LIMITS`] message, when present.
+pub fn limits_wait_of(message: &str) -> Option<Value> {
+    let (_, tail) = message.rsplit_once(LIMITS_WAIT_MARKER)?;
+    serde_json::from_str(tail).ok().filter(Value::is_object)
+}
+
 impl PortError {
+    /// Every account for the step is out of usage (`wait`: `{resumes_at_ms, accounts}`).
+    pub fn waiting_for_limits(wait: &Value) -> Self {
+        PortError {
+            reason: Some(WAITING_FOR_LIMITS.into()),
+            message: format!(
+                "Every account that can do this step is out of usage.{LIMITS_WAIT_MARKER}{wait}"
+            ),
+            retryable: false,
+            outcome_unknown: false,
+        }
+    }
+
     pub fn fatal(message: impl Into<String>) -> Self {
         PortError {
             reason: None,

@@ -152,6 +152,25 @@ describe("live projection", () => {
     expect(revFx).toContainEqual({ type: "lawh.refresh" });
   });
 
+  it("shows a run waiting for an account with its local resume time, then clears it on resume", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    const resumes = new Date(2026, 11, 1, 23, 39).getTime();
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.STARTED", { workflow_id: "wf-1", project_id: "shop", status: "running" })], false, fx);
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "plan", gate: "limits", reason: "limits", accounts: ["GLM Work"], resumesAtMs: resumes })], false, fx);
+    const run = s.workflowRuns["wf-1"]!;
+    expect(run.status).toBe("waiting");
+    expect(run.waitingForLimits).toEqual({ accounts: ["GLM Work"], resumesAt: resumes });
+    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toMatch(/^Waiting for GLM Work — resumes at \w{3} 23:39$/);
+
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "plan", gate: "limits", accounts: ["GLM Work"], resumesAtMs: null })], false, fx);
+    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("Waiting for GLM Work — reset time unknown, checking every 5 minutes");
+
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.RESUMED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "plan", resumed_by: "limits" })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.waitingForLimits).toBeUndefined();
+    expect(s.workflowRuns["wf-1"]!.status).toBe("running");
+  });
+
   it("tells you once when an account runs out and when it is back", () => {
     const s = live();
     const fx: Effect[] = [];

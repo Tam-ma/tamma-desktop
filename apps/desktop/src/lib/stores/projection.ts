@@ -289,6 +289,14 @@ function upsertWorkflowStageSubThread(
   });
 }
 
+/** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
+export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null }): string {
+  const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
+  return w.resumesAt !== null
+    ? i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) })
+    : i18n.t("limits.runWaitingUnknown", { account });
+}
+
 function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void {
   const proj = ensureProject(state, projectId);
   const subs = state.subThreads.filter((s) => s.projectId === projectId);
@@ -310,7 +318,11 @@ function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void 
   const activeRun = waitingRun ?? runningRun;
   if (activeRun?.currentStageId) {
     const stageTitle = workflowStageMeta(activeRun.currentStageId).title;
-    proj.currentTask = activeRun.status === "escalated" ? `Needs you · ${stageTitle}` : stageTitle;
+    proj.currentTask = activeRun.status === "escalated"
+      ? `Needs you · ${stageTitle}`
+      : activeRun.status === "waiting" && activeRun.waitingForLimits
+        ? limitsWaitText(activeRun.waitingForLimits)
+        : stageTitle;
   } else if (!activeRun && runs.length > 0 && activeSubs.length === 0) {
     proj.currentTask = "";
   }
@@ -1351,6 +1363,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       const reason = str(p, "reason");
       if (reason) run.reason = reason;
+      if (p["gate"] === "limits") {
+        const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];
+        run.waitingForLimits = { accounts, resumesAt: num(p, "resumesAtMs") };
+      } else {
+        delete run.waitingForLimits;
+      }
       if (stageId) {
         run.currentStageId = stageId;
         const meta = workflowStageMeta(stageId);
@@ -1377,6 +1395,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       run.status = "running";
       delete run.failure;
       delete run.reason;
+      delete run.waitingForLimits;
       const stageId = str(p, "stage_id") ?? run.currentStageId;
       if (stageId) {
         run.currentStageId = stageId;

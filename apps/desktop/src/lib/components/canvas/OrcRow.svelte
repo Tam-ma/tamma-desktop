@@ -6,7 +6,7 @@
   import MarkdownText from "../primitives/MarkdownText.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
-  import { plainDecisionTitle } from "../../stores/projection";
+  import { limitsWaitText, plainDecisionTitle } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
@@ -63,6 +63,11 @@
           <span class="chip !h-5 text-2xs">{st.title} · {st.status}</span>
         {/each}
       </div>
+      {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
+        <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-limits">
+          {limitsWaitText(liveRun.waitingForLimits)}
+        </p>
+      {/if}
       {#if liveRun.status === "escalated" && liveRun.source === "tamma_ai"}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="tamma-ai-escalated-notice">
           {i18n.t("tammaAi.run.escalatedNotice")}
