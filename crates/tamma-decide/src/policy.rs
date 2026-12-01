@@ -49,6 +49,10 @@ impl PointPolicy {
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionSettings {
     pub consent: bool,
+    /// Experimental opt-in allowing `JevDecider` to act (tighten-only) in the shared decision module.
+    /// Always off by default; runtime also requires `consent == true` and a saved TypeSafe key.
+    #[serde(default)]
+    pub act_enabled: bool,
     #[serde(flatten)]
     pub points: BTreeMap<String, PointPolicy>,
 }
@@ -70,6 +74,7 @@ impl<'de> Deserialize<'de> for DecisionSettings {
                 A: serde::de::MapAccess<'de>,
             {
                 let mut consent = None;
+                let mut act_enabled = None;
                 let mut points = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
                     if key == "consent" {
@@ -77,6 +82,11 @@ impl<'de> Deserialize<'de> for DecisionSettings {
                             return Err(serde::de::Error::duplicate_field("consent"));
                         }
                         consent = Some(map.next_value::<bool>()?);
+                    } else if key == "act_enabled" {
+                        if act_enabled.is_some() {
+                            return Err(serde::de::Error::duplicate_field("act_enabled"));
+                        }
+                        act_enabled = Some(map.next_value::<bool>()?);
                     } else if POINT_IDS.contains(&key.as_str()) {
                         let policy = map.next_value::<PointPolicy>()?;
                         if points.insert(key, policy).is_some() {
@@ -89,7 +99,11 @@ impl<'de> Deserialize<'de> for DecisionSettings {
                     }
                 }
                 let consent = consent.ok_or_else(|| serde::de::Error::missing_field("consent"))?;
-                Ok(DecisionSettings { consent, points })
+                Ok(DecisionSettings {
+                    consent,
+                    act_enabled: act_enabled.unwrap_or(false),
+                    points,
+                })
             }
         }
         deserializer.deserialize_map(Visitor)
@@ -99,6 +113,7 @@ impl Default for DecisionSettings {
     fn default() -> Self {
         Self {
             consent: false,
+            act_enabled: false,
             points: POINT_IDS
                 .iter()
                 .map(|id| (id.to_string(), PointPolicy::default()))

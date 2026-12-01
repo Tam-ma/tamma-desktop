@@ -498,6 +498,25 @@ export class DaemonStore {
     });
   }
 
+  async setFastDecisionActEnabled(actEnabled: boolean): Promise<FastDecisionSettings> {
+    return this.enqueueFastDecisionWrite(async () => {
+      if (actEnabled && (!this.state.fastDecisions.consent || this.state.fastDecisionKeyPresent !== true)) {
+        throw new Error("Accept consent and save a TypeSafe key first.");
+      }
+      const result = await this.request("daemon_call", {
+        op: { op: "config_set_local", path: "decisions.act_enabled", value: actEnabled },
+      });
+      const gen = obj(result)["generation"];
+      const next: FastDecisionSettings = {
+        ...this.state.fastDecisions,
+        actEnabled,
+        generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
+      };
+      this.state.fastDecisions = next;
+      return next;
+    });
+  }
+
   async setFastDecisionPoint(
     pointId: DecisionPointId,
     policy: DecisionPointPolicy,

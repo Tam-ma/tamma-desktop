@@ -145,6 +145,15 @@ pub(crate) async fn authenticate_hello(
     }
 }
 
+/// Config keys whose mutations are explicit governance changes requiring a verified Desktop
+/// user session (all `config.set_local` / `config.reset_section` calls require the Desktop
+/// session; these keys carry explicit governance descriptions and regression coverage).
+pub const GOVERNANCE_CONFIG_KEYS: &[&str] = &[
+    "config.autonomy",
+    "decisions.consent",
+    "decisions.act_enabled",
+];
+
 /// Returns `Some(human_action_description)` when `(method, params)` mutates governance,
 /// policy, overrides, approval decisions, trust configuration, terminals, or login PTYs and
 /// therefore requires a verified Desktop capability session.
@@ -156,6 +165,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.turn.approval.respond" => Some("respond to tool approvals"),
         "thread.respond" => Some("respond to thread approvals"),
         "thread.delegate" if has_confirmed_flag(raw) => Some("confirm a human-gated delegation"),
+        "config.set_local"
+            if raw.and_then(|v| v.get("path")).and_then(Value::as_str)
+                == Some("decisions.act_enabled") =>
+        {
+            Some("change whether fast decisions may act")
+        }
         "config.set_local" | "config.reset_section" => {
             Some("change configuration or consent settings")
         }
@@ -428,6 +443,24 @@ mod tests {
                 "{method} must require a Desktop capability session"
             );
         }
+        for key in GOVERNANCE_CONFIG_KEYS {
+            assert!(
+                required_action(
+                    "config.set_local",
+                    Some(&json!({"path": key, "value": true}))
+                )
+                .is_some(),
+                "governance config key {key} must require a Desktop capability session"
+            );
+        }
+        assert_eq!(
+            required_action(
+                "config.set_local",
+                Some(&json!({"path": "decisions.act_enabled", "value": true}))
+            ),
+            Some("change whether fast decisions may act")
+        );
+
         assert!(required_action(
             "command.submit",
             Some(&json!({"events": [{"type": "APPROVAL.RESPOND.COMPLETED"}]}))

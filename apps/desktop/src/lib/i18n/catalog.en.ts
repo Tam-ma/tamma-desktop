@@ -890,6 +890,12 @@ export const en = {
   "fastDecisions.key.saveError": "Could not save the key to your {store}.",
   "fastDecisions.key.removeError": "Could not remove the saved key.",
   "fastDecisions.key.checkError": "Could not check the saved key right now.",
+  "fastDecisions.act.title": "Let fast decisions act (experimental)",
+  "fastDecisions.act.description": "When on, fast decisions can ask for your approval on borderline actions or pick a stricter fixed option. It can only tighten decisions, never skip a safety check, and falls back to Tamma's standard rules if TypeSafe is unavailable.",
+  "fastDecisions.act.requiresSetup": "Accept consent and save a TypeSafe key first to turn this on.",
+  "fastDecisions.act.enabledStatus": "Fast decisions can now act on borderline choices (tighten-only).",
+  "fastDecisions.act.disabledStatus": "Fast decisions are back to compare-only.",
+  "fastDecisions.act.saveError": "Could not update this fast decisions setting.",
 } as const;
 
 export type MessageKey = keyof typeof en;

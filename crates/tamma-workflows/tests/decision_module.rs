@@ -8,7 +8,14 @@ mod common;
 
 use common::{pending_task, respond, Harness};
 use serde_json::json;
-use tamma_workflows::decision::DECISION_MADE_EVENT;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tamma_decide::{Answer, DecisionEngine, DecisionPoint, DecisionState, Evaluation};
+use tamma_workflows::decision::{
+    forecast_planned_actions, planned_action_from_catalog, DecisionKind, PlanVerdict,
+    DECISION_MADE_EVENT,
+};
+use tamma_workflows::governance::{shipped_catalog, AutonomyPolicy};
 
 #[test]
 fn route_acceptance_emits_abstract_decision_audit_and_preserves_behaviour() {
@@ -158,4 +165,186 @@ fn route_acceptance_honours_human_acceptor_override_via_decision_module() {
     assert_eq!(plan_audit["escalate"], true);
     assert_eq!(plan_audit["reasonCode"], "policy_human_required");
     assert_eq!(plan_audit["decider"], "rules");
+}
+
+#[derive(Debug)]
+struct EscalatingJevEngine {
+    acting: bool,
+    fail: bool,
+}
+
+impl DecisionEngine for EscalatingJevEngine {
+    fn decision_module_act_enabled(&self) -> bool {
+        self.acting
+    }
+
+    fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
+        if self.fail {
+            return Evaluation {
+                point_id: point.id.clone(),
+                inputs_hash: "fake".into(),
+                answers: BTreeMap::new(),
+                option_order: BTreeMap::new(),
+                chosen_action: "baseline".into(),
+                engine: "rules".into(),
+                fallback_reason: Some("offline".into()),
+                model: None,
+                latency_ms: 1,
+                input_tokens: 0,
+                cost_usd: 0.0,
+            };
+        }
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "escalate".into(),
+            Answer::Choice {
+                choice: "escalate".into(),
+                confidence: 0.9,
+                probabilities: BTreeMap::from([("proceed".into(), 0.1), ("escalate".into(), 0.9)]),
+            },
+        );
+        Evaluation {
+            point_id: point.id.clone(),
+            inputs_hash: "fake".into(),
+            answers,
+            option_order: BTreeMap::new(),
+            chosen_action: "escalate".into(),
+            engine: "jev".into(),
+            fallback_reason: None,
+            model: Some("jev-1.14.0".into()),
+            latency_ms: 5,
+            input_tokens: 20,
+            cost_usd: 0.0,
+        }
+    }
+}
+
+#[test]
+fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
+    // 1. Acting Jev tightens Findings (level 75 <= dial 75) from self-accept -> escalate.
+    let h = Harness::new();
+    let mut cfg = h.config();
+    cfg.ports.decisions = Arc::new(EscalatingJevEngine {
+        acting: true,
+        fail: false,
+    });
+    let evs = h.events.clone();
+    let wf = tamma_workflows::Workflows::open(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            evs.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-JEV-1",
+                "project_id": "proj-jev",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(started["status"], "waiting");
+    let workflow_id = started["workflow_id"].as_str().unwrap();
+
+    // Findings was tightened to a human task by fast_decisions instead of self-accepting!
+    let task = pending_task(&wf, workflow_id);
+    assert_eq!(task["action_key"], "document-type:findings");
+
+    let audits = h.events_of(DECISION_MADE_EVENT);
+    let findings_audit = audits
+        .iter()
+        .find(|e| e["actionId"] == "document-type:findings")
+        .expect("findings decision audit");
+    assert_eq!(findings_audit["escalate"], true);
+    assert_eq!(findings_audit["decider"], "fast_decisions");
+    assert_eq!(findings_audit["reasonCode"], "fast_decisions_tightened");
+
+    // 2. When acting Jev fails/offline, route_acceptance falls back silently to rules (self-accepts Findings).
+    let h2 = Harness::new();
+    let mut cfg2 = h2.config();
+    cfg2.ports.decisions = Arc::new(EscalatingJevEngine {
+        acting: true,
+        fail: true,
+    });
+    let evs2 = h2.events.clone();
+    let wf2 = tamma_workflows::Workflows::open(
+        cfg2,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            evs2.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+
+    let started2 = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "issue_id": "ISSUE-JEV-2",
+                "project_id": "proj-jev-fallback",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(started2["status"], "waiting");
+    let wf2_id = started2["workflow_id"].as_str().unwrap();
+    // Findings self-accepted via rules fallback; workflow paused at Plan (level 80 > dial 75).
+    let task2 = pending_task(&wf2, wf2_id);
+    assert_eq!(task2["action_key"], "document-type:plan");
+
+    let audits2 = h2.events_of(DECISION_MADE_EVENT);
+    let findings_audit2 = audits2
+        .iter()
+        .find(|e| e["actionId"] == "document-type:findings")
+        .expect("findings fallback audit");
+    assert_eq!(findings_audit2["escalate"], false);
+    assert_eq!(findings_audit2["choice"], "accept");
+    assert_eq!(findings_audit2["decider"], "rules");
+    assert_eq!(findings_audit2["reasonCode"], "fast_decisions_fallback");
+}
+
+#[test]
+fn forecast_planned_actions_uses_catalog_thresholds_without_auditing() {
+    let catalog = shipped_catalog();
+    let policy = AutonomyPolicy::default();
+    let dial = 75;
+    let plan = vec![
+        planned_action_from_catalog(
+            "Read files",
+            DecisionKind::ToolApproval,
+            catalog,
+            &policy,
+            "tool:file_read",
+            dial,
+        ),
+        planned_action_from_catalog(
+            "Accept plan",
+            DecisionKind::PlanAcceptance,
+            catalog,
+            &policy,
+            "document-type:plan",
+            dial,
+        ),
+        planned_action_from_catalog(
+            "Merge PR",
+            DecisionKind::ToolApproval,
+            catalog,
+            &policy,
+            "effect:forge.pr.merge",
+            dial,
+        ),
+    ];
+
+    let forecast = forecast_planned_actions(dial, &plan);
+    assert_eq!(forecast.verdict, PlanVerdict::AutomaticWithPauses);
+    assert_eq!(forecast.pause_steps(), vec!["Accept plan", "Merge PR"]);
+    assert_eq!(
+        forecast.summary(),
+        "Automatic with pauses at: Accept plan, Merge PR"
+    );
 }

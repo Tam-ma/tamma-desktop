@@ -269,6 +269,7 @@ export class DemoOps {
         const defaultPoint = () => ({ mode: "off", thresholds: {}, deadline_ms: 1500, retry_budget: 1 });
         const decisions: Record<string, unknown> = {
           consent: this.localConfig.get("decisions.consent") ?? false,
+          act_enabled: this.localConfig.get("decisions.act_enabled") ?? false,
         };
         for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
           decisions[id] = this.localConfig.get(`decisions.${id}`) ?? defaultPoint();

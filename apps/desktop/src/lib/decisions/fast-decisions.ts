@@ -66,6 +66,8 @@ export interface DecisionPointPolicy {
 
 export interface FastDecisionSettings {
   consent: boolean;
+  /** Experimental opt-in letting fast decisions act (tighten-only) in the shared decision module. */
+  actEnabled: boolean;
   points: Record<DecisionPointId, DecisionPointPolicy>;
   generation: number | null;
 }
@@ -133,6 +135,7 @@ export function defaultPointPolicy(): DecisionPointPolicy {
 export function defaultFastDecisionSettings(): FastDecisionSettings {
   return {
     consent: false,
+    actEnabled: false,
     points: {
       P3: defaultPointPolicy(),
       P4: defaultPointPolicy(),
@@ -186,6 +189,7 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
   const section = Object.keys(value).length > 0 ? asObj(value["decisions"]) : asObj(root["decisions"]);
   const defaults = defaultFastDecisionSettings();
   const consent = section["consent"] === true;
+  const actEnabled = section["act_enabled"] === true;
   const generation = typeof root["generation"] === "number" && Number.isFinite(root["generation"])
     ? root["generation"]
     : null;
@@ -209,7 +213,7 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
     };
   }
 
-  return { consent, points: defaults.points, generation };
+  return { consent, actEnabled, points: defaults.points, generation };
 }
 
 /** True only when at least one valid [0, 1] calibrated threshold is configured for the point. */

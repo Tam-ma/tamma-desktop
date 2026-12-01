@@ -6,13 +6,14 @@ use std::sync::{
 };
 
 use serde_json::json;
+use tamma_connectors::{http::HttpResponse, testing::Scripted, vault::Secret};
 use tamma_decide::decision::{
     AbstractContext, ActionCategory, ActionEntry, ActionRef, AuditEvent, ChoiceId, ChoiceOption,
     ChoiceSet, CollectingAuditSink, Decider, DeciderKind, DeciderOutcome, DecisionKind,
     DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, JevDecider, LocalContext,
-    ReasonCode, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    PlanVerdict, PlannedAction, ReasonCode, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
-use tamma_decide::RulesEngine;
+use tamma_decide::{JevEngine, RulesEngine, MODEL};
 
 #[derive(Debug)]
 struct ScriptedDecider {
@@ -567,4 +568,523 @@ fn audit_event_shape_single_event_name_and_concrete_isolation() {
     assert_eq!(sp["count"], 12);
     assert_eq!(sp["reasonCode"], "read_only_summary");
     assert_eq!(sp["choice"], "allow_once");
+}
+
+fn jev_choice_response(
+    escalate: &str,
+    escalate_conf: f64,
+    choice: &str,
+    choice_probs: serde_json::Value,
+    choice_conf: f64,
+) -> HttpResponse {
+    let (p_proc, p_esc) = if escalate == "escalate" {
+        (1.0 - escalate_conf, escalate_conf)
+    } else {
+        (escalate_conf, 1.0 - escalate_conf)
+    };
+    HttpResponse::json(
+        200,
+        &json!({
+            "model": MODEL,
+            "usage": {"input_tokens": 42},
+            "answers": {
+                "escalate": {
+                    "type": "choice",
+                    "choice": escalate,
+                    "confidence": escalate_conf,
+                    "probabilities": {"proceed": p_proc, "escalate": p_esc}
+                },
+                "choice": {
+                    "type": "choice",
+                    "choice": choice,
+                    "confidence": choice_conf,
+                    "probabilities": choice_probs
+                }
+            }
+        }),
+    )
+}
+
+fn test_jev_engine(wire: Arc<Scripted>) -> Arc<JevEngine> {
+    Arc::new(
+        JevEngine::gated(
+            true,
+            Some(Secret::new("ts_test_fake_key_9942").unwrap()),
+            wire,
+        )
+        .unwrap(),
+    )
+}
+
+#[test]
+fn jev_decider_toggle_off_never_acts_or_calls_typesafe() {
+    let wire = Arc::new(Scripted::new());
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "escalate",
+            0.95,
+            "deny",
+            json!({"allow_session": 0.02, "allow_once": 0.03, "deny": 0.95}),
+            0.95,
+        ),
+    );
+    let jev = Arc::new(JevDecider::with_act_enabled(
+        test_jev_engine(wire.clone()),
+        false,
+    ));
+    assert!(!jev.is_acting_enabled());
+
+    let sink = Arc::new(CollectingAuditSink::new());
+    let req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+    let d = DecisionModule::new(85, jev, sink.clone()).decide(&req);
+    assert!(d.is_proceed());
+    assert_eq!(d.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d.decider, DeciderKind::Rules);
+    assert_eq!(d.reason.code(), ReasonCode::WithinDial);
+    assert!(
+        wire.requests().is_empty(),
+        "toggle off must make zero TypeSafe requests"
+    );
+    assert_eq!(sink.events().len(), 1);
+}
+
+#[test]
+fn jev_decider_acting_tightens_proceed_to_escalate_and_ignores_escalate_to_proceed() {
+    let wire = Arc::new(Scripted::new());
+    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    assert!(jev.is_acting_enabled());
+    let sink = Arc::new(CollectingAuditSink::new());
+
+    // 1. Deterministic rules allow (75 <= 80), Jev returns `escalate` -> honoured!
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "escalate",
+            0.9,
+            "allow_once",
+            json!({"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}),
+            0.9,
+        ),
+    );
+    let proceed_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+    let d_esc = DecisionModule::new(80, jev.clone(), sink.clone()).decide(&proceed_req);
+    assert_eq!(d_esc.outcome, DecisionOutcome::Escalate);
+    assert!(d_esc.escalate);
+    assert_eq!(d_esc.choice, None);
+    assert_eq!(d_esc.decider, DeciderKind::FastDecisions);
+    assert_eq!(d_esc.reason.code(), ReasonCode::FastDecisionsTightened);
+    assert_eq!(wire.requests().len(), 1);
+    assert_eq!(sink.events()[0].decider, DeciderKind::FastDecisions);
+
+    // 2. Deterministic rules escalate (85 > 80) -> Jev saying `proceed` is ignored (0 calls).
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.99,
+            "allow_once",
+            json!({"allow_session": 0.01, "allow_once": 0.98, "deny": 0.01}),
+            0.98,
+        ),
+    );
+    let escalate_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:shell_execute", "Run project command", 85),
+    );
+    let d_still_esc = DecisionModule::new(80, jev.clone(), sink.clone()).decide(&escalate_req);
+    assert_eq!(d_still_esc.outcome, DecisionOutcome::Escalate);
+    assert!(d_still_esc.escalate);
+    assert_eq!(d_still_esc.decider, DeciderKind::Rules);
+    assert_eq!(d_still_esc.reason.code(), ReasonCode::ExceedsDial);
+    assert_eq!(
+        wire.requests().len(),
+        1,
+        "escalate->proceed must be ignored without calling TypeSafe"
+    );
+
+    // 3. ALWAYS_HUMAN action -> Jev never called and cannot loosen.
+    let ah_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::always_human("effect:git.push.force", "Force push"),
+    );
+    let d_ah = DecisionModule::new(100, jev, sink).decide(&ah_req);
+    assert!(d_ah.escalate);
+    assert_eq!(d_ah.decider, DeciderKind::Rules);
+    assert_eq!(wire.requests().len(), 1);
+}
+
+#[test]
+fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
+    let wire = Arc::new(Scripted::new());
+    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let sink = Arc::new(CollectingAuditSink::new());
+
+    let tool_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_write", "Edit project file", 75),
+    );
+
+    // 1. Jev picks tighter choice `deny` (rank 2 > baseline `allow_once` rank 1) -> honoured.
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.9,
+            "deny",
+            json!({"allow_session": 0.02, "allow_once": 0.08, "deny": 0.9}),
+            0.9,
+        ),
+    );
+    let d_deny = DecisionModule::new(85, jev.clone(), sink.clone()).decide(&tool_req);
+    assert_eq!(d_deny.outcome, DecisionOutcome::Refuse);
+    assert!(!d_deny.escalate);
+    assert_eq!(d_deny.choice, Some(ChoiceId::deny()));
+    assert_eq!(d_deny.decider, DeciderKind::FastDecisions);
+    assert_eq!(d_deny.reason.code(), ReasonCode::FastDecisionsTightened);
+
+    // 2. Jev matches baseline `allow_once` -> honoured with decider = fast_decisions.
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.9,
+            "allow_once",
+            json!({"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}),
+            0.9,
+        ),
+    );
+    let d_same = DecisionModule::new(85, jev.clone(), sink.clone()).decide(&tool_req);
+    assert!(d_same.is_proceed());
+    assert_eq!(d_same.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_same.decider, DeciderKind::FastDecisions);
+    assert_eq!(d_same.reason.code(), ReasonCode::FastDecisionsChosen);
+
+    // 3. Jev returns LOOSER choice `allow_session` (rank 0 < baseline `allow_once` rank 1) -> overridden!
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.95,
+            "allow_session",
+            json!({"allow_session": 0.95, "allow_once": 0.03, "deny": 0.02}),
+            0.95,
+        ),
+    );
+    let d_looser = DecisionModule::new(85, jev.clone(), sink.clone()).decide(&tool_req);
+    assert!(d_looser.is_proceed());
+    assert_eq!(d_looser.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_looser.decider, DeciderKind::Rules);
+    assert_eq!(d_looser.reason.code(), ReasonCode::DeciderOverrodeLooser);
+
+    // 4. PlanAcceptance: baseline `accept` (rank 0), Jev tightens to `request_revision` (rank 1).
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.85,
+            "request_revision",
+            json!({"accept": 0.15, "request_revision": 0.85}),
+            0.85,
+        ),
+    );
+    let plan_req = sample_request(
+        DecisionKind::PlanAcceptance,
+        ActionRef::single("document-type:plan", "Accept a Plan document.", 80),
+    );
+    let d_plan = DecisionModule::new(85, jev, sink.clone()).decide(&plan_req);
+    assert!(d_plan.is_proceed());
+    assert_eq!(d_plan.choice, Some(ChoiceId::request_revision()));
+    assert_eq!(d_plan.decider, DeciderKind::FastDecisions);
+    assert_eq!(d_plan.reason.code(), ReasonCode::FastDecisionsTightened);
+    assert_eq!(
+        sink.events().last().unwrap().decider,
+        DeciderKind::FastDecisions
+    );
+}
+
+#[test]
+fn jev_decider_acting_falls_back_to_rules_on_failure_and_records_reason() {
+    let req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+
+    // 1. Offline / unreachable transport (no scripted response).
+    let offline_wire = Arc::new(Scripted::new());
+    let sink = Arc::new(CollectingAuditSink::new());
+    let d_offline = DecisionModule::new(
+        85,
+        Arc::new(JevDecider::acting(test_jev_engine(offline_wire))),
+        sink.clone(),
+    )
+    .decide(&req);
+    assert!(d_offline.is_proceed());
+    assert_eq!(d_offline.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_offline.decider, DeciderKind::Rules);
+    assert_eq!(d_offline.reason.code(), ReasonCode::FastDecisionsFallback);
+    assert_eq!(
+        sink.events()[0].reason.code(),
+        ReasonCode::FastDecisionsFallback
+    );
+
+    // 2. HTTP 500 server error.
+    let err_wire = Arc::new(Scripted::new());
+    err_wire.on("POST", "/systemone", HttpResponse::new(500, "boom"));
+    let d_err = DecisionModule::new(
+        85,
+        Arc::new(JevDecider::acting(test_jev_engine(err_wire))),
+        sink.clone(),
+    )
+    .decide(&req);
+    assert!(d_err.is_proceed());
+    assert_eq!(d_err.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_err.decider, DeciderKind::Rules);
+    assert_eq!(d_err.reason.code(), ReasonCode::FastDecisionsFallback);
+
+    // 3. Below-threshold low confidence response falls back silently to rules.
+    let low_wire = Arc::new(Scripted::new());
+    low_wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.52,
+            "deny",
+            json!({"allow_session": 0.3, "allow_once": 0.34, "deny": 0.36}),
+            0.36,
+        ),
+    );
+    let d_low = DecisionModule::new(
+        85,
+        Arc::new(JevDecider::acting(test_jev_engine(low_wire))),
+        sink,
+    )
+    .decide(&req);
+    assert!(d_low.is_proceed());
+    assert_eq!(d_low.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_low.decider, DeciderKind::Rules);
+    assert_eq!(d_low.reason.code(), ReasonCode::FastDecisionsFallback);
+}
+
+#[test]
+fn jev_decider_acting_never_leaks_concrete_context_to_typesafe() {
+    const CANARY: &str = "CANARY_ACTING_JEV_SECRET_7719";
+    let wire = Arc::new(Scripted::new());
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.9,
+            "option_1",
+            json!({"option_1": 0.9, "option_2": 0.1}),
+            0.9,
+        ),
+    );
+    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let mut req = DecisionRequest {
+        project_id: format!("proj-{CANARY}"),
+        run_id: format!("run-{CANARY}"),
+        kind: DecisionKind::HelpRequest,
+        action: ActionRef::single(
+            format!("platform-task:{CANARY}"),
+            format!("Sensitive label {CANARY}"),
+            70,
+        ),
+        concrete: LocalContext {
+            subject_id: Some(format!("subj-{CANARY}")),
+            tool_name: Some(format!("tool-{CANARY}")),
+            payload: json!({"command": format!("cat /secret/{CANARY}.env")}),
+            workspace_root: Some(format!("/private/{CANARY}")),
+            baseline_choice: Some(ChoiceId::new(format!("custom_a_{CANARY}"))),
+            baseline_reason: Some(DecisionReason::within_dial(85)),
+        },
+        abstract_view: AbstractContext::new(
+            format!("platform-task:{CANARY}"),
+            ActionCategory::PlatformAutomation,
+            70,
+        ),
+        choices: ChoiceSet::help_request(vec![
+            ChoiceOption::new(
+                format!("custom_a_{CANARY}"),
+                format!("Option A {CANARY}"),
+                1,
+            ),
+            ChoiceOption::new(
+                format!("custom_b_{CANARY}"),
+                format!("Option B {CANARY}"),
+                2,
+            ),
+        ]),
+    };
+    req.abstract_view.counts.actions = 1;
+
+    let d = DecisionModule::new(85, jev, Arc::new(CollectingAuditSink::new())).decide(&req);
+    assert!(d.is_proceed());
+    assert_eq!(d.choice, Some(ChoiceId::new(format!("custom_a_{CANARY}"))));
+    assert_eq!(d.decider, DeciderKind::FastDecisions);
+
+    let reqs = wire.requests();
+    assert_eq!(reqs.len(), 1);
+    let body = std::str::from_utf8(reqs[0].body.as_ref().unwrap()).unwrap();
+    assert!(
+        !body.contains(CANARY),
+        "concrete canary leaked into TypeSafe request body: {body}"
+    );
+}
+
+#[test]
+fn preview_emits_no_audit_event_and_makes_zero_typesafe_requests() {
+    let wire = Arc::new(Scripted::new());
+    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let sink = Arc::new(CollectingAuditSink::new());
+    let module = DecisionModule::new(80, jev, sink.clone());
+
+    let auto_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_read", "Read project file", 75),
+    );
+    let preview_auto = module.preview(&auto_req);
+    assert!(preview_auto.is_proceed());
+    assert_eq!(preview_auto.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(preview_auto.decider, DeciderKind::Rules);
+    assert!(preview_auto.audit_id.is_empty());
+
+    let esc_req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("effect:forge.pr.merge", "Merge pull request", 95),
+    );
+    let preview_esc = module.preview(&esc_req);
+    assert_eq!(preview_esc.outcome, DecisionOutcome::Escalate);
+    assert!(preview_esc.escalate);
+    assert_eq!(preview_esc.decider, DeciderKind::Rules);
+    assert!(preview_esc.audit_id.is_empty());
+
+    assert!(
+        sink.events().is_empty(),
+        "preview must emit zero audit events"
+    );
+    assert!(
+        wire.requests().is_empty(),
+        "preview must make zero TypeSafe requests"
+    );
+}
+
+#[test]
+fn forecast_plan_classifies_fully_automatic_pauses_and_needs_you_first() {
+    let wire = Arc::new(Scripted::new());
+    let jev = Arc::new(JevDecider::acting(test_jev_engine(wire.clone())));
+    let sink = Arc::new(CollectingAuditSink::new());
+    let module = DecisionModule::new(75, jev, sink.clone());
+
+    // 1. All steps within dial 75 -> Fully automatic.
+    let all_auto = vec![
+        PlannedAction::from_action(
+            "Read files",
+            DecisionKind::ToolApproval,
+            ActionRef::single("tool:file_read", "Read project file", 70),
+        ),
+        PlannedAction::from_action(
+            "Edit code",
+            DecisionKind::ToolApproval,
+            ActionRef::single("tool:file_write", "Edit project file", 75),
+        ),
+        PlannedAction::from_action(
+            "Run tests",
+            DecisionKind::ToolApproval,
+            ActionRef::single("tool:test_run", "Run tests", 75),
+        ),
+    ];
+    let f_auto = module.forecast_plan(&all_auto);
+    assert_eq!(f_auto.verdict, PlanVerdict::FullyAutomatic);
+    assert!(f_auto.pauses.is_empty());
+    assert_eq!(f_auto.decisions.len(), 3);
+    assert_eq!(f_auto.summary(), "Fully automatic");
+
+    // 2. Starts automatic, pauses later at Plan (80) and Merge PR (95) -> Automatic with pauses.
+    let mixed = vec![
+        PlannedAction::from_action(
+            "Research codebase",
+            DecisionKind::ToolApproval,
+            ActionRef::single("tool:file_read", "Read project file", 70),
+        ),
+        PlannedAction::from_action(
+            "Accept plan",
+            DecisionKind::PlanAcceptance,
+            ActionRef::single("document-type:plan", "Accept a Plan document.", 80),
+        ),
+        PlannedAction::from_action(
+            "Implement changes",
+            DecisionKind::ToolApproval,
+            ActionRef::single("tool:file_write", "Edit project file", 75),
+        ),
+        PlannedAction::from_action(
+            "Merge pull request",
+            DecisionKind::ToolApproval,
+            ActionRef::single("effect:forge.pr.merge", "Merge a pull request.", 95),
+        ),
+    ];
+    let f_mixed = module.forecast_plan(&mixed);
+    assert_eq!(f_mixed.verdict, PlanVerdict::AutomaticWithPauses);
+    assert_eq!(
+        f_mixed.pause_steps(),
+        vec!["Accept plan", "Merge pull request"]
+    );
+    assert_eq!(f_mixed.pauses[0].index, 1);
+    assert_eq!(f_mixed.pauses[0].level, 80);
+    assert_eq!(f_mixed.pauses[1].index, 3);
+    assert_eq!(f_mixed.pauses[1].level, 95);
+    assert_eq!(
+        f_mixed.summary(),
+        "Automatic with pauses at: Accept plan, Merge pull request"
+    );
+
+    // 3. First step pauses -> Needs you first (while still listing every pausing step).
+    let needs_first = vec![
+        PlannedAction::from_action(
+            "Approve plan",
+            DecisionKind::PlanAcceptance,
+            ActionRef::single("document-type:plan", "Accept a Plan document.", 80),
+        ),
+        PlannedAction::from_action(
+            "Edit code",
+            DecisionKind::ToolApproval,
+            ActionRef::single("tool:file_write", "Edit project file", 75),
+        ),
+        PlannedAction::from_action(
+            "Deploy to production",
+            DecisionKind::ToolApproval,
+            ActionRef::always_human("effect:deploy.production", "Deploy to production."),
+        ),
+    ];
+    let f_first = module.forecast_plan(&needs_first);
+    assert_eq!(f_first.verdict, PlanVerdict::NeedsYouFirst);
+    assert_eq!(
+        f_first.pause_steps(),
+        vec!["Approve plan", "Deploy to production"]
+    );
+    assert_eq!(f_first.summary(), "Needs you first");
+
+    assert!(
+        sink.events().is_empty(),
+        "forecast_plan must emit zero audit events"
+    );
+    assert!(
+        wire.requests().is_empty(),
+        "forecast_plan must make zero TypeSafe requests"
+    );
 }

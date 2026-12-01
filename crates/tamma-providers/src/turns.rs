@@ -386,16 +386,16 @@ impl LiveTurn {
             Disposition::Ask
         };
         let (review, _) = entry.get_or_init(|| {
-            // Run ApprovalReview first so any fast-decisions tightening (Run -> Ask) is
+            // Run ApprovalReview first so any P4 fast-decisions tightening (Run -> Ask) is
             // reflected accurately in the emitted decision audit.
-            let review = ApprovalReview::evaluate(
+            let mut review = ApprovalReview::evaluate(
                 self.decisions.as_ref(),
                 &self.turn_id,
                 req,
                 baseline,
                 self.policy.dial,
             );
-            let final_disposition = if review.disposition == Disposition::Run {
+            let mut final_disposition = if review.disposition == Disposition::Run {
                 baseline
             } else {
                 review.disposition
@@ -416,7 +416,30 @@ impl LiveTurn {
                 level: decision_req.action.primary.level.unwrap_or(ALWAYS_HUMAN),
             };
 
+            let mut jev_decision_audit: Option<AuditEvent> = None;
+            if final_disposition == Disposition::Run && self.decisions.decision_module_act_enabled()
+            {
+                let decider = Arc::new(tamma_decide::decision::JevDecider::from_engine(
+                    self.decisions.clone(),
+                ));
+                let (governed, audit) =
+                    DecisionModule::new(self.policy.dial, decider, Arc::new(NoopAuditSink))
+                        .decide_with_audit(&decision_req);
+                if governed.escalate {
+                    final_disposition = Disposition::Ask;
+                    review.disposition = Disposition::Ask;
+                } else if governed.is_refused() {
+                    final_disposition = Disposition::Refuse;
+                    review.disposition = Disposition::Refuse;
+                }
+                jev_decision_audit = Some(audit);
+            }
+
             let is_readonly_auto_allowed = final_disposition == Disposition::Run
+                && jev_decision_audit.as_ref().is_none_or(|a| {
+                    a.decider == DeciderKind::Rules
+                        && a.reason.code() != ReasonCode::FastDecisionsFallback
+                })
                 && decision_req
                     .abstract_view
                     .traits
@@ -430,11 +453,15 @@ impl LiveTurn {
                     .or_insert((meta.level, 0));
                 entry.1 = entry.1.saturating_add(1);
             } else {
-                let (_, audit) = if final_disposition == Disposition::Refuse {
+                let audit = if let Some(audit) = jev_decision_audit {
+                    audit
+                } else if final_disposition == Disposition::Refuse {
                     decision_req.action.primary.refused = true;
                     decision_req.action.primary.force_reason =
                         Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
-                    DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req)
+                    DecisionModule::with_rules(self.policy.dial)
+                        .decide_with_audit(&decision_req)
+                        .1
                 } else if tightened_by_fast_decisions {
                     DecisionModule::new(
                         self.policy.dial,
@@ -442,8 +469,11 @@ impl LiveTurn {
                         Arc::new(NoopAuditSink),
                     )
                     .decide_with_audit(&decision_req)
+                    .1
                 } else {
-                    DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req)
+                    DecisionModule::with_rules(self.policy.dial)
+                        .decide_with_audit(&decision_req)
+                        .1
                 };
                 self.emit_decision_audit(&audit, Some(&req.request_id));
             }

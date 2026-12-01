@@ -223,6 +223,9 @@ pub(crate) fn decision_usage_record(
 }
 
 impl DecisionEngine for DecisionService {
+    fn decision_module_act_enabled(&self) -> bool {
+        self.settings().is_some_and(|s| s.consent && s.act_enabled) && self.cached_key().is_some()
+    }
     fn role_model_pair(&self, role: &str) -> Option<(String, String)> {
         let settings = self.settings().filter(|s| s.consent)?;
         self.cached_key()?;
@@ -249,6 +252,17 @@ impl DecisionEngine for DecisionService {
                 .settings()
                 .filter(|s| s.consent)
                 .ok_or("consent_required")?;
+            if point.id == tamma_decide::DECISION_MODULE_POINT_ID {
+                if !settings.act_enabled {
+                    return Err("act_disabled");
+                }
+                let engine =
+                    JevEngine::gated(settings.consent, self.cached_key(), self.transport.clone())
+                        .ok_or("missing_key")?;
+                effective.deadline = effective.deadline.min(tamma_decide::MAX_DEADLINE);
+                effective.retry_budget = effective.retry_budget.min(1);
+                return Ok(engine);
+            }
             let policy = settings.points.get(&point.id).ok_or("invalid_point")?;
             let engine =
                 JevEngine::gated(settings.consent, self.cached_key(), self.transport.clone())
@@ -512,6 +526,132 @@ mod tests {
         assert_eq!(wire.requests().len(), 3);
         assert_eq!(wire.requests()[1].method, "GET");
         assert_eq!(wire.requests()[1].url, "https://api.typesafe.ai/v1/models");
+    }
+
+    #[test]
+    fn decision_module_act_requires_consent_key_and_toggle() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let store = Store::open(&root, Default::default()).unwrap();
+        let config = DaemonConfig::new(root);
+        let wire = Arc::new(Scripted::new());
+        let mut service = DecisionService::new(&config, store);
+        service.vault = Arc::new(MemoryVault::default());
+        service.transport = wire.clone();
+        let catalog = Arc::new(
+            tamma_threads::Threads::open(config.threads.clone(), tamma_threads::null_sink())
+                .unwrap(),
+        );
+        service.attach_catalog(&catalog);
+        let service = Arc::new(service);
+
+        // Default: consent=false, act_enabled=false, key=absent -> acting is disabled.
+        assert!(!service.decision_module_act_enabled());
+
+        // Key + consent, but act_enabled=false -> still disabled.
+        service
+            .update(Some(Secret::new("ts_test_fake_key_9942").unwrap()))
+            .unwrap();
+        catalog
+            .call(
+                "config.set_local",
+                "test",
+                json!({"path": "decisions.consent", "value": true}),
+            )
+            .unwrap();
+        assert!(!service.decision_module_act_enabled());
+
+        // Turn act_enabled=true -> now active!
+        catalog
+            .call(
+                "config.set_local",
+                "test",
+                json!({"path": "decisions.act_enabled", "value": true}),
+            )
+            .unwrap();
+        assert!(service.decision_module_act_enabled());
+
+        // Removing key disables acting immediately.
+        service.update(None).unwrap();
+        assert!(!service.decision_module_act_enabled());
+
+        // Restoring key re-enables; revoking consent disables acting immediately.
+        service
+            .update(Some(Secret::new("ts_test_fake_key_9942").unwrap()))
+            .unwrap();
+        assert!(service.decision_module_act_enabled());
+        catalog
+            .call(
+                "config.set_local",
+                "test",
+                json!({"path": "decisions.consent", "value": false}),
+            )
+            .unwrap();
+        assert!(!service.decision_module_act_enabled());
+
+        // Re-enable consent and run DecisionModule with JevDecider::from_engine.
+        catalog
+            .call(
+                "config.set_local",
+                "test",
+                json!({"path": "decisions.consent", "value": true}),
+            )
+            .unwrap();
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({
+                    "model": tamma_decide::MODEL,
+                    "usage": {"input_tokens": 30},
+                    "answers": {
+                        "escalate": {
+                            "type": "choice",
+                            "choice": "escalate",
+                            "confidence": 0.9,
+                            "probabilities": {"proceed": 0.1, "escalate": 0.9}
+                        },
+                        "choice": {
+                            "type": "choice",
+                            "choice": "allow_once",
+                            "confidence": 0.9,
+                            "probabilities": {"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}
+                        }
+                    }
+                }),
+            ),
+        );
+        let req = tamma_decide::decision::DecisionRequest {
+            project_id: "proj-1".into(),
+            run_id: "run-1".into(),
+            kind: tamma_decide::decision::DecisionKind::ToolApproval,
+            action: tamma_decide::decision::ActionRef::single(
+                "tool:file_read",
+                "Read project file",
+                75,
+            ),
+            concrete: tamma_decide::decision::LocalContext::default(),
+            abstract_view: tamma_decide::decision::AbstractContext::new(
+                "tool:file_read",
+                tamma_decide::decision::ActionCategory::CodeRead,
+                75,
+            ),
+            choices: tamma_decide::decision::ChoiceSet::tool_approval(),
+        };
+        let decider = Arc::new(tamma_decide::decision::JevDecider::from_engine(service));
+        let d = tamma_decide::decision::DecisionModule::new(
+            85,
+            decider,
+            Arc::new(tamma_decide::decision::NoopAuditSink),
+        )
+        .decide(&req);
+        assert!(d.escalate);
+        assert_eq!(
+            d.decider,
+            tamma_decide::decision::DeciderKind::FastDecisions
+        );
+        assert_eq!(wire.requests().len(), 1);
     }
 
     #[test]

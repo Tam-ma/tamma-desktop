@@ -43,6 +43,9 @@
   let consentAck = $state(false);
   let consentBusy = $state(false);
   let consentError = $state<string | null>(null);
+  let actBusy = $state(false);
+  let actError = $state<string | null>(null);
+  let actStatus = $state<string | null>(null);
   let pointBusy = $state<DecisionPointId | null>(null);
   let pointError = $state<string | null>(null);
   let pointStatus = $state<string | null>(null);
@@ -56,6 +59,7 @@
   const settings = $derived(daemon.state.fastDecisions);
   const keyPresent = $derived(daemon.state.fastDecisionKeyPresent);
   const keyLast4 = $derived(daemon.state.fastDecisionKeyLast4);
+  const canLetAct = $derived(settings.consent && keyPresent === true);
   const keyPlatform = $derived(normalizeKeyStorePlatform(daemon.connection.platform));
   const keyStoreName = $derived(
     keyPlatform === "macos"
@@ -226,6 +230,23 @@
       consentError = e instanceof Error ? e.message : "Could not update consent.";
     } finally {
       consentBusy = false;
+    }
+  }
+
+  async function updateActEnabled(next: boolean): Promise<void> {
+    if (next && !canLetAct) return;
+    actBusy = true;
+    actError = null;
+    actStatus = null;
+    try {
+      await daemon.setFastDecisionActEnabled(next);
+      actStatus = next
+        ? i18n.t("fastDecisions.act.enabledStatus")
+        : i18n.t("fastDecisions.act.disabledStatus");
+    } catch (e) {
+      actError = e instanceof Error ? e.message : i18n.t("fastDecisions.act.saveError");
+    } finally {
+      actBusy = false;
     }
   }
 
@@ -567,6 +588,31 @@
       {/if}
       {#if keyError}
         <p class="text-xs text-danger" role="alert" data-testid="fast-decisions-key-error">{keyError}</p>
+      {/if}
+    </section>
+
+    <section
+      class="card flex flex-col gap-2 p-4"
+      aria-label={i18n.t("fastDecisions.act.title")}
+      data-testid="fast-decisions-act-card"
+    >
+      <Toggle
+        label={i18n.t("fastDecisions.act.title")}
+        hint={canLetAct ? i18n.t("fastDecisions.act.description") : i18n.t("fastDecisions.act.requiresSetup")}
+        checked={canLetAct && settings.actEnabled}
+        disabled={!canLetAct || actBusy}
+        onchange={(v) => void updateActEnabled(v)}
+      />
+      {#if !canLetAct}
+        <p class="text-2xs leading-relaxed text-muted" data-testid="fast-decisions-act-hint">
+          {i18n.t("fastDecisions.act.description")}
+        </p>
+      {/if}
+      {#if actStatus}
+        <p class="text-xs text-ok" role="status" data-testid="fast-decisions-act-status">{actStatus}</p>
+      {/if}
+      {#if actError}
+        <p class="text-xs text-danger" role="alert" data-testid="fast-decisions-act-error">{actError}</p>
       {/if}
     </section>
   {:else if activeTab === "points"}

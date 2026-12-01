@@ -13,6 +13,8 @@ pub const MODEL: &str = "jev-1.14.0";
 /// Active TypeSafe Jev decision points. P1 (chat intent/flow) and P2 (clarity check)
 /// stay permanently local so user messages and issue text never leave the device.
 pub const POINT_IDS: [&str; 5] = ["P3", "P4", "P5", "P6", "P7"];
+/// Internal TypeSafe Jev point ID for the shared decision module (`JevDecider`).
+pub const DECISION_MODULE_POINT_ID: &str = "decision_module";
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -116,9 +118,9 @@ impl DecisionPoint {
 mod state;
 pub use state::{
     ApprovalState, DecisionState, DurationBucket, FailureClass, FailureTriageState, FileKind,
-    IssueCategory, IssueSeverity, ModelSizeState, NotificationClass, NotificationState,
-    PolicyDisposition, ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind, RoleKind,
-    SizeBucket, StageKind, ToolKind, ToolOperation,
+    IssueCategory, IssueSeverity, ModelSizeState, ModuleDecisionState, NotificationClass,
+    NotificationState, PolicyDisposition, ReviewIssueTag, ReviewTriageState, ReviewVerdict,
+    ReviewerKind, RoleKind, SizeBucket, StageKind, ToolKind, ToolOperation,
 };
 /// Ledger-safe evaluation. The baseline action delegates to the existing deterministic or generative path.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -163,6 +165,11 @@ impl Evaluation {
 pub trait DecisionEngine: Debug + Send + Sync {
     /// Apply the effective catalog policy before building a batch or reserving its time budget.
     fn configure(&self, _point: &mut DecisionPoint) {}
+    /// Returns `true` only when the user has consented, saved a TypeSafe key, AND turned on
+    /// "Let fast decisions act (experimental)" (`decisions.act_enabled`). Defaults to `false`.
+    fn decision_module_act_enabled(&self) -> bool {
+        false
+    }
     /// The user-selected small and large models for this role within the selected provider.
     fn role_model_pair(&self, _role: &str) -> Option<(String, String)> {
         None

@@ -35,10 +35,11 @@ async fn decisions_defaults_validation_fencing_and_restart_round_trip() {
     let daemon = tammad::start(cfg.clone()).await.unwrap();
     let mut c = client(&daemon).await;
 
-    // 1. Builtin defaults: consent=false, P3..P7 all off with deadline 1500ms & retry_budget 1 (P1/P2 disabled).
+    // 1. Builtin defaults: consent=false, act_enabled=false, P3..P7 all off with deadline 1500ms & retry_budget 1 (P1/P2 disabled).
     let resolved = c.call("config.resolve", json!({})).await.unwrap();
     let decisions = &resolved["value"]["decisions"];
     assert_eq!(decisions["consent"], json!(false));
+    assert_eq!(decisions["act_enabled"], json!(false));
     assert!(decisions.get("P1").is_none());
     assert!(decisions.get("P2").is_none());
     for id in ["P3", "P4", "P5", "P6", "P7"] {
@@ -138,10 +139,29 @@ async fn decisions_defaults_validation_fencing_and_restart_round_trip() {
         );
     }
 
-    // 4. Neighbors stayed off; P4 & P3 hold their exact saved policies.
+    // 4. Neighbors stayed off; P4 & P3 hold their exact saved policies; act_enabled toggles cleanly.
+    c.call(
+        "config.set_local",
+        json!({"path": "decisions.act_enabled", "value": true}),
+    )
+    .await
+    .unwrap();
+    let bad_act = c
+        .call(
+            "config.set_local",
+            json!({"path": "decisions.act_enabled", "value": "yes"}),
+        )
+        .await
+        .expect_err("non-boolean act_enabled must be rejected");
+    assert_eq!(
+        bad_act.rpc().and_then(|r| r.kind()),
+        Some(ErrorCode::InvalidParams)
+    );
+
     let before_restart = c.call("config.resolve", json!({})).await.unwrap();
     let before_d = &before_restart["value"]["decisions"];
     assert_eq!(before_d["consent"], json!(true));
+    assert_eq!(before_d["act_enabled"], json!(true));
     assert_eq!(before_d["P4"]["mode"], json!("observe"));
     assert_eq!(before_d["P3"]["mode"], json!("recommend"));
     assert_eq!(before_d["P3"]["deadline_ms"], json!(1200));

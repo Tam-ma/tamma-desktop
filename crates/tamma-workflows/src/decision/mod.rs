@@ -11,14 +11,15 @@ use rusqlite::Connection;
 use tamma_decide::StageKind;
 
 pub use tamma_decide::decision::{
-    AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait, AuditEvent, AuditSink,
-    ChoiceId, ChoiceOption, ChoiceSet, CollectingAuditSink, Decider, DeciderKind, DeciderOutcome,
-    Decision, DecisionCounts, DecisionKind, DecisionModule, DecisionOutcome, DecisionReason,
-    DecisionRequest, FnAuditSink, JevDecider, LocalContext, NoopAuditSink, ReasonCode,
+    forecast_planned_actions, AbstractContext, ActionCategory, ActionEntry, ActionRef, ActionTrait,
+    AuditEvent, AuditSink, ChoiceId, ChoiceOption, ChoiceSet, CollectingAuditSink, Decider,
+    DeciderKind, DeciderOutcome, Decision, DecisionCounts, DecisionKind, DecisionModule,
+    DecisionOutcome, DecisionReason, DecisionRequest, FnAuditSink, JevDecider, LocalContext,
+    NoopAuditSink, PlanForecast, PlanVerdict, PlannedAction, PlannedPause, ReasonCode,
     RulesDecider, ALWAYS_HUMAN, CHOICE_ACCEPT, CHOICE_ALLOW_ONCE, CHOICE_ALLOW_SESSION,
     CHOICE_DEBUG, CHOICE_DENY, CHOICE_DONE, CHOICE_NOT_FINISHED, CHOICE_REJECT,
     CHOICE_REQUEST_REVISION, CHOICE_RETRY, CHOICE_STOP_ESCALATE, CHOICE_SWITCH_AGENT,
-    DECISION_MADE_EVENT, DIAL_MAX, DIAL_MIN,
+    DECISION_MADE_EVENT, DEFAULT_ACT_CONFIDENCE, DIAL_MAX, DIAL_MIN,
 };
 
 use crate::documents::DocumentTypeKey;
@@ -83,6 +84,33 @@ pub fn action_entry_from_catalog(
     let entry = ActionEntry::known(&desc.key, &desc.description, resolved.min_autonomy)
         .with_force_human(force_human, force_reason);
     (entry, category, traits)
+}
+
+/// Builds a previewable [`PlannedAction`] for a catalog action key under `policy` and `dial`.
+pub fn planned_action_from_catalog(
+    step: impl Into<String>,
+    kind: DecisionKind,
+    catalog: &ActionCatalog,
+    policy: &AutonomyPolicy,
+    action_key: &str,
+    dial: u8,
+) -> PlannedAction {
+    let (entry, category, traits) = action_entry_from_catalog(catalog, policy, action_key, dial);
+    let level = entry.level.unwrap_or(ALWAYS_HUMAN);
+    let mut abstract_view = AbstractContext::new(&entry.action_id, category, level);
+    abstract_view.traits = traits;
+    PlannedAction::new(
+        step,
+        DecisionRequest {
+            project_id: String::new(),
+            run_id: String::new(),
+            kind,
+            action: ActionRef::from_entry(entry),
+            concrete: LocalContext::default(),
+            abstract_view,
+            choices: ChoiceSet::for_kind(kind),
+        },
+    )
 }
 
 /// Builds a [`DecisionRequest`] for document acceptance routing (`route_acceptance`),

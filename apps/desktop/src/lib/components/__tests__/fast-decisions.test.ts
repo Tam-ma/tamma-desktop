@@ -122,6 +122,7 @@ class DecisionsTestTransport implements Transport {
         const defaultPoint = () => ({ mode: "off", thresholds: {}, deadline_ms: 1500, retry_budget: 1 });
         const decisions: Record<string, unknown> = {
           consent: this.persistedLocal.get("decisions.consent") ?? false,
+          act_enabled: this.persistedLocal.get("decisions.act_enabled") ?? false,
         };
         for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
           decisions[id] = this.persistedLocal.get(`decisions.${id}`) ?? defaultPoint();
@@ -514,6 +515,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
   it("handles legacy settings with missing decisions section safely (all points off, consent false)", () => {
     const parsed = extractFastDecisionSettings({ value: { agents: { messaging: { enabled: true } } } });
     expect(parsed.consent).toBe(false);
+    expect(parsed.actEnabled).toBe(false);
     for (const id of ["P3", "P4", "P5", "P6", "P7"] as const) {
       expect(parsed.points[id]).toEqual({
         mode: "off",
@@ -523,6 +525,50 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
         role_models: {},
       });
     }
+  });
+
+  it("gates 'Let fast decisions act (experimental)' off by default and enables it only with consent and a saved key", async () => {
+    render(FastDecisionsPanel);
+
+    const card = await screen.findByTestId("fast-decisions-act-card");
+    expect(card).toHaveTextContent("Let fast decisions act (experimental)");
+    const toggle = within(card).getByRole("switch");
+    expect(toggle).toHaveAttribute("aria-checked", "false");
+    expect(toggle).toBeDisabled();
+
+    // Store guard refuses enabling without consent and key.
+    await expect(daemon.setFastDecisionActEnabled(true)).rejects.toThrow(/consent/i);
+
+    // Accept consent without a saved key -> toggle stays disabled.
+    await userEvent.click(screen.getByTestId("fast-decisions-consent-checkbox"));
+    await userEvent.click(screen.getByTestId("fast-decisions-consent-accept"));
+    await waitFor(() =>
+      expect(screen.getByTestId("fast-decisions-consent-pill")).toHaveTextContent("Consent accepted"),
+    );
+    expect(within(card).getByRole("switch")).toBeDisabled();
+    await expect(daemon.setFastDecisionActEnabled(true)).rejects.toThrow(/key/i);
+
+    // Save a fake key -> now both consent and key are present, so the toggle enables.
+    const input = (await screen.findByTestId("fast-decisions-key-input")) as HTMLInputElement;
+    await userEvent.type(input, "ts_test_fake_key_9942");
+    await userEvent.click(screen.getByTestId("fast-decisions-key-save"));
+    await waitFor(() => expect(within(card).getByRole("switch")).toBeEnabled());
+
+    // Turn on -> writes decisions.act_enabled = true.
+    await userEvent.click(within(card).getByRole("switch"));
+    await waitFor(() => expect(within(card).getByRole("switch")).toHaveAttribute("aria-checked", "true"));
+    expect(transport.calls).toContainEqual({
+      op: "config_set_local",
+      payload: { op: "config_set_local", path: "decisions.act_enabled", value: true },
+    });
+
+    // Turn off -> writes decisions.act_enabled = false.
+    await userEvent.click(within(card).getByRole("switch"));
+    await waitFor(() => expect(within(card).getByRole("switch")).toHaveAttribute("aria-checked", "false"));
+    expect(transport.calls).toContainEqual({
+      op: "config_set_local",
+      payload: { op: "config_set_local", path: "decisions.act_enabled", value: false },
+    });
   });
 });
 
