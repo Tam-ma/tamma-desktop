@@ -188,7 +188,13 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     let request = "Also document how partial pages round up.";
     tokio::join!(
         async {
+            let deadline = Instant::now() + Duration::from_secs(30);
             while !home.dir.path().join("ready-to-steer").exists() {
+                assert!(
+                    Instant::now() < deadline,
+                    "the implementation never parked on the fixture's wait_for_steer: {}",
+                    status(&mut operator, &id).await
+                );
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
             let live = wait_turn(&mut operator, |t| {
