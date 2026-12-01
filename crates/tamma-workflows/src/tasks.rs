@@ -637,6 +637,23 @@ impl Workflows {
                     "only Tamma Desktop can approve or deny governance change requests",
                 ));
             }
+            if p.response == TaskResponse::Retry {
+                // "Try again" keeps the same card open: the run checks again and closes it
+                // only once a reviewer is available.
+                let marker = json!({"decision": "retry", "by": principal});
+                let changed = tx.execute(
+                    "UPDATE tasks SET revision = revision + 1, response = ?3, updated_at = ?4
+                     WHERE task_id = ?1 AND revision = ?2 AND state = 'pending'",
+                    params![task.task_id, task.revision, serde_json::to_string(&marker)?, now],
+                )?;
+                if changed != 1 {
+                    return Err(conflict("was already decided"));
+                }
+                let updated = get_task(tx, &task.task_id)?;
+                let response = json!({"task": updated, "resumed": true});
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, Some(task.workflow_id), false));
+            }
             if p.response == TaskResponse::Escalate {
                 let decision = json!({
                     "decision": "escalate",

@@ -265,10 +265,20 @@ impl HubAgent {
 
 impl Agent for HubAgent {
     fn reviewer_available(&self, project_id: &str, author_role: Option<&str>) -> Option<bool> {
-        Some(
-            self.hub
-                .independent_reviewer_available(Some(project_id), author_role),
-        )
+        // Sign-in status checks may be slow; never hold the run on them. Past the bound the
+        // answer is "cannot tell" and the review itself reports a missing reviewer.
+        const BOUND: Duration = Duration::from_secs(8);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let hub = self.hub.clone();
+        let (project, role) = (project_id.to_owned(), author_role.map(str::to_owned));
+        std::thread::Builder::new()
+            .name("tamma-reviewer-check".into())
+            .spawn(move || {
+                let _ =
+                    tx.send(hub.independent_reviewer_available(Some(&project), role.as_deref()));
+            })
+            .ok()?;
+        rx.recv_timeout(BOUND).ok()
     }
     fn begin_drive(&self, workflow: &str) {
         self.turns.begin_drive(workflow);

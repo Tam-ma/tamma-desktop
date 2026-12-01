@@ -169,7 +169,7 @@ fn claude_builtin_catalog_lists_full_model_ids_next_to_aliases() {
 fn signed_in_as(factory: &ScriptedFactory, id: &str, identity: &str) {
     use tamma_providers::setup::{AuthState, AuthStatus};
     let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
-    status.identity = tamma_providers::setup::identity_hash(Some(identity), None, None);
+    status.identity = tamma_providers::setup::identity_key(Some(identity), None);
     factory.account(id).set_auth(status);
 }
 
@@ -229,30 +229,109 @@ fn a_single_account_is_known_to_have_no_reviewer_before_any_turn() {
 }
 
 #[test]
-fn status_output_identity_is_hashed_and_stable() {
+fn status_output_identity_ignores_the_organization_and_prefers_the_user_id() {
     use tamma_providers::setup::interpret_status;
-    let a = interpret_status(
-        true,
-        false,
-        r#"{"loggedIn":true,"email":"Dev@Example.invalid","orgId":"org-1"}"#,
-        "",
+    let status = |json: &str| interpret_status(true, false, json, "").identity;
+    let a = status(r#"{"loggedIn":true,"email":"Dev@Example.invalid","orgId":"org-1"}"#);
+    let b = status(r#"{"loggedIn":true,"email":"dev@example.invalid ","orgId":"org-1"}"#);
+    // The same person in another organization is the same reviewer.
+    let c = status(r#"{"loggedIn":true,"email":"dev@example.invalid","orgId":"org-2"}"#);
+    assert!(a.is_some());
+    assert_eq!(a, b);
+    assert_eq!(a, c);
+    // A user id wins over the email.
+    let u1 = status(r#"{"loggedIn":true,"email":"a@example.invalid","accountUuid":"u-1"}"#);
+    let u2 = status(r#"{"loggedIn":true,"email":"b@example.invalid","accountUuid":"u-1"}"#);
+    assert_eq!(u1, u2);
+    assert_ne!(u1, a);
+    // Never printable.
+    assert!(!format!("{a:?}").contains('@'), "{a:?}");
+    assert_eq!(status(r#"{"loggedIn":true}"#), None);
+}
+
+#[test]
+fn stored_identity_is_salted_per_install_and_survives_an_unknown_check() {
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    let stored = |dir: &std::path::Path| -> String {
+        let state: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("providers/state.json")).unwrap())
+                .unwrap();
+        state
+            .pointer("/registry/instances/claude-a/auth_identity/hash")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .unwrap_or_else(|| panic!("no stored identity: {state}"))
+    };
+    let mut hashes = Vec::new();
+    for _ in 0..2 {
+        let dir = tempfile::tempdir().unwrap();
+        let (factory, hub) = open(dir.path());
+        add(&hub, "claude-a", "claude");
+        signed_in_as(&factory, "claude-a", "same@example.invalid");
+        hub.setup_check("claude-a").unwrap();
+        let hash = stored(dir.path());
+        assert!(!hash.contains('@'));
+        // An inconclusive check keeps the last known identity.
+        factory
+            .account("claude-a")
+            .set_auth(AuthStatus::new(AuthState::Unknown, "timed out"));
+        hub.setup_check("claude-a").unwrap();
+        assert_eq!(stored(dir.path()), hash);
+        // Reopening the same install keeps the same salt.
+        drop(hub);
+        let (factory, hub) = open(dir.path());
+        signed_in_as(&factory, "claude-a", "same@example.invalid");
+        hub.setup_check("claude-a").unwrap();
+        assert_eq!(stored(dir.path()), hash);
+        hashes.push(hash);
+    }
+    assert_ne!(hashes[0], hashes[1], "each install has its own salt");
+}
+
+#[test]
+fn another_projects_chat_account_never_leaks_into_this_projects_order() {
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub) = open(dir.path());
+    add(&hub, "antigravity-1", "antigravity");
+    add(&hub, "claude-1", "claude");
+    add(&hub, "codex-1", "codex");
+    for (project, account) in [("shop", "antigravity-1"), ("blog", "codex-1")] {
+        hub.set_chain(spec(json!({"chain": {
+            "id": format!("desktop-orchestrator@{project}"),
+            "scope": {"role": "orchestrator", "project": project},
+            "entries": [{"instance_id": account, "model": ""}]
+        }})))
+        .unwrap();
+    }
+    let planner = |project: &str, wf: &str| {
+        hub.run_turn(spec(json!({
+            "workflow_id": wf, "project_id": project, "role": "planner", "task": "plan",
+            "input": "plan it"
+        })))
+        .unwrap()
+    };
+    assert_eq!(
+        planner("shop", "wf-shop")["selected"]["instance_id"],
+        "antigravity-1"
     );
-    let b = interpret_status(
-        true,
-        false,
-        r#"{"loggedIn":true,"email":"dev@example.invalid ","orgId":"org-1"}"#,
-        "",
+    assert_eq!(
+        planner("blog", "wf-blog")["selected"]["instance_id"],
+        "codex-1"
     );
-    let c = interpret_status(
-        true,
-        false,
-        r#"{"loggedIn":true,"email":"dev@example.invalid","orgId":"org-2"}"#,
-        "",
-    );
-    assert!(a.identity.is_some());
-    assert_eq!(a.identity, b.identity);
-    assert_ne!(a.identity, c.identity);
-    assert!(!a.identity.unwrap().contains('@'));
-    let none = interpret_status(true, false, r#"{"loggedIn":true}"#, "");
-    assert_eq!(none.identity, None);
+    // Blog's Chat account is signed out: the next choice must not be the shop's.
+    factory
+        .account("codex-1")
+        .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
+    let out = planner("blog", "wf-blog-2");
+    assert_eq!(out["selected"]["instance_id"], "claude-1", "{out}");
+    let order: Vec<String> = hub
+        .effective_chain(spec(json!({"role": "planner", "project_id": "blog"})))["chain"]
+        ["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["instance_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(order, ["claude-1", "antigravity-1"]);
 }

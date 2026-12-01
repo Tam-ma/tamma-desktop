@@ -5164,6 +5164,7 @@ name = "tamma-providers"
 version = "0.1.0"
 dependencies = [
  "futures-util",
+ "getrandom 0.2.17",
  "hex",
  "junction",
  "reqwest 0.12.28",

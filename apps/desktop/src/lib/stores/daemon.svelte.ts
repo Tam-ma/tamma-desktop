@@ -1067,7 +1067,8 @@ export class DaemonStore {
       }
       return {
         state: "committed",
-        settled: true,
+        // "Try again" keeps the same card open until a reviewer is available.
+        settled: confirmed.status === "decided",
         decision: confirmed,
       };
     } catch (e) {

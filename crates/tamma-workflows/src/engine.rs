@@ -1283,22 +1283,97 @@ impl Workflows {
         })
     }
 
+    /// "Try again" on the open reviewer question: check again. Still no reviewer → the same
+    /// card stays open (`false`). Otherwise the card closes as answered and the run goes on.
+    fn retry_reviewer_question(&self, wf: &WorkflowRow, bookmark_id: &str) -> Result<bool> {
+        let Some(task) = self.read(|c| crate::tasks::task_for_bookmark(c, bookmark_id))? else {
+            return Ok(false);
+        };
+        let requested = task.state == "pending"
+            && task.response.as_ref().and_then(|r| r["decision"].as_str()) == Some("retry");
+        if !requested {
+            return Ok(false);
+        }
+        let by = task
+            .response
+            .as_ref()
+            .and_then(|r| r["by"].as_str())
+            .unwrap_or("local")
+            .to_owned();
+        let still_missing = self.reviewer_check(wf) == Some(false);
+        let now = self.now();
+        self.tx(|tx| {
+            if still_missing {
+                tx.execute(
+                    "UPDATE tasks SET response = NULL WHERE task_id = ?1 AND state = 'pending'",
+                    [&task.task_id],
+                )?;
+                return Ok(false);
+            }
+            let decision = json!({"decision": "retry", "by": by});
+            let changed = tx.execute(
+                "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?2,
+                    resolved_by = ?3, updated_at = ?4 WHERE task_id = ?1 AND state = 'pending'",
+                params![task.task_id, decision.to_string(), by, now],
+            )?;
+            if changed != 1
+                || !crate::tasks::consume_bookmark(tx, bookmark_id, &by, &decision, &now)?
+            {
+                return Ok(false);
+            }
+            ev(
+                "TASK.GATE.RESOLVED",
+                json!({
+                    "task_id": task.task_id, "status": "retry", "workflow_id": task.workflow_id,
+                    "revision": task.revision + 1, "resolved_by": by,
+                }),
+            )
+            .tag("workflowId", &task.workflow_id)
+            .tag("projectId", &task.project_id)
+            .emit(tx)?;
+            ev(
+                "LAWH.DECISION.LOCKED",
+                json!({"decisionId": task.task_id, "optionId": "retry"}),
+            )
+            .tag("workflowId", &task.workflow_id)
+            .emit(tx)?;
+            Ok(true)
+        })
+    }
+
+    /// Whether any account could review the rest of this run (`None` = cannot tell, or no
+    /// review is needed).
+    fn reviewer_check(&self, wf: &WorkflowRow) -> Option<bool> {
+        let next_review = wf
+            .graph
+            .get(wf.stage_index..)?
+            .iter()
+            .find_map(|s| match s {
+                StageDef::Lifecycle { spec, review_of }
+                    if spec.reviewers > 0 || review_of.is_some() =>
+                {
+                    Some((spec.reviewers > 0).then(|| spec.role.clone()))
+                }
+                _ => None,
+            })?;
+        self.cfg
+            .ports
+            .agent
+            .reviewer_available(&wf.project_id, next_review.as_deref())
+    }
+
     /// Before a lifecycle stage starts, whether the rest of the run needs an independent
     /// review that no signed-in account can give — detected before any turn is spent.
     fn reviewer_missing_before(&self, wf: &WorkflowRow, stage: &StageDef) -> Result<bool> {
         let StageDef::Lifecycle { spec, .. } = stage else {
             return Ok(false);
         };
-        let Some(next_review) = wf.graph[wf.stage_index..].iter().find_map(|s| match s {
-            StageDef::Lifecycle { spec, review_of }
-                if spec.reviewers > 0 || review_of.is_some() =>
-            {
-                Some((spec.reviewers > 0).then(|| spec.role.clone()))
-            }
-            _ => None,
-        }) else {
+        let needs_review = wf.graph[wf.stage_index..].iter().any(|s| {
+            matches!(s, StageDef::Lifecycle { spec, review_of } if spec.reviewers > 0 || review_of.is_some())
+        });
+        if !needs_review {
             return Ok(false);
-        };
+        }
         let started: bool = self.read(|c| {
             Ok(c.query_row(
                 "SELECT 1 FROM lifecycle_runs WHERE workflow_id = ?1 AND generation = ?2
@@ -1312,12 +1387,7 @@ impl Workflows {
         if started || self.user_reviews(wf)? {
             return Ok(false);
         }
-        Ok(self
-            .cfg
-            .ports
-            .agent
-            .reviewer_available(&wf.project_id, next_review.as_deref())
-            == Some(false))
+        Ok(self.reviewer_check(wf) == Some(false))
     }
 
     /// Opens the "No independent reviewer" question: review it yourself, add another account
@@ -1575,9 +1645,12 @@ impl Workflows {
             let bm = self
                 .read(|c| get_bookmark(c, id))?
                 .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
-            if bm.is_open() {
+            if bm.is_open() && !self.retry_reviewer_question(wf, &bm.bookmark_id)? {
                 return Ok(Some("waiting".into()));
             }
+            let bm = self
+                .read(|c| get_bookmark(c, id))?
+                .ok_or_else(|| WorkflowError::internal("missing reviewer question"))?;
             let decision = bm.response.as_ref().and_then(|v| v["decision"].as_str());
             if decision == Some("reject") {
                 let by = bm.consumed_by.clone().unwrap_or_else(|| "local".into());

@@ -55,8 +55,8 @@ pub enum AuthState {
     Unknown,
 }
 
-/// Result of a quiet sign-in status check. Never carries raw account identifiers or tokens:
-/// the signed-in identity is kept only as a one-way hash ([`identity_hash`]).
+/// Result of a quiet sign-in status check. Never carries tokens, and never serializes the
+/// signed-in identity: it is kept in memory only, until the hub stores a salted hash of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub state: AuthState,
@@ -64,11 +64,10 @@ pub struct AuthStatus {
     #[serde(default)]
     pub method: Option<String>,
     pub detail: String,
-    /// Stable hash of the signed-in identity (email / organization / user id) when the
-    /// harness's status command reports one. Used to tell whether two account folders are
-    /// signed in to the same account.
+    /// The signed-in identity, when the harness's status command reports one. Used to tell
+    /// whether two account folders are signed in to the same account.
     #[serde(skip)]
-    pub identity: Option<String>,
+    pub identity: Option<IdentityKey>,
 }
 
 impl AuthStatus {
@@ -82,45 +81,52 @@ impl AuthStatus {
     }
 }
 
-/// One-way, stable hash of a signed-in identity. Case and surrounding spaces in the email are
-/// ignored; organization and user ids are compared exactly. `None` when nothing identifies
-/// the account.
-pub fn identity_hash(email: Option<&str>, org: Option<&str>, user: Option<&str>) -> Option<String> {
-    use sha2::{Digest, Sha256};
+/// The stable identifier of a signed-in person: the user id when the tool reports one, else
+/// the email (case and surrounding spaces ignored). The organization is deliberately left
+/// out — the same person in two organizations is still the same reviewer. Its `Debug` output
+/// never shows the value, and it is never serialized; store only [`IdentityKey::salted_hash`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct IdentityKey(String);
+
+impl std::fmt::Debug for IdentityKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("IdentityKey(<redacted>)")
+    }
+}
+
+impl IdentityKey {
+    /// One-way hash of the identity, salted with this install's own random salt so the stored
+    /// value cannot be matched against hashes of known emails or across installs.
+    pub fn salted_hash(&self, salt: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(salt);
+        h.update(b"\0tamma-identity\0");
+        h.update(self.0.as_bytes());
+        hex::encode(&h.finalize()[..16])
+    }
+}
+
+/// The identity key for a user id and/or email (`None` when neither is usable).
+pub fn identity_key(email: Option<&str>, user_id: Option<&str>) -> Option<IdentityKey> {
     fn clean(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 256)
     }
-    let email = clean(email).map(str::to_lowercase);
-    let (org, user) = (clean(org), clean(user));
-    if email.is_none() && user.is_none() {
-        return None;
+    if let Some(user) = clean(user_id) {
+        return Some(IdentityKey(format!("user:{user}")));
     }
-    let mut h = Sha256::new();
-    for (k, v) in [("email", email.as_deref()), ("org", org), ("user", user)] {
-        h.update(k.as_bytes());
-        h.update(b"=");
-        h.update(v.unwrap_or_default().as_bytes());
-        h.update(b"\n");
-    }
-    Some(hex::encode(&h.finalize()[..16]))
+    clean(email).map(|e| IdentityKey(format!("email:{}", e.to_lowercase())))
 }
 
-/// The signed-in identity a JSON status answer reports (Claude: `email`, `orgId`,
-/// `accountUuid`; other harnesses use similar names).
-fn json_identity(v: &Value) -> Option<String> {
+/// The signed-in identity a JSON status answer reports (Claude: `accountUuid`, `email`; other
+/// harnesses use similar names). Organization ids are ignored.
+fn json_identity(v: &Value) -> Option<IdentityKey> {
     let pick = |keys: &[&str]| {
         keys.iter()
             .find_map(|k| v.get(*k).and_then(Value::as_str))
             .map(str::to_owned)
     };
     let email = pick(&["email", "accountEmail", "account_email", "emailAddress"]);
-    let org = pick(&[
-        "orgId",
-        "org_id",
-        "organizationId",
-        "organizationUuid",
-        "organization_id",
-    ]);
     let user = pick(&[
         "accountUuid",
         "account_uuid",
@@ -129,7 +135,7 @@ fn json_identity(v: &Value) -> Option<String> {
         "accountId",
         "account_id",
     ]);
-    identity_hash(email.as_deref(), org.as_deref(), user.as_deref())
+    identity_key(email.as_deref(), user.as_deref())
 }
 
 /// How an instance signs in.

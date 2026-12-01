@@ -126,9 +126,22 @@ fn trying_again_without_a_new_account_asks_again() {
     let first = pending_task(&wf, id);
     let r = respond(&wf, &first, "retry", json!({}));
     assert_eq!(r["workflow"]["status"], "waiting", "{r}");
+    // The same card stays open (no new card per click).
     let second = pending_task(&wf, id);
     assert_eq!(second["kind"], "reviewer");
-    assert_ne!(second["task_id"], first["task_id"]);
+    assert_eq!(second["task_id"], first["task_id"]);
+    assert_eq!(second["state"], "pending");
+    let inbox = wf.task_inbox(json!({"workflow_id": id})).unwrap();
+    assert_eq!(inbox["tasks"].as_array().unwrap().len(), 1, "{inbox}");
+    // Clicking again still works on the same card.
+    let r = respond(
+        &wf,
+        &second,
+        "retry",
+        json!({"command_id": "cmd-retry-again"}),
+    );
+    assert_eq!(r["workflow"]["status"], "waiting", "{r}");
+    assert_eq!(pending_task(&wf, id)["task_id"], first["task_id"]);
     assert!(h.agent.calls().is_empty());
 }
 

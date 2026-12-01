@@ -952,13 +952,17 @@ impl HubState {
             ..RoutingRequest::default()
         };
         let mut out: Vec<String> = Vec::new();
+        // The project's own Tamma chain outranks the global one (`resolve` picks the most
+        // specific match). Other projects' chains never leak into this project's order.
         let chat_chain = self.chains.resolve(&chat);
-        let saved = self
-            .chains
-            .chains
-            .values()
-            .filter(|c| c.id.starts_with("desktop-"))
-            .chain(self.chains.chains.values());
+        let this_project = |c: &&ProviderChain| {
+            c.scope
+                .project
+                .as_ref()
+                .is_none_or(|p| request.project.as_ref() == Some(p))
+        };
+        let all = || self.chains.chains.values().filter(this_project);
+        let saved = all().filter(|c| c.id.starts_with("desktop-")).chain(all());
         for chain in chat_chain.into_iter().chain(saved) {
             for entry in &chain.entries {
                 let key = entry.instance_id.to_ascii_lowercase();
@@ -1433,6 +1437,8 @@ pub struct ProviderHub {
     sink: EventSink,
     default_mcp_servers: Vec<McpServerSpec>,
     logins: LoginRegistry,
+    /// Random per-install salt for stored sign-in identity hashes (`identity-salt`).
+    identity_salt: [u8; 32],
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -1489,6 +1495,7 @@ impl ProviderHub {
         }
         // Holds from before a restart belong to effects whose outcome is unknown.
         state.cost.holds_uncertain_after_restart();
+        let identity_salt = load_identity_salt(&config.providers_dir.join("identity-salt"))?;
         let hub = ProviderHub {
             decisions: Arc::new(tamma_decide::RulesEngine),
             inner: Mutex::new(Inner {
@@ -1507,6 +1514,7 @@ impl ProviderHub {
             sink,
             default_mcp_servers: config.default_mcp_servers,
             logins: LoginRegistry::default(),
+            identity_salt,
         };
         {
             let mut inner = hub.lock();
@@ -1809,11 +1817,13 @@ impl ProviderHub {
     fn record_identity(&self, inst: &ProviderInstance, auth: &crate::setup::AuthStatus) {
         use crate::setup::AuthState;
         let next = match (auth.state, &auth.identity) {
-            (AuthState::Authenticated, Some(hash)) => Some(crate::registry::AuthIdentity {
-                hash: hash.clone(),
+            (AuthState::Authenticated, Some(key)) => Some(crate::registry::AuthIdentity {
+                hash: key.salted_hash(&self.identity_salt),
                 credential_generation: inst.credential_generation,
             }),
+            // Signed out: the folder no longer has an identity.
             (AuthState::Required, _) => None,
+            // Unknown / not reported: keep the last known identity.
             _ => return,
         };
         let mut inner = self.lock();
@@ -1869,9 +1879,12 @@ impl ProviderHub {
                 .map(|i| i.instance_id.to_string())
                 .collect()
         };
-        for id in unknown {
-            self.refresh_identity(&id);
-        }
+        // Status checks run side by side; each is bounded by the harness status timeout.
+        std::thread::scope(|scope| {
+            for id in &unknown {
+                scope.spawn(move || self.refresh_identity(id));
+            }
+        });
         let request = |role: Option<&str>| RoutingRequest {
             project: project.map(str::to_owned),
             role: role.map(str::to_owned),
@@ -4215,6 +4228,29 @@ impl ProviderHub {
             env: env_vars,
         }))
     }
+}
+
+/// This install's identity salt: read from `path`, or created (32 random bytes, owner-only).
+fn load_identity_salt(path: &std::path::Path) -> Result<[u8; 32], HubError> {
+    if let Ok(text) = std::fs::read_to_string(path) {
+        if let Ok(bytes) = hex::decode(text.trim()) {
+            if let Ok(salt) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Ok(salt);
+            }
+        }
+    }
+    let mut salt = [0u8; 32];
+    getrandom::getrandom(&mut salt)
+        .map_err(|_| HubError::internal("could not create the identity salt"))?;
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, hex::encode(salt))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(salt)
 }
 
 /// Whether `account` may review work written by `author`.
