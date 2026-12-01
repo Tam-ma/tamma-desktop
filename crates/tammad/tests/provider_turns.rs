@@ -35,6 +35,7 @@ async fn start_with(
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: mcp,
+        secrets: None,
     };
     tammad::start(config).await.unwrap()
 }

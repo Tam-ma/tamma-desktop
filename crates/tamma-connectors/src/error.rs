@@ -56,6 +56,21 @@ pub mod codes {
     pub const TRACKER_HIERARCHY: &str = "TRACKER.HIERARCHY_INVALID";
 }
 
+impl From<tamma_secrets::SecretError> for ConnectorError {
+    fn from(e: tamma_secrets::SecretError) -> Self {
+        use tamma_secrets::SecretErrorKind as K;
+        match e.kind {
+            K::Invalid | K::Unsupported => ConnectorError::invalid(e.message),
+            K::NotFound => {
+                ConnectorError::coded(ErrorCode::NotFound, codes::AUTH_EXPIRED, e.message)
+            }
+            K::Unavailable => {
+                ConnectorError::coded(ErrorCode::Internal, codes::AUTH_EXPIRED, e.message)
+            }
+        }
+    }
+}
+
 impl ConnectorError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         ConnectorError {

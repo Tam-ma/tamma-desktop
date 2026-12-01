@@ -107,6 +107,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
+                secrets: None,
             },
             sink,
             tamma_core::agent_pids::AgentPidRegistry::new(),

@@ -123,7 +123,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             "github.com",
             "api.github.com",
             "GET /user",
-            "Bearer test",
+            "Bearer fake-tls-token-0001",
             user.clone(),
         ),
         (
@@ -131,7 +131,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             "enterprise.test",
             "enterprise.test",
             "GET /api/v3/user",
-            "Bearer test",
+            "Bearer fake-tls-token-0001",
             user.clone(),
         ),
         (
@@ -139,7 +139,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             "gitlab.test",
             "gitlab.test",
             "GET /api/v4/user",
-            "Bearer test",
+            "Bearer fake-tls-token-0001",
             user.clone(),
         ),
         (
@@ -147,7 +147,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             "gitea.test",
             "gitea.test",
             "GET /api/v1/user",
-            "token test",
+            "token fake-tls-token-0001",
             user,
         ),
         (
@@ -155,7 +155,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             "linear.app",
             "api.linear.app",
             "POST /graphql",
-            "test",
+            "fake-tls-token-0001",
             json!({"data":{"viewer":{"id":"v","name":"Reader"},"organization":{"id":"o"}}}),
         ),
         (
@@ -163,7 +163,7 @@ fn bind_and_sync_all_adapters_over_tls() {
             "jira.test",
             "jira.test",
             "GET /rest/api/3/myself",
-            "Basic dTp0ZXN0",
+            "Basic dTpmYWtlLXRscy10b2tlbi0wMDAx",
             json!({"accountId":"u","displayName":"Reader"}),
         ),
     ];
@@ -171,7 +171,12 @@ fn bind_and_sync_all_adapters_over_tls() {
         script.push(Exchange::new(path, host, auth, body.clone()));
     }
     let first = "GET /repos/org/repo/pulls?state=all&per_page=100&page=1";
-    let mut busy = Exchange::new(first, "api.github.com", "Bearer test", Value::Null);
+    let mut busy = Exchange::new(
+        first,
+        "api.github.com",
+        "Bearer fake-tls-token-0001",
+        Value::Null,
+    );
     busy.status = 503;
     script.push(busy);
     let page: Vec<_> = (1..=100)
@@ -180,35 +185,40 @@ fn bind_and_sync_all_adapters_over_tls() {
     script.push(Exchange::new(
         first,
         "api.github.com",
-        "Bearer test",
+        "Bearer fake-tls-token-0001",
         json!(page),
     ));
     let mut last = Exchange::new(
         &first.replace("&page=1", "&page=2"),
         "api.github.com",
-        "Bearer test",
+        "Bearer fake-tls-token-0001",
         json!([]),
     );
     last.headers = "X-RateLimit-Remaining: 19\r\nX-RateLimit-Limit: 20\r\n".into();
     script.push(last);
-    let mut expired = Exchange::new(first, "api.github.com", "Bearer test", Value::Null);
+    let mut expired = Exchange::new(
+        first,
+        "api.github.com",
+        "Bearer fake-tls-token-0001",
+        Value::Null,
+    );
     expired.status = 401;
     script.push(expired);
     for (path, host, auth) in [
         (
             "GET /api/v3/repos/org/repo/pulls?state=all&per_page=100&page=1",
             "enterprise.test",
-            "Bearer test",
+            "Bearer fake-tls-token-0001",
         ),
         (
             "GET /api/v4/projects/org%2Frepo/merge_requests?state=all&per_page=100",
             "gitlab.test",
-            "Bearer test",
+            "Bearer fake-tls-token-0001",
         ),
         (
             "GET /api/v1/repos/org/repo/pulls?state=all&limit=50",
             "gitea.test",
-            "token test",
+            "token fake-tls-token-0001",
         ),
     ] {
         script.push(Exchange::new(path, host, auth, json!([])));
@@ -217,7 +227,7 @@ fn bind_and_sync_all_adapters_over_tls() {
         let mut teams = Exchange::new(
             "POST /graphql",
             "api.linear.app",
-            "test",
+            "fake-tls-token-0001",
             json!({"data":{"teams":{"nodes":[],"pageInfo":{"hasNextPage":next.is_some(),"endCursor":next}}}}),
         );
         teams.expected = Some(("/variables/after", after));
@@ -226,14 +236,14 @@ fn bind_and_sync_all_adapters_over_tls() {
     script.push(Exchange::new(
         "GET /rest/api/3/field",
         "jira.test",
-        "Basic dTp0ZXN0",
+        "Basic dTpmYWtlLXRscy10b2tlbi0wMDAx",
         json!([]),
     ));
     for (after, next) in [(Value::Null, Some("page2")), (json!("page2"), None)] {
         let mut issues = Exchange::new(
             "POST /rest/api/3/search/jql",
             "jira.test",
-            "Basic dTp0ZXN0",
+            "Basic dTpmYWtlLXRscy10b2tlbi0wMDAx",
             json!({"issues":[],"nextPageToken":next}),
         );
         issues.expected = Some(("/nextPageToken", after));
@@ -245,7 +255,7 @@ fn bind_and_sync_all_adapters_over_tls() {
     cfg.transport = Arc::new(transport);
     let svc = Connectors::open(cfg, null_sink()).unwrap();
     for (kind, host, _, _, _, _) in accounts {
-        svc.call("connector.account.bind","test",json!({"account_id":host,"kind":kind,"host":host,"credential":{"secret":"test","username":"u"}})).unwrap();
+        svc.call("connector.account.bind","test",json!({"account_id":host,"kind":kind,"host":host,"credential":{"secret":"fake-tls-token-0001","username":"u"}})).unwrap();
     }
     let params = json!({"account_id":"github.com","resource":"repo:org/repo"});
     assert_eq!(
@@ -299,17 +309,27 @@ fn bind_and_sync_all_adapters_over_tls() {
 
 #[test]
 fn redirect_and_cooldown_stop_at_the_origin() {
-    let mut redirect = Exchange::new("GET /user", "api.test", "Bearer test", Value::Null);
+    let mut redirect = Exchange::new(
+        "GET /user",
+        "api.test",
+        "Bearer fake-tls-token-0001",
+        Value::Null,
+    );
     redirect.status = 307;
     redirect.headers = "Location: https://elsewhere.invalid/user\r\n".into();
-    let mut limited = Exchange::new("GET /user", "api.test", "Bearer test", Value::Null);
+    let mut limited = Exchange::new(
+        "GET /user",
+        "api.test",
+        "Bearer fake-tls-token-0001",
+        Value::Null,
+    );
     limited.status = 429;
     limited.headers = "Retry-After: 60\r\n".into();
     let (transport, server) = replay(vec![redirect, limited]);
     let req = HttpRequest {
         method: "GET".into(),
         url: "https://api.test/user".into(),
-        headers: vec![("authorization".into(), "Bearer test".into())],
+        headers: vec![("authorization".into(), "Bearer fake-tls-token-0001".into())],
         body: None,
     };
     assert_eq!(transport.send(&req).unwrap().status, 307);

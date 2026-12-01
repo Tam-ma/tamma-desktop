@@ -49,6 +49,7 @@ async fn daemon_with_providers(home: &Home, factory: &Arc<ScriptedFactory>) -> R
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: Vec::new(),
+        secrets: None,
     };
     tammad::start(cfg).await.unwrap()
 }
@@ -1161,6 +1162,7 @@ async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
             ),
         ]),
         default_mcp_servers: Vec::new(),
+        secrets: None,
     };
     let d = tammad::start(cfg).await.unwrap();
     let mut c = client(&d).await;

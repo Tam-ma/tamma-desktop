@@ -51,11 +51,13 @@ impl DecisionService {
     pub fn new(config: &DaemonConfig, store: Store) -> Self {
         let root = config.state_root.path();
         let scope = hex::encode(Sha256::digest(root.as_os_str().as_encoded_bytes()));
-        let vault: Arc<dyn SecretVault> = config
-            .connectors
-            .vault
-            .clone()
-            .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
+        let vault: Arc<dyn SecretVault> = config.connectors.vault.clone().unwrap_or_else(|| {
+            Arc::new(keychain::DecisionKeyStore::new(
+                config.secrets.clone(),
+                root.join("secrets"),
+                &scope,
+            ))
+        });
         Self {
             vault,
             transport: config.connectors.transport.clone(),
@@ -76,11 +78,7 @@ impl DecisionService {
         self.settings().is_some_and(|s| s.consent)
     }
     fn key(&self) -> tamma_connectors::Result<Option<Secret>> {
-        let r = SecretRef {
-            backend: self.vault.backend().into(),
-            account_id: "jev".into(),
-            generation: 1,
-        };
+        let r = SecretRef::local(self.vault.backend(), "jev", 1);
         match self.vault.resolve("jev", &r) {
             Ok(s) => Ok(Some(s)),
             Err(e) if e.code == ErrorCode::NotFound => Ok(None),
@@ -122,6 +120,18 @@ impl DecisionService {
             Some(secret) => KeyCache::Loaded(secret),
             None => KeyCache::Absent,
         };
+        Ok(last4)
+    }
+    /// Points the key at a reference the user keeps elsewhere (e.g. 1Password).
+    fn adopt(
+        &self,
+        reference: &tamma_secrets::SecretReference,
+    ) -> tamma_connectors::Result<Option<String>> {
+        let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let secret = self.vault.read_reference(reference)?;
+        self.vault.adopt("jev", 1, reference)?;
+        let last4 = key_last4(&secret);
+        *cache = KeyCache::Loaded(secret);
         Ok(last4)
     }
     fn key_status(&self) -> tamma_connectors::Result<(bool, Option<String>)> {
@@ -327,25 +337,26 @@ pub(crate) async fn dispatch(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Set {
-        key: String,
+        /// The key itself, or `{provider, reference}` naming where the user keeps it.
+        key: tamma_secrets::SecretInput,
     }
     enum Op {
         Set(Secret),
+        Adopt(tamma_secrets::SecretReference),
         Clear,
         Check,
         Verify,
     }
     let op = match method {
-        "decision.key.set" => Op::Set(
-            Secret::new(
-                params::<Set>(raw)
-                    .map_err(|_| {
-                        RpcError::new(ErrorCode::InvalidParams, "expected a decision key")
-                    })?
-                    .key,
-            )
-            .map_err(|e| RpcError::new(e.code, e.message))?,
-        ),
+        "decision.key.set" => match params::<Set>(raw)
+            .map_err(|_| RpcError::new(ErrorCode::InvalidParams, "expected a decision key"))?
+            .key
+        {
+            tamma_secrets::SecretInput::Plain(v) => {
+                Op::Set(Secret::new(v).map_err(|e| RpcError::new(e.code, e.message))?)
+            }
+            tamma_secrets::SecretInput::Reference(r) => Op::Adopt(r),
+        },
         "decision.key.clear" => Op::Clear,
         "decision.key.check" => Op::Check,
         "decision.key.verify" => Op::Verify,
@@ -360,6 +371,9 @@ pub(crate) async fn dispatch(
         match op {
             Op::Set(key) => svc
                 .update(Some(key))
+                .map(|last4| json!({"present": true, "last4": last4})),
+            Op::Adopt(r) => svc
+                .adopt(&r)
                 .map(|last4| json!({"present": true, "last4": last4})),
             Op::Clear => svc
                 .update(None)

@@ -376,8 +376,40 @@ impl<'a> GitCmd<'a> {
         cmd
     }
 
+    /// The git subcommand (first non-option argument, skipping `-c k=v` / `-C dir`).
+    fn subcommand(&self) -> Option<String> {
+        let mut it = self.args.iter().map(|a| a.to_string_lossy().into_owned());
+        while let Some(a) = it.next() {
+            if a == "-c" || a == "-C" {
+                it.next();
+            } else if !a.starts_with('-') {
+                return Some(a);
+            }
+        }
+        None
+    }
+
+    /// Every commit and push Tamma runs passes the secret commit guard first.
+    fn guard_secrets(&self) -> Result<()> {
+        let flag = |f: &str| self.args.iter().any(|a| a == f);
+        match self.subcommand().as_deref() {
+            Some("commit") if !flag("--dry-run") => {
+                let all = self.args.iter().any(|a| {
+                    let a = a.to_string_lossy();
+                    a == "--all" || (a.starts_with('-') && !a.starts_with("--") && a.contains('a'))
+                });
+                crate::secret_guard::check_staged(self.git, &self.cwd, all)
+            }
+            Some("push") if !flag("--dry-run") => {
+                crate::secret_guard::check_range(self.git, &self.cwd, None, "HEAD")
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// Runs and returns output regardless of exit status.
     pub fn run_allow_fail(self) -> Result<GitOutput> {
+        self.guard_secrets()?;
         let mut cmd = self.build();
         let mut child = cmd
             .spawn()

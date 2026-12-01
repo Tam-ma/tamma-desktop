@@ -44,6 +44,7 @@ impl Secret {
                 "credential must not contain line breaks",
             ));
         }
+        tamma_secrets::guard::remember(&value);
         Ok(Secret(value))
     }
 
@@ -65,6 +66,22 @@ pub struct SecretRef {
     pub backend: String,
     pub account_id: String,
     pub generation: u64,
+    /// Where the secret lives when it is held by a secret provider (the OS keychain, or a
+    /// reference the user pointed at). `None` for older `0600` file entries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<tamma_secrets::SecretReference>,
+}
+
+impl SecretRef {
+    /// A reference to a backend-local generation (no secret provider).
+    pub fn local(backend: &str, account_id: &str, generation: u64) -> Self {
+        Self {
+            backend: backend.into(),
+            account_id: account_id.into(),
+            generation,
+            reference: None,
+        }
+    }
 }
 
 /// A secret backend.
@@ -77,6 +94,32 @@ pub trait SecretVault: Send + Sync + std::fmt::Debug {
     fn resolve(&self, requester: &str, reference: &SecretRef) -> Result<Secret>;
     /// Removes every generation except `keep`.
     fn prune(&self, account_id: &str, keep: Option<u64>) -> Result<()>;
+    /// Records a secret the user keeps elsewhere (e.g. 1Password) without copying it.
+    fn adopt(
+        &self,
+        _account_id: &str,
+        _generation: u64,
+        _reference: &tamma_secrets::SecretReference,
+    ) -> Result<SecretRef> {
+        Err(ConnectorError::invalid(
+            "secret references are not supported by this credential store",
+        ))
+    }
+    /// Reads a secret reference the user supplied (before it is adopted).
+    fn read_reference(&self, _reference: &tamma_secrets::SecretReference) -> Result<Secret> {
+        Err(ConnectorError::invalid(
+            "secret references are not supported by this credential store",
+        ))
+    }
+    /// Copies an older entry into the preferred store, verified by reading it back. Returns the
+    /// new reference, or `None` when there is nothing to migrate. Never deletes the old entry.
+    fn migrate(&self, _old: &SecretRef, _secret: &Secret) -> Result<Option<SecretRef>> {
+        Ok(None)
+    }
+    /// Removes older entries for an account whose row now points at a migrated reference.
+    fn finish_migration(&self, _account_id: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 fn check_owner(backend: &str, requester: &str, reference: &SecretRef) -> Result<()> {
@@ -148,11 +191,7 @@ impl SecretVault for FileVault {
             let _ = std::fs::remove_file(&tmp);
             return Err(e.into());
         }
-        Ok(SecretRef {
-            backend: self.backend().into(),
-            account_id: account_id.to_owned(),
-            generation,
-        })
+        Ok(SecretRef::local(self.backend(), account_id, generation))
     }
 
     fn resolve(&self, requester: &str, reference: &SecretRef) -> Result<Secret> {
@@ -272,11 +311,7 @@ impl SecretVault for MemoryVault {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .insert((account_id.to_owned(), generation), secret.clone());
-        Ok(SecretRef {
-            backend: self.backend().into(),
-            account_id: account_id.to_owned(),
-            generation,
-        })
+        Ok(SecretRef::local(self.backend(), account_id, generation))
     }
 
     fn resolve(&self, requester: &str, reference: &SecretRef) -> Result<Secret> {
@@ -307,17 +342,26 @@ impl SecretVault for MemoryVault {
 }
 
 #[cfg(unix)]
-fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::create_dir_all(path)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
+mod keychain;
+pub use keychain::KeychainVault;
+
+/// Replaces inherited permissions on `path` with an explicit, protected owner-only DACL.
+#[cfg(windows)]
+pub fn restrict_owner_only(path: &std::path::Path, directory: bool) -> std::io::Result<()> {
+    windows_acl::restrict(path, directory)
 }
 
 #[cfg(windows)]
 mod windows_acl;
 
 #[cfg(windows)]
-fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
+pub(crate) fn secure_dir(path: &std::path::Path) -> std::io::Result<()> {
     std::fs::create_dir_all(path)?;
     windows_acl::restrict(path, true)
 }
@@ -330,8 +374,10 @@ mod tests {
     fn file_vault_prune_only_touches_its_own_files() {
         let dir = tempfile::tempdir().unwrap();
         let v = FileVault::open(dir.path().join("vault")).unwrap();
-        v.stage("acct", 1, &Secret::new("s1").unwrap()).unwrap();
-        v.stage("acct", 2, &Secret::new("s2").unwrap()).unwrap();
+        v.stage("acct", 1, &Secret::new("fixture-secret-s1").unwrap())
+            .unwrap();
+        v.stage("acct", 2, &Secret::new("fixture-secret-s2").unwrap())
+            .unwrap();
         let foreign = dir.path().join("vault/acct/notes.txt");
         std::fs::write(&foreign, "keep").unwrap();
         v.prune("acct", Some(2)).unwrap();
@@ -339,7 +385,9 @@ mod tests {
         assert!(!dir.path().join("vault/acct/cred-1.secret").exists());
         assert!(dir.path().join("vault/acct/cred-2.secret").exists());
         assert!(v.prune("..", None).is_err());
-        assert!(v.stage(".", 1, &Secret::new("x").unwrap()).is_err());
+        assert!(v
+            .stage(".", 1, &Secret::new("fixture-secret-x1").unwrap())
+            .is_err());
     }
 
     #[test]
@@ -354,14 +402,24 @@ mod tests {
     fn file_vault_staged_rotation_and_isolation() {
         let dir = tempfile::tempdir().unwrap();
         let v = FileVault::open(dir.path().join("vault")).unwrap();
-        let r1 = v.stage("acct-a", 1, &Secret::new("one").unwrap()).unwrap();
-        let r2 = v.stage("acct-a", 2, &Secret::new("two").unwrap()).unwrap();
-        assert_eq!(v.resolve("acct-a", &r1).unwrap().expose(), "one");
+        let r1 = v
+            .stage("acct-a", 1, &Secret::new("fixture-secret-one").unwrap())
+            .unwrap();
+        let r2 = v
+            .stage("acct-a", 2, &Secret::new("fixture-secret-two").unwrap())
+            .unwrap();
+        assert_eq!(
+            v.resolve("acct-a", &r1).unwrap().expose(),
+            "fixture-secret-one"
+        );
         // Wrong-account resolution fails closed.
         assert!(v.resolve("acct-b", &r2).is_err());
         v.prune("acct-a", Some(2)).unwrap();
         assert!(v.resolve("acct-a", &r1).is_err());
-        assert_eq!(v.resolve("acct-a", &r2).unwrap().expose(), "two");
+        assert_eq!(
+            v.resolve("acct-a", &r2).unwrap().expose(),
+            "fixture-secret-two"
+        );
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -378,11 +436,13 @@ mod tests {
     #[test]
     fn memory_vault_lock() {
         let v = MemoryVault::new();
-        let r = v.stage("a", 1, &Secret::new("x").unwrap()).unwrap();
+        let r = v
+            .stage("a", 1, &Secret::new("fixture-secret-x1").unwrap())
+            .unwrap();
         v.set_locked(true);
         assert!(v.resolve("a", &r).is_err());
         v.set_locked(false);
-        assert_eq!(v.resolve("a", &r).unwrap().expose(), "x");
+        assert_eq!(v.resolve("a", &r).unwrap().expose(), "fixture-secret-x1");
     }
 
     #[cfg(unix)]
@@ -392,8 +452,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let v = FileVault::open(dir.path().join("vault")).unwrap();
-        v.stage("acct", 1, &Secret::new("s1").unwrap()).unwrap();
-        v.stage("acct", 2, &Secret::new("s2").unwrap()).unwrap();
+        v.stage("acct", 1, &Secret::new("fixture-secret-s1").unwrap())
+            .unwrap();
+        v.stage("acct", 2, &Secret::new("fixture-secret-s2").unwrap())
+            .unwrap();
 
         let acct_dir = dir.path().join("vault/acct");
         // Make account dir read-only so unlinking cred-1.secret fails with EACCES.

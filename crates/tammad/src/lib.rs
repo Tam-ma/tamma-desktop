@@ -29,3 +29,4 @@ pub use ipc::{
 };
 
 mod decisions;
+mod secrets;

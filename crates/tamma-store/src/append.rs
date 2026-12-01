@@ -105,6 +105,15 @@ pub fn prepare(req: &mut AppendRequest) -> Result<()> {
     }
     for event in &mut req.events {
         event.validate()?;
+        // The single choke point for every event: a payload carrying a secret value Tamma holds
+        // or wrote is refused outright (never redacted and stored).
+        // Decoded string leaves (escaping cannot hide a value), the serialized event, and the
+        // fingerprints of secrets Tamma saved (so this still holds after a restart).
+        if tamma_secrets::guard::json_has_secret(&serde_json::to_value(&*event)?) {
+            return Err(StoreError::Invalid(
+                "an event cannot contain a secret value".into(),
+            ));
+        }
     }
     if let Some(boundary) = &req.boundary {
         boundary.validate()?;

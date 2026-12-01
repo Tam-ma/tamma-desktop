@@ -29,6 +29,7 @@ pub mod tree;
 pub use error::{Result, ThreadsError};
 pub use events::{null_sink, store_sink, EventSink, ThreadEvent};
 pub use import::TrustedKey;
+pub use messaging::AgentIdentity;
 pub use providers::{HubProviders, NoProviders, ProviderPort, TurnRequest, TurnResult};
 pub use service::{
     CatalogGovernance, Faults, Governance, Kicker, Threads, ThreadsConfig, FAULT_POINTS, METHODS,

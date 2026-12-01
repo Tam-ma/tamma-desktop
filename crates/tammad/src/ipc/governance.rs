@@ -181,6 +181,7 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("manage or verify Fast-decisions credentials")
         }
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
+        "secret.request.list" | "secret.request.answer" => Some("see or answer secret requests"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.start" => Some("start device pairing"),
@@ -208,6 +209,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("choose the account or model for a turn")
         }
         "thread.switch_provider" => Some("choose which account does a thread's next turn"),
+        m if m.starts_with("provider.account.secret_env.") => {
+            Some("see or change account credentials")
+        }
         m if m.starts_with("pty.") => Some("control daemon terminals"),
         "command.submit" if submit_contains_governance_event(raw) => {
             Some("submit governance or approval events")
@@ -459,6 +463,82 @@ pub(crate) fn is_agent_descendant(
         return true;
     }
     ancestry_intersects(pid, &tracked)
+}
+
+/// The provider/agent process `pid` belongs to: `pid` itself when tracked, else its nearest
+/// tracked ancestor. Secret requests and single-use refs are bound to it, so another agent
+/// cannot act for this one even if it knows a turn id.
+pub(crate) fn agent_root(
+    pid: u32,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+    extra_agent_pids: &HashSet<u32>,
+) -> Option<u32> {
+    let mut tracked = agent_pids.snapshot();
+    tracked.extend(extra_agent_pids.iter().copied());
+    if tracked.contains(&pid) {
+        return Some(pid);
+    }
+    if tracked.is_empty() {
+        return None;
+    }
+    let parent = parent_lookup()?;
+    let mut cur = pid;
+    let mut visited = HashSet::from([cur]);
+    for _ in 0..64 {
+        let ppid = parent(cur)?;
+        if ppid <= 1 || !visited.insert(ppid) {
+            return None;
+        }
+        if tracked.contains(&ppid) {
+            return Some(ppid);
+        }
+        cur = ppid;
+    }
+    None
+}
+
+type ParentLookup = Box<dyn Fn(u32) -> Option<u32>>;
+
+#[cfg(target_os = "linux")]
+fn parent_lookup() -> Option<ParentLookup> {
+    Some(Box::new(linux_ppid))
+}
+
+/// macOS / BSD: one `ps` snapshot with #139's bounded retry; `None` (fail closed: the caller is
+/// not identified as an agent and is refused) when the table can't be read.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn parent_lookup() -> Option<ParentLookup> {
+    let parents = snapshot_parents_with_retry(
+        PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+        default_snapshot_retry_delay,
+        try_ps_parents,
+    )?;
+    Some(Box::new(move |p| parents.get(&p).copied()))
+}
+
+/// Windows: the toolhelp snapshot with #139's bounded retry (fail closed on failure), and its
+/// recycled-PID rule: a parent created after its child is not the real parent, so the walk stops.
+#[cfg(windows)]
+fn parent_lookup() -> Option<ParentLookup> {
+    let parents = snapshot_parents_with_retry(
+        PROCESS_SNAPSHOT_MAX_ATTEMPTS,
+        default_snapshot_retry_delay,
+        super::win_peer::try_process_parents,
+    )?;
+    Some(Box::new(move |p| {
+        let pp = parents.get(&p).copied().filter(|pp| *pp != 0)?;
+        let child = super::win_peer::process_creation_time(p);
+        let parent = super::win_peer::process_creation_time(pp);
+        match (child, parent) {
+            (Some(c), Some(t)) if t > c => None,
+            _ => Some(pp),
+        }
+    }))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn parent_lookup() -> Option<ParentLookup> {
+    None
 }
 
 /// Walks `ppid_of` upward from `pid` checking whether any ancestor is in `tracked`.

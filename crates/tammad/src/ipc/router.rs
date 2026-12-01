@@ -123,6 +123,10 @@ pub struct ServerState {
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
     pub turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    /// Agent secret requests and "save secret to …" (`None` until the daemon starts it).
+    pub(crate) secrets: Option<Arc<crate::secrets::SecretRequests>>,
+    /// Secret providers (OS keychain, 1Password).
+    pub secret_registry: Arc<tamma_secrets::SecretRegistry>,
     instance_id: uuid::Uuid,
     next_subscription: AtomicU64,
     next_connection: AtomicU64,
@@ -170,6 +174,8 @@ impl ServerState {
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             turns,
+            secrets: None,
+            secret_registry: Arc::new(tamma_secrets::SecretRegistry::empty()),
             health: Arc::new(crate::telemetry::HealthEngine::new(
                 crate::telemetry::HealthConfig::default(),
             )),
@@ -558,7 +564,8 @@ impl Conn {
                 || super::saqr::handles(m)
                 || super::native::handles(m)
                 || super::health::handles(m)
-                || super::brain::handles(m) =>
+                || super::brain::handles(m)
+                || super::secrets::handles(m) =>
             {
                 let Ok(permit) = self.inflight.clone().try_acquire_owned() else {
                     self.out
@@ -908,6 +915,13 @@ async fn dispatch(
 ) -> Result<Value, RpcError> {
     super::governance::enforce_if_required(state, peer, method, raw.as_ref()).await?;
     super::providers::require_rankings(state, method, raw.as_ref())?;
+    let mut raw = raw;
+    if super::secrets::accepts_secret_refs(method) {
+        super::secrets::resolve_refs(state, peer, &mut raw).await?;
+    }
+    if super::secrets::handles(method) {
+        return super::secrets::dispatch(state, peer, method, raw).await;
+    }
     if method.starts_with("worktree.") {
         return super::workspace::dispatch(state, method, raw).await;
     }
