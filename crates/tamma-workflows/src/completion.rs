@@ -45,6 +45,7 @@ const CHECK_PRIORITY: &[&str] = &[
     "nothing_waiting",
     "landed",
     "review",
+    "visual_verify",
     "tests_on_base",
     "tasks",
     "ask_completed",
@@ -1157,12 +1158,20 @@ impl Workflows {
             && wf.stage_index == wf.graph.len()
             && !active
             && !wf.outputs.iter().any(|(stage, v)| {
-                v.get("skipped").is_some()
+                stage != "visual_verify"
+                    && v.get("skipped").is_some()
                     && !(is_local_merge_receipt
                         && v["mode"] == "local"
                         && matches!(stage.as_str(), "pr" | "push"))
             });
-        let cheap_checks_ok = end && nothing_waiting_ok && review.is_ok();
+        let visual_verify = match crate::visual_verify::completion_blocker(wf) {
+            Some(blocker) => Err(blocker["reason"]
+                .as_str()
+                .unwrap_or("App screen checks found blocking problems.")
+                .to_owned()),
+            None => Ok(()),
+        };
+        let cheap_checks_ok = end && nothing_waiting_ok && review.is_ok() && visual_verify.is_ok();
 
         let mut items = Vec::new();
         let mut tasks = Err("Plan task completion has not been verified.".into());
@@ -1412,7 +1421,12 @@ impl Workflows {
         }
 
         let check = |ok: bool, why: &str| if ok { Ok(()) } else { Err(why.to_owned()) };
-        let checks = vec![
+        let visual_verify_ran = wf
+            .outputs
+            .get("visual_verify")
+            .is_some_and(|v| v["skipped"] != true);
+        let include_visual_verify = visual_verify.is_err() || visual_verify_ran;
+        let mut checks = vec![
             Check::new(
                 "end_state",
                 check(end, "A stage was skipped or still has active work."),
@@ -1427,6 +1441,9 @@ impl Workflows {
             ),
             Check::new("ask_completed", ask),
         ];
+        if include_visual_verify {
+            checks.push(Check::new("visual_verify", visual_verify));
+        }
 
         // If all local checks passed and fast decisions acting is enabled, let Jev evaluate
         // strictly abstract inputs OUTSIDE the SQLite transaction.
