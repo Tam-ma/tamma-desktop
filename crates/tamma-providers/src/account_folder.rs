@@ -74,6 +74,23 @@ impl AccountFolders<'_> {
         Some(path)
     }
 
+    pub fn check_host_folder(
+        &self,
+        mode: &AccountHome,
+        driver: &DriverKind,
+    ) -> Result<(), HubError> {
+        if *mode == AccountHome::System || *driver == DriverKind::Codex {
+            if let Some(var) = driver.profile_env_var() {
+                if self.env(var).is_some_and(|path| !path.is_absolute()) {
+                    return Err(HubError::invalid(format!(
+                        "{var} must contain an absolute folder path"
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn prepare_codex(
         &self,
         mode: &AccountHome,
@@ -100,6 +117,7 @@ impl AccountFolders<'_> {
         id: &ProviderInstanceId,
         registry: &Registry,
     ) -> Result<(), HubError> {
+        self.check_host_folder(mode, driver)?;
         if let AccountHome::Custom(path) = mode {
             if driver.profile_env_var().is_none() {
                 return Err(HubError::invalid(

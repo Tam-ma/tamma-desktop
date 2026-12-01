@@ -61,6 +61,7 @@ const ISOLATION_VARS: &[&str] = &[
 
 /// Exact names that inject code, leak sockets or carry ambient credentials.
 const FORBIDDEN_EXACT: &[&str] = &[
+    "AGY_ACP_FORCE_FILE_STORAGE",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONPATH",
@@ -254,6 +255,11 @@ impl LaunchEnv {
             (&instance.account_home, instance.driver.profile_env_var())
         {
             vars.insert(var.into(), path.to_string_lossy().into_owned());
+        }
+        if instance.driver == crate::ids::DriverKind::Antigravity
+            && instance.account_home != crate::registry::AccountHome::System
+        {
+            vars.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
         }
         for (k, v) in &instance.env {
             // Defense in depth: overrides were validated at registration.

@@ -97,7 +97,12 @@
   ]);
 
   function resetFolder(driver: ProviderDriverKind) {
-    accountHome = providerSettingsStore.instances.some(i => getDriverMeta(i.driver)?.driverKind === driver) ? "isolated" : "system";
+    const folderVariable = getDriverMeta(driver)?.profileEnvVar;
+    const alreadyUsed = providerSettingsStore.instances.some(instance => {
+      const tool = getDriverMeta(instance.driver);
+      return tool?.driverKind === driver || (!!folderVariable && tool?.profileEnvVar === folderVariable);
+    });
+    accountHome = alreadyUsed ? "isolated" : "system";
   }
 
   function resetWizard(): void {

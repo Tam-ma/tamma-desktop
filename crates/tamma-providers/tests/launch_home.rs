@@ -54,3 +54,28 @@ fn separate_claude_keeps_host_home() {
         assert!(env.vars().keys().all(|k| !k.starts_with("CLAUDE_CODE_")));
     }
 }
+
+#[test]
+fn custom_antigravity_keeps_its_login_in_the_selected_folder() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("signed-in");
+    let layout = ProfileLayout::new(temp.path().join("providers")).unwrap();
+    let mut registry = Registry::default();
+    let instance = registry
+        .create(
+            InstanceSpec {
+                driver: "antigravity".into(),
+                instance_id: "work".into(),
+                account_home: AccountHome::Custom(folder.clone()),
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let profile = layout
+        .ensure(&instance.instance_id, &instance.driver)
+        .unwrap();
+    let env = LaunchEnv::build(instance, &profile, &[], None);
+    assert_eq!(env.get("GEMINI_HOME"), folder.to_str());
+    assert_eq!(env.get("AGY_ACP_FORCE_FILE_STORAGE"), Some("1"));
+}

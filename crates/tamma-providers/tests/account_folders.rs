@@ -103,3 +103,22 @@ fi
         );
     }
 }
+
+#[test]
+fn relative_ambient_account_folder_is_rejected() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut config = HubConfig::new(temp.path().join("providers"));
+    config.ambient = AmbientEnv::Fixed(vec![("CLAUDE_CONFIG_DIR".into(), "account".into())]);
+    let hub = ProviderHub::open(config, Arc::new(|_| {})).unwrap();
+    let error = hub
+        .register(
+            serde_json::from_value(json!({
+                "instance_id": "work", "driver": "claude", "account_home": "system"
+            }))
+            .unwrap(),
+        )
+        .unwrap_err();
+    assert!(error
+        .message
+        .contains("CLAUDE_CONFIG_DIR must contain an absolute folder path"));
+}

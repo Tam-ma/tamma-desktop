@@ -1477,11 +1477,12 @@ impl ProviderHub {
         }
         let profile = self.layout.ensure(&inst.instance_id, &inst.driver)?;
         let ambient = self.ambient_vars();
-        crate::account_folder::AccountFolders {
+        let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
-        }
-        .prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
+        };
+        folders.check_host_folder(&inst.account_home, &inst.driver)?;
+        folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
         let secret = match &inst.credential {
             Some(CredentialBinding::Vault { reference }) => {
                 Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
