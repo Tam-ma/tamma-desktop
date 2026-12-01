@@ -32,6 +32,7 @@
 //! * [`hub`] — the coordinator tying it together and emitting `PROVIDER.*` DCB events.
 
 mod account_folder;
+pub mod account_history;
 mod acp_catalog;
 pub mod approvals;
 pub mod chains;

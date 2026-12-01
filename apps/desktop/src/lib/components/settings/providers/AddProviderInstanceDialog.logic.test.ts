@@ -104,20 +104,15 @@ describe("account folder helpers", () => {
     expect(normalFolderOwner(accounts, "claudeAgent", undefined, "api")).toBeNull();
   });
 
-  it("explains a removed account's name in plain English", () => {
-    expect(accountFolderErrorMessage({
-      code: "DAEMON.CONFLICT",
-      message: "Tamma reported an error -32010: provider instance `claude` was removed and its id is retired (tombstone); ids are compared case-insensitively",
-    }, "Claude", [])).toBe(
-      "An account you removed used this name. For now, give the new account a different name, for example claude-2. Reusing removed names is coming in the next update.");
-  });
-
   it("keeps readable guidance and hides raw codes", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: Choose an account folder outside a Git repository" }, "Claude", []))
       .toBe("Choose an account folder outside a Git repository");
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: Account folder must not traverse a symbolic link" }, "Claude", []))
       .toBe("Account folder must not traverse a symbolic link");
+    const stillClearing = "The files of a removed account with this name couldn't be cleared yet. Try again, or use a different name.";
+    expect(accountFolderErrorMessage({ code: "DAEMON.CONFLICT", message: `Tamma reported an error -32010: ${stillClearing}` }, "Claude", []))
+      .toBe(stillClearing);
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32602: XDG_DATA_HOME must contain an absolute folder path" }, "OpenCode", []))
       .toBe("XDG_DATA_HOME must contain an absolute folder path");
     expect(accountFolderErrorMessage({ code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: boom" }, "Claude", []))

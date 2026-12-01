@@ -317,13 +317,6 @@ describe("ProvidersSettingsPanel", () => {
       "~/.claude is already used by your Claude account 'Claude Code'. Choose 'Separate account' to sign in fresh, or pick a different folder.");
     expect(wizard.queryByText(/-32010|Tamma reported/)).toBeNull();
 
-    // A removed account's name is explained, never shown as a raw refusal.
-    registerFailure = {code: "DAEMON.CONFLICT", message: "Tamma reported an error -32010: provider instance `claude-2` was removed and its id is retired (tombstone); ids are compared case-insensitively"};
-    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
-    expect(await wizard.findByText(/An account you removed used this name/)).toHaveTextContent(
-      "An account you removed used this name. For now, give the new account a different name, for example claude-2-2. Reusing removed names is coming in the next update.");
-    expect(wizard.queryByText(/tombstone|-32010/)).toBeNull();
-
     // Any other raw failure falls back to plain English.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     registerFailure = {code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: internal: registry poisoned"};
@@ -438,6 +431,32 @@ describe("ProvidersSettingsPanel", () => {
     await userEvent.click(wizard.getByTestId("wizard-driver-opencode"));
     await userEvent.click(wizard.getByTestId("wizard-next-btn"));
     expect(wizard.getByRole("option", { name: "Normal sign-in (~/data/opencode, from XDG_DATA_HOME)" })).toBeInTheDocument();
+  });
+
+  it("re-adds a tool under the same name after its account was removed", async () => {
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("providers-empty");
+    await userEvent.click(screen.getByTestId("empty-add-provider-btn"));
+    let wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    await wizard.findByTestId("wizard-panel-signin");
+    await userEvent.click(wizard.getByTestId("wizard-done-btn"));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+    await waitFor(() => expect(document.body.style.pointerEvents).not.toBe("none"));
+
+    await userEvent.click(await screen.findByTestId("provider-remove-btn"));
+    await userEvent.click(screen.getByTestId("provider-confirm-remove"));
+    await screen.findByTestId("providers-empty");
+
+    await userEvent.click(screen.getByTestId("empty-add-provider-btn"));
+    wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByTestId("wizard-instance-id")).toHaveValue("claude");
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    await wizard.findByTestId("wizard-panel-signin");
+    expect(daemonCalls.filter((op) => op["op"] === "provider_account_register").map((op) => op["instance_id"]))
+      .toEqual(["claude", "claude"]);
   });
 
   it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {
