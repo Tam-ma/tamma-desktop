@@ -36,7 +36,7 @@ fn hub(dir: &std::path::Path, ids: &[&str]) -> (Arc<ScriptedFactory>, ProviderHu
     .unwrap();
     for id in ids {
         hub.register(spec(json!({
-            "instance_id": id, "driver": "claude", "account": id, "models": ["m"]
+            "instance_id": id, "driver": "claude", "account": id, "account_home":"isolated", "models": ["m"]
         })))
         .unwrap();
     }

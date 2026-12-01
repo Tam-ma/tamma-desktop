@@ -229,8 +229,20 @@ impl DriverKind {
     /// Official per-account configuration directory variable honored by the vendor harness.
     pub fn profile_env_var(&self) -> Option<&'static str> {
         match self {
+            DriverKind::AcpRegistry(id) => match id.as_str() {
+                "codex-acp" => Some("CODEX_HOME"),
+                "gemini" => Some("GEMINI_HOME"),
+                "glm-acp-agent" => Some("XDG_CONFIG_HOME"),
+                "goose" => Some("GOOSE_PATH_ROOT"),
+                "kimi-code" => Some("KIMI_CODE_HOME"),
+                "kimi" => Some("KIMI_SHARE_DIR"),
+                "qwen-code" => Some("QWEN_HOME"),
+                _ => None,
+            },
             DriverKind::ClaudeAgent => Some("CLAUDE_CONFIG_DIR"),
             DriverKind::Codex => Some("CODEX_HOME"),
+            DriverKind::Cursor => Some("CURSOR_CONFIG_DIR"),
+            DriverKind::Pi => Some("PI_CODING_AGENT_DIR"),
             DriverKind::Antigravity | DriverKind::Gemini => Some("GEMINI_HOME"),
             _ => None,
         }

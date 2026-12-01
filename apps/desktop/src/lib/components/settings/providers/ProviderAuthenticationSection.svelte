@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { daemon } from "../../../stores/daemon.svelte";
+  import { t } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
@@ -31,6 +32,7 @@
   let busy = $state<"check" | "signout" | null>(null);
   let error = $state<string | null>(null);
 
+  const folder = $derived(instance.accountFolder ?? (typeof instance.accountHome === "object" ? instance.accountHome.custom : null));
   const meta = $derived(getDriverMeta(instance.driver));
   const driverLabel = $derived(meta?.label ?? instance.driver);
   const loginCmd = $derived(
@@ -101,7 +103,13 @@
 <div class="flex flex-col gap-3" data-testid="provider-auth-section">
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
-      <p class="text-xs font-medium text-fg">{instance.accountHome === "isolated" ? "Separate account" : `Uses your normal ${driverLabel} sign-in`}</p>
+      <p class="text-xs font-medium text-fg">{#if folder}
+        {t("provider.folderSummary", {folder})}
+      {:else if instance.accountHome === "isolated"}
+        Separate account
+      {:else}
+        Uses your normal {driverLabel} sign-in
+      {/if}</p>
       <p class="mt-0.5 text-xs text-muted">
         {#if !detection}
           Checking {driverLabel} installation and sign-in status…

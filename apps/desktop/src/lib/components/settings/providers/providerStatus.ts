@@ -1,3 +1,4 @@
+import type { AccountHome } from "../../../ipc/daemon-ops";
 /**
  * Pure status normalization and presentation helpers for CLI provider instances,
  * modeled on T3 Code's `providerStatus.ts`.
@@ -27,7 +28,8 @@ export interface ProviderInstance {
   readonly instanceId: string;
   readonly driver: string;
   readonly displayName: string;
-  readonly accountHome?: "system" | "isolated";
+  readonly accountHome?: AccountHome;
+  readonly accountFolder?: string;
   readonly account: string;
   readonly plan: string;
   readonly enabled: boolean;
@@ -103,7 +105,10 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
     instanceId,
     driver,
     displayName: s(o["display_name"]).trim() || getDriverMeta(driver)?.label || instanceId,
-    accountHome: o["account_home"] === "isolated" ? "isolated" : "system",
+    accountHome: typeof obj(o["account_home"])["custom"] === "string"
+      ? { custom: String(obj(o["account_home"])["custom"]) }
+      : o["account_home"] === "isolated" ? "isolated" : "system",
+    ...(typeof o["account_folder"] === "string" ? {accountFolder: o["account_folder"]} : {}),
     account: s(o["account"]).trim(),
     plan: s(o["plan"]).trim(),
     enabled,

@@ -113,7 +113,7 @@ impl Fx {
         );
         for p in [
             json!({"instance_id": "claude-work", "driver": "claude", "account": "work", "models": ["claude-opus-5-5"]}),
-            json!({"instance_id": "claude-personal", "driver": "claude", "account": "personal", "models": ["claude-sonnet-5-5"]}),
+            json!({"instance_id": "claude-personal", "driver": "claude", "account_home": "isolated", "account": "personal", "models": ["claude-sonnet-5-5"]}),
             json!({"instance_id": "codex-work", "driver": "codex", "account": "work", "models": ["gpt-6.2-astra"]}),
             json!({"instance_id": "gemini-work", "driver": "gemini", "account": "work", "models": ["gemini-3-pro"]}),
         ] {

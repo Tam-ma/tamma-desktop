@@ -6,6 +6,15 @@
 import type { MessageKey } from "./catalog.en";
 
 export const ar: Record<MessageKey, string> = {
+  "provider.folder": "مجلد الحساب",
+  "provider.folderSummary": "مجلد الحساب: {folder}",
+  "provider.system": "تسجيل الدخول المعتاد",
+  "provider.isolated": "حساب منفصل (يحتفظ Tamma بمجلد خاص به)",
+  "provider.custom": "استخدام مجلد موجود…",
+  "provider.path": "مسار المجلد",
+  "provider.browse": "تصفح…",
+  "provider.saveFolder": "حفظ المجلد",
+  "provider.another": "إضافة حساب آخر لـ {tool}",
   "routing.applied": "تم حفظ الإعدادات.",
   "routing.reverted": "تمت استعادة الإعدادات السابقة.",
   "routing.preferences": "الإعدادات",
