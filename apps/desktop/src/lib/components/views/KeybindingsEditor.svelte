@@ -6,6 +6,7 @@
 -->
 <script lang="ts">
   import { DEFAULT_BINDINGS, SHORTCUT_ACTIONS, SHORTCUT_TITLES, chordFromEvent, chordLabel, isMacPlatform, type ShortcutAction } from "../../keybindings";
+  import { windowChrome } from "../../shell/window-chrome.svelte";
   import { ui } from "../../stores/ui.svelte";
 
   const isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent);
@@ -14,7 +15,7 @@
 
   const rows = $derived.by(() => {
     void ui.keysVersion;
-    return SHORTCUT_ACTIONS.map((a) => ({ action: a, title: SHORTCUT_TITLES[a], label: ui.keys.label(a, isMac), custom: ui.keys.isCustom(a), fallback: chordLabel(DEFAULT_BINDINGS[a], isMac) }));
+    return SHORTCUT_ACTIONS.filter(a => a !== "openFileMenu" || windowChrome.customControls).map((a) => ({ action: a, title: SHORTCUT_TITLES[a], label: ui.keys.label(a, isMac), custom: ui.keys.isCustom(a), fallback: chordLabel(DEFAULT_BINDINGS[a], isMac) }));
   });
 
   function onKeydown(e: KeyboardEvent): void {

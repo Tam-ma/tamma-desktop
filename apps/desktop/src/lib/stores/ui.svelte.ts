@@ -3,6 +3,8 @@
  * presentation state (never daemon truth) and persists the user's layout
  * preferences — including the right pane's Auto-open toggle.
  */
+import { addProjectFromWindow } from "../shell/add-project";
+import { requestQuit } from "../shell/quit";
 import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
 import type { HandoffReceipt } from "../shell/handoff";
 import type { PolicyChange } from "../ipc/types";
@@ -153,6 +155,7 @@ export class UiStore {
   /** Rebindable shortcuts (D5-6); `keysVersion` makes label reads reactive. */
   readonly keys: KeybindingRegistry;
   keysVersion = $state(0);
+  fileMenuOpen = $state(false);
 
   /** Element focused before a modal surface opened (restored on Escape / close). */
   private lastFocus: HTMLElement | null = null;
@@ -442,6 +445,17 @@ export class UiStore {
 
   dispatch(action: ShortcutAction): void {
     switch (action) {
+      case "addProject":
+        void addProjectFromWindow();
+        return;
+      case "quit":
+        void requestQuit();
+        return;
+      case "openSettings":
+        return this.showSettings(this.settingsSection, this.settingsPage);
+      case "openFileMenu":
+        this.fileMenuOpen = true;
+        return;
       case "toggleLeft":
         return this.toggleLeft();
       case "toggleRight":

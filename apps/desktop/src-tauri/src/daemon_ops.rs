@@ -385,7 +385,9 @@ pub enum DaemonOp {
         estimated_input_tokens: Option<u64>,
     },
     // -- D9-4 thread tree, config studio, legacy import -------------------------
-    ProjectAdd,
+    ProjectAdd {
+        drop_token: Option<String>,
+    },
     ProjectRename {
         project_id: String,
         name: String,
@@ -1695,7 +1697,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
             "provider.routing.simulate"
         }
-        DaemonOp::ProjectAdd => "project.add",
+        DaemonOp::ProjectAdd { .. } => "project.add",
         DaemonOp::ProjectRename { project_id, name } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("name".into(), json!(text("name", name, 200)?));
@@ -2476,7 +2478,7 @@ where
     // The attestation never crosses into the WebView: it is read here, moved into the
     // outbound params, and the daemon strips it before anything is echoed back.
     let (method, mut params) = prepare(op, native_consent::read_current)?;
-    if matches!(op, DaemonOp::ProjectAdd) {
+    if matches!(op, DaemonOp::ProjectAdd { .. }) {
         let Some(folder) = pick_folder().await? else {
             return Ok(Value::Null);
         };
@@ -2496,7 +2498,19 @@ pub async fn daemon_call(
 ) -> Result<Value, CommandError> {
     run_daemon_op(
         &op,
-        || pick_folder_native(&app),
+        || async {
+            if let DaemonOp::ProjectAdd {
+                drop_token: Some(token),
+            } = &op
+            {
+                use tauri::Manager;
+                Ok(app
+                    .state::<crate::ipc::BridgeState>()
+                    .take_dropped_folder(token))
+            } else {
+                pick_folder_native(&app).await
+            }
+        },
         |method, params| async move {
             let client = link.client().await.ok_or_else(|| CommandError {
                 code: "DAEMON.NOT_CONNECTED".into(),
@@ -3485,7 +3499,7 @@ mod tests {
         let mut called_with: Option<(&'static str, Value)> = None;
 
         let result = run_daemon_op(
-            &DaemonOp::ProjectAdd,
+            &DaemonOp::ProjectAdd { drop_token: None },
             || async move { Ok(Some(picked_for_closure)) },
             |method, params| {
                 called_with = Some((method, params.clone()));
@@ -3512,7 +3526,7 @@ mod tests {
         let mut called = false;
 
         let result = run_daemon_op(
-            &DaemonOp::ProjectAdd,
+            &DaemonOp::ProjectAdd { drop_token: None },
             || async { Ok(None) },
             |_method, _params| {
                 called = true;
@@ -3531,7 +3545,7 @@ mod tests {
         let mut called = false;
 
         let err = run_daemon_op(
-            &DaemonOp::ProjectAdd,
+            &DaemonOp::ProjectAdd { drop_token: None },
             || async {
                 Err(CommandError {
                     code: "DIALOG.CLOSED".into(),

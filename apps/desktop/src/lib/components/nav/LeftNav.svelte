@@ -6,6 +6,7 @@
   Completed section and the app-level destinations pinned at the bottom.
 -->
 <script lang="ts">
+  import { addProjectFromWindow } from "../../shell/add-project";
   import { Collapsible } from "bits-ui";
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
@@ -112,15 +113,18 @@
       </button>
     {/if}
 
-    <h2 class="eyebrow mt-4 flex h-7 items-center gap-1.5 px-2">
-      Projects <span class="text-dim tabular-nums">{daemon.activeProjects.length}</span>
-    </h2>
+    <div class="mt-4 flex items-center justify-between">
+      <h2 class="eyebrow flex h-7 items-center gap-1.5 px-2">
+        Projects <span class="text-dim tabular-nums">{daemon.activeProjects.length}</span>
+      </h2>
+      <button class="icon-btn" aria-label={i18n.t("project.add")} title={i18n.t("project.add")} disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()}><Icon name="plus" size={14}/></button>
+    </div>
     <ul class="space-y-px">
       {#each daemon.activeProjects as project (project.id)}
         <ProjectRow {project} />
       {:else}
         <li class="px-2 py-1.5 text-xs text-dim">
-          {daemon.isLive ? "No projects yet. Start one from the message box or the command line." : "No active projects."}
+          <button class="btn btn-sm" disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()}>{i18n.t("project.cta")}</button>
         </li>
       {/each}
     </ul>

@@ -7,6 +7,7 @@
  * Each page is sized to fit one window without a long scroll, so big panels
  * are split across pages instead of stacked.
  */
+import { en } from "../i18n/catalog.en";
 import type { IconName } from "../components/primitives/Icon.svelte";
 
 export type SettingsSectionId =
@@ -57,12 +58,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   },
   {
     id: "git",
-    label: "Git & worktrees",
+    label: en["project.projects"],
     icon: "branch",
     group: "Work",
     pages: [
-      { id: "projects", label: "Projects", summary: "The repositories Tamma knows about.", keywords: "repositories repos git projects workspace" },
-      { id: "worktrees", label: "Worktrees", summary: "The working copies Tamma has created, with their branches.", keywords: "worktrees working copies branches checkout" },
+      { id: "projects", label: en["project.yours"], summary: "The repositories Tamma knows about.", keywords: "repositories repos git projects workspace" },
+      { id: "worktrees", label: en["project.worktrees"], summary: "The working copies Tamma has created, with their branches.", keywords: "worktrees working copies branches checkout" },
     ],
   },
   {

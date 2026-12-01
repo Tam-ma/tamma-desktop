@@ -97,6 +97,12 @@ describe("Settings: one home, two levels", () => {
     expect(search).toHaveValue("");
     expect(within(hub).getByTestId("settings-page-providers-fallback")).toHaveAttribute("aria-current", "page");
 
+    await userEvent.click(within(hub).getByRole("button", { name: "Projects" }));
+    at("git", "projects");
+    expect(within(content()).getByRole("button", {name: "Add project…"})).toBeVisible();
+    expect(screen.getByTestId("settings-page-title")).toHaveTextContent("Your projects");
+    expect(screen.getByTestId("settings-page-git-worktrees")).toHaveTextContent("Git & worktrees");
+
     await userEvent.type(search, "worktrees");
     await userEvent.click(within(hub).getByTestId("settings-hit-git-worktrees"));
     at("git", "worktrees");

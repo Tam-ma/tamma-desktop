@@ -28,6 +28,7 @@ export type LifecycleState =
 export type CloseBehavior = "background" | "quit" | "platform";
 
 export type MenuAction =
+  | "add_project"
   | "open"
   | "new_workflow"
   | "inbox"
@@ -675,6 +676,7 @@ export type DaemonEvent =
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
   | { kind: "shell.quit_prompt"; count: number }
   | { kind: "shell.thread"; id: string }
+  | { kind: "shell.project_drop"; tokens: string[] }
   | { kind: "shell.menu"; action: MenuAction };
 
 export type DaemonEventKind = DaemonEvent["kind"];

@@ -77,8 +77,6 @@
     };
   });
 
-  import { requestQuit } from "./lib/shell/quit";
-
   function onLinkClick(event: MouseEvent): void {
     if (event.type === "auxclick" && event.button !== 1) return;
     if (event.defaultPrevented || !(event.target instanceof Element)) return;
@@ -93,14 +91,12 @@
 
   function onKeydown(e: KeyboardEvent): void {
     if (e.defaultPrevented) return;
-    if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "q") {
-      e.preventDefault();
-      if (!e.repeat) void requestQuit();
-      return;
-    }
     const action = ui.keys.resolve(e, isMac);
     if (!action) return;
+    if (action === "openFileMenu" && (!windowChrome.customControls ||
+        document.querySelector(':is([role="dialog"], [role="alertdialog"]):not([hidden]):not([data-state="closed"])'))) return;
     e.preventDefault();
+    if (e.repeat && ["addProject", "openSettings", "quit", "openFileMenu"].includes(action)) return;
     ui.dispatch(action);
   }
 </script>

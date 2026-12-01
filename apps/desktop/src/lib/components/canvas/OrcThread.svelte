@@ -1,4 +1,5 @@
 <script lang="ts">
+  import AddProjectPrompt from "../shell/AddProjectPrompt.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { streamToOrcItems } from "../../stores/chat-stream";
   import { ui } from "../../stores/ui.svelte";
@@ -18,6 +19,8 @@
     <div class="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center" data-testid="thread-empty">
       {#if daemon.connection.phase === "connecting"}
         <p class="text-sm text-muted">{i18n.t("chat.connecting")}</p>
+      {:else if !daemon.state.projects.some(p => !p.scratch)}
+        <AddProjectPrompt />
       {:else}
         <h2 class="text-base font-semibold">What should we work on?</h2>
         <p class="max-w-sm text-[13px] text-muted">{i18n.t("chat.empty")}</p>

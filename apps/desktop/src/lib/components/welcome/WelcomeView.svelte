@@ -8,6 +8,7 @@
   command as the status bar (`surface: welcome`).
 -->
 <script lang="ts">
+  import AddProjectPrompt from "../shell/AddProjectPrompt.svelte";
   import { announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { normalizeWorktrees } from "../../inspect/pr";
@@ -129,6 +130,7 @@
 {/snippet}
 
 <div class="mx-auto flex max-w-3xl flex-col gap-4 p-5" data-testid="welcome">
+  {#if !daemon.state.projects.some(p => !p.scratch)}<AddProjectPrompt />{/if}
   <p class="text-sm text-muted">{i18n.t("welcome.intro")}</p>
   <ol class="flex flex-wrap gap-1.5" aria-label={i18n.t("welcome.steps")}>
     {#each WELCOME_STEPS as s, i (s)}
