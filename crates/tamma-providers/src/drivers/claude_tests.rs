@@ -948,7 +948,9 @@ fn usage_probe_sends_only_a_usage_control_request() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let binary = dir.path().join("claude");
-    std::fs::write(&binary, r#"#!/bin/sh
+    let response: Value =
+        serde_json::from_str(include_str!("../../tests/fixtures/claude-get-usage.json")).unwrap();
+    let script = r#"#!/bin/sh
 if [ "$1" = auth ]; then echo '{"loggedIn":true}'; exit; fi
 read -r frame
 case "$frame" in
@@ -956,8 +958,10 @@ case "$frame" in
   *'"subtype":"get_usage"'*'"type":"control_request"'*) ;;
   *) exit 3 ;;
 esac
-echo '{"type":"control_response","response":{"subtype":"success","request_id":"usage","response":{"session":{},"rate_limits_available":true,"rate_limits":{"five_hour":{"utilization":12,"resets_at":"2026-07-18T14:39:00Z"},"seven_day":{"utilization":45,"resets_at":"2026-07-22T09:00:00Z"}}}}}'
-"#).unwrap();
+echo 'FIXTURE'
+"#
+    .replace("FIXTURE", &response.to_string());
+    std::fs::write(&binary, script).unwrap();
     std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
     let (_dir, ctx) = context(json!({"binary":binary}));
     let result = ClaudeDriver::new().probe_usage(&ctx).unwrap();
