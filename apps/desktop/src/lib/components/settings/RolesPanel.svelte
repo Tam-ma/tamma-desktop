@@ -179,6 +179,11 @@
         {i18n.t("roles.setupBanner", { roles: view.setupNotice.map((id) => i18n.t(roleNameKey(id))).join(" · ") })}
       </p>
     {/if}
+    {#if view.unusedProjectOrders.length}
+      <p class="card p-3 text-xs text-muted" data-testid="roles-unused-project-orders" role="status">
+        {i18n.t("roles.unusedProjectsBanner", { projects: view.unusedProjectOrders.join(" · ") })}
+      </p>
+    {/if}
     {#if view.needsRanking}
       <section class="card flex flex-wrap items-center justify-between gap-3 border-warn/40 bg-warn/10 p-3" data-testid="roles-needs-ranking" role="status">
         <p class="text-xs text-warn">{i18n.t("roles.prompt.banner")}</p>

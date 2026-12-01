@@ -353,3 +353,80 @@ async fn an_upgrade_from_v0_1_12_keeps_saved_work_starting() {
     assert_eq!(saved["setup_notice"], json!([]), "{saved}");
     daemon.shutdown().await;
 }
+
+/// A project's own order saved without a role is not turned into project rankings on upgrade:
+/// the Roles page could neither show nor remove them, and they would shadow what the person
+/// saves there. It is left unused (as routing already ignores it), the Roles view says so
+/// once, and the global rankings saved afterwards decide that project's work.
+#[tokio::test]
+async fn a_projects_order_without_a_role_stays_unused_after_the_upgrade() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    for id in ["work", "spare"] {
+        c.call(
+            "provider.account.register",
+            json!({"instance_id": id, "driver": "claude", "account_home": "isolated", "models": ["opus"]}),
+        )
+        .await
+        .unwrap();
+    }
+    c.call(
+        "provider.routing.chain.set",
+        json!({
+            "chain": {"id": "desktop-orchestrator", "scope": {"role": "orchestrator"},
+                      "entries": [{"instance_id": "work", "model": ""}]},
+            "additional_chains": [{"id": "shop-all", "scope": {"project": "shop"},
+                                   "entries": [{"instance_id": "spare", "model": ""}]}],
+        }),
+    )
+    .await
+    .unwrap();
+    daemon.shutdown().await;
+    let state_path = home.config().providers.providers_dir.join("state.json");
+    let mut state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    let saved = state["chains"].as_object_mut().unwrap();
+    saved.remove("roles_set_up");
+    saved.remove("roles_setup_notice");
+    saved.remove("roles_setup_unused_projects");
+    std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
+
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let view = c
+        .call("provider.roles.get", json!({"project_id": "shop"}))
+        .await
+        .unwrap();
+    assert_eq!(view["setup_unused_projects"], json!(["shop"]), "{view}");
+    assert_eq!(view["setup_notice"], json!([]), "{view}");
+    // Nothing was added for the project: its work still asks for a ranking.
+    assert_eq!(view["needs_ranking"], true, "{view}");
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
+    assert!(
+        !state["chains"]["chains"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .any(|k| k.ends_with("@shop")),
+        "{state}"
+    );
+    // The person's global save decides the project's work, and retires the note.
+    rank_every_role(&mut c, &[("work", "")]).await;
+    let route = c
+        .call(
+            "provider.routing.chain.get",
+            json!({"project_id": "shop", "role": "security"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        route["chain"]["entries"][0]["instance_id"], "work",
+        "{route}"
+    );
+    let view = c
+        .call("provider.roles.get", json!({"project_id": "shop"}))
+        .await
+        .unwrap();
+    assert_eq!(view["setup_unused_projects"], json!([]), "{view}");
+    daemon.shutdown().await;
+}

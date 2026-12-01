@@ -82,10 +82,15 @@ pub(crate) fn require_rankings(
 
 /// For a Tamma AI run, which calls out and can spend money: an account must exist and every
 /// kind of work must have a ranking.
-pub(crate) fn require_ready(state: &ServerState, project: Option<&str>) -> Result<(), RpcError> {
-    // Without the accounts there is nothing that could do the work: refuse, never skip.
+/// Fails unless an account exists and each of `routing_roles` is ranked for the project
+/// (`None`: globally). Without the accounts state nothing could do the work: refuse, never skip.
+pub(crate) fn require_ready_for(
+    state: &ServerState,
+    project: Option<&str>,
+    routing_roles: &[&str],
+) -> Result<(), RpcError> {
     hub_of(state)?
-        .require_ready(project, None)
+        .require_ready_for(project, routing_roles)
         .map_err(hub_error)
 }
 

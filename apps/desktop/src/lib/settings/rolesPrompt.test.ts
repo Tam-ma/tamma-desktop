@@ -106,6 +106,15 @@ describe("The note after an upgrade set up new roles", () => {
     expect(again.ui.notice).toBeNull();
   });
 
+  it("says once that a project's own order is no longer used when no role was set up", async () => {
+    const { ui, prompt, store } = announcer({ ...view(true), setup_unused_projects: ["shop"] });
+    await prompt.announceSetup();
+    expect(ui.notice).toEqual({ level: "info", message: "Some projects had their own order of accounts for all their work. The roles now decide; review them in Roles." });
+    const again = announcer({ ...view(true), setup_unused_projects: ["shop"] }, store);
+    await again.prompt.announceSetup();
+    expect(again.ui.notice).toBeNull();
+  });
+
   it("says nothing when no role was set up, or when the roles cannot be read", async () => {
     const quiet = announcer(view(true));
     await quiet.prompt.announceSetup();

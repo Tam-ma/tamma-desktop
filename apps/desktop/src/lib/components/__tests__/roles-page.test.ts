@@ -75,6 +75,17 @@ describe("Settings → Roles", () => {
     expect(note).toHaveTextContent("Set up from your existing choices");
     expect(note).toHaveTextContent("UX designer");
     expect(screen.queryByTestId("roles-needs-ranking")).toBeNull();
+    expect(screen.queryByTestId("roles-unused-project-orders")).toBeNull();
+  });
+
+  it("notes the projects whose own order the upgrade left unused, until they save", async () => {
+    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    serve({ ...rolesView(ranked), setup_unused_projects: ["shop", "blog"] });
+    render(RolesPanel);
+    const note = await screen.findByTestId("roles-unused-project-orders");
+    expect(note).toHaveTextContent("shop · blog");
+    expect(note).toHaveTextContent("no longer used");
+    expect(screen.queryByTestId("roles-setup-notice")).toBeNull();
   });
 
   it("reorders with the keyboard, announces the move and saves the new order", async () => {

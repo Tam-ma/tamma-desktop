@@ -290,7 +290,7 @@ impl HubAgent {
 impl Agent for HubAgent {
     fn ready(&self, project_id: &str, routing_roles: &[&str]) -> crate::Result<()> {
         self.hub
-            .require_ready_for(project_id, routing_roles)
+            .require_ready_for(Some(project_id), routing_roles)
             .map_err(|e| {
                 let error = crate::WorkflowError::new(e.code, e.message);
                 match e.data {

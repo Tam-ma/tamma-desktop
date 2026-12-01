@@ -37,6 +37,8 @@ export interface RolesView {
   needsRanking: boolean;
   /** Kinds of work Tamma set up from the person's existing choices when it was upgraded, until they save. */
   setupNotice: WorkRoleId[];
+  /** Projects whose own order without a role the upgrade left unused (the roles decide), until they save. */
+  unusedProjectOrders: string[];
 }
 
 const entry = (v: unknown): SettingsEntry | null => {
@@ -66,6 +68,7 @@ export function parseRolesView(raw: unknown): RolesView {
     suggested: entries(o["suggested"]),
     needsRanking: o["needs_ranking"] === true || roles.some((r) => !r.saved),
     setupNotice: arr(o["setup_notice"]).filter(isWorkRole),
+    unusedProjectOrders: strings(o["setup_unused_projects"]),
   };
 }
 

@@ -1054,6 +1054,8 @@ export const en = {
   "roles.conflict": "These roles changed somewhere else. The latest choices are shown; make your change again.",
   "roles.setupNotice": "We set up the new roles from your existing choices; review them in Roles.",
   "roles.setupBanner": "Set up from your existing choices: {roles}. Review them here; saving keeps them.",
+  "roles.unusedProjectsNotice": "Some projects had their own order of accounts for all their work. The roles now decide; review them in Roles.",
+  "roles.unusedProjectsBanner": "These projects had their own order of accounts for all their work: {projects}. Those orders are no longer used; the roles below decide. Saving hides this note.",
   "roles.prompt.title": "Choose who does each kind of work",
   "roles.prompt.body": "Some kinds of work have no accounts in order yet. Tamma suggests this order for them:",
   "roles.prompt.noSuggestion": "No signed-in account can do this work yet.",

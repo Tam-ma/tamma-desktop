@@ -445,6 +445,18 @@ fn panels_and_turns_without_a_ranking_ask_instead_of_choosing() {
             .is_some_and(|e| e.contains("Settings → Providers → Roles")),
         "{thread}"
     );
+    // Restarting it, or sending it a message that would start a turn, is refused at once.
+    for mode in ["restart", "auto"] {
+        assert_eq!(
+            err_code(
+                &t,
+                "thread.send",
+                json!({"thread_id": child, "text": "Try again", "mode": mode})
+            ),
+            "ROLES.NEEDS_RANKING",
+            "{mode}"
+        );
+    }
 }
 
 #[test]

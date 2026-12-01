@@ -44,6 +44,7 @@ fn open(dir: &std::path::Path) -> (Arc<ScriptedFactory>, Arc<ProviderHub>, Event
                 default_mcp_servers: Vec::new(),
             },
             sink,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap(),
     );

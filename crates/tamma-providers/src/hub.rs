@@ -1921,10 +1921,16 @@ impl ProviderHub {
             return Vec::new();
         }
         chains.roles_set_up = true;
-        let added = crate::roles::inherited_rankings(chains);
-        if added.is_empty() {
+        let crate::roles::RolesSetup {
+            added,
+            unused_project_orders,
+        } = crate::roles::inherited_rankings(chains);
+        if added.is_empty() && unused_project_orders.is_empty() {
             return Vec::new();
         }
+        chains
+            .roles_setup_unused_projects
+            .clone_from(&unused_project_orders);
         let mut routing: Vec<String> = Vec::new();
         let mut work: Vec<String> = Vec::new();
         for chain in &added {
@@ -1938,7 +1944,9 @@ impl ProviderHub {
             }
             chains.chains.insert(chain.id.clone(), chain.clone());
         }
-        chains.revision += 1;
+        if !added.is_empty() {
+            chains.revision += 1;
+        }
         chains.roles_setup_notice.clone_from(&work);
         let mut events: Vec<ProviderEvent> = added
             .iter()
@@ -1951,7 +1959,7 @@ impl ProviderHub {
             .collect();
         events.push(ProviderEvent::new(
             ev::ROLES_SET_UP,
-            json!({"workRoles": work, "routingRoles": routing, "chains": added.len(), "revision": chains.revision}),
+            json!({"workRoles": work, "routingRoles": routing, "chains": added.len(), "unusedProjectOrders": unused_project_orders, "revision": chains.revision}),
         ));
         events
     }
@@ -3086,6 +3094,7 @@ impl ProviderHub {
             "needs_ranking": needs_ranking,
             // Set up from the person's existing choices on upgrade: say so until they save.
             "setup_notice": chains.roles_setup_notice,
+            "setup_unused_projects": chains.roles_setup_unused_projects,
         })
     }
 
@@ -3133,12 +3142,13 @@ impl ProviderHub {
         }
     }
 
-    /// For one workflow: fails when no account exists at all, or when a routing role its steps
-    /// use (`implementer`, `reviewer`, …) has no ranking for the project. Only those roles:
-    /// a workflow never waits on a kind of work it does not do.
+    /// For one workflow or Tamma AI run: fails when no account exists at all, or when a
+    /// routing role its steps use (`implementer`, `reviewer`, …) has no ranking for the
+    /// project (`None`: the global rankings). Only those roles: work never waits on a kind of
+    /// work it does not do.
     pub fn require_ready_for(
         &self,
-        project_id: &str,
+        project_id: Option<&str>,
         routing_roles: &[&str],
     ) -> Result<(), HubError> {
         let inner = self.lock();
@@ -3148,7 +3158,7 @@ impl ProviderHub {
         let mut missing: Vec<&'static str> = Vec::new();
         for role in routing_roles {
             let ranked = inner.state.chains.is_ranked(&RoutingRequest {
-                project: Some(project_id.to_owned()),
+                project: project_id.map(str::to_owned),
                 role: Some((*role).to_owned()),
                 ..RoutingRequest::default()
             });
@@ -3163,7 +3173,9 @@ impl ProviderHub {
         if missing.is_empty() {
             Ok(())
         } else {
-            Err(crate::roles::needs_ranking(Some(project_id), &missing))
+            // Named in the Roles page's order, Chat first.
+            missing.sort_by_key(|id| crate::roles::WORK_ROLES.iter().position(|w| w.id == *id));
+            Err(crate::roles::needs_ranking(project_id, &missing))
         }
     }
 
@@ -3246,8 +3258,10 @@ impl ProviderHub {
         })?;
         // The person has now chosen their roles: the setup notice has done its job.
         let mut inner = self.lock();
-        if !inner.state.chains.roles_setup_notice.is_empty() {
-            inner.state.chains.roles_setup_notice.clear();
+        let chains = &mut inner.state.chains;
+        if !chains.roles_setup_notice.is_empty() || !chains.roles_setup_unused_projects.is_empty() {
+            chains.roles_setup_notice.clear();
+            chains.roles_setup_unused_projects.clear();
             self.save(&inner)?;
         }
         Ok(saved)

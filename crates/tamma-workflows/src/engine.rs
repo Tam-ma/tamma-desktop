@@ -210,7 +210,14 @@ impl WorkflowDefinition {
                         roles.push(role);
                     }
                 }
-                StageDef::Cloud { .. } | StageDef::Effect { .. } => {}
+                // Tamma AI dispatches its steps back to this computer's accounts, as any of
+                // these roles.
+                StageDef::Cloud { .. } => {
+                    for r in tamma_providers::roles::TAMMA_AI_ROUTING_ROLES {
+                        add(r, &mut roles);
+                    }
+                }
+                StageDef::Effect { .. } => {}
             }
         }
         roles

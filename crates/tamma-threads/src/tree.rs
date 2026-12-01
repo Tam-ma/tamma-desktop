@@ -819,23 +819,24 @@ impl Threads {
         if p.agent_token.is_some() && p.mode.as_deref() == Some("restart") {
             return Err(ThreadsError::invalid("agents cannot restart threads"));
         }
-        if requested == "restart" {
-            return self.interrupt(&p.thread_id, Some(text), "restart", receipt);
-        }
         let running = self
             .driving
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&p.thread_id);
         // A message that would start a turn for a kind of work nobody ranked is refused now,
-        // not later from the turn (a message into a running turn starts nothing new).
-        if !running {
+        // not later from the turn. A restart always starts one; a message into a running turn
+        // starts nothing new.
+        if requested == "restart" || !running {
             let row = self.read(|c| load_thread(c, &p.thread_id))?;
             let resolved = self.resolve_for(row.repo_path.as_deref())?;
             self.cfg.providers.ready(
                 &crate::delegation::routing_role_of(&resolved, &row.role_id),
                 &row.project_id,
             )?;
+        }
+        if requested == "restart" {
+            return self.interrupt(&p.thread_id, Some(text), "restart", receipt);
         }
         let mut acknowledgement = None;
         let mut out = self.delivery_tx(receipt, |tx| {

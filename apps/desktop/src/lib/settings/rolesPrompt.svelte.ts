@@ -68,15 +68,16 @@ export class RolesPrompt {
     } catch {
       return;
     }
-    if (view.setupNotice.length === 0) return;
-    const signature = `${view.setupNotice.join(",")}`;
+    if (view.setupNotice.length === 0 && view.unusedProjectOrders.length === 0) return;
+    const signature = `${view.setupNotice.join(",")}|${view.unusedProjectOrders.join(",")}`;
     try {
       if (this.seen?.getItem(SETUP_NOTICE_KEY) === signature) return;
       this.seen?.setItem(SETUP_NOTICE_KEY, signature);
     } catch {
       // Unreadable storage: show it this time.
     }
-    this.ui.notice = { level: "info", message: i18n.t("roles.setupNotice") };
+    const message = view.setupNotice.length ? "roles.setupNotice" : "roles.unusedProjectsNotice";
+    this.ui.notice = { level: "info", message: i18n.t(message) };
   }
 
   /**

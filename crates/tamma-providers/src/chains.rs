@@ -216,6 +216,10 @@ pub struct ChainConfig {
     /// until they save their roles: the app says so once and points to the Roles page.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub roles_setup_notice: Vec<String>,
+    /// Projects whose own order without a role was left unused when roles were set up, until
+    /// the person saves their roles.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_setup_unused_projects: Vec<String>,
 }
 
 /// The switching settings people choose under "When one runs out". They apply to every chain

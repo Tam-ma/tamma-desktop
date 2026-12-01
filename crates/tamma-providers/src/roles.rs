@@ -134,17 +134,66 @@ fn closest_work_role(id: &str) -> Option<&'static str> {
     }
 }
 
+/// The routing roles a Tamma AI run's steps run as on this computer (the Brain protocol's
+/// `Role`): a `tamma-ai.*` workflow and `brain.run.start` both need every one ranked before
+/// anything reaches Tamma AI.
+pub const TAMMA_AI_ROUTING_ROLES: &[&str] = &[
+    "planner",
+    "implementer",
+    "tester",
+    "repairer",
+    "reviewer",
+    "orchestrator",
+];
+
+/// What setting up roles from someone's existing choices does.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RolesSetup {
+    /// Rankings added for routing roles that had none.
+    pub added: Vec<ProviderChain>,
+    /// Projects with their own order saved without a role. Those orders are not turned into
+    /// rankings (the Roles page shows and edits only the global ones), and they route no work.
+    pub unused_project_orders: Vec<String>,
+}
+
+/// An entry copied from `from`'s ranking to `to`'s: rules that named the source role now name
+/// the target, so the copy is allowed (or refused) for the new role as it was for the old one.
+fn entry_for(entry: &ChainEntry, from: Option<&str>, to: &str) -> ChainEntry {
+    let mut entry = entry.clone();
+    if let Some(from) = from {
+        let from = canonical_role(from);
+        for list in [&mut entry.allow_roles, &mut entry.deny_roles] {
+            let mut seen = Vec::new();
+            list.retain_mut(|r| {
+                if canonical_role(r) == from {
+                    *r = to.to_owned();
+                }
+                let fresh = !seen.contains(r);
+                seen.push(r.clone());
+                fresh
+            });
+        }
+    }
+    entry
+}
+
 /// Rankings that setting up roles adds from the choices a person already saved (v0.1.12
 /// saved an order for 11 routing roles; `repairer`, `devops`, `security` and `ux-designer`
 /// came later). For each routing role with no ranking, globally and then per project, the
 /// source is, in order:
-/// 1. a chain without a role for that scope: before roles, it routed this kind of work;
-/// 2. another routing role of the same kind of work (`repairer` takes `implementer`'s);
+/// 1. another routing role of the same kind of work saved for that scope (`security` takes
+///    `reviewer`'s, `repairer` takes `implementer`'s);
+/// 2. globally only, the chain without a role: before roles, it routed this kind of work;
 /// 3. the closest kind of work ([`closest_work_role`]).
 ///
+/// A project's own order without a role is never expanded: it would add rankings the Roles
+/// page cannot show or remove, shadowing what the person later saves there. It is reported in
+/// [`RolesSetup::unused_project_orders`] instead.
+///
+/// Copied entries keep their rules, with the source role's name replaced by the new role's.
 /// Nothing is invented: a role with no source stays unranked and work that needs it asks.
 /// Running it again adds nothing, since every role it fills is then ranked.
-pub fn inherited_rankings(cfg: &ChainConfig) -> Vec<ProviderChain> {
+pub fn inherited_rankings(cfg: &ChainConfig) -> RolesSetup {
     let mut cfg = cfg.clone();
     let mut projects: Vec<Option<String>> = vec![None];
     let mut named: Vec<String> = cfg
@@ -155,7 +204,7 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> Vec<ProviderChain> {
     named.sort();
     named.dedup();
     projects.extend(named.into_iter().map(Some));
-    let mut added = Vec::new();
+    let mut setup = RolesSetup::default();
     for project in &projects {
         let request = |role: &str| RoutingRequest {
             project: project.clone(),
@@ -179,6 +228,15 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> Vec<ProviderChain> {
             })
             .min_by(|a, b| a.id.cmp(&b.id))
             .cloned();
+        let roleless = match project {
+            None => roleless,
+            Some(p) => {
+                if roleless.is_some() {
+                    setup.unused_project_orders.push(p.clone());
+                }
+                None
+            }
+        };
         for work in WORK_ROLES {
             for routing in work.routing_roles {
                 if cfg.is_ranked(&request(routing)) {
@@ -187,9 +245,8 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> Vec<ProviderChain> {
                 let sibling = |cfg: &ChainConfig, w: &WorkRole| {
                     w.routing_roles.iter().find_map(|r| saved_here(cfg, r))
                 };
-                let source = roleless
-                    .clone()
-                    .or_else(|| sibling(&cfg, work))
+                let source = sibling(&cfg, work)
+                    .or_else(|| roleless.clone())
                     .or_else(|| {
                         closest_work_role(work.id)
                             .and_then(work_role)
@@ -206,6 +263,7 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> Vec<ProviderChain> {
                 while cfg.chains.contains_key(&id) {
                     id.push_str("-set-up");
                 }
+                let from = source.scope.role.as_deref();
                 let chain = ProviderChain {
                     id: id.clone(),
                     scope: crate::chains::ChainScope {
@@ -213,15 +271,19 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> Vec<ProviderChain> {
                         role: Some((*routing).to_owned()),
                         ..Default::default()
                     },
-                    entries: source.entries.clone(),
+                    entries: source
+                        .entries
+                        .iter()
+                        .map(|e| entry_for(e, from, routing))
+                        .collect(),
                     policy: source.policy.clone(),
                 };
                 cfg.chains.insert(id, chain.clone());
-                added.push(chain);
+                setup.added.push(chain);
             }
         }
     }
-    added
+    setup
 }
 
 /// One work role's ranking written to each of its routing roles. An existing chain keeps its
@@ -488,7 +550,7 @@ mod tests {
                 })
                 .collect(),
         );
-        let added = inherited_rankings(&cfg);
+        let added = inherited_rankings(&cfg).added;
         let mut ids: Vec<&str> = added.iter().map(|c| c.id.as_str()).collect();
         ids.sort_unstable();
         assert_eq!(
@@ -506,11 +568,17 @@ mod tests {
         for c in added {
             after.chains.insert(c.id.clone(), c);
         }
-        assert!(inherited_rankings(&after).is_empty(), "runs once");
+        assert_eq!(
+            inherited_rankings(&after),
+            RolesSetup::default(),
+            "runs once"
+        );
     }
 
-    /// A chain without a role routed every unranked kind of work before roles: setup turns it
-    /// into rankings for exactly those (globally and for its project), and nothing else.
+    /// A global chain without a role routed every unranked kind of work before roles: setup
+    /// turns it into global rankings for exactly those, and nothing else. A project's own
+    /// order without a role is left unused (the Roles page could neither show nor remove the
+    /// rankings it would become) and reported.
     #[test]
     fn a_chain_without_a_role_becomes_rankings_for_the_work_it_routed() {
         let cfg = config(vec![
@@ -518,24 +586,93 @@ mod tests {
             saved("desktop-orchestrator", None, Some("orchestrator"), "chat"),
             saved("shop-all", Some("shop"), None, "shop-acct"),
         ]);
-        let added = inherited_rankings(&cfg);
+        let setup = inherited_rankings(&cfg);
+        let added = &setup.added;
         // Chat keeps its own ranking; every other step takes the global chain's account.
         assert!(added
             .iter()
             .all(|c| c.scope.role.as_deref() != Some("orchestrator")));
-        assert_eq!(account_for(&added, "desktop-implementer"), "cli");
-        assert_eq!(account_for(&added, "desktop-security"), "cli");
-        // Every step is now ranked globally, so the project chain never outranks those.
+        assert_eq!(account_for(added, "desktop-implementer"), "cli");
+        assert_eq!(account_for(added, "desktop-security"), "cli");
         assert!(added.iter().all(|c| c.scope.project.is_none()), "{added:?}");
+        assert_eq!(added.len(), 14, "every step but Chat: {added:?}");
+        assert_eq!(setup.unused_project_orders, ["shop"]);
         // With nothing to inherit from, nothing is invented.
-        assert!(inherited_rankings(&config(vec![])).is_empty());
+        assert_eq!(inherited_rankings(&config(vec![])), RolesSetup::default());
         let only_chat = config(vec![saved(
             "desktop-orchestrator",
             None,
             Some("orchestrator"),
             "a",
         )]);
-        assert!(inherited_rankings(&only_chat).is_empty());
+        assert_eq!(inherited_rankings(&only_chat), RolesSetup::default());
+    }
+
+    /// Only a project's order without a role: no ranking is added for the project, so the
+    /// global rankings the person saves later on the Roles page decide its work.
+    #[test]
+    fn a_projects_order_without_a_role_never_becomes_rankings() {
+        let cfg = config(vec![saved("shop-all", Some("shop"), None, "shop-acct")]);
+        let setup = inherited_rankings(&cfg);
+        assert!(setup.added.is_empty(), "{:?}", setup.added);
+        assert_eq!(setup.unused_project_orders, ["shop"]);
+    }
+
+    /// A new step takes its own kind of work's order before a chain without a role: security
+    /// takes the reviewer's, not the global default's.
+    #[test]
+    fn a_new_step_takes_its_own_kinds_order_before_a_chain_without_a_role() {
+        let cfg = config(vec![
+            saved("default", None, None, "cli"),
+            saved("desktop-reviewer", None, Some("reviewer"), "spare"),
+        ]);
+        let added = inherited_rankings(&cfg).added;
+        assert_eq!(account_for(&added, "desktop-security"), "spare");
+        // A kind of work with no saved step of its own still takes the chain without a role.
+        assert_eq!(account_for(&added, "desktop-implementer"), "cli");
+        assert_eq!(account_for(&added, "desktop-ux-designer"), "cli");
+    }
+
+    /// Rules on a copied entry that named the source role name the new role, so the copy is
+    /// allowed (and refused) for the new step as it was for the old one; other rules stay.
+    #[test]
+    fn copied_entries_carry_their_rules_over_to_the_new_step() {
+        let mut reviewer = saved("desktop-reviewer", None, Some("reviewer"), "spare");
+        reviewer.entries[0].allow_roles = vec!["reviewer".into(), "reviewer-security".into()];
+        reviewer.entries[0].deny_roles = vec!["coding".into()];
+        let mut barred = reviewer.entries[0].clone();
+        barred.instance_id = "barred".into();
+        barred.allow_roles = vec![];
+        barred.deny_roles = vec!["reviewer".into()];
+        reviewer.entries.push(barred);
+        let mut cfg = config(vec![reviewer]);
+        let added = inherited_rankings(&cfg).added;
+        let security = added.iter().find(|c| c.id == "desktop-security").unwrap();
+        assert_eq!(security.entries[0].allow_roles, ["security"]);
+        assert_eq!(security.entries[0].deny_roles, ["coding"]);
+        assert_eq!(security.entries[1].deny_roles, ["security"]);
+        // Entry rules compare the role name exactly (`chains::evaluate`), so these now apply
+        // to security, whose own ranking this is.
+        for c in &added {
+            cfg.chains.insert(c.id.clone(), c.clone());
+        }
+        let req = RoutingRequest {
+            role: Some("security".into()),
+            ..RoutingRequest::default()
+        };
+        assert_eq!(
+            cfg.resolve_role_ranking(&req).map(|c| c.id.as_str()),
+            Some("desktop-security")
+        );
+        // A chain without a role keeps its rules exactly: they applied to every step already.
+        let mut roleless = saved("default", None, None, "cli");
+        roleless.entries[0].deny_roles = vec!["implementer".into()];
+        let added = inherited_rankings(&config(vec![roleless])).added;
+        let developer = added
+            .iter()
+            .find(|c| c.id == "desktop-implementer")
+            .unwrap();
+        assert_eq!(developer.entries[0].deny_roles, ["implementer"]);
     }
 
     /// A project's own steps are set up for that project from its own choices.
@@ -547,7 +684,7 @@ mod tests {
             Some("implementer"),
             "shop-acct",
         )]);
-        let added = inherited_rankings(&cfg);
+        let added = inherited_rankings(&cfg).added;
         assert_eq!(account_for(&added, "desktop-repairer@shop"), "shop-acct");
         assert_eq!(account_for(&added, "desktop-ux-designer@shop"), "shop-acct");
         assert!(added
