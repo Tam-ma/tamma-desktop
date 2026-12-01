@@ -276,6 +276,17 @@ impl TestRelay {
                                         && ack["dedupeKey"] == held.dedupe_key.as_str()
                                     {
                                         held.delivered = true;
+                                        // Like the relay's `notifyDevice`: the sender hears
+                                        // "delivered" before the other computer's receipt.
+                                        if let Some(device) = mb.devices.get(&held.device_id) {
+                                            let notice = json!({"t":"hold.receipt",
+                                                "deliveryAttempts":1,"dedupeKey":held.dedupe_key,
+                                                "commandId":held.dedupe_key,"state":"delivered",
+                                                "duplicate":false,"forwarded":true,"arrivedAt":1,
+                                                "expiresAt":2,"deliveredAt":3,"expiredAt":null,
+                                                "reason":null});
+                                            let _ = device.send(Message::text(notice.to_string()));
+                                        }
                                     }
                                 }
                             }
@@ -509,6 +520,56 @@ async fn send_and_approve(
         .await
 }
 
+/// Pairs a computer onto `client` the way pairings were made before relay delivery existed:
+/// a desktop peer with a direct route (here unreachable) and no relay device key.
+async fn pair_without_relay_key(client: &mut Client, relay_origin: &str) -> String {
+    use tamma_saqr::client::PairingClient;
+    use tamma_saqr::keys::{DeviceKeys, HostKeyBundle};
+    use tamma_saqr::qr::PairingQr;
+
+    let lan = {
+        set_remote(client, true, Some(relay_origin)).await;
+        lan_route(client).await
+    };
+    let keys = DeviceKeys::generate();
+    let start = client.call("device.pair.start", json!({})).await.unwrap();
+    let now = tamma_saqr::util::now_ms();
+    let qr = PairingQr::parse(start["uri"].as_str().unwrap(), now).unwrap();
+    let bundle: HostKeyBundle = serde_json::from_value(start["bundle"].clone()).unwrap();
+    let pairing = PairingClient::new(&keys, qr, &bundle, "Old Laptop", "macos")
+        .unwrap()
+        .with_desktop_peer(
+            "host-old-laptop-0001",
+            tamma_saqr::account_subject("usr_relay_001"),
+        );
+    let sas = pairing.sas();
+    let (m1, _init) = pairing.request(now).unwrap();
+    let (mut ws, _) = tokio_tungstenite::connect_async(lan.as_str())
+        .await
+        .unwrap();
+    ws.send(Message::binary([&[2u8][..], &m1].concat()))
+        .await
+        .unwrap();
+    let _ = ws.next().await;
+    let _ = ws.close(None).await;
+    let pending = client.call("device.pair.pending", json!({})).await.unwrap();
+    let req = pending["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["sas"] == sas.as_str())
+        .unwrap()
+        .clone();
+    client
+        .call(
+            "device.pair.approve",
+            json!({"requestId": req["requestId"], "sas": sas, "peerRoute": "ws://127.0.0.1:9/saqr"}),
+        )
+        .await
+        .unwrap();
+    keys.device_id.clone()
+}
+
 async fn inbound_ids(client: &mut Client, project: &str) -> Vec<String> {
     let msgs = client
         .call("orc.peer.messages", json!({"project_id": project}))
@@ -609,6 +670,10 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
         .unwrap();
     assert_eq!(live["peer"]["state"], "acked", "{live}");
     assert_eq!(live["peer"]["acked"], true);
+    assert!(
+        live["peer"]["acked_at"].is_string(),
+        "the acknowledgement must come from the verified sealed receipt: {live}"
+    );
     assert_eq!(inbound_ids(&mut client_b, &proj_b).await, ["relay-live-1"]);
 
     // 2. Held delivery: B is offline, the relay holds the message, the sender returns at once.
@@ -665,6 +730,25 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
         .unwrap();
     assert_eq!(status["state"], "sent", "{status}");
     assert_eq!(inbound_ids(&mut client_b, &proj_b).await.len(), 2);
+
+    // An older pairing has no relay device key: the sender is told to pair again at once,
+    // instead of the message sitting in the queue.
+    let old_device = pair_without_relay_key(&mut client_a, &relay.origin).await;
+    let started = Instant::now();
+    let err = send_and_approve(&mut client_a, "relay-old-4", &proj_a, &proj_b, &old_device)
+        .await
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(4));
+    let rpc = err.rpc().expect("typed error");
+    assert_eq!(
+        rpc.data.as_ref().and_then(|d| d["code"].as_str()),
+        Some("DEVICE.REPAIR_REQUIRED"),
+        "{rpc:?}"
+    );
+    assert!(
+        rpc.message.contains("Pair the two computers again"),
+        "{rpc:?}"
+    );
 
     // 3. A relay rejection reaches the sender at once, as a typed, plain-English error.
     relay.with(|s| s.reject_with = Some("ROUTING_MISMATCH"));

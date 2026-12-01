@@ -518,13 +518,22 @@ impl SaqrPeerTransport {
         };
         let target = match rt.peer_relay_target(&peer.device_id, owner) {
             Ok(Some(target)) => target,
-            Ok(None) => return PeerWire::Unreachable(direct_error),
-            Err(e) => return PeerWire::Unreachable(e.message),
+            // Paired before relay delivery existed: no device key to reach the relay with.
+            Ok(None) => {
+                return PeerWire::NeedsUser(tamma_saqr::codes::DEVICE_REPAIR_REQUIRED.to_owned())
+            }
+            Err(e) => return saqr_failure(&e),
         };
         let device_id = target.device_id.clone();
+        let auth_failure = std::cell::RefCell::new(None);
         let auth = |htu: &str| {
-            rt.peer_relay_auth(&device_id, htu)
-                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.message.into() })
+            rt.peer_relay_auth(&device_id, htu).map_err(
+                |e| -> Box<dyn std::error::Error + Send + Sync> {
+                    let message = e.message.clone();
+                    *auth_failure.borrow_mut() = Some(e);
+                    message.into()
+                },
+            )
         };
         let sent = self.runtime.block_on(send_peer_via_relay(
             RelayPeerSend {
@@ -542,7 +551,10 @@ impl SaqrPeerTransport {
             Ok(RelayPeerOutcome::Held) => PeerWire::Held,
             Ok(RelayPeerOutcome::AlreadyDelivered) => PeerWire::AlreadyDelivered,
             Ok(RelayPeerOutcome::Rejected(rejection)) => PeerWire::RelayRejected(rejection),
-            Err(e) => PeerWire::Unreachable(e.to_string()),
+            Err(e) => match auth_failure.into_inner() {
+                Some(saqr) => saqr_failure(&saqr),
+                None => PeerWire::Unreachable(e.to_string()),
+            },
         }
     }
 
@@ -671,6 +683,10 @@ impl SaqrPeerTransport {
                     }
                 }
             }
+            PeerWire::NeedsUser(code) => RemoteDelivery::Refused {
+                reason: needs_user_copy(&code).to_owned(),
+                code,
+            },
             PeerWire::Unreachable(err) => {
                 tracing::debug!(
                     device_id = %peer.device_id,
@@ -698,15 +714,55 @@ enum PeerWire {
     AlreadyDelivered,
     /// The relay refused the message.
     RelayRejected(super::gateway::RelayRejection),
+    /// This computer can't send until the person acts (pair again, sign in).
+    NeedsUser(String),
     /// Neither route reached the peer.
     Unreachable(String),
+}
+
+/// Saqr refusals that no retry can fix pass through as refusals; anything else is transient.
+fn saqr_failure(e: &SaqrError) -> PeerWire {
+    match e.code {
+        tamma_saqr::codes::DEVICE_REPAIR_REQUIRED
+        | tamma_saqr::codes::DEVICE_REVOKED
+        | tamma_saqr::codes::DEVICE_UNKNOWN
+        | tamma_saqr::codes::PEER_OWNER_MISMATCH
+        | tamma_saqr::codes::SIGN_IN_REQUIRED => PeerWire::NeedsUser(e.code.to_owned()),
+        _ => PeerWire::Unreachable(e.message.clone()),
+    }
+}
+
+/// Plain-English copy for a refusal the person has to fix.
+fn needs_user_copy(code: &str) -> &'static str {
+    match code {
+        tamma_saqr::codes::DEVICE_REPAIR_REQUIRED => {
+            "This computer was paired with the other computer before messages could go through the relay. Pair the two computers again, then resend the message."
+        }
+        tamma_saqr::codes::DEVICE_REVOKED | tamma_saqr::codes::DEVICE_UNKNOWN => {
+            "The other computer is no longer paired with this one. Pair the two computers again to send messages."
+        }
+        tamma_saqr::codes::PEER_OWNER_MISMATCH => {
+            "The other computer is signed in to a different account. Sign in to the same account on both computers."
+        }
+        tamma_saqr::codes::SIGN_IN_REQUIRED => {
+            "Sign in to send messages to your other computers."
+        }
+        _ => "This message can't be sent until the two computers are paired again.",
+    }
 }
 
 /// A command id that stays the same for every attempt to send one peer message, so the relay
 /// collapses retries onto the frame it already holds and the other computer runs it at most
 /// once. Shaped as a UUIDv7 so every Saqr validator accepts it.
-fn peer_command_id(kind: &str, message_id: &str) -> String {
-    let digest = tamma_saqr::util::sha256(format!("tamma-peer\0{kind}\0{message_id}").as_bytes());
+fn peer_command_id(
+    kind: &str,
+    from_project_id: &str,
+    to_project_id: &str,
+    message_id: &str,
+) -> String {
+    let digest = tamma_saqr::util::sha256(
+        format!("tamma-peer\0{kind}\0{from_project_id}\0{to_project_id}\0{message_id}").as_bytes(),
+    );
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
     bytes[6] = (bytes[6] & 0x0f) | 0x70;
@@ -747,7 +803,12 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
         });
         self.transmit_and_verify(
             &envelope.to_device_id,
-            &peer_command_id("request", &envelope.message_id),
+            &peer_command_id(
+                "request",
+                &envelope.from_project_id,
+                &envelope.to_project_id,
+                &envelope.message_id,
+            ),
             "peer.message.deliver",
             params,
             expires_at_ms,
@@ -769,7 +830,12 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
         });
         self.transmit_and_verify(
             &reply.to_device_id,
-            &peer_command_id("reply", &reply.message_id),
+            &peer_command_id(
+                "reply",
+                &reply.from_project_id,
+                &reply.to_project_id,
+                &reply.message_id,
+            ),
             "peer.message.reply",
             params,
             expires_at_ms,
@@ -1162,5 +1228,45 @@ pub(crate) async fn dispatch(
     match tokio::task::spawn_blocking(task).await {
         Ok(r) => r.map_err(rpc_error),
         Err(_) => Err(RpcError::new(ErrorCode::Internal, "saqr task failed")),
+    }
+}
+
+#[cfg(test)]
+mod peer_tests {
+    use super::*;
+
+    #[test]
+    fn peer_command_id_is_stable_per_message_and_distinct_across_projects() {
+        let a = peer_command_id("request", "proj-a", "proj-b", "m-1");
+        assert_eq!(a, peer_command_id("request", "proj-a", "proj-b", "m-1"));
+        for other in [
+            peer_command_id("request", "proj-c", "proj-b", "m-1"),
+            peer_command_id("request", "proj-a", "proj-c", "m-1"),
+            peer_command_id("reply", "proj-a", "proj-b", "m-1"),
+            peer_command_id("request", "proj-a", "proj-b", "m-2"),
+        ] {
+            assert_ne!(a, other);
+        }
+        assert!(tamma_core::CommandId::parse(&a).is_ok());
+    }
+
+    #[test]
+    fn refusals_that_need_the_person_have_plain_copy() {
+        for code in [
+            tamma_saqr::codes::DEVICE_REPAIR_REQUIRED,
+            tamma_saqr::codes::DEVICE_REVOKED,
+            tamma_saqr::codes::PEER_OWNER_MISMATCH,
+            tamma_saqr::codes::SIGN_IN_REQUIRED,
+        ] {
+            let copy = needs_user_copy(code).to_lowercase();
+            for banned in ["orchestrator", "orc ", "daemon", "tammad", "brain"] {
+                assert!(!copy.contains(banned), "{copy}");
+            }
+        }
+        let wire = saqr_failure(&SaqrError::forbidden(
+            tamma_saqr::codes::DEVICE_REVOKED,
+            "revoked",
+        ));
+        assert!(matches!(wire, PeerWire::NeedsUser(c) if c == tamma_saqr::codes::DEVICE_REVOKED));
     }
 }

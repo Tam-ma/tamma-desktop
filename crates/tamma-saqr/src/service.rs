@@ -206,7 +206,7 @@ pub struct VerifiedPeerDevice {
 
 /// Parameters for registering a remote desktop computer after this computer completes
 /// SAS-verified pairing and receives a Noise IK session grant from that computer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 pub struct OutboundDesktopPeer<'a> {
     pub device_id: &'a str,
     pub label: &'a str,
@@ -225,6 +225,27 @@ pub struct OutboundDesktopPeer<'a> {
     /// This computer's DPoP signing seed for the paired device identity; stored wrapped so the
     /// relay can authenticate this computer as that device.
     pub relay_signing_seed: Option<&'a [u8; 32]>,
+}
+
+impl std::fmt::Debug for OutboundDesktopPeer<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OutboundDesktopPeer")
+            .field("device_id", &self.device_id)
+            .field("label", &self.label)
+            .field("platform", &self.platform)
+            .field("jkt", &self.jkt)
+            .field("remote_host_id", &self.remote_host_id)
+            .field("peer_route", &self.peer_route)
+            .field("generation", &self.generation)
+            .field("envelope_epoch", &self.envelope_epoch)
+            .field("envelope_secret", &"<redacted>")
+            .field("relay_handle", &self.relay_handle)
+            .field(
+                "relay_signing_seed",
+                &self.relay_signing_seed.map(|_| "<redacted>"),
+            )
+            .finish()
+    }
 }
 
 /// What a sender needs to reach a paired desktop peer through the relay as its paired device.
@@ -661,7 +682,7 @@ impl Saqr {
         let wrapped: Option<Vec<u8>> = {
             let conn = self.db()?;
             conn.query_row(
-                "SELECT peer_relay_key FROM devices WHERE device_id = ?1 AND status = 'active' AND device_kind = 'desktop'",
+                "SELECT peer_relay_key FROM devices WHERE device_id = ?1 AND status = 'active' AND repair_required = 0 AND device_kind = 'desktop'",
                 [device_id],
                 |r| r.get(0),
             )
@@ -2196,6 +2217,12 @@ impl Saqr {
                 "the command targets a fenced device generation",
             ));
         }
+        if device.device_kind == "desktop" && !command.method.starts_with("peer.") {
+            return Err(SaqrError::forbidden(
+                codes::METHOD_FORBIDDEN,
+                "paired computers may only exchange project peer messages",
+            ));
+        }
         if command.method.starts_with("peer.") {
             check_desktop_peer(&device)?;
             let owner = self.owner_subject();
@@ -2332,6 +2359,12 @@ impl Saqr {
             check_admission(&device)?;
             if parsed.purpose == Purpose::DesktopPeer {
                 check_desktop_peer(&device)?;
+            } else if device.device_kind != "phone" {
+                // A paired computer may not pose as a phone to reach non-peer methods.
+                return Err(SaqrError::forbidden(
+                    codes::ENVELOPE_PURPOSE,
+                    "only phones may send phone-to-host envelopes",
+                ));
             }
             let secret = self.envelope_secret(&conn, &device_id, u64::from(parsed.epoch), now)?;
             (device, secret)
@@ -2445,7 +2478,7 @@ impl Saqr {
             [device_id],
         )?;
         tx.execute(
-            "UPDATE devices SET peer_relay_key = NULL WHERE device_id = ?1",
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL WHERE device_id = ?1",
             [device_id],
         )?;
         tx.execute(
@@ -2610,6 +2643,12 @@ impl Saqr {
         let mut restored = 0usize;
         let mut repair = 0usize;
         tx.execute("DELETE FROM envelope_keys", [])?;
+        // Relay device keys were wrapped with the old root and paired against the old keys;
+        // every peer must be paired again to use the relay.
+        tx.execute(
+            "UPDATE devices SET peer_relay_key = NULL, peer_relay_handle = NULL",
+            [],
+        )?;
         let in_registry = |d: &DeviceRow| {
             registry.as_ref().and_then(|r| {
                 r.devices.iter().find(|x| {

@@ -54,6 +54,11 @@ impl RelayRejection {
                 | "HOST_KEY_MISMATCH"
                 | "HOST_MISMATCH"
                 | "HOLD_EXPIRED"
+                | "DELIVERY_UNCONFIRMED"
+                | "BAD_REQUEST"
+                | "NOT_FOUND"
+                | "METHOD_NOT_ALLOWED"
+                | "UPGRADE_REQUIRED"
         )
     }
 
@@ -78,6 +83,12 @@ impl RelayRejection {
             }
             "HOLD_EXPIRED" => {
                 "The other computer stayed offline too long, so the relay dropped this message. Resend it."
+            }
+            "DELIVERY_UNCONFIRMED" => {
+                "The relay passed this message to the other computer, but never heard back. It may have arrived, so check the other computer before resending it."
+            }
+            "BAD_REQUEST" | "NOT_FOUND" | "METHOD_NOT_ALLOWED" | "UPGRADE_REQUIRED" => {
+                "The relay address in remote access settings doesn't look like a Tamma relay. Check the relay address, then resend the message."
             }
             "QUEUE_FULL" => {
                 "The relay is already holding too many messages for the other computer. Tamma will try again later."
@@ -178,8 +189,20 @@ pub(crate) async fn send_peer_via_relay(
     };
 
     let header = peer_frame_header(msg.handle, msg.device_id, msg.command_id);
-    let wire = encode_envelope(&header, msg.sealed_frame).map_err(|e| e.message)?;
+    let wire = match encode_envelope(&header, msg.sealed_frame) {
+        Ok(wire) => wire,
+        Err(e) if e.code == tamma_saqr::codes::FRAME_TOO_LARGE => {
+            let _ = ws.close(None).await;
+            return Ok(RelayPeerOutcome::Rejected(RelayRejection::new(
+                "FRAME_TOO_LARGE",
+            )));
+        }
+        Err(e) => return Err(e.message.into()),
+    };
     let mut sent = false;
+    // Set when the outcome came from an expired or refused hold receipt: the relay keeps
+    // re-sending those receipts until the device acknowledges them.
+    let mut ack_receipt = false;
     let outcome = loop {
         let next = timeout_at(deadline, ws.next())
             .await
@@ -199,17 +222,29 @@ pub(crate) async fn send_peer_via_relay(
                         break RelayPeerOutcome::Rejected(RelayRejection::new(code));
                     }
                     Some("hold.receipt") if refers_to(&control, msg.command_id) => {
+                        let duplicate = control["duplicate"] == true;
                         match control["state"].as_str() {
                             // Forwarded to the online computer: its sealed receipt follows.
                             Some("held") if control["forwarded"] == true => {}
                             Some("held") => break RelayPeerOutcome::Held,
-                            Some("delivered") => break RelayPeerOutcome::AlreadyDelivered,
+                            // A retry of a message the relay already handed over.
+                            Some("delivered") if duplicate => {
+                                break RelayPeerOutcome::AlreadyDelivered
+                            }
+                            // The other computer just acknowledged it to the relay; its sealed
+                            // receipt is on the way, so keep waiting to verify it.
+                            Some("delivered") => {}
                             Some("expired") => {
-                                break RelayPeerOutcome::Rejected(RelayRejection::new(
-                                    "HOLD_EXPIRED",
-                                ))
+                                ack_receipt = true;
+                                let code = if control["reason"] == "DELIVERY_UNCONFIRMED" {
+                                    "DELIVERY_UNCONFIRMED"
+                                } else {
+                                    "HOLD_EXPIRED"
+                                };
+                                break RelayPeerOutcome::Rejected(RelayRejection::new(code));
                             }
                             _ => {
+                                ack_receipt = true;
                                 let code = control["reason"].as_str().unwrap_or("QUEUE_FULL");
                                 break RelayPeerOutcome::Rejected(RelayRejection::new(code));
                             }
@@ -227,18 +262,24 @@ pub(crate) async fn send_peer_via_relay(
                     }
                 }
             }
-            Some(Ok(Message::Close(_))) | None => {
-                return Err("the relay closed the connection before answering".into())
+            Some(Ok(Message::Close(frame))) => {
+                return match frame.map(|f| u16::from(f.code)) {
+                    Some(4003) => Ok(RelayPeerOutcome::Rejected(RelayRejection::new(
+                        "HOST_REVOKED",
+                    ))),
+                    Some(4008) => Ok(RelayPeerOutcome::Rejected(RelayRejection::new(
+                        "ALLOWLIST_STALE",
+                    ))),
+                    _ => Err("the relay closed the connection before answering".into()),
+                };
             }
+            None => return Err("the relay closed the connection before answering".into()),
             Some(Ok(_)) => {}
             Some(Err(e)) => return Err(e.into()),
         }
     };
-    if matches!(
-        outcome,
-        RelayPeerOutcome::Receipt(_) | RelayPeerOutcome::AlreadyDelivered
-    ) {
-        // Lets the relay forget the receipt; best effort.
+    if ack_receipt {
+        // The relay re-sends expired and refused receipts until they are acknowledged.
         let ack = serde_json::json!({"t": "receipt.ack", "dedupeKeys": [msg.command_id]});
         let _ = ws.send(Message::text(ack.to_string())).await;
     }
@@ -283,12 +324,19 @@ mod tests {
         RefuseUpgrade(&'static str),
         /// Forwards but the other computer never answers.
         Silent,
+        /// The held frame expired; `reason` is the relay's expiry reason.
+        Expired(Option<&'static str>),
+        /// The relay closes the socket with this close code.
+        CloseWith(u16),
     }
+
+    /// What the fake relay saw: the routing header and the client's text controls.
+    type Seen = Option<(FrameHeader, Vec<String>)>;
 
     /// A one-connection stand-in for the relay's device-facing mailbox. It enforces the
     /// relay contract (`host-do.ts`): the frame must be addressed to this mailbox and come
     /// from the connected device id; only device frames may be holdable.
-    async fn fake_relay(mode: Relay) -> (String, tokio::task::JoinHandle<Option<FrameHeader>>) {
+    async fn fake_relay(mode: Relay) -> (String, tokio::task::JoinHandle<Seen>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
         let task = tokio::spawn(async move {
@@ -329,13 +377,19 @@ mod tests {
             };
             let env = decode_envelope(&frame).unwrap();
             let header = env.header.clone();
-            let receipt = |state: &str, forwarded: bool, duplicate: bool| {
+            let receipt_with = |state: &str,
+                                forwarded: bool,
+                                duplicate: bool,
+                                reason: Option<&str>| {
                 Message::text(
                     serde_json::json!({"t":"hold.receipt","dedupeKey":COMMAND,"commandId":COMMAND,
                         "state":state,"forwarded":forwarded,"duplicate":duplicate,"deliveryAttempts":0,
-                        "arrivedAt":1,"expiresAt":2,"deliveredAt":null,"expiredAt":null,"reason":null})
+                        "arrivedAt":1,"expiresAt":2,"deliveredAt":null,"expiredAt":null,"reason":reason})
                     .to_string(),
                 )
+            };
+            let receipt = |state: &str, forwarded: bool, duplicate: bool| {
+                receipt_with(state, forwarded, duplicate, None)
             };
             let reject = |code: &str| {
                 Message::text(
@@ -353,6 +407,9 @@ mod tests {
                 match mode {
                     Relay::Live => {
                         ws.send(receipt("held", true, false)).await.unwrap();
+                        // The other computer acks before it answers; on that ack the relay
+                        // tells the device (`notifyDevice`): delivered, not a duplicate.
+                        ws.send(receipt("delivered", true, false)).await.unwrap();
                         let mut back = header.clone();
                         back.frame_type = FrameType::Response;
                         back.holdable = false;
@@ -364,16 +421,30 @@ mod tests {
                     Relay::Duplicate => ws.send(receipt("delivered", false, true)).await.unwrap(),
                     Relay::Reject(code) => ws.send(reject(code)).await.unwrap(),
                     Relay::Silent => ws.send(receipt("held", true, false)).await.unwrap(),
+                    Relay::Expired(reason) => ws
+                        .send(receipt_with("expired", false, false, reason))
+                        .await
+                        .unwrap(),
+                    Relay::CloseWith(code) => {
+                        let frame = tungstenite::protocol::CloseFrame {
+                            code: code.into(),
+                            reason: "closed".into(),
+                        };
+                        let _ = ws.close(Some(frame)).await;
+                    }
                     Relay::RefuseUpgrade(_) => unreachable!(),
                 }
             }
-            // Keep the socket open until the client closes it.
+            // Keep the socket open until the client closes it, noting its text controls.
+            let mut texts = Vec::new();
             while let Some(Ok(m)) = ws.next().await {
-                if m.is_close() {
-                    break;
+                match m {
+                    Message::Text(t) => texts.push(t.to_string()),
+                    Message::Close(_) => break,
+                    _ => {}
                 }
             }
-            Some(header)
+            Some((header, texts))
         });
         (base, task)
     }
@@ -418,8 +489,73 @@ mod tests {
             outcome,
             RelayPeerOutcome::Receipt(b"sealed-receipt".to_vec())
         );
-        let header = relay.await.unwrap().expect("relay saw the frame");
+        let (header, texts) = relay.await.unwrap().expect("relay saw the frame");
         assert_eq!(header, peer_frame_header(HANDLE, DEVICE, COMMAND));
+        assert!(
+            !texts.iter().any(|t| t.contains("receipt.ack")),
+            "a delivered receipt needs no acknowledgement: {texts:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn expired_hold_reports_unconfirmed_delivery_and_acknowledges_the_receipt() {
+        let (base, relay) = fake_relay(Relay::Expired(Some("DELIVERY_UNCONFIRMED"))).await;
+        let outcome = send(&base, Duration::from_secs(10)).await.unwrap();
+        let RelayPeerOutcome::Rejected(rejection) = outcome else {
+            panic!("expected a rejection, got {outcome:?}");
+        };
+        assert_eq!(rejection.code, "DELIVERY_UNCONFIRMED");
+        assert!(rejection.is_permanent());
+        assert!(rejection.message().contains("may have arrived"));
+        let (_, texts) = relay.await.unwrap().unwrap();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("receipt.ack") && t.contains(COMMAND)),
+            "{texts:?}"
+        );
+
+        let (base, _relay) = fake_relay(Relay::Expired(None)).await;
+        assert_eq!(
+            send(&base, Duration::from_secs(10)).await.unwrap(),
+            RelayPeerOutcome::Rejected(RelayRejection::new("HOLD_EXPIRED"))
+        );
+    }
+
+    #[tokio::test]
+    async fn relay_close_codes_become_rejections() {
+        for (code, expected) in [(4003, "HOST_REVOKED"), (4008, "ALLOWLIST_STALE")] {
+            let (base, _relay) = fake_relay(Relay::CloseWith(code)).await;
+            let started = std::time::Instant::now();
+            assert_eq!(
+                send(&base, Duration::from_secs(30)).await.unwrap(),
+                RelayPeerOutcome::Rejected(RelayRejection::new(expected))
+            );
+            assert!(started.elapsed() < Duration::from_secs(5));
+        }
+    }
+
+    #[tokio::test]
+    async fn too_large_message_is_rejected_without_sending() {
+        let (base, _relay) = fake_relay(Relay::Silent).await;
+        let huge = vec![0u8; tamma_saqr::envelope::MAX_FRAME_BYTES];
+        let outcome = send_peer_via_relay(
+            RelayPeerSend {
+                base: &base,
+                handle: HANDLE,
+                device_id: DEVICE,
+                command_id: COMMAND,
+                sealed_frame: &huge,
+            },
+            |_| Ok("test-proof".to_owned()),
+            Duration::from_secs(30),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            outcome,
+            RelayPeerOutcome::Rejected(RelayRejection::new("FRAME_TOO_LARGE"))
+        );
     }
 
     #[tokio::test]
@@ -500,6 +636,11 @@ mod tests {
             "RATE_LIMITED",
             "ALLOWLIST_STALE",
             "DPOP_INVALID",
+            "DELIVERY_UNCONFIRMED",
+            "BAD_REQUEST",
+            "NOT_FOUND",
+            "METHOD_NOT_ALLOWED",
+            "UPGRADE_REQUIRED",
             "SOMETHING_NEW",
         ] {
             assert_copy_is_plain(RelayRejection::new(code).message());
