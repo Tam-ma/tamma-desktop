@@ -534,6 +534,8 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.signIn.body": "سجّل الدخول عبر GitHub أو Google أو رابط بريد إلكتروني في متصفحك. يُحفظ تسجيل دخولك بأمان على هذا الحاسوب ولا يمر أبدًا عبر هذه النافذة.",
   "tammaAi.signIn.pending": "أكمل تسجيل الدخول في متصفحك",
   "tammaAi.signIn.open": "افتح صفحة تسجيل الدخول",
+  "external.failed": "تعذّر فتح هذا الرابط في المتصفح.",
+  "tammaAi.signIn.fallback": "لم تفتح الصفحة؟ انتقل إلى {page} وأدخل هذا الرمز.",
   "tammaAi.signIn.code": "أكّد هذا الرمز في صفحة تسجيل الدخول:",
   "tammaAi.signIn.waiting": "بانتظار الموافقة…",
   "tammaAi.signIn.cancel": "إلغاء تسجيل الدخول",

@@ -1,10 +1,10 @@
 <!--
   Collapsible Right Pane (⌘⇧B): Lawh Decisions · Browser · Simulator · Diff/PR.
   Auto-open (persisted) slides it in on new attention; every tab offers
-  "Open Externally ↗" through the native broker (validated host-side: https
-  anywhere, plain http only on loopback).
+  "Open Externally ↗" through the native broker (validated host-side against the browser allowlist).
 -->
 <script lang="ts">
+  import { openExternal } from "../../shell/open-external";
   import { Tabs } from "bits-ui";
   import type { DiffFile, DiffLine, ExternalTarget } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
@@ -148,7 +148,8 @@
     if (!target) return;
     externalError = null;
     try {
-      await daemon.request("open_externally", { target });
+      if (target.kind === "url") await openExternal(target.url);
+      else await daemon.request("open_externally", { target });
     } catch (e) {
       externalError = e instanceof Error ? e.message : String(e);
     }

@@ -11,6 +11,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
+  import { openExternal } from "./lib/shell/open-external";
   import { wireEffects } from "./lib/app-effects";
   import CenterCanvas from "./lib/components/canvas/CenterCanvas.svelte";
   import LeftNav from "./lib/components/nav/LeftNav.svelte";
@@ -78,6 +79,17 @@
 
   import { requestQuit } from "./lib/shell/quit";
 
+  function onLinkClick(event: MouseEvent): void {
+    if (event.defaultPrevented || !(event.target instanceof Element)) return;
+    const anchor = event.target.closest("a[href]");
+    if (!(anchor instanceof HTMLAnchorElement)) return;
+    if (anchor.target !== "_blank" && anchor.origin === location.origin) return;
+    event.preventDefault();
+    void openExternal(anchor.href).catch(() => {
+      ui.notice = { level: "error", message: i18n.t("external.failed") };
+    });
+  }
+
   function onKeydown(e: KeyboardEvent): void {
     if (e.defaultPrevented) return;
     if ((isMac ? e.metaKey : e.ctrlKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "q") {
@@ -92,7 +104,7 @@
   }
 </script>
 
-<svelte:window bind:innerWidth bind:innerHeight onkeydown={onKeydown} />
+<svelte:window onclick={onLinkClick} bind:innerWidth bind:innerHeight onkeydown={onKeydown} />
 
 <div class="flex h-full flex-col" data-testid="app-shell" data-zen={ui.zen} data-platform={windowChrome.platform}>
   <div class="min-h-0 flex-1">

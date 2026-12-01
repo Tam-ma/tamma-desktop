@@ -5,6 +5,7 @@
   single thread and the canvas jumps there.
 -->
 <script lang="ts">
+  import { openExternal } from "../../shell/open-external";
   import type { TaskItem, TaskPriority, TaskStatus } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -69,7 +70,7 @@
   async function openIssue(t: TaskItem): Promise<void> {
     if (!t.url) return;
     try {
-      await daemon.request("open_externally", { target: { kind: "url", url: t.url } });
+      await openExternal(t.url);
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
     }

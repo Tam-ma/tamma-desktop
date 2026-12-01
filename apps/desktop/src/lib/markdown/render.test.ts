@@ -125,8 +125,8 @@ describe("MarkdownText and OrcRow chat replies", () => {
 
     await userEvent.click(screen.getByRole("button", { name: "Open in browser" }));
     await waitFor(() =>
-      expect(req).toHaveBeenCalledWith("open_externally", {
-        target: { kind: "url", url: "https://tamma.dev/guide" },
+      expect(req).toHaveBeenCalledWith("open_external", {
+        url: "https://tamma.dev/guide",
       }),
     );
   });

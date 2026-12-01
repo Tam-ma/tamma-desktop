@@ -278,7 +278,7 @@ describe("Global views & interactive panes", () => {
     expect(within(pane).getByTestId("pr-card")).toHaveTextContent("PR #2");
     expect(within(pane).getByTestId("diff-viewer")).toBeInTheDocument();
     await userEvent.click(within(pane).getByRole("button", { name: /Open Externally ↗/ }));
-    expect(spy).toHaveBeenCalledWith("open_externally", { target: { kind: "url", url: expect.stringMatching(/^https:\/\/github\.com\//) } });
+    expect(spy).toHaveBeenCalledWith("open_external", { url: expect.stringMatching(/^https:\/\/github\.com\//) });
     // Demo sessions report the honest native-only error instead of pretending.
     expect(await within(pane).findByRole("alert")).toHaveTextContent(/native TammaDesktop shell/);
 

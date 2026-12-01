@@ -1,6 +1,7 @@
 //! `Open Externally ↗` broker (D5-5 AC5). The webview never gets a shell or
 //! opener plugin; it asks for a typed target and the host validates it.
 
+use crate::daemon_link::DaemonLink;
 use serde::Deserialize;
 use url::Url;
 
@@ -22,6 +23,7 @@ pub enum ExternalError {
     SchemeNotAllowed,
     EmbeddedCredentials,
     PlainHttpNotLoopback,
+    OriginNotAllowed,
     Unsupported,
     LaunchFailed,
 }
@@ -34,6 +36,7 @@ impl ExternalError {
             ExternalError::SchemeNotAllowed => "EXTERNAL.SCHEME_NOT_ALLOWED",
             ExternalError::EmbeddedCredentials => "EXTERNAL.EMBEDDED_CREDENTIALS",
             ExternalError::PlainHttpNotLoopback => "EXTERNAL.PLAIN_HTTP_NOT_LOOPBACK",
+            ExternalError::OriginNotAllowed => "EXTERNAL.ORIGIN_NOT_ALLOWED",
             ExternalError::Unsupported => "EXTERNAL.UNSUPPORTED_ON_PLATFORM",
             ExternalError::LaunchFailed => "EXTERNAL.LAUNCH_FAILED",
         }
@@ -48,18 +51,15 @@ impl ExternalError {
             ExternalError::PlainHttpNotLoopback => {
                 "plain http is only allowed for localhost previews"
             }
+            ExternalError::OriginNotAllowed => "this browser destination is not allowed",
             ExternalError::Unsupported => "this target is not available on this platform",
             ExternalError::LaunchFailed => "the system could not open the target",
         }
     }
 }
 
-fn is_loopback(host: &str) -> bool {
-    matches!(host, "localhost" | "127.0.0.1" | "[::1]" | "::1")
-}
-
-/// Accept `https://…` anywhere, `http://` only on loopback (dev-server previews).
-pub fn validate_url(raw: &str) -> Result<Url, ExternalError> {
+/// The configured portal uses the same TAMMA_AUTH_URL override as the device flow.
+fn validate_url(raw: &str, auth_origin: Option<&str>) -> Result<Url, ExternalError> {
     if raw.len() > MAX_EXTERNAL_URL_LEN {
         return Err(ExternalError::TooLong);
     }
@@ -72,8 +72,21 @@ pub fn validate_url(raw: &str) -> Result<Url, ExternalError> {
         return Err(ExternalError::SchemeNotAllowed);
     }
     let host = url.host_str().ok_or(ExternalError::Malformed)?;
-    if scheme == "http" && !is_loopback(host) {
-        return Err(ExternalError::PlainHttpNotLoopback);
+    if scheme == "http" {
+        return if matches!(host, "127.0.0.1" | "localhost") {
+            Ok(url)
+        } else {
+            Err(ExternalError::PlainHttpNotLoopback)
+        };
+    }
+    let configured = auth_origin.and_then(|raw| Url::parse(raw.trim()).ok());
+    let allowed = url.port().is_none()
+        && matches!(
+            host,
+            "desktop.tamma.dev" | "tamma.dev" | "github.com" | "claude.ai" | "opencode.ai"
+        );
+    if !allowed && !configured.is_some_and(|origin| origin.origin() == url.origin()) {
+        return Err(ExternalError::OriginNotAllowed);
     }
     Ok(url)
 }
@@ -87,39 +100,33 @@ pub fn launcher_arg(url: &Url) -> String {
 }
 
 /// Launch the validated target with direct argv (no shell interpolation).
-pub fn open(target: &ExternalTarget) -> Result<(), ExternalError> {
-    use std::process::Command;
-    let mut cmd = match target {
+pub async fn open(target: &ExternalTarget, link: &DaemonLink) -> Result<(), ExternalError> {
+    match target {
         ExternalTarget::Url { url } => {
-            let arg = launcher_arg(&validate_url(url)?);
-            if cfg!(target_os = "macos") {
-                let mut c = Command::new("open");
-                c.arg(arg);
-                c
-            } else if cfg!(windows) {
-                // ShellExecute via url.dll hands the URL to the default
-                // browser. Never explorer.exe, which parses comma switches.
-                let mut c = Command::new("rundll32.exe");
-                c.args(["url.dll,FileProtocolHandler", arg.as_str()]);
-                c
-            } else {
-                let mut c = Command::new("xdg-open");
-                c.arg(arg);
-                c
-            }
+            let validated = match validate_url(url, None) {
+                Err(ExternalError::OriginNotAllowed) => {
+                    // A separately launched daemon may have a different TAMMA_AUTH_URL
+                    // from the desktop process. Ask the same service that starts sign-in.
+                    let client = link.client().await.ok_or(ExternalError::OriginNotAllowed)?;
+                    let status = client
+                        .call("brain.status", serde_json::json!({}))
+                        .await
+                        .map_err(|_| ExternalError::OriginNotAllowed)?;
+                    validate_url(url, status["auth_url"].as_str())?
+                }
+                result => result?,
+            };
+            open::that_detached(launcher_arg(&validated)).map_err(|_| ExternalError::LaunchFailed)
         }
-        ExternalTarget::Simulator => {
-            if !cfg!(target_os = "macos") {
-                return Err(ExternalError::Unsupported);
-            }
-            let mut c = Command::new("open");
-            c.args(["-a", "Simulator"]);
-            c
+        ExternalTarget::Simulator if cfg!(target_os = "macos") => {
+            std::process::Command::new("open")
+                .args(["-a", "Simulator"])
+                .spawn()
+                .map(|_| ())
+                .map_err(|_| ExternalError::LaunchFailed)
         }
-    };
-    cmd.spawn()
-        .map(|_| ())
-        .map_err(|_| ExternalError::LaunchFailed)
+        ExternalTarget::Simulator => Err(ExternalError::Unsupported),
+    }
 }
 
 #[cfg(test)]
@@ -127,53 +134,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allows_https_and_loopback_http() {
-        assert!(validate_url("https://github.com/Tam-ma/tamma-desktop/pull/2").is_ok());
-        assert!(validate_url("http://localhost:5173/").is_ok());
-        assert!(validate_url("http://127.0.0.1:3000/app").is_ok());
-    }
-
-    #[test]
-    fn rejects_dangerous_targets() {
+    fn allows_only_known_hosts_loopback_and_the_configured_origin() {
+        let configured = Some("https://portal.example:8443");
+        for url in [
+            "https://desktop.tamma.dev/device?user_code=AB-CD",
+            "https://tamma.dev",
+            "https://github.com/login/device",
+            "https://claude.ai",
+            "https://opencode.ai",
+            "http://127.0.0.1:3000/app",
+            "http://localhost:5173",
+            "https://portal.example:8443/device",
+        ] {
+            assert!(validate_url(url, configured).is_ok(), "{url}");
+        }
+        for url in [
+            "http://github.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/plain,test",
+            "tamma://device",
+            "https://evil.com",
+            "https://desktop.tamma.dev.evil.com",
+            "https://user@desktop.tamma.dev",
+            "https://github.com@evil.com",
+            "https://user:pw@github.com",
+            "https://gіthub.com",
+            "https://github.com:8443",
+            "https://portal.example",
+            "http://portal.example:8443",
+            "http://localhost.evil.com",
+            "http://[::1]",
+            "http://127.0.0.2",
+            "invalid",
+        ] {
+            assert!(validate_url(url, configured).is_err(), "{url}");
+        }
         assert_eq!(
-            validate_url("http://example.com"),
-            Err(ExternalError::PlainHttpNotLoopback)
-        );
-        assert_eq!(
-            validate_url("file:///etc/passwd"),
-            Err(ExternalError::SchemeNotAllowed)
-        );
-        assert_eq!(
-            validate_url("javascript:alert(1)"),
-            Err(ExternalError::SchemeNotAllowed)
-        );
-        assert_eq!(
-            validate_url("https://user:pw@example.com"),
-            Err(ExternalError::EmbeddedCredentials)
-        );
-        assert_eq!(
-            validate_url("smb://host/share"),
-            Err(ExternalError::SchemeNotAllowed)
-        );
-        assert_eq!(
-            validate_url(&format!(
-                "https://x.dev/{}",
-                "a".repeat(MAX_EXTERNAL_URL_LEN)
-            )),
+            validate_url(&"a".repeat(MAX_EXTERNAL_URL_LEN + 1), None),
             Err(ExternalError::TooLong)
         );
     }
 
     #[test]
     fn launcher_arg_neutralizes_comma_switches() {
-        let url = validate_url("https://x.dev/a,/root,C:%5CWindows?q=1,2").unwrap();
+        let url = validate_url("https://github.com/a,/root,C:%5CWindows?q=1,2", None).unwrap();
         let arg = launcher_arg(&url);
         assert!(!arg.contains(','), "{arg}");
-        assert_eq!(arg, "https://x.dev/a%2C/root%2CC:%5CWindows?q=1%2C2");
+        assert_eq!(arg, "https://github.com/a%2C/root%2CC:%5CWindows?q=1%2C2");
         // Serialization always starts with the scheme, so it can never be
         // mistaken for a launcher flag such as `-a` or `/select`.
         assert!(arg.starts_with("https://"));
-        let quoted = validate_url("https://x.dev/\"a b\"").unwrap();
+        let quoted = validate_url("https://github.com/\"a b\"", None).unwrap();
         assert!(!launcher_arg(&quoted).contains(['"', ' ']));
     }
 

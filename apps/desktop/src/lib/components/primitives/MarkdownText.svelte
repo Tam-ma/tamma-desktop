@@ -4,10 +4,10 @@
   intercepts every link click behind an explicit external-browser confirmation.
 -->
 <script lang="ts">
+  import { openExternal } from "../../shell/open-external";
   import { AlertDialog } from "bits-ui";
   import { i18n } from "../../i18n/i18n.svelte";
   import { renderMarkdown, safeExternalHref } from "../../markdown/render";
-  import { daemon } from "../../stores/daemon.svelte";
   import Icon from "./Icon.svelte";
 
   let {
@@ -46,7 +46,7 @@
     if (!href) return;
     linkError = null;
     try {
-      await daemon.request("open_externally", { target: { kind: "url", url: href } });
+      await openExternal(href);
       pendingLink = null;
     } catch (e) {
       linkError = e instanceof Error ? e.message : String(e);

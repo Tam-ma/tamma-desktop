@@ -1,5 +1,7 @@
 import { beforeEach, expect, it, vi } from "vitest";
 import { invoke } from "@tauri-apps/api/core";
+import { openExternal } from "../shell/open-external";
+vi.mock("../shell/open-external", () => ({ openExternal: vi.fn() }));
 import { Updates } from "./updates.svelte";
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: vi.fn(), Channel: class {} }));
@@ -49,6 +51,6 @@ it("opens the release page for Debian installations", async () => {
   call.mockResolvedValueOnce({ ...release, manual: true });
   await store.check();
   await store.download();
-  expect(call).toHaveBeenLastCalledWith("open_externally", expect.anything());
+  expect(openExternal).toHaveBeenCalledWith("https://github.com/Tam-ma/tamma-desktop/releases/latest");
   expect(store.phase).toBe("available");
 });

@@ -24,6 +24,7 @@
     "allow-daemon-status",
     "allow-validate-deep-link",
     "allow-quit-ui",
+    "allow-open-external",
     "allow-open-externally",
     "allow-set-close-behavior",
     "allow-daemon-attach",
