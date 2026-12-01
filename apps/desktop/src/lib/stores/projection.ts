@@ -89,6 +89,7 @@ export const PROJECTED_TYPES = [
   "THREAD.AGENT_WAIT.STARTED",
   "THREAD.AGENT_WAIT.FINISHED",
   "POLICY.AUTONOMY.CHANGED",
+  "PROVIDER.ACCOUNT.LOGIN_COMPLETED",
   "PROVIDER.QUOTA.UPDATED",
   "PROVIDER.QUOTA.EXHAUSTED",
   "PROVIDER.FAILOVER.SWITCHED",
@@ -1299,6 +1300,11 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
     projectStoredEvent(state, ev, effects);
+    if (!reset && ev.type === "PROVIDER.ACCOUNT.LOGIN_COMPLETED" && ev.payload && typeof ev.payload === "object") {
+      const id = str(ev.payload as Payload, "accountId");
+      if (id && (ev.payload as Payload)["verified"] === true) effects.push({type: "limits.check", id});
+    }
+    if (!reset && ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED") effects.push({type: "limits.read"});
   }
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }

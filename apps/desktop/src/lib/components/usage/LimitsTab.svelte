@@ -13,6 +13,7 @@
   import AccountDrawer from "./AccountDrawer.svelte";
   import ContextBar from "./ContextBar.svelte";
   import FailoverChain from "./FailoverChain.svelte";
+  import AccountLimits from "./AccountLimits.svelte";
   import PoolCard from "./PoolCard.svelte";
 
   let { now }: { now: number } = $props();
@@ -32,6 +33,12 @@
     <div class="grid gap-3 lg:grid-cols-2" data-testid="pool-grid">
       {#each usage.pools as pool (pool.provider)}
         <PoolCard {pool} {now} onAccount={(id) => (openAccount = id)} />
+      {/each}
+      {#each usage.accounts as a (a.id)}
+        <section class="rounded-xl border border-line bg-surface-2 p-3.5">
+          <h3 class="mb-2 text-sm font-medium">{a.label}</h3>
+          <AccountLimits id={a.id} />
+        </section>
       {/each}
     </div>
   {/if}

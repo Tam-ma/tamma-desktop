@@ -68,6 +68,8 @@ export const MAX_DECISION_EVALUATIONS = 100;
 export type RightTab = "lawh" | "browser" | "simulator" | "diff";
 
 export type Effect =
+  | { type: "limits.read" }
+  | { type: "limits.check"; id: string }
   | { type: "attention"; tab: RightTab }
   | { type: "quit_prompt"; count: number }
   | { type: "thread"; id: string }

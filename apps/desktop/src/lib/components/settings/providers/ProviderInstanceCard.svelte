@@ -8,6 +8,7 @@
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { t } from "../../../i18n/i18n.svelte";
+  import AccountLimits from "../../usage/AccountLimits.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
@@ -301,6 +302,10 @@
           </button>
         {/if}
       </div>
+    </div>
+
+    <div class="px-4 pb-3">
+      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
     </div>
 
     {#if sectionError}
