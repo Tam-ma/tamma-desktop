@@ -751,6 +751,11 @@ impl Workflows {
             if inserted == 0 {
                 return Ok(None);
             }
+            // Issues a start-work watcher found are queued with the cursor that records them:
+            // a restart cannot lose part of the batch.
+            if start_work {
+                crate::intake::enqueue_in(tx, &w.project_id, repo.as_deref(), &e.keys, &now)?;
+            }
             let orc_id = ensure_orc(tx, &w.project_id, &now)?;
             let message_id = record_message(
                 tx,

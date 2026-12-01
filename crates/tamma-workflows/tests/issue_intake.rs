@@ -619,7 +619,7 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
     assert_eq!(workflows(&f), 0);
     assert!(chat(&f)
         .iter()
-        .any(|t| t.contains("acme/app#31") && t.contains("needs your OK")));
+        .any(|t| t.contains("found #31") && t.contains("needs your OK")));
 }
 
 #[test]
@@ -1326,4 +1326,311 @@ fn start_work_triggers_start_a_few_runs_at_a_time_and_queue_the_rest() {
     let tick = f.wf.intake_tick().unwrap();
     assert_eq!(tick["started"], json!([]), "{tick}");
     assert_eq!(queued(), 1);
+}
+
+/// Each project's watcher sees its own search results; reads can be slowed down so that
+/// concurrent starts overlap.
+#[derive(Debug)]
+struct ProjectSearches {
+    inner: Arc<RecordingIssues>,
+    results: Mutex<std::collections::HashMap<String, Vec<Vec<AlertItem>>>>,
+    read_delay: std::time::Duration,
+}
+
+impl ProjectSearches {
+    fn new(inner: Arc<RecordingIssues>, read_delay_ms: u64) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            results: Mutex::new(std::collections::HashMap::new()),
+            read_delay: std::time::Duration::from_millis(read_delay_ms),
+        })
+    }
+    fn push(&self, project: &str, keys: &[u32]) {
+        let items = keys
+            .iter()
+            .map(|n| AlertItem {
+                key: format!("#{n}"),
+                updated_at: "t1".into(),
+                labels: vec!["tamma".into()],
+            })
+            .collect();
+        self.results
+            .lock()
+            .unwrap()
+            .entry(project.to_owned())
+            .or_default()
+            .push(items);
+    }
+}
+
+impl tamma_workflows::issues::IssueTracker for ProjectSearches {
+    fn read(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        issue: &tamma_workflows::issues::IssueRef,
+    ) -> Result<Issue, tamma_workflows::ports::PortError> {
+        std::thread::sleep(self.read_delay);
+        self.inner.read(ctx, issue)
+    }
+    fn update(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        issue: &tamma_workflows::issues::IssueRef,
+        change: &tamma_workflows::issues::IssueChange,
+        command_id: &str,
+        confirmed: bool,
+    ) -> Result<Value, tamma_workflows::ports::PortError> {
+        self.inner.update(ctx, issue, change, command_id, confirmed)
+    }
+    fn search(
+        &self,
+        ctx: &tamma_workflows::issues::IssueContext,
+        _: &tamma_workflows::issues::AlertQuery,
+    ) -> Result<Vec<AlertItem>, tamma_workflows::ports::PortError> {
+        let mut results = self.results.lock().unwrap();
+        let queue = results.entry(ctx.project_id.clone()).or_default();
+        Ok(if queue.is_empty() {
+            vec![]
+        } else {
+            queue.remove(0)
+        })
+    }
+}
+
+/// A person's start-work watcher in `project`, past its quiet first look.
+fn start_work_watcher(f: &Fx, project: &str) {
+    let w = f
+        .wf
+        .builtin_tool_call(
+            &ToolCaller::Person {
+                project_id: project.into(),
+                principal: "local-uid:1".into(),
+                confirmed: true,
+            },
+            "watch.alert",
+            json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
+        )
+        .unwrap();
+    assert_eq!(w["status"], "completed", "{w}");
+    f.wf.watch_tick().unwrap();
+}
+
+fn sql_rows(f: &Fx, query: &str) -> Vec<(String, String)> {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let mut stmt = conn.prepare(query).unwrap();
+    let rows = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<(String, String)>>>()
+        .unwrap();
+    rows
+}
+
+/// `issue -> state` for one project's intakes.
+fn states(f: &Fx, project: &str) -> std::collections::BTreeMap<String, String> {
+    sql_rows(
+        f,
+        &format!("SELECT issue, state FROM intakes WHERE project_id = '{project}'"),
+    )
+    .into_iter()
+    .collect()
+}
+
+fn running_per_project(f: &Fx) -> std::collections::BTreeMap<String, usize> {
+    let mut out = std::collections::BTreeMap::new();
+    for (project, _) in sql_rows(
+        f,
+        "SELECT project_id, workflow_id FROM workflows WHERE status = 'running'",
+    ) {
+        *out.entry(project).or_insert(0) += 1;
+    }
+    out
+}
+
+#[test]
+fn concurrent_start_work_triggers_never_start_more_than_the_limits() {
+    let f = fx(100);
+    let woken = waker(&f);
+    for n in 81..90 {
+        f.issues
+            .add(clear_issue(&format!("acme/app#{n}"), &["tamma"]));
+    }
+    let searches = ProjectSearches::new(f.issues.clone(), 30);
+    f.wf.set_issue_tracker(searches.clone());
+    let projects = ["proj-a", "proj-b", "proj-c"];
+    for p in projects {
+        start_work_watcher(&f, p);
+    }
+    for (i, p) in projects.iter().enumerate() {
+        let base = 81 + 3 * i as u32;
+        searches.push(p, &[base, base + 1, base + 2]);
+    }
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    let pending: Vec<String> = woken.lock().unwrap().drain(..).collect();
+    assert_eq!(pending.len(), 3);
+    // Every trigger and a few ticks race each other; tracker reads are slow.
+    std::thread::scope(|scope| {
+        for (m, p) in pending.iter().zip(projects) {
+            let wf = &f.wf;
+            scope.spawn(move || wf.orc_wake(p, m).unwrap());
+        }
+        for _ in 0..3 {
+            let wf = &f.wf;
+            scope.spawn(move || wf.intake_tick().unwrap());
+        }
+    });
+    let running = running_per_project(&f);
+    assert_eq!(running.values().sum::<usize>(), 4, "{running:?}");
+    assert!(running.values().all(|n| *n <= 2), "{running:?}");
+    // Fair: every project got a start before any got its second.
+    assert_eq!(running.len(), 3, "{running:?}");
+    let queued: usize = projects
+        .iter()
+        .map(|p| states(&f, p).values().filter(|s| *s == "queued").count())
+        .sum();
+    assert_eq!(queued, 5);
+}
+
+#[test]
+fn the_queue_is_first_in_first_out_and_fair_between_projects() {
+    let f = fx(100);
+    for n in 91..97 {
+        f.issues
+            .add(clear_issue(&format!("acme/app#{n}"), &["tamma"]));
+    }
+    let searches = ProjectSearches::new(f.issues.clone(), 0);
+    f.wf.set_issue_tracker(searches.clone());
+    start_work_watcher(&f, "proj-a");
+    start_work_watcher(&f, "proj-b");
+    // proj-a's backlog is queued first; proj-b's arrives later.
+    searches.push("proj-a", &[91, 92, 93, 94]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    searches.push("proj-b", &[95, 96]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    f.wf.intake_tick().unwrap();
+    let a = states(&f, "proj-a");
+    let b = states(&f, "proj-b");
+    // Oldest first within proj-a, and proj-b is not starved by proj-a's older backlog.
+    assert_eq!(
+        [&a["#91"], &a["#92"], &a["#93"], &a["#94"]],
+        ["running", "running", "queued", "queued"]
+    );
+    assert_eq!([&b["#95"], &b["#96"]], ["running", "running"]);
+    // proj-a's first run finishes: its next oldest issue starts.
+    let first = sql_rows(
+        &f,
+        "SELECT workflow_id, issue FROM intakes WHERE project_id = 'proj-a' AND issue = '#91'",
+    );
+    set_run_status(&f, &first[0].0, "waiting");
+    f.wf.intake_tick().unwrap();
+    let a = states(&f, "proj-a");
+    assert_eq!([&a["#93"], &a["#94"]], ["running", "queued"]);
+}
+
+#[test]
+fn a_restart_in_the_middle_of_a_batch_loses_none_of_it() {
+    let f = fx(100);
+    let woken = waker(&f);
+    for n in 101..106 {
+        f.issues
+            .add(clear_issue(&format!("acme/app#{n}"), &["tamma"]));
+    }
+    let searches = ProjectSearches::new(f.issues.clone(), 0);
+    f.wf.set_issue_tracker(searches.clone());
+    start_work_watcher(&f, P);
+    searches.push(P, &[101, 102, 103, 104, 105]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    // The whole batch was queued with the trigger, before any of it was worked on.
+    assert_eq!(states(&f, P).values().filter(|s| *s == "queued").count(), 5);
+    // Tamma stops while the trigger is being handled.
+    let message = woken.lock().unwrap().drain(..).next().unwrap();
+    sql(
+        &f,
+        &format!("UPDATE orc_messages SET state = 'waking' WHERE message_id = '{message}'"),
+    );
+    let restarted = f.h.open();
+    restarted.set_issue_tracker(searches.clone());
+    restarted.recover().unwrap();
+    restarted.intake_tick().unwrap();
+    let after = states(&f, P);
+    assert_eq!(after.len(), 5, "{after:?}");
+    assert_eq!(after.values().filter(|s| *s == "running").count(), 2);
+    assert_eq!(after.values().filter(|s| *s == "queued").count(), 3);
+    // Later polls do not drop the rest either: they start as earlier work finishes.
+    for (workflow_id, _) in sql_rows(
+        &f,
+        "SELECT workflow_id, issue FROM intakes WHERE state = 'running'",
+    ) {
+        set_run_status(&f, &workflow_id, "waiting");
+    }
+    restarted.intake_tick().unwrap();
+    assert_eq!(states(&f, P).values().filter(|s| *s == "queued").count(), 1);
+}
+
+#[test]
+fn a_start_cut_off_by_a_restart_is_recovered() {
+    let f = fx(100);
+    // A start that never reached the run: back to the queue, then started.
+    f.issues.add(clear_issue("acme/app#111", &["tamma"]));
+    let searches = ProjectSearches::new(f.issues.clone(), 0);
+    f.wf.set_issue_tracker(searches.clone());
+    start_work_watcher(&f, P);
+    searches.push(P, &[111]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    sql(
+        &f,
+        "UPDATE intakes SET state = 'starting', claimed_at_ms = 0 WHERE issue = '#111'",
+    );
+    assert_eq!(workflows(&f), 0);
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["recovered"], 1, "{tick}");
+    assert_eq!(intake_state(&f, "#111"), "running");
+    assert_eq!(workflows(&f), 1);
+
+    // A start whose run was already created: the intake follows that run, no second one.
+    f.issues.add(clear_issue("acme/app#112", &[]));
+    let r = work(&f, &tamma(), "#112");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    sql(
+        &f,
+        "UPDATE intakes SET state = 'starting', workflow_id = NULL, claimed_at_ms = 0
+         WHERE issue = '#112'",
+    );
+    let tick = f.wf.intake_tick().unwrap();
+    assert_eq!(tick["recovered"], 1, "{tick}");
+    assert_eq!(intake_state(&f, "#112"), "running");
+    let followed = sql_rows(
+        &f,
+        "SELECT workflow_id, state FROM intakes WHERE issue = '#112'",
+    );
+    assert_eq!(followed[0].0, wf_id);
+    assert_eq!(workflows(&f), 2);
+}
+
+#[test]
+fn a_stuck_run_does_not_hold_the_queue_forever() {
+    let f = fx(100);
+    for n in 121..125 {
+        f.issues
+            .add(clear_issue(&format!("acme/app#{n}"), &["tamma"]));
+    }
+    let searches = ProjectSearches::new(f.issues.clone(), 0);
+    f.wf.set_issue_tracker(searches.clone());
+    start_work_watcher(&f, P);
+    searches.push(P, &[121, 122, 123, 124]);
+    f.h.clock.advance(6 * 60_000);
+    f.wf.watch_tick().unwrap();
+    f.wf.intake_tick().unwrap();
+    assert_eq!(workflows(&f), 2);
+    // Nothing drives the two runs and nothing changes for a while: they stop counting.
+    f.h.clock.advance(11 * 60_000);
+    f.wf.intake_tick().unwrap();
+    assert_eq!(workflows(&f), 4);
+    assert_eq!(states(&f, P).values().filter(|s| *s == "queued").count(), 0);
 }

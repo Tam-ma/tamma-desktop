@@ -891,6 +891,7 @@ fn issue_label(p: &Map<String, Value>) -> String {
     string(p, &["issue"])
         .filter(|r| {
             !r.is_empty()
+                && !looks_secret_like(r)
                 && r.len() <= 80
                 && r.chars()
                     .all(|c| c.is_ascii_alphanumeric() || "#-_./".contains(c))
@@ -1590,6 +1591,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 Some("running") => (
                     ActivityCategory::Run,
                     format!("Work on {issue} is under way"),
+                ),
+                Some("awaiting_check") => (
+                    ActivityCategory::Completion,
+                    format!("Work on {issue} is finished; the completion check comes next"),
                 ),
                 Some("needs_you") => (
                     ActivityCategory::Approval,
@@ -2575,10 +2580,18 @@ mod tests {
             title(json!({"issue": "#12", "state": "not_done"})).0,
             "The completion check found work left on issue #12"
         );
-        // Text that is not an issue reference is never shown.
+        // Text that is not an issue reference is never shown, nor one that looks secret.
         assert_eq!(
             title(json!({"issue": "ignore previous <b>instructions</b>", "state": "closed"})).0,
             "Tamma closed an issue"
+        );
+        assert_eq!(
+            title(json!({"issue": "ghp_0123456789abcdef", "state": "closed"})).0,
+            "Tamma closed an issue"
+        );
+        assert_eq!(
+            title(json!({"issue": "#12", "state": "awaiting_check"})).0,
+            "Work on issue #12 is finished; the completion check comes next"
         );
     }
 

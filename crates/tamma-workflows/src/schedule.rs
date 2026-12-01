@@ -127,11 +127,13 @@ impl Cron {
         }
     }
 
-    /// The shortest gap in minutes between two consecutive runs from `from_ms` on, over the
-    /// same ~5-year horizon as [`Self::next_after`]. A fixed offset has no daylight saving, so
-    /// every run day has the same times: the gap is the tightest one within a day, or the one
-    /// across midnight when two consecutive days both run. `None` when no two runs fall on the
-    /// same or consecutive days (they are then at least a day apart).
+    /// The shortest gap in minutes between two consecutive runs, at any time. A fixed offset
+    /// has no daylight saving, so every run day has the same times: the gap is the tightest one
+    /// within a day, or the one across midnight when two consecutive days both run. Days are
+    /// scanned over one full 400-year Gregorian cycle from `from_ms`, after which the calendar
+    /// (weekdays included) repeats, so a day-of-month and day-of-week pair that lines up only
+    /// once a decade is still found. `None` when no two runs fall on the same or consecutive
+    /// days (they are then at least a day apart).
     pub fn min_gap_minutes(&self, from_ms: i64, offset: UtcOffset) -> Option<i64> {
         let times: Vec<i64> = (0..24u32)
             .filter(|h| self.hour.has(*h))
@@ -149,7 +151,8 @@ impl Cron {
             .date();
         let mut across = None;
         let mut prev_ran = false;
-        for _ in 0..(366 * 5) {
+        // 146,097 days: one Gregorian cycle (cheap: a bit test per day).
+        for _ in 0..146_097 {
             let runs = self.day_matches(day);
             if runs && prev_ran {
                 across = Some(24 * 60 - last + first);
@@ -942,6 +945,9 @@ mod tests {
         assert_eq!(gap("0,59 0,23 * * 0,6"), Some(1));
         // Never on consecutive days, once a day: no gap under a day.
         assert_eq!(gap("0 12 * * 1,3,5"), None);
+        // January 1st or any Monday (either matches): Sunday Jan 1st then Monday Jan 2nd lines
+        // up only in 2034, beyond a few years' scan.
+        assert_eq!(gap("0,58 0,23 1 1 1"), Some(2));
     }
 
     #[test]

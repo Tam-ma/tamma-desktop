@@ -561,6 +561,18 @@ impl Workflows {
         tool_name: &str,
         args: Value,
     ) -> Result<Value> {
+        self.builtin_tool_call_claimed(caller, tool_name, args, None)
+    }
+
+    /// [`Self::builtin_tool_call`] for `issue.work` on a queued issue the start-work queue has
+    /// already claimed (`claim` is its intake id). The claim never comes from tool arguments.
+    pub(crate) fn builtin_tool_call_claimed(
+        &self,
+        caller: &ToolCaller,
+        tool_name: &str,
+        args: Value,
+        claim: Option<&str>,
+    ) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
         crate::service::stable_id("project_id", &project_id)?;
         let tool = builtin_tool(tool_name)
@@ -644,7 +656,7 @@ impl Workflows {
             }
             _ => {}
         }
-        let result = self.run_builtin(caller, tool, planned)?;
+        let result = self.run_builtin(caller, tool, planned, claim)?;
         Ok(with(base, json!({"status": "completed", "result": result})))
     }
 
@@ -654,6 +666,7 @@ impl Workflows {
         caller: &ToolCaller,
         tool: &BuiltinTool,
         planned: Planned,
+        claim: Option<&str>,
     ) -> Result<Value> {
         let project_id = caller.project_id();
         let ctx = || -> Result<IssueContext> {
@@ -684,7 +697,7 @@ impl Workflows {
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }
-            Planned::Work(issue) => self.intake_run(caller, &issue),
+            Planned::Work(issue) => self.intake_run(caller, &issue, claim),
             Planned::IssueUpdate(issue, change, command_id) => {
                 // Tamma and agents close an issue only with the one close a "done" completion
                 // check permits (see `crate::intake`), taken before the tracker is called. A

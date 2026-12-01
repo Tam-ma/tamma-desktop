@@ -504,6 +504,8 @@ fn migrate_6(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
             done INTEGER NOT NULL DEFAULT 0,
             claimed_at_ms INTEGER,
             progress_seq INTEGER NOT NULL DEFAULT 0,
+            queue_seq INTEGER,
+            queue_noted INTEGER NOT NULL DEFAULT 0,
             origin TEXT NOT NULL,
             created_at TEXT NOT NULL,
             updated_at TEXT NOT NULL,

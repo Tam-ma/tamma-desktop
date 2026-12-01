@@ -26,8 +26,11 @@
 //!    an agent can close the issue (a person still can). A run resumed after "not finished" or
 //!    a failure is followed again, and its next check posts and closes under its own number.
 //!
-//! Start-work triggers run a few issues at a time (two per project, four in all); the rest
-//! wait in a queue that the ticker starts as earlier work finishes.
+//! Start-work triggers queue every issue they find in the same transaction that records the
+//! trigger, so a restart loses none of a batch. One drain starts queued issues: it claims each
+//! start atomically against the limits (two runs per project, four in all, counting starts in
+//! progress and live runs only), takes the project with the fewest runs first and, within a
+//! project, the oldest issue. A start cut off by a restart is recovered by the ticker.
 //!
 //! Events carry metadata only (verdict kind, counts, ids); issue text stays in the tracker,
 //! the chat transcript and the run's own brief.
@@ -380,11 +383,65 @@ fn is_active(row: &IntakeRow, now_ms: i64) -> bool {
                 .is_some_and(|at| now_ms - at < STALE_CLAIM_MS))
 }
 
-/// Start-work triggers start at most this many runs at once in one project, and at most
-/// [`MAX_RUNS_TOTAL`] across projects (counting every running workflow). The rest wait in the
-/// queue, and [`Workflows::intake_tick`] starts them as earlier work finishes.
-const MAX_RUNS_PER_PROJECT: i64 = 2;
-const MAX_RUNS_TOTAL: i64 = 4;
+/// The start-work queue starts at most this many runs at once in one project, and at most
+/// [`MAX_RUNS_TOTAL`] across projects. A run counts while it is being started or is running
+/// and alive (driven now, or changed within [`STALE_CLAIM_MS`]): a run nothing drives any
+/// more cannot hold a place forever.
+const MAX_RUNS_PER_PROJECT: usize = 2;
+const MAX_RUNS_TOTAL: usize = 4;
+
+/// Queues the issues a start-work trigger found, inside the transaction that records the
+/// trigger and moves the watcher's cursor, in the order they were found. An issue Tamma took
+/// on before (in any state) is left alone, so Tamma's own comments never start another round.
+pub(crate) fn enqueue_in(
+    tx: &rusqlite::Connection,
+    project_id: &str,
+    repo: Option<&str>,
+    keys: &[String],
+    now: &str,
+) -> Result<usize> {
+    let mut queued = 0;
+    for key in keys {
+        let named = match repo.filter(|r| !r.is_empty() && key.starts_with('#')) {
+            Some(repo) => format!("{repo}{key}"),
+            None => key.clone(),
+        };
+        let Ok(reference) = IssueRef::parse(&named) else {
+            continue;
+        };
+        let issue = intake_key(&reference);
+        let intake_id = format!("intake-{}", new_id());
+        let inserted = tx.execute(
+            "INSERT INTO intakes (intake_id, project_id, issue, tracker, attempt, verdict, state,
+                queue_seq, origin, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, 0, 'queued', 'queued',
+                (SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM intakes), 'tamma', ?5, ?5)
+             ON CONFLICT (project_id, issue) DO NOTHING",
+            params![intake_id, project_id, issue, tracker_name(&reference), now],
+        )?;
+        if inserted == 1 {
+            queued += 1;
+            let row = IntakeRow {
+                intake_id,
+                project_id: project_id.to_owned(),
+                issue,
+                attempt: 0,
+                state: "queued".to_owned(),
+                workflow_id: None,
+                last_status: None,
+                claimed_at_ms: None,
+            };
+            ev(
+                "ORC.INTAKE.UPDATED",
+                intake_payload(&row, json!({"status": "queued"})),
+            )
+            .tag("projectId", project_id)
+            .tag("intakeId", &row.intake_id)
+            .emit(tx)?;
+        }
+    }
+    Ok(queued)
+}
 
 fn intake_payload(row: &IntakeRow, extra: Value) -> Value {
     let mut payload = json!({
@@ -495,20 +552,6 @@ impl Workflows {
         if let Err(e) = self.intake_say(project_id, text) {
             tracing::warn!(error = %e, "could not post an issue update to the project chat");
         }
-    }
-
-    /// Whether one more run may start now: fewer than [`MAX_RUNS_PER_PROJECT`] running in the
-    /// project and fewer than [`MAX_RUNS_TOTAL`] in all.
-    fn intake_has_run_slot(&self, project_id: &str) -> Result<bool> {
-        self.read(|c| {
-            let (project, total): (i64, i64) = c.query_row(
-                "SELECT COALESCE(SUM(project_id = ?1), 0), COUNT(*) FROM workflows
-                 WHERE status = 'running'",
-                [project_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?;
-            Ok(project < MAX_RUNS_PER_PROJECT && total < MAX_RUNS_TOTAL)
-        })
     }
 
     /// Comments on the issue through the governed `issue.update` tool. Returns the tool status
@@ -667,7 +710,14 @@ impl Workflows {
     }
 
     /// One intake for `caller`'s project (already governed as `issue.work`).
-    pub(crate) fn intake_run(&self, caller: &ToolCaller, issue: &IssueRef) -> Result<Value> {
+    /// `claim` is the intake id the start-work queue claimed for this issue, if any: that
+    /// claim is this start, not a competing one.
+    pub(crate) fn intake_run(
+        &self,
+        caller: &ToolCaller,
+        issue: &IssueRef,
+        claim: Option<&str>,
+    ) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
         let asked = issue.display();
 
@@ -751,7 +801,12 @@ impl Workflows {
         let claim = self.tx(|tx| {
             let prior = load_intake(tx, &project_id, &key)?;
             match prior {
-                Some(p) if is_active(&p, now_ms) => return Ok(Err(p)),
+                Some(p)
+                    if is_active(&p, now_ms)
+                        && !(p.state == "starting" && claim == Some(p.intake_id.as_str())) =>
+                {
+                    return Ok(Err(p))
+                }
                 Some(p) => {
                     tx.execute(
                         "UPDATE intakes SET attempt = attempt + 1, verdict = ?2, state = ?3,
@@ -1004,8 +1059,12 @@ impl Workflows {
             updated.push(json!({"intake_id": row.intake_id, "status": status, "state": state}));
         }
         let settled = self.intake_settle_stale_closes()?;
+        let recovered = self.intake_recover_stale_starts()?;
         let started = self.intake_start_queued()?;
-        Ok(json!({"updated": updated, "checked": checked, "settled": settled, "started": started}))
+        Ok(json!({
+            "updated": updated, "checked": checked, "settled": settled,
+            "recovered": recovered, "started": started,
+        }))
     }
 
     /// Completed runs whose completion check is recorded: apply each verdict once. A run that
@@ -1197,58 +1256,22 @@ impl Workflows {
         Ok(json!({"intake_id": row.intake_id, "state": row.state, "closed": closed}))
     }
 
-    /// A start-work trigger fired: take on each newly matched issue through the same
-    /// `issue.work` gate and verdict as a request typed in chat. Exactly once per trigger
-    /// message. An issue Tamma already took on (in any state) is left alone: the person
-    /// asks again for it, so Tamma's own comments can never set off another round.
+    /// A start-work trigger fired. Its issues were queued with the trigger itself
+    /// ([`enqueue_in`]); this starts what the queue has room for. Exactly once per trigger
+    /// message; whatever it cannot start now, the tick starts later.
     pub(crate) fn intake_trigger(&self, project_id: &str, message_id: &str) -> Result<Value> {
-        let body: Option<Value> = self.tx(|tx| {
-            let row: Option<(String, String)> = tx
-                .query_row(
-                    "SELECT body, state FROM orc_messages
-                     WHERE message_id = ?1 AND project_id = ?2 AND channel = 'trigger'",
-                    params![message_id, project_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?;
-            match row {
-                Some((body, state)) if state == "recorded" => {
-                    tx.execute(
-                        "UPDATE orc_messages SET state = 'waking' WHERE message_id = ?1",
-                        [message_id],
-                    )?;
-                    Ok(Some(serde_json::from_str(&body)?))
-                }
-                _ => Ok(None),
-            }
+        let claimed = self.tx(|tx| {
+            Ok(tx.execute(
+                "UPDATE orc_messages SET state = 'waking'
+                 WHERE message_id = ?1 AND project_id = ?2 AND channel = 'trigger'
+                   AND state = 'recorded'",
+                params![message_id, project_id],
+            )? == 1)
         })?;
-        let Some(body) = body else {
+        if !claimed {
             return Ok(json!({"state": "already_handled"}));
-        };
-        let caller = self.tamma_caller(project_id)?;
-        let repo = body["repo"].as_str().unwrap_or_default().to_owned();
-        let label = body["label"].as_str().unwrap_or("A watcher").to_owned();
-        let mut results = Vec::new();
-        for key in body["keys"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_str)
-        {
-            let issue = if key.starts_with('#') && !repo.is_empty() {
-                format!("{repo}{key}")
-            } else {
-                key.to_owned()
-            };
-            // One issue's failure never stops the others.
-            let outcome = self
-                .intake_trigger_one(&caller, project_id, &issue, &label)
-                .unwrap_or_else(|e| {
-                    tracing::warn!(error = %e, "a start-work trigger could not take on an issue");
-                    "failed".to_owned()
-                });
-            results.push(json!({"issue": issue, "outcome": outcome}));
         }
+        let started = self.intake_start_queued()?;
         self.tx(|tx| {
             tx.execute(
                 "UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1",
@@ -1256,121 +1279,152 @@ impl Workflows {
             )?;
             Ok(())
         })?;
-        Ok(json!({"state": "handled", "results": results}))
+        Ok(json!({"state": "handled", "started": started}))
     }
 
-    /// One issue a start-work trigger found: left alone if Tamma took it on before, queued
-    /// when the project (or Tamma overall) is already running as much as it may, else taken
-    /// on through `issue.work`.
-    fn intake_trigger_one(
-        &self,
-        caller: &ToolCaller,
-        project_id: &str,
-        issue: &str,
-        label: &str,
-    ) -> Result<String> {
-        let Ok(reference) = IssueRef::parse(issue) else {
-            return Ok("already_known".to_owned());
-        };
-        let key = intake_key(&reference);
-        if self.read(|c| load_intake(c, project_id, &key))?.is_some() {
-            return Ok("already_known".to_owned());
-        }
-        if !self.intake_has_run_slot(project_id)? {
-            let now = self.now();
-            let row = self.tx(|tx| {
-                tx.execute(
-                    "INSERT INTO intakes (intake_id, project_id, issue, tracker, attempt, verdict,
-                        state, origin, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 0, 'queued', 'queued', 'tamma', ?5, ?5)
-                     ON CONFLICT (project_id, issue) DO NOTHING",
-                    params![
-                        format!("intake-{}", new_id()),
-                        project_id,
-                        key,
-                        tracker_name(&reference),
-                        now
-                    ],
-                )?;
-                load_intake(tx, project_id, &key)
-            })?;
-            if let Some(row) = row.filter(|r| r.state == "queued") {
-                self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "queued"}))?;
-                self.intake_say_or_log(
-                    project_id,
-                    &format!(
-                        "\"{label}\" found {key}. Tamma will start on it when earlier work finishes."
-                    ),
-                );
-            }
-            return Ok("queued".to_owned());
-        }
-        Ok(self.intake_take_on(caller, project_id, issue, label))
+    /// Takes on one claimed queued issue through the governed `issue.work`.
+    fn intake_take_on(&self, row: &IntakeRow) -> Result<String> {
+        let caller = self.tamma_caller(&row.project_id)?;
+        let issue = &row.issue;
+        Ok(
+            match self.builtin_tool_call_claimed(
+                &caller,
+                "issue.work",
+                json!({"issue": issue}),
+                Some(&row.intake_id),
+            ) {
+                Ok(v) if v["status"] == "completed" => {
+                    v["result"]["state"].as_str().unwrap_or("done").to_owned()
+                }
+                Ok(v) if v["status"] == "needs_you" => {
+                    self.intake_say_or_log(
+                        &row.project_id,
+                        &format!(
+                            "A watcher found {issue}. Starting work on it needs your OK at the current automation level. Say \"work on issue {issue}\" to start."
+                        ),
+                    );
+                    "needs_you".to_owned()
+                }
+                Ok(v) => v["status"].as_str().unwrap_or("denied").to_owned(),
+                Err(e) => {
+                    self.intake_say_or_log(
+                        &row.project_id,
+                        &format!(
+                            "Tamma could not take on {issue}: {}",
+                            tamma_core::redact::sanitize(&e.message, 300)
+                        ),
+                    );
+                    "failed".to_owned()
+                }
+            },
+        )
     }
 
-    /// Takes on one issue for a trigger or the queue, through the governed `issue.work`.
-    fn intake_take_on(
-        &self,
-        caller: &ToolCaller,
-        project_id: &str,
-        issue: &str,
-        label: &str,
-    ) -> String {
-        match self.builtin_tool_call(caller, "issue.work", json!({"issue": issue})) {
-            Ok(v) if v["status"] == "completed" => {
-                v["result"]["state"].as_str().unwrap_or("done").to_owned()
+    /// Claims the next queued issue there is room to start, in one transaction with the count
+    /// it checks, so concurrent drains never overshoot. Fair across projects: the project with
+    /// the fewest runs goes first (ties: whose oldest queued issue is older), and within a
+    /// project the oldest queued issue goes first.
+    fn intake_claim_queued(&self) -> Result<Option<IntakeRow>> {
+        let driving: std::collections::HashSet<String> = crate::service::lock(&self.driving)
+            .keys()
+            .cloned()
+            .collect();
+        let (now, now_ms) = (self.now(), self.now_ms());
+        let fresh_ms = now_ms - STALE_CLAIM_MS;
+        let fresh = crate::service::rfc3339_ms(fresh_ms);
+        self.tx(|tx| {
+            let mut active: std::collections::HashMap<String, usize> =
+                std::collections::HashMap::new();
+            let mut stmt = tx.prepare(
+                "SELECT workflow_id, project_id, updated_at FROM workflows WHERE status = 'running'",
+            )?;
+            let running = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for (workflow_id, project_id, updated_at) in running {
+                if driving.contains(&workflow_id) || updated_at >= fresh {
+                    *active.entry(project_id).or_default() += 1;
+                }
             }
-            Ok(v) if v["status"] == "needs_you" => {
-                self.intake_say_or_log(
-                    project_id,
-                    &format!(
-                        "\"{label}\" found {issue}. Starting work on it needs your OK at the current automation level. Say \"work on issue {issue}\" to start."
-                    ),
-                );
-                "needs_you".to_owned()
+            let mut stmt = tx.prepare(
+                "SELECT project_id FROM intakes
+                 WHERE state = 'starting' AND workflow_id IS NULL AND COALESCE(claimed_at_ms, 0) >= ?1",
+            )?;
+            let starting = stmt
+                .query_map([fresh_ms], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for project_id in starting {
+                *active.entry(project_id).or_default() += 1;
             }
-            Ok(v) => v["status"].as_str().unwrap_or("denied").to_owned(),
-            Err(e) => {
-                self.intake_say_or_log(
-                    project_id,
-                    &format!(
-                        "Tamma could not take on {issue}: {}",
-                        tamma_core::redact::sanitize(&e.message, 300)
-                    ),
-                );
-                "failed".to_owned()
+            if active.values().sum::<usize>() >= MAX_RUNS_TOTAL {
+                return Ok(None);
             }
-        }
-    }
-
-    /// Starts queued issues, oldest first, while there is room for more runs.
-    fn intake_start_queued(&self) -> Result<Vec<Value>> {
-        let queued: Vec<IntakeRow> = self.read(|c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {INTAKE_COLUMNS} FROM intakes WHERE state = 'queued'
-                 ORDER BY created_at, intake_id"
+            let mut stmt = tx.prepare(&format!(
+                "SELECT {INTAKE_COLUMNS}, COALESCE(queue_seq, 0) FROM intakes WHERE state = 'queued'
+                 ORDER BY COALESCE(queue_seq, 0), created_at, intake_id"
             ))?;
-            let rows = stmt
-                .query_map([], intake_row)?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok(rows)
-        })?;
-        let mut started = Vec::new();
-        for row in queued {
-            if !self.intake_has_run_slot(&row.project_id)? {
-                continue;
+            let queued = stmt
+                .query_map([], |r| Ok((intake_row(r)?, r.get::<_, i64>(8)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            // The head of each project's queue, then the fairest project with room.
+            let mut heads: Vec<(usize, i64, IntakeRow)> = Vec::new();
+            for (row, seq) in queued {
+                if heads.iter().any(|(_, _, h)| h.project_id == row.project_id) {
+                    continue;
+                }
+                let running = active.get(&row.project_id).copied().unwrap_or(0);
+                if running < MAX_RUNS_PER_PROJECT {
+                    heads.push((running, seq, row));
+                }
             }
-            let caller = self.tamma_caller(&row.project_id)?;
-            let outcome = self.intake_take_on(&caller, &row.project_id, &row.issue, "A watcher");
-            // Whatever happened, the issue leaves the queue: a held or failed start waits for
-            // the person to ask, like any other.
+            heads.sort_by_key(|h| (h.0, h.1));
+            let Some((_, _, mut row)) = heads.into_iter().next() else {
+                return Ok(None);
+            };
+            let moved = tx.execute(
+                "UPDATE intakes SET state = 'starting', claimed_at_ms = ?2, updated_at = ?3
+                 WHERE intake_id = ?1 AND state = 'queued'",
+                params![row.intake_id, now_ms, now],
+            )?;
+            if moved != 1 {
+                return Ok(None);
+            }
+            row.state = "starting".to_owned();
+            row.claimed_at_ms = Some(now_ms);
+            Ok(Some(row))
+        })
+    }
+
+    /// Starts queued issues while there is room (see [`Self::intake_claim_queued`]), then
+    /// tells the person once about each issue still waiting.
+    fn intake_start_queued(&self) -> Result<Vec<Value>> {
+        let mut started = Vec::new();
+        // Bounded: each pass claims one issue, and each issue leaves the queue.
+        for _ in 0..256 {
+            let Some(row) = self.intake_claim_queued()? else {
+                break;
+            };
+            let outcome = self.intake_take_on(&row).unwrap_or_else(|e| {
+                tracing::warn!(error = %e, "a queued issue could not be taken on");
+                "failed".to_owned()
+            });
+            // A start held for the person, refused or failed before intake ran releases the
+            // claim: the issue waits for the person to ask, like any other.
             let now = self.now();
             self.tx(|tx| {
                 tx.execute(
-                    "UPDATE intakes SET state = ?2, updated_at = ?3
-                     WHERE intake_id = ?1 AND state = 'queued'",
+                    "UPDATE intakes SET state = ?3, updated_at = ?4
+                     WHERE intake_id = ?1 AND state = 'starting' AND claimed_at_ms = ?2
+                       AND workflow_id IS NULL",
                     params![
                         row.intake_id,
+                        row.claimed_at_ms,
                         if outcome == "needs_you" {
                             "needs_you"
                         } else {
@@ -1383,7 +1437,101 @@ impl Workflows {
             })?;
             started.push(json!({"issue": row.issue, "outcome": outcome}));
         }
+        let waiting: Vec<IntakeRow> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {INTAKE_COLUMNS} FROM intakes WHERE state = 'queued' AND queue_noted = 0
+                 ORDER BY COALESCE(queue_seq, 0), intake_id"
+            ))?;
+            let rows = stmt
+                .query_map([], intake_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        for row in waiting {
+            let first = self.tx(|tx| {
+                Ok(tx.execute(
+                    "UPDATE intakes SET queue_noted = 1 WHERE intake_id = ?1 AND queue_noted = 0",
+                    [&row.intake_id],
+                )? == 1)
+            })?;
+            if first {
+                self.intake_say_or_log(
+                    &row.project_id,
+                    &format!(
+                        "A watcher found {}. Tamma will start on it when earlier work finishes.",
+                        row.issue
+                    ),
+                );
+            }
+        }
         Ok(started)
+    }
+
+    /// A start cut off by a restart (`starting` past [`STALE_CLAIM_MS`], no run recorded):
+    /// if its run was in fact started, the intake follows it; otherwise the issue goes back to
+    /// the queue.
+    fn intake_recover_stale_starts(&self) -> Result<usize> {
+        let (now, cutoff) = (self.now(), self.now_ms() - STALE_CLAIM_MS);
+        let rows: Vec<IntakeRow> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {INTAKE_COLUMNS} FROM intakes
+                 WHERE state = 'starting' AND workflow_id IS NULL
+                   AND COALESCE(claimed_at_ms, 0) < ?1"
+            ))?;
+            let rows = stmt
+                .query_map([cutoff], intake_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let mut recovered = 0;
+        for mut row in rows {
+            let followed = self.tx(|tx| {
+                let started: Option<String> = tx
+                    .query_row(
+                        "SELECT response FROM receipts WHERE scope = 'workflow.start' AND command_id = ?1",
+                        [format!("{}-{}", row.intake_id, row.attempt)],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let workflow_id = started
+                    .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                    .and_then(|v| v["workflow_id"].as_str().map(str::to_owned));
+                let moved = match &workflow_id {
+                    Some(w) => tx.execute(
+                        "UPDATE intakes SET state = 'running', workflow_id = ?2,
+                            last_status = 'running', updated_at = ?3
+                         WHERE intake_id = ?1 AND state = 'starting' AND workflow_id IS NULL",
+                        params![row.intake_id, w, now],
+                    )?,
+                    None => tx.execute(
+                        "UPDATE intakes SET state = 'queued', claimed_at_ms = NULL,
+                            queue_seq = COALESCE(queue_seq,
+                                (SELECT COALESCE(MAX(queue_seq), 0) + 1 FROM intakes)),
+                            updated_at = ?2
+                         WHERE intake_id = ?1 AND state = 'starting' AND workflow_id IS NULL",
+                        params![row.intake_id, now],
+                    )?,
+                };
+                Ok((moved == 1).then_some(workflow_id))
+            })?;
+            let Some(workflow_id) = followed else {
+                continue;
+            };
+            recovered += 1;
+            row.state = if workflow_id.is_some() {
+                "running"
+            } else {
+                "queued"
+            }
+            .to_owned();
+            row.workflow_id = workflow_id;
+            self.intake_event(
+                "ORC.INTAKE.UPDATED",
+                &row,
+                json!({"status": row.state, "recovered": true}),
+            )?;
+        }
+        Ok(recovered)
     }
 }
 
