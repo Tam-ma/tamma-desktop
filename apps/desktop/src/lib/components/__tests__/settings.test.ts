@@ -175,7 +175,7 @@ describe("Settings: one home, two levels", () => {
     await renderShell();
     ui.showSettings("agents", "autonomy");
     const page = await screen.findByTestId("settings-autonomy");
-    expect(page).toHaveTextContent(/How much Tamma does without asking you first/);
+    expect(page).toHaveTextContent(/Choose how much Tamma can do without asking/);
     const inSettings = within(page).getByTestId("settings-dial-trigger");
     const inStatusBar = screen.getByTestId("dial-trigger");
     expect(inSettings).toHaveAccessibleName(inStatusBar.getAttribute("aria-label") ?? "");

@@ -51,7 +51,7 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     ui.dispatch("openDial");
     const pop = await screen.findByTestId("dial-popover");
     expect(within(pop).getAllByTestId("dial-tick").length).toBeGreaterThan(0);
-    expect(within(pop).getByTestId("dial-midrun")).toHaveTextContent(/never retroactively re-leashed/);
+    expect(within(pop).getByTestId("dial-midrun")).toHaveTextContent(/Approvals already given stay valid/);
     expect(within(pop).getByTestId("dial-floor")).toBeInTheDocument();
   });
 

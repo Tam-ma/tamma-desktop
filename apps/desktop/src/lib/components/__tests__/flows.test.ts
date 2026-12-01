@@ -213,7 +213,7 @@ describe("Global views & interactive panes", () => {
   it("the Autonomy control explains itself in plain words", async () => {
     await renderShell();
     const dial = screen.getByRole("button", { name: /Autonomy dial 75/ });
-    expect(dial).toHaveAttribute("title", expect.stringMatching(/How much Tamma does without asking you first/));
+    expect(dial).toHaveAttribute("title", expect.stringMatching(/Choose how much Tamma can do without asking/));
     await userEvent.click(dial);
     expect(await screen.findByTestId("dial-help")).toHaveTextContent(/Higher numbers let Tamma do more without asking/);
     ui.dialOpen = false;
