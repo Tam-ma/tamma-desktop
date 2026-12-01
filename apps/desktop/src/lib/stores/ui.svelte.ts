@@ -8,6 +8,7 @@ import { requestQuit } from "../shell/quit";
 import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
 import type { HandoffReceipt } from "../shell/handoff";
 import type { PolicyChange } from "../ipc/types";
+import type { ChatModelPick } from "../ipc/daemon-ops";
 import type { RightTab } from "./reducer";
 
 import { resolveSettingsTarget, type LegacySettingsSection, type SettingsSectionId } from "../settings/pages";
@@ -187,6 +188,9 @@ export class UiStore {
 
   /** Composer drafts per project; only cleared on a committed receipt. */
   drafts = $state<Record<string, string>>({});
+
+  /** The account, model and options chosen in the message box, per conversation. */
+  chatPicks = $state<Record<string, ChatModelPick | null>>({});
 
   /** Unseen-attention markers for right-pane tabs suppressed by Auto-open off / Zen. */
   attentionBadges = $state<Record<RightTab, boolean>>({ lawh: false, browser: false, simulator: false, diff: false });
@@ -521,6 +525,16 @@ export class UiStore {
 
   setDraft(projectId: string, text: string): void {
     this.drafts[projectId] = text;
+  }
+
+  /** The model this conversation sends with; null follows the project's own default. */
+  chatPickFor(projectId: string | null): ChatModelPick | null {
+    return projectId ? (this.chatPicks[projectId] ?? null) : null;
+  }
+
+  setChatPick(projectId: string, pick: ChatModelPick | null): void {
+    if (pick) this.chatPicks[projectId] = pick;
+    else delete this.chatPicks[projectId];
   }
 }
 

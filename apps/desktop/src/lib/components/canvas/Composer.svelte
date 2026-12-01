@@ -14,6 +14,8 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon from "../primitives/Icon.svelte";
   import LimitsSnapshot from "../usage/LimitsSnapshot.svelte";
+  import ComposerModelPicker from "./ComposerModelPicker.svelte";
+  import { findModel } from "../../chat/model-picker";
   import { isMacPlatform } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -42,6 +44,11 @@
       if (fromActive) return fromActive;
     }
     return formatProviderAccountLabel(daemon.chatProvider, null);
+  });
+  // The model picked for this conversation; a pick whose account or model has gone sends with the project default.
+  const modelPick = $derived.by(() => {
+    const saved = ui.chatPickFor(projectId);
+    return saved && findModel(daemon.modelCatalog, saved.instance_id, saved.model) ? saved : null;
   });
 
   // Grow with the text. Skipped where there is no layout to measure.
@@ -117,7 +124,7 @@
       consentFor = null;
       if (projectId !== pid || draft.trim() !== text) return;
       ui.setDraft(pid, "");
-      await daemon.sendOrc(text, crypto.randomUUID());
+      await daemon.sendOrc(text, crypto.randomUUID(), modelPick);
     } catch (cause) {
       if (!ui.draftFor(pid)) ui.setDraft(pid, text);
       error = startFailureMessage(cause, i18n.t("chat.uncertain"));
@@ -228,15 +235,7 @@
       ></textarea>
       <div class="flex items-center gap-1 ps-2 pe-2 pb-2 text-2xs text-muted">
         <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands}><Icon name="slash" size={15} /></button>
-        <button
-          type="button"
-          class="flex h-7 max-w-48 items-center gap-1.5 rounded-full px-2.5 text-xs text-muted transition-colors hover:bg-hover hover:text-fg"
-          title="The AI account Tamma is using. Click to manage providers."
-          data-testid="composer-provider"
-          onclick={() => ui.showSettings("providers", "accounts")}
-        >
-          <Icon name="cpu" size={13} class="shrink-0" /><span class="truncate">{providerLabel || i18n.t("chat.chooseProvider")}</span>
-        </button>
+        <ComposerModelPicker {projectId} defaultLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
         {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel}><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}

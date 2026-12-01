@@ -40,9 +40,10 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { settingsOrders, modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, n, obj, s, sOrNull, type DaemonOp, type SettingsEntry } from "../ipc/daemon-ops";
+import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
+import { catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
 import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
@@ -94,6 +95,10 @@ export const REVIEWER_OPTIONS = [
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
   chatProvider = $state<string | null>(null);
+  /** The account and model the project's chat resolves to when no turn picks one. */
+  chatModel = $state<ChatModelPick | null>(null);
+  /** Accounts and models the message box can pick from, as `provider.account.list` discovered them. */
+  modelCatalog = $state<CatalogAccount[]>([]);
   state = $state<DaemonState>(initialDaemonState());
   connection = $state<ConnectionState>({
     phase: "idle",
@@ -670,7 +675,11 @@ export class DaemonStore {
     return result;
   }
 
-  async sendOrc(text: string, commandId?: string): Promise<string | null> {
+  /**
+   * Sends one chat message. `pick` is the account, model and options chosen in the message box
+   * for this turn; without it the project's own default model answers.
+   */
+  async sendOrc(text: string, commandId?: string, pick?: ChatModelPick | null): Promise<string | null> {
     const project_id = this.chatProjectId;
     if (!project_id) throw new Error(i18n.t("chat.select"));
     if (commandId) pushThread(this.state, project_id, { kind: "message", id: commandId, at: Date.now(), role: "user", author: "you", streaming: false, text });
@@ -679,7 +688,16 @@ export class DaemonStore {
     this.wakeWatch?.();
     let result;
     try {
-      result = obj(await this.request("daemon_call", { op: { op: "orc_chat", project_id, text, ...(commandId ? { command_id: commandId } : {}) } }));
+      const options = pickOptions(pick);
+      result = obj(await this.request("daemon_call", {
+        op: {
+          op: "orc_chat",
+          project_id,
+          text,
+          ...(commandId ? { command_id: commandId } : {}),
+          ...(pick ? { model: { instance_id: pick.instance_id, model: pick.model }, ...(options ? { options } : {}) } : {}),
+        },
+      }));
     } catch (error) {
       if (echo) this.state.threads[project_id] = this.state.threads[project_id]?.filter(item => item !== echo) ?? [];
       throw error;
@@ -899,6 +917,8 @@ export class DaemonStore {
     ]);
     const accounts = arr(obj(accountsRaw)["accounts"]).map(obj);
     const enabled = accounts.filter((a) => a["enabled"] !== false && typeof a["instance_id"] === "string");
+    // The message box picks from the same discovered accounts: one group per account and model.
+    this.modelCatalog = catalogFromAccounts(accountsRaw);
     const formatAccount = (a: Record<string, unknown>, model?: string | null): string => {
       const display = sOrNull(a["display_name"]);
       const driver = sOrNull(a["driver"]) ?? sOrNull(a["vendor"]) ?? "";
@@ -921,11 +941,13 @@ export class DaemonStore {
       if (acct) {
         const label = formatAccount(acct, sOrNull(entry["model"]));
         this.chatProvider = label || null;
+        this.chatModel = { instance_id: id, model: sOrNull(entry["model"]) ?? "" };
         return this.chatProvider;
       }
     }
     const first = enabled[0];
     this.chatProvider = first ? formatAccount(first) || null : null;
+    this.chatModel = first ? { instance_id: s(first["instance_id"]), model: sOrNull(first["default_model"]) ?? "" } : null;
     return this.chatProvider;
   }
 
@@ -1277,6 +1299,13 @@ export class DaemonStore {
   subThread(id: string | null): SubThread | null {
     return id ? (this.state.subThreads.find((s) => s.id === id) ?? null) : null;
   }
+}
+
+/** The turn's options as the daemon takes them; undefined (not `{}`) when none is set. */
+function pickOptions(pick: ChatModelPick | null | undefined): TurnOptions | undefined {
+  const options = pick?.options;
+  if (!options || (!options.reasoning_effort && typeof options.fast_mode !== "boolean")) return undefined;
+  return options;
 }
 
 /** The app-wide singleton. */
