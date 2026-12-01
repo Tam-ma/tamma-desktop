@@ -3,7 +3,7 @@
  * helpers shared across conversation cards, dock rows, and Tamma AI runs.
  */
 import { i18n } from "../i18n/i18n.svelte";
-import type { RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
+import type { CompletionNextStep, RunCompletionItem, SubThreadMeta, SubThreadStatus } from "../ipc/types";
 
 /**
  * True ONLY when a confirmed `WORKFLOW.COMPLETION.CHECKED` event reported
@@ -32,6 +32,31 @@ export function notFinishedReason(completion: RunCompletionItem): string {
   const anyReason = completion.checks.find((c) => c.reason.trim().length > 0);
   if (anyReason) return anyReason.reason.trim();
   return i18n.t("completion.defaultReason");
+}
+
+/** Localizes a completion `next_step` button label by action while preserving review counts. */
+export function localizedNextStepLabel(step: CompletionNextStep): string {
+  switch (step.action) {
+    case "rerun_tests":
+      return i18n.t("completion.nextStep.rerunTests");
+    case "continue":
+      return i18n.t("completion.nextStep.continue");
+    case "answer_decision":
+      return step.label.toLowerCase().includes("confirm")
+        ? i18n.t("completion.nextStep.confirmCompletion")
+        : i18n.t("completion.nextStep.answerDecision");
+    case "address_review": {
+      const match = /\b(\d+)\b/.exec(step.label);
+      if (match) {
+        const count = Number(match[1]);
+        if (count === 1) return i18n.t("completion.nextStep.addressReviewOne");
+        if (count > 1) return i18n.t("completion.nextStep.addressReviewMany", { count: String(count) });
+      }
+      return i18n.t("completion.nextStep.addressReview");
+    }
+    default:
+      return step.label;
+  }
 }
 
 /** Identifies the run's lead agent in the dock vs delegated sub-agents. */

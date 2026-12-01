@@ -240,8 +240,8 @@ async fn brain_ipc_free_then_paid_full_run() {
     assert_eq!(reg["key_thumbprint"], st["key_thumbprint"]);
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "not_finished", "{run}");
-    assert_eq!(run["completion_check"]["verdict"], "not_finished");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(run["completion_check"].is_null(), "{run}");
     assert_eq!(run["children"].as_array().unwrap().len(), 2);
     assert_eq!(run["children_completed"], 2);
     assert!(mock.fan_in_verified());
@@ -393,8 +393,8 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         )
         .await
         .unwrap();
-    assert_eq!(run["status"], "not_finished", "{run}");
-    assert_eq!(run["completion_check"]["verdict"], "not_finished");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(run["completion_check"].is_null(), "{run}");
 
     // The non-enforcing account was skipped; the enforcing one ran with the exact restrictions.
     assert!(factory.account("lax").requests().is_empty());
@@ -591,14 +591,14 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     // Silent refresh before expiry, then after the Brain rejects an expired seat.
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "not_finished", "{run}");
-    assert_eq!(run["completion_check"]["verdict"], "not_finished");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(run["completion_check"].is_null(), "{run}");
     assert_eq!(auth.count("/api/v1/token/refresh"), 1);
     let current = auth.minted_seats().last().cloned().unwrap();
     mock.ledger().revoke(&current);
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "not_finished", "{run}");
-    assert_eq!(run["completion_check"]["verdict"], "not_finished");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(run["completion_check"].is_null(), "{run}");
     assert_eq!(auth.count("/api/v1/token/refresh"), 2);
     assert!(!auth.reuse_detected());
     responses.push(run);
@@ -669,7 +669,7 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
         loop {
             let s = c.call("workflow.status", query.clone()).await.unwrap();
             if s["status"] != "running" {
-                assert_eq!(s["status"], "not_finished", "{s}");
+                assert_eq!(s["status"], "completed", "{s}");
                 assert_eq!(s["completion_check"]["verdict"], "not_finished");
                 break;
             }

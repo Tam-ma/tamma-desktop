@@ -605,11 +605,10 @@ describe("Tam golden completion stamp", () => {
     expect(screen.queryByTestId("tam-stamp")).toBeNull();
     failedView.unmount();
 
-    // Standalone Tamma AI run recorded under `brain-{runId}` with `not_finished` gets the
-    // completion card and "Not finished" chip, never the stamp.
-    expect(runStatusKey("not_finished")).toBe("tammaAi.run.status.not_finished");
-    expect(isTerminalRunStatus("not_finished")).toBe(true);
-    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-3", status: "not_finished" };
+    // Standalone Tamma AI run keeps its own `completed` status while its separate
+    // `WORKFLOW.COMPLETION.CHECKED` verdict (`brain-{runId}`) is `not_finished`,
+    // showing the "Not finished" chip and card and never the stamp.
+    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-3", status: "completed" };
     applyStoredEvents(
       daemon.state,
       [
@@ -632,6 +631,55 @@ describe("Tam golden completion stamp", () => {
     expect(within(unfinishedCard).queryByTestId("tam-stamp")).toBeNull();
     expect(unfinishedCard).toHaveTextContent("Not finished: No project-bound merge or pull request receipt.");
     unfinishedAi.unmount();
+
+    // Standalone historical / completed Tamma AI run with NO completion event recorded shows
+    // neither "Not finished" nor the stamp.
+    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-history", status: "completed" };
+    const historyView = render(TammaAiPanel);
+    const historyCard = screen.getByTestId("tamma-ai-run-status");
+    expect(within(historyCard).getByTestId("tamma-ai-run-state")).not.toHaveTextContent("Not finished");
+    expect(within(historyCard).queryByTestId("tam-stamp")).toBeNull();
+    expect(within(historyCard).queryByTestId("run-completion-card")).toBeNull();
+    historyView.unmount();
+  });
+
+  it("localizes completion next-step action buttons in Arabic", () => {
+    const cases: Array<{ action: string; label: string; expectedAr: string }> = [
+      { action: "rerun_tests", label: "Re-run tests", expectedAr: "إعادة تشغيل الاختبارات" },
+      { action: "address_review", label: "Address 1 review comment", expectedAr: "معالجة تعليق مراجعة واحد" },
+      { action: "answer_decision", label: "Confirm completion", expectedAr: "تأكيد الإتمام" },
+      { action: "continue", label: "Continue", expectedAr: "متابعة" },
+    ];
+    for (const c of cases) {
+      resetAll();
+      i18n.setExperimental(["arabic"]);
+      i18n.setLocale("ar");
+      daemon.state.projects = [makeProject("shop", "shop-utils")];
+      daemon.state.activeProjectId = "shop";
+      applyStoredEvents(
+        daemon.state,
+        [
+          storedEv(
+            "WORKFLOW.COMPLETION.CHECKED",
+            {
+              workflow_id: `wf-ar-${c.action}`,
+              verdict: "not_finished",
+              checks: [{ id: "tests_on_base", ok: false, reason: "Failed" }],
+              asked_items: [],
+              missing_items: [],
+              summary: "Failed",
+              next_step: { action: c.action, label: c.label },
+            },
+            [{ key: "projectId", value: "shop" }],
+          ),
+        ],
+        false,
+        [],
+      );
+      const { unmount } = render(OrcThread);
+      expect(screen.getByTestId("completion-next-step")).toHaveTextContent(c.expectedAr);
+      unmount();
+    }
   });
 });
 

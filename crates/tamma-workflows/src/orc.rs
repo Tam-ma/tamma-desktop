@@ -1075,12 +1075,13 @@ impl Workflows {
                 },
                 &now,
             )?;
-            // Project chat belongs to the currently active runs. Pin its membership now
-            // so resuming a run later cannot incorporate subsequent unrelated chat.
+            // Pin project chat into completion_inputs only when a single workflow is active
+            // in this project; concurrent runs receive targeted steers instead of sharing chat.
             tx.execute(
                 "INSERT INTO completion_inputs (workflow_id, input_id, text, created_at)
                  SELECT workflow_id, ?2, ?3, ?4 FROM workflows
-                 WHERE project_id = ?1 AND status IN ('running', 'waiting')",
+                 WHERE project_id = ?1 AND status IN ('running', 'waiting')
+                   AND (SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running', 'waiting')) = 1",
                 params![project, id, text, now],
             )?;
             ev(

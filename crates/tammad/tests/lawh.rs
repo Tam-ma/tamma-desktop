@@ -173,7 +173,7 @@ async fn design_gate_resumes_once_across_restart() {
     let gates = call(&mut c, "lawh.gates", json!({})).await;
     assert_eq!(gates["gates"][0]["state"], "consumed", "{gates}");
     let status = call(&mut c, "workflow.status", json!({"workflow_id": wf})).await;
-    assert_eq!(status["status"], "not_finished", "{status}");
+    assert_eq!(status["status"], "completed", "{status}");
     daemon.shutdown().await;
 
     // A second restart never resumes again.
@@ -414,7 +414,7 @@ async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
     let resolved = task(&mut c, &wf, "resolved").await;
     assert_eq!(resolved["task_id"], pending_task["task_id"]);
     let wf_status = call(&mut c, "workflow.status", json!({"workflow_id": wf})).await;
-    assert_eq!(wf_status["status"], "not_finished", "{wf_status}");
+    assert_eq!(wf_status["status"], "completed", "{wf_status}");
 
     // 8. Verify committed DCB store events came from real Lawh + Workflows (never journal-only).
     let types = store_types(&mut c).await;

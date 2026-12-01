@@ -84,7 +84,7 @@ fn missing_reviewer_at_review_time_asks_instead_of_failing() {
     assert_eq!(review["action_key"], "document-type:plan");
     assert_eq!(review["subject"]["user_review"], true, "{review}");
     let done = respond(&wf, &review, "accept", json!({}));
-    assert_eq!(done["workflow"]["status"], "not_finished", "{done}");
+    assert_eq!(done["workflow"]["status"], "completed", "{done}");
     let reviews = h
         .agent
         .calls()

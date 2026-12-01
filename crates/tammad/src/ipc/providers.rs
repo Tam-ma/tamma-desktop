@@ -216,10 +216,15 @@ fn call(
             turns
                 .respond(&p.turn_id, &p.request_id, p.decision, p.reason.as_deref())
                 .and_then(|v| {
+                    let decision = v["decision"].as_str().unwrap_or("recorded");
+                    let note = match p.reason.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(reason) => format!("Tool approval: {decision} — {reason}"),
+                        None => format!("Tool approval: {decision}"),
+                    };
                     record(
                         &p.turn_id,
                         &format!("{}:{}", p.turn_id, p.request_id),
-                        &format!("Tool approval: {}", v["decision"]),
+                        &note,
                     )?;
                     Ok(v)
                 })

@@ -675,7 +675,7 @@ async fn plan_review_uses_a_different_signed_in_account() {
             .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
             .await
             .unwrap();
-        assert_eq!(resumed["status"], "not_finished", "{resumed}");
+        assert_eq!(resumed["status"], "completed", "{resumed}");
         assert_eq!(factory.account("a").requests().len(), 3);
         assert_eq!(factory.account("b").requests().len(), 2);
         daemon.shutdown().await;

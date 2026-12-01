@@ -13,7 +13,7 @@
   import type { CompletionNextStep, RunCompletionItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { isCompletionAllDone, notFinishedReason } from "../../workflows/completion";
+  import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
   import RunCostLine from "./RunCostLine.svelte";
@@ -115,7 +115,7 @@
             data-testid="completion-next-step"
             data-action={completion.nextStep.action}
           >
-            {completion.nextStep.label}
+            {localizedNextStepLabel(completion.nextStep)}
           </button>
           {#if actionError}
             <span class="text-2xs text-danger" role="alert">{actionError}</span>

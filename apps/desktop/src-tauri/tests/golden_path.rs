@@ -140,6 +140,7 @@ async fn bridge_requires_consent_for_registration_and_previously_registered_runs
 
 #[derive(Debug)]
 struct TestForge {
+    repo: std::path::PathBuf,
     bare: std::path::PathBuf,
     github: tamma_connectors::testing::FakeProviders,
 }
@@ -152,7 +153,63 @@ impl tamma_connectors::http::HttpTransport for TestForge {
         use std::io::Write;
         use std::process::Stdio;
         if !req.url.starts_with("https://github.com/example/repo.git/") {
-            return self.github.send(req);
+            let mut resp = self.github.send(req)?;
+            if req.method == "PUT"
+                && req.url.contains("/repos/example/repo/pulls/")
+                && req.url.ends_with("/merge")
+                && resp.status == 200
+            {
+                let pr_num: u64 = req
+                    .url
+                    .trim_end_matches("/merge")
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1);
+                if let Some(pr) = self.github.gh_pr("example/repo", pr_num) {
+                    let base_oid = git(&self.bare, &["rev-parse", "refs/heads/main"]);
+                    let tree = git(
+                        &self.bare,
+                        &["rev-parse", &format!("{}^{{tree}}", pr.head_sha)],
+                    );
+                    let merge_oid = git(
+                        &self.bare,
+                        &[
+                            "-c",
+                            "user.name=GitHub",
+                            "-c",
+                            "user.email=merge@example.invalid",
+                            "-c",
+                            "commit.gpgsign=false",
+                            "commit-tree",
+                            &tree,
+                            "-p",
+                            &base_oid,
+                            "-p",
+                            &pr.head_sha,
+                            "-m",
+                            &format!("Merge pull request #{pr_num}"),
+                        ],
+                    );
+                    git(&self.bare, &["update-ref", "refs/heads/main", &merge_oid]);
+                    git(
+                        &self.repo,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            self.bare.to_str().unwrap(),
+                            "refs/heads/main:refs/remotes/origin/main",
+                        ],
+                    );
+                    self.github
+                        .gh_set_pr_merge_sha("example/repo", pr_num, &merge_oid);
+                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp.body) {
+                        parsed["sha"] = json!(merge_oid);
+                        resp.body = serde_json::to_vec(&parsed).unwrap();
+                    }
+                }
+            }
+            return Ok(resp);
         }
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.bare)
@@ -231,7 +288,7 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     let mut regression_test =
         String::from("require('node:assert/strict').equal(require('./page')(25,10),3);");
     if failure == Some("tests_on_base") {
-        regression_test.push_str("if(require('child_process').execSync('git branch --show-current').toString().trim()==='main') process.exit(1);");
+        regression_test.push_str("if(require('child_process').execSync('git rev-parse --abbrev-ref HEAD').toString().trim()==='HEAD') process.exit(1);");
     }
     git(&repo, &["add", "."]);
     git(
@@ -242,6 +299,7 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     git(&repo, &["config", "user.email", "local@example.invalid"]);
     progress("starting daemon");
     let forge = std::sync::Arc::new(TestForge {
+        repo: repo.clone(),
         bare: home.dir.path().join("remote.git"),
         github: Default::default(),
     });
@@ -475,8 +533,8 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
     let check = &result["completion_check"];
+    assert_eq!(result["status"], "completed", "{result}");
     if let Some(failed) = failure {
-        assert_eq!(result["status"], "not_finished", "{result}");
         assert_eq!(check["verdict"], "not_finished", "{check}");
         let failures: Vec<_> = check["checks"]
             .as_array()
@@ -578,7 +636,14 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
             if revise {
                 assert!(sources.iter().any(|s| s == "Include a regression test."));
             }
-            assert_eq!(evidence["base_commit"], state["head"]);
+            let expected_base = if remote {
+                result["outputs"]["merge"]["merge_sha"]
+                    .as_str()
+                    .unwrap_or_default()
+            } else {
+                state["head"].as_str().unwrap_or_default()
+            };
+            assert_eq!(evidence["base_commit"], expected_base);
             assert_eq!(evidence["test_results"].as_array().unwrap().len(), 2);
         }
         in_worktree |= prompt.contains("Write a failing regression test");

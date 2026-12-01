@@ -145,7 +145,6 @@
         daemon.state.completions[run.workflowId] ??
         null}
       {@const runBlocked =
-        run.status === "not_finished" ||
         run.status === "failed" ||
         run.status === "cancelled" ||
         run.status === "halted" ||
@@ -154,11 +153,20 @@
         run.status === "running" ||
         run.status === "awaiting_children"}
       {@const allDone = !runBlocked && isCompletionAllDone(completion)}
+      {@const completionNotFinished = !runBlocked && completion?.verdict === "not_finished"}
       <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">{i18n.t("tammaAi.run.statusHeading")}</span>
-          <span class="chip" data-testid="tamma-ai-run-state" data-status={allDone ? "done" : run.status}>
-            {allDone ? i18n.t("tammaAi.run.status.done") : i18n.t(runStatusKey(run.status) as MessageKey)}
+          <span
+            class="chip"
+            data-testid="tamma-ai-run-state"
+            data-status={allDone ? "done" : completionNotFinished ? "not_finished" : run.status}
+          >
+            {allDone
+              ? i18n.t("tammaAi.run.status.done")
+              : completionNotFinished
+                ? i18n.t("tammaAi.run.status.not_finished")
+                : i18n.t(runStatusKey(run.status) as MessageKey)}
           </span>
         </div>
         {#if completion && (!runBlocked || completion.verdict === "not_finished")}

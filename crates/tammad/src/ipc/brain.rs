@@ -119,23 +119,7 @@ pub(crate) async fn dispatch(
                     .recorded_brain_completion(id)
                     .map_err(|e| RpcError::new(e.code, e.message))?
                 {
-                    if run["status"] == "completed" && check["verdict"] == "not_finished" {
-                        run["status"] = json!("not_finished");
-                        if run.get("outcome").is_some() {
-                            run["outcome"] = json!("not_finished");
-                        }
-                    }
                     run["completion_check"] = check;
-                } else if run["status"] == "completed" {
-                    // Protocol receipts alone cannot certify that a user's request is finished.
-                    run["status"] = json!(if run["active"] == true {
-                        "running"
-                    } else {
-                        "not_finished"
-                    });
-                    if run.get("outcome").is_some() {
-                        run["outcome"] = run["status"].clone();
-                    }
                 }
             }
             Ok(())

@@ -590,6 +590,8 @@ struct WorkflowRef {
     wait: Option<bool>,
     #[serde(default)]
     command_id: Option<String>,
+    #[serde(default)]
+    force_retest: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -938,7 +940,7 @@ impl Workflows {
             let wf = load_workflow(tx, &p.workflow_id)?;
             match wf.status.as_str() {
                 "running" | "waiting" | "escalated" => Ok(()),
-                "failed" | "not_finished" => {
+                "failed" => {
                     if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
                         if let Some(cp) = error["checkpoint_id"].as_str() {
                             let row = serde_json::from_value(error["archived_worktree"].clone())?;
@@ -954,6 +956,21 @@ impl Workflows {
                         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1",
                         params![wf.workflow_id, now],
                     )?;
+                    wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
+                }
+                "completed"
+                    if wf
+                        .outputs
+                        .get("completion_check")
+                        .and_then(|c| c["verdict"].as_str())
+                        == Some("not_finished") =>
+                {
+                    let sql = if p.force_retest {
+                        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache'), updated_at = ?2 WHERE workflow_id = ?1"
+                    } else {
+                        "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check'), updated_at = ?2 WHERE workflow_id = ?1"
+                    };
+                    tx.execute(sql, params![wf.workflow_id, now])?;
                     wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}))
                 }
                 other => Err(WorkflowError::conflict(format!("workflow {} is {other} and cannot resume", wf.workflow_id))
@@ -1579,20 +1596,21 @@ impl Workflows {
                 if crate::completion::user_sources(tx, wf)? != assessment.sources {
                     return Ok(None);
                 }
-                let check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
-                let (state, kind) = if check["verdict"] == "all_done" {
-                    ("completed", "WORKFLOW.RUN.COMPLETED")
-                } else {
-                    ("not_finished", "WORKFLOW.RUN.UNFINISHED")
-                };
+                let _check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
                 tx.execute(
-                    "UPDATE workflows SET status = ?2, updated_at = ?3
-                     WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
-                    params![wf.workflow_id, state, now, wf.generation],
+                    "UPDATE workflows SET status = 'completed', updated_at = ?2
+                     WHERE workflow_id = ?1 AND status = 'running' AND generation = ?3",
+                    params![wf.workflow_id, now, wf.generation],
                 )?;
-                wf_event(tx, kind, wf, state, json!({"accepted": wf.accepted.len()}))?;
-                self.finish_occurrence(tx, wf, state, &now)?;
-                Ok(Some(state.into()))
+                wf_event(
+                    tx,
+                    "WORKFLOW.RUN.COMPLETED",
+                    wf,
+                    "completed",
+                    json!({"accepted": wf.accepted.len()}),
+                )?;
+                self.finish_occurrence(tx, wf, "completed", &now)?;
+                Ok(Some("completed".into()))
             });
         };
         if wf.dry_run {
@@ -2193,14 +2211,19 @@ impl Workflows {
         Ok(change)
     }
 
-    /// Records the latest local reviewer verdict for a `tamma-ai.*` workflow run.
-    pub fn record_cloud_review(&self, wf: &WorkflowRow, approved: bool) -> Result<()> {
+    /// Records the latest local reviewer verdict and open issue count for a `tamma-ai.*` run.
+    pub fn record_cloud_review(
+        &self,
+        wf: &WorkflowRow,
+        approved: bool,
+        open_comments: usize,
+    ) -> Result<()> {
         self.save_stage_state(
             &wf.workflow_id,
             "cloud_review",
             &json!({
                 "verdict": if approved { "approve" } else { "request_changes" },
-                "open_comments": 0,
+                "open_comments": open_comments,
             }),
         )
     }

@@ -267,7 +267,7 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     };
     assert_eq!(task["kind"], "acceptance", "{task}");
     let r = call(&mut c, "task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "accept-1", "response": "accept"})).await;
-    assert_eq!(r["workflow"]["status"], "not_finished", "{r}");
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
     let bms = call(
         &mut c,
         "workflow.bookmarks",
@@ -321,7 +321,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     );
     fx.runner.outcomes(&[false, true]);
     let s = call(&mut c, "workflow.start", base).await;
-    assert_eq!(s["status"], "not_finished", "{s}");
+    assert_eq!(s["status"], "completed", "{s}");
     let performed: Vec<String> = fx
         .forge
         .performed()
@@ -538,7 +538,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     );
     assert_eq!(params["lint_command"], params["input"]["lint_command"]);
     let finished = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
-    assert_eq!(finished["status"], "not_finished", "{finished}");
+    assert_eq!(finished["status"], "completed", "{finished}");
     let stage = &finished["outputs"]["implement"];
     assert_eq!(stage["red"]["passed"], false);
     assert_eq!(stage["green"]["passed"], true);
@@ -627,7 +627,7 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
     assert_eq!(loser.rpc().and_then(stable), Some("TASK.REVISION.CONFLICT"));
     let status = settle(&mut c, &id).await;
     assert!(
-        status["status"] == "not_finished" || status["status"] == "rejected",
+        status["status"] == "completed" || status["status"] == "rejected",
         "{status}"
     );
     let types = store_types(&mut c).await;
@@ -659,7 +659,7 @@ async fn ac6_schedule_at_most_once_recovery() {
         json!({"schedule_id": "triage-hourly", "command_id": "run-1", "wait": true}),
     )
     .await;
-    assert_eq!(ok["workflow_status"], "not_finished");
+    assert_eq!(ok["workflow_status"], "completed");
     // Crash right after claiming an occurrence, before it is dispatched.
     fx.faults.arm("schedule.after_claim", 1);
     let e = call_err(
@@ -793,7 +793,7 @@ async fn implementation_report(scenario: &str) {
         )
         .await;
     }
-    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","brief":"Fix addition.","repo_path":repo,"dry_run":true});
+    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"dry_run":true});
     assert_eq!(
         call(&mut c, "workflow.start", args.clone()).await["status"],
         "dry_run_completed"
@@ -1063,6 +1063,10 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
     )
     .await;
     assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        result["completion_check"]["verdict"], "all_done",
+        "{result}"
+    );
 
     let calls = fake_provider::calls(home.dir.path());
     assert!(
@@ -1165,23 +1169,24 @@ async fn chat_context_reflects_live_run_status_after_completion() {
         }),
     )
     .await;
-    assert_eq!(resolved["workflow"]["status"], "not_finished", "{resolved}");
+    assert_eq!(resolved["workflow"]["status"], "completed", "{resolved}");
 
-    // 3. Next chat turn must see live store state: 0 active runs and wf_id not_finished.
+    // 3. Next chat turn must see live store state: 0 active runs and wf_id completed.
     call(
         &mut c,
         "orc.chat",
         json!({"text": "Start run 2 for negative total", "project_id": "shop"}),
     )
     .await;
-    let after = &fx.chat.calls()[1].prompt;
+    let calls = fx.chat.calls();
+    let after = &calls.last().unwrap().prompt;
     assert!(
         after.contains("0 active runs"),
         "expected 0 active runs after completion: {after}"
     );
     assert!(
-        after.contains(&wf_id) && after.contains("): not_finished ("),
-        "expected not_finished status for {wf_id} in live context: {after}"
+        after.contains(&wf_id) && after.contains("): completed ("),
+        "expected completed status for {wf_id} in live context: {after}"
     );
     assert!(
         !after.contains("active (waiting"),

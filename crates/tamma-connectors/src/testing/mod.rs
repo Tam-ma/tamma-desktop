@@ -209,6 +209,11 @@ impl FakeProviders {
         self.lock().gh.complete_check(id, conclusion);
     }
 
+    /// Records a real Git merge commit SHA for a merged pull request in test fixtures.
+    pub fn gh_set_pr_merge_sha(&self, repo: &str, number: u64, sha: &str) {
+        self.lock().gh.set_pr_merge_sha(repo, number, sha);
+    }
+
     /// A snapshot of one pull request.
     pub fn gh_pr(&self, repo: &str, number: u64) -> Option<GhPr> {
         self.lock().gh.pr(repo, number)
