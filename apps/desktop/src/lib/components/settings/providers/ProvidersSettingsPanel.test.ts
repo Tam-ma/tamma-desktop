@@ -54,6 +54,7 @@ describe("ProvidersSettingsPanel", () => {
         case "provider_acp_agents":
           return ["Kimi Code", "GLM Agent", "Qwen Code", "Goose"].map((name) => ({
             id: name.toLowerCase().replaceAll(" ", "-"), name, binary: "fixture", install: "fixture",
+            profile_env: name === "Kimi Code" ? "KIMI_CODE_HOME" : null,
           }));
         case "provider_account_list":
           return { accounts: daemonInstances };
@@ -249,6 +250,23 @@ describe("ProvidersSettingsPanel", () => {
       expect(within(picker).getByRole("option", { name })).toBeInTheDocument();
     }
     expect(picker).not.toHaveTextContent("acpRegistry:");
+  });
+
+  it("adds a Kimi Code account with a custom folder", async () => {
+    render(ProvidersSettingsPanel);
+    await userEvent.click(await screen.findByTestId("add-provider-btn"));
+    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    const picker = await wizard.findByRole("combobox", { name: "ACP agents" });
+    await within(picker).findByRole("option", { name: "Kimi Code" });
+    await userEvent.selectOptions(picker, "acpRegistry:kimi-code");
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    await userEvent.selectOptions(wizard.getByRole("combobox", {name: "Account folder"}), "custom");
+    await userEvent.type(wizard.getByRole("textbox", {name: "Folder path"}), "~/.kimi-work");
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    await wizard.findByTestId("wizard-panel-signin");
+    expect(daemonCalls).toContainEqual(expect.objectContaining({
+      op: "provider_account_register", driver: "acpRegistry:kimi-code", account_home: {custom: "~/.kimi-work"},
+    }));
   });
 
   it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {

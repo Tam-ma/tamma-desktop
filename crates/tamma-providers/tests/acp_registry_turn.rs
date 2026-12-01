@@ -69,6 +69,42 @@ fn registry_agent_runs_in_the_project() {
 }
 
 #[test]
+fn custom_folder_is_used_for_login_and_turns() {
+    let (tmp, hub) = fixture();
+    hub.verify_acp_session("kimi-work").unwrap();
+    let folders = tempfile::tempdir().unwrap();
+    let custom = folders.path().canonicalize().unwrap().join("work");
+    hub.update(
+        serde_json::from_value(json!({
+            "instance_id":"kimi-work", "account_home":{"custom":custom}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let status = hub
+        .detect(serde_json::from_value(json!({"instance_id":"kimi-work"})).unwrap())
+        .unwrap();
+    assert_ne!(status["auth_state"], "authenticated");
+    let env = hub.login_terminal_launch("kimi-work").unwrap().env;
+    assert!(env.contains(&("KIMI_CODE_HOME".into(), custom.display().to_string())));
+    for key in ["HOME", "USERPROFILE"] {
+        assert!(env.contains(&(key.into(), tmp.path().join(key).display().to_string())));
+    }
+    hub.verify_acp_session("kimi-work").unwrap();
+    let project = tmp.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let mut turn: TurnSpec =
+        serde_json::from_value(json!({"workflow_id":"wf","input":"hello","role":"implementer"}))
+            .unwrap();
+    turn.cwd = Some(project.canonicalize().unwrap());
+    assert_eq!(hub.run_turn(turn).unwrap()["status"], "completed");
+    assert_eq!(
+        std::fs::read_to_string(project.join("account-folder.txt")).unwrap(),
+        custom.to_str().unwrap()
+    );
+}
+
+#[test]
 fn registry_isolation_preserves_real_home() {
     let (tmp, hub) = fixture();
     let env = hub.login_terminal_launch("kimi-work").unwrap().env;

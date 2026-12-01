@@ -3663,9 +3663,7 @@ impl ProviderHub {
             .check_generation(&spec.instance_id, spec.expected_generation)?;
         let old = inner.state.registry.live(&spec.instance_id)?;
         if let Some(path) = spec.binary.as_deref() {
-            if let Some(agent) =
-                Self::acp_agent(&old.driver)?
-            {
+            if let Some(agent) = Self::acp_agent(&old.driver)? {
                 agent.program(Some(path))?;
             }
         }
@@ -3684,7 +3682,7 @@ impl ProviderHub {
         let inst = registry.update(spec)?.clone();
         if changing_folder {
             crate::account_folder::create_custom(&inst.account_home)?;
-            if inst.driver == crate::ids::DriverKind::Codex
+            if inst.driver.profile_env_var() == Some("CODEX_HOME")
                 && inst.account_home == crate::registry::AccountHome::Isolated
             {
                 self.layout.ensure(&inst.instance_id, &inst.driver)?;

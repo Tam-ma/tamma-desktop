@@ -60,10 +60,6 @@ const ISOLATION_VARS: &[&str] = &[
     "GEMINI_HOME",
     "CURSOR_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
-    "GOOSE_PATH_ROOT",
-    "KIMI_CODE_HOME",
-    "KIMI_SHARE_DIR",
-    "QWEN_HOME",
     "PATH",
 ];
 

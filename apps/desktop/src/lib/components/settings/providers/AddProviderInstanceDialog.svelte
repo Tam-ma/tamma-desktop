@@ -85,7 +85,8 @@
   let createdInstance = $state<ProviderInstance | null>(null);
 
   const selectedMeta = $derived(agents.find((agent) => agent.driverKind === selectedDriver) ?? getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
-  const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !selectedMeta.profileEnvVar);
+  const folderVariable = $derived(selectedMeta.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === selectedDriver)?.profileEnvVar);
+  const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !folderVariable);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -116,7 +117,7 @@
     const folderVariable = getDriverMeta(driver)?.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === driver)?.profileEnvVar;
     const alreadyUsed = providerSettingsStore.instances.some(instance => {
       const tool = getDriverMeta(instance.driver);
-      return tool?.driverKind === driver || (!!folderVariable && tool?.profileEnvVar === folderVariable);
+      return instance.driver === driver || (!!folderVariable && (instance.profileEnvVar ?? tool?.profileEnvVar) === folderVariable);
     });
     accountHome = alreadyUsed && (!driver.startsWith("acpRegistry:") || !!folderVariable) ? "isolated" : "system";
   }
@@ -485,7 +486,7 @@
             {#if isolationUnavailable}
               <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
             {:else}
-              <AccountFolder bind:home={accountHome} custom={!!selectedMeta.profileEnvVar} />
+              <AccountFolder bind:home={accountHome} custom={!!folderVariable} />
             {/if}
 
             <!-- Identity -->

@@ -92,7 +92,7 @@ impl AccountFolders<'_> {
             ));
         }
         if *mode == AccountHome::System
-            || (*driver == DriverKind::Codex && *mode == AccountHome::Isolated)
+            || (driver.profile_env_var() == Some("CODEX_HOME") && *mode == AccountHome::Isolated)
         {
             let var = if *driver == DriverKind::OpenCode {
                 Some("XDG_DATA_HOME")
@@ -116,7 +116,7 @@ impl AccountFolders<'_> {
         driver: &DriverKind,
         id: &ProviderInstanceId,
     ) -> Result<(), HubError> {
-        if *driver == DriverKind::Codex && *mode == AccountHome::Isolated {
+        if driver.profile_env_var() == Some("CODEX_HOME") && *mode == AccountHome::Isolated {
             let shared = self
                 .folder(&AccountHome::System, driver, id)
                 .filter(|p| p.is_absolute())

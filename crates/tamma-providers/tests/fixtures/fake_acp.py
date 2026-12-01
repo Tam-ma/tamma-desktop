@@ -27,6 +27,7 @@ for line in sys.stdin:
     elif method == "session/prompt":
         with open("reply.txt", "w", encoding="utf-8") as reply:
             reply.write(message["params"]["prompt"][0]["text"])
+        Path("account-folder.txt").write_text(os.environ["KIMI_CODE_HOME"], encoding="utf-8")
         result = {"stopReason": "end_turn"}
     else:
         continue

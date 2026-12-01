@@ -89,8 +89,8 @@
   let sectionError = $state<string | null>(null);
 
   const customModels = $derived(instance.customModels ?? modelPrefs.customModels);
-  const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const meta = $derived(getDriverMeta(instance.driver));
+  const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));
