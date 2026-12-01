@@ -76,7 +76,12 @@ impl ProfileLayout {
             state: root.join("xdg").join("state"),
             tmp: root.join("tmp"),
             secrets: root.join("secrets"),
-            driver_home: driver.profile_env_var().map(|_| root.join("driver-home")),
+            driver_home: match driver {
+                // Keep the locations these tools previously used under the private HOME.
+                DriverKind::Cursor => Some(root.join("home/.cursor")),
+                DriverKind::Pi => Some(root.join("home/.pi/agent")),
+                _ => driver.profile_env_var().map(|_| root.join("driver-home")),
+            },
             root,
         }
     }

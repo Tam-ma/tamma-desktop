@@ -33,14 +33,24 @@ impl AccountFolders<'_> {
             AccountHome::Custom(path) => Some(path.clone()),
             AccountHome::Isolated => {
                 let profile = self.layout.profile(id, driver);
-                Some(profile.driver_home.unwrap_or(profile.home))
+                if *driver == DriverKind::OpenCode {
+                    Some(profile.data.join("opencode"))
+                } else {
+                    Some(profile.driver_home.unwrap_or(profile.home))
+                }
             }
+            AccountHome::System if *driver == DriverKind::OpenCode => self
+                .env("XDG_DATA_HOME")
+                .or_else(|| Some(self.home()?.join(".local/share")))
+                .map(|base| base.join("opencode")),
             AccountHome::System => {
                 let var = driver.profile_env_var()?;
                 self.env(var).or_else(|| {
                     Some(self.home()?.join(match var {
                         "CLAUDE_CONFIG_DIR" => ".claude",
                         "CODEX_HOME" => ".codex",
+                        "CURSOR_CONFIG_DIR" => ".cursor",
+                        "PI_CODING_AGENT_DIR" => ".pi/agent",
                         "GEMINI_HOME" => ".gemini",
                         _ => return None,
                     }))
@@ -62,6 +72,25 @@ impl AccountFolders<'_> {
             }
         }
         Some(path)
+    }
+
+    pub fn prepare_codex(
+        &self,
+        mode: &AccountHome,
+        driver: &DriverKind,
+        id: &ProviderInstanceId,
+    ) -> Result<(), HubError> {
+        if *driver == DriverKind::Codex && *mode != AccountHome::System {
+            let shared = self
+                .folder(&AccountHome::System, driver, id)
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| HubError::invalid("Normal Codex home is unavailable"))?;
+            let account = self
+                .folder(mode, driver, id)
+                .ok_or_else(|| HubError::invalid("Codex account folder is unavailable"))?;
+            crate::codex_overlay::prepare(&shared, &account)?;
+        }
+        Ok(())
     }
 
     pub fn validate(
@@ -146,7 +175,7 @@ pub(crate) fn check_custom_path(path: &Path) -> Result<(), HubError> {
 }
 
 // Resolve existing ancestors even when a CLI hasn't created its default folder yet.
-fn resolved(path: &Path) -> Result<PathBuf, HubError> {
+pub(crate) fn resolved(path: &Path) -> Result<PathBuf, HubError> {
     match tamma_core::paths::canonicalize(path) {
         Ok(p) => Ok(p),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

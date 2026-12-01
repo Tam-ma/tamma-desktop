@@ -231,6 +231,8 @@ impl DriverKind {
         match self {
             DriverKind::ClaudeAgent => Some("CLAUDE_CONFIG_DIR"),
             DriverKind::Codex => Some("CODEX_HOME"),
+            DriverKind::Cursor => Some("CURSOR_CONFIG_DIR"),
+            DriverKind::Pi => Some("PI_CODING_AGENT_DIR"),
             DriverKind::Antigravity | DriverKind::Gemini => Some("GEMINI_HOME"),
             _ => None,
         }

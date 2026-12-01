@@ -185,8 +185,8 @@ async fn multi_account_isolation_registry_and_restart() {
         env_of("api-work"),
     );
     let providers_dir = home.root.path().join("providers");
-    assert!(work["HOME"].starts_with(providers_dir.join("claude-work").to_str().unwrap()));
-    assert!(personal["HOME"].starts_with(providers_dir.join("claude-personal").to_str().unwrap()));
+    assert_eq!(work["HOME"], "/real/home/of/user");
+    assert_eq!(personal["HOME"], work["HOME"]);
     assert_ne!(work["CLAUDE_CONFIG_DIR"], personal["CLAUDE_CONFIG_DIR"]);
     for env in [&work, &personal, &api_env] {
         for (k, v) in env {

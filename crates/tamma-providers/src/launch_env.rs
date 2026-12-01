@@ -54,6 +54,8 @@ const ISOLATION_VARS: &[&str] = &[
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "GEMINI_HOME",
+    "CURSOR_CONFIG_DIR",
+    "PI_CODING_AGENT_DIR",
     "PATH",
 ];
 
@@ -204,7 +206,6 @@ impl LaunchEnv {
         secret: Option<&str>,
     ) -> LaunchEnv {
         let mut vars = BTreeMap::new();
-        let system = instance.account_home != crate::registry::AccountHome::Isolated;
         for (k, v) in ambient {
             let ku = upper(k);
             let account_session = matches!(
@@ -218,30 +219,30 @@ impl LaunchEnv {
                     | "DBUS_SESSION_BUS_ADDRESS"
             );
             let account_path = ISOLATION_VARS.contains(&ku.as_str())
-                && (!["CLAUDE_CONFIG_DIR", "CODEX_HOME", "GEMINI_HOME"].contains(&ku.as_str())
+                && (![
+                    "CLAUDE_CONFIG_DIR",
+                    "CODEX_HOME",
+                    "GEMINI_HOME",
+                    "CURSOR_CONFIG_DIR",
+                    "PI_CODING_AGENT_DIR",
+                ]
+                .contains(&ku.as_str())
                     || Some(ku.as_str()) == instance.driver.profile_env_var());
-            if (BASE_ALLOWLIST.contains(&ku.as_str())
-                || system && (account_path || account_session))
+            if (BASE_ALLOWLIST.contains(&ku.as_str()) || account_path || account_session)
                 && !v.contains('\0')
             {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
                 vars.insert(ku, v.clone());
             }
         }
-        if !system {
+        if instance.account_home == crate::registry::AccountHome::Isolated {
             let p = |path: &std::path::Path| path.to_string_lossy().into_owned();
-            vars.insert("HOME".into(), p(&profile.home));
-            vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
-            vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
-            vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
-            vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
-            vars.insert("TMPDIR".into(), p(&profile.tmp));
-            if cfg!(windows) {
-                vars.insert("USERPROFILE".into(), p(&profile.home));
-                vars.insert("APPDATA".into(), p(&profile.config));
-                vars.insert("LOCALAPPDATA".into(), p(&profile.data));
-                vars.insert("TEMP".into(), p(&profile.tmp));
-                vars.insert("TMP".into(), p(&profile.tmp));
+            // OpenCode stores its authentication under XDG_DATA_HOME.
+            if instance.driver == crate::ids::DriverKind::OpenCode {
+                vars.insert("XDG_CONFIG_HOME".into(), p(&profile.config));
+                vars.insert("XDG_DATA_HOME".into(), p(&profile.data));
+                vars.insert("XDG_CACHE_HOME".into(), p(&profile.cache));
+                vars.insert("XDG_STATE_HOME".into(), p(&profile.state));
             }
             if let (Some(var), Some(dir)) =
                 (instance.driver.profile_env_var(), &profile.driver_home)
@@ -336,7 +337,7 @@ mod tests {
             .values()
             .all(|v| !v.contains("canary") && !v.contains("evil")));
         let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
-        assert_eq!(env.get("USER"), None);
+        assert_eq!(env.get("USER"), Some("local-user"));
         let vars = env.vars();
         for (k, v) in vars {
             assert!(!v.contains("canary"), "{k} leaked a canary");
@@ -353,7 +354,7 @@ mod tests {
         ] {
             assert!(!vars.contains_key(k), "{k} must be stripped");
         }
-        assert_eq!(env.get("HOME").unwrap(), profile.home.to_string_lossy());
+        assert_eq!(env.get("HOME"), Some("/real/home"));
         assert_eq!(
             env.get("CLAUDE_CONFIG_DIR").unwrap(),
             profile.driver_home.as_ref().unwrap().to_string_lossy()

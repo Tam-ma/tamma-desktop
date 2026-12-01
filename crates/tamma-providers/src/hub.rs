@@ -1477,6 +1477,11 @@ impl ProviderHub {
         }
         let profile = self.layout.ensure(&inst.instance_id, &inst.driver)?;
         let ambient = self.ambient_vars();
+        crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        }
+        .prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
         let secret = match &inst.credential {
             Some(CredentialBinding::Vault { reference }) => {
                 Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
@@ -1572,6 +1577,7 @@ impl ProviderHub {
         )?;
         let mut inst = registry.create(instance_spec, now)?.clone();
         self.layout.ensure(&inst.instance_id, &inst.driver)?;
+        folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
         if let Some(c) = &credential {
             let binding = self.bind_credential(&inst, c, inst.credential_generation)?;
             inst.credential = Some(binding.clone());
@@ -3374,11 +3380,18 @@ impl ProviderHub {
         let old = inner.state.registry.live(&spec.instance_id)?;
         let old_generation = old.credential_generation;
         if let Some(home) = &mut spec.account_home {
-            crate::account_folder::AccountFolders {
+            let ambient = self.ambient_vars();
+            let folders = crate::account_folder::AccountFolders {
                 layout: &self.layout,
-                ambient: &self.ambient_vars(),
+                ambient: &ambient,
+            };
+            folders.validate(home, &old.driver, &old.instance_id, &inner.state.registry)?;
+            if old.driver == crate::ids::DriverKind::Codex
+                && *home == crate::registry::AccountHome::Isolated
+            {
+                self.layout.ensure(&old.instance_id, &old.driver)?;
             }
-            .validate(home, &old.driver, &old.instance_id, &inner.state.registry)?;
+            folders.prepare_codex(home, &old.driver, &old.instance_id)?;
         }
         let inst = inner.state.registry.update(spec)?.clone();
         if old_generation != inst.credential_generation {

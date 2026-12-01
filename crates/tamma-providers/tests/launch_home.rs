@@ -1,0 +1,56 @@
+//! A private CLI folder must still have access to the user's home and keychain.
+#![allow(clippy::unwrap_used)]
+use tamma_providers::{
+    launch_env::LaunchEnv,
+    profiles::ProfileLayout,
+    registry::{AccountHome, InstanceSpec, Registry},
+};
+
+#[test]
+fn separate_claude_keeps_host_home() {
+    let temp = tempfile::tempdir().unwrap();
+    let layout = ProfileLayout::new(temp.path().join("providers")).unwrap();
+    let mut registry = Registry::default();
+    let instance = registry
+        .create(
+            InstanceSpec {
+                driver: "claude".into(),
+                instance_id: "work".into(),
+                account_home: AccountHome::Isolated,
+                ..Default::default()
+            },
+            0,
+        )
+        .unwrap();
+    let profile = layout
+        .ensure(&instance.instance_id, &instance.driver)
+        .unwrap();
+    let home = temp.path().join("user");
+    let custom = temp.path().join(".claude-work");
+    for (mode, expected) in [
+        (AccountHome::Isolated, profile.driver_home.clone().unwrap()),
+        (AccountHome::Custom(custom.clone()), custom),
+    ] {
+        let mut account = instance.clone();
+        account.account_home = mode;
+        let env = LaunchEnv::build(
+            &account,
+            &profile,
+            &[
+                ("HOME".into(), home.display().to_string()),
+                ("USERPROFILE".into(), home.display().to_string()),
+                ("claude_code_host_session_id".into(), "inherited".into()),
+                ("CLAUDE_CODE_MESSAGING_SOCKET".into(), "inherited".into()),
+            ],
+            None,
+        );
+        assert_eq!(
+            env.get("HOME"),
+            home.to_str(),
+            "CLI must keep the user's HOME"
+        );
+        assert_eq!(env.get("USERPROFILE"), home.to_str());
+        assert_eq!(env.get("CLAUDE_CONFIG_DIR"), expected.to_str());
+        assert!(env.vars().keys().all(|k| !k.starts_with("CLAUDE_CODE_")));
+    }
+}
