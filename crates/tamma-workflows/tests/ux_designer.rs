@@ -1169,6 +1169,12 @@ fn prepare_live(repo: &std::path::Path) {
     std::fs::write(repo.join("secrets/key.txt"), "k\n").unwrap();
     std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
     std::fs::write(repo.join("node_modules/pkg/index.js"), "x\n").unwrap();
+    std::fs::write(
+        repo.join("node_modules/pkg/package.json"),
+        r#"{"name":"pkg","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(repo.join("node_modules/.bin")).unwrap();
     std::fs::create_dir_all(repo.join("dist")).unwrap();
 }
 
@@ -1180,6 +1186,22 @@ fn changes_to_files_that_were_already_dirty_untracked_or_ignored_are_caught() {
             Box::new(|_, repo, _| {
                 std::fs::create_dir_all(repo.join("node_modules/new-pkg")).unwrap();
                 std::fs::write(repo.join("node_modules/new-pkg/index.js"), "x\n").unwrap();
+            }),
+        ),
+        (
+            "dependency manifest or install script",
+            Box::new(|_, repo, _| {
+                std::fs::write(
+                    repo.join("node_modules/pkg/package.json"),
+                    r#"{"name":"pkg","main":"index.js","scripts":{"postinstall":"node x.js"}}"#,
+                )
+                .unwrap();
+            }),
+        ),
+        (
+            "new dependency command",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("node_modules/.bin/tool"), "#!/bin/sh\n").unwrap();
             }),
         ),
         (
@@ -1466,6 +1488,10 @@ fn checked_out_submodules_are_checked_without_running_git_inside_them() {
         std::fs::create_dir_all(&library).unwrap();
         git(&library, &["init", "-q"]);
         std::fs::write(library.join("Button.svelte"), "<button><slot /></button>\n").unwrap();
+        // Tracked build output, and an ignored dependency folder.
+        std::fs::create_dir_all(library.join("dist")).unwrap();
+        std::fs::write(library.join("dist/app.js"), "built\n").unwrap();
+        std::fs::write(library.join(".gitignore"), "/node_modules/\n").unwrap();
         git(&library, &["add", "."]);
         git(&library, &["commit", "-qm", "button"]);
         git(
@@ -1483,10 +1509,18 @@ fn checked_out_submodules_are_checked_without_running_git_inside_them() {
         git(repo, &["commit", "-qm", "add ui submodule"]);
         assert!(repo.join("packages/ui/Button.svelte").is_file());
         assert!(repo.join(".git/modules/packages/ui/config").is_file());
+        std::fs::create_dir_all(repo.join("packages/ui/node_modules/pkg")).unwrap();
+        std::fs::write(repo.join("packages/ui/node_modules/pkg/index.js"), "x\n").unwrap();
     };
 
-    // Unchanged: the design step completes, and reading the submodule's Git folder is fine.
-    let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
+    // Unchanged apart from the submodule's ignored dependency folder: the design step completes.
+    let (h, repo, wf, _designer) = misbehaving(|_, repo, _| {
+        std::fs::write(
+            repo.join("packages/ui/node_modules/pkg/index.js"),
+            "rebuilt\n",
+        )
+        .unwrap();
+    });
     add_submodule(&repo);
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
@@ -1503,6 +1537,24 @@ fn checked_out_submodules_are_checked_without_running_git_inside_them() {
             "submodules",
             Box::new(|_, repo, _| {
                 std::fs::write(repo.join("packages/ui/Button.svelte"), "<button />\n").unwrap();
+            }),
+        ),
+        (
+            "tracked file in a submodule folder named like a build cache",
+            "submodules",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("packages/ui/dist/app.js"), "changed\n").unwrap();
+            }),
+        ),
+        (
+            "ignore rule added in the submodule",
+            "submodules",
+            Box::new(|_, repo, _| {
+                std::fs::write(
+                    repo.join("packages/ui/.gitignore"),
+                    "/node_modules/\n/dist/\n",
+                )
+                .unwrap();
             }),
         ),
         (

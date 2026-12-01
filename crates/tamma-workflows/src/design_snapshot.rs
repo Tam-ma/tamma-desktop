@@ -77,10 +77,24 @@ const BUILD_CACHE_DIRS: &[&str] = &[
 ];
 
 /// Ignored dependency folders. Hashing every installed file would be too slow, and tools keep
-/// caches inside them, but their code runs in later builds. So the names of their top-level
-/// entries (each installed package; dot-named caches aside) are compared: adding, removing or
-/// replacing a package is caught, an edit inside an existing package is not.
+/// caches inside them, but their code runs in later builds. So each one is summarised
+/// ([`describe_dependencies`]): every top-level entry (including `.bin` and other dot-named
+/// entries) with its kind and symlink target, the links in `.bin`, and each package's manifest.
+/// Adding, removing or replacing a package, editing its manifest or install scripts, or
+/// repointing a command link is caught; an edit to a package's code files is not.
 const DEPENDENCY_DIRS: &[&str] = &["node_modules", ".venv", "venv", "Pods"];
+
+/// Dot-named caches that tools rewrite inside dependency folders, left out of the summary.
+const DEPENDENCY_CACHES: &[&str] = &[
+    ".cache",
+    ".vite",
+    ".turbo",
+    ".parcel-cache",
+    ".modules.yaml",
+];
+
+/// Package manifests hashed inside a dependency folder's packages.
+const PACKAGE_MANIFESTS: &[&str] = &["package.json", "pyvenv.cfg", "Manifest.lock"];
 
 pub(crate) const UNAVAILABLE: &str = "UX_DESIGN.SNAPSHOT_UNAVAILABLE";
 pub(crate) const SNAPSHOT_MODIFIED: &str = "UX_DESIGN.SNAPSHOT_MODIFIED";
@@ -561,14 +575,15 @@ impl LiveFingerprint {
                 .strip_prefix("160000 ")
                 .and_then(|rest| rest.split_once('\t'))
             {
-                describe_entry(root, path.1, &mut budget, &mut listing);
+                let submodule = Shortcuts::IfIgnoredIn(path.1);
+                describe_entry(root, path.1, submodule, &mut budget, &mut listing);
             }
         }
         parts.insert("submodules", hex::encode(listing.finalize()));
         let untracked = run_ok(&["ls-files", "-z", "--others", "--exclude-standard"])?;
         let mut listing = Sha256::new();
         for path in nul_separated(&untracked) {
-            describe_entry(root, &path, &mut budget, &mut listing);
+            describe_entry(root, &path, Shortcuts::Always, &mut budget, &mut listing);
         }
         parts.insert("untracked", hex::encode(listing.finalize()));
         let ignored = run_ok(&[
@@ -581,7 +596,7 @@ impl LiveFingerprint {
         ])?;
         let mut listing = Sha256::new();
         for path in nul_separated(&ignored) {
-            describe_entry(root, &path, &mut budget, &mut listing);
+            describe_entry(root, &path, Shortcuts::Always, &mut budget, &mut listing);
         }
         parts.insert("ignored", hex::encode(listing.finalize()));
         Some(LiveFingerprint {
@@ -625,8 +640,77 @@ struct LiveBudget {
     truncated: bool,
 }
 
+/// When build caches and dependency folders may be summarised instead of hashed in full.
+#[derive(Clone, Copy)]
+enum Shortcuts<'a> {
+    /// Ignored listings from Git: every folder given is already known to be ignored.
+    Always,
+    /// Inside the submodule checked out at this path, where Git is not run: only folders that
+    /// the submodule's own `.gitignore` files ignore by name. Those files are hashed in the same
+    /// walk, so adding an ignore rule is itself a change. Anything else is hashed in full, so
+    /// tracked files in a folder named like a build cache are still checked.
+    IfIgnoredIn(&'a str),
+}
+
+impl Shortcuts<'_> {
+    fn allow(self, root: &Path, folder: &str) -> bool {
+        match self {
+            Shortcuts::Always => true,
+            Shortcuts::IfIgnoredIn(submodule) => ignored_by_name(root, submodule, folder),
+        }
+    }
+}
+
+/// Whether a `.gitignore` in the submodule at `submodule`, in `folder`'s parent or any folder
+/// between them, ignores `folder` with a plain name or path rule (`node_modules`,
+/// `/node_modules/`, `**/dist`, `web/dist/`). Negations and wildcards are not interpreted, so
+/// anything unusual is hashed in full.
+fn ignored_by_name(root: &Path, submodule: &str, folder: &str) -> bool {
+    let Some(inside) = folder
+        .strip_prefix(submodule)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = inside.split('/').collect();
+    let name = parts[parts.len() - 1];
+    (0..parts.len()).any(|depth| {
+        let base = std::iter::once(submodule)
+            .chain(parts[..depth].iter().copied())
+            .collect::<Vec<_>>()
+            .join("/");
+        // `folder` relative to this `.gitignore`.
+        let wanted = parts[depth..].join("/");
+        let Ok(rules) = std::fs::read_to_string(root.join(&base).join(".gitignore")) else {
+            return false;
+        };
+        rules.lines().any(|rule| {
+            let rule = rule.trim();
+            if rule.is_empty() || rule.starts_with('#') || rule.starts_with('!') {
+                return false;
+            }
+            let rule = rule.strip_suffix('/').unwrap_or(rule);
+            let rule = rule.strip_prefix("**/").unwrap_or(rule);
+            match rule.strip_prefix('/') {
+                // Anchored to this `.gitignore`'s folder.
+                Some(path) => path == wanted,
+                // A path with a `/` is also relative to this folder.
+                None if rule.contains('/') => rule == wanted,
+                // A bare name matches at any depth.
+                None => rule == name,
+            }
+        })
+    })
+}
+
 /// Hashes one line per file under `relative` (a file or, for ignored listings, a folder).
-fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mut Sha256) {
+fn describe_entry(
+    root: &Path,
+    relative: &str,
+    shortcuts: Shortcuts<'_>,
+    budget: &mut LiveBudget,
+    out: &mut Sha256,
+) {
     if budget.entries == 0 {
         budget.truncated = true;
         return;
@@ -642,7 +726,9 @@ fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mu
     let kind = metadata.file_type();
     if kind.is_dir() {
         let name = trimmed.rsplit('/').next().unwrap_or(trimmed);
-        if BUILD_CACHE_DIRS.contains(&name) {
+        let summarise = (BUILD_CACHE_DIRS.contains(&name) || DEPENDENCY_DIRS.contains(&name))
+            && shortcuts.allow(root, trimmed);
+        if summarise && BUILD_CACHE_DIRS.contains(&name) {
             line(format!("{trimmed}/\tbuild cache\n"));
             return;
         }
@@ -650,19 +736,10 @@ fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mu
             line(format!("{trimmed}/\tunreadable\n"));
             return;
         };
-        if DEPENDENCY_DIRS.contains(&name) {
-            let mut packages: Vec<String> = entries
-                .flatten()
-                .filter_map(|entry| {
-                    let name = entry.file_name().to_string_lossy().into_owned();
-                    let kind = entry.file_type().ok()?;
-                    (!name.starts_with('.')).then(|| format!("{name}:{}", kind_letter(kind)))
-                })
-                .collect();
-            packages.sort();
+        if summarise && DEPENDENCY_DIRS.contains(&name) {
             line(format!(
                 "{trimmed}/\tdependencies {}\n",
-                packages.join("\t")
+                describe_dependencies(&path)
             ));
             return;
         }
@@ -673,7 +750,7 @@ fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mu
             .collect();
         names.sort();
         for name in names {
-            describe_entry(root, &format!("{trimmed}/{name}"), budget, out);
+            describe_entry(root, &format!("{trimmed}/{name}"), shortcuts, budget, out);
         }
         return;
     }
@@ -694,6 +771,58 @@ fn describe_entry(root: &Path, relative: &str, budget: &mut LiveBudget, out: &mu
         mtime_nanos(&metadata),
         unix_mode(&metadata)
     ));
+}
+
+/// One line per entry of a dependency folder, two levels deep for scoped (`@org/pkg`) and
+/// command (`.bin`, `bin`) folders: name, kind, symlink target and a hash of the package
+/// manifest when there is one.
+fn describe_dependencies(folder: &Path) -> String {
+    fn entries(folder: &Path) -> Vec<(String, std::fs::FileType)> {
+        let mut found: Vec<_> = std::fs::read_dir(folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                Some((name, entry.file_type().ok()?))
+            })
+            .filter(|(name, _)| !DEPENDENCY_CACHES.contains(&name.as_str()))
+            .collect();
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        found
+    }
+    fn describe(path: &Path, name: &str, kind: std::fs::FileType) -> String {
+        let mut text = format!("{name}:{}", kind_letter(kind));
+        if kind.is_symlink() {
+            let target = std::fs::read_link(path).unwrap_or_default();
+            text.push_str(&format!("->{}", target.to_string_lossy()));
+        } else if kind.is_dir() {
+            for manifest in PACKAGE_MANIFESTS {
+                if let Ok(hash) = hash_file(&path.join(manifest)) {
+                    text.push_str(&format!(" {manifest}={hash}"));
+                }
+            }
+        } else if let Ok(hash) = hash_file(path) {
+            text.push_str(&format!(" {hash}"));
+        }
+        text
+    }
+    let mut lines = Vec::new();
+    for (name, kind) in entries(folder) {
+        let path = folder.join(&name);
+        lines.push(describe(&path, &name, kind));
+        let nested = name.starts_with('@') || name == ".bin" || name == "bin";
+        if kind.is_dir() && nested {
+            for (child, kind) in entries(&path) {
+                lines.push(describe(
+                    &path.join(&child),
+                    &format!("{name}/{child}"),
+                    kind,
+                ));
+            }
+        }
+    }
+    lines.join("\t")
 }
 
 fn kind_letter(kind: std::fs::FileType) -> char {
@@ -1684,6 +1813,41 @@ mod tests {
             r"a\..\b",
         ] {
             assert!(safe_join(root, bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn submodule_folders_are_summarised_only_when_the_submodule_ignores_them() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let sub = "packages/ui";
+        std::fs::create_dir_all(root.join(sub).join("web")).unwrap();
+        std::fs::write(
+            root.join(sub).join(".gitignore"),
+            "# deps\nnode_modules\n/target/\n**/.cache\nweb/dist/\n!keep\n*.log\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(sub).join("web/.gitignore"), "/out/\n").unwrap();
+        for ignored in [
+            "packages/ui/node_modules",
+            "packages/ui/web/node_modules",
+            "packages/ui/target",
+            "packages/ui/web/.cache",
+            "packages/ui/web/dist",
+            "packages/ui/web/out",
+        ] {
+            assert!(ignored_by_name(root, sub, ignored), "{ignored}");
+        }
+        for hashed in [
+            // Not ignored, or ignored only by a rule anchored elsewhere.
+            "packages/ui/dist",
+            "packages/ui/web/target",
+            "packages/ui/out",
+            "packages/ui/build",
+            // Outside the submodule.
+            "packages/other/node_modules",
+        ] {
+            assert!(!ignored_by_name(root, sub, hashed), "{hashed}");
         }
     }
 
