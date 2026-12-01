@@ -167,7 +167,7 @@ pub fn validate_overrides(env: &BTreeMap<String, String>) -> Result<(), HubError
     Ok(())
 }
 
-pub(crate) fn allowed_ambient(driver: &crate::ids::DriverKind, key: &str) -> bool {
+pub(crate) fn allowed_ambient(key: &str) -> bool {
     let ku = upper(key);
     let account_session = matches!(
         ku.as_str(),
@@ -179,20 +179,9 @@ pub(crate) fn allowed_ambient(driver: &crate::ids::DriverKind, key: &str) -> boo
             | "WAYLAND_DISPLAY"
             | "DBUS_SESSION_BUS_ADDRESS"
     );
-    let account_path = ISOLATION_VARS.contains(&ku.as_str())
-        && (![
-            "CLAUDE_CONFIG_DIR",
-            "CODEX_HOME",
-            "GEMINI_HOME",
-            "CURSOR_CONFIG_DIR",
-            "PI_CODING_AGENT_DIR",
-            "GOOSE_PATH_ROOT",
-            "KIMI_CODE_HOME",
-            "KIMI_SHARE_DIR",
-            "QWEN_HOME",
-        ]
-        .contains(&ku.as_str())
-            || Some(ku.as_str()) == driver.profile_env_var());
+    // Tool account folders are never inherited: each account sets its own explicitly.
+    let account_path =
+        ISOLATION_VARS.contains(&ku.as_str()) && !tamma_core::tool_folders::is_tool_folder_var(&ku);
     BASE_ALLOWLIST.contains(&ku.as_str()) || account_path || account_session
 }
 
@@ -246,7 +235,7 @@ impl LaunchEnv {
         let mut vars = BTreeMap::new();
         for (k, v) in ambient {
             let ku = upper(k);
-            if allowed_ambient(&instance.driver, &ku) && !v.contains('\0') {
+            if allowed_ambient(&ku) && !v.contains('\0') {
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
                 vars.insert(ku, v.clone());
             }
@@ -442,5 +431,48 @@ mod tests {
             assert!(is_forbidden_override(k), "{k}");
         }
         assert!(!is_forbidden_override("MY_FEATURE_FLAG"));
+    }
+
+    #[test]
+    fn inherited_tool_folders_never_reach_a_tool_and_each_account_sets_its_own() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let spec = InstanceSpec {
+            instance_id: "claude-work".into(),
+            driver: "claude".into(),
+            ..InstanceSpec::default()
+        };
+        let inst = reg.create(spec, 1).unwrap().clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        // Tamma opened from a shell with tool folders set; nothing strips them beforehand.
+        let ambient: Vec<_> = canaries()
+            .into_iter()
+            .chain([("CODEX_HOME".to_owned(), "/elsewhere/codex".to_owned())])
+            .collect();
+
+        let mut normal = inst.clone();
+        normal.account_home = crate::registry::AccountHome::System;
+        let env = LaunchEnv::build(&normal, &profile, &ambient, None);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR"),
+            None,
+            "normal sign-in uses ~/.claude"
+        );
+        assert_eq!(env.get("CODEX_HOME"), None);
+
+        let mut separate = inst.clone();
+        separate.account_home = crate::registry::AccountHome::Isolated;
+        let env = LaunchEnv::build(&separate, &profile, &ambient, None);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").unwrap(),
+            profile.driver_home.as_ref().unwrap().to_string_lossy()
+        );
+
+        let mut existing = inst;
+        existing.account_home = crate::registry::AccountHome::Custom("/folders/claude-work".into());
+        let env = LaunchEnv::build(&existing, &profile, &ambient, None);
+        assert_eq!(env.get("CLAUDE_CONFIG_DIR"), Some("/folders/claude-work"));
+        assert_eq!(env.get("CODEX_HOME"), None);
     }
 }

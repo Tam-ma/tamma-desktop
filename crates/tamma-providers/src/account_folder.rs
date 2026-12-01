@@ -47,16 +47,8 @@ impl AccountFolders<'_> {
                 let var = driver.profile_env_var()?;
                 self.env(var).or_else(|| {
                     Some(self.home()?.join(match var {
-                        "CLAUDE_CONFIG_DIR" => ".claude",
-                        "CODEX_HOME" => ".codex",
-                        "CURSOR_CONFIG_DIR" => ".cursor",
-                        "PI_CODING_AGENT_DIR" => ".pi/agent",
-                        "GEMINI_HOME" => ".gemini",
-                        "KIMI_CODE_HOME" => ".kimi-code",
-                        "KIMI_SHARE_DIR" => ".kimi",
-                        "QWEN_HOME" => ".qwen",
                         "XDG_CONFIG_HOME" => ".config",
-                        _ => return None,
+                        _ => tamma_core::tool_folders::default_folder(var)?,
                     }))
                 })
             }
@@ -76,6 +68,17 @@ impl AccountFolders<'_> {
             }
         }
         Some(path)
+    }
+
+    /// The session variable that redirects this tool's normal folder, when one does. Tool
+    /// account-folder variables are never inherited, so only XDG folders can remain.
+    pub fn normal_source(&self, driver: &DriverKind) -> Option<&'static str> {
+        let var = if *driver == DriverKind::OpenCode {
+            "XDG_DATA_HOME"
+        } else {
+            driver.profile_env_var()?
+        };
+        self.env(var).map(|_| var)
     }
 
     pub fn check_host_folder(

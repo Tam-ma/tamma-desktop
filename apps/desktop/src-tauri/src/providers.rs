@@ -713,7 +713,7 @@ pub async fn detect_provider(
             });
         }
     }
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env: Vec<(String, String)> = crate::account_env::launch_env();
     let ts = now_ms();
     tokio::task::spawn_blocking(move || {
         detect_driver_in_env(canonical, binary.as_deref(), &env, ts)
@@ -736,7 +736,7 @@ pub async fn detect_providers(
             .collect::<Result<Vec<_>, _>>()?,
         _ => KNOWN_CLI_DRIVERS.to_vec(),
     };
-    let env: Vec<(String, String)> = std::env::vars().collect();
+    let env: Vec<(String, String)> = crate::account_env::launch_env();
     let ts = now_ms();
     let mut handles = Vec::with_capacity(list.len());
     for drv in list {

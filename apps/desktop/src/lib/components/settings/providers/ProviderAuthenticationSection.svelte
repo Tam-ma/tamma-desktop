@@ -117,7 +117,9 @@
   <div class="flex flex-wrap items-start justify-between gap-3">
     <div class="min-w-0 flex-1">
       <p class="text-xs font-medium text-fg">{#if folder}
-        {t("provider.folderSummary", {folder})}
+        {instance.accountFolderSource && instance.accountHome === "system"
+          ? t("provider.folderSummaryFrom", {folder, source: instance.accountFolderSource})
+          : t("provider.folderSummary", {folder})}
       {:else if instance.accountHome === "isolated"}
         Separate account
       {:else}

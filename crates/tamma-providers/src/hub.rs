@@ -2176,6 +2176,9 @@ impl ProviderHub {
             "account_home": inst.account_home,
             "profile_env": inst.driver.profile_env_var(),
             "account_folder": crate::account_folder::AccountFolders { layout: &self.layout, ambient: &self.ambient_vars() }.display(&inst.account_home, &inst.driver, &inst.instance_id),
+            "account_folder_source": (inst.account_home == crate::registry::AccountHome::System)
+                .then(|| crate::account_folder::AccountFolders { layout: &self.layout, ambient: &self.ambient_vars() }.normal_source(&inst.driver))
+                .flatten(),
             "plan_limits": inst.plan_limits,
             "config_generation": inst.config_generation,
             "credential_generation": inst.credential_generation,
@@ -2187,10 +2190,12 @@ impl ProviderHub {
 
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
-            AmbientEnv::Process => std::env::vars_os()
-                .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-                .collect(),
-            AmbientEnv::Fixed(v) => v.clone(),
+            // "Normal sign-in" is the tool's default folder however Tamma was launched.
+            AmbientEnv::Process => tamma_core::tool_folders::without_tool_folder_vars(
+                std::env::vars_os()
+                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+            ),
+            AmbientEnv::Fixed(v) => tamma_core::tool_folders::without_tool_folder_vars(v.clone()),
         }
     }
 
@@ -2474,7 +2479,50 @@ impl ProviderHub {
                 v
             })
             .collect();
-        json!({"accounts": accounts})
+        json!({"accounts": accounts, "normal_folders": self.normal_folders()})
+    }
+
+    /// The folder "Normal sign-in" uses for each tool, and the session variable that redirects
+    /// it when one does, so the add form can name the real folder before any account exists.
+    pub fn normal_folders(&self) -> Value {
+        let ambient = self.ambient_vars();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
+        let Ok(id) = ProviderInstanceId::parse("normal") else {
+            return json!({});
+        };
+        let mut out = serde_json::Map::new();
+        let drivers = [
+            "claudeAgent",
+            "codex",
+            "antigravity",
+            "opencode",
+            "cursor",
+            "gemini",
+            "pi",
+            "acpRegistry:codex-acp",
+            "acpRegistry:gemini",
+            "acpRegistry:glm-acp-agent",
+            "acpRegistry:kimi-code",
+            "acpRegistry:kimi",
+            "acpRegistry:qwen-code",
+        ];
+        for wire in drivers {
+            let Ok(driver) = crate::ids::DriverKind::parse(wire) else {
+                continue;
+            };
+            if let Some(folder) =
+                folders.display(&crate::registry::AccountHome::System, &driver, &id)
+            {
+                out.insert(
+                    wire.to_owned(),
+                    json!({"folder": folder, "source": folders.normal_source(&driver)}),
+                );
+            }
+        }
+        Value::Object(out)
     }
 
     /// `provider.account.remove`: tombstone, fence in-flight attempts, purge the profile.
@@ -5646,7 +5694,7 @@ impl ProviderHub {
                 crate::acp_catalog::Agent::validate_target(path)?;
             }
             binary = Some(path.map_or_else(|| name.to_owned(), |p| p.display().to_string()));
-            env_vars.retain(|(k, _)| crate::launch_env::allowed_ambient(&driver, k));
+            env_vars.retain(|(k, _)| crate::launch_env::allowed_ambient(k));
         }
         let result = crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now);
         Ok(serde_json::to_value(&result)?)

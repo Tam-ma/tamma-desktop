@@ -19,14 +19,18 @@ fn main() {
             "focus_main_window",
             "set_close_behavior",
             "daemon_attach",
+            "daemon_restart",
             "set_project_completed",
             "task_focus",
             "daemon_call",
             "pick_account_folder",
+            "inherited_account_folders",
             "gh_cli_status",
             "connector_connect_gh_cli",
             "cli_install_status",
             "cli_install",
+            "detect_provider",
+            "detect_providers",
         ]),
     ))
     .expect("failed to run tauri-build");

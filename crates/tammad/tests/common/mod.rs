@@ -24,15 +24,16 @@ impl Home {
 
     pub fn config(&self) -> DaemonConfig {
         let mut config = DaemonConfig::new(self.root.clone());
-        // Fake Codex accounts share fixture sessions, never the developer's sessions.
+        // Fake accounts share fixture folders, never the developer's own ones.
         let mut ambient: Vec<_> = std::env::vars_os()
             .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-            .filter(|(k, _)| !k.eq_ignore_ascii_case("CODEX_HOME"))
+            .filter(|(k, _)| {
+                !k.eq_ignore_ascii_case("HOME") && !k.eq_ignore_ascii_case("USERPROFILE")
+            })
             .collect();
-        ambient.push((
-            "CODEX_HOME".into(),
-            self.root.path().join("codex-home").display().to_string(),
-        ));
+        let home = self.root.path().join("home").display().to_string();
+        ambient.push(("HOME".into(), home.clone()));
+        ambient.push(("USERPROFILE".into(), home));
         config.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
         config
     }

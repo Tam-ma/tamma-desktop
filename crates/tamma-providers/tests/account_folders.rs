@@ -182,10 +182,14 @@ cat "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/limits.json"
 }
 
 #[test]
-fn relative_ambient_account_folder_is_rejected() {
+fn inherited_tool_folder_is_ignored_and_relative_xdg_is_rejected() {
     let temp = tempfile::tempdir().unwrap();
     let mut config = HubConfig::new(temp.path().join("providers"));
-    config.ambient = AmbientEnv::Fixed(vec![("CLAUDE_CONFIG_DIR".into(), "account".into())]);
+    config.ambient = AmbientEnv::Fixed(vec![
+        ("HOME".into(), temp.path().display().to_string()),
+        ("CLAUDE_CONFIG_DIR".into(), "account".into()),
+        ("XDG_DATA_HOME".into(), "data".into()),
+    ]);
     let hub = Arc::new(
         ProviderHub::open(
             config,
@@ -194,15 +198,73 @@ fn relative_ambient_account_folder_is_rejected() {
         )
         .unwrap(),
     );
-    let error = hub
+    // Normal sign-in is the tool's default folder, whatever Tamma was launched with.
+    let claude = hub
         .register(
             serde_json::from_value(json!({
                 "instance_id": "work", "driver": "claude", "account_home": "system"
             }))
             .unwrap(),
         )
+        .unwrap();
+    assert_eq!(claude["account_folder"], "~/.claude");
+    // Generic session folders are still honoured, so a relative one is still refused.
+    let error = hub
+        .register(
+            serde_json::from_value(json!({
+                "instance_id": "oc", "driver": "opencode", "account_home": "system"
+            }))
+            .unwrap(),
+        )
         .unwrap_err();
     assert!(error
         .message
-        .contains("CLAUDE_CONFIG_DIR must contain an absolute folder path"));
+        .contains("XDG_DATA_HOME must contain an absolute folder path"));
+}
+
+#[test]
+fn normal_folders_name_the_real_folder_and_any_session_redirect() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().join("home");
+    let mut config = HubConfig::new(temp.path().join("providers"));
+    config.ambient = AmbientEnv::Fixed(vec![
+        ("HOME".into(), home.display().to_string()),
+        (
+            "CLAUDE_CONFIG_DIR".into(),
+            home.join(".claude_other").display().to_string(),
+        ),
+        (
+            "XDG_DATA_HOME".into(),
+            home.join("data").display().to_string(),
+        ),
+        (
+            "XDG_CONFIG_HOME".into(),
+            home.join("conf").display().to_string(),
+        ),
+    ]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    let normal = &hub.list(false)["normal_folders"];
+    assert_eq!(
+        normal["claudeAgent"],
+        json!({"folder": "~/.claude", "source": null})
+    );
+    assert_eq!(
+        normal["codex"],
+        json!({"folder": "~/.codex", "source": null})
+    );
+    assert_eq!(
+        normal["opencode"],
+        json!({"folder": "~/data/opencode", "source": "XDG_DATA_HOME"})
+    );
+    assert_eq!(
+        normal["acpRegistry:glm-acp-agent"],
+        json!({"folder": "~/conf", "source": "XDG_CONFIG_HOME"})
+    );
 }

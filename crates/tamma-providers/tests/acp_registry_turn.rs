@@ -163,7 +163,8 @@ fn registry_aliases_keep_native_profile() {
             &[(var.into(), "/custom/account".into())],
             None,
         );
-        assert_eq!(env.get(var), Some("/custom/account"));
+        // Normal sign-in never inherits a tool folder: the tool uses its own default.
+        assert_eq!(env.get(var), None);
     }
 }
 

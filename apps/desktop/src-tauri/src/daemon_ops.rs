@@ -3215,21 +3215,48 @@ pub async fn execute_with_client(
 pub async fn pick_account_folder(
     app: tauri::AppHandle,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
-    pick_folder_native(&app).await
+    let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
+    // The native panel can list hidden folders such as `~/.claude-work`; the dialog plugin cannot.
+    #[cfg(target_os = "macos")]
+    {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = send.send(crate::account_env::pick_folder_macos(&options));
+        })
+        .map_err(|e| CommandError {
+            code: "DIALOG.OPEN".into(),
+            message: e.to_string(),
+        })?;
+        recv.await.map_err(|_| picker_closed())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        pick_folder_with_plugin(&app, options.start).await
+    }
 }
 
-async fn pick_folder_native(
+fn picker_closed() -> CommandError {
+    CommandError {
+        code: "DIALOG.CLOSED".into(),
+        message: "Folder picker closed".into(),
+    }
+}
+
+/// The plain folder picker (projects, and account folders off macOS).
+async fn pick_folder_with_plugin(
     app: &tauri::AppHandle,
+    start: Option<std::path::PathBuf>,
 ) -> Result<Option<std::path::PathBuf>, CommandError> {
     use tauri_plugin_dialog::DialogExt;
     let (send, recv) = tokio::sync::oneshot::channel();
-    app.dialog().file().pick_folder(move |folder| {
+    let mut dialog = app.dialog().file();
+    if let Some(start) = start {
+        dialog = dialog.set_directory(start);
+    }
+    dialog.pick_folder(move |folder| {
         let _ = send.send(folder);
     });
-    let folder = recv.await.map_err(|_| CommandError {
-        code: "DIALOG.CLOSED".into(),
-        message: "Folder picker closed".into(),
-    })?;
+    let folder = recv.await.map_err(|_| picker_closed())?;
     folder
         .map(|f| {
             f.into_path().map_err(|e| CommandError {
@@ -3286,7 +3313,7 @@ pub async fn daemon_call(
                     .state::<crate::ipc::BridgeState>()
                     .take_dropped_folder(token))
             } else {
-                pick_folder_native(&app).await
+                pick_folder_with_plugin(&app, None).await
             }
         },
         |method, params| async move {

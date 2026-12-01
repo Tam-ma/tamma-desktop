@@ -7,10 +7,17 @@ import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelt
 import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
 import ProvidersSettingsPanel from "../ProvidersSettingsPanel.svelte";
 import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.svelte";
+import { loadInheritedFolders, markInheritedFolderSeen } from "./inheritedFolders";
+
+vi.mock("./inheritedFolders", () => ({
+  loadInheritedFolders: vi.fn(async () => []),
+  markInheritedFolderSeen: vi.fn(),
+}));
 
 interface FakeDaemonInstance {
   instance_id: string;
   account_home?: unknown;
+  account_folder?: string;
   driver: string;
   display_name: string;
   enabled: boolean;
@@ -25,6 +32,7 @@ interface FakeDaemonInstance {
 describe("ProvidersSettingsPanel", () => {
   let daemonInstances: FakeDaemonInstance[];
   let daemonCalls: Array<Record<string, unknown>>;
+  let registerFailure: unknown;
 
   beforeEach(() => {
     localStorage.clear();
@@ -34,6 +42,7 @@ describe("ProvidersSettingsPanel", () => {
 
     daemonInstances = [];
     daemonCalls = [];
+    registerFailure = null;
 
     daemon.connection = { ...daemon.connection, source: "tammad", phase: "connected" };
     daemon.state = {
@@ -57,7 +66,14 @@ describe("ProvidersSettingsPanel", () => {
             profile_env: name === "Kimi Code" ? "KIMI_CODE_HOME" : null,
           }));
         case "provider_account_list":
-          return { accounts: daemonInstances };
+          return {
+            accounts: daemonInstances,
+            normal_folders: {
+              claudeAgent: { folder: "~/.claude", source: null },
+              codex: { folder: "~/.codex", source: null },
+              opencode: { folder: "~/data/opencode", source: "XDG_DATA_HOME" },
+            },
+          };
 
         case "provider_detect": {
           const driver =
@@ -81,6 +97,7 @@ describe("ProvidersSettingsPanel", () => {
         }
 
         case "provider_account_register": {
+          if (registerFailure) throw registerFailure;
           const created: FakeDaemonInstance = {
             instance_id: String(op["instance_id"]),
             account_home: op["account_home"],
@@ -269,6 +286,160 @@ describe("ProvidersSettingsPanel", () => {
     }));
   });
 
+  it("steers a second Claude account away from the normal folder and explains folder conflicts plainly", async () => {
+    daemonInstances = [{
+      instance_id: "claude", driver: "claudeAgent", display_name: "Claude Code", account_home: "system",
+      account_folder: "~/.claude", enabled: true, accent_color: null, config: {}, models: [],
+      state: "active", config_generation: 1,
+    }];
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-list-item-claude");
+    await userEvent.click(screen.getByTestId("add-provider-btn"));
+    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+
+    const folder = wizard.getByRole("combobox", {name: "Account folder"});
+    expect(folder).toHaveValue("isolated");
+    expect(within(folder).getByRole("option", {name: "Normal sign-in (used by Claude Code)"})).toBeDisabled();
+    expect(within(folder).getByRole("option", {name: "Use an existing folder…"})).toBeEnabled();
+    const hint = wizard.getByTestId("normal-folder-in-use");
+    expect(hint).toHaveTextContent(
+      "Your other Claude account (Claude Code) already uses the normal Claude folder (~/.claude).");
+    expect(folder).toHaveAttribute("aria-describedby", hint.id);
+
+    // Picking a folder another account already uses: the backend refuses, the wizard explains.
+    registerFailure = {code: "DAEMON.CONFLICT", message: "Tamma reported an error -32010: Account folder already used by claude"};
+    await userEvent.selectOptions(folder, "custom");
+    await userEvent.type(wizard.getByRole("textbox", {name: "Folder path"}), "~/.claude");
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    const alert = await wizard.findByText(/is already used by/, {selector: "[role=alert] span"});
+    expect(alert).toHaveTextContent(
+      "~/.claude is already used by your Claude account 'Claude Code'. Choose 'Separate account' to sign in fresh, or pick a different folder.");
+    expect(wizard.queryByText(/-32010|Tamma reported/)).toBeNull();
+
+    // A removed account's name is explained, never shown as a raw refusal.
+    registerFailure = {code: "DAEMON.CONFLICT", message: "Tamma reported an error -32010: provider instance `claude-2` was removed and its id is retired (tombstone); ids are compared case-insensitively"};
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    expect(await wizard.findByText(/An account you removed used this name/)).toHaveTextContent(
+      "An account you removed used this name. For now, give the new account a different name, for example claude-2-2. Reusing removed names is coming in the next update.");
+    expect(wizard.queryByText(/tombstone|-32010/)).toBeNull();
+
+    // Any other raw failure falls back to plain English.
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    registerFailure = {code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: internal: registry poisoned"};
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    expect(await wizard.findByText("Something went wrong adding this account. Try again, or choose a different folder.")).toBeInTheDocument();
+    expect(wizard.queryByText(/-32603|registry poisoned/)).toBeNull();
+    expect(warn).toHaveBeenCalled();
+  });
+
+  it("flips a not-yet-chosen folder when accounts load late, but keeps the user's own choice", async () => {
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("providers-empty");
+    await userEvent.click(screen.getByTestId("empty-add-provider-btn"));
+    let wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    let folder = wizard.getByRole("combobox", {name: "Account folder"});
+    expect(folder).toHaveValue("system");
+    const claude = normalizeProviderInstance({
+      instance_id: "claude", driver: "claudeAgent", display_name: "Claude Code", account_home: "system",
+      account_folder: "~/.claude", enabled: true, models: [], state: "active", config_generation: 1,
+    })!;
+    providerSettingsStore.upsertInstance(claude);
+    await waitFor(() => expect(folder).toHaveValue("isolated"));
+
+    // A folder the user picked before the accounts arrived stays picked.
+    providerSettingsStore.removeInstanceLocal("claude");
+    await userEvent.click(wizard.getByTestId("wizard-step-0"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    wizard = within(screen.getByTestId("add-provider-dialog"));
+    folder = wizard.getByRole("combobox", {name: "Account folder"});
+    await userEvent.selectOptions(folder, "custom");
+    providerSettingsStore.upsertInstance(claude);
+    await waitFor(() => expect(wizard.getByTestId("normal-folder-in-use")).toBeInTheDocument());
+    expect(folder).toHaveValue("custom");
+  });
+
+  it("can't add a second account for a tool whose only folder is taken, even from the step header", async () => {
+    daemonInstances = [{
+      instance_id: "goose", driver: "acpRegistry:goose", display_name: "Goose", account_home: "system",
+      enabled: true, accent_color: null, config: {}, models: [], state: "active", config_generation: 1,
+    }];
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("provider-list-item-goose");
+    await userEvent.click(screen.getByTestId("add-provider-btn"));
+    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    const picker = await wizard.findByRole("combobox", { name: "ACP agents" });
+    await within(picker).findByRole("option", { name: "Goose" });
+    await userEvent.selectOptions(picker, "acpRegistry:goose");
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByTestId("normal-folder-in-use")).toHaveTextContent("Only one Goose account can be added.");
+    expect(wizard.getByTestId("wizard-create-btn")).toBeDisabled();
+    await userEvent.click(wizard.getByTestId("wizard-step-2"));
+    expect(daemonCalls.some((op) => op["op"] === "provider_account_register")).toBe(false);
+    expect(wizard.queryByTestId("wizard-panel-signin")).toBeNull();
+  });
+
+  it("tells the user once about a tool folder Tamma was opened with, and offers to add it", async () => {
+    vi.mocked(loadInheritedFolders).mockResolvedValueOnce([
+      { variable: "CLAUDE_CONFIG_DIR", folder: "~/.claude_other", defaultFolder: "~/.claude" },
+    ]);
+    render(ProvidersSettingsPanel);
+    const notice = await screen.findByTestId("inherited-folder-notice");
+    expect(notice).toHaveTextContent(
+      "Tamma was opened with CLAUDE_CONFIG_DIR set to ~/.claude_other. Normal sign-in uses ~/.claude. To use ~/.claude_other, add an account with 'Use an existing folder'.");
+    const add = within(notice).getByRole("button", { name: "Add ~/.claude_other as an account" });
+
+    // Cancelling the wizard keeps the notice.
+    await userEvent.click(add);
+    let wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+    expect(markInheritedFolderSeen).not.toHaveBeenCalled();
+    expect(screen.getByTestId("inherited-folder-notice")).toBeInTheDocument();
+
+    await userEvent.click(within(screen.getByTestId("inherited-folder-notice")).getByRole("button", { name: "Add ~/.claude_other as an account" }));
+    wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByRole("combobox", {name: "Account folder"})).toHaveValue("custom");
+    expect(wizard.getByRole("textbox", {name: "Folder path"})).toHaveValue("~/.claude_other");
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    await wizard.findByTestId("wizard-panel-signin");
+    expect(markInheritedFolderSeen).toHaveBeenCalledWith(expect.objectContaining({ folder: "~/.claude_other" }));
+    expect(screen.queryByTestId("inherited-folder-notice")).toBeNull();
+  });
+
+  it("pre-fills an inherited folder for agents whose folder isn't known yet and for tools under Show more", async () => {
+    vi.mocked(loadInheritedFolders).mockResolvedValueOnce([
+      { variable: "QWEN_HOME", folder: "~/.qwen_other", defaultFolder: "~/.qwen" },
+      { variable: "PI_CODING_AGENT_DIR", folder: "~/pi_other", defaultFolder: "~/.pi/agent" },
+    ]);
+    render(ProvidersSettingsPanel);
+    const [qwen, pi] = await screen.findAllByTestId("inherited-folder-notice");
+    await userEvent.click(within(qwen!).getByRole("button", { name: "Add ~/.qwen_other as an account" }));
+    let wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByRole("combobox", {name: "Account folder"})).toHaveValue("custom");
+    expect(wizard.getByRole("textbox", {name: "Folder path"})).toHaveValue("~/.qwen_other");
+    await userEvent.click(wizard.getByRole("button", { name: "Back" }));
+    await userEvent.click(wizard.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+
+    await userEvent.click(within(pi!).getByRole("button", { name: "Add ~/pi_other as an account" }));
+    wizard = within(await screen.findByTestId("add-provider-dialog"));
+    expect(wizard.getByTestId("wizard-driver-pi")).toHaveAttribute("aria-checked", "true");
+  });
+
+  it("names the folder a session setting redirects Normal sign-in to", async () => {
+    render(ProvidersSettingsPanel);
+    await screen.findByTestId("providers-empty");
+    await userEvent.click(screen.getByTestId("empty-add-provider-btn"));
+    const wizard = within(await screen.findByTestId("add-provider-dialog"));
+    await userEvent.click(wizard.getByTestId("wizard-driver-opencode"));
+    await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+    expect(wizard.getByRole("option", { name: "Normal sign-in (~/data/opencode, from XDG_DATA_HOME)" })).toBeInTheDocument();
+  });
+
   it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {
     render(ProvidersSettingsPanel);
     await screen.findByTestId("providers-empty");
@@ -280,6 +451,8 @@ describe("ProvidersSettingsPanel", () => {
 
     await userEvent.click(within(dialog).getByTestId("wizard-next-btn"));
     expect(within(dialog).getByTestId("wizard-panel-setup")).toBeInTheDocument();
+    // The normal folder is always named, never hidden.
+    expect(within(dialog).getByRole("option", {name: "Normal sign-in (~/.claude)"})).toBeEnabled();
 
     const nameInput = within(dialog).getByTestId("wizard-display-name");
     await userEvent.clear(nameInput);
@@ -305,6 +478,7 @@ describe("ProvidersSettingsPanel", () => {
     await userEvent.click(within(dialog2).getByTestId("wizard-next-btn"));
     const folder = within(dialog2).getByRole("combobox", {name: "Account folder"});
     expect(folder).toHaveValue("isolated");
+    expect(within(folder).getByRole("option", {name: "Normal sign-in (used by Claude Work)"})).toBeDisabled();
     expect(within(folder).getAllByRole("option")).toHaveLength(3);
     await userEvent.selectOptions(folder, "custom");
     await userEvent.type(within(dialog2).getByRole("textbox", {name: "Folder path"}), "~/.claude-work");

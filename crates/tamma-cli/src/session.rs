@@ -248,6 +248,10 @@ pub fn spawn_daemon(root: &StateRoot) -> Result<(), CliError> {
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .env_remove(NO_BOOTSTRAP_ENV);
+    // "Normal sign-in" is each tool's default folder, whatever shell started the daemon.
+    for (var, _) in tamma_core::tool_folders::TOOL_FOLDER_VARS {
+        cmd.env_remove(var);
+    }
     detach(&mut cmd);
     cmd.spawn().map(drop).map_err(|e| {
         CliError::unavailable(format!(
