@@ -290,11 +290,12 @@ function upsertWorkflowStageSubThread(
 }
 
 /** "Waiting for GLM Work — resumes at Tue 23:39" (local time). */
-export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null }): string {
+export function limitsWaitText(w: { accounts: string[]; resumesAt: number | null; canAutoCheck?: boolean }): string {
   const account = w.accounts.length ? w.accounts.join(", ") : i18n.t("limits.anAccount");
-  return w.resumesAt !== null
-    ? i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) })
-    : i18n.t("limits.runWaitingUnknown", { account });
+  if (w.resumesAt !== null) return i18n.t("limits.runWaiting", { account, time: formatResetTime(w.resumesAt) });
+  // Nothing can tell Tamma when it is back: say so, and point at Try again.
+  if (w.canAutoCheck === false) return i18n.t("limits.cantTellNamed", { account });
+  return i18n.t("limits.runWaitingUnknown", { account });
 }
 
 function syncProjectWorkflowStatus(state: DaemonState, projectId: string): void {
@@ -1092,7 +1093,9 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           message: resetsAt !== null
             ? i18n.t("limits.noticeOut", { account: name, time: formatResetTime(resetsAt) }) +
               (p["resetSource"] === "estimated" ? ` · ${i18n.t("limits.estimated")}` : "")
-            : i18n.t("limits.noticeOutUnknown", { account: name }),
+            : obj(p["limits"])["can_auto_check"] === false
+              ? i18n.t("limits.noticeCantTell", { account: name })
+              : i18n.t("limits.noticeOutUnknown", { account: name }),
         });
       } else if (p["notice"] === "back") {
         if (acct.status === "exhausted") acct.status = "standby";
@@ -1367,7 +1370,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (reason) run.reason = reason;
       if (p["gate"] === "limits") {
         const accounts = Array.isArray(p["accounts"]) ? p["accounts"].filter((a): a is string => typeof a === "string") : [];
-        run.waitingForLimits = { accounts, resumesAt: num(p, "resumesAtMs") };
+        const accountIds = Array.isArray(p["accountIds"]) ? p["accountIds"].filter((a): a is string => typeof a === "string") : [];
+        run.waitingForLimits = { accounts, accountIds, resumesAt: num(p, "resumesAtMs"), canAutoCheck: p["canAutoCheck"] !== false };
       } else {
         delete run.waitingForLimits;
       }

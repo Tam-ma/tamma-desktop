@@ -160,11 +160,16 @@ describe("live projection", () => {
     applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "plan", gate: "limits", reason: "limits", accounts: ["GLM Work"], resumesAtMs: resumes })], false, fx);
     const run = s.workflowRuns["wf-1"]!;
     expect(run.status).toBe("waiting");
-    expect(run.waitingForLimits).toEqual({ accounts: ["GLM Work"], resumesAt: resumes });
+    expect(run.waitingForLimits).toEqual({ accounts: ["GLM Work"], accountIds: [], resumesAt: resumes, canAutoCheck: true });
     expect(s.projects.find((p) => p.id === "shop")?.currentTask).toMatch(/^Waiting for GLM Work — resumes at \w{3} 23:39$/);
 
     applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "plan", gate: "limits", accounts: ["GLM Work"], resumesAtMs: null })], false, fx);
     expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("Waiting for GLM Work — reset time unknown; resumes when it's back");
+
+    // Nothing can tell when it is back: say so plainly, and point at Try again.
+    applyStoredEvents(s, [ev("WORKFLOW.RUN.WAITING", { workflow_id: "wf-1", project_id: "shop", status: "waiting", stage_id: "plan", gate: "limits", accounts: ["GLM Work"], accountIds: ["glm"], resumesAtMs: null, canAutoCheck: false })], false, fx);
+    expect(s.workflowRuns["wf-1"]!.waitingForLimits?.accountIds).toEqual(["glm"]);
+    expect(s.projects.find((p) => p.id === "shop")?.currentTask).toBe("GLM Work can't tell us when it's back. Press Try again, or check the account.");
 
     applyStoredEvents(s, [ev("WORKFLOW.RUN.RESUMED", { workflow_id: "wf-1", project_id: "shop", status: "running", stage_id: "plan", resumed_by: "limits" })], false, fx);
     expect(s.workflowRuns["wf-1"]!.waitingForLimits).toBeUndefined();
@@ -187,6 +192,8 @@ describe("live projection", () => {
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "zai", provider: "Z.ai", account: "Team", notice: "out", resetsAt: resets, resetSource: "estimated", limits: { state: "out", resets_at_ms: resets, source: "estimated" } })], false, fx);
     expect(fx.filter((e) => e.type === "notice").at(-1)).toMatchObject({ message: expect.stringMatching(/^Z\.ai Team is out until \w{3} 23:39 · estimated$/) });
     expect(s.accounts.find((a) => a.id === "zai")?.limit).toMatchObject({ state: "out", source: "estimated" });
+    applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "pi", provider: "Pi", account: "", notice: "out", limits: { state: "out", can_auto_check: false } })], false, fx);
+    expect(fx.filter((e) => e.type === "notice").at(-1)).toMatchObject({ message: "Pi is out of usage and can't tell us when it's back. Press Try again in Settings, or check the account." });
     applyStoredEvents(s, [ev("PROVIDER.LIMIT.NOTICE", { accountId: "kimi", provider: "Kimi", account: "", notice: "out" })], false, fx);
     expect(fx.at(-1)).toMatchObject({ type: "notice", message: "Kimi is out of usage. Tamma will check again and say when it's back." });
 

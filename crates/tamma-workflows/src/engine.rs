@@ -664,7 +664,11 @@ pub(crate) fn emit_escalated_event(
 }
 
 /// "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC" (the desktop shows local time).
-fn limits_wait_message(names: &[String], resumes_at_ms: Option<i64>) -> String {
+fn limits_wait_message(
+    names: &[String],
+    resumes_at_ms: Option<i64>,
+    can_auto_check: bool,
+) -> String {
     let who = match names {
         [] => "an account".to_owned(),
         [one] => one.clone(),
@@ -678,8 +682,11 @@ fn limits_wait_message(names: &[String], resumes_at_ms: Option<i64>) -> String {
             let at = t.format(&fmt).unwrap_or_default();
             format!("Waiting for {who} — resumes at {at} UTC")
         }
-        None => format!(
+        None if can_auto_check => format!(
             "Waiting for {who} — its reset time isn't known yet; Tamma checks it every 5 minutes and resumes when it's back"
+        ),
+        None => format!(
+            "{who} can't tell us when it's back. Press Try again, or check the account."
         ),
     }
 }
@@ -1600,25 +1607,33 @@ impl Workflows {
         let wait = crate::ports::limits_wait_of(&e.message)
             .unwrap_or_else(|| json!({"resumes_at_ms": null, "accounts": []}));
         let resumes = wait["resumes_at_ms"].as_i64();
-        let labels = self.account_labels();
+        let known = self.account_labels();
         let accounts: Vec<Value> = wait["accounts"]
             .as_array()
             .into_iter()
             .flatten()
             .map(|a| {
                 let id = a["id"].as_str().unwrap_or_default();
-                json!({
-                    "id": id,
-                    "label": labels.get(id).cloned().unwrap_or_else(|| id.to_owned()),
-                    "resets_at_ms": a["resets_at_ms"],
-                })
+                let (label, auto) = known
+                    .get(id)
+                    .cloned()
+                    .unwrap_or_else(|| (id.to_owned(), true));
+                json!({"id": id, "label": label, "resets_at_ms": a["resets_at_ms"], "can_auto_check": auto})
             })
             .collect();
         let names: Vec<String> = accounts
             .iter()
             .filter_map(|a| a["label"].as_str().map(str::to_owned))
             .collect();
-        let message = limits_wait_message(&names, resumes);
+        let ids: Vec<String> = accounts
+            .iter()
+            .filter_map(|a| a["id"].as_str().map(str::to_owned))
+            .collect();
+        // Tamma can only find out by itself when an account has a quiet usage read or a known
+        // reset time; otherwise only the person's Try again can.
+        let can_auto_check =
+            resumes.is_some() || accounts.iter().any(|a| a["can_auto_check"] != false);
+        let message = limits_wait_message(&names, resumes, can_auto_check);
         let now_ms = self.now_ms();
         let now = self.now();
         self.tx(|tx| {
@@ -1633,17 +1648,12 @@ impl Workflows {
                 "stage_id": stage.id(), "generation": wf.generation, "stage_index": wf.stage_index,
                 "resumes_at_ms": resumes, "accounts": accounts, "since_ms": now_ms,
             });
-            let shown = json!({"resumes_at_ms": resumes, "accounts": names});
-            let repeat = cur.outputs.get("limits_wait") == Some(&shown);
-            let mut outputs = cur.outputs.clone();
-            outputs.insert("limits_wait".into(), shown);
             let changed = tx.execute(
-                "UPDATE workflows SET status = 'waiting', escalation = ?2, outputs = ?3, updated_at = ?4
-                 WHERE workflow_id = ?1 AND status = 'running' AND generation = ?5",
+                "UPDATE workflows SET status = 'waiting', escalation = ?2, updated_at = ?3
+                 WHERE workflow_id = ?1 AND status = 'running' AND generation = ?4",
                 params![
                     wf.workflow_id,
                     json!({"limits": limits}).to_string(),
-                    serde_json::to_string(&outputs)?,
                     now,
                     wf.generation
                 ],
@@ -1651,19 +1661,26 @@ impl Workflows {
             if changed == 0 {
                 return Ok(None);
             }
-            if !repeat {
-                wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({
+            // Every running → waiting change is said: the run view follows these events.
+            wf_event(
+                tx,
+                "WORKFLOW.RUN.WAITING",
+                wf,
+                "waiting",
+                json!({
                     "stage_id": stage.id(), "gate": "limits", "reason": "limits",
-                    "accounts": names, "resumesAtMs": resumes, "message": message,
-                }))?;
-                sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
-            }
+                    "accounts": names, "accountIds": ids, "resumesAtMs": resumes,
+                    "canAutoCheck": can_auto_check, "message": message,
+                }),
+            )?;
+            sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
             Ok(Some("waiting"))
         })
     }
 
-    /// `account id → "Provider Account"` from the provider hub, when one is attached.
-    fn account_labels(&self) -> std::collections::BTreeMap<String, String> {
+    /// `account id → ("Provider Account", can Tamma check it by itself)` from the provider
+    /// hub, when one is attached.
+    fn account_labels(&self) -> std::collections::BTreeMap<String, (String, bool)> {
         let Some(hub) = self.cfg.ports.hub.as_ref() else {
             return Default::default();
         };
@@ -1679,12 +1696,38 @@ impl Workflows {
                     .filter(|s| !s.is_empty())
                     .collect::<Vec<_>>()
                     .join(" ");
-                Some((
-                    id.to_owned(),
-                    if name.is_empty() { id.to_owned() } else { name },
-                ))
+                let label = if name.is_empty() { id.to_owned() } else { name };
+                Some((id.to_owned(), (label, a["canAutoCheck"] != false)))
             })
             .collect()
+    }
+
+    /// Releases a run parked on limits (generation-checked): running again, with
+    /// `WORKFLOW.RUN.RESUMED` (`resumed_by: limits`). `false` when it is no longer that wait.
+    fn release_limits_wait(&self, id: &str, generation: i64) -> Result<bool> {
+        let now = self.now();
+        self.tx(|tx| {
+            let cur = load_workflow(tx, id)?;
+            if cur.status != "waiting"
+                || cur.generation != generation
+                || cur
+                    .escalation
+                    .as_ref()
+                    .and_then(|e| e.get("limits"))
+                    .is_none()
+            {
+                return Ok(false);
+            }
+            let changed = tx.execute(
+                "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2
+                 WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?3",
+                params![id, now, generation],
+            )?;
+            if changed == 1 {
+                emit_resumed_event(tx, &cur, "limits")?;
+            }
+            Ok(changed == 1)
+        })
     }
 
     /// Resumes runs that waited for an account's usage to reset, once `ready` says one of the
@@ -1721,29 +1764,7 @@ impl Workflows {
             if !due {
                 continue;
             }
-            let now = self.now();
-            let released = self.tx(|tx| {
-                let cur = load_workflow(tx, &id)?;
-                if cur.status != "waiting"
-                    || cur.generation != generation
-                    || cur
-                        .escalation
-                        .as_ref()
-                        .and_then(|e| e.get("limits"))
-                        .is_none()
-                {
-                    return Ok(false);
-                }
-                let changed = tx.execute(
-                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?2
-                     WHERE workflow_id = ?1 AND status = 'waiting' AND generation = ?3",
-                    params![id, now, generation],
-                )?;
-                if changed == 1 {
-                    emit_resumed_event(tx, &cur, "limits")?;
-                }
-                Ok(changed == 1)
-            })?;
+            let released = self.release_limits_wait(&id, generation)?;
             if released {
                 self.kick(&id);
                 resumed.push(id);
@@ -2115,14 +2136,31 @@ impl Workflows {
             })?;
             return Ok(Some("dry_run_completed".into()));
         }
-        // Waiting for an account's usage to reset: only `limits_tick` releases it.
-        if wf.status == "waiting"
-            && wf
-                .escalation
-                .as_ref()
-                .is_some_and(|v| v.get("limits").is_some())
+        // Waiting for an account's usage to reset: it stays parked until the hub says one of
+        // its accounts can run (after Try again, a re-check or a reset). `workflow.resume`
+        // and every drive re-ask, so a successful Try again releases it here too.
+        if let Some(limits) = wf
+            .escalation
+            .as_ref()
+            .and_then(|v| v.get("limits"))
+            .filter(|_| wf.status == "waiting")
         {
-            return Ok(Some("waiting".into()));
+            let accounts: Vec<String> = limits["accounts"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|a| a["id"].as_str().map(str::to_owned))
+                .collect();
+            let ready = self
+                .cfg
+                .ports
+                .hub
+                .as_ref()
+                .is_some_and(|hub| !accounts.is_empty() && hub.ready_to_resume(&accounts));
+            if !(ready && self.release_limits_wait(&wf.workflow_id, wf.generation)?) {
+                return Ok(Some("waiting".into()));
+            }
+            return Ok(None);
         }
         if let Some(id) = wf
             .escalation
@@ -3941,7 +3979,7 @@ mod tests {
             Some(crate::ports::WAITING_FOR_LIMITS)
         );
         assert_eq!(
-            limits_wait_message(&["GLM Work".into()], Some(1_796_168_340_000)),
+            limits_wait_message(&["GLM Work".into()], Some(1_796_168_340_000), false),
             "Waiting for GLM Work — resumes at 2026-12-01 23:39 UTC"
         );
     }

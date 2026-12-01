@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { fromProjected } from "../stores/usage.svelte";
-import { formatResetTime, normalizeLimit, normalizeQuotaSnapshot, workResumesAt } from "./limits";
+import { formatResetTime, normalizeLimit, normalizeQuotaSnapshot, onlyTryAgain, workResumesAt } from "./limits";
 
 /** A local time (the UI shows reset times in the person's own time zone). */
 const local = (y: number, mo: number, d: number, h: number, mi: number) => new Date(y, mo - 1, d, h, mi).getTime();
@@ -8,7 +8,8 @@ const local = (y: number, mo: number, d: number, h: number, mi: number) => new D
 describe("account limits from the hub", () => {
   it("reads state, window, reset time and source; anything else is unknown", () => {
     expect(normalizeLimit({ state: "near", used_pct: 92.4, window: "5h", resets_at_ms: 5, source: "exact", checked_at_ms: 1, stale: false }))
-      .toEqual({ state: "near", usedPct: 92.4, window: "5h", windowId: null, resetsAt: 5, source: "exact", checkedAt: 1, stale: false });
+      .toEqual({ state: "near", usedPct: 92.4, window: "5h", windowId: null, resetsAt: 5, source: "exact", checkedAt: 1, stale: false, canAutoCheck: true });
+    expect(normalizeLimit({ state: "out", can_auto_check: false })?.canAutoCheck).toBe(false);
     expect(normalizeLimit({ state: "out", used_pct: 140, source: "guess" })).toMatchObject({ usedPct: 100, source: "unknown", resetsAt: null });
     expect(normalizeLimit({ state: "exploded" })).toBeNull();
     expect(normalizeLimit(null)).toBeNull();
@@ -44,5 +45,7 @@ describe("account limits from the hub", () => {
     expect(workResumesAt([acct("a", "out", 50), acct("b", "out", 20)])).toBe(20);
     expect(workResumesAt([acct("a", "out", null)])).toBeNull();
     expect(workResumesAt([])).toBeUndefined();
+    const silent = normalizeQuotaSnapshot({ accounts: [{ instance_id: "x", limits: { state: "out", can_auto_check: false } }, { instance_id: "y", limits: { state: "out", resets_at_ms: 3, can_auto_check: false } }] });
+    expect(onlyTryAgain(silent).map((a) => a.id)).toEqual(["x"]);
   });
 });

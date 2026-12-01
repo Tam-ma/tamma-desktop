@@ -281,6 +281,9 @@ impl Threads {
         if row.autonomy_level < resolved.min_autonomy() {
             return Ok(Err("its automation level is now below the allowed minimum"));
         }
+        if row.autonomy_level > resolved.max_autonomy() {
+            return Ok(Err("its automation level is now above the allowed maximum"));
+        }
         let mut keys = vec!["effect:model.turn.run".to_owned()];
         if row.parent_thread_id.is_some() {
             keys.push(format!("agent-action:delegate.{}", row.role_id));

@@ -614,7 +614,7 @@ impl DaemonClient {
     /// Send a request and await its response.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
         // A quota read may start a CLI and wait for its handshake and quota reply.
-        let timeout = if method == "provider.quota.probe" {
+        let timeout = if method == "provider.quota.probe" || method == "provider.limits.try_again" {
             Duration::from_secs(75)
         } else {
             CALL_TIMEOUT

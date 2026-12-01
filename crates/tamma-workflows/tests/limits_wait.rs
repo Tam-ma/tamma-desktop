@@ -4,8 +4,12 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{status, Harness, T0};
 use serde_json::{json, Value};
+use tamma_providers::drivers::ScriptedFactory;
+use tamma_providers::{AmbientEnv, HubConfig, ProviderHub};
 use tamma_workflows::documents::DocumentTypeKey as K;
 use tamma_workflows::ports::{PortError, Scripted};
 
@@ -159,10 +163,24 @@ fn an_unknown_reset_waits_says_so_plainly_and_resumes_when_the_account_is_back()
     assert!(wf.limits_tick(&hub_says(false)).unwrap().is_empty());
     assert_eq!(wf.limits_tick(&hub_says(true)).unwrap(), vec![id.clone()]);
 
-    // Still out after all: it waits again without repeating the same notice.
+    // Still out after all: it waits again, and says so again (the run view follows these
+    // events, so a wait after a resume is never silent).
     h.agent.push(K::TriageDecision, out_of_usage(None));
     assert_eq!(wf.drive(&id).unwrap(), "waiting");
-    assert_eq!(waits(&h).len(), 1);
+    assert_eq!(waits(&h).len(), 2);
+    let types = h.event_types();
+    let last_resumed = types
+        .iter()
+        .rposition(|t| t == "WORKFLOW.RUN.RESUMED")
+        .unwrap();
+    let last_waiting = types
+        .iter()
+        .rposition(|t| t == "WORKFLOW.RUN.WAITING")
+        .unwrap();
+    assert!(
+        last_waiting > last_resumed,
+        "waiting is said after the resume"
+    );
     assert!(wf.limits_tick(&hub_says(false)).unwrap().is_empty());
 
     // Back: this time the step runs.
@@ -188,4 +206,113 @@ fn a_cancelled_run_is_never_resumed_by_a_reset() {
     assert!(wf.limits_tick(&hub_says(true)).unwrap().is_empty());
     assert_eq!(status(&wf, &id)["status"], "cancelled");
     assert_eq!(triage_turns(&h), 1);
+}
+
+/// A hub with one account, `glm-work`, that can do every kind of work.
+fn hub_with_glm(h: &Harness) -> (Arc<ScriptedFactory>, Arc<ProviderHub>) {
+    let factory = ScriptedFactory::new();
+    let hub = Arc::new(
+        ProviderHub::open(
+            HubConfig {
+                providers_dir: h.base.join("providers"),
+                factory: factory.clone(),
+                clock: h.clock.clone(),
+                ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+                default_mcp_servers: Vec::new(),
+            },
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    hub.register(
+        serde_json::from_value(json!({
+            "instance_id": "glm-work", "driver": "claude", "account": "work",
+            "account_home": "isolated", "display_name": "GLM", "models": ["m"],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    hub.set_chain(
+        serde_json::from_value(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"},
+            "entries": [{"instance_id": "glm-work", "model": "m"}],
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+    (factory, hub)
+}
+
+#[test]
+fn with_no_read_and_no_reset_time_the_run_says_so_and_try_again_releases_it() {
+    let h = Harness::new();
+    let (factory, hub) = hub_with_glm(&h);
+    // The tool has no quiet usage read, and its limit error gave no reset time.
+    hub.probe("glm-work").unwrap();
+    factory
+        .account("glm-work")
+        .fail_next_turn(tamma_providers::driver::ProviderError::quota(
+            "session",
+            tamma_providers::usage::WindowKind::Session,
+            None,
+        ));
+    let r = hub
+        .run_turn(
+            serde_json::from_value(json!({"workflow_id": "x", "role": "coder", "input": "hi"}))
+                .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(r["status"], "suspended", "{r}");
+
+    let mut cfg = h.config();
+    cfg.ports.hub = Some(hub.clone());
+    let events = h.events.clone();
+    let wf = tamma_workflows::Workflows::open(
+        cfg,
+        Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    h.agent.push(K::TriageDecision, out_of_usage(None));
+    let id = start(&wf);
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    let w = waits(&h);
+    assert_eq!(w[0]["canAutoCheck"], false);
+    assert_eq!(w[0]["accountIds"], json!(["glm-work"]));
+    assert_eq!(
+        w[0]["message"],
+        "claude work can't tell us when it's back. Press Try again, or check the account."
+    );
+    // Hours later nothing has changed on its own, and resuming the run does not unpark it.
+    h.clock.advance(6 * HOUR);
+    hub.recheck_stale();
+    assert_eq!(wf.drive(&id).unwrap(), "waiting");
+    let still = wf.workflow_resume(json!({"workflow_id": id}), "local:test");
+    assert!(still.is_err() || status(&wf, &id)["status"] == "waiting");
+
+    // Try again (still out) keeps it waiting.
+    factory
+        .account("glm-work")
+        .fail_next_turn(tamma_providers::driver::ProviderError::quota(
+            "session",
+            tamma_providers::usage::WindowKind::Session,
+            None,
+        ));
+    assert_eq!(
+        hub.limit_try_again("glm-work").unwrap()["status"],
+        "still_out"
+    );
+    assert_eq!(wf.drive(&id).unwrap(), "waiting");
+
+    // Try again (back): resuming the run now releases the wait and the step runs.
+    h.clock.advance(MIN);
+    assert_eq!(hub.limit_try_again("glm-work").unwrap()["status"], "back");
+    assert_eq!(wf.drive(&id).unwrap(), "completed", "{}", status(&wf, &id));
+    assert_eq!(
+        h.events_of("WORKFLOW.RUN.RESUMED").last().unwrap()["resumed_by"],
+        "limits"
+    );
 }

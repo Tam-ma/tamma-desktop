@@ -6,6 +6,7 @@
   import MarkdownText from "../primitives/MarkdownText.svelte";
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { usage } from "../../stores/usage.svelte";
   import { limitsWaitText, plainDecisionTitle } from "../../stores/projection";
   import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -66,6 +67,12 @@
       {#if liveRun.status === "waiting" && liveRun.waitingForLimits}
         <p class="mt-1.5 rounded-md border border-warn/40 bg-warn/10 px-2.5 py-1.5 text-xs text-warn" role="status" data-testid="run-waiting-limits">
           {limitsWaitText(liveRun.waitingForLimits)}
+          {#each liveRun.waitingForLimits.accountIds ?? [] as accountId (accountId)}
+            <!-- Asks the account itself; the run resumes when it is back. -->
+            <button type="button" class="btn btn-sm ms-1" data-testid="run-try-again" disabled={usage.trying[accountId]} onclick={() => void usage.tryAgain(accountId)}>
+              {i18n.t(usage.trying[accountId] ? "limits.trying" : "limits.tryAgain")}
+            </button>
+          {/each}
         </p>
       {/if}
       {#if liveRun.status === "escalated" && liveRun.source === "tamma_ai"}

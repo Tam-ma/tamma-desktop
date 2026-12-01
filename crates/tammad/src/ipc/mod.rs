@@ -9,7 +9,7 @@ pub mod governance;
 mod health;
 mod lawh;
 mod native;
-mod providers;
+pub(crate) mod providers;
 pub mod router;
 pub mod rpc;
 mod saqr;

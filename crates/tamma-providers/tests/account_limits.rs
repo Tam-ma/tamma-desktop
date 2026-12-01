@@ -528,3 +528,79 @@ fn an_agent_sees_only_the_accounts_its_project_can_use() {
         .to_string()
         .contains("client-x"));
 }
+
+#[test]
+fn with_no_read_and_no_reset_time_only_try_again_can_tell_and_it_sends_one_small_request() {
+    let rig = Rig::new(&["a"]);
+    rig.hub.probe("a").unwrap(); // no quiet usage read for this tool
+    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    let view = rig.hub.limits_view();
+    assert_eq!(view["accounts"][0]["state"], "out");
+    assert_eq!(view["accounts"][0]["canAutoCheck"], false, "{view}");
+    rig.clock.advance(6 * HOUR);
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+    assert_eq!(
+        rig.factory.account("a").counters().turns,
+        1,
+        "no blind turns"
+    );
+
+    // Try again, still out: it stays out, and says so.
+    rig.factory.account("a").fail_next_turn(out_of_usage(None));
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "still_out", "{r}");
+    assert_eq!(r["method"], "small_request");
+    let sent = rig.factory.account("a").requests();
+    let small = sent.last().unwrap();
+    assert_eq!(small.max_output_tokens, Some(16));
+    assert_eq!(small.allowed_tools, Some(Vec::new()));
+    assert!(small.input.contains("availability check"));
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+    // Once a minute at most.
+    assert_eq!(rig.hub.limit_try_again("a").unwrap()["status"], "too_soon");
+    assert_eq!(rig.factory.account("a").requests().len(), sent.len());
+
+    // A minute later it answers: back, said once, and waiting work may resume.
+    rig.clock.advance(MIN);
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "back", "{r}");
+    assert_eq!(rig.notices("a", "back"), 1);
+    assert!(rig.hub.ready_to_resume(&["a".into()]));
+    assert_eq!(rig.turn("wf-1", false)["status"], "completed");
+}
+
+#[test]
+fn try_again_uses_the_quiet_read_when_there_is_one() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 100.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    let turns = rig.factory.account("a").counters().turns;
+    rig.clock.advance(2 * MIN);
+    rig.reads("a", 4.0, T0 + 6 * HOUR);
+    let r = rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(r["status"], "back", "{r}");
+    assert_eq!(r["method"], "usage_read");
+    assert_eq!(
+        rig.factory.account("a").counters().turns,
+        turns,
+        "no request sent"
+    );
+}
+
+#[test]
+fn an_api_account_with_no_read_never_gets_blind_turns() {
+    let rig = Rig::with(&[("api", "anthropicApi")]);
+    rig.factory
+        .account("api")
+        .fail_next_turn(out_of_usage(None));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    rig.hub.recheck_stale();
+    for _ in 0..4 {
+        rig.clock.advance(3 * HOUR);
+        rig.hub.recheck_stale();
+        assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+        assert!(!rig.hub.ready_to_resume(&["api".into()]));
+    }
+    assert_eq!(rig.factory.account("api").counters().turns, 1);
+}

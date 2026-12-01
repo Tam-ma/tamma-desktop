@@ -12,6 +12,8 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
+  import { usage } from "../../stores/usage.svelte";
+  import { onlyTryAgain } from "../../usage/limits";
   import { dockStatusLabel, formatStatusLabel, isCompletionAllDone, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
@@ -27,6 +29,10 @@
   let forkRole = $state("coder");
 
   const rows = $derived(flatten(root, collapsed));
+  /** A thread parked because every account it can use is out of usage. */
+  const waitingOnLimits = (n: ThreadNode) => n.workState === "idle" && (n.lastError ?? "").startsWith("suspended:");
+  /** Out accounts only Try again can check (no quiet read, no reset time). */
+  const tryOnly = $derived(onlyTryAgain(usage.accounts));
   const matrix = $derived(panels(root));
   const selected = $derived(rows.find((r) => r.node.id === ui.treeSelection)?.node ?? null);
 
@@ -218,7 +224,17 @@
     {#if selected}
       <h4 class="eyebrow mt-3 mb-1">Selected</h4>
       <dl class="grid grid-cols-[auto_1fr] gap-x-2 gap-y-0.5 text-xs">
-        {#if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
+        {#if selected.lastError && waitingOnLimits(selected)}
+          <dt class="text-faint">Waiting</dt>
+          <dd role="status" data-testid="thread-waiting-limits">
+            {tryOnly.length ? i18n.t("limits.cantTellNamed", { account: tryOnly.map((a) => a.label).join(", ") }) : i18n.t("limits.workResumesUnknown")}
+            {#each tryOnly as a (a.id)}
+              <button type="button" class="btn btn-sm ms-1" data-testid="thread-try-again" disabled={usage.trying[a.id]} onclick={() => void usage.tryAgain(a.id)}>
+                {i18n.t(usage.trying[a.id] ? "limits.trying" : "limits.tryAgain")}
+              </button>
+            {/each}
+          </dd>
+        {:else if selected.lastError}<dt class="text-faint">Error</dt><dd role="alert" class="text-danger">{selected.lastError}</dd>{/if}
         <dt class="text-faint">Thread</dt><dd class="truncate font-mono">{selected.id}</dd>
         <dt class="text-faint">Model</dt><dd class="truncate">{selected.model ?? "—"}</dd>
         <dt class="text-faint">Workspace</dt><dd>{selected.workspaceMode}{selected.branch ? ` · ${selected.branch}` : ""}</dd>

@@ -436,7 +436,7 @@ export interface WorkflowRunState {
   failure?: { code: string; message: string; details: unknown };
   reason?: string;
   /** Waiting for an account's usage to reset (every account for the step is out). */
-  waitingForLimits?: { accounts: string[]; resumesAt: number | null };
+  waitingForLimits?: { accounts: string[]; accountIds?: string[]; resumesAt: number | null; canAutoCheck?: boolean };
   updatedAt: number;
 }
 

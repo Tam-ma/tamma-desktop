@@ -1,5 +1,5 @@
-import { cleanup, render, screen } from "@testing-library/svelte";
-import { afterEach, describe, expect, it } from "vitest";
+import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import LimitBar from "../usage/LimitBar.svelte";
 
 const local = (y: number, mo: number, d: number, h: number, mi: number) => new Date(y, mo - 1, d, h, mi).getTime();
@@ -34,9 +34,30 @@ describe("an account's limit bar", () => {
     const { unmount } = render(LimitBar, { limit: { state: "out", usedPct: 100, window: null, resetsAt: null, source: "unknown", checkedAt: NOW, stale: false }, now: NOW });
     expect(screen.getByTestId("limit-text")).toHaveTextContent("Out of usage · reset time unknown");
     unmount();
+    const cant = render(LimitBar, { limit: { state: "out", usedPct: 100, window: null, resetsAt: null, source: "unknown", checkedAt: NOW, stale: false, canAutoCheck: false }, now: NOW });
+    expect(screen.getByTestId("limit-text")).toHaveTextContent("Can't tell us when it's back. Press Try again, or check the account.");
+    cant.unmount();
     render(LimitBar, { limit: null, now: NOW });
     expect(screen.getByTestId("limit-text")).toHaveTextContent("Usage unknown");
     expect(screen.getByText("This account hasn't reported its usage yet")).toBeInTheDocument();
     expect(screen.queryByTestId("limit-bar-fill")).toBeNull();
+  });
+});
+
+describe("Try again on an account that can't tell when it's back", () => {
+  it("replaces Check now on the account card and asks the account once", async () => {
+    const { usage } = await import("../../stores/usage.svelte");
+    const { normalizeQuotaSnapshot } = await import("../../usage/limits");
+    const AccountLimits = (await import("../usage/AccountLimits.svelte")).default;
+    usage.snapshot = normalizeQuotaSnapshot({ accounts: [{ instance_id: "pi", probe_supported: false, check_enabled: true, limits: { state: "out", can_auto_check: false } }] });
+    const tryAgain = vi.spyOn(usage, "tryAgain").mockResolvedValue("back");
+    render(AccountLimits, { id: "pi" });
+    const button = screen.getByTestId("limits-try-again");
+    expect(button).toHaveTextContent("Try again");
+    await fireEvent.click(button);
+    expect(tryAgain).toHaveBeenCalledWith("pi");
+    expect(tryAgain).toHaveBeenCalledTimes(1);
+    usage.snapshot = null;
+    tryAgain.mockRestore();
   });
 });

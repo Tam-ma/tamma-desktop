@@ -17,6 +17,9 @@ import { daemon, type DaemonStore } from "./daemon.svelte";
 const MAX_ACTIVE_PROBES = 3;
 export const AUTO_CHECK_MS = 5 * 60_000;
 
+/** What Try again found: back, still out, asked too soon (once a minute), or could not ask. */
+export type TryAgainResult = "back" | "still_out" | "too_soon" | "failed";
+
 /** Projected account (event-sourced meters) → limit account, when no snapshot is available. */
 export function fromProjected(a: ProviderAccount): LimitAccount {
   const provider = a.provider.toLowerCase();
@@ -61,6 +64,9 @@ export class UsageStore {
   error = $state<string | null>(null);
   checkedAt = $state<number | null>(null);
   overrides = $state<Record<string, PriceOverride>>({});
+  /** Try again in progress, and its last answer, per account. */
+  trying = $state<Record<string, boolean>>({});
+  tried = $state<Record<string, TryAgainResult>>({});
 
   /** Snapshot accounts, or the projected accounts until the first reading lands. */
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
@@ -144,6 +150,28 @@ export class UsageStore {
       if (budget.status === "fulfilled") this.ledger = normalizeBudget(budget.value);
     } finally {
       if (generation === this.generation) this.loading = false;
+    }
+  }
+
+  /**
+   * Try again: asks whether an out-of-usage account is back — its quiet usage read, or one
+   * small request when the tool has none (at most once a minute). Work waiting on it resumes
+   * when it is back.
+   */
+  async tryAgain(id: string): Promise<TryAgainResult> {
+    this.trying[id] = true;
+    try {
+      const raw = (await this.daemon.request("daemon_call", { op: { op: "limits_try_again", instance_id: id } })) as Record<string, unknown> | null;
+      const status = raw?.["status"];
+      const result: TryAgainResult = status === "back" || status === "still_out" || status === "too_soon" ? status : "failed";
+      this.tried[id] = result;
+      await this.refresh({ force: true });
+      return result;
+    } catch {
+      this.tried[id] = "failed";
+      return "failed";
+    } finally {
+      delete this.trying[id];
     }
   }
 

@@ -1593,7 +1593,13 @@ impl HubState {
                     .map(sel_of);
                 match (policy.mode, candidate) {
                     (SwitchMode::PinNeverSwitch, _) => Outcome::Suspended {
-                        suspension: suspension("pinned_never_switch", &chain.id, &sw, None, now),
+                        // Pinned: only the pinned account can end this wait.
+                        suspension: {
+                            let mut held =
+                                suspension("pinned_never_switch", &chain.id, &sw, None, now);
+                            held.waiting_on.retain(|id| id == &cur.instance_id);
+                            held
+                        },
                         newly: !was_suspended,
                         blocked: Some(cur),
                     },
@@ -2749,9 +2755,10 @@ impl ProviderHub {
                     "window": s.window,
                     "resetsAt": s.resets_at_ms.map(rfc3339),
                     "resetsAtMs": s.resets_at_ms,
-                    "resetSource": s.source,
+                                        "resetSource": s.source,
                     "checkedAt": s.checked_at_ms.map(rfc3339),
                     "stale": s.stale,
+                    "canAutoCheck": s.can_auto_check,
                 })
             })
             .collect();
@@ -2760,6 +2767,129 @@ impl ProviderHub {
             "nearlyUsedUpPct": crate::limits::NEAR_PCT,
             "accounts": accounts,
         })
+    }
+
+    /// `provider.limits.try_again`: the person asks whether an out-of-usage account is back.
+    /// With a quiet usage read, that read answers. Without one, ONE small real request goes
+    /// to this account only (no tools, a few output tokens, never routed elsewhere). At most
+    /// once a minute per account. Back → the block clears ("back" is said once) and waiting
+    /// work can resume; still out → it stays out, with any newer reset time it reported.
+    pub fn limit_try_again(&self, id: &str) -> Result<Value, HubError> {
+        let gap = crate::limits::MANUAL_TRY_GAP_MS;
+        let (inst, quiet) = {
+            let mut guard = self.lock();
+            let inner = &mut *guard;
+            let now = self.now();
+            let inst = inner.state.registry.live(id)?.clone();
+            if !inst.enabled || inst.state != InstanceState::Active {
+                return Err(HubError::conflict(
+                    "this account is signed out or turned off; sign in or turn it on first",
+                ));
+            }
+            let u = inner.state.usage_mut(&inst);
+            if let Some(last) = u.last_manual_try_ms.filter(|t| now - t < gap) {
+                return Ok(json!({"status": "too_soon", "retryAfterMs": last + gap - now}));
+            }
+            u.last_manual_try_ms = Some(now);
+            let quiet = u.probe_supported != Some(false);
+            self.save(inner)?;
+            (inst, quiet)
+        };
+        let account = inst.instance_id.to_string();
+        if quiet {
+            let v = self.probe(&account)?;
+            let out = v["usage"]["limits"]["state"] == "out";
+            return Ok(json!({
+                "status": if out { "still_out" } else { "back" },
+                "method": "usage_read",
+                "limits": v["usage"]["limits"],
+            }));
+        }
+        // No quiet read: one tiny real request to this account, outside routing.
+        let ctx = self.context(&inst)?;
+        let driver = self.factory.driver(&inst);
+        let caps = driver.capabilities(&ctx);
+        let model = inst
+            .default_model
+            .clone()
+            .or_else(|| inst.models.first().cloned())
+            .unwrap_or_default();
+        let mut req = TurnRequest::new(
+            format!("limits-try-{}", inst.instance_id.fold_key()),
+            uuid::Uuid::now_v7().to_string(),
+            model,
+            "This is a quick availability check. Reply with the single word: ok",
+        );
+        req.max_output_tokens = Some(16);
+        if caps.enforces_tool_allowlist || caps.tool_allowlist_empty_only {
+            req.allowed_tools = Some(Vec::new());
+        }
+        if caps.enforces_max_turns {
+            req.max_turns = Some(1);
+        }
+        let result = driver.run_turn(&ctx, &req);
+        let now = self.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        let current = inner.state.registry.live(&account)?.clone();
+        let mut events = Vec::new();
+        let status = match result {
+            Ok(outcome) => {
+                let u = inner.state.usage_mut(&current);
+                u.ingest_headers(&outcome.headers, now);
+                u.record_sample(UsageSample {
+                    at_ms: now,
+                    tokens: outcome.usage.total(),
+                    requests: 1,
+                    cost_micros: 0,
+                });
+                u.record_success();
+                let cleared = u.hard_block.take().map(|b| {
+                    (
+                        crate::limits::ResetDetection::at(b.resets_at_ms, now),
+                        b.window_id,
+                        b.resets_at_ms,
+                    )
+                });
+                let back = cleared.is_some();
+                events.extend(inner.state.limit_notices(&current, cleared, back, now));
+                "back"
+            }
+            Err(e) if e.kind == ErrorKind::QuotaExhausted => {
+                let u = inner.state.usage_mut(&current);
+                let resets = e.resets_at_ms.filter(|r| *r > now);
+                if let Some(b) = u.hard_block.as_mut() {
+                    if let Some(r) = resets {
+                        b.resets_at_ms = Some(r);
+                        b.reset_source = e.reset_source.or(Some(crate::limits::ResetSource::Exact));
+                    }
+                    b.observed_at_ms = now;
+                } else {
+                    u.record_quota_error(
+                        e.window_id.clone(),
+                        e.window_kind,
+                        e.model.clone(),
+                        resets,
+                        now,
+                    );
+                    events.extend(inner.state.limit_notices(&current, None, false, now));
+                }
+                "still_out"
+            }
+            Err(e) => {
+                tracing::debug!(account = %account, kind = ?e.kind, "try again failed");
+                "failed"
+            }
+        };
+        events.extend(inner.state.account_update(&account, now));
+        let limits = inner
+            .state
+            .usage
+            .get(&current.instance_id.fold_key())
+            .map(|u| crate::limits::status(u, &current.plan_limits, now));
+        self.save(inner)?;
+        self.emit(events);
+        Ok(json!({"status": status, "method": "small_request", "limits": limits}))
     }
 
     /// Whether work waiting on these accounts (a suspension's `waiting_on`) may try again now:
@@ -2787,9 +2917,9 @@ impl ProviderHub {
                 Some(b) => {
                     b.resets_at_ms.is_some_and(|r| r <= now)
                         && u.probe_supported == Some(false)
-                        && b.last_trial_ms
-                            .zip(b.resets_at_ms)
-                            .is_none_or(|(t, r)| t < r)
+                        && b.last_trial_ms.zip(b.resets_at_ms).is_none_or(|(t, r)| {
+                            t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
+                        })
                 }
             }
         })
@@ -3878,17 +4008,6 @@ impl ProviderHub {
                     return Ok(v);
                 };
                 let inst = inner.state.registry.live(&selection.instance_id)?.clone();
-                // A recovery trial is recorded when it is sent, so a trial that fails for any
-                // reason still counts and the next one waits for the next reset time.
-                if e.decisions
-                    .iter()
-                    .any(|d| d.position == selection.position && d.recovery_trial)
-                {
-                    if let Some(b) = inner.state.usage_mut(&inst).hard_block.as_mut() {
-                        b.recovery_trial_used = true;
-                        b.last_trial_ms = Some(now);
-                    }
-                }
                 // Options come from the WebView: only what the model's driver advertises runs.
                 // A pinned turn that fell back keeps what the fallback model supports; the rest
                 // is dropped and named in the note, never held against the turn.
@@ -3998,6 +4117,18 @@ impl ProviderHub {
                     self.save(inner)?;
                     self.emit(events);
                     return Err(restrictions_unenforced(&attempts));
+                }
+                // A recovery trial is recorded once it will really be sent (after the budget
+                // reservation and the account's context), so a trial that then fails still
+                // counts and the next one waits for the next reset time.
+                if e.decisions
+                    .iter()
+                    .any(|d| d.position == selection.position && d.recovery_trial)
+                {
+                    if let Some(b) = inner.state.usage_mut(&inst).hard_block.as_mut() {
+                        b.recovery_trial_used = true;
+                        b.last_trial_ms = Some(now);
+                    }
                 }
                 // A review starts a fresh session: it never resumes or is handed the author's
                 // conversation, whichever account it lands on — even when the caller named no

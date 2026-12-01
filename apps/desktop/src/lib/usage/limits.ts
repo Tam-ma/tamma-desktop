@@ -77,6 +77,8 @@ export interface AccountLimit {
   source: ResetSource;
   checkedAt: number | null;
   stale: boolean;
+  /** Tamma can find out by itself when it is back (a quiet read, or a known reset time). */
+  canAutoCheck?: boolean;
 }
 
 /** An account at or above this share is "nearly used up" (same line as the hub's). */
@@ -97,6 +99,7 @@ export function normalizeLimit(raw: unknown): AccountLimit | null {
     source,
     checkedAt: nOrNull(o["checked_at_ms"]),
     stale: b(o["stale"]),
+    canAutoCheck: o["can_auto_check"] !== false,
   };
 }
 
@@ -121,6 +124,11 @@ export function formatResetTime(ms: number, now: number = Date.now(), locale: st
  * When work resumes if every account that could run it is out: the earliest known reset
  * (null when none is known). `undefined` when some account can still run.
  */
+/** Out-of-usage accounts that only Try again can check (no quiet read, no reset time). */
+export function onlyTryAgain(accounts: LimitAccount[]): LimitAccount[] {
+  return accounts.filter((a) => a.limit?.state === "out" && a.limit.canAutoCheck === false && a.limit.resetsAt === null);
+}
+
 export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {
   const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed");
   if (usable.length === 0 || !usable.every((a) => a.limit?.state === "out")) return undefined;

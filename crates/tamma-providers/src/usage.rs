@@ -456,6 +456,9 @@ pub struct UsageState {
     /// Standing limit notices (de-duplication).
     #[serde(default)]
     pub notices: LimitNotices,
+    /// When the person last pressed Try again for this account (at most once a minute).
+    #[serde(default)]
+    pub last_manual_try_ms: Option<i64>,
 }
 
 impl UsageState {

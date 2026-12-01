@@ -17,7 +17,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { usage } from "../../stores/usage.svelte";
-  import { formatResetTime, workResumesAt } from "../../usage/limits";
+  import { formatResetTime, onlyTryAgain, workResumesAt } from "../../usage/limits";
   import Icon from "../primitives/Icon.svelte";
   import LimitBar from "../usage/LimitBar.svelte";
 
@@ -52,6 +52,8 @@
   const limitOf = (id: string) => usage.accounts.find((a) => a.id === id)?.limit ?? null;
   /** Every account is out: when work resumes (null = not known yet). */
   const resumes = $derived(workResumesAt(usage.accounts));
+  /** Out accounts only Try again can check (no quiet read, no reset time). */
+  const tryOnly = $derived(resumes === null ? onlyTryAgain(usage.accounts) : []);
   const shown = $derived(searchRows(rows, query));
   const groups = $derived(groupedRows(shown));
   const defaultLabel = $derived(
@@ -172,7 +174,16 @@
       {/if}
       {#if resumes !== undefined}
         <p class="mb-1 rounded-control bg-danger/10 px-2.5 py-1.5 text-2xs text-danger" role="status" data-testid="work-resumes">
-          {resumes === null ? i18n.t("limits.workResumesUnknown") : i18n.t("limits.workResumes", { time: formatResetTime(resumes) })}
+          {resumes !== null
+            ? i18n.t("limits.workResumes", { time: formatResetTime(resumes) })
+            : tryOnly.length
+              ? i18n.t("limits.cantTellNamed", { account: tryOnly.map((a) => a.label).join(", ") })
+              : i18n.t("limits.workResumesUnknown")}
+          {#each tryOnly as a (a.id)}
+            <button type="button" class="btn btn-sm ms-1" data-testid="work-resumes-try-again" disabled={usage.trying[a.id]} onclick={() => void usage.tryAgain(a.id)}>
+              {i18n.t(usage.trying[a.id] ? "limits.trying" : "limits.tryAgain")}
+            </button>
+          {/each}
         </p>
       {/if}
       <div role="listbox" id={listId} aria-label={i18n.t("chat.model.groups")} class="max-h-72 overflow-y-auto">

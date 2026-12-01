@@ -202,6 +202,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // A person's pick of the account for a workflow's next turn.
         "provider.routing.select" => Some("choose which account does the next turn"),
         "provider.routing.switching.set" => Some("change how Tamma switches AI accounts"),
+        // A person's check of an out-of-usage account: it may send one small real request.
+        "provider.limits.try_again" => Some("check whether an account is available again"),
         // A person's pick of the account, model or options for one turn (the message box, a
         // live switch). The ranking is still checked; only Desktop may make the pick.
         "orc.chat" | "provider.turn.run" if names_turn_pick(raw) => {
@@ -615,6 +617,7 @@ mod tests {
             "provider.routing.chain.remove",
             "provider.routing.select",
             "provider.routing.switching.set",
+            "provider.limits.try_again",
             "thread.switch_provider",
             "pty.spawn",
             "pty.write",

@@ -10,6 +10,17 @@
   const lapsed = $derived(account?.stale === true && account.staleReason === "sign_in_lapsed");
   const error = $derived(usage.failures[id] ? i18n.t("limits.readFailed") : lapsed ? null : account?.failure);
   const renewal = $derived(account?.renewal ?? null);
+  // An out account that only Try again can check (no quiet read): "Check now" would only say
+  // "unsupported", so Try again takes its place.
+  const tryInstead = $derived(account?.limit?.state === "out" && (account.probeSupported === false || account.limit.canAutoCheck === false));
+  const tried = $derived.by(() => {
+    const r = usage.tried[id];
+    if (r === "back") return i18n.t("limits.triedBack");
+    if (r === "still_out") return i18n.t("limits.triedStillOut");
+    if (r === "too_soon") return i18n.t("limits.triedTooSoon");
+    if (r === "failed") return i18n.t("limits.triedFailed");
+    return null;
+  });
   const renewalDate = $derived(renewal ? new Date(renewal.at).toLocaleDateString() : "");
 </script>
 
@@ -32,8 +43,16 @@
   {/if}
   <div class="flex items-center gap-2">
     <span>{account?.checkedAt ? i18n.t("limits.checked", {time: new Date(account.checkedAt).toLocaleString()}) : i18n.t("limits.pending")}</span>
-    <button type="button" class="btn btn-sm" disabled={disabled || account?.checkEnabled === false || usage.checking[id]} onclick={() => void usage.checkAccount(id)}>
-      {i18n.t(usage.checking[id] ? "limits.checking" : "limits.check")}
-    </button>
+    {#if tryInstead}
+      <!-- No quiet read to check with: Try again asks the account itself (one small request). -->
+      <button type="button" class="btn btn-sm" data-testid="limits-try-again" disabled={disabled || account?.checkEnabled === false || usage.trying[id]} onclick={() => void usage.tryAgain(id)}>
+        {i18n.t(usage.trying[id] ? "limits.trying" : "limits.tryAgain")}
+      </button>
+    {:else}
+      <button type="button" class="btn btn-sm" disabled={disabled || account?.checkEnabled === false || usage.checking[id]} onclick={() => void usage.checkAccount(id)}>
+        {i18n.t(usage.checking[id] ? "limits.checking" : "limits.check")}
+      </button>
+    {/if}
   </div>
+  {#if tried}<p role="status" data-testid="limits-tried">{tried}</p>{/if}
 </div>

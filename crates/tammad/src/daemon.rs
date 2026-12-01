@@ -994,25 +994,7 @@ fn start_limits_background(
                             return;
                         };
                         hub.recheck_stale();
-                        let ready = |accounts: &[String]| hub.ready_to_resume(accounts);
-                        if let Some(wf) = &state.workflows {
-                            match wf.limits_tick(&ready) {
-                                Ok(resumed) if !resumed.is_empty() => {
-                                    tracing::info!(count = resumed.len(), "resumed runs that waited for an account");
-                                }
-                                Ok(_) => {}
-                                Err(e) => tracing::warn!(error = %e, "resuming waiting runs failed"),
-                            }
-                        }
-                        if let Some(threads) = &state.threads {
-                            match threads.resume_waiting(&ready) {
-                                Ok(resumed) if !resumed.is_empty() => {
-                                    tracing::info!(count = resumed.len(), "resumed work that waited for an account");
-                                }
-                                Ok(_) => {}
-                                Err(e) => tracing::warn!(error = %e, "resuming waiting work failed"),
-                            }
-                        }
+                        crate::ipc::providers::resume_waiting_work(&state, &hub);
                     })
                     .await;
                 }

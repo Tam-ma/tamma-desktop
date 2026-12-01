@@ -496,7 +496,19 @@ pub struct LimitStatus {
     /// A stored reset time has passed, or the reading is stale while the account is out or
     /// nearly used up: re-check before acting on it.
     pub recheck_due: bool,
+    /// Tamma can find out by itself when the account is back: it has a quiet usage read, or
+    /// it is out with a known reset time. When `false` (out, no read, no time) only the
+    /// person's Try again can tell.
+    #[serde(default = "yes")]
+    pub can_auto_check: bool,
 }
+
+fn yes() -> bool {
+    true
+}
+
+/// At most one Try again per account in this span.
+pub const MANUAL_TRY_GAP_MS: i64 = 60_000;
 
 fn window_source(w: &UsageWindow) -> ResetSource {
     match (w.provenance, w.resets_at_ms) {
@@ -548,6 +560,7 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
             checked_at_ms: Some(seen),
             stale,
             recheck_due: passed || stale || b.resets_at_ms.is_none(),
+            can_auto_check: u.probe_supported != Some(false) || b.resets_at_ms.is_some(),
         };
     }
     // A window whose reset has passed no longer says anything about now.
@@ -574,6 +587,7 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
             checked_at_ms: checked,
             stale: u.stale,
             recheck_due: expired,
+            can_auto_check: true,
         };
     };
     let stale = u.stale || checked.is_none_or(|c| now_ms - c > STALE_AFTER_MS);
@@ -595,6 +609,7 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
         checked_at_ms: checked,
         stale,
         recheck_due: expired || (state != LimitState::Ok && stale),
+        can_auto_check: true,
     }
 }
 

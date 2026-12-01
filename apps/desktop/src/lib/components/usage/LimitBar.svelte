@@ -23,6 +23,7 @@
     return null;
   });
   const text = $derived.by(() => {
+    if (level === "out" && !when && limit?.canAutoCheck === false) return i18n.t("limits.cantTell");
     if (level === "out") return when ? i18n.t("limits.outUntil", { time: when }) : i18n.t("limits.outUnknown");
     if (level === "unknown" || pct === null) return i18n.t("limits.unknown");
     return when ? i18n.t("limits.usedResets", { percent: pct, time: when }) : i18n.t("limits.used", { percent: pct });
@@ -52,6 +53,6 @@
       <span class="chip shrink-0 border-danger/40 bg-danger/10 text-danger" data-testid="limit-badge-out">{i18n.t("limits.out")}</span>
     {/if}
   </div>
-  <p class="truncate {level === 'out' ? 'text-danger' : ''}" data-testid="limit-text">{estimated && when ? `${text} · ${i18n.t("limits.estimated")}` : text}</p>
+  <p class="{level === 'out' ? 'text-danger' : 'truncate'}" data-testid="limit-text">{estimated && when ? `${text} · ${i18n.t("limits.estimated")}` : text}</p>
   {#if level === "unknown" && !compact}<p class="text-faint">{i18n.t("limits.unknownHint")}</p>{/if}
 </div>
