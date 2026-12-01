@@ -9,7 +9,7 @@
   import type { DiffFile, DiffLine, ExternalTarget } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import type { RightTab } from "../../stores/reducer";
-  import { PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
+  import { isRightTabEnabled, PREVIEW_STORAGE_KEY, ui, type DevicePreset } from "../../stores/ui.svelte";
   import DecisionCard from "../lawh/DecisionCard.svelte";
   import LawhFrame from "../lawh/LawhFrame.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
@@ -24,6 +24,8 @@
     { id: "simulator", label: "Simulator", short: "Sim", icon: "smartphone" },
     { id: "diff", label: "Diff / PR", short: "Diff", icon: "fileDiff" },
   ];
+  const visibleTabs = $derived(TABS.filter((tab) => isRightTabEnabled(tab.id, i18n.experimental)));
+  const tabGridCols = $derived(visibleTabs.length === 4 ? "grid-cols-4" : visibleTabs.length === 3 ? "grid-cols-3" : "grid-cols-2");
   const DEVICES: { id: DevicePreset; label: string; icon: IconName; w: string }[] = [
     { id: "desktop", label: "Desktop", icon: "monitor", w: "100%" },
     { id: "tablet", label: "Tablet", icon: "tablet", w: "768px" },
@@ -64,6 +66,7 @@
   let device = $state<DevicePreset>(saved.device);
   let urlDraft = $state(saved.url);
   $effect(() => {
+    if (!i18n.browserEnabled) return;
     const payload = JSON.stringify({ url: browserUrl, device });
     try {
       localStorage.setItem(PREVIEW_STORAGE_KEY, payload);
@@ -174,10 +177,10 @@
   {/if}
 {/snippet}
 
-<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label="Preview and decisions pane" data-testid="right-pane">
+<aside class="flex h-full min-h-0 flex-col bg-surface" aria-label={i18n.browserEnabled || i18n.simulatorEnabled ? "Preview and decisions pane" : "Decisions and diff pane"} data-testid="right-pane">
   <Tabs.Root value={ui.rightTab} onValueChange={(v) => ui.setRightTab(v as RightTab)} class="flex min-h-0 flex-1 flex-col">
-    <Tabs.List class="grid h-11 shrink-0 grid-cols-4 gap-1 border-b border-line px-1.5 py-1.5">
-      {#each TABS as tab (tab.id)}
+    <Tabs.List class="grid h-11 shrink-0 {tabGridCols} gap-1 border-b border-line px-1.5 py-1.5">
+      {#each visibleTabs as tab (tab.id)}
         <Tabs.Trigger
           value={tab.id}
           aria-label={tab.label}
@@ -205,7 +208,7 @@
         </button>
         Auto-open
       </label>
-      <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? "Open in the system browser / Simulator.app" : "Nothing to open for this tab yet"}>
+      <button type="button" class="btn btn-sm ml-auto" disabled={!externalTarget} onclick={() => void openExternally()} title={externalTarget ? (externalTarget.kind === "simulator" ? "Open in Simulator.app" : "Open in the system browser") : "Nothing to open for this tab yet"}>
         Open Externally ↗
       </button>
     </div>
@@ -235,6 +238,7 @@
     </Tabs.Content>
 
     <!-- Browser ------------------------------------------------------------->
+    {#if i18n.browserEnabled}
     <Tabs.Content value="browser" class="flex min-h-0 flex-1 flex-col">
       <form class="flex shrink-0 items-center gap-1.5 border-b border-line p-2" onsubmit={commitUrl}>
         <div class="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-control border border-border bg-bg px-2 transition-colors hover:border-border-strong focus-within:border-accent">
@@ -266,8 +270,10 @@
         </div>
       </div>
     </Tabs.Content>
+    {/if}
 
     <!-- Simulator ----------------------------------------------------------->
+    {#if i18n.simulatorEnabled}
     <Tabs.Content value="simulator" class="min-h-0 flex-1 overflow-y-auto p-3">
       {#if daemon.state.simulator}
         {@const sim = daemon.state.simulator}
@@ -291,6 +297,7 @@
         </div>
       {/if}
     </Tabs.Content>
+    {/if}
 
     <!-- Diff / PR ----------------------------------------------------------->
     <Tabs.Content value="diff" class="flex min-h-0 flex-1 flex-col">

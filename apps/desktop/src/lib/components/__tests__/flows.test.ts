@@ -6,11 +6,12 @@ import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
+import { i18n } from "../../i18n/i18n.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 
-async function renderShell() {
-  render(App, { props: { transport: new DemoTransport({ replyDelayMs: 0 }) } });
+async function renderShell(experimental?: string[]) {
+  render(App, { props: { transport: new DemoTransport({ replyDelayMs: 0, ...(experimental ? { experimental } : {}) }) } });
   await waitFor(() => expect(screen.getByTestId("orc-stream")).toBeInTheDocument());
   // The store is an app singleton; start every flow on the same project.
   daemon.selectProject("tamma-desktop");
@@ -20,6 +21,7 @@ const nav = () => screen.getByTestId("left-nav");
 describe("Global views & interactive panes", () => {
   beforeEach(() => {
     localStorage.clear();
+    i18n.setExperimental([]);
     ui.load();
     ui.zen = false;
     ui.view = "orc";
@@ -27,6 +29,7 @@ describe("Global views & interactive panes", () => {
   });
   afterEach(() => {
     cleanup();
+    i18n.setExperimental([]);
     vi.restoreAllMocks();
   });
 
@@ -271,7 +274,7 @@ describe("Global views & interactive panes", () => {
   });
 
   it("Open Externally ↗ routes each tab's target through the native broker", async () => {
-    await renderShell();
+    await renderShell(["browser"]);
     const spy = vi.spyOn(daemon, "request");
     ui.openRight("diff");
     const pane = await screen.findByTestId("right-pane");

@@ -56,7 +56,28 @@ export const THEMES: readonly ThemePref[] = ["system", "dark", "light", "high-co
 const USAGE_RANGES: readonly UsageRange[] = ["24h", "7d", "30d", "90d"];
 
 const RIGHT_TABS: readonly RightTab[] = ["lawh", "browser", "simulator", "diff"];
+const EXPERIMENTAL_RIGHT_TABS: Readonly<Partial<Record<RightTab, string>>> = {
+  browser: "browser",
+  simulator: "simulator",
+};
 const DOCK_MODES: readonly DockMode[] = ["open", "collapsed", "maximized"];
+
+/** Returns true when `tab` is visible for the active host experimental flags. */
+export function isRightTabEnabled(tab: RightTab, experimental: readonly string[] = i18n.experimental): boolean {
+  const flag = EXPERIMENTAL_RIGHT_TABS[tab];
+  if (!flag) return true;
+  return experimental.some((f) => f.trim().toLowerCase() === flag);
+}
+
+/** Visible right-pane tabs in display order for the active host experimental flags. */
+export function visibleRightTabs(experimental: readonly string[] = i18n.experimental): RightTab[] {
+  return RIGHT_TABS.filter((tab) => isRightTabEnabled(tab, experimental));
+}
+
+/** Resolve a requested or persisted right-pane tab to a visible tab. */
+export function resolveRightTab(tab: RightTab, experimental: readonly string[] = i18n.experimental): RightTab {
+  return isRightTabEnabled(tab, experimental) ? tab : "lawh";
+}
 
 function sanitize(raw: unknown): Persisted {
   const out = { ...DEFAULTS };
@@ -103,7 +124,8 @@ export class UiStore {
   rightOpen = $state(DEFAULTS.rightOpen);
   dockMode = $state<DockMode>(DEFAULTS.dockMode);
   dockSplit = $state(DEFAULTS.dockSplit);
-  rightTab = $state<RightTab>(DEFAULTS.rightTab);
+  private selectedRightTab = $state<RightTab>(DEFAULTS.rightTab);
+  rightTab = $derived<RightTab>(resolveRightTab(this.selectedRightTab, i18n.experimental));
   autoOpen = $state(DEFAULTS.autoOpen);
   completedOpen = $state(DEFAULTS.completedOpen);
   dockPanel = $state<DockPanel>(DEFAULTS.dockPanel);
@@ -227,7 +249,7 @@ export class UiStore {
     this.rightOpen = p.rightOpen;
     this.dockMode = p.dockMode;
     this.dockSplit = p.dockSplit;
-    this.rightTab = p.rightTab;
+    this.selectedRightTab = p.rightTab;
     this.autoOpen = p.autoOpen;
     this.completedOpen = p.completedOpen;
     this.dockPanel = p.dockPanel;
@@ -307,12 +329,14 @@ export class UiStore {
   }
 
   setRightTab(tab: RightTab): void {
-    this.rightTab = tab;
+    if (!isRightTabEnabled(tab, i18n.experimental)) return;
+    this.selectedRightTab = tab;
     this.attentionBadges[tab] = false;
     this.save();
   }
 
   openRight(tab: RightTab): void {
+    if (!isRightTabEnabled(tab, i18n.experimental)) return;
     this.leaveZen();
     this.rightOpen = true;
     this.setRightTab(tab);
@@ -432,6 +456,7 @@ export class UiStore {
    * which case the tab is only badged.
    */
   attention(tab: RightTab): void {
+    if (!isRightTabEnabled(tab, i18n.experimental)) return;
     if (this.autoOpen && !this.zen) {
       this.rightOpen = true;
       this.setRightTab(tab);

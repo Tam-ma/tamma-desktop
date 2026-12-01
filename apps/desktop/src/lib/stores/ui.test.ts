@@ -1,4 +1,5 @@
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
+import { i18n } from "../i18n/i18n.svelte";
 import { LAYOUT_STORAGE_KEY, UiStore } from "./ui.svelte";
 
 function memoryStorage(): Storage {
@@ -16,6 +17,8 @@ function memoryStorage(): Storage {
 }
 
 describe("UiStore (locked 4-zone layout)", () => {
+  afterEach(() => i18n.setExperimental([]));
+
   it("defaults to left + dock open and the right pane collapsed", () => {
     const ui = new UiStore(memoryStorage());
     expect(ui.showLeft).toBe(true);
@@ -53,10 +56,20 @@ describe("UiStore (locked 4-zone layout)", () => {
     expect(ui.dockMode).toBe("open");
   });
 
-  it("auto-opens the right pane on attention, unless toggled off", () => {
+  it("auto-opens the right pane on attention, unless toggled off or tab is gated", () => {
     const ui = new UiStore(memoryStorage());
+    // Gated tabs are ignored when their experimental flag is off.
     ui.attention("simulator");
+    expect(ui.showRight).toBe(false);
+    expect(ui.rightTab).toBe("lawh");
+    expect(ui.attentionBadges.simulator).toBe(false);
+
+    ui.attention("diff");
     expect(ui.showRight).toBe(true);
+    expect(ui.rightTab).toBe("diff");
+
+    i18n.setExperimental(["simulator"]);
+    ui.attention("simulator");
     expect(ui.rightTab).toBe("simulator");
 
     const off = new UiStore(memoryStorage());
@@ -69,6 +82,15 @@ describe("UiStore (locked 4-zone layout)", () => {
   it("does not break Zen focus for attention; it badges instead", () => {
     const ui = new UiStore(memoryStorage());
     ui.toggleZen();
+    ui.attention("browser");
+    expect(ui.zen).toBe(true);
+    expect(ui.attentionBadges.browser).toBe(false);
+
+    ui.attention("diff");
+    expect(ui.zen).toBe(true);
+    expect(ui.attentionBadges.diff).toBe(true);
+
+    i18n.setExperimental(["browser"]);
     ui.attention("browser");
     expect(ui.zen).toBe(true);
     expect(ui.attentionBadges.browser).toBe(true);

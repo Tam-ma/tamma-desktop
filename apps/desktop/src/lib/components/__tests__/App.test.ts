@@ -60,9 +60,11 @@ describe("Locked 4-zone shell", () => {
 
     press("B", { shift: true });
     const pane = await screen.findByTestId("right-pane");
-    for (const tab of ["Decisions", "Browser", "Simulator", "Diff / PR"]) {
+    for (const tab of ["Decisions", "Diff / PR"]) {
       expect(within(pane).getByRole("tab", { name: new RegExp(tab) })).toBeInTheDocument();
     }
+    expect(within(pane).queryByRole("tab", { name: "Browser" })).toBeNull();
+    expect(within(pane).queryByRole("tab", { name: "Simulator" })).toBeNull();
     expect(within(pane).getByRole("button", { name: /Open Externally ↗/ })).toBeInTheDocument();
     expect(within(pane).getByRole("switch", { name: "Auto-open" })).toBeInTheDocument();
   });
