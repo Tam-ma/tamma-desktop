@@ -468,18 +468,36 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     .to_path_buf();
     assert!(!wt.exists());
     assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
-    assert_eq!(git(&repo, &["rev-list", "--count", "main"]), "2");
-    assert_eq!(
-        git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
-        "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
-    );
-    assert!(git(&repo, &["log", "-1", "--format=%B"]).contains("Co-authored-by: Tamma"));
-    assert!(git(&repo, &["log", "-1", "--format=%b"]).contains(request));
     if remote {
         let pr = forge.github.gh_pr("example/repo", 1).unwrap();
         assert_eq!(pr.head_sha, state["head"]);
         assert_eq!(pr.base_ref, "main");
+        assert!(pr.merged, "PR mode must merge via the forge API");
+        assert_eq!(result["outputs"]["merge"]["mode"], "github");
+        assert_eq!(
+            git(&repo, &["rev-list", "--count", "main"]),
+            "1",
+            "PR mode must not locally ff-merge into the working checkout"
+        );
+        let head_oid = state["head"].as_str().unwrap();
+        assert_eq!(
+            git(
+                &forge.bare,
+                &["log", "-1", "--format=%an <%ae>%n%s", head_oid]
+            ),
+            "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
+        );
+        assert!(git(&forge.bare, &["log", "-1", "--format=%B", head_oid])
+            .contains("Co-authored-by: Tamma"));
+        assert!(git(&forge.bare, &["log", "-1", "--format=%b", head_oid]).contains(request));
     } else {
+        assert_eq!(git(&repo, &["rev-list", "--count", "main"]), "2");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
+            "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
+        );
+        assert!(git(&repo, &["log", "-1", "--format=%B"]).contains("Co-authored-by: Tamma"));
+        assert!(git(&repo, &["log", "-1", "--format=%b"]).contains(request));
         for stage in ["push", "pr"] {
             assert_eq!(result["outputs"][stage]["reason"], "skipped — no remote");
         }
@@ -523,13 +541,15 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
             vec!["review"]
         }
     );
-    assert_eq!(git(&repo, &["rev-parse", "main"]), state["head"]);
-    assert!(Command::new("node")
-        .arg("regression.test.js")
-        .current_dir(&repo)
-        .status()
-        .unwrap()
-        .success());
+    if !remote {
+        assert_eq!(git(&repo, &["rev-parse", "main"]), state["head"]);
+        assert!(Command::new("node")
+            .arg("regression.test.js")
+            .current_dir(&repo)
+            .status()
+            .unwrap()
+            .success());
+    }
     let mut after = json!("0");
     let mut checkpoints = std::collections::BTreeSet::new();
     let mut gates = Vec::new();

@@ -72,7 +72,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
     let root = ok(
         &t,
         "thread.create",
-        json!({"title": "Contract", "repo_path": repo, "workflow": "feature-epic", "project_id": "contract"}),
+        json!({"title": "Contract", "repo_path": repo, "project_id": "contract"}),
     );
     let parent = root["thread_id"].as_str().unwrap().to_owned();
 
@@ -204,7 +204,6 @@ fn every_emitted_event_is_accepted_by_the_store() {
         "MIGRATION.REAUTH.REQUIRED",
         "MIGRATION.REAUTH.COMPLETED",
         "WORKFLOW.IMPORT.PAUSED",
-        "WORKFLOW.DEFINITION.PINNED",
         "CONFIG.IMPORT.COMMITTED",
         "CONFIG.CHANGE.APPLIED",
         "CONFIG.SNAPSHOT.ACTIVATED",

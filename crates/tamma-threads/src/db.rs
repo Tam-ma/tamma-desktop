@@ -7,8 +7,8 @@
 //!   `thread_context` (silent steer mirrors and merged-back outputs), `thread_outputs`,
 //!   `thread_transfers` (fork / merge_back receipts), `thread_approvals`, `cleanup_outcomes`.
 //! * **Delegation (D9-2):** `panels` + `panel_members`.
-//! * **Catalog (D9-3):** `config_runtime` (layer-4 runtime overrides), `config_snapshots`
-//!   (activated generations per project) and `workflow_pins` (pinned definitions per run).
+//! * **Catalog (D9-3):** `config_runtime` (layer-4 runtime overrides) and `config_snapshots`
+//!   (activated generations per project).
 //! * **Import (D1-3):** `import_runs`, `import_source_map`, `imported_entities`,
 //!   `imported_events` and `reauth_requirements` — secret *requirements* only, never values.
 //!
@@ -234,16 +234,6 @@ CREATE TABLE IF NOT EXISTS config_snapshots (
     generation INTEGER NOT NULL,
     digest TEXT NOT NULL,
     activated_at TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS workflow_pins (
-    run_id TEXT PRIMARY KEY,
-    definition_id TEXT NOT NULL,
-    version INTEGER NOT NULL,
-    digest TEXT NOT NULL,
-    catalog_digest TEXT NOT NULL,
-    definition TEXT NOT NULL,
-    created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS import_runs (

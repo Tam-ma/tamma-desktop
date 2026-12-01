@@ -804,6 +804,7 @@ export class DaemonStore {
     const decidedOption = sOrNull(response["decision"]);
     const subject = obj(o["subject"]);
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : null;
+    const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
     const options =
       existing?.options.length
@@ -812,7 +813,7 @@ export class DaemonStore {
             ...(taskKind === "escalation" ? [] : [{ id: "accept", label: "Accept", votes: 0, recommended: true }]),
             { id: "request_revision", label: "Request revision", votes: 0, recommended: taskKind === "escalation" },
             { id: "reject", label: "Reject", votes: 0, recommended: false },
-            { id: "escalate", label: "Escalate", votes: 0, recommended: false },
+            ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
           ];
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
@@ -831,6 +832,7 @@ export class DaemonStore {
       source: "task",
       ...(taskKind ? { taskKind } : {}),
       taskRevision: revision,
+      ...(isEscalated ? { escalated: true } : {}),
       ...(sOrNull(o["workflow_id"]) ? { workflowId: s(o["workflow_id"]) } : existing?.workflowId ? { workflowId: existing.workflowId } : {}),
       ...(docId ? { documentId: docId } : existing?.documentId ? { documentId: existing.documentId } : {}),
       ...(existing?.documentType ? { documentType: existing.documentType } : {}),
@@ -924,14 +926,21 @@ export class DaemonStore {
       const confirmed =
         (confirmedTask ? this.normalizeTaskItem(confirmedTask, current) : null) ?? {
           ...current,
-          status: optionId === "escalate" ? "pending" : "decided",
-          lockedOption: optionId === "escalate" ? null : optionId,
+          status: "decided",
+          lockedOption: optionId,
           taskRevision: current.taskRevision + 1,
         };
       this.upsertConfirmedDecision(confirmed);
+      const escalationTask = obj(raw)["escalation_task"];
+      if (escalationTask) {
+        const escId = sOrNull(obj(escalationTask)["task_id"]);
+        const escExisting = escId ? this.state.decisions.find((d) => d.id === escId) : undefined;
+        const normalizedEsc = this.normalizeTaskItem(escalationTask, escExisting);
+        if (normalizedEsc) this.upsertConfirmedDecision(normalizedEsc);
+      }
       return {
         state: "committed",
-        settled: optionId !== "escalate",
+        settled: true,
         decision: confirmed,
       };
     } catch (e) {

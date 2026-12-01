@@ -271,7 +271,18 @@ impl Workspace {
 
     /// Remove a clean checkout only while its exact reviewed tip is integrated.
     pub fn remove_merged(&self, id: &str, base: &str, head: &str) -> Result<RemoveOutcome> {
-        self.remove_inner(id, &RemoveOptions::default(), Some((base, head)), None)
+        self.remove_inner(
+            id,
+            &RemoveOptions::default(),
+            Some((Some(base), head)),
+            None,
+        )
+    }
+
+    /// Remove a clean checkout whose exact reviewed tip was merged remotely on the forge
+    /// (without fast-forwarding the local base branch).
+    pub fn remove_remotely_merged(&self, id: &str, head: &str) -> Result<RemoveOutcome> {
+        self.remove_inner(id, &RemoveOptions::default(), Some((None, head)), None)
     }
 
     /// Capture the current checkout, retaining its pins after removal. Refuse
@@ -367,7 +378,7 @@ impl Workspace {
         &self,
         worktree_id: &str,
         opts: &RemoveOptions,
-        merged: Option<(&str, &str)>,
+        merged: Option<(Option<&str>, &str)>,
         failure: Option<&crate::TurnCheckpoint>,
     ) -> Result<RemoveOutcome> {
         let rec = self.get(worktree_id)?;
@@ -413,13 +424,17 @@ impl Workspace {
                 .as_ref()
                 .ok_or_else(|| GitError::Conflict("Missing run branch".into()))?;
             let git = self.git();
+            let ancestor_ok = match base {
+                Some(base) => git.is_ancestor(&rec.repo_common_dir, head, base)?,
+                None => true,
+            };
             if git
                 .cmd(&rec.repo_common_dir)
                 .args(["rev-parse", branch])
                 .run()?
                 .text()
                 != head
-                || !git.is_ancestor(&rec.repo_common_dir, head, base)?
+                || !ancestor_ok
                 || (rec.worktree_path.exists()
                     && git
                         .cmd(&rec.worktree_path)

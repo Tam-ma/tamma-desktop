@@ -1029,4 +1029,165 @@ impl Connectors {
             "forge.merge.after_dispatch",
         )
     }
+
+    /// Reconciles a workflow forge effect (`forge.pr.create` or `forge.pr.merge`) by its
+    /// stable `command_id` (`effect_key`). First checks settled receipts; if an earlier
+    /// dispatch crashed or had an uncertain response, queries the forge API and reconciles
+    /// the local PR cache before returning the authoritative result.
+    pub fn reconcile_workflow_effect(&self, command_id: &str) -> Option<Value> {
+        let receipt: Option<(String, String)> = self
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT scope, response FROM receipts
+                     WHERE command_id = ?1 AND scope IN ('forge.pr.create', 'forge.pr.merge')
+                     LIMIT 1",
+                    [command_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?)
+            })
+            .ok()
+            .flatten();
+        if let Some((scope, raw)) = receipt {
+            let mut val: Value = serde_json::from_str(&raw).ok()?;
+            let meta: Option<(String, String)> = self
+                .read(|c| {
+                    Ok(c.query_row(
+                        "SELECT account_id, target FROM outbox_mutations
+                         WHERE scope = ?1 AND command_id = ?2",
+                        params![scope, command_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?)
+                })
+                .ok()
+                .flatten();
+            if let Some(obj) = val.as_object_mut() {
+                obj.insert("mode".into(), json!("github"));
+                obj.insert("reconciled".into(), json!(true));
+                if let Some(sha) = obj
+                    .get("expected_head_sha")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                {
+                    obj.entry("head".to_owned()).or_insert_with(|| json!(sha));
+                }
+                if let Some((account_id, target)) = meta {
+                    obj.entry("account_id".to_owned())
+                        .or_insert_with(|| json!(account_id));
+                    if let Some((repo, tail)) = parse_pr_target(&account_id, &target) {
+                        obj.entry("repo".to_owned()).or_insert_with(|| json!(repo));
+                        if scope == "forge.pr.merge" {
+                            if let Ok(number) = tail.parse::<u64>() {
+                                obj.entry("pr_number".to_owned())
+                                    .or_insert_with(|| json!(number));
+                                let cached: Option<(String, String)> = self
+                                    .read(|c| {
+                                        Ok(c.query_row(
+                                            "SELECT base_ref, head_sha FROM cached_prs
+                                             WHERE account_id = ?1 AND repo = ?2 AND number = ?3",
+                                            params![account_id, repo, number as i64],
+                                            |r| Ok((r.get(0)?, r.get(1)?)),
+                                        )
+                                        .optional()?)
+                                    })
+                                    .ok()
+                                    .flatten();
+                                if let Some((base_ref, head_sha)) = cached {
+                                    obj.entry("base".to_owned())
+                                        .or_insert_with(|| json!(base_ref));
+                                    obj.entry("head".to_owned())
+                                        .or_insert_with(|| json!(head_sha));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return Some(val);
+        }
+
+        let pending: Option<(String, String, String)> = self
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT scope, account_id, target FROM outbox_mutations
+                     WHERE command_id = ?1
+                       AND scope IN ('forge.pr.create', 'forge.pr.merge')
+                       AND state IN ('dispatched', 'uncertain')
+                     LIMIT 1",
+                    [command_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?)
+            })
+            .ok()
+            .flatten();
+        let (scope, account_id, target) = pending?;
+        let account = self.require_account(&account_id).ok()?;
+        let (repo, tail) = parse_pr_target(&account_id, &target)?;
+
+        match scope.as_str() {
+            "forge.pr.merge" => {
+                let number: u64 = tail.parse().ok()?;
+                let (pr, stale) = self.fetch_pr(&account, repo, number).ok()?;
+                if stale || !pr.merged {
+                    return None;
+                }
+                let response = json!({
+                    "mode": "github",
+                    "repo": repo,
+                    "account_id": account_id,
+                    "base": pr.base_ref,
+                    "head": pr.head_sha,
+                    "pr_number": number,
+                    "merged": true,
+                    "already_merged": true,
+                    "merge_sha": pr.merge_sha,
+                    "pr": pr_json(&pr),
+                    "reconciled": true,
+                });
+                let now = tamma_core::now_rfc3339();
+                let _ = self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
+                         WHERE scope = ?1 AND command_id = ?2",
+                        params![scope, command_id, now],
+                    )?;
+                    Ok(())
+                });
+                Some(response)
+            }
+            "forge.pr.create" => {
+                let forge = forge_of(&account).ok()?;
+                let prs = self
+                    .with_api(&account, None, |api| forge.list_prs(api, repo))
+                    .ok()?;
+                let pr = prs.into_iter().find(|p| p.head_ref == tail)?;
+                let now = tamma_core::now_rfc3339();
+                let _ = self.tx(|tx| {
+                    upsert_pr(tx, &account_id, repo, &pr, &now)?;
+                    tx.execute(
+                        "UPDATE outbox_mutations SET state = 'settled', updated_at = ?3
+                         WHERE scope = ?1 AND command_id = ?2",
+                        params![scope, command_id, now],
+                    )?;
+                    Ok(())
+                });
+                Some(json!({
+                    "mode": "github",
+                    "repo": repo,
+                    "account_id": account_id,
+                    "pr": pr_json(&pr),
+                    "reconciled": true,
+                }))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn parse_pr_target<'a>(account_id: &str, target: &'a str) -> Option<(&'a str, &'a str)> {
+    let prefix = format!("pr:{account_id}:");
+    let rest = target.strip_prefix(&prefix)?;
+    rest.split_once(':')
 }

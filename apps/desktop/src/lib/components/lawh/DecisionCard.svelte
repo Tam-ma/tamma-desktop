@@ -23,6 +23,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionSummary, plainDecisionTitle } from "../../stores/projection";
   import { ui } from "../../stores/ui.svelte";
+  import { resumeEscalatedRun } from "../../workflows/resume";
   import Icon from "../primitives/Icon.svelte";
   import ReviewThread from "../review/ReviewThread.svelte";
   import CollapsibleSummary from "./CollapsibleSummary.svelte";
@@ -58,7 +59,7 @@
   const pendingChoice = $derived(decision.options.find((o) => o.id === pendingOption) ?? null);
   const ackSatisfied = $derived(decision.severity !== "always_escalate" || ack);
   const willSettle = $derived(
-    isTask ? selected !== "escalate" : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
+    isTask ? true : quorum <= 1 || (selectedOption !== null && selectedOption.votes + (selected === decision.myVote ? 0 : 1) >= quorum),
   );
   const canSubmit = $derived(
     !locked &&
@@ -128,7 +129,9 @@
     conflict = null;
     try {
       const notes = feedback.trim();
-      const r = await daemon.answerDecision(decision.id, optionId, notes ? { notes } : {});
+      const r = decision.escalated
+        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}) })
+        : await daemon.answerDecision(decision.id, optionId, notes ? { notes } : {});
       if (r.state === "committed") {
         draft = null;
         pendingOption = null;
@@ -170,6 +173,8 @@
   <div class="flex flex-wrap items-center gap-1.5">
     {#if locked}
       <span class="chip border-ok/40 bg-ok/10 text-ok"><Icon name="lock" size={11} />{i18n.t("decision.locked")}</span>
+    {:else if decision.escalated}
+      <span class="chip border-warn/40 bg-warn/10 text-warn" data-testid="decision-needs-you"><Icon name="flag" size={11} />{i18n.t("decision.needsYou")}</span>
     {:else}
       <span class="chip border-warn/40 bg-warn/10 text-warn" data-testid="decision-required"><Icon name="flag" size={11} />{i18n.t("decision.pending")}</span>
     {/if}

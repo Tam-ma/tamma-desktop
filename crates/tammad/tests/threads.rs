@@ -273,10 +273,6 @@ async fn d9_and_legacy_import_release_demo() {
         &fx.repo.join(".tamma/templates/documents/plan.md"),
         "# Plan: {{title}}\n\n{{body}}\n",
     );
-    write(
-        &fx.repo.join(".tamma/workflows/ship.yaml"),
-        "id: ship\nversion: 1\nstages:\n  - id: build\n    kind: implement\n    role: developer\n    isolation: worktree\n  - id: review\n    kind: panel\n    role: reviewer\n    document: review\n    depends_on: [build]\n",
-    );
     call(
         &mut c,
         "config.set_local",
@@ -306,10 +302,6 @@ async fn d9_and_legacy_import_release_demo() {
         "repo"
     );
     assert_eq!(
-        call(&mut c, "config.provenance", prov("workflows.ship")).await["winning_layer"],
-        "repo"
-    );
-    assert_eq!(
         call(&mut c, "config.provenance", prov("config.autonomy")).await["winning_layer"],
         "local"
     );
@@ -334,10 +326,15 @@ async fn d9_and_legacy_import_release_demo() {
         false
     );
 
-    // 3. A root thread on a pinned workflow, a worktree child and a multi-family panel.
-    let root = call(&mut c, "thread.create", json!({"title": "Payments", "role": "orc", "repo_path": repo, "workflow": "ship", "project_id": "payments"})).await;
+    // 3. A root thread, a worktree child and a multi-family panel.
+    let root = call(
+        &mut c,
+        "thread.create",
+        json!({"title": "Payments", "role": "orc", "repo_path": repo, "project_id": "payments"}),
+    )
+    .await;
     let parent = root["thread_id"].as_str().unwrap().to_owned();
-    assert!(thread(&mut c, &parent).await["pinned_workflow"]["digest"].is_string());
+    assert_eq!(thread(&mut c, &parent).await["thread"]["thread_id"], parent);
     let d = call(&mut c, "thread.delegate", json!({"parent_thread_id": parent, "role": "developer", "task": "Implement the ledger", "isolation": "worktree"})).await;
     assert_eq!(d["launch"], "local");
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();

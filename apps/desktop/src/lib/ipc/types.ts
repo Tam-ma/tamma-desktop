@@ -372,6 +372,38 @@ export interface SubThread extends SubThreadMeta {
   lines: SubThreadLine[];
 }
 
+export type WorkflowRunStatus =
+  | "running"
+  | "waiting"
+  | "escalated"
+  | "completed"
+  | "dry_run_completed"
+  | "failed"
+  | "cancelled"
+  | "rejected";
+
+export interface WorkflowStageState {
+  stageId: string;
+  title: string;
+  status: SubThreadStatus;
+  documentId?: string;
+  failure?: { code: string; message: string; details: unknown };
+}
+
+export interface WorkflowRunState {
+  workflowId: string;
+  projectId: string;
+  definitionId: string | null;
+  issueId: string | null;
+  source?: "local" | "tamma_ai";
+  status: WorkflowRunStatus;
+  currentStageId: string | null;
+  stages: Record<string, WorkflowStageState>;
+  failure?: { code: string; message: string; details: unknown };
+  reason?: string;
+  updatedAt: number;
+}
+
 export interface QuotaState {
   provider: string;
   account: string;
@@ -439,6 +471,8 @@ export interface LawhDecision {
   documentBody?: Record<string, unknown> | null;
   /** Map of internal plan step IDs to their human-readable titles. */
   stepTitles?: Record<string, string>;
+  /** True when this decision card represents an escalated ("Needs you") workflow gate. */
+  escalated?: boolean;
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------

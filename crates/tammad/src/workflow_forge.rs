@@ -16,6 +16,15 @@ fn git_error(e: GitError) -> PortError {
     PortError::fatal(e.to_string())
 }
 
+fn connector_error(e: tamma_connectors::ConnectorError) -> PortError {
+    PortError {
+        reason: e.stable_code().map(str::to_owned),
+        message: e.to_string(),
+        retryable: false,
+        outcome_unknown: e.is_uncertain(),
+    }
+}
+
 impl Forge for WorkflowForge {
     fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
         if matches!(
@@ -48,9 +57,33 @@ impl Forge for WorkflowForge {
         Ok(None)
     }
 
-    fn reconcile(&self, _: &str) -> Option<Value> {
-        // Dispatches below use the immutable checkpoint oid and stable connector command id.
-        None
+    fn reconcile(&self, effect_key: &str) -> Option<Value> {
+        let svc = self.connectors.get().and_then(Weak::upgrade)?;
+        let mut val = svc.reconcile_workflow_effect(effect_key)?;
+        if let (Some(workflow_id), Some(obj)) = (effect_key.split(':').next(), val.as_object_mut())
+        {
+            if let Ok(records) = self.workspace.list(None) {
+                if let Some(rec) = records.into_iter().find(|r| r.workflow_id == workflow_id) {
+                    obj.entry("worktree_id".to_owned())
+                        .or_insert_with(|| json!(rec.worktree_id));
+                    obj.entry("worktree_path".to_owned())
+                        .or_insert_with(|| json!(rec.worktree_path.display().to_string()));
+                    let base = rec
+                        .requested_base_ref
+                        .strip_prefix("refs/heads/")
+                        .unwrap_or(&rec.requested_base_ref);
+                    if !base.is_empty() && base != "HEAD" {
+                        obj.entry("base".to_owned()).or_insert_with(|| json!(base));
+                    }
+                    if !obj.contains_key("head") {
+                        if let Ok(Some(head)) = self.workspace.git().head(&rec.worktree_path) {
+                            obj.insert("head".into(), json!(head));
+                        }
+                    }
+                }
+            }
+        }
+        Some(val)
     }
 
     fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
@@ -145,7 +178,13 @@ impl Forge for WorkflowForge {
                     .map_err(git_error)?;
             }
         }
-        if req.action_key == "effect:forge.pr.merge" {
+        let pr_prev = req
+            .previous
+            .as_ref()
+            .filter(|_| req.action_key == "effect:forge.pr.merge");
+        let is_pr_merge =
+            pr_prev.is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
+        if req.action_key == "effect:forge.pr.merge" && !is_pr_merge {
             let target = git
                 .cmd(repo)
                 .args(["symbolic-ref", "--short", "HEAD"])
@@ -193,7 +232,7 @@ impl Forge for WorkflowForge {
                     "workflow",
                     json!({"kind": "github"}),
                 )
-                .map_err(|e| PortError::fatal(e.to_string()))?;
+                .map_err(connector_error)?;
             result["bindings"]
                 .as_array()
                 .into_iter()
@@ -223,6 +262,74 @@ impl Forge for WorkflowForge {
                 ));
             }
         }
+        if is_pr_merge {
+            let Some((svc, slug, account)) = binding else {
+                return Err(PortError::fatal(
+                    "GitHub binding is required to merge a pull request",
+                ));
+            };
+            let prev = pr_prev.ok_or_else(|| PortError::fatal("missing pull request output"))?;
+            if let Some(prev_repo) = prev["repo"].as_str() {
+                if prev_repo != slug {
+                    return Err(PortError::fatal(
+                        "GitHub repository changed since pull request creation",
+                    ));
+                }
+            }
+            if let Some(prev_account) = prev["account_id"].as_str() {
+                if prev_account != account {
+                    return Err(PortError::fatal(
+                        "GitHub account binding changed since pull request creation",
+                    ));
+                }
+            }
+            let pr_number = prev["pr"]["number"]
+                .as_u64()
+                .ok_or_else(|| PortError::fatal("missing pull request number to merge"))?;
+            let merged = svc
+                .call(
+                    "forge.pr.merge",
+                    "workflow",
+                    json!({
+                        "account_id": account,
+                        "repo": slug,
+                        "number": pr_number,
+                        "expected_head_sha": head,
+                        "confirmed": true,
+                        "command_id": req.effect_key,
+                    }),
+                )
+                .map_err(connector_error)?;
+            // Reconcile the local connector PR cache from the forge after merging.
+            let fresh_pr = svc
+                .call(
+                    "forge.pr.get",
+                    "workflow",
+                    json!({
+                        "account_id": account,
+                        "repo": slug,
+                        "number": pr_number,
+                        "refresh": true,
+                    }),
+                )
+                .ok()
+                .and_then(|v| v.get("pr").cloned())
+                .unwrap_or_else(|| merged["pr"].clone());
+            return Ok(json!({
+                "mode": "github",
+                "repo": slug,
+                "account_id": account,
+                "pr_number": pr_number,
+                "merged": merged["merged"],
+                "merge_sha": merged["merge_sha"],
+                "already_merged": merged["already_merged"],
+                "pr": fresh_pr,
+                "worktree_id": wt_id,
+                "worktree_path": wt,
+                "base": base,
+                "head": head,
+            }));
+        }
         let Some((svc, slug, account)) = binding else {
             return Ok(
                 json!({"mode": "local", "skipped": req.action_key, "reason": "no GitHub origin with a project-bound GitHub account", "head": head}),
@@ -230,14 +337,342 @@ impl Forge for WorkflowForge {
         };
         match req.action_key.as_str() {
             "effect:git.push" => {
-                svc.push_workflow_branch(&account,slug,&wt,branch,head,base).map_err(|e| PortError::fatal(e.to_string()))?;
-                Ok(json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}))
+                svc.push_workflow_branch(&account, slug, &wt, branch, head, base)
+                    .map_err(connector_error)?;
+                Ok(
+                    json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}),
+                )
             }
-            "effect:forge.pr.create" => svc.call("forge.pr.create", "workflow", json!({
-                "account_id": account, "repo": slug, "head": branch.trim_start_matches("refs/heads/"),
-                "base": base, "title": req.title, "confirmed": true, "command_id": req.effect_key,
-            })).map_err(|e| PortError::fatal(e.to_string())),
+            "effect:forge.pr.create" => {
+                let mut created = svc
+                    .call(
+                        "forge.pr.create",
+                        "workflow",
+                        json!({
+                            "account_id": account,
+                            "repo": slug,
+                            "head": branch.trim_start_matches("refs/heads/"),
+                            "base": base,
+                            "title": req.title,
+                            "confirmed": true,
+                            "command_id": req.effect_key,
+                        }),
+                    )
+                    .map_err(connector_error)?;
+                if let Some(obj) = created.as_object_mut() {
+                    obj.insert("mode".into(), json!("github"));
+                    obj.insert("repo".into(), json!(slug));
+                    obj.insert("account_id".into(), json!(account));
+                    obj.insert("head".into(), json!(head));
+                }
+                Ok(created)
+            }
             _ => Err(PortError::fatal("unknown workflow forge effect")),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use tamma_connectors::testing::FakeProviders;
+    use tamma_connectors::vault::MemoryVault;
+    use tamma_connectors::{ConnectorsConfig, Decision, Governance};
+    use tamma_git::{CheckoutMode, CreateRequest, WorkspaceConfig};
+
+    #[derive(Debug)]
+    struct AllowAll;
+    impl Governance for AllowAll {
+        fn decide(&self, _: &str) -> Decision {
+            Decision::Automated
+        }
+    }
+
+    struct PrModeFixture {
+        _dir: tempfile::TempDir,
+        repo: PathBuf,
+        ws: Arc<Workspace>,
+        _svc: Arc<Connectors>,
+        fake: Arc<FakeProviders>,
+        forge: WorkflowForge,
+        wt_id: String,
+        branch: String,
+        base_oid: String,
+        head_oid: String,
+    }
+
+    fn setup_pr_mode() -> PrModeFixture {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let ws =
+            Arc::new(Workspace::open(WorkspaceConfig::new(dir.path().join("worktrees"))).unwrap());
+        let git = ws.git();
+        git.cmd(&repo)
+            .args(["init", "-q", "-b", "main"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.name", "Test"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "user.email", "test@example.invalid"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["config", "commit.gpgsign", "false"])
+            .run()
+            .unwrap();
+        git.cmd(&repo)
+            .args(["remote", "add", "origin", "https://github.com/acme/app.git"])
+            .run()
+            .unwrap();
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        git.cmd(&repo).args(["add", "-A"]).run().unwrap();
+        git.cmd(&repo)
+            .args(["commit", "-q", "--no-verify", "-m", "base"])
+            .run()
+            .unwrap();
+        let base_oid = git.head(&repo).unwrap().unwrap();
+
+        let rec = ws
+            .create(&CreateRequest {
+                repo_path: repo.clone(),
+                workflow_id: "wf-pr-1".into(),
+                base_ref: "refs/heads/main".into(),
+                mode: CheckoutMode::default(),
+            })
+            .unwrap();
+        let wt = ws.active_path(&rec.worktree_id).unwrap();
+        let branch = rec.branch.clone().unwrap();
+        let short_branch = branch.trim_start_matches("refs/heads/").to_owned();
+        std::fs::write(wt.join("change.txt"), "feature\n").unwrap();
+        git.cmd(&wt).args(["add", "-A"]).run().unwrap();
+        git.cmd(&wt)
+            .args(["commit", "-q", "--no-verify", "-m", "feature"])
+            .run()
+            .unwrap();
+        let head_oid = git.head(&wt).unwrap().unwrap();
+
+        let fake = Arc::new(FakeProviders::new());
+        fake.add_token("tok-gh-1", "101", "alice");
+        fake.gh_set_branch("acme/app", "main", &base_oid);
+        fake.gh_set_branch("acme/app", &short_branch, &head_oid);
+
+        let mut cfg = ConnectorsConfig::new(dir.path().join("connectors"));
+        cfg.transport = fake.clone();
+        cfg.vault = Some(Arc::new(MemoryVault::new()));
+        cfg.governance = Arc::new(AllowAll);
+        let svc = Arc::new(Connectors::open(cfg, tamma_connectors::null_sink()).unwrap());
+        svc.recover().unwrap();
+        svc.call(
+            "connector.account.bind",
+            "test",
+            json!({
+                "account_id": "gh-1",
+                "kind": "github",
+                "host": "github.com",
+                "credential": {"secret": "tok-gh-1"},
+                "scopes": ["repo"],
+                "bindings": [{
+                    "project_id": "proj-1",
+                    "purpose": "forge",
+                }],
+            }),
+        )
+        .unwrap();
+
+        let cell = Arc::new(OnceLock::new());
+        let _ = cell.set(Arc::downgrade(&svc));
+        let forge = WorkflowForge {
+            workspace: ws.clone(),
+            connectors: cell,
+        };
+        PrModeFixture {
+            _dir: dir,
+            repo,
+            ws,
+            _svc: svc,
+            fake,
+            forge,
+            wt_id: rec.worktree_id,
+            branch,
+            base_oid,
+            head_oid,
+        }
+    }
+
+    #[test]
+    fn pr_mode_merge_uses_forge_api_not_local_git_merge_and_reconciles() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            _svc,
+            fake,
+            forge,
+            wt_id,
+            branch,
+            base_oid,
+            head_oid,
+        } = setup_pr_mode();
+
+        // Step 1: PR create via WorkflowForge.
+        let pr_req = EffectRequest {
+            repo_path: Some(repo.clone()),
+            project_id: "proj-1".into(),
+            base_branch: Some("refs/heads/main".into()),
+            worktree_id: Some(wt_id.clone()),
+            effect_key: "wf-pr-1:pr:g1".into(),
+            action_key: "effect:forge.pr.create".into(),
+            workflow_id: "wf-pr-1".into(),
+            branch: Some(branch.clone()),
+            head: Some(head_oid.clone()),
+            title: "Ship feature".into(),
+            previous: Some(json!({
+                "mode": "github",
+                "repo": "acme/app",
+                "account_id": "gh-1",
+                "pushed": branch,
+                "head": head_oid,
+            })),
+        };
+        let pr_out = forge.perform(&pr_req).unwrap();
+        let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
+
+        // Step 2: Merge in PR mode — must call forge API, NOT local `git merge --ff-only`.
+        let merge_req = EffectRequest {
+            repo_path: Some(repo.clone()),
+            project_id: "proj-1".into(),
+            base_branch: Some("refs/heads/main".into()),
+            worktree_id: Some(wt_id.clone()),
+            effect_key: "wf-pr-1:merge:g1".into(),
+            action_key: "effect:forge.pr.merge".into(),
+            workflow_id: "wf-pr-1".into(),
+            branch: Some(branch),
+            head: Some(head_oid.clone()),
+            title: "Ship feature".into(),
+            previous: Some(pr_out),
+        };
+        let merge_out = forge.perform(&merge_req).unwrap();
+        assert_eq!(
+            merge_out["mode"], "github",
+            "PR mode merge must stay in github mode: {merge_out}"
+        );
+        assert_eq!(merge_out["merged"], true);
+        assert!(
+            fake.gh_pr("acme/app", pr_number).unwrap().merged,
+            "PR must be merged via the GitHub forge API"
+        );
+        // Local `main` must NOT have been fast-forward merged locally.
+        assert_eq!(
+            ws.git().head(&repo).unwrap().as_deref(),
+            Some(base_oid.as_str()),
+            "PR mode must not run local git merge --ff-only on the working checkout"
+        );
+
+        // Step 3: Reconcile must return the settled merge result for the effect key.
+        let reconciled = forge.reconcile("wf-pr-1:merge:g1");
+        assert!(
+            reconciled.is_some(),
+            "WorkflowForge::reconcile must reconcile a settled/dispatched forge effect"
+        );
+        assert_eq!(reconciled.unwrap()["merged"], true);
+    }
+
+    #[test]
+    fn reconcile_recovers_uncertain_pr_merge_from_forge_without_double_merge() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            _svc,
+            fake,
+            forge,
+            wt_id,
+            branch,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+
+        let pr_out = forge
+            .perform(&EffectRequest {
+                repo_path: Some(repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(wt_id.clone()),
+                effect_key: "wf-pr-1:pr:g1".into(),
+                action_key: "effect:forge.pr.create".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(branch.clone()),
+                head: Some(head_oid.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({
+                    "mode": "github",
+                    "repo": "acme/app",
+                    "account_id": "gh-1",
+                    "pushed": branch,
+                    "head": head_oid,
+                })),
+            })
+            .unwrap();
+        let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
+
+        // Simulate a lost HTTP response after GitHub applied the merge.
+        fake.lose_after_apply("/merge");
+        let err = forge
+            .perform(&EffectRequest {
+                repo_path: Some(repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(branch),
+                head: Some(head_oid.clone()),
+                title: "Ship feature".into(),
+                previous: Some(pr_out),
+            })
+            .unwrap_err();
+        assert!(
+            err.outcome_unknown,
+            "lost merge response must surface outcome_unknown=true: {err:?}"
+        );
+
+        let reconciled = forge
+            .reconcile("wf-pr-1:merge:g1")
+            .expect("reconcile must fetch the merged PR state from the forge");
+        assert_eq!(reconciled["mode"], "github");
+        assert_eq!(reconciled["merged"], true);
+        assert_eq!(reconciled["reconciled"], true);
+        assert_eq!(reconciled["worktree_id"], wt_id);
+        assert_eq!(reconciled["base"], "main");
+        assert_eq!(reconciled["head"], head_oid);
+        assert!(
+            reconciled["worktree_path"]
+                .as_str()
+                .is_some_and(|p| !p.is_empty()),
+            "reconciled PR merge must include worktree_path: {reconciled}"
+        );
+        assert_eq!(fake.gh_pr("acme/app", pr_number).unwrap().merge_attempts, 1);
+
+        // Verify the reconciled fields allow finish_effect's cleanup to delete the worktree & branch.
+        ws.remove_remotely_merged(
+            reconciled["worktree_id"].as_str().unwrap(),
+            reconciled["head"].as_str().unwrap(),
+        )
+        .expect("reconciled PR merge must allow remote-merge worktree cleanup");
+        assert!(ws.list(None).unwrap().is_empty());
+        assert!(ws
+            .git()
+            .cmd(&repo)
+            .args(["branch", "--list", "tamma/wf/*"])
+            .run()
+            .unwrap()
+            .text()
+            .is_empty());
     }
 }

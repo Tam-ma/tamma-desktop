@@ -1,4 +1,4 @@
-//! D9-3: the `config.*` RPC surface over the four-layer catalog, plus workflow pinning.
+//! D9-3: the `config.*` RPC surface over the four-layer catalog.
 //!
 //! * `config.resolve` / `config.layers` / `config.provenance` expose the merged document, each
 //!   layer's sources and the winning layer for every leaf.
@@ -7,19 +7,18 @@
 //!   (`scope: local`, atomic temp + rename) or daemon runtime overrides (`scope: runtime`).
 //!   The full candidate validates first; a failed change keeps the last valid generation and
 //!   emits `CONFIG.VALIDATION.FAILED`. `expected_generation` fences concurrent editors.
-//! * Running workflows keep the definition they were pinned to; catalog edits only affect new
-//!   runs. Governance is re-resolved at every admission (live floors).
+//! * Governance is re-resolved at every admission (live floors).
 //!
 //! Events never carry local paths: a project is identified by a short hash (`projectKey`).
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::config::{self, workflow, Diagnostic, Inputs, Layer, Resolved};
+use crate::config::{self, Diagnostic, Inputs, Layer, Resolved};
 use crate::error::{codes, Result, ThreadsError};
 use crate::events::ev;
 use crate::service::{canonical_dir, parse, path_label, Threads};
@@ -75,76 +74,6 @@ fn generation(c: &Connection, key: &str) -> Result<i64> {
     )
     .optional()?
     .unwrap_or(0))
-}
-
-/// Compiles a workflow definition for pinning; an invalid definition never starts a run.
-pub(crate) fn compile_for_pin(r: &Resolved, def_id: &str) -> Result<Value> {
-    let def = r.value["workflows"].get(def_id).cloned().ok_or_else(|| {
-        ThreadsError::not_found(format!(
-            "workflow `{}` is not defined",
-            crate::tree::clip(def_id, 64)
-        ))
-    })?;
-    let diags = workflow::validate_workflow(def_id, &def, &r.value);
-    let errors: Vec<&Diagnostic> = diags.iter().filter(|d| d.is_error()).collect();
-    if !errors.is_empty() {
-        let code = if errors.iter().any(|d| d.code == codes::CI_DISPATCH) {
-            codes::CI_DISPATCH
-        } else {
-            codes::CONFIG_INVALID
-        };
-        return Err(ThreadsError::invalid_coded(
-            code,
-            format!("workflow `{def_id}` does not compile"),
-        )
-        .with_detail(json!({"diagnostics": errors})));
-    }
-    Ok(def)
-}
-
-pub(crate) fn pin_workflow(
-    tx: &Transaction<'_>,
-    run: &str,
-    def: &Value,
-    catalog_digest: &str,
-) -> Result<()> {
-    tx.execute(
-        "INSERT INTO workflow_pins (run_id, definition_id, version, digest, catalog_digest, definition, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![
-            run,
-            def["id"].as_str().unwrap_or_default(),
-            def["version"].as_i64().unwrap_or(1),
-            tamma_workflows::canonical::content_digest(def),
-            catalog_digest,
-            def.to_string(),
-            now()
-        ],
-    )?;
-    Ok(())
-}
-
-/// The definition a run is pinned to (`null` when the run is unknown).
-pub(crate) fn pinned(c: &Connection, run: &str) -> Result<Value> {
-    let row: Option<(String, i64, String, String, String)> = c
-        .query_row(
-            "SELECT definition_id, version, digest, catalog_digest, definition FROM workflow_pins WHERE run_id = ?1",
-            [run],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )
-        .optional()?;
-    Ok(
-        row.map_or(Value::Null, |(id, version, digest, catalog, def)| {
-            json!({
-                "run_id": run,
-                "definition_id": id,
-                "version": version,
-                "digest": digest,
-                "catalog_digest": catalog,
-                "definition": serde_json::from_str::<Value>(&def).unwrap_or(Value::Null),
-            })
-        }),
-    )
 }
 
 #[derive(Debug, Deserialize)]

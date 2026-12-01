@@ -353,6 +353,9 @@ enum Step {
         bookmark_id: String,
         kind: String,
     },
+    CloudEscalated {
+        run_id: String,
+    },
     Rejected {
         reason: String,
     },
@@ -486,6 +489,54 @@ fn wf_event(
         .tag("issueId", &wf.issue_id)
         .tag("projectId", &wf.project_id)
         .emit(conn)
+}
+
+pub(crate) fn emit_escalated_event(
+    conn: &Connection,
+    wf: &WorkflowRow,
+    task_id: &str,
+    bookmark_id: &str,
+    reason: Option<&str>,
+) -> Result<()> {
+    let stage = wf.graph.get(wf.stage_index);
+    wf_event(
+        conn,
+        "WORKFLOW.RUN.ESCALATED",
+        wf,
+        "escalated",
+        json!({
+            "stage_id": stage.map(StageDef::id),
+            "task_id": task_id,
+            "bookmark_id": bookmark_id,
+            "reason": reason,
+        }),
+    )?;
+    if let Some(stage) = stage {
+        sub_thread(conn, wf, stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+    }
+    Ok(())
+}
+
+pub(crate) fn emit_resumed_event(
+    conn: &Connection,
+    wf: &WorkflowRow,
+    resumed_by: &str,
+) -> Result<()> {
+    let stage = wf.graph.get(wf.stage_index);
+    wf_event(
+        conn,
+        "WORKFLOW.RUN.RESUMED",
+        wf,
+        "running",
+        json!({
+            "stage_id": stage.map(StageDef::id),
+            "resumed_by": resumed_by,
+        }),
+    )?;
+    if let Some(stage) = stage {
+        sub_thread(conn, wf, stage, "SUBTHREAD.STATUS.CHANGED", "running", None)?;
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -869,7 +920,7 @@ impl Workflows {
         self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
             match wf.status.as_str() {
-                "running" | "waiting" => Ok(()),
+                "running" | "waiting" | "escalated" => Ok(()),
                 "failed" => {
                     if let (Some(ws), Some(error)) = (&self.cfg.ports.workspace, &wf.escalation) {
                         if let Some(cp) = error["checkpoint_id"].as_str() {
@@ -914,7 +965,7 @@ impl Workflows {
                 }
             }
             let wf = load_workflow(tx, &p.workflow_id)?;
-            if !matches!(wf.status.as_str(), "running" | "waiting" | "failed") {
+            if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated" | "failed") {
                 return Err(WorkflowError::conflict(format!("workflow {} is already {}", wf.workflow_id, wf.status))
                     .with_data(json!({"code": "WORKFLOW.STATE.TERMINAL", "status": wf.status})));
             }
@@ -952,7 +1003,7 @@ impl Workflows {
     /// Workflows to re-drive after a restart.
     pub(crate) fn running_workflows(&self) -> Result<Vec<String>> {
         self.read(|c| {
-            let mut stmt = c.prepare("SELECT workflow_id FROM workflows WHERE status IN ('running', 'waiting') ORDER BY created_at")?;
+            let mut stmt = c.prepare("SELECT workflow_id FROM workflows WHERE status IN ('running', 'waiting', 'escalated') ORDER BY created_at")?;
             let ids = stmt.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             Ok(ids)
         })
@@ -1000,11 +1051,13 @@ impl Workflows {
         };
         for _ in 0..512 {
             let wf = self.read(|c| load_workflow(c, workflow_id))?;
-            if !matches!(wf.status.as_str(), "running" | "waiting") {
+            if !matches!(wf.status.as_str(), "running" | "waiting" | "escalated") {
                 return Ok(wf.status);
             }
             match self.drive_step(&wf) {
-                Ok(Some(status)) if status == "waiting" && !claim.finish(true) => {}
+                Ok(Some(status))
+                    if matches!(status.as_str(), "waiting" | "escalated")
+                        && !claim.finish(true) => {}
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
@@ -1215,7 +1268,7 @@ impl Workflows {
         // cleanup can leave a checkout, but cannot strand a failed run.
         self.tx(|tx| {
             let changed = tx.execute(
-                "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting')",
+                "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting','escalated')",
                 params![wf.workflow_id, serde_json::to_string(&local_error)?, now],
             )?;
             if changed == 0 { return Ok(()); }
@@ -1303,6 +1356,26 @@ impl Workflows {
                 self.finish_occurrence(tx, wf, "completed", &now)
             })?;
             return Ok(Some("dry_run_completed".into()));
+        }
+        if let Some(id) = wf
+            .escalation
+            .as_ref()
+            .and_then(|v| v["user_escalation_bookmark"].as_str())
+        {
+            let bm = self
+                .read(|c| get_bookmark(c, id))?
+                .ok_or_else(|| WorkflowError::internal("missing escalation task"))?;
+            if bm.is_open() {
+                return Ok(Some("escalated".into()));
+            }
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
+                     WHERE workflow_id = ?1 AND generation = ?2 AND status = 'escalated'",
+                    params![wf.workflow_id, wf.generation, now],
+                )?;
+                Ok(())
+            })?;
         }
         if let Some(id) = wf
             .escalation
@@ -1457,6 +1530,39 @@ impl Workflows {
                 })?;
                 Ok(Some("waiting".into()))
             }
+            Step::CloudEscalated { run_id } => {
+                self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3
+                         WHERE workflow_id = ?1 AND status IN ('running', 'waiting')",
+                        params![
+                            wf.workflow_id,
+                            serde_json::to_string(&json!({
+                                "source": "tamma_ai",
+                                "run_id": run_id,
+                                "stage_id": stage.id(),
+                            }))?,
+                            now
+                        ],
+                    )?;
+                    if changed == 1 {
+                        wf_event(
+                            tx,
+                            "WORKFLOW.RUN.ESCALATED",
+                            wf,
+                            "escalated",
+                            json!({
+                                "stage_id": stage.id(),
+                                "source": "tamma_ai",
+                                "run_id": run_id,
+                            }),
+                        )?;
+                        sub_thread(tx, wf, &stage, "SUBTHREAD.STATUS.CHANGED", "waiting", None)?;
+                    }
+                    Ok(())
+                })?;
+                Ok(Some("escalated".into()))
+            }
             Step::Rejected { reason } => {
                 self.tx(|tx| {
                     tx.execute("UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
@@ -1607,8 +1713,12 @@ impl Workflows {
             }
         };
         loop {
-            let active =
-                self.read(|c| Ok(load_workflow(c, &wf.workflow_id)?.status == "running"))?;
+            let active = self.read(|c| {
+                Ok(matches!(
+                    load_workflow(c, &wf.workflow_id)?.status.as_str(),
+                    "running" | "waiting" | "escalated"
+                ))
+            })?;
             if !active {
                 cloud.cancel(&id)?;
                 return Ok(Step::Done {
@@ -1625,6 +1735,7 @@ impl Workflows {
                         output: None,
                     })
                 }
+                "escalated" => return Ok(Step::CloudEscalated { run_id: id }),
                 "running" | "awaiting_children" => {
                     std::thread::sleep(std::time::Duration::from_millis(250))
                 }
@@ -2236,7 +2347,12 @@ impl Workflows {
                 result["base"].as_str(),
                 result["head"].as_str(),
             ) {
-                match ws.remove_merged(id, &format!("refs/heads/{base}"), head) {
+                let removed = if result["mode"] == "github" {
+                    ws.remove_remotely_merged(id, head)
+                } else {
+                    ws.remove_merged(id, &format!("refs/heads/{base}"), head)
+                };
+                match removed {
                     Ok(_) | Err(tamma_git::GitError::NotFound(_)) => {}
                     Err(err) => {
                         return Err(WorkflowError::conflict(format!(
@@ -2331,8 +2447,38 @@ impl Workflows {
                 return Ok(step);
             }
         }
+        let enrich = |mut v: Value| {
+            if let Some(obj) = v.as_object_mut() {
+                if let Some(wt_id) = &req.worktree_id {
+                    obj.entry("worktree_id".to_owned())
+                        .or_insert_with(|| json!(wt_id));
+                    if !obj.contains_key("worktree_path") {
+                        if let Some(ws) = &self.cfg.ports.workspace {
+                            if let Ok(rec) = ws.get(wt_id) {
+                                obj.insert(
+                                    "worktree_path".into(),
+                                    json!(rec.worktree_path.display().to_string()),
+                                );
+                            }
+                        }
+                    }
+                }
+                if let Some(base) = req
+                    .base_branch
+                    .as_deref()
+                    .map(|b| b.trim_start_matches("refs/heads/"))
+                    .filter(|b| !b.is_empty())
+                {
+                    obj.entry("base".to_owned()).or_insert_with(|| json!(base));
+                }
+                if let Some(head) = &req.head {
+                    obj.entry("head".to_owned()).or_insert_with(|| json!(head));
+                }
+            }
+            v
+        };
         let reconciled = if row.is_some() {
-            self.cfg.ports.forge.reconcile(&effect_key)
+            self.cfg.ports.forge.reconcile(&effect_key).map(enrich)
         } else {
             None
         };
@@ -2355,7 +2501,7 @@ impl Workflows {
                         // Read the existing receipt. An absent receipt cannot authorize
                         // a second push, merge, or pull request.
                         if let Some(result) = self.cfg.ports.forge.reconcile(&effect_key) {
-                            return Ok(result);
+                            return Ok(enrich(result));
                         }
                     }
                     Err(WorkflowError::coded(
