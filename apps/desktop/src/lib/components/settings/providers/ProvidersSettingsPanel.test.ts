@@ -249,6 +249,8 @@ describe("ProvidersSettingsPanel", () => {
     await userEvent.click(within(dialog2).getByTestId("wizard-create-btn"));
     await within(dialog2).findByTestId("wizard-panel-signin");
     await userEvent.click(within(dialog2).getByTestId("wizard-done-btn"));
+    await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+    await waitFor(() => expect(document.body.style.pointerEvents).not.toBe("none"));
 
     expect(await screen.findByTestId("provider-list-item-claude-personal")).toBeInTheDocument();
     expect(screen.getByTestId("provider-list-item-claude-work")).toBeInTheDocument();
