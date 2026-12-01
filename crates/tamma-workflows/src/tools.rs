@@ -576,6 +576,16 @@ impl Workflows {
                 "reason": "Only you can set up a watcher that starts work on issues. Create it from Tamma Desktop.",
             }));
         }
+        // Taking on an issue starts a flow: the project's Tamma and the person decide that,
+        // never one of the agents working inside it.
+        if matches!(planned, Planned::Work(_)) && matches!(caller, ToolCaller::Agent { .. }) {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Agents cannot take on issues. Ask Tamma in the project chat instead.",
+            }));
+        }
         let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
         let confirmed = matches!(
@@ -676,13 +686,55 @@ impl Workflows {
             }
             Planned::Work(issue) => self.intake_run(caller, &issue),
             Planned::IssueUpdate(issue, change, command_id) => {
-                self.guard_issue_update(caller, &issue, &change)?;
+                // Tamma and agents close an issue only with the one close a "done" completion
+                // check permits (see `crate::intake`), taken before the tracker is called. A
+                // person at Tamma Desktop may close it themselves.
+                let closing = change.state == Some(IssueState::Closed);
+                let person = matches!(caller, ToolCaller::Person { .. });
+                let permit = closing && self.intake_claim_close(project_id, &issue)?;
+                if closing && !permit && !person {
+                    return Err(WorkflowError::invalid(
+                        "Tamma closes an issue only after the completion check says the work is done.",
+                    ));
+                }
                 let command_id = command_id.unwrap_or_else(|| format!("issue-update-{}", new_id()));
-                let out = self
-                    .issue_tracker()
-                    .update(&ctx()?, &issue, &change, &command_id, confirmed)
-                    .map_err(port)?;
-                if change.state == Some(IssueState::Closed) {
+                let settle = |outcome| -> Result<()> {
+                    if permit {
+                        self.intake_close_settled(project_id, &issue, outcome)?;
+                    }
+                    Ok(())
+                };
+                let ctx = match ctx() {
+                    Ok(ctx) => ctx,
+                    Err(e) => {
+                        settle(crate::intake::CloseOutcome::Refused)?;
+                        return Err(e);
+                    }
+                };
+                let out =
+                    match self
+                        .issue_tracker()
+                        .update(&ctx, &issue, &change, &command_id, confirmed)
+                    {
+                        Ok(out) => out,
+                        Err(e) => {
+                            // An unknown outcome keeps the claim for the tick to check; a refusal
+                            // gives the permit back.
+                            settle(if e.outcome_unknown {
+                                crate::intake::CloseOutcome::Unknown
+                            } else {
+                                crate::intake::CloseOutcome::Refused
+                            })?;
+                            return Err(port(e));
+                        }
+                    };
+                if permit {
+                    self.intake_close_settled(
+                        project_id,
+                        &issue,
+                        crate::intake::CloseOutcome::Closed,
+                    )?;
+                } else if closing {
                     self.intake_mark_closed(project_id, &issue)?;
                 }
                 self.tool_event(
@@ -714,25 +766,6 @@ impl Workflows {
                 Ok(out)
             }
         }
-    }
-
-    /// Tamma and agents close an issue only after the completion check said its work is done
-    /// (see [`crate::intake`]). A person at Tamma Desktop may still close it themselves.
-    fn guard_issue_update(
-        &self,
-        caller: &ToolCaller,
-        issue: &IssueRef,
-        change: &IssueChange,
-    ) -> Result<()> {
-        if change.state != Some(IssueState::Closed) || matches!(caller, ToolCaller::Person { .. }) {
-            return Ok(());
-        }
-        if self.intake_done(caller.project_id(), issue)? {
-            return Ok(());
-        }
-        Err(WorkflowError::invalid(
-            "Tamma closes an issue only after the completion check says the work is done.",
-        ))
     }
 
     /// Metadata-only record of a completed tool call.

@@ -35,12 +35,18 @@ describe("Tamma's built-in tools in the project thread", () => {
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "issue.read" }),
         ev("ORC.TOOL.APPROVAL_REQUIRED", { projectId: "shop", tool: "issue.update" }),
         ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "wake.schedule" }),
+        ev("ORC.TOOL.COMPLETED", { projectId: "shop", tool: "issue.work" }),
       ],
       false,
       [],
     );
     const labels = (state.threads["shop"] ?? []).map((i) => ("label" in i ? i.label : ""));
-    expect(labels).toEqual(["Tamma read an issue", "Needs your OK", "Tamma scheduled a wake-up"]);
+    expect(labels).toEqual([
+      "Tamma read an issue",
+      "Needs your OK",
+      "Tamma scheduled a wake-up",
+      "Tamma started work on an issue",
+    ]);
     for (const l of labels) expect(l).not.toMatch(FORBIDDEN);
   });
 

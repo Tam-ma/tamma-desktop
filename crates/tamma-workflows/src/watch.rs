@@ -691,14 +691,22 @@ impl Workflows {
     }
 
     /// Whether `key` (last changed at `updated_at`) is news for alert watcher `w`.
+    ///
+    /// A start-work watcher reacts only to issues that newly match: Tamma's own comments
+    /// change an issue's last-updated time, and must never set off another round of work.
     fn alert_counts(
         &self,
-        _w: &Watch,
+        w: &Watch,
         seen: &BTreeMap<String, String>,
         key: &str,
         updated_at: &str,
     ) -> bool {
-        seen.get(key).map(String::as_str) != Some(updated_at)
+        match &w.spec {
+            WatchSpec::Alert {
+                start_work: true, ..
+            } => !seen.contains_key(key),
+            _ => seen.get(key).map(String::as_str) != Some(updated_at),
+        }
     }
 
     /// Moves `w` on (`advance`) and, when `fire` is given, records one wake for `w`'s project
@@ -805,33 +813,9 @@ impl Workflows {
         Ok(fired)
     }
 
+    /// Hands the trigger to the host, which runs it in the background ([`Self::orc_wake`]):
+    /// the ticker never waits for a model turn or for intake's tracker calls.
     fn dispatch_wake(&self, project_id: &str, message_id: &str) {
-        // A start-work trigger runs intake (deterministic, no model) instead of a Tamma turn.
-        let start_work = self
-            .read(|c| {
-                Ok(c.query_row(
-                    "SELECT body FROM orc_messages WHERE message_id = ?1",
-                    [message_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?)
-            })
-            .ok()
-            .flatten()
-            .and_then(|b| serde_json::from_str::<Value>(&b).ok())
-            .is_some_and(|v| v["start_work"] == true);
-        if start_work {
-            if self.intake_trigger(project_id, message_id).is_err() {
-                let _ = self.tx(|tx| {
-                    tx.execute(
-                        "UPDATE orc_messages SET state = 'failed' WHERE message_id = ?1",
-                        [message_id],
-                    )?;
-                    Ok(())
-                });
-            }
-            return;
-        }
         let waker = crate::service::lock(&self.waker).clone();
         if let Some(waker) = waker {
             waker(project_id.to_owned(), message_id.to_owned());

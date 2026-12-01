@@ -799,7 +799,14 @@ impl Workflows {
                 } else {
                     format!("{channel}/{kind}")
                 };
-                out.push_str(&format!("[{tag}] {}\n", line.chars().take(400).collect::<String>()));
+                let line: String = line.chars().take(400).collect();
+                // Intake messages quote issue titles, which anyone filing an issue chose.
+                let line = if kind == "intake" {
+                    crate::issues::fence_untrusted(&line)
+                } else {
+                    line
+                };
+                out.push_str(&format!("[{tag}] {line}\n"));
             }
             let mut run_stmt = c.prepare(
                 "SELECT workflow_id, definition_id, status, stage_index, graph, params, updated_at
@@ -1199,14 +1206,16 @@ impl Workflows {
             return Ok(previous);
         }
         if let Some(issue) = crate::intake::parse_work_request(&text) {
-            return self.orc_chat_work(
-                &project,
-                &orc_id,
-                &message_id,
+            return self.orc_chat_work(ChatWork {
+                project: &project,
+                orc_id: &orc_id,
+                message_id: &message_id,
                 principal,
-                &issue,
+                issue: &issue,
                 person_verified,
-            );
+                command_id: p.command_id.as_deref(),
+                normalized: &normalized,
+            });
         }
         self.orc_turn(OrcTurn {
             project: &project,
@@ -1224,26 +1233,20 @@ impl Workflows {
     }
 
     /// "Work on issue #123" typed in chat: intake through the same `issue.work` gate as the
-    /// tool, without a model turn. The intake itself posts the verdict to the chat.
-    fn orc_chat_work(
-        &self,
-        project: &str,
-        orc_id: &str,
-        message_id: &str,
-        principal: &str,
-        issue: &str,
-        person_verified: bool,
-    ) -> Result<Value> {
-        let caller = if person_verified {
+    /// tool, without a model turn. The intake posts its verdict to the chat itself; the reply
+    /// repeats it, and the `orc.chat` receipt lets a retried message replay it.
+    fn orc_chat_work(&self, w: ChatWork<'_>) -> Result<Value> {
+        let (project, issue) = (w.project, w.issue);
+        let caller = if w.person_verified {
             crate::tools::ToolCaller::Person {
                 project_id: project.to_owned(),
-                principal: principal.to_owned(),
+                principal: w.principal.to_owned(),
                 confirmed: true,
             }
         } else {
             crate::tools::ToolCaller::Tamma {
                 project_id: project.to_owned(),
-                orc_id: orc_id.to_owned(),
+                orc_id: w.orc_id.to_owned(),
             }
         };
         let outcome = self.builtin_tool_call(&caller, "issue.work", json!({"issue": issue}));
@@ -1254,55 +1257,80 @@ impl Workflows {
             ),
             Err(e) => ("failed".to_owned(), json!({"reason": e.message})),
         };
-        let reply = match status.as_str() {
-            "completed" => None,
-            "needs_you" => Some(format!(
-                "Taking on {issue} needs your OK at the current automation level. Ask again from Tamma Desktop to approve it."
-            )),
-            "denied" => Some(format!("Taking on issues is turned off in your settings, so Tamma did not start {issue}.")),
-            _ => Some(format!(
-                "Tamma could not take on {issue}: {}",
-                tamma_core::redact::sanitize(result["reason"].as_str().unwrap_or("unknown error"), 300)
-            )),
+        // `(text, already in the chat)`: intake's own chat message carries its verdict.
+        let (reply, posted) = match status.as_str() {
+            "completed" => match result["result"]["message"].as_str() {
+                Some(m) => (m.to_owned(), false),
+                None => (
+                    result["result"]["headline"]
+                        .as_str()
+                        .unwrap_or("Tamma looked at the issue.")
+                        .to_owned(),
+                    true,
+                ),
+            },
+            "needs_you" => (
+                format!("Taking on {issue} needs your OK at the current automation level. Ask again from Tamma Desktop to approve it."),
+                false,
+            ),
+            "denied" => (
+                format!("Taking on issues is turned off in this project's automation settings, so Tamma did not start {issue}."),
+                false,
+            ),
+            _ => (
+                format!(
+                    "Tamma could not take on {issue}: {}",
+                    tamma_core::redact::sanitize(result["reason"].as_str().unwrap_or("unknown error"), 300)
+                ),
+                false,
+            ),
         };
         let now = self.now();
-        let reply_id = self.tx(|tx| {
+        self.tx(|tx| {
             tx.execute(
                 "UPDATE orc_messages SET state = 'handled' WHERE message_id = ?1",
-                [message_id],
+                [w.message_id],
             )?;
-            let Some(text) = &reply else {
-                return Ok(None);
+            let reply_id = if posted {
+                new_id()
+            } else {
+                let id = record_message(
+                    tx,
+                    &OrcMessage {
+                        channel: "chat",
+                        direction: "outbound",
+                        project_id: project,
+                        kind: "reply",
+                        body: json!({"text": reply}),
+                        correlation_id: w.command_id,
+                        causation_id: Some(w.message_id),
+                    },
+                    &now,
+                )?;
+                ev(
+                    "ORC.MESSAGE.APPENDED",
+                    json!({"projectId": project, "text": reply, "author": "orc", "messageId": id, "inReplyTo": w.message_id}),
+                )
+                .tag("projectId", project)
+                .tag("orcId", w.orc_id)
+                .emit(tx)?;
+                id
             };
-            let id = record_message(
-                tx,
-                &OrcMessage {
-                    channel: "chat",
-                    direction: "outbound",
-                    project_id: project,
-                    kind: "reply",
-                    body: json!({"text": text}),
-                    correlation_id: None,
-                    causation_id: Some(message_id),
-                },
-                &now,
-            )?;
-            ev(
-                "ORC.MESSAGE.APPENDED",
-                json!({"projectId": project, "text": text, "author": "orc", "messageId": id, "inReplyTo": message_id}),
-            )
-            .tag("projectId", project)
-            .tag("orcId", orc_id)
-            .emit(tx)?;
-            Ok(Some(id))
-        })?;
-        Ok(json!({
-            "message_id": message_id,
-            "reply_id": reply_id,
-            "reply": reply,
-            "intake": result,
-            "replayed": false,
-        }))
+            let response = json!({
+                "message_id": w.message_id,
+                "reply_id": reply_id,
+                "reply": reply,
+                "tool_results": [],
+                "intake": result,
+                "orc": orc_row(tx, project)?,
+                "replayed": false,
+            });
+            if let Some(cid) = w.command_id {
+                let (digest, _) = receipt_lookup(tx, "orc.chat", cid, w.normalized)?;
+                receipt_store(tx, "orc.chat", cid, &digest, &response)?;
+            }
+            Ok(response)
+        })
     }
 
     /// One Tamma turn (+ governed tool calls) → one reply, for a chat message or a wake-up.
@@ -1486,6 +1514,32 @@ impl Workflows {
     /// the message moves `recorded → waking → handled`; a wake already claimed is skipped.
     pub fn orc_wake(&self, project_id: &str, message_id: &str) -> Result<Value> {
         stable_id("project_id", project_id)?;
+        // A start-work trigger runs intake (deterministic, no model) instead of a Tamma turn.
+        let start_work = self
+            .read(|c| {
+                Ok(c.query_row(
+                    "SELECT body FROM orc_messages
+                     WHERE message_id = ?1 AND project_id = ?2 AND channel = 'trigger'",
+                    params![message_id, project_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+            })?
+            .and_then(|b| serde_json::from_str::<Value>(&b).ok())
+            .is_some_and(|v| v["start_work"] == true);
+        if start_work {
+            return self
+                .intake_trigger(project_id, message_id)
+                .inspect_err(|_| {
+                    let _ = self.tx(|tx| {
+                        tx.execute(
+                            "UPDATE orc_messages SET state = 'failed' WHERE message_id = ?1",
+                            [message_id],
+                        )?;
+                        Ok(())
+                    });
+                });
+        }
         let now = self.now();
         let claimed = self.tx(|tx| {
             let row: Option<(String, String)> = tx
@@ -1544,6 +1598,18 @@ impl Workflows {
         })?;
         out
     }
+}
+
+/// A "work on issue" chat message.
+struct ChatWork<'a> {
+    project: &'a str,
+    orc_id: &'a str,
+    message_id: &'a str,
+    principal: &'a str,
+    issue: &'a str,
+    person_verified: bool,
+    command_id: Option<&'a str>,
+    normalized: &'a Value,
 }
 
 /// Inputs of one Tamma turn ([`Workflows::orc_turn`]).

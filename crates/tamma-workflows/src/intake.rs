@@ -35,7 +35,7 @@ use crate::engine::{definition, stage_title, StageDef};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::shipped_catalog;
-use crate::issues::{Issue, IssueRef};
+use crate::issues::{fence_untrusted, Issue, IssueRef, UNTRUSTED_NOTE};
 use crate::orc::{ensure_orc, record_message, OrcMessage};
 use crate::service::{new_id, Workflows};
 use crate::tools::ToolCaller;
@@ -220,12 +220,17 @@ pub fn parse_work_request(text: &str) -> Option<String> {
         }
     }
     let rest = rest?;
-    let rest = if rest.to_lowercase().starts_with("issue ") {
-        rest[6..].trim()
-    } else {
-        rest
-    };
+    let named_issue = rest.to_lowercase().starts_with("issue ");
+    let rest = if named_issue { rest[6..].trim() } else { rest };
     if rest.is_empty() || rest.split_whitespace().count() != 1 {
+        return None;
+    }
+    // "fix 404" is about an error code, and "fix utf-8" about an encoding: without the word
+    // "issue", only a reference that cannot mean anything else counts.
+    let unambiguous = rest.contains('#') || rest.starts_with("https://");
+    let bare_number = rest.chars().all(|c| c.is_ascii_digit());
+    let fix = lower.starts_with("fix ");
+    if !named_issue && (bare_number || (fix && !unambiguous)) {
         return None;
     }
     IssueRef::parse(rest).ok().map(|_| rest.to_owned())
@@ -252,11 +257,44 @@ fn stable_issue_id(tracker: &str, display: &str) -> String {
 /// A project's issue tools only reach the project's own GitHub repository (the tracker refuses
 /// any other), so `#7`, `acme/app#7` and an issue link are the same issue: `#7`. Linear keys
 /// are compared without case.
+///
+/// Use it only for an issue the tracker already resolved: a reference naming another
+/// repository must reach the tracker as written, so the tracker can refuse it.
 pub fn intake_key(issue: &IssueRef) -> String {
     match (issue.tracker, issue.number, &issue.key) {
-        (crate::issues::Tracker::Linear, _, Some(key)) => key.to_ascii_uppercase(),
+        (crate::issues::Tracker::Linear, _, Some(key)) => {
+            let key = key.to_ascii_uppercase();
+            match key.rsplit_once('-') {
+                Some((team, n)) => match n.parse::<u64>() {
+                    Ok(n) => format!("{team}-{n}"),
+                    Err(_) => key,
+                },
+                None => key,
+            }
+        }
         (_, Some(n), _) => format!("#{n}"),
         _ => issue.display(),
+    }
+}
+
+/// An issue title as one bounded line (for chat; never for a prompt).
+fn one_line(s: &str, max: usize) -> String {
+    let joined: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    tamma_core::redact::sanitize(&joined, max)
+}
+
+/// The note after a chat message about posting on the issue, by the `issue.update` outcome.
+fn post_note(status: &str, close: bool) -> &'static str {
+    match (status, close) {
+        ("completed", _) => "",
+        ("needs_you", true) => " (Closing the issue needs your OK at the current automation level.)",
+        ("needs_you", false) => {
+            " (Posting this on the issue needs your OK at the current automation level.)"
+        }
+        ("denied", _) => {
+            " (Not posted on the issue: updating issues is turned off in this project's automation settings.)"
+        }
+        _ => " (Tamma could not post this on the issue.)",
     }
 }
 
@@ -290,6 +328,23 @@ struct IntakeRow {
     state: String,
     workflow_id: Option<String>,
     last_status: Option<String>,
+    claimed_at_ms: Option<i64>,
+}
+
+const INTAKE_COLUMNS: &str =
+    "intake_id, project_id, issue, attempt, state, workflow_id, last_status, claimed_at_ms";
+
+fn intake_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeRow> {
+    Ok(IntakeRow {
+        intake_id: r.get(0)?,
+        project_id: r.get(1)?,
+        issue: r.get(2)?,
+        attempt: r.get(3)?,
+        state: r.get(4)?,
+        workflow_id: r.get(5)?,
+        last_status: r.get(6)?,
+        claimed_at_ms: r.get(7)?,
+    })
 }
 
 fn load_intake(
@@ -299,26 +354,35 @@ fn load_intake(
 ) -> Result<Option<IntakeRow>> {
     Ok(conn
         .query_row(
-            "SELECT intake_id, project_id, issue, attempt, state, workflow_id, last_status
-             FROM intakes WHERE project_id = ?1 AND issue = ?2",
+            &format!("SELECT {INTAKE_COLUMNS} FROM intakes WHERE project_id = ?1 AND issue = ?2"),
             params![project_id, issue],
-            |r| {
-                Ok(IntakeRow {
-                    intake_id: r.get(0)?,
-                    project_id: r.get(1)?,
-                    issue: r.get(2)?,
-                    attempt: r.get(3)?,
-                    state: r.get(4)?,
-                    workflow_id: r.get(5)?,
-                    last_status: r.get(6)?,
-                })
-            },
+            intake_row,
         )
         .optional()?)
 }
 
 /// Intake states in which the issue is already being worked on (a new request is a no-op).
-const ACTIVE: &[&str] = &["running", "awaiting_check"];
+const ACTIVE: &[&str] = &["running", "awaiting_check", "closing"];
+/// A start or a close that has not settled after this long was cut off by a restart.
+const STALE_CLAIM_MS: i64 = 10 * 60_000;
+
+fn is_active(row: &IntakeRow, now_ms: i64) -> bool {
+    ACTIVE.contains(&row.state.as_str())
+        || (row.state == "starting"
+            && row
+                .claimed_at_ms
+                .is_some_and(|at| now_ms - at < STALE_CLAIM_MS))
+}
+
+/// How an issue close went, for the intake's close permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseOutcome {
+    Closed,
+    /// The tracker refused before acting: the permit is restored.
+    Refused,
+    /// The outcome is unknown: the intake waits for [`Workflows::intake_tick`] to check.
+    Unknown,
+}
 
 impl Workflows {
     /// The project's Tamma as a tool caller (for progress updates and triggers).
@@ -361,6 +425,9 @@ impl Workflows {
 
     /// Comments on the issue through the governed `issue.update` tool. Returns the tool status
     /// (`completed`, `needs_you`, `denied`) or `failed`.
+    ///
+    /// A person asking for work confirmed taking on the issue, not every post on it: their
+    /// comments go out unconfirmed, so `issue.update`'s own level still decides.
     fn intake_comment(
         &self,
         caller: &ToolCaller,
@@ -369,11 +436,23 @@ impl Workflows {
         command_id: &str,
         close: bool,
     ) -> String {
+        let caller = match caller {
+            ToolCaller::Person {
+                project_id,
+                principal,
+                ..
+            } => ToolCaller::Person {
+                project_id: project_id.clone(),
+                principal: principal.clone(),
+                confirmed: false,
+            },
+            other => other.clone(),
+        };
         let mut args = json!({"issue": issue, "comment": comment, "command_id": command_id});
         if close {
             args["state"] = json!("closed");
         }
-        match self.builtin_tool_call(caller, "issue.update", args) {
+        match self.builtin_tool_call(&caller, "issue.update", args) {
             Ok(v) => v["status"].as_str().unwrap_or("failed").to_owned(),
             Err(_) => "failed".to_owned(),
         }
@@ -444,8 +523,7 @@ impl Workflows {
     }
 
     /// True when the latest intake of `issue` in `project_id` finished, its completion check
-    /// said the work is done, and the issue has not been closed for it yet. A new intake of
-    /// the issue, or the close itself, clears it.
+    /// said the work is done, and the issue has not been closed for it yet.
     pub fn intake_done(&self, project_id: &str, issue: &IssueRef) -> Result<bool> {
         let key = intake_key(issue);
         self.read(|c| {
@@ -460,7 +538,45 @@ impl Workflows {
         })
     }
 
-    /// The issue was closed (by anyone): its finished intake no longer permits a close.
+    /// Takes the one close a "done" intake permits, atomically: two closes cannot both use
+    /// it, and a close cut off by a restart is checked later ([`Self::intake_tick`]).
+    pub(crate) fn intake_claim_close(&self, project_id: &str, issue: &IssueRef) -> Result<bool> {
+        let key = intake_key(issue);
+        let (now, now_ms) = (self.now(), self.now_ms());
+        self.tx(|tx| {
+            Ok(tx.execute(
+                "UPDATE intakes SET state = 'closing', done = 0, claimed_at_ms = ?3, updated_at = ?4
+                 WHERE project_id = ?1 AND issue = ?2 AND state = 'done' AND done = 1",
+                params![project_id, key, now_ms, now],
+            )? == 1)
+        })
+    }
+
+    /// Settles a claimed close (see [`Self::intake_claim_close`]).
+    pub(crate) fn intake_close_settled(
+        &self,
+        project_id: &str,
+        issue: &IssueRef,
+        outcome: CloseOutcome,
+    ) -> Result<()> {
+        let key = intake_key(issue);
+        let now = self.now();
+        let (state, done) = match outcome {
+            CloseOutcome::Closed => ("closed", 0),
+            CloseOutcome::Refused => ("done", 1),
+            CloseOutcome::Unknown => return Ok(()),
+        };
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE intakes SET state = ?3, done = ?4, updated_at = ?5
+                 WHERE project_id = ?1 AND issue = ?2 AND state = 'closing'",
+                params![project_id, key, state, done, now],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A person closed the issue themselves: a pending "done" is no longer needed.
     pub(crate) fn intake_mark_closed(&self, project_id: &str, issue: &IssueRef) -> Result<()> {
         let key = intake_key(issue);
         let now = self.now();
@@ -477,27 +593,29 @@ impl Workflows {
     /// One intake for `caller`'s project (already governed as `issue.work`).
     pub(crate) fn intake_run(&self, caller: &ToolCaller, issue: &IssueRef) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
-        let key = intake_key(issue);
-        if let Some(row) = self.read(|c| load_intake(c, &project_id, &key))? {
-            if ACTIVE.contains(&row.state.as_str()) {
-                return Ok(json!({
-                    "intake_id": row.intake_id, "state": row.state, "workflow_id": row.workflow_id,
-                    "message": format!("Tamma is already working on {key}."),
-                }));
-            }
-        }
-        let display = key.clone();
+        let asked = issue.display();
 
-        // 2. Read the issue in full (governed).
-        let read = self.builtin_tool_call(caller, "issue.read", json!({"issue": key}))?;
-        if read["status"] != "completed" {
-            let text = format!(
-                "Needs you first: may Tamma read {display}? Reading issues needs your OK at the current automation level."
-            );
-            self.intake_say(&project_id, &text)?;
-            return Ok(
-                json!({"state": "needs_you", "verdict": VerdictKind::NeedsYouFirst, "headline": text}),
-            );
+        // 1-2. Read the issue as it was named (governed). The tracker resolves it and refuses
+        // a repository other than the project's own before anything else happens.
+        let read = self.builtin_tool_call(caller, "issue.read", json!({"issue": asked}))?;
+        match read["status"].as_str() {
+            Some("completed") => {}
+            Some("needs_you") => {
+                let text = format!(
+                    "Needs you first: may Tamma read {asked}? Reading issues needs your OK at the current automation level."
+                );
+                self.intake_say(&project_id, &text)?;
+                return Ok(
+                    json!({"state": "needs_you", "verdict": VerdictKind::NeedsYouFirst, "headline": text}),
+                );
+            }
+            _ => {
+                let text = format!(
+                    "Tamma cannot take on {asked}: reading issues is turned off in this project's automation settings."
+                );
+                self.intake_say(&project_id, &text)?;
+                return Ok(json!({"state": "denied", "headline": text}));
+            }
         }
         let found: Issue = serde_json::from_value(json!({
             "tracker": read["result"]["tracker"],
@@ -512,10 +630,13 @@ impl Workflows {
             "updated_at": read["result"]["updated_at"],
         }))
         .map_err(|_| WorkflowError::invalid("the issue could not be read"))?;
+        // Only now, with the tracker's own resolved reference, is the key safe to use.
+        let resolved = IssueRef::parse(&found.reference).unwrap_or_else(|_| issue.clone());
+        let key = intake_key(&resolved);
 
         // 3. Verdict: clarity + risk + rules-only forecast of every planned step, plus the
-        // start itself: the same `workflow.control` gate as any other flow start. Tamma or an
-        // agent starts only when that is automatic; a person asking at Tamma Desktop is the OK.
+        // start itself: the same `workflow.control` gate as any other flow start. Tamma starts
+        // only when that is automatic; a person asking at Tamma Desktop is the OK.
         let forecast = self.intake_forecast()?;
         let start_gate = self
             .read(|c| Ok(crate::policy::decide(c, "platform-task:workflow.control")?.decision))?;
@@ -541,47 +662,62 @@ impl Workflows {
         }
         let v = verdict(questions, issue_risk(&found), &forecast);
 
-        let now = self.now();
-        let tracker = tracker_name(issue);
+        // Claim the issue in one transaction: a second request (chat and a watcher at once)
+        // sees the claim and starts nothing.
+        let (now, now_ms) = (self.now(), self.now_ms());
+        let tracker = tracker_name(&resolved);
         let origin = origin_of(caller);
         let state = if v.kind == VerdictKind::NeedsYouFirst {
             "needs_you"
         } else {
             "starting"
         };
-        let row = self.tx(|tx| {
-            let prior = load_intake(tx, &project_id, &display)?;
+        let claim = self.tx(|tx| {
+            let prior = load_intake(tx, &project_id, &key)?;
             match prior {
+                Some(p) if is_active(&p, now_ms) => return Ok(Err(p)),
                 Some(p) => {
                     tx.execute(
                         "UPDATE intakes SET attempt = attempt + 1, verdict = ?2, state = ?3,
-                            workflow_id = NULL, last_status = NULL, done = 0, origin = ?4,
-                            updated_at = ?5
+                            workflow_id = NULL, last_status = NULL, done = 0, claimed_at_ms = ?4,
+                            origin = ?5, updated_at = ?6
                          WHERE intake_id = ?1",
-                        params![p.intake_id, v.kind.as_str(), state, origin, now],
+                        params![p.intake_id, v.kind.as_str(), state, now_ms, origin, now],
                     )?;
                 }
                 None => {
                     tx.execute(
                         "INSERT INTO intakes (intake_id, project_id, issue, tracker, verdict, state,
-                            origin, created_at, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                            claimed_at_ms, origin, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
                         params![
                             format!("intake-{}", new_id()),
                             project_id,
-                            display,
+                            key,
                             tracker,
                             v.kind.as_str(),
                             state,
+                            now_ms,
                             origin,
                             now
                         ],
                     )?;
                 }
             }
-            load_intake(tx, &project_id, &display)?
+            load_intake(tx, &project_id, &key)?
                 .ok_or_else(|| WorkflowError::internal("intake row missing"))
+                .map(Ok)
         })?;
+        let row = match claim {
+            Ok(row) => row,
+            Err(active) => {
+                return Ok(json!({
+                    "intake_id": active.intake_id, "state": active.state,
+                    "workflow_id": active.workflow_id,
+                    "message": format!("Tamma is already working on {key}."),
+                }))
+            }
+        };
         self.intake_event(
             "ORC.INTAKE.VERDICT",
             &row,
@@ -606,16 +742,14 @@ impl Workflows {
             .unwrap_or_default();
         let plan_line = format!("Plan: {}.", steps.join(" → "));
         let next = match v.kind {
-            VerdictKind::NeedsYouFirst => {
-                "Tamma will not start until you answer. Then say \"work on issue ".to_owned()
-                    + &display
-                    + "\" again."
-            }
+            VerdictKind::NeedsYouFirst => format!(
+                "Tamma will not start until you answer. Then say \"work on issue {key}\" again."
+            ),
             _ => "Starting now.".to_owned(),
         };
         let chat_text = format!(
-            "{display}: {}\n{}\n{plan_line}\n{next}",
-            found.title.trim(),
+            "{key}: \"{}\"\n{}\n{plan_line}\n{next}",
+            one_line(&found.title, 120),
             v.headline
         );
         let comment_text = format!(
@@ -624,18 +758,12 @@ impl Workflows {
         );
         let comment = self.intake_comment(
             caller,
-            &display,
+            &key,
             &comment_text,
             &format!("{}-{}-verdict", row.intake_id, row.attempt),
             false,
         );
-        let note = match comment.as_str() {
-            "completed" => "",
-            "needs_you" => {
-                "\n(Posting this on the issue needs your OK at the current automation level.)"
-            }
-            _ => "\n(Tamma could not post this on the issue.)",
-        };
+        let note = post_note(&comment, false);
         self.intake_say(&project_id, &format!("{chat_text}{note}"))?;
 
         if v.kind == VerdictKind::NeedsYouFirst {
@@ -650,25 +778,30 @@ impl Workflows {
         // flow's start carries no check commands, so nothing else needs a proposal.
         let may_start = start_gate == crate::governance::Decision::Automated
             || (person && start_gate == crate::governance::Decision::Human);
-        let start = if !may_start {
-            Err(WorkflowError::invalid("Starting work needs your OK."))
-        } else {
-            let brief = clip(
-                &format!("{}\n\n{}", found.title.trim(), found.body.trim()),
-                8000,
+        let start = if may_start {
+            // Issue text is written by whoever filed the issue: every agent of the flow gets it
+            // fenced as data, and the run's own title names only the issue.
+            let brief = format!(
+                "{UNTRUSTED_NOTE}\n\nThe issue to work on ({key}):\n{}",
+                fence_untrusted(&clip(
+                    &format!("Title: {}\n\n{}", found.title.trim(), found.body.trim()),
+                    8000
+                ))
             );
             self.workflow_start(
                 json!({
                     "definition_id": INTAKE_DEFINITION,
                     "project_id": project_id,
                     "issue_id": stable_issue_id(tracker, &found.reference),
-                    "title": clip(found.title.trim(), 200),
+                    "title": format!("Work on {key}"),
                     "brief": brief,
                     "wait": false,
                     "command_id": format!("{}-{}", row.intake_id, row.attempt),
                 }),
                 &caller.principal(),
             )
+        } else {
+            Err(WorkflowError::invalid("Starting work needs your OK."))
         };
         let now = self.now();
         match start {
@@ -686,7 +819,7 @@ impl Workflows {
                     Ok(())
                 })?;
                 let row = self
-                    .read(|c| load_intake(c, &project_id, &display))?
+                    .read(|c| load_intake(c, &project_id, &key))?
                     .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
                 self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "running"}))?;
                 Ok(json!({
@@ -705,10 +838,10 @@ impl Workflows {
                 let reason = tamma_core::redact::sanitize(&e.message, 300);
                 self.intake_say(
                     &project_id,
-                    &format!("Tamma could not start work on {display}: {reason}"),
+                    &format!("Tamma could not start work on {key}: {reason}"),
                 )?;
                 let row = self
-                    .read(|c| load_intake(c, &project_id, &display))?
+                    .read(|c| load_intake(c, &project_id, &key))?
                     .ok_or_else(|| WorkflowError::internal("intake row missing"))?;
                 self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"status": "failed"}))?;
                 Ok(
@@ -719,28 +852,19 @@ impl Workflows {
     }
 
     /// Step 5, progress: posts a short update when an intake's run waits for the person,
-    /// finishes or stops (at most once per status). Called by the host's ticker.
+    /// finishes or stops (once per change of status), and settles closes a restart cut off.
+    /// Called by the host's ticker.
     pub fn intake_tick(&self) -> Result<Value> {
         let rows: Vec<IntakeRow> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
-                        i.last_status, w.status
+                        w.status, i.claimed_at_ms
                  FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                  WHERE i.state = 'running' AND w.status != COALESCE(i.last_status, '')",
             )?;
+            // `last_status` carries the run's current status (compared and stored below).
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(IntakeRow {
-                        intake_id: r.get(0)?,
-                        project_id: r.get(1)?,
-                        issue: r.get(2)?,
-                        attempt: r.get(3)?,
-                        state: r.get(4)?,
-                        workflow_id: r.get(5)?,
-                        // The run's current status (compared and stored below).
-                        last_status: r.get(7)?,
-                    })
-                })?
+                .query_map([], intake_row)?
                 .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })?;
@@ -770,12 +894,18 @@ impl Workflows {
                 _ => ("running", None),
             };
             let now = self.now();
-            self.tx(|tx| {
+            // Each update has its own number, so a second pause is posted, not replayed.
+            let seq: i64 = self.tx(|tx| {
                 tx.execute(
-                    "UPDATE intakes SET state = ?2, last_status = ?3, updated_at = ?4 WHERE intake_id = ?1",
+                    "UPDATE intakes SET state = ?2, last_status = ?3, progress_seq = progress_seq + 1,
+                        updated_at = ?4 WHERE intake_id = ?1",
                     params![row.intake_id, state, status, now],
                 )?;
-                Ok(())
+                Ok(tx.query_row(
+                    "SELECT progress_seq FROM intakes WHERE intake_id = ?1",
+                    [&row.intake_id],
+                    |r| r.get(0),
+                )?)
             })?;
             let mut current = row.clone();
             current.state = state.to_owned();
@@ -786,55 +916,108 @@ impl Workflows {
                     &caller,
                     &row.issue,
                     &text,
-                    &format!("{}-{}-{status}", row.intake_id, row.attempt),
+                    &format!("{}-{}-{status}-{seq}", row.intake_id, row.attempt),
                     false,
                 );
-                let note = if comment == "completed" {
-                    ""
-                } else {
-                    " (Not posted on the issue: updating it needs your OK.)"
-                };
+                let note = post_note(&comment, false);
                 self.intake_say(&row.project_id, &format!("{text}{note}"))?;
             }
             updated.push(json!({"intake_id": row.intake_id, "status": status, "state": state}));
         }
-        Ok(json!({"updated": updated}))
+        let settled = self.intake_settle_stale_closes()?;
+        Ok(json!({"updated": updated, "settled": settled}))
+    }
+
+    /// A close cut off by a restart: look at the issue. Closed settles it; still open ends
+    /// the permit, and the person closes it or asks for the work again.
+    fn intake_settle_stale_closes(&self) -> Result<usize> {
+        let cutoff = self.now_ms() - STALE_CLAIM_MS;
+        let rows: Vec<IntakeRow> = self.read(|c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {INTAKE_COLUMNS} FROM intakes
+                 WHERE state = 'closing' AND COALESCE(claimed_at_ms, 0) < ?1"
+            ))?;
+            let rows = stmt
+                .query_map([cutoff], intake_row)?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let mut settled = 0;
+        for row in rows {
+            let Ok(issue) = IssueRef::parse(&row.issue) else {
+                continue;
+            };
+            let ctx = crate::issues::IssueContext {
+                project_id: row.project_id.clone(),
+                repo_path: self.known_project_folder(&row.project_id)?,
+            };
+            // A tracker that cannot answer now is asked again on the next tick.
+            let Ok(found) = self.issue_tracker().read(&ctx, &issue) else {
+                continue;
+            };
+            let closed = found.state == "closed";
+            let now = self.now();
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE intakes SET state = ?2, done = 0, updated_at = ?3
+                     WHERE intake_id = ?1 AND state = 'closing'",
+                    params![
+                        row.intake_id,
+                        if closed {
+                            "closed"
+                        } else {
+                            "close_unconfirmed"
+                        },
+                        now
+                    ],
+                )?;
+                Ok(())
+            })?;
+            if !closed {
+                self.intake_say(
+                    &row.project_id,
+                    &format!(
+                        "Tamma could not confirm that {} was closed. Close it yourself, or ask Tamma to work on it again.",
+                        row.issue
+                    ),
+                )?;
+            }
+            settled += 1;
+        }
+        Ok(settled)
     }
 
     /// Step 6, the **completion-check hook**: the completion check (its
     /// `WORKFLOW.COMPLETION.CHECKED` result, when it lands) calls this for a finished run.
     /// Only `done == true` lets Tamma close the issue; anything else leaves it open with a note.
+    /// It applies once, to the intake's current run, and only after that run completed: a
+    /// replay, a stale run or a run still going is refused.
     pub fn intake_completion_checked(&self, workflow_id: &str, done: bool) -> Result<Value> {
-        let row: Option<IntakeRow> = self.read(|c| {
-            Ok(c.query_row(
-                "SELECT intake_id, project_id, issue, attempt, state, workflow_id, last_status
-                 FROM intakes WHERE workflow_id = ?1",
-                [workflow_id],
-                |r| {
-                    Ok(IntakeRow {
-                        intake_id: r.get(0)?,
-                        project_id: r.get(1)?,
-                        issue: r.get(2)?,
-                        attempt: r.get(3)?,
-                        state: r.get(4)?,
-                        workflow_id: r.get(5)?,
-                        last_status: r.get(6)?,
-                    })
-                },
-            )
-            .optional()?)
-        })?;
-        let Some(mut row) = row else {
-            return Err(WorkflowError::not_found("no issue intake for this run"));
-        };
         let now = self.now();
         let state = if done { "done" } else { "not_done" };
-        self.tx(|tx| {
+        let mut row: IntakeRow = self.tx(|tx| {
+            let row = tx
+                .query_row(
+                    "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
+                            i.last_status, i.claimed_at_ms
+                     FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
+                     WHERE i.workflow_id = ?1 AND i.state IN ('running', 'awaiting_check')
+                       AND w.status = 'completed'",
+                    [workflow_id],
+                    intake_row,
+                )
+                .optional()?
+                .ok_or_else(|| {
+                    WorkflowError::not_found(
+                        "no finished issue run is waiting for its completion check",
+                    )
+                })?;
             tx.execute(
-                "UPDATE intakes SET state = ?2, done = ?3, updated_at = ?4 WHERE intake_id = ?1",
-                params![row.intake_id, state, i64::from(done), now],
+                "UPDATE intakes SET state = ?3, done = ?4, updated_at = ?5
+                 WHERE intake_id = ?1 AND workflow_id = ?2",
+                params![row.intake_id, workflow_id, state, i64::from(done), now],
             )?;
-            Ok(())
+            Ok(row)
         })?;
         row.state = state.to_owned();
         self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"done": done}))?;
@@ -863,23 +1046,20 @@ impl Workflows {
             &format!("{}-{}-check", row.intake_id, row.attempt),
             close,
         );
-        let note = match (comment.as_str(), close) {
-            ("completed", _) => "",
-            (_, true) => " (Closing the issue needs your OK at the current automation level.)",
-            _ => " (Not posted on the issue: updating it needs your OK.)",
-        };
+        let note = post_note(&comment, close);
         self.intake_say(&row.project_id, &format!("{text}{note}"))?;
         let closed = close && comment == "completed";
         if closed {
-            // The close used up this attempt's permission to close (see `intake_mark_closed`).
             row.state = "closed".to_owned();
             self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"closed": true}))?;
         }
         Ok(json!({"intake_id": row.intake_id, "state": row.state, "closed": closed}))
     }
 
-    /// A start-work trigger fired: take on each matched issue through the same `issue.work`
-    /// gate and verdict as a request typed in chat. Exactly once per trigger message.
+    /// A start-work trigger fired: take on each newly matched issue through the same
+    /// `issue.work` gate and verdict as a request typed in chat. Exactly once per trigger
+    /// message. An issue Tamma already took on (in any state) is left alone: the person
+    /// asks again for it, so Tamma's own comments can never set off another round.
     pub(crate) fn intake_trigger(&self, project_id: &str, message_id: &str) -> Result<Value> {
         let body: Option<Value> = self.tx(|tx| {
             let row: Option<(String, String)> = tx
@@ -918,6 +1098,17 @@ impl Workflows {
             } else {
                 key.to_owned()
             };
+            let known = match IssueRef::parse(&issue) {
+                Ok(r) => {
+                    let k = intake_key(&r);
+                    self.read(|c| load_intake(c, project_id, &k))?.is_some()
+                }
+                Err(_) => true,
+            };
+            if known {
+                results.push(json!({"issue": issue, "outcome": "already_known"}));
+                continue;
+            }
             let outcome = match self.builtin_tool_call(
                 &caller,
                 "issue.work",
@@ -992,6 +1183,7 @@ mod tests {
             assert_eq!(intake_key(&IssueRef::parse(raw).unwrap()), "#7", "{raw}");
         }
         assert_eq!(intake_key(&IssueRef::parse("eng-12").unwrap()), "ENG-12");
+        assert_eq!(intake_key(&IssueRef::parse("ENG-012").unwrap()), "ENG-12");
     }
 
     #[test]
@@ -1009,6 +1201,13 @@ mod tests {
             Some("acme/app#7")
         );
         assert_eq!(parse_work_request("work on the login page"), None);
+        // Bare numbers and look-alikes are not issues unless the message says so.
+        assert_eq!(parse_work_request("fix 404"), None);
+        assert_eq!(parse_work_request("fix utf-8"), None);
+        assert_eq!(parse_work_request("fix ENG-12"), None);
+        assert_eq!(parse_work_request("work on 12"), None);
+        assert_eq!(parse_work_request("fix issue 404").as_deref(), Some("404"));
+        assert_eq!(parse_work_request("fix #404").as_deref(), Some("#404"));
         assert_eq!(parse_work_request("work on #12 and #13"), None);
         assert_eq!(parse_work_request("what is issue #12 about?"), None);
     }
