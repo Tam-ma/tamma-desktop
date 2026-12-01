@@ -17,8 +17,8 @@ use uuid::Uuid;
 
 use crate::state::{DecisionState, StageKind};
 
-pub use engine::{Decider, DeciderOutcome, DecisionModule};
-pub use jev::JevDecider;
+pub use engine::{forecast_planned_actions, Decider, DeciderOutcome, DecisionModule};
+pub use jev::{JevDecider, DEFAULT_ACT_CONFIDENCE};
 pub use rules::RulesDecider;
 
 /// Lowest valid user autonomy dial value.
@@ -166,6 +166,8 @@ pub enum ReasonCode {
     DeciderDeferred,
     FastDecisionsDisabled,
     FastDecisionsTightened,
+    FastDecisionsChosen,
+    FastDecisionsFallback,
     NonInteractiveRefused,
     HumanResolved,
     ApprovalTimeout,
@@ -196,7 +198,11 @@ impl ReasonCode {
             Self::DeciderOverrodeInvalid => "overrode invalid decider choice; kept baseline",
             Self::DeciderDeferred => "decider deferred to deterministic rules",
             Self::FastDecisionsDisabled => "fast decisions acting is not enabled",
-            Self::FastDecisionsTightened => "fast decisions tightened decision to human approval",
+            Self::FastDecisionsTightened => "fast decisions tightened decision",
+            Self::FastDecisionsChosen => "fast decisions selected an automated option",
+            Self::FastDecisionsFallback => {
+                "fast decisions unavailable; fell back to deterministic rules"
+            }
             Self::NonInteractiveRefused => "non-interactive turn refused tool request",
             Self::HumanResolved => "resolved by user",
             Self::ApprovalTimeout => "approval request timed out",
@@ -280,6 +286,35 @@ impl DecisionReason {
         Self {
             code: ReasonCode::ReadOnlySummary,
             message: format!("auto-allowed {count} read-only tool call(s) during turn"),
+        }
+    }
+
+    /// Fast decisions fell back silently to deterministic rules for a closed engine reason code.
+    pub fn fast_decisions_fallback(fallback_code: &str) -> Self {
+        let message = match fallback_code {
+            "deadline" | "timeout" => "fast decisions timed out; fell back to deterministic rules",
+            "offline" => "fast decisions unreachable; fell back to deterministic rules",
+            "rate_limited" | "overloaded" => {
+                "fast decisions temporarily busy; fell back to deterministic rules"
+            }
+            "unauthorized" => "fast decisions key rejected; fell back to deterministic rules",
+            "invalid_response" | "model_mismatch" | "invalid_request" | "http_error" => {
+                "fast decisions returned an error; fell back to deterministic rules"
+            }
+            "below_threshold" | "missing_threshold" | "no_candidate" => {
+                "fast decisions confidence below threshold; fell back to deterministic rules"
+            }
+            "missing_key" | "consent_required" | "act_disabled" | "point_off" => {
+                "fast decisions not active; fell back to deterministic rules"
+            }
+            "ledger_unavailable" => {
+                "fast decisions audit log unavailable; fell back to deterministic rules"
+            }
+            _ => ReasonCode::FastDecisionsFallback.default_template(),
+        };
+        Self {
+            code: ReasonCode::FastDecisionsFallback,
+            message: message.to_owned(),
         }
     }
 
@@ -382,6 +417,12 @@ impl ChoiceId {
 impl From<&str> for ChoiceId {
     fn from(value: &str) -> Self {
         Self(value.to_owned())
+    }
+}
+
+impl From<String> for ChoiceId {
+    fn from(value: String) -> Self {
+        Self(value)
     }
 }
 
@@ -873,6 +914,108 @@ impl Decision {
     }
 }
 
+/// One planned step evaluated by [`DecisionModule::forecast_plan`].
+#[derive(Debug, Clone)]
+pub struct PlannedAction {
+    /// Plain-English step label reported when forecasting pauses (e.g. `"Accept plan"`).
+    pub step: String,
+    /// Decision request evaluated in preview mode (rules-only, zero audit, zero remote calls).
+    pub request: DecisionRequest,
+}
+
+impl PlannedAction {
+    pub fn new(step: impl Into<String>, request: DecisionRequest) -> Self {
+        Self {
+            step: step.into(),
+            request,
+        }
+    }
+
+    /// Convenience builder constructing a previewable [`PlannedAction`] from an [`ActionRef`].
+    pub fn from_action(step: impl Into<String>, kind: DecisionKind, action: ActionRef) -> Self {
+        let level = action.primary.level.unwrap_or(ALWAYS_HUMAN);
+        let action_id = action.primary.action_id.clone();
+        let mut abstract_view = AbstractContext::new(action_id, ActionCategory::Other, level);
+        abstract_view.counts.actions = u16::try_from(action.action_count()).unwrap_or(u16::MAX);
+        Self {
+            step: step.into(),
+            request: DecisionRequest {
+                project_id: String::new(),
+                run_id: String::new(),
+                kind,
+                action,
+                concrete: LocalContext::default(),
+                abstract_view,
+                choices: ChoiceSet::for_kind(kind),
+            },
+        }
+    }
+
+    /// Convenience builder constructing a previewable [`PlannedAction`] from one [`ActionEntry`].
+    pub fn from_entry(step: impl Into<String>, kind: DecisionKind, entry: ActionEntry) -> Self {
+        Self::from_action(step, kind, ActionRef::from_entry(entry))
+    }
+}
+
+/// High-level automation forecast for a planned sequence of actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanVerdict {
+    /// Every planned step can proceed automatically at the current dial.
+    FullyAutomatic,
+    /// Work can start automatically and will pause for human input at later steps.
+    AutomaticWithPauses,
+    /// The first step (or every step) requires human input before work can start.
+    NeedsYouFirst,
+}
+
+/// One planned step that would pause (escalate or refuse) under deterministic rules.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedPause {
+    /// Zero-based index of the step in the planned list.
+    pub index: usize,
+    /// Plain-English step label.
+    pub step: String,
+    pub action_id: String,
+    pub level: u8,
+    pub outcome: DecisionOutcome,
+    pub reason: DecisionReason,
+}
+
+/// Forecast returned by [`DecisionModule::forecast_plan`] (rules-only, zero audit events,
+/// zero remote decider calls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanForecast {
+    pub verdict: PlanVerdict,
+    pub dial: u8,
+    /// Steps that would pause, in planned order. Empty iff `verdict == PlanVerdict::FullyAutomatic`.
+    pub pauses: Vec<PlannedPause>,
+    /// One preview [`Decision`] per planned action, in order.
+    pub decisions: Vec<Decision>,
+}
+
+impl PlanForecast {
+    /// Plain-English forecast summary:
+    /// - `"Fully automatic"`
+    /// - `"Automatic with pauses at: <step 1>, <step 2>"`
+    /// - `"Needs you first"`
+    pub fn summary(&self) -> String {
+        match self.verdict {
+            PlanVerdict::FullyAutomatic => "Fully automatic".to_owned(),
+            PlanVerdict::AutomaticWithPauses => {
+                let steps: Vec<&str> = self.pauses.iter().map(|p| p.step.as_str()).collect();
+                format!("Automatic with pauses at: {}", steps.join(", "))
+            }
+            PlanVerdict::NeedsYouFirst => "Needs you first".to_owned(),
+        }
+    }
+
+    /// Plain-English labels of every step that would pause, in planned order.
+    pub fn pause_steps(&self) -> Vec<&str> {
+        self.pauses.iter().map(|p| p.step.as_str()).collect()
+    }
+}
+
 /// Structured audit event emitted under [`DECISION_MADE_EVENT`] for every governed decision,
 /// human resolution, or aggregated read-only summary (feeds the future Activity view).
 ///
@@ -965,6 +1108,12 @@ impl AuditEvent {
             decider: DeciderKind::Rules,
             count,
         }
+    }
+
+    /// Overrides the recorded decider on this audit event (e.g. for aggregated read-only summaries).
+    pub const fn with_decider(mut self, decider: DeciderKind) -> Self {
+        self.decider = decider;
+        self
     }
 
     /// Serializes into a merge-patch-safe JSON payload (no `null` fields) for DCB storage.

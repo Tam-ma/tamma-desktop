@@ -5,8 +5,9 @@ use uuid::Uuid;
 
 use super::{
     ActionEntry, ActionRef, AuditEvent, AuditSink, ChoiceId, DeciderKind, Decision,
-    DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink, ReasonCode, RulesDecider,
-    ALWAYS_HUMAN, DECISION_MADE_EVENT, DIAL_MAX,
+    DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink, PlanForecast, PlanVerdict,
+    PlannedAction, PlannedPause, ReasonCode, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    DIAL_MAX,
 };
 
 /// Result returned by a [`Decider`] when asked to choose for a non-escalating request.
@@ -209,6 +210,92 @@ impl DecisionModule {
         self.decide_with_audit(req).0
     }
 
+    /// Evaluates `req` in dry-run preview mode using deterministic rules ONLY:
+    /// - never acts or mutates state,
+    /// - never emits an [`AuditEvent`] to the [`AuditSink`], and
+    /// - never invokes remote or pluggable deciders (such as TypeSafe Jev).
+    ///
+    /// The returned [`Decision`] has an empty `audit_id` and `decider == DeciderKind::Rules`.
+    pub fn preview(&self, req: &DecisionRequest) -> Decision {
+        let dial = self.dial.min(DIAL_MAX);
+        let eff = evaluate_actions(&req.action, dial);
+
+        let (outcome, choice, reason) = if let Some((outcome, reason)) = eff.deterministic_outcome {
+            let choice =
+                if outcome == DecisionOutcome::Refuse && req.choices.contains(&ChoiceId::deny()) {
+                    Some(ChoiceId::deny())
+                } else {
+                    None
+                };
+            (outcome, choice, reason)
+        } else {
+            Self::choose_rules_only(req, dial)
+        };
+
+        let escalate = outcome == DecisionOutcome::Escalate;
+        let action_id = if eff.winning.action_id.trim().is_empty() {
+            "unknown".to_owned()
+        } else {
+            eff.winning.action_id.clone()
+        };
+
+        Decision {
+            outcome,
+            escalate,
+            choice,
+            reason,
+            decider: DeciderKind::Rules,
+            action_id,
+            level: eff.level,
+            dial,
+            audit_id: String::new(),
+        }
+    }
+
+    /// Previews a planned sequence of actions using deterministic rules only (zero audit events,
+    /// zero remote decider calls) and classifies whether the plan will run fully automatically,
+    /// run automatically with later pauses, or require the user first.
+    pub fn forecast_plan(&self, actions: &[PlannedAction]) -> PlanForecast {
+        let dial = self.dial.min(DIAL_MAX);
+        let mut decisions = Vec::with_capacity(actions.len());
+        let mut pauses = Vec::new();
+
+        for (index, planned) in actions.iter().enumerate() {
+            let decision = self.preview(&planned.request);
+            if !decision.is_proceed() {
+                let step = if !planned.step.trim().is_empty() {
+                    planned.step.clone()
+                } else if !planned.request.action.primary.label.trim().is_empty() {
+                    planned.request.action.primary.label.clone()
+                } else {
+                    decision.action_id.clone()
+                };
+                pauses.push(PlannedPause {
+                    index,
+                    step,
+                    action_id: decision.action_id.clone(),
+                    level: decision.level,
+                    outcome: decision.outcome,
+                    reason: decision.reason.clone(),
+                });
+            }
+            decisions.push(decision);
+        }
+
+        let verdict = match pauses.first() {
+            None => PlanVerdict::FullyAutomatic,
+            Some(first) if first.index == 0 => PlanVerdict::NeedsYouFirst,
+            Some(_) => PlanVerdict::AutomaticWithPauses,
+        };
+
+        PlanForecast {
+            verdict,
+            dial,
+            pauses,
+            decisions,
+        }
+    }
+
     /// Evaluates `req`, emits one [`AuditEvent`] to the configured [`AuditSink`], and returns
     /// both the [`Decision`] and the emitted [`AuditEvent`] (useful for transactional outbox
     /// writes inside SQLite).
@@ -276,6 +363,48 @@ impl DecisionModule {
         (decision, audit)
     }
 
+    fn choose_rules_only(
+        req: &DecisionRequest,
+        dial: u8,
+    ) -> (DecisionOutcome, Option<ChoiceId>, DecisionReason) {
+        let legal = req.choices.legal_for_dial(dial);
+        if legal.is_empty() {
+            return (
+                DecisionOutcome::Escalate,
+                None,
+                DecisionReason::new(ReasonCode::NoLegalChoice),
+            );
+        }
+
+        let fallback_seed = legal
+            .iter()
+            .max_by_key(|o| o.restrictiveness)
+            .map(|o| o.id.clone())
+            .expect("legal is non-empty");
+
+        match RulesDecider.choose(req, dial, &fallback_seed) {
+            DeciderOutcome::Escalate { reason } => (DecisionOutcome::Escalate, None, reason),
+            DeciderOutcome::Refuse { reason } => {
+                let deny = req.choices.contains(&ChoiceId::deny()).then(ChoiceId::deny);
+                (DecisionOutcome::Refuse, deny, reason)
+            }
+            DeciderOutcome::Choose { choice, reason } if legal.iter().any(|o| o.id == choice) => {
+                let outcome = if choice == ChoiceId::deny() {
+                    DecisionOutcome::Refuse
+                } else {
+                    DecisionOutcome::Proceed
+                };
+                (outcome, Some(choice), reason)
+            }
+            DeciderOutcome::Defer { reason } => (DecisionOutcome::Escalate, None, reason),
+            DeciderOutcome::Choose { .. } => (
+                DecisionOutcome::Escalate,
+                None,
+                DecisionReason::new(ReasonCode::BaselineIllegal),
+            ),
+        }
+    }
+
     fn choose_automated(
         &self,
         req: &DecisionRequest,
@@ -339,12 +468,24 @@ impl DecisionModule {
                 let deny = req.choices.contains(&ChoiceId::deny()).then(ChoiceId::deny);
                 (DecisionOutcome::Refuse, deny, reason, self.decider.kind())
             }
-            DeciderOutcome::Defer { .. } => (
-                DecisionOutcome::Proceed,
-                Some(baseline_choice),
-                baseline_reason,
-                DeciderKind::Rules,
-            ),
+            DeciderOutcome::Defer { reason } => {
+                let outcome = if baseline_choice == ChoiceId::deny() {
+                    DecisionOutcome::Refuse
+                } else {
+                    DecisionOutcome::Proceed
+                };
+                let final_reason = if reason.code() == ReasonCode::FastDecisionsFallback {
+                    reason
+                } else {
+                    baseline_reason
+                };
+                (
+                    outcome,
+                    Some(baseline_choice),
+                    final_reason,
+                    DeciderKind::Rules,
+                )
+            }
             DeciderOutcome::Choose { choice, reason } => {
                 let is_legal = legal.iter().any(|o| o.id == choice);
                 let tightens_or_matches = req
@@ -359,19 +500,25 @@ impl DecisionModule {
                     };
                     (outcome, Some(choice), reason, self.decider.kind())
                 } else {
+                    let outcome = if baseline_choice == ChoiceId::deny() {
+                        DecisionOutcome::Refuse
+                    } else {
+                        DecisionOutcome::Proceed
+                    };
                     let reason = if req.choices.contains(&choice) {
                         DecisionReason::overrode_looser(&choice, &baseline_choice)
                     } else {
                         DecisionReason::overrode_invalid(&baseline_choice)
                     };
-                    (
-                        DecisionOutcome::Proceed,
-                        Some(baseline_choice),
-                        reason,
-                        DeciderKind::Rules,
-                    )
+                    (outcome, Some(baseline_choice), reason, DeciderKind::Rules)
                 }
             }
         }
     }
+}
+
+/// Convenience helper forecasting a planned sequence of actions at `dial` using rules-only
+/// preview mode (zero audit events, zero remote decider calls).
+pub fn forecast_planned_actions(dial: u8, actions: &[PlannedAction]) -> PlanForecast {
+    DecisionModule::with_rules(dial).forecast_plan(actions)
 }

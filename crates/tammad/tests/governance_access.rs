@@ -74,6 +74,10 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "config.set_local",
             json!({"path": "decisions.consent", "value": true}),
         ),
+        (
+            "config.set_local",
+            json!({"path": "decisions.act_enabled", "value": true}),
+        ),
         ("config.reset_section", json!({"section": "decisions"})),
         ("decision.key.set", json!({"key": "dummy-secret"})),
         ("decision.key.clear", json!({})),
@@ -217,6 +221,18 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         .unwrap();
     assert_eq!(verified, json!({"valid": true, "status": "valid"}));
     assert_eq!(wire.requests().len(), 1);
+
+    // A verified Desktop capability session IS allowed to toggle `decisions.act_enabled`.
+    let toggled = desktop
+        .call(
+            "config.set_local",
+            json!({"path": "decisions.act_enabled", "value": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(toggled["applied"], true);
+    let resolved = raw.call("config.resolve", json!({})).await.unwrap();
+    assert_eq!(resolved["value"]["decisions"]["act_enabled"], true);
 
     // Dial remains unchanged at 75.
     let after = raw.call("governance.dial.get", json!({})).await.unwrap();

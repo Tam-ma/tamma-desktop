@@ -925,7 +925,10 @@ fn strip_retired_decision_keys(value: &mut Value, prov: &mut BTreeMap<String, &'
     };
     let retired: Vec<String> = decisions
         .keys()
-        .filter(|k| k.as_str() != "consent" && !tamma_decide::POINT_IDS.contains(&k.as_str()))
+        .filter(|k| {
+            !matches!(k.as_str(), "consent" | "act_enabled")
+                && !tamma_decide::POINT_IDS.contains(&k.as_str())
+        })
         .cloned()
         .collect();
     for key in retired {

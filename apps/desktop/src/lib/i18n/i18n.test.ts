@@ -48,6 +48,13 @@ const englishFallback = new Set([
   "fastDecisions.key.saveError",
   "fastDecisions.key.removeError",
   "fastDecisions.key.checkError",
+  "fastDecisions.act.title",
+  "fastDecisions.act.description",
+  "fastDecisions.act.requiresSetup",
+  "fastDecisions.act.enabledStatus",
+  "fastDecisions.act.disabledStatus",
+  "fastDecisions.act.saveError",
+  "fastDecisions.sharedDecisionsLabel",
 ]);
 
 const keys = Object.keys(en) as MessageKey[];

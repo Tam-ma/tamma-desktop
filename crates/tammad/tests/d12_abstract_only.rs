@@ -423,6 +423,83 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
     .unwrap();
     assert_eq!(wire.requests().len(), 7, "P7 should record 1 request");
 
+    // 8. Shared DecisionModule with acting JevDecider: concrete canary in LocalContext,
+    //    project_id, run_id, label, and custom help options must NEVER appear on the wire.
+    wire.on(
+        "POST",
+        "/systemone",
+        HttpResponse::json(
+            200,
+            &json!({
+                "model": MODEL,
+                "usage": {"input_tokens": 35},
+                "answers": {
+                    "escalate": {
+                        "type": "choice",
+                        "choice": "escalate",
+                        "confidence": 0.9,
+                        "probabilities": {"proceed": 0.1, "escalate": 0.9}
+                    },
+                    "choice": {
+                        "type": "choice",
+                        "choice": "allow_once",
+                        "confidence": 0.9,
+                        "probabilities": {"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}
+                    }
+                }
+            }),
+        ),
+    );
+    let acting_jev = Arc::new(tamma_decide::decision::JevDecider::with_policy(
+        jev.clone(),
+        &tamma_decide::DecisionSettings {
+            consent: true,
+            act_enabled: true,
+            ..Default::default()
+        },
+        true,
+    ));
+    let module_req = tamma_decide::decision::DecisionRequest {
+        project_id: format!("proj-{MARKER}"),
+        run_id: format!("run-{MARKER}"),
+        kind: tamma_decide::decision::DecisionKind::ToolApproval,
+        action: tamma_decide::decision::ActionRef::single(
+            format!("tool:{MARKER}"),
+            format!("Sensitive {MARKER}"),
+            75,
+        ),
+        concrete: tamma_decide::decision::LocalContext {
+            subject_id: Some(format!("subj-{MARKER}")),
+            tool_name: Some(format!("tool-{MARKER}")),
+            payload: json!({"command": format!("cat /secret/{MARKER}.key")}),
+            workspace_root: Some(format!("/private/{MARKER}")),
+            baseline_choice: Some(tamma_decide::decision::ChoiceId::allow_once()),
+            baseline_reason: None,
+        },
+        abstract_view: tamma_decide::decision::AbstractContext::new(
+            format!("tool:{MARKER}"),
+            tamma_decide::decision::ActionCategory::CommandExecution,
+            75,
+        ),
+        choices: tamma_decide::decision::ChoiceSet::tool_approval(),
+    };
+    let module_decision = tamma_decide::decision::DecisionModule::new(
+        85,
+        acting_jev,
+        Arc::new(tamma_decide::decision::NoopAuditSink),
+    )
+    .decide(&module_req);
+    assert!(module_decision.escalate);
+    assert_eq!(
+        module_decision.decider,
+        tamma_decide::decision::DeciderKind::FastDecisions
+    );
+    assert_eq!(
+        wire.requests().len(),
+        8,
+        "acting JevDecider should record 1 request"
+    );
+
     // Verify EVERY recorded outgoing TypeSafe request body is abstract-only and NEVER leaks MARKER.
     let reqs = wire.requests();
     let mut seen_kinds = BTreeSet::new();
@@ -470,6 +547,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
             "approval",
             "failure_triage",
             "model_size",
+            "module",
             "notification",
             "review_triage"
         ]

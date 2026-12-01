@@ -510,6 +510,25 @@ pub struct NotificationState {
     pub event_class: NotificationClass,
 }
 
+/// Strictly abstract state for shared decision-module evaluations (`JevDecider`).
+///
+/// Contains only closed enums, autonomy levels, dial, traits, counts, and option count —
+/// zero free-text strings, paths, commands, code, or raw labels.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleDecisionState {
+    pub decision_kind: crate::decision::DecisionKind,
+    pub category: crate::decision::ActionCategory,
+    pub level: u8,
+    pub dial: u8,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub traits: BTreeSet<crate::decision::ActionTrait>,
+    #[serde(default)]
+    pub counts: crate::decision::DecisionCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage: Option<StageKind>,
+    pub option_count: u8,
+}
+
 /// Strictly typed abstract state — the only data that can cross the network boundary to TypeSafe.
 /// Contains zero free-text string fields so concrete content cannot be added by accident.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -520,6 +539,7 @@ pub enum DecisionState {
     ReviewTriage(ReviewTriageState),
     FailureTriage(FailureTriageState),
     Notification(NotificationState),
+    Module(ModuleDecisionState),
 }
 
 #[cfg(test)]

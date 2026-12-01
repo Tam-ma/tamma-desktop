@@ -1207,6 +1207,90 @@ impl Workflows {
     /// View item. Idempotent — safe to redeliver after a restart.
     pub(crate) fn route_acceptance(&self, bookmark_id: &str) -> Result<()> {
         let now = self.now();
+        #[derive(PartialEq, Eq)]
+        struct AcceptanceFingerprint {
+            dial: u8,
+            decision: Decision,
+            min_autonomy: u8,
+            always_escalate: bool,
+            user_review: bool,
+            subject_id: String,
+            revision: u32,
+            action: crate::decision::ActionRef,
+        }
+
+        // When experimental fast-decisions acting is enabled, read the bookmark & policy first
+        // and invoke the remote decider outside the SQLite write transaction so DB locks never
+        // span network I/O. Inside the write transaction below, we always re-evaluate fresh
+        // deterministic rules first and reuse the precomputed Jev result ONLY if fresh rules
+        // still proceed AND every governing input matches this snapshot.
+        let decider = std::sync::Arc::new(crate::decision::JevDecider::from_engine(
+            self.cfg.ports.decisions.clone(),
+        ));
+        let precomputed = if decider.is_acting_enabled() {
+            let snapshot = self.read(|c| {
+                let Some(bm) = get_bookmark(c, bookmark_id)? else {
+                    return Ok(None);
+                };
+                if !bm.is_open() || crate::tasks::task_for_bookmark(c, bookmark_id)?.is_some() {
+                    return Ok(None);
+                }
+                let doc = require_document(c, &bm.subject_id)?;
+                let key = doc.envelope.document_type;
+                let mut resolved = crate::policy::decide(c, &key.action_key())?;
+                let user_review = bm.request["user_review"] == true;
+                if user_review {
+                    resolved.decision = Decision::Human;
+                }
+                let project_id = bm.request["project_id"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        c.query_row(
+                            "SELECT project_id FROM workflows WHERE workflow_id = ?1",
+                            [&bm.workflow_id],
+                            |r| r.get::<_, Option<String>>(0),
+                        )
+                        .ok()
+                        .flatten()
+                        .filter(|s| !s.is_empty())
+                    })
+                    .unwrap_or_else(|| crate::orc::DEFAULT_PROJECT.to_owned());
+                let req = crate::decision::acceptance_request(
+                    &project_id,
+                    &bm.workflow_id,
+                    key,
+                    &resolved,
+                    &bm.subject_id,
+                    doc.envelope.revision,
+                    bm.request["stage_id"].as_str(),
+                );
+                let fp = AcceptanceFingerprint {
+                    dial: resolved.dial,
+                    decision: resolved.decision,
+                    min_autonomy: resolved.min_autonomy,
+                    always_escalate: resolved.always_escalate,
+                    user_review,
+                    subject_id: bm.subject_id.clone(),
+                    revision: doc.envelope.revision,
+                    action: req.action.clone(),
+                };
+                Ok(Some((fp, req)))
+            })?;
+            snapshot.map(|(fp, req)| {
+                let outcome = crate::decision::DecisionModule::new(
+                    fp.dial,
+                    decider.clone(),
+                    std::sync::Arc::new(crate::decision::NoopAuditSink),
+                )
+                .decide_with_audit(&req);
+                (fp, outcome)
+            })
+        } else {
+            None
+        };
+
         self.tx(|tx| {
             let Some(bm) = get_bookmark(tx, bookmark_id)? else {
                 return Ok(());
@@ -1248,8 +1332,26 @@ impl Workflows {
                 doc.envelope.revision,
                 bm.request["stage_id"].as_str(),
             );
-            let (governed, audit) =
+            let fresh_fp = AcceptanceFingerprint {
+                dial: resolved.dial,
+                decision: resolved.decision,
+                min_autonomy: resolved.min_autonomy,
+                always_escalate: resolved.always_escalate,
+                user_review,
+                subject_id: bm.subject_id.clone(),
+                revision: doc.envelope.revision,
+                action: req.action.clone(),
+            };
+            let fresh_rules =
                 crate::decision::DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
+            let fresh_rules_proceeds = fresh_rules.0.is_proceed()
+                && fresh_rules.0.choice.as_ref() == Some(&crate::decision::ChoiceId::accept());
+            let (governed, audit) = match precomputed {
+                Some((snap_fp, jev_result)) if fresh_rules_proceeds && snap_fp == fresh_fp => {
+                    jev_result
+                }
+                _ => fresh_rules,
+            };
             crate::decision::emit_decision_audit(tx, &audit)?;
             let automated = !governed.escalate
                 && governed.choice.as_ref() == Some(&crate::decision::ChoiceId::accept());
@@ -1297,6 +1399,15 @@ impl Workflows {
             if user_review {
                 subject["user_review"] = json!(true);
             }
+            let task_reason = if user_review {
+                "you are the reviewer".into()
+            } else if resolved.decision == Decision::Denied {
+                "action disabled by policy".into()
+            } else if governed.decider == crate::decision::DeciderKind::FastDecisions {
+                governed.reason.message().to_owned()
+            } else {
+                "below autonomy threshold".into()
+            };
             create_task(tx, bookmark_id, &NewTask {
                 kind: "acceptance",
                 workflow_id: bm.workflow_id.clone(),
@@ -1306,7 +1417,7 @@ impl Workflows {
                 summary: if user_review { user_review_summary(key) } else { acceptance_summary(key) },
                 subject,
                 action_key: key.action_key(),
-                reason: if user_review { "you are the reviewer".into() } else if resolved.decision == Decision::Denied { "action disabled by policy".into() } else { "below autonomy threshold".into() },
+                reason: task_reason,
                 always_escalate: resolved.always_escalate,
             }, &now)?;
             Ok(())

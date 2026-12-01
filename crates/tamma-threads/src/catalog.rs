@@ -202,7 +202,7 @@ fn valid_path(path: &str) -> Result<()> {
 }
 
 fn is_active_decision_key(key: &str) -> bool {
-    key == "consent" || tamma_decide::POINT_IDS.contains(&key)
+    matches!(key, "consent" | "act_enabled") || tamma_decide::POINT_IDS.contains(&key)
 }
 
 fn is_stale_decision_runtime_path(path: &str) -> bool {
@@ -220,7 +220,7 @@ fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
         Some(key) if !is_active_decision_key(key) => Err(ThreadsError::invalid_coded(
             codes::CONFIG_INVALID,
             format!(
-                "decision key `{key}` is not active; expected consent or one of {}",
+                "decision key `{key}` is not active; expected consent, act_enabled, or one of {}",
                 tamma_decide::POINT_IDS.join(", ")
             ),
         )),
@@ -230,7 +230,7 @@ fn validate_decisions_write(path: &str, value: &Value) -> Result<()> {
                     return Err(ThreadsError::invalid_coded(
                         codes::CONFIG_INVALID,
                         format!(
-                            "decision key `{bad}` is not active; expected consent or one of {}",
+                            "decision key `{bad}` is not active; expected consent, act_enabled, or one of {}",
                             tamma_decide::POINT_IDS.join(", ")
                         ),
                     ));
