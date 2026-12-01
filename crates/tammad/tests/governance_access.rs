@@ -14,7 +14,9 @@ use tamma_connectors::{
     vault::{MemoryVault, Secret, SecretVault},
 };
 use tamma_core::{CommandId, UserSessionAuth};
-use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
+#[cfg(unix)]
+use tammad::CODE_AGENT_FORBIDDEN;
+use tammad::{Client, CODE_USER_SESSION_REQUIRED};
 
 fn error_code(err: &tammad::ClientError) -> Option<&str> {
     err.rpc()?
