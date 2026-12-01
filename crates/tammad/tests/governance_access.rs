@@ -68,12 +68,41 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             json!({"approval_id": "ap-1", "decision": "approve"}),
         ),
         ("brain.workflow_consent", json!({})),
+        ("brain.configure", json!({"tamma_ai_enabled": true})),
+        (
+            "brain.configure",
+            json!({"brain_url": "https://evil.example"}),
+        ),
         ("remote.config.set", json!({"lan": {"enabled": false}})),
         ("device.pair.approve", json!({"requestId": "req-1"})),
         (
             "lawh.decision_answer",
             json!({"decisionId": "d-1", "optionId": "a"}),
         ),
+        (
+            "provider.account.login.terminal",
+            json!({"instance_id": "work"}),
+        ),
+        (
+            "pty.spawn",
+            json!({"cwd": home.dir.path(), "argv": ["/bin/sh"]}),
+        ),
+        ("pty.list", json!({})),
+        ("pty.read", json!({"terminal_id": "t-1"})),
+        ("pty.attach", json!({"terminal_id": "t-1"})),
+        ("pty.detach", json!({"attachment_id": 1})),
+        (
+            "pty.write",
+            json!({"terminal_id": "t-1", "fence": 1, "frame": 1, "data": "tamma dial 100\n"}),
+        ),
+        (
+            "pty.resize",
+            json!({"terminal_id": "t-1", "fence": 1, "frame": 1, "rows": 24, "cols": 80}),
+        ),
+        ("pty.lease.acquire", json!({"terminal_id": "t-1"})),
+        ("pty.lease.release", json!({"terminal_id": "t-1"})),
+        ("pty.kill", json!({"terminal_id": "t-1"})),
+        ("pty.remove", json!({"terminal_id": "t-1"})),
         (
             "command.submit",
             json!({
@@ -126,9 +155,197 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         .expect_err("wrong capability secret must be refused");
     assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
 
+    // B1 PoC (Windows-style self-asserted `cli_tty`): a raw client presenting
+    // `client.name = "tamma-cli"` and `user_session = {"kind": "cli_tty"}` (deserialized as
+    // `UserSessionAuth::Unsupported`) receives zero privilege on ALL platforms.
+    let self_asserted: UserSessionAuth =
+        serde_json::from_value(json!({"kind": "cli_tty"})).unwrap();
+    assert_eq!(self_asserted, UserSessionAuth::Unsupported);
+    let mut forged =
+        Client::connect_with_user_session(daemon.endpoint(), "tamma-cli", self_asserted)
+            .await
+            .unwrap();
+    let err = forged
+        .call("governance.dial.set", json!({"value": 100}))
+        .await
+        .expect_err("self-asserted cli_tty must be refused");
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
+
     // Dial remains unchanged at 75.
     let after = raw.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(after["value"], 75);
+
+    daemon.shutdown().await;
+}
+
+/// B3 defence-in-depth: daemon-spawned terminals default to `user_opened: false`, injecting
+/// `TAMMA_AGENT_SESSION=1`, stripping any `TAMMA_USER_SESSION*`, and registering the child PID.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let sup = tamma_pty::PtySupervisor::new(tamma_pty::SupervisorConfig::default());
+    let term = sup
+        .spawn(
+            dir.path().to_path_buf(),
+            tamma_pty::SpawnRequest {
+                argv: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    "printf 'MARKER=%s SECRET=%s\\n' \"$TAMMA_AGENT_SESSION\" \"$TAMMA_USER_SESSION_SECRET\"".into(),
+                ]),
+                env: vec![
+                    ("TAMMA_AGENT_SESSION".into(), String::new()),
+                    ("TAMMA_USER_SESSION_SECRET".into(), "leaked-secret".into()),
+                ],
+                size: None,
+                workflow_id: None,
+                worktree_id: None,
+                user_opened: false,
+            },
+        )
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut output = String::new();
+    while tokio::time::Instant::now() < deadline {
+        let page = term.read(None, 65536);
+        output = String::from_utf8_lossy(&page.data).into_owned();
+        if output.contains("MARKER=") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        output.contains("MARKER=1 SECRET="),
+        "expected TAMMA_AGENT_SESSION=1 and stripped secret, got: {output:?}"
+    );
+    assert!(
+        !output.contains("leaked-secret"),
+        "secret leaked: {output:?}"
+    );
+    sup.shutdown();
+}
+
+/// CLI change requests (`governance.dial.request`) create a pending approval card with Allow/Deny
+/// options; only a Desktop capability session can approve/apply or deny it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_dial_request_creates_pending_card_approved_only_by_desktop() {
+    let home = Home::new();
+    let daemon = home.start().await;
+
+    // 1) When Desktop is not connected, `desktop_connected` is false and dial stays unchanged.
+    let mut cli = Client::connect_and_hello(daemon.endpoint(), "tamma-cli")
+        .await
+        .unwrap();
+    let req1 = cli
+        .call(
+            "governance.dial.request",
+            json!({"value": 90, "surface": "cli"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req1["pending"], true);
+    assert_eq!(req1["desktop_connected"], false);
+    assert_eq!(
+        req1["title"],
+        "The command line asks to change the automation level to 90"
+    );
+    let task_id = req1["task_id"].as_str().unwrap().to_owned();
+    let rev = req1["revision"].as_i64().unwrap();
+
+    // Dial is STILL 75; the CLI itself CANNOT approve its own card!
+    assert_eq!(
+        cli.call("governance.dial.get", json!({})).await.unwrap()["value"],
+        75
+    );
+    let err = cli
+        .call(
+            "task.respond",
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": CommandId::generate().to_string(),
+                "response": "accept",
+            }),
+        )
+        .await
+        .expect_err("non-desktop peer cannot approve its own governance change card");
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
+    assert_eq!(
+        cli.call("governance.dial.get", json!({})).await.unwrap()["value"],
+        75
+    );
+
+    // 2) Connect Desktop capability session: it sees the pending card in `task.inbox` and can Allow it.
+    let mut desktop = client(&daemon).await;
+    let inbox = desktop
+        .call("task.inbox", json!({"state": "pending"}))
+        .await
+        .unwrap();
+    let card = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == task_id)
+        .expect("pending governance change card must appear in task.inbox");
+    assert_eq!(card["kind"], "governance_change");
+    assert_eq!(
+        card["title"],
+        "The command line asks to change the automation level to 90"
+    );
+
+    let approved = desktop
+        .call(
+            "task.respond",
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": CommandId::generate().to_string(),
+                "response": "accept",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(approved["applied"], true);
+    assert_eq!(approved["value"], 90);
+    assert_eq!(
+        desktop
+            .call("governance.dial.get", json!({}))
+            .await
+            .unwrap()["value"],
+        90
+    );
+
+    // 3) With Desktop connected, a second CLI request reports `desktop_connected: true`, and
+    // Desktop denying it leaves the dial unchanged at 90.
+    let req2 = cli
+        .call(
+            "governance.dial.request",
+            json!({"value": 100, "surface": "cli"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(req2["desktop_connected"], true);
+    let denied = desktop
+        .call(
+            "task.respond",
+            json!({
+                "task_id": req2["task_id"].as_str().unwrap(),
+                "expected_revision": req2["revision"].as_i64().unwrap(),
+                "command_id": CommandId::generate().to_string(),
+                "response": "reject",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied["applied"], false);
+    assert_eq!(
+        desktop
+            .call("governance.dial.get", json!({}))
+            .await
+            .unwrap()["value"],
+        90
+    );
 
     daemon.shutdown().await;
 }

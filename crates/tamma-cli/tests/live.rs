@@ -92,51 +92,50 @@ async fn inbox_decisions_and_conflicts() {
     assert!(table.starts_with("ID"), "{table}");
     assert!(table.contains("Merge PR #12"));
 
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["inbox", "approve", "ap-1", "--json"],
-        &[],
-        "[y/N]",
-        "y\n",
+    // CLI cannot directly approve/reject inbox items (only Tamma Desktop holds authority).
+    let out = tamma_async(home.path(), &["inbox", "approve", "ap-1", "--json"]).await;
+    assert_eq!(code(&out), 9);
+    assert_eq!(
+        stdout_json(&out)["error"]["daemonCode"],
+        "GOVERNANCE.USER_SESSION_REQUIRED"
+    );
+
+    // Desktop capability session approves `ap-1`, and the CLI inbox/replay reflect it.
+    let mut desktop = client(&daemon).await;
+    let m = tamma_cli::model::load(&mut desktop).await.unwrap();
+    let item = m
+        .inbox(&tamma_cli::model::StateFilter::All)
+        .into_iter()
+        .find(|i| i.id == "ap-1")
+        .unwrap();
+    tamma_cli::model::decide(
+        &mut desktop,
+        &item,
+        tamma_cli::model::Decision::Approve,
+        None,
     )
-    .await;
-    assert_eq!(st, 0, "{raw}");
-    let v = pty_json(&raw);
-    assert_eq!(v["command"], "inbox.approve");
-    assert_eq!(v["state"], "approved");
-    assert!(v["receipt"].is_object());
+    .await
+    .unwrap();
 
     let out = tamma_async(home.path(), &["inbox", "--json"]).await;
     assert_eq!(stdout_json(&out)["count"], 0);
 
-    // Second decision on a resolved item: conflict, not a fake success.
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["inbox", "reject", "ap-1", "--json"],
-        &[],
-        "[y/N]",
-        "y\n",
+    // Second decision on a resolved item via Desktop conflicts instead of faking success.
+    let err = tamma_cli::model::decide(
+        &mut desktop,
+        &item,
+        tamma_cli::model::Decision::Reject,
+        None,
     )
-    .await;
-    assert_eq!(st, 7, "{raw}");
-    assert_eq!(pty_json(&raw)["error"]["category"], "conflict");
-
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["inbox", "approve", "ap-404"],
-        &[],
-        "[y/N]",
-        "y\n",
-    )
-    .await;
-    assert_eq!(st, 6, "{raw}");
+    .await
+    .unwrap_err();
+    assert_eq!(err.exit, tamma_cli::exit::Exit::Conflict);
 
     // The decision is in the event trail with its tags.
     let out = tamma_async(home.path(), &["replay", "wf-1", "--json"]).await;
     let v = stdout_json(&out);
     let last = v["events"].as_array().unwrap().last().unwrap().clone();
     assert_eq!(last["type"], "APPROVAL.RESPOND.COMPLETED");
-    assert_eq!(last["payload"]["decided_by"], "cli");
 
     daemon.shutdown().await;
 }
@@ -178,35 +177,64 @@ async fn dial_accounts_and_threads() {
     assert_eq!(stdout_json(&out)["autonomy"]["source"], "default");
     let st = tamma_async(home.path(), &["status", "--json"]).await;
     assert_eq!(stdout_json(&st)["autonomy"]["value"], 75);
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["dial", "92", "--json"],
-        &[],
-        "Change the automation level to 92? [y/N]",
-        "y\n",
-    )
-    .await;
+    // Keep a Desktop capability session connected so `tamma dial 92` creates a pending approval
+    // card that Desktop approves via `task.respond`.
+    let mut g = client(&daemon).await;
+    let (st, raw) = tamma_pty_async(home.path(), &["dial", "92", "--json"], &[], "", "").await;
     assert_eq!(st, 0, "{raw}");
     let v = pty_json(&raw);
-    assert_eq!(v["updated"], true);
-    assert_eq!(v["autonomy"]["value"], 92);
-    assert_eq!(v["autonomy"]["source"], "daemon");
-    // governance.dial.get agrees with CLI dial and status.
-    let mut g = client(&daemon).await;
+    assert_eq!(v["pending"], true);
+    assert_eq!(v["updated"], false);
+    assert_eq!(v["desktopConnected"], true);
+    assert_eq!(v["autonomy"]["value"], 75);
+    let task_id = v["taskId"].as_str().unwrap().to_owned();
+    let rev = v["revision"].as_i64().unwrap();
+    // Dial is still 75 until Desktop allows the card.
+    assert_eq!(
+        g.call("governance.dial.get", json!({})).await.unwrap()["value"],
+        75
+    );
+    g.call(
+        "task.respond",
+        json!({
+            "task_id": task_id,
+            "expected_revision": rev,
+            "command_id": tamma_core::CommandId::generate().to_string(),
+            "response": "accept",
+        }),
+    )
+    .await
+    .unwrap();
+    // governance.dial.get agrees with CLI dial and status after Desktop approval.
     let gov = g.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(gov["value"], 92);
     let st2 = tamma_async(home.path(), &["status", "--json"]).await;
     assert_eq!(stdout_json(&st2)["autonomy"]["value"], 92);
     let (st, raw) = tamma_pty_async(
         home.path(),
-        &["dial", "75", "--document-type", "prd", "--json"],
+        &["dial", "75", "--document-type", "plan", "--json"],
         &[],
-        "[y/N]",
-        "y\n",
+        "",
+        "",
     )
     .await;
     assert_eq!(st, 0, "{raw}");
-    assert_eq!(pty_json(&raw)["autonomy"]["documentType"], "prd");
+    let v = pty_json(&raw);
+    assert_eq!(v["pending"], true);
+    g.call(
+        "task.respond",
+        json!({
+            "task_id": v["taskId"].as_str().unwrap(),
+            "expected_revision": v["revision"].as_i64().unwrap(),
+            "command_id": tamma_core::CommandId::generate().to_string(),
+            "response": "accept",
+        }),
+    )
+    .await
+    .unwrap();
+    let plan = tamma_async(home.path(), &["dial", "--document-type", "plan", "--json"]).await;
+    assert_eq!(stdout_json(&plan)["autonomy"]["value"], 75);
+    assert_eq!(stdout_json(&plan)["autonomy"]["documentType"], "plan");
     // Per-document override does not change the global value…
     let out = tamma_async(home.path(), &["dial"]).await;
     let human = String::from_utf8_lossy(&out.stdout);
@@ -396,16 +424,40 @@ async fn subscription_streams_and_recovers() {
         other => panic!("{other:?}"),
     }
 
-    // Commands run on the worker without blocking the caller.
+    // Commands run on the worker without blocking the caller: `/dial 77` creates a pending
+    // governance change request that Desktop (`c`) approves via `task.respond`.
     cmd_tx.send(NetCommand::SetDial(77)).await.unwrap();
-    let (mut dial_seen, mut delta_seen) = (false, false);
-    while !(dial_seen && delta_seen) {
-        match next_event(&mut ev_rx, |e| {
-            matches!(e, NetEvent::Dial(_) | NetEvent::Events { .. })
-        })
+    match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Notice { .. })).await {
+        NetEvent::Notice { ok, text } => {
+            assert!(ok, "{text}");
+            assert!(text.contains("requested dial 77"), "{text}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let inbox = c
+        .call("task.inbox", json!({"state": "pending"}))
         .await
-        {
-            NetEvent::Dial(d) => dial_seen = d.value == 77,
+        .unwrap();
+    let card = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["kind"] == "governance_change")
+        .expect("pending governance_change card must exist");
+    c.call(
+        "task.respond",
+        json!({
+            "task_id": card["task_id"].as_str().unwrap(),
+            "expected_revision": card["revision"].as_i64().unwrap(),
+            "command_id": tamma_core::CommandId::generate().to_string(),
+            "response": "accept",
+        }),
+    )
+    .await
+    .unwrap();
+    let mut delta_seen = false;
+    while !delta_seen {
+        match next_event(&mut ev_rx, |e| matches!(e, NetEvent::Events { .. })).await {
             NetEvent::Events { events, .. } => {
                 delta_seen |= events
                     .iter()
@@ -595,16 +647,9 @@ async fn untrusted_payloads_are_redacted_and_escaped() {
         );
         assert!(!String::from_utf8_lossy(&out.stdout).contains("zz-secret-value-987"));
     }
-    let (st, raw) = tamma_pty_async(
-        home.path(),
-        &["inbox", "approve", "nope\u{1b}[2J"],
-        &[],
-        "[y/N]",
-        "y\n",
-    )
-    .await;
-    assert_eq!(st, 6, "{raw}");
-    assert!(!raw.contains('\u{1b}'));
+    let out = tamma_async(home.path(), &["inbox", "approve", "nope\u{1b}[2J"]).await;
+    assert_eq!(code(&out), 9);
+    assert!(!String::from_utf8_lossy(&out.stderr).contains('\u{1b}'));
 
     // #7: `tamma logs --json` keeps valid JSON (string "[REDACTED]", never bare [REDACTED])
     // even when events contain numeric `*_tokens` fields.

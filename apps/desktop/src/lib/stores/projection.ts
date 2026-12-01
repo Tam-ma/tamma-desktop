@@ -946,7 +946,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       if (!id || !projectId || !title) return;
       const existing = decision(state, id);
       const isTask = p["source"] === "task" || id.startsWith("task-");
-      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation"] as const);
+      const taskKind = oneOf(p["taskKind"], ["acceptance", "clarification", "action", "escalation", "governance_change"] as const);
       const rev = num(p, "revision");
       const subject = p["subject"] && typeof p["subject"] === "object" && !Array.isArray(p["subject"]) ? (p["subject"] as Payload) : null;
       const doc = p["document"] && typeof p["document"] === "object" && !Array.isArray(p["document"]) ? (p["document"] as Payload) : null;

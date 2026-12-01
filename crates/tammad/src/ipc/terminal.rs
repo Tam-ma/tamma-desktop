@@ -233,6 +233,7 @@ pub(crate) async fn dispatch(
     match method {
         "pty.spawn" => {
             let p: SpawnParams = params(raw)?;
+            let user_opened = peer.user_session == super::UserSessionKind::DesktopCapability;
             let state = state.clone();
             blocking(move || {
                 let cwd = resolve_cwd(&state, &p)?;
@@ -261,6 +262,7 @@ pub(crate) async fn dispatch(
                             size,
                             workflow_id,
                             worktree_id: p.worktree_id,
+                            user_opened,
                         },
                     )
                     .map_err(pty_error)?;

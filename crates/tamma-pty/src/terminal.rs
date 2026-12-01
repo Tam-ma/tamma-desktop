@@ -139,6 +139,9 @@ pub struct TerminalInfo {
 #[derive(Debug, Clone)]
 pub struct SpawnSpec {
     pub login: bool,
+    /// `true` only when opened by a verified Desktop capability session for an interactive user
+    /// terminal. Otherwise `TAMMA_AGENT_SESSION=1` and `agent_pids::register` are applied.
+    pub user_opened: bool,
     pub cwd: PathBuf,
     pub argv: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -216,12 +219,27 @@ impl Terminal {
         if spec.login {
             cmd.env_clear();
         }
+        // Never allow any terminal child to inherit or override user-session credentials.
+        cmd.env_remove("TAMMA_USER_SESSION_SECRET");
+        cmd.env_remove("TAMMA_USER_SESSION");
+        cmd.env_remove("TAMMA_CONSENT_EXECUTABLE");
         cmd.cwd(&spec.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TAMMA_TERMINAL_ID", &ctx.id);
         for (k, v) in &spec.env {
+            let ku = k.to_ascii_uppercase();
+            if matches!(
+                ku.as_str(),
+                "TAMMA_USER_SESSION_SECRET" | "TAMMA_USER_SESSION" | "TAMMA_CONSENT_EXECUTABLE"
+            ) || (!spec.user_opened && ku == tamma_core::AGENT_SESSION_ENV)
+            {
+                continue;
+            }
             cmd.env(k, v);
+        }
+        if !spec.user_opened {
+            cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
         }
         // portable-pty enables PSEUDOCONSOLE_INHERIT_CURSOR. The text login view
         // starts at row 1, column 1. Queue the initial report before CreateProcess.
@@ -244,6 +262,11 @@ impl Terminal {
         // The child holds the slave; keeping ours open would prevent EOF after exit.
         drop(pair.slave);
         let pid = child.process_id();
+        let agent_pid_guard = if !spec.user_opened {
+            pid.map(tamma_core::agent_pids::register)
+        } else {
+            None
+        };
         let master = pair.master;
 
         let fail = |child: &mut Box<dyn portable_pty::Child + Send + Sync>, msg: String| {
@@ -303,7 +326,10 @@ impl Terminal {
         let t = terminal.clone();
         let waiter = std::thread::Builder::new()
             .name(format!("pty-wait-{}", short(&ctx.id)))
-            .spawn(move || t.wait_loop(child));
+            .spawn(move || {
+                let _pid_guard = agent_pid_guard;
+                t.wait_loop(child);
+            });
         if let Err(e) = waiter {
             // The child moved into the failed closure and was dropped; terminate by pid.
             if let Some(pid) = pid {

@@ -190,11 +190,6 @@ pub async fn connect(root: &StateRoot, bootstrap: bool) -> Result<Session, CliEr
     connect_with_auth(root, bootstrap, None).await
 }
 
-/// Attaches as an interactive CLI user session (`UserSessionAuth::CliTty`), bootstrapping if needed.
-pub async fn connect_user_session(root: &StateRoot, bootstrap: bool) -> Result<Session, CliError> {
-    connect_with_auth(root, bootstrap, Some(tamma_core::UserSessionAuth::CliTty)).await
-}
-
 async fn connect_with_auth(
     root: &StateRoot,
     bootstrap: bool,

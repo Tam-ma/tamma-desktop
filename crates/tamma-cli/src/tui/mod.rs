@@ -88,21 +88,13 @@ pub async fn run_attached(
         ));
     }
     // Attach (and bootstrap) before taking over the screen so failures print normally.
-    let user_session = !crate::governance::is_agent_session();
-    let session = if user_session {
-        session::connect_user_session(&root, bootstrap).await?
-    } else {
-        session::connect(&root, bootstrap).await?
-    };
+    let session = session::connect(&root, bootstrap).await?;
     let (cmd_tx, cmd_rx) = mpsc::channel(32);
     let (ev_tx, mut ev_rx) = mpsc::channel(512);
     let worker = tokio::spawn(net::run(
         root,
         Some(session),
-        NetConfig {
-            user_session,
-            ..NetConfig::default()
-        },
+        NetConfig::default(),
         cmd_rx,
         ev_tx,
     ));
@@ -175,7 +167,6 @@ pub async fn run_service(root: StateRoot, bootstrap: bool) -> Result<(), CliErro
         Some(session),
         NetConfig {
             start_at_head: true,
-            user_session: false,
         },
         cmd_rx,
         ev_tx,

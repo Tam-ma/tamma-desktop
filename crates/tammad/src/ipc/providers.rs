@@ -243,6 +243,7 @@ fn call(
                         size: Some(size),
                         workflow_id: None,
                         worktree_id: None,
+                        user_opened: false,
                     },
                 )
                 .map_err(super::terminal::pty_error)?;

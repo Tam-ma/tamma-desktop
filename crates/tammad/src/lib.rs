@@ -7,6 +7,8 @@
 //! * [`client`] — async protocol client.
 //! * [`logging`] — redacted, budgeted structured JSON logs.
 
+#![deny(unsafe_code)]
+
 mod brain_exec;
 pub mod client;
 pub mod daemon;

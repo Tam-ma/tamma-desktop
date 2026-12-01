@@ -11,7 +11,7 @@ use tamma_store::projection::ProjectionRow;
 
 use crate::cli::{AccountsArgs, DesktopArgs, DialArgs, InboxAction, InboxArgs, ReplayArgs};
 use crate::exit::{CliError, Exit, JSON_SCHEMA_VERSION};
-use crate::model::{self, Decision, StateFilter};
+use crate::model::{self, StateFilter};
 use crate::session::{self, Session};
 use crate::{desktop, format};
 
@@ -52,10 +52,6 @@ pub struct Ctx {
 impl Ctx {
     pub async fn session(&self) -> Result<Session, CliError> {
         session::connect(&self.root, self.bootstrap).await
-    }
-
-    pub async fn user_session(&self) -> Result<Session, CliError> {
-        session::connect_user_session(&self.root, self.bootstrap).await
     }
 }
 
@@ -300,19 +296,13 @@ pub async fn daemon_stop(ctx: &Ctx) -> Result<Outcome, CliError> {
 
 pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
     if let Some(action) = &args.action {
-        let (id, decision, feedback, prompt) = match action {
-            InboxAction::Approve { id } => (
-                id,
-                Decision::Approve,
-                None,
-                format!("Approve decision `{}`?", format::clean(id)),
-            ),
-            InboxAction::Reject { id, feedback } => (
-                id,
-                Decision::Reject,
-                feedback.as_deref(),
-                format!("Reject decision `{}`?", format::clean(id)),
-            ),
+        match action {
+            InboxAction::Approve { .. } => {
+                crate::governance::require_desktop_app("approve inbox decisions")?;
+            }
+            InboxAction::Reject { .. } => {
+                crate::governance::require_desktop_app("reject inbox decisions")?;
+            }
             InboxAction::Respond {
                 id,
                 option,
@@ -322,31 +312,7 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
                 return crate::ops::inbox_respond(ctx, id, *option, feedback.as_deref(), *revision)
                     .await;
             }
-        };
-        crate::governance::confirm_governance_change(&prompt)?;
-        let mut s = ctx.user_session().await?;
-        let m = model::load(&mut s.client).await?;
-        let item = m
-            .inbox(&StateFilter::All)
-            .into_iter()
-            .find(|i| &i.id == id)
-            .ok_or_else(|| CliError::new(Exit::NotFound, format!("unknown decision `{id}`")))?;
-        let result = model::decide(&mut s.client, &item, decision, feedback).await?;
-        let command = match decision {
-            Decision::Approve => "inbox.approve",
-            Decision::Reject => "inbox.reject",
-        };
-        return Ok(Outcome::ok(
-            command,
-            json!({
-                "id": item.id,
-                "state": decision.status(),
-                "workflowId": item.workflow_id,
-                "receipt": result["receipt"],
-                "replayed": result["replayed"],
-            }),
-            format!("{} {}", decision.status(), item.id),
-        ));
+        }
     }
     let mut s = ctx.session().await?;
     let m = model::load(&mut s.client).await?;
@@ -419,21 +385,38 @@ pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
     let dt = args.document_type.as_deref();
     let scope = dt.map_or_else(|| "global".to_owned(), |d| format!("document `{d}`"));
     if let Some(value) = args.value {
-        let prompt = match dt {
-            Some(d) => format!(
-                "Change the automation level to {value} for `{}`?",
-                format::clean(d)
-            ),
-            None => format!("Change the automation level to {value}?"),
-        };
-        crate::governance::confirm_governance_change(&prompt)?;
-        let mut s = ctx.user_session().await?;
-        let result = model::set_dial(&mut s.client, value, dt).await?;
+        crate::governance::ensure_interactive_request()?;
+        let mut s = ctx.session().await?;
+        let req = model::request_dial_change(&mut s.client, value, dt).await?;
         let dial = model::read_dial(&mut s.client, dt).await?;
+        let task_id = req["task_id"].as_str().unwrap_or("pending");
+        let desktop_connected = req["desktop_connected"].as_bool().unwrap_or(false);
+        let human = if desktop_connected {
+            format!(
+                "Requested automation level change to {value} ({scope}) — confirm Allow or Deny in Tamma Desktop (request {task_id})."
+            )
+        } else {
+            format!(
+                "Tamma Desktop is not running — this change must be confirmed in Tamma Desktop. Open the app to Allow or Deny request {task_id}."
+            )
+        };
         return Ok(Outcome::ok(
             "dial",
-            json!({"autonomy": dial, "updated": true, "receipt": result["receipt"]}),
-            format!("dial set to {} ({scope})", dial.value),
+            json!({
+                "pending": true,
+                "updated": false,
+                "taskId": task_id,
+                "revision": req["revision"],
+                "title": req["title"],
+                "desktopConnected": desktop_connected,
+                "autonomy": dial,
+                "requested": {
+                    "value": value,
+                    "documentType": dt,
+                },
+                "message": human,
+            }),
+            human,
         ));
     }
     let mut s = ctx.session().await?;

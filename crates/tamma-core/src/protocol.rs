@@ -82,14 +82,17 @@ fn default_encodings() -> Vec<String> {
 
 /// Optional user-session authentication presented during `daemon.hello`.
 ///
-/// `Debug` redacts any capability secret so it can never reach logs or diagnostics.
+/// Only the Desktop app's per-launch capability secret confers governance/terminal authority.
+/// Any other/legacy `kind` deserializes as [`UserSessionAuth::Unsupported`] and receives zero
+/// privilege. `Debug` redacts any capability secret so it can never reach logs or diagnostics.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum UserSessionAuth {
     /// Desktop app per-launch capability secret (never placed in any child-process environment).
     Capability { secret: String },
-    /// Interactive CLI after explicit confirmation on a real controlling TTY.
-    CliTty,
+    /// Any unsupported or removed authentication kind (including legacy self-asserted `cli_tty`).
+    #[serde(other)]
+    Unsupported,
 }
 
 impl std::fmt::Debug for UserSessionAuth {
@@ -98,7 +101,7 @@ impl std::fmt::Debug for UserSessionAuth {
             UserSessionAuth::Capability { .. } => {
                 f.write_str("UserSessionAuth::Capability { secret: <redacted> }")
             }
-            UserSessionAuth::CliTty => f.write_str("UserSessionAuth::CliTty"),
+            UserSessionAuth::Unsupported => f.write_str("UserSessionAuth::Unsupported"),
         }
     }
 }

@@ -1,21 +1,28 @@
-//! User-session and peer-PID enforcement for governance, policy, approval and consent RPCs.
+//! Desktop capability user-session and peer-PID enforcement for governance, policy, approval,
+//! terminal, and trust-configuration RPCs.
 //!
 //! Governance mutations (autonomy dial, policy overrides, approval decisions, config/consent
-//! writes, Fast-decisions credentials, and `confirmed: true` human-gate overrides) are accepted
-//! ONLY from a verified **USER session**:
+//! writes, Fast-decisions credentials, `brain.configure`, `confirmed: true` human-gate overrides,
+//! all `pty.*` terminal control methods, and `provider.account.login.terminal`) are accepted
+//! **ONLY** from a verified **Desktop capability session** holding the per-launch 256-bit secret
+//! that Tamma Desktop delivered at daemon startup via `--user-session-stdin` (never written to
+//! disk and never placed in any child-process environment).
 //!
-//! 1. **Desktop capability session**: presents the per-launch 256-bit capability secret that
-//!    Desktop delivered at daemon startup (via `--user-session-stdin`) or obtained in-process.
-//!    The secret is never written to disk and never placed in any child-process environment.
-//! 2. **Interactive CLI TTY session**: `tamma` CLI after explicit interactive confirmation on a
-//!    real controlling terminal (`/dev/tty` on Unix, `CONIN$` on Windows). On Unix the daemon
-//!    independently verifies from kernel credentials that the peer PID has a controlling TTY,
-//!    runs the `tamma` executable, is not traced/injected, and is not descended from any
-//!    provider/agent process launched by the daemon.
+//! There is **no `CliTty` authority** on any platform. Instead, CLI governance requests (such as
+//! `tamma dial <n>`) call `governance.dial.request` to open a pending approval card in Tamma
+//! Desktop (`Allow` / `Deny`) that only the Desktop capability session can approve via
+//! `task.respond`.
 //!
-//! As defence in depth, every governance mutation ALSO checks the caller's peer PID
-//! (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID`/`LOCAL_PEERPID` on macOS) and refuses any caller
-//! equal to or descended from a provider/agent process launched by `tammad`.
+//! As defence in depth, every gated call (including `governance.dial.request`) ALSO checks the
+//! caller's peer PID (`SO_PEERCRED` on Linux, `LOCAL_PEEREPID`/`LOCAL_PEERPID` on macOS,
+//! `GetNamedPipeClientProcessId` on Windows) and refuses any caller equal to or descended from a
+//! provider/agent process launched by `tammad` with [`CODE_AGENT_FORBIDDEN`].
+//!
+//! Note on paired mobile devices (Saqr): remote phone approvals arrive over the device-key-
+//! authenticated Noise transport in `ipc::saqr`, not local IPC, so they do not pass through
+//! `enforce_if_required` here; `tamma-workflows` independently restricts `governance_change`
+//! cards to local Desktop principals (`local-uid:*`), so remote devices cannot approve CLI
+//! automation-level requests either.
 
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -27,21 +34,22 @@ use super::router::ServerState;
 use super::rpc::RpcError;
 use super::transport::Peer;
 
-/// Plain error code returned when a caller without a user session invokes a governance mutation.
+/// Plain error code returned when a caller without a Desktop capability session invokes a gated RPC.
 pub const CODE_USER_SESSION_REQUIRED: &str = "GOVERNANCE.USER_SESSION_REQUIRED";
-/// Plain error code returned when a provider/agent process (or any descendant) invokes a governance mutation.
+/// Plain error code returned when a provider/agent process (or any descendant) invokes a gated RPC.
 pub const CODE_AGENT_FORBIDDEN: &str = "GOVERNANCE.AGENT_FORBIDDEN";
 
 /// Verified user-session state attached to one IPC connection.
+///
+/// Only [`UserSessionKind::DesktopCapability`] grants authority for governance, approval,
+/// terminal, or trust-configuration mutations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UserSessionKind {
-    /// Ordinary local IPC peer (cannot mutate governance/policy/approvals).
+    /// Ordinary local IPC peer (read-only governance/status and pending change requests only).
     #[default]
     None,
-    /// Desktop app verified via the daemon's per-launch capability secret.
+    /// Tamma Desktop verified via the daemon's per-launch 256-bit capability secret.
     DesktopCapability,
-    /// Interactive `tamma` CLI verified with a real controlling TTY and non-agent ancestry.
-    CliTty,
 }
 
 /// Per-launch capability secret held in memory by `tammad` and Desktop.
@@ -101,7 +109,6 @@ impl UserSessionSecret {
 pub(crate) async fn authenticate_hello(
     state: &ServerState,
     peer: &Peer,
-    client_name: &str,
     auth: Option<&UserSessionAuth>,
 ) -> UserSessionKind {
     let Some(auth) = auth else {
@@ -127,19 +134,13 @@ pub(crate) async fn authenticate_hello(
                 UserSessionKind::None
             }
         }
-        UserSessionAuth::CliTty => {
-            if verify_cli_tty_peer(peer, client_name).await {
-                UserSessionKind::CliTty
-            } else {
-                UserSessionKind::None
-            }
-        }
+        UserSessionAuth::Unsupported => UserSessionKind::None,
     }
 }
 
 /// Returns `Some(human_action_description)` when `(method, params)` mutates governance,
-/// policy, overrides, approval decisions, or Fast-decisions / workflow consent and therefore
-/// requires a verified USER session.
+/// policy, overrides, approval decisions, trust configuration, terminals, or login PTYs and
+/// therefore requires a verified Desktop capability session.
 pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'static str> {
     match method {
         "governance.dial.set" => Some("change the automation level or policy overrides"),
@@ -153,11 +154,14 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         }
         "decision.key.set" | "decision.key.clear" => Some("change Fast-decisions credentials"),
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
+        "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.approve" => Some("approve remote device pairing"),
         "lawh.decision_answer" | "reading_room.decision_answer" => {
             Some("answer approval decisions")
         }
+        "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
+        m if m.starts_with("pty.") => Some("control daemon terminals"),
         "command.submit" if submit_contains_governance_event(raw) => {
             Some("submit governance or approval events")
         }
@@ -187,52 +191,47 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
     })
 }
 
-/// Enforces both Layer 3 (peer PID ancestry check) and Layer 1 (verified USER session)
-/// for any governance/policy/approval-changing IPC call.
+/// Enforces both Layer 3 (peer PID ancestry check) and Layer 1 (Desktop capability session)
+/// for any governance, approval, terminal, or trust-configuration RPC.
+///
+/// `governance.dial.request` is allowed for non-agent local peers so the CLI can file a pending
+/// approval card for Tamma Desktop, but still refuses any agent descendant with
+/// [`CODE_AGENT_FORBIDDEN`].
 pub(crate) async fn enforce_if_required(
     state: &ServerState,
     peer: &Peer,
     method: &str,
     raw: Option<&Value>,
 ) -> Result<(), RpcError> {
-    let Some(action) = required_action(method, raw) else {
+    let action = required_action(method, raw);
+    let is_request_only = method == "governance.dial.request";
+    if action.is_none() && !is_request_only {
         return Ok(());
-    };
+    }
     if let Some(pid) = peer.pid {
         let extra = state.extra_agent_pids_snapshot();
         let is_agent = tokio::task::spawn_blocking(move || is_agent_descendant(pid, &extra))
             .await
             .unwrap_or(true);
         if is_agent {
+            let desc = action.unwrap_or("request automation level changes");
             tracing::warn!(
                 peer_pid = pid,
                 method,
-                "refusing governance mutation from a provider/agent descendant process"
+                "refusing governance or terminal RPC from a provider/agent descendant process"
             );
             return Err(RpcError::new(
                 ErrorCode::InvalidRequest,
-                format!("agent sessions cannot {action}"),
+                format!("agent sessions cannot {desc}"),
             )
             .with_data(json!({"code": CODE_AGENT_FORBIDDEN})));
         }
     }
+    let Some(action) = action else {
+        return Ok(());
+    };
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
-        UserSessionKind::CliTty => {
-            #[cfg(unix)]
-            {
-                let Some(pid) = peer.pid else {
-                    return Err(user_session_required(action));
-                };
-                let ok = tokio::task::spawn_blocking(move || peer_has_controlling_tty(pid))
-                    .await
-                    .unwrap_or(false);
-                if !ok {
-                    return Err(user_session_required(action));
-                }
-            }
-            Ok(())
-        }
         UserSessionKind::None => Err(user_session_required(action)),
     }
 }
@@ -240,67 +239,9 @@ pub(crate) async fn enforce_if_required(
 fn user_session_required(action: &str) -> RpcError {
     RpcError::new(
         ErrorCode::InvalidRequest,
-        format!(
-            "only you can {action} (requires Tamma Desktop or an interactive `tamma` CLI confirmation)"
-        ),
+        format!("only Tamma Desktop can {action}"),
     )
     .with_data(json!({"code": CODE_USER_SESSION_REQUIRED}))
-}
-
-/// Verifies that a `CliTty` peer is genuinely the `tamma` CLI running on a real controlling
-/// terminal and not an untrusted script or agent.
-async fn verify_cli_tty_peer(peer: &Peer, client_name: &str) -> bool {
-    if client_name != "tamma-cli" {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        let Some(pid) = peer.pid else {
-            return false;
-        };
-        tokio::task::spawn_blocking(move || {
-            if super::native::peer_tampered(pid) {
-                return false;
-            }
-            if !peer_has_controlling_tty(pid) {
-                return false;
-            }
-            if peer_has_agent_env(pid) {
-                return false;
-            }
-            let Some(exe) = super::native::peer_executable(pid) else {
-                return false;
-            };
-            is_tamma_cli_executable(&exe)
-        })
-        .await
-        .unwrap_or(false)
-    }
-    #[cfg(windows)]
-    {
-        // Under workspace `unsafe_code = "forbid"`, NamedPipeServer cannot call
-        // GetNamedPipeClientProcessId directly; Windows relies on the CLI's CONIN$ TTY
-        // confirmation, TAMMA_AGENT_SESSION marker refusal, and the approval classifier.
-        let _ = peer;
-        true
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        let _ = peer;
-        false
-    }
-}
-
-#[cfg(unix)]
-fn is_tamma_cli_executable(path: &std::path::Path) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let lower = name.to_ascii_lowercase();
-    lower == "tamma"
-        || (lower.starts_with("tamma-")
-            && lower != "tamma-desktop"
-            && !lower.starts_with("tamma-desktop-"))
 }
 
 /// Returns `true` when `pid` is a tracked provider/agent process or descends from one.
@@ -319,11 +260,13 @@ pub(crate) fn is_agent_descendant(pid: u32, extra_agent_pids: &HashSet<u32>) -> 
 #[cfg(target_os = "linux")]
 fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
     let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
     for _ in 0..64 {
         let Some(ppid) = linux_ppid(cur) else {
             return false;
         };
-        if ppid <= 1 || ppid == cur {
+        if ppid <= 1 || ppid == cur || !visited.insert(ppid) {
             return false;
         }
         if tracked.contains(&ppid) {
@@ -335,16 +278,11 @@ fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn linux_stat_fields(pid: u32) -> Option<Vec<String>> {
+fn linux_ppid(pid: u32) -> Option<u32> {
     let raw = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let after_comm = raw.rsplit_once(')')?.1;
-    Some(after_comm.split_whitespace().map(str::to_owned).collect())
-}
-
-#[cfg(target_os = "linux")]
-fn linux_ppid(pid: u32) -> Option<u32> {
     // Fields after `(comm)`: 0=state, 1=ppid, 2=pgrp, 3=session, 4=tty_nr
-    linux_stat_fields(pid)?.get(1)?.parse().ok()
+    after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -373,11 +311,13 @@ fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
         }
     }
     let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
     for _ in 0..64 {
         let Some(&ppid) = parents.get(&cur) else {
             return false;
         };
-        if ppid <= 1 || ppid == cur {
+        if ppid <= 1 || ppid == cur || !visited.insert(ppid) {
             return false;
         }
         if tracked.contains(&ppid) {
@@ -388,51 +328,32 @@ fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
     false
 }
 
-#[cfg(not(unix))]
-fn ancestry_intersects(_pid: u32, _tracked: &HashSet<u32>) -> bool {
+#[cfg(windows)]
+fn ancestry_intersects(pid: u32, tracked: &HashSet<u32>) -> bool {
+    let Some(parents) = super::win_peer::process_parents() else {
+        // Fail closed when a provider process is active and the process table cannot be read.
+        return true;
+    };
+    let mut cur = pid;
+    let mut visited = HashSet::new();
+    visited.insert(cur);
+    for _ in 0..64 {
+        let Some(&ppid) = parents.get(&cur) else {
+            return false;
+        };
+        if ppid == 0 || ppid == cur || !visited.insert(ppid) {
+            return false;
+        }
+        if tracked.contains(&ppid) {
+            return true;
+        }
+        cur = ppid;
+    }
     false
 }
 
-#[cfg(target_os = "linux")]
-fn peer_has_controlling_tty(pid: u32) -> bool {
-    // Field 4 after `(comm)` is tty_nr; 0 means no controlling terminal.
-    linux_stat_fields(pid)
-        .and_then(|f| f.get(4)?.parse::<i64>().ok())
-        .is_some_and(|tty_nr| tty_nr != 0)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn peer_has_controlling_tty(pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("ps")
-        .args(["-o", "tty=", "-p", &pid.to_string()])
-        .env_clear()
-        .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .env("LC_ALL", "C")
-        .output()
-    else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
-    }
-    let tty = String::from_utf8_lossy(&out.stdout);
-    let tty = tty.trim();
-    !tty.is_empty() && tty != "??" && tty != "?"
-}
-
-#[cfg(target_os = "linux")]
-fn peer_has_agent_env(pid: u32) -> bool {
-    let prefix = format!("{}=", tamma_core::AGENT_SESSION_ENV);
-    std::fs::read(format!("/proc/{pid}/environ"))
-        .map(|env| {
-            env.split(|b| *b == 0)
-                .any(|kv| kv.starts_with(prefix.as_bytes()))
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(all(unix, not(target_os = "linux")))]
-fn peer_has_agent_env(_pid: u32) -> bool {
+#[cfg(not(any(unix, windows)))]
+fn ancestry_intersects(_pid: u32, _tracked: &HashSet<u32>) -> bool {
     false
 }
 
@@ -449,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn required_action_covers_all_governance_mutations() {
+    fn required_action_covers_all_governance_and_terminal_mutations() {
         for method in [
             "governance.dial.set",
             "task.respond",
@@ -461,14 +382,27 @@ mod tests {
             "decision.key.set",
             "decision.key.clear",
             "brain.workflow_consent",
+            "brain.configure",
             "remote.config.set",
             "device.pair.approve",
             "lawh.decision_answer",
             "reading_room.decision_answer",
+            "provider.account.login.terminal",
+            "pty.spawn",
+            "pty.write",
+            "pty.resize",
+            "pty.kill",
+            "pty.attach",
+            "pty.detach",
+            "pty.lease.acquire",
+            "pty.lease.release",
+            "pty.remove",
+            "pty.list",
+            "pty.read",
         ] {
             assert!(
                 required_action(method, None).is_some(),
-                "{method} must require a user session"
+                "{method} must require a Desktop capability session"
             );
         }
         assert!(required_action(
@@ -496,8 +430,9 @@ mod tests {
         assert!(required_action("thread.delegate", Some(&json!({"confirmed": true}))).is_some());
         assert!(required_action("thread.delegate", Some(&json!({}))).is_none());
 
-        for readonly in [
+        for allowed in [
             "governance.dial.get",
+            "governance.dial.request",
             "governance.policy.check",
             "daemon.status",
             "task.inbox",
@@ -505,8 +440,8 @@ mod tests {
             "decision.key.check",
         ] {
             assert!(
-                required_action(readonly, None).is_none(),
-                "{readonly} must remain readable without a user session"
+                required_action(allowed, None).is_none(),
+                "{allowed} must remain callable without a Desktop capability session"
             );
         }
     }

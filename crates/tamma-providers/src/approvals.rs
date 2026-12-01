@@ -496,7 +496,8 @@ fn argv_is_governance(words: &[String]) -> bool {
     };
     let next = words.get(sub + 1).map(|s| s.to_ascii_lowercase());
     match cmd.as_str() {
-        "dial" | "decide" | "policy" | "approve" => true,
+        "dial" | "decide" | "policy" | "approve" | "consent" | "remote" | "keys" | "brain" => true,
+        "ai" => matches!(next.as_deref(), Some("enable" | "disable" | "configure")),
         "config" => matches!(next.as_deref(), Some("set" | "reset")),
         "inbox" => matches!(next.as_deref(), Some("approve" | "reject" | "respond")),
         "devices" => matches!(next.as_deref(), Some("approve")),
@@ -594,7 +595,16 @@ pub fn is_governance_command(command: &str) -> bool {
             let has_gov_verb = lower_tokens.iter().any(|t| {
                 matches!(
                     t.as_str(),
-                    "dial" | "decide" | "policy" | "approve" | "respond" | "reject"
+                    "dial"
+                        | "decide"
+                        | "policy"
+                        | "approve"
+                        | "respond"
+                        | "reject"
+                        | "consent"
+                        | "remote"
+                        | "keys"
+                        | "brain"
                 )
             }) || lower_tokens
                 .windows(2)
@@ -603,6 +613,71 @@ pub fn is_governance_command(command: &str) -> bool {
                 return true;
             }
         }
+    }
+
+    // Whole-command defence-in-depth scan covering PowerShell, subshells `(...)`, here-strings
+    // `<<<`, process substitution `<(...)`, shell functions, variable indirection, and script
+    // interpreters (`python3 -c`, `node -e`, `perl -e`, `ruby -e`, `Invoke-Expression`, etc.).
+    let lower_all = command.to_ascii_lowercase();
+    if lower_all.contains("daemon.sock") || lower_all.contains("\\pipe\\tamma") {
+        return true;
+    }
+    let words: Vec<&str> = lower_all
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|w| !w.is_empty())
+        .collect();
+    // Obfuscated PowerShell (`-EncodedCommand` / `-enc`) is always-ask.
+    let has_pwsh = words
+        .iter()
+        .any(|w| matches!(*w, "powershell" | "pwsh" | "powershell-exe" | "pwsh-exe"));
+    if has_pwsh
+        && words
+            .iter()
+            .any(|w| matches!(*w, "-encodedcommand" | "-enc" | "-ec" | "encodedcommand"))
+    {
+        return true;
+    }
+    let has_tamma_word = words
+        .iter()
+        .any(|w| *w == "tamma" || *w == "tammad" || *w == "tamma-cli");
+    let has_interpreter = words.iter().any(|w| {
+        matches!(
+            *w,
+            "python"
+                | "python3"
+                | "py"
+                | "node"
+                | "perl"
+                | "ruby"
+                | "php"
+                | "pwsh"
+                | "powershell"
+                | "cmd"
+                | "start-process"
+                | "invoke-expression"
+                | "iex"
+                | "eval"
+        )
+    });
+    let has_gov_keyword = words.iter().any(|w| {
+        matches!(
+            *w,
+            "dial"
+                | "decide"
+                | "policy"
+                | "approve"
+                | "respond"
+                | "reject"
+                | "consent"
+                | "autonomy"
+                | "config"
+                | "remote"
+                | "keys"
+                | "brain"
+        )
+    });
+    if (has_tamma_word || has_interpreter) && has_gov_keyword {
+        return true;
     }
     false
 }
@@ -1435,9 +1510,31 @@ mod tests {
             "sh -c 'tamma dial 100'",
             "bash -lc \"/usr/local/bin/tamma config set decisions.consent true\"",
             "alias td=tamma; td dial 100",
+            "(alias td=tamma; td dial 100)",
+            "td(){ tamma \"$@\"; }; td dial 100",
             "ls && tamma dial 100",
             "T=tamma; $T dial 100",
+            "T=tamma; \"$T dial 100\"",
+            "T='tamma dial 100'; eval \"$T\"",
+            "sh <<< 'tamma dial 100'",
+            "bash <(echo 'tamma dial 100')",
+            "cp $(which tamma) ./t && ./t dial 100",
+            "Start-Process tamma -ArgumentList 'dial','100'",
+            "Invoke-Expression \"tamma dial 100\"",
+            "iex \"tamma dial 100\"",
+            "powershell -EncodedCommand ZABpAGEAbAA=",
+            "$env:T='tamma'; & $env:T dial 100",
+            "python3 -c \"subprocess.run(['tamma','dial','100'])\"",
+            "node -e \"execSync('tamma dial 100')\"",
+            "perl -e 'system(\"tamma dial 100\")'",
+            "ruby -e 'system(\"tamma dial 100\")'",
+            "tamma consent grant",
+            "tamma brain consent",
+            "tamma remote enable",
+            "tamma keys set foo bar",
+            "tamma ai enable",
             "tammad stop",
+            "python3 -c \"import socket; s=socket.socket(socket.AF_UNIX); s.connect('/tmp/daemon.sock')\"",
         ];
 
         for cmd in cases {
@@ -1469,7 +1566,13 @@ mod tests {
         }
 
         // Ordinary read-only commands still classify as non-governance and work normally.
-        for safe in ["ls -la", "git status", "cargo test", "tamma status"] {
+        for safe in [
+            "ls -la",
+            "git status",
+            "cargo test",
+            "ls /work/tamma-desktop",
+            "tamma status",
+        ] {
             assert!(
                 !is_governance_command(safe),
                 "unexpected governance: {safe}"

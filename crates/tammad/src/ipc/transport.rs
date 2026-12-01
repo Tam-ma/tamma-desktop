@@ -166,13 +166,13 @@ mod imp {
                 .reject_remote_clients(true)
                 .create(&self.name)?;
             let connected = std::mem::replace(&mut self.next, fresh);
+            let pid = crate::ipc::win_peer::client_pid(&connected);
             let user = std::env::var("USERNAME").unwrap_or_else(|_| "windows".into());
             Ok((
                 Box::new(connected),
                 Peer {
                     principal: PrincipalId::local_user(user),
-                    // Named-pipe client PIDs need an unsafe Win32 call; consent stays unavailable.
-                    pid: None,
+                    pid,
                     consent_surface: false,
                     user_session: crate::ipc::UserSessionKind::None,
                 },

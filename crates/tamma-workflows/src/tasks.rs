@@ -321,6 +321,12 @@ pub(crate) struct NewTask {
 }
 
 fn options_for(kind: &str, escalated: bool) -> Value {
+    if kind == "governance_change" {
+        return json!([
+            {"id": "accept", "label": "Allow", "votes": 0, "recommended": false},
+            {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
+        ]);
+    }
     let all = [
         ("accept", "Accept"),
         ("request_revision", "Request revision"),
@@ -345,6 +351,7 @@ fn static_task_kind(kind: &str) -> &'static str {
         "acceptance" => "acceptance",
         "clarification" => "clarification",
         "action" => "action",
+        "governance_change" => "governance_change",
         _ => "escalation",
     }
 }
@@ -581,6 +588,12 @@ impl Workflows {
                 return Err(conflict("moved to a newer revision"));
             }
             match p.response {
+                TaskResponse::RequestRevision if task.kind == "governance_change" => {
+                    return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));
+                }
+                TaskResponse::Escalate if task.kind == "governance_change" => {
+                    return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));
+                }
                 TaskResponse::RequestRevision if p.feedback.as_deref().is_none_or(|f| f.trim().is_empty()) => {
                     return Err(WorkflowError::invalid("request_revision requires nonempty feedback"));
                 }
@@ -594,6 +607,13 @@ impl Workflows {
                     return Err(WorkflowError::invalid("this task is already escalated and waiting for your decision"));
                 }
                 _ => {}
+            }
+            if task.kind == "governance_change" && !principal.starts_with("local-uid:") {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "GOVERNANCE.USER_SESSION_REQUIRED",
+                    "only Tamma Desktop can approve or deny governance change requests",
+                ));
             }
             if p.response == TaskResponse::Escalate {
                 let decision = json!({
@@ -728,6 +748,42 @@ impl Workflows {
             if changed != 1 || !crate::tasks::consume_bookmark(tx, &task.bookmark_id, principal, &decision, &now)? {
                 // Rolls back the whole transaction: the competing response already won.
                 return Err(conflict("was already decided"));
+            }
+            if task.kind == "governance_change" {
+                let mut applied = None;
+                if p.response == TaskResponse::Accept {
+                    let req: crate::policy::DialRequestParams =
+                        serde_json::from_value(task.subject["requested"].clone()).map_err(|e| {
+                            WorkflowError::internal(format!("malformed governance_change subject: {e}"))
+                        })?;
+                    applied = Some(crate::policy::apply_requested_dial_tx(tx, &req, principal, &now)?);
+                }
+                ev("TASK.GATE.RESOLVED", json!({
+                    "task_id": task.task_id,
+                    "status": p.response.as_str(),
+                    "workflow_id": task.workflow_id,
+                    "revision": task.revision + 1,
+                    "resolved_by": principal,
+                }))
+                .tag("workflowId", &task.workflow_id)
+                .tag("projectId", &task.project_id)
+                .emit(tx)?;
+                ev("LAWH.DECISION.LOCKED", json!({"decisionId": task.task_id, "optionId": p.response.as_str()}))
+                    .tag("workflowId", &task.workflow_id)
+                    .emit(tx)?;
+                let updated = get_task(tx, &task.task_id)?;
+                let mut response = json!({
+                    "task": updated,
+                    "resumed": false,
+                    "applied": applied.is_some(),
+                });
+                if let Some(policy_result) = applied {
+                    response["policy"] = policy_result["policy"].clone();
+                    response["value"] = policy_result["value"].clone();
+                    response["policy_generation"] = policy_result["policy_generation"].clone();
+                }
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, None, false));
             }
             if let Some(bm) = get_bookmark(tx, &task.bookmark_id)? {
                 if bm.gate == "user_escalation" {

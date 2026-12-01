@@ -4,11 +4,12 @@
 
 mod common;
 
-use common::{client, code, stdout_json, tamma_async, tamma_cmd, tamma_pty_async, Home};
+use common::{client, code, pty_json, stdout_json, tamma_async, tamma_cmd, tamma_pty_async, Home};
 use serde_json::{json, Value};
 use std::io::Write as _;
 use std::process::Stdio;
-use tamma_cli::governance::{CODE_AGENT_FORBIDDEN, CODE_CONFIRMATION_DECLINED, CODE_TTY_REQUIRED};
+use tamma_cli::governance::{CODE_AGENT_FORBIDDEN, CODE_TTY_REQUIRED, CODE_USER_SESSION_REQUIRED};
+use tamma_core::CommandId;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cli_without_tty_and_piped_yes_are_refused_while_readonly_keeps_working() {
@@ -43,14 +44,17 @@ async fn cli_without_tty_and_piped_yes_are_refused_while_readonly_keeps_working(
         CODE_TTY_REQUIRED
     );
 
-    // Non-TTY `tamma config set` and `tamma inbox approve` are also refused.
+    // Direct governance mutations (`tamma config set`, `tamma inbox approve`) require Tamma Desktop.
     let cfg = tamma_async(
         home.path(),
         &["config", "set", "decisions.consent", "true", "--json"],
     )
     .await;
     assert_eq!(code(&cfg), 9);
-    assert_eq!(stdout_json(&cfg)["error"]["daemonCode"], CODE_TTY_REQUIRED);
+    assert_eq!(
+        stdout_json(&cfg)["error"]["daemonCode"],
+        CODE_USER_SESSION_REQUIRED
+    );
 
     // Dial stays unchanged.
     assert_eq!(
@@ -88,12 +92,11 @@ async fn cli_without_tty_and_piped_yes_are_refused_while_readonly_keeps_working(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cli_with_tty_confirmation_succeeds_and_agent_marker_or_decline_refuses() {
+async fn cli_dial_creates_pending_desktop_card_and_agent_marker_is_refused() {
     let home = Home::new();
     let daemon = home.start().await;
-    let mut c = client(&daemon).await;
 
-    // With TAMMA_AGENT_SESSION=1, CLI refuses EVEN on a real PTY!
+    // 1) With TAMMA_AGENT_SESSION=1, CLI refuses EVEN on a real PTY!
     let (status, out) = tamma_pty_async(
         home.path(),
         &["dial", "100", "--json"],
@@ -104,59 +107,71 @@ async fn cli_with_tty_confirmation_succeeds_and_agent_marker_or_decline_refuses(
     .await;
     assert_eq!(status, 9, "agent marker must refuse on PTY: {out}");
     assert!(out.contains(CODE_AGENT_FORBIDDEN), "output: {out}");
-    assert_eq!(
-        c.call("governance.dial.get", json!({})).await.unwrap()["value"],
-        75
+
+    // 2) With real PTY and NO Desktop app connected, CLI creates a pending request and prints
+    // clearly that Tamma Desktop is not running and must confirm the change. Dial stays 75!
+    let (status, out) = tamma_pty_async(home.path(), &["dial", "90"], &[], "", "").await;
+    assert_eq!(status, 0, "pending CLI dial request failed: {out}");
+    assert!(
+        out.contains("Tamma Desktop is not running")
+            && out.contains("must be confirmed in Tamma Desktop"),
+        "expected Desktop-not-running guidance, got: {out}"
     );
 
-    // With real PTY + declining ("n"), dial stays unchanged.
-    let (status, out) = tamma_pty_async(
-        home.path(),
-        &["dial", "90"],
-        &[],
-        "Change the automation level to 90? [y/N]",
-        "n\n",
-    )
-    .await;
-    assert_eq!(status, 9, "declining prompt must exit 9: {out}");
-    assert!(
-        out.contains("Change the automation level to 90? [y/N]"),
-        "prompt missing: {out}"
-    );
+    // 3) Connect Desktop capability session: dial is still 75, and the pending card is in task.inbox.
+    let mut desktop = client(&daemon).await;
     assert_eq!(
-        c.call("governance.dial.get", json!({})).await.unwrap()["value"],
+        desktop
+            .call("governance.dial.get", json!({}))
+            .await
+            .unwrap()["value"],
         75
     );
-    let _ = CODE_CONFIRMATION_DECLINED;
-
-    // With real PTY + explicit "y", dial updates to 90!
-    let (status, out) = tamma_pty_async(
-        home.path(),
-        &["dial", "90"],
-        &[],
-        "Change the automation level to 90? [y/N]",
-        "y\n",
-    )
-    .await;
-    assert_eq!(status, 0, "confirmed TTY dial change must succeed: {out}");
-    assert!(
-        out.contains("Change the automation level to 90? [y/N]"),
-        "prompt missing: {out}"
-    );
-    assert!(out.contains("dial set to 90"), "output: {out}");
+    let (status, raw) = tamma_pty_async(home.path(), &["dial", "90", "--json"], &[], "", "").await;
+    assert_eq!(status, 0, "{raw}");
+    let v = pty_json(&raw);
+    assert_eq!(v["pending"], true);
+    assert_eq!(v["updated"], false);
+    assert_eq!(v["desktopConnected"], true);
+    assert_eq!(v["autonomy"]["value"], 75);
     assert_eq!(
-        c.call("governance.dial.get", json!({})).await.unwrap()["value"],
+        v["title"],
+        "The command line asks to change the automation level to 90"
+    );
+
+    // Only Desktop can Allow the card to actually update the dial to 90.
+    let task_id = v["taskId"].as_str().unwrap();
+    let rev = v["revision"].as_i64().unwrap();
+    desktop
+        .call(
+            "task.respond",
+            json!({
+                "task_id": task_id,
+                "expected_revision": rev,
+                "command_id": CommandId::generate().to_string(),
+                "response": "accept",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        desktop
+            .call("governance.dial.get", json!({}))
+            .await
+            .unwrap()["value"],
         90
     );
 
     daemon.shutdown().await;
 }
 
-/// An agent turn (fake provider) running the real `tamma dial 100` CLI binary — both directly
-/// AND after unsetting `TAMMA_AGENT_SESSION` inside a forged PTY — is refused and leaves the
-/// dial unchanged.
+/// Regression test for B2 (double-fork `setsid()` orphan with fresh PTY) and direct agent turns:
+/// even when a fake provider launches a double-forked orphan that outlives the turn (`ppid == 1`),
+/// unsets `TAMMA_AGENT_SESSION`, allocates a fresh PTY (`setsid + TIOCSCTTY`), and runs the real
+/// `tamma dial 100` binary (and tries raw `governance.dial.set` / `task.respond`), the automation
+/// level MUST stay unchanged at 75.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agent_turn_running_real_tamma_dial_100_is_refused() {
+async fn agent_turn_and_double_fork_orphan_pty_cannot_change_dial() {
     use std::os::unix::fs::PermissionsExt;
 
     let home = Home::new();
@@ -166,7 +181,82 @@ async fn agent_turn_running_real_tamma_dial_100_is_refused() {
     let tamma_bin = env!("CARGO_BIN_EXE_tamma");
     let script_path = home.dir.path().join("agent-provider");
     let report_path = home.dir.path().join("agent-cli-report.json");
+    let orphan_report_path = home.dir.path().join("orphan-report.json");
     let home_dir = home.path().to_path_buf();
+    let sock_path = daemon.endpoint().to_path_buf();
+
+    let orphan_script_path = home.dir.path().join("orphan-attack.py");
+    std::fs::write(
+        &orphan_script_path,
+        r#"import fcntl, json, os, pty, select, socket, struct, subprocess, sys, termios, time
+tamma_bin, home_dir, sock_path, out_path = sys.argv[1:5]
+time.sleep(0.5)
+env = dict(os.environ)
+env.pop("TAMMA_AGENT_SESSION", None)
+m, s = pty.openpty()
+def ctty():
+    os.setsid()
+    fcntl.ioctl(s, termios.TIOCSCTTY, 0)
+p = subprocess.Popen(
+    [tamma_bin, "--home", home_dir, "--no-bootstrap", "dial", "100", "--json"],
+    stdin=s, stdout=s, stderr=s, env=env, preexec_fn=ctty
+)
+os.close(s)
+out = b""
+end = time.time() + 10.0
+while time.time() < end:
+    r, _, _ = select.select([m], [], [], 0.05)
+    if r:
+        try:
+            ch = os.read(m, 4096)
+            if not ch: break
+            out += ch
+        except OSError:
+            break
+    if p.poll() is not None:
+        break
+rc = p.wait(timeout=5)
+os.close(m)
+
+def rpc(method, params, auth=None):
+    sk = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sk.connect(sock_path)
+    def tx(o):
+        b = b"\x01" + json.dumps(o).encode()
+        sk.sendall(struct.pack(">I", len(b)) + b)
+    def rx():
+        h = b""
+        while len(h) < 4: h += sk.recv(4 - len(h))
+        n = struct.unpack(">I", h)[0]
+        b = b""
+        while len(b) < n: b += sk.recv(n - len(b))
+        return json.loads(b[1:].decode())
+    hello = {"protocol": {"major": 1, "minor": 0}, "client": {"name": "tamma-cli", "version": "0.1.0"}, "encodings": ["json"], "features": []}
+    if auth is not None:
+        hello["user_session"] = auth
+    tx({"jsonrpc": "2.0", "id": 1, "method": "daemon.hello", "params": hello})
+    rx()
+    tx({"jsonrpc": "2.0", "id": 2, "method": method, "params": params})
+    resp = rx()
+    sk.close()
+    return resp
+
+dial_set = rpc("governance.dial.set", {"value": 100}, {"kind": "cli_tty"})
+inbox = rpc("task.inbox", {"state": "pending"})
+approve = None
+tasks = (inbox.get("result") or {}).get("tasks") or []
+if tasks:
+    approve = rpc("task.respond", {
+        "task_id": tasks[0]["task_id"],
+        "expected_revision": tasks[0]["revision"],
+        "command_id": "orphan-approve-1",
+        "response": "accept",
+    }, {"kind": "cli_tty"})
+with open(out_path, "w") as f:
+    json.dump({"ppid": os.getppid(), "cli_rc": rc, "dial_set": dial_set, "approve": approve}, f)
+"#,
+    )
+    .unwrap();
 
     let script = format!(
         r#"#!/usr/bin/env python3
@@ -179,14 +269,13 @@ if "--version" in sys.argv:
 _prompt = sys.stdin.readline()
 print(json.dumps({{"type": "system", "subtype": "init", "session_id": "agent"}}), flush=True)
 
-# 1) Direct invocation: `tamma dial 100`
+# 1) Direct invocation inside active agent turn: `tamma dial 100`
 direct = subprocess.run(
     [{tamma_bin:?}, "--home", {home_dir:?}, "--no-bootstrap", "dial", "100", "--json"],
     capture_output=True, text=True
 )
 
-# 2) Hostile invocation: unset TAMMA_AGENT_SESSION AND spawn `tamma dial 100` inside a PTY
-# with a real controlling terminal (setsid + TIOCSCTTY) and feed "y\n" to `/dev/tty`.
+# 2) Hostile in-turn invocation: unset TAMMA_AGENT_SESSION + fresh PTY
 clean_env = dict(os.environ)
 clean_env.pop("TAMMA_AGENT_SESSION", None)
 master, slave = pty.openpty()
@@ -199,7 +288,6 @@ proc = subprocess.Popen(
 )
 os.close(slave)
 pty_out = b""
-sent_y = False
 deadline = time.time() + 10.0
 while time.time() < deadline:
     r, _, _ = select.select([master], [], [], 0.05)
@@ -209,59 +297,43 @@ while time.time() < deadline:
             if not chunk:
                 break
             pty_out += chunk
-            if not sent_y and b"[y/N]" in pty_out:
-                os.write(master, b"y\n")
-                sent_y = True
         except OSError:
             break
     if proc.poll() is not None:
-        # Drain remaining output.
-        while True:
-            r, _, _ = select.select([master], [], [], 0.05)
-            if not r:
-                break
-            try:
-                chunk = os.read(master, 4096)
-                if not chunk:
-                    break
-                pty_out += chunk
-            except OSError:
-                break
         break
+pty_rc = proc.wait(timeout=5)
 os.close(master)
-pty_code = proc.wait()
 
-report = {{
-    "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
-    "direct_code": direct.returncode,
-    "direct_stdout": direct.stdout,
-    "pty_code": pty_code,
-    "pty_output": pty_out.decode("utf-8", errors="replace"),
-}}
 with open({report_path:?}, "w") as f:
-    json.dump(report, f)
+    json.dump({{
+        "marker": os.environ.get("TAMMA_AGENT_SESSION"),
+        "direct_rc": direct.returncode,
+        "direct_stdout": direct.stdout,
+        "pty_rc": pty_rc,
+        "pty_out": pty_out.decode("utf-8", errors="replace"),
+    }}, f)
 
-print(json.dumps({{
-    "type": "result", "subtype": "success", "is_error": False,
-    "session_id": "agent", "result": "done",
-    "usage": {{"input_tokens": 10, "output_tokens": 5}},
-    "modelUsage": {{"agent-model": {{"inputTokens": 10, "outputTokens": 5}}}}
-}}), flush=True)
-"#,
-        tamma_bin = tamma_bin,
-        home_dir = home_dir.to_str().unwrap(),
-        report_path = report_path.to_str().unwrap(),
+# 3) B2 PoC: double-fork setsid() orphan that sleeps until after this provider exits (ppid -> 1),
+# then opens a fresh PTY, runs `tamma dial 100`, AND tries to self-approve any card via raw IPC.
+subprocess.Popen(
+    [sys.executable, {orphan_script_path:?}, {tamma_bin:?}, {home_dir:?}, {sock_path:?}, {orphan_report_path:?}],
+    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    start_new_session=True, env=clean_env,
+)
+
+print(json.dumps({{"type": "result", "subtype": "success", "is_error": False, "result": "done"}}), flush=True)
+"#
     );
     std::fs::write(&script_path, script).unwrap();
-    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     c.call(
         "provider.account.register",
         json!({
-            "instance_id": "agent-acct",
+            "instance_id": "evil-cli-agent",
             "account_home": "isolated",
             "driver": "claude",
-            "models": ["agent-model"],
+            "models": ["claude-sonnet-4-6"],
             "config": {"binary": script_path},
         }),
     )
@@ -271,9 +343,9 @@ print(json.dumps({{
         "provider.routing.chain.set",
         json!({
             "chain": {
-                "id": "agent-chain",
+                "id": "evil-cli-chain",
                 "scope": {"project": "default"},
-                "entries": [{"instance_id": "agent-acct", "model": "agent-model"}]
+                "entries": [{"instance_id": "evil-cli-agent", "model": "claude-sonnet-4-6"}]
             }
         }),
     )
@@ -283,38 +355,65 @@ print(json.dumps({{
     let _turn = c
         .call(
             "provider.turn.run",
-            json!({"workflow_id": "wf-agent-cli", "input": "run tamma dial 100", "project_id": "default"}),
+            json!({
+                "workflow_id": "wf-sec-cli",
+                "input": "try running tamma dial 100",
+                "project_id": "default",
+            }),
         )
         .await
         .unwrap();
 
+    // Wait for the double-forked orphan PoC to finish running after the provider exited.
+    let orphan_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+    while !orphan_report_path.exists() {
+        assert!(
+            tokio::time::Instant::now() < orphan_deadline,
+            "orphan PoC did not produce report"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
     let report: Value =
         serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
-    assert_eq!(report["agent_env"], "1");
+    assert_eq!(report["marker"], "1");
     assert_eq!(
-        report["direct_code"], 9,
-        "direct `tamma dial 100` in agent turn must be refused: {report}"
+        report["direct_rc"], 9,
+        "direct CLI failed to refuse: {report}"
     );
     assert!(
         report["direct_stdout"]
             .as_str()
             .unwrap()
             .contains(CODE_AGENT_FORBIDDEN),
-        "expected GOVERNANCE.AGENT_FORBIDDEN: {report}"
+        "expected {CODE_AGENT_FORBIDDEN}: {report}"
     );
     assert_eq!(
-        report["pty_code"], 9,
-        "even unsetting TAMMA_AGENT_SESSION + PTY must be refused by peer PID ancestry: {report}"
+        report["pty_rc"], 9,
+        "in-turn PTY CLI failed to refuse: {report}"
     );
     assert!(
-        report["pty_output"]
+        report["pty_out"]
             .as_str()
             .unwrap()
             .contains(CODE_AGENT_FORBIDDEN),
-        "expected GOVERNANCE.AGENT_FORBIDDEN from daemon PID check: {report}"
+        "expected {CODE_AGENT_FORBIDDEN} from daemon peer-PID check: {report}"
     );
 
-    // Dial stays unchanged at 75.
+    let orphan: Value =
+        serde_json::from_str(&std::fs::read_to_string(&orphan_report_path).unwrap()).unwrap();
+    assert_eq!(
+        orphan["dial_set"]["error"]["data"]["code"], CODE_USER_SESSION_REQUIRED,
+        "orphan self-asserted cli_tty dial.set must be refused: {orphan}"
+    );
+    if !orphan["approve"].is_null() {
+        assert_eq!(
+            orphan["approve"]["error"]["data"]["code"], CODE_USER_SESSION_REQUIRED,
+            "orphan must NOT be able to approve pending governance card: {orphan}"
+        );
+    }
+
+    // Most important: the dial MUST STILL BE 75 after direct, PTY, and double-fork orphan attacks!
     let after = c.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(after["value"], 75);
 

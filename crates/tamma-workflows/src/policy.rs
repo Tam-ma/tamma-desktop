@@ -7,7 +7,7 @@
 //! Shipped AlwaysHuman floors are re-imposed on every write, so no client can remove them.
 
 use rusqlite::{params, Connection, OptionalExtension};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::docs::parse;
@@ -20,6 +20,7 @@ use crate::governance::{
     DIAL_MAX, DIAL_MIN,
 };
 use crate::service::{receipt_lookup, receipt_store, Workflows};
+use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
 
 /// The current policy (the shipped default until the first write).
 pub(crate) fn load_policy(conn: &Connection) -> Result<AutonomyPolicy> {
@@ -71,6 +72,103 @@ pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThre
         action_key,
         policy.global_dial,
     ))
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DialRequestParams {
+    #[serde(default)]
+    pub surface: Option<String>,
+    #[serde(default)]
+    pub value: Option<i64>,
+    #[serde(default)]
+    pub document_type: Option<String>,
+    #[serde(default)]
+    pub document_overrides: Option<Vec<DocumentOverride>>,
+    #[serde(default)]
+    pub command_id: Option<String>,
+}
+
+/// Applies a validated dial or per-document override change inside an open SQLite transaction.
+pub(crate) fn apply_requested_dial_tx(
+    tx: &Connection,
+    req: &DialRequestParams,
+    principal: &str,
+    now: &str,
+) -> Result<Value> {
+    let dial = match req.value {
+        Some(v) => Some(validate_dial(v).map_err(|code| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.DIAL.OUT_OF_RANGE",
+                format!("dial {v} is outside [{DIAL_MIN}, {DIAL_MAX}]"),
+            )
+            .with_data(json!({"code": "POLICY.DIAL.OUT_OF_RANGE", "violation": code}))
+        })?),
+        None => None,
+    };
+    let current = load_policy(tx)?;
+    let mut next = current.clone();
+    if let Some(doc_type) = req.document_type.as_deref() {
+        let Some(d) = dial else {
+            return Err(WorkflowError::invalid(
+                "pass `value` when setting a document_type override",
+            ));
+        };
+        let key = DocumentTypeKey::parse(doc_type)
+            .map_err(|_| WorkflowError::invalid(format!("unknown document_type `{doc_type}`")))?;
+        if let Some(existing) = next
+            .document_overrides
+            .iter_mut()
+            .find(|o| o.document_type == key)
+        {
+            existing.autonomy = Some(d);
+        } else {
+            next.document_overrides.push(DocumentOverride {
+                document_type: key,
+                autonomy: Some(d),
+                acceptor: None,
+                routing_guidance: None,
+            });
+        }
+    } else {
+        if let Some(d) = dial {
+            next.global_dial = d;
+        }
+        if let Some(overrides) = &req.document_overrides {
+            next.document_overrides = overrides.clone();
+        }
+    }
+    next.policy_generation = current.policy_generation + 1;
+    let next = with_shipped_floors(next);
+    let violations = validate_policy(&next);
+    if !violations.is_empty() {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidParams,
+            "POLICY.INVALID",
+            "the policy failed validation",
+        )
+        .with_data(json!({"code": "POLICY.INVALID", "violations": violations})));
+    }
+    store_policy(tx, &next, now)?;
+    ev(
+        "POLICY.AUTONOMY.CHANGED",
+        json!({
+            "value": next.global_dial,
+            "previous": current.global_dial,
+            "surface": req.surface.as_deref().unwrap_or("desktop"),
+            "policyGeneration": next.policy_generation,
+            "documentOverrides": next.document_overrides.len(),
+            "changedBy": principal,
+        }),
+    )
+    .tag("policy", "autonomy")
+    .emit(tx)?;
+    Ok(json!({
+        "value": next.global_dial,
+        "policy_generation": next.policy_generation,
+        "policy": next,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -219,6 +317,133 @@ impl Workflows {
             let response = json!({"value": next.global_dial, "policy_generation": next.policy_generation, "policy": next});
             if let Some((cid, (digest, None))) = &receipt {
                 receipt_store(tx, "governance.dial.set", cid, digest, &response)?;
+            }
+            Ok(response)
+        })
+    }
+
+    /// `governance.dial.request`: creates a pending approval card for Tamma Desktop instead of
+    /// mutating the policy directly. Only a Desktop capability session can approve/apply it via
+    /// `task.respond`.
+    pub fn governance_dial_request(
+        &self,
+        raw: Value,
+        principal: &str,
+        desktop_connected: bool,
+    ) -> Result<Value> {
+        let normalized = raw.clone();
+        let p: DialRequestParams = parse(raw)?;
+        if p.value.is_none() && p.document_overrides.is_none() {
+            return Err(WorkflowError::invalid(
+                "pass `value` and/or `document_overrides`",
+            ));
+        }
+        let dial = match p.value {
+            Some(v) => Some(validate_dial(v).map_err(|code| {
+                WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    "POLICY.DIAL.OUT_OF_RANGE",
+                    format!("dial {v} is outside [{DIAL_MIN}, {DIAL_MAX}]"),
+                )
+                .with_data(json!({"code": "POLICY.DIAL.OUT_OF_RANGE", "violation": code}))
+            })?),
+            None => None,
+        };
+        if let Some(doc_type) = p.document_type.as_deref() {
+            if dial.is_none() {
+                return Err(WorkflowError::invalid(
+                    "pass `value` when setting a document_type override",
+                ));
+            }
+            DocumentTypeKey::parse(doc_type).map_err(|_| {
+                WorkflowError::invalid(format!("unknown document_type `{doc_type}`"))
+            })?;
+        }
+        let now = self.now();
+        let req_id = p
+            .command_id
+            .clone()
+            .unwrap_or_else(|| format!("gov-{}", uuid::Uuid::now_v7()));
+        self.tx(|tx| {
+            let receipt = match &p.command_id {
+                Some(cid) => Some((
+                    cid.clone(),
+                    receipt_lookup(tx, "governance.dial.request", cid, &normalized)?,
+                )),
+                None => None,
+            };
+            if let Some((_, (_, Some(previous)))) = &receipt {
+                return Ok(previous.clone());
+            }
+            let current = load_policy(tx)?;
+            let (title, summary) = match (dial, p.document_type.as_deref()) {
+                (Some(v), Some(doc)) => (
+                    format!(
+                        "The command line asks to change the {doc} automation level to {v}"
+                    ),
+                    format!(
+                        "Allow or deny setting the {doc} automation level override to {v} (global level is currently {}).",
+                        current.global_dial
+                    ),
+                ),
+                (Some(v), None) => (
+                    format!("The command line asks to change the automation level to {v}"),
+                    format!(
+                        "Allow or deny changing the automation level from {} to {v}.",
+                        current.global_dial
+                    ),
+                ),
+                (None, _) => (
+                    "The command line asks to change automation level overrides".into(),
+                    format!(
+                        "Allow or deny updating automation level overrides (global level is currently {}).",
+                        current.global_dial
+                    ),
+                ),
+            };
+            let subject = json!({
+                "kind": "governance_change",
+                "requested": p,
+                "current_dial": current.global_dial,
+                "requested_by": principal,
+            });
+            let gate = Gate {
+                workflow_id: "",
+                generation: current.policy_generation as i64,
+                gate: "governance_change",
+                subject_id: &req_id,
+                subject_revision: "1",
+                attempt: 1,
+            };
+            let (bm, _) = open_bookmark(tx, &gate, &subject, "governance_change", &now)?;
+            let task = create_task(
+                tx,
+                &bm.bookmark_id,
+                &NewTask {
+                    kind: "governance_change",
+                    workflow_id: String::new(),
+                    issue_id: String::new(),
+                    project_id: "default".into(),
+                    title: title.clone(),
+                    summary,
+                    subject,
+                    action_key: "governance.dial.set".into(),
+                    reason: "Requested from the command line — confirm in Tamma Desktop".into(),
+                    always_escalate: true,
+                },
+                &now,
+            )?;
+            let response = json!({
+                "pending": true,
+                "task_id": task.task_id,
+                "revision": task.revision,
+                "title": title,
+                "desktop_connected": desktop_connected,
+                "current_dial": current.global_dial,
+                "requested": p,
+            });
+            if let Some((cid, (digest, None))) = &receipt {
+                receipt_store(tx, "governance.dial.request", cid, digest, &response)?;
             }
             Ok(response)
         })

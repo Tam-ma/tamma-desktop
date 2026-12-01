@@ -41,6 +41,7 @@ pub fn tamma_cmd(home: &Path, args: &[&str]) -> Command {
         .args(args)
         .env_remove("TAMMA_HOME")
         .env_remove("TAMMA_DAEMON_BIN")
+        .env_remove(tamma_core::AGENT_SESSION_ENV)
         .env("TAMMA_NO_BOOTSTRAP", "1");
     cmd
 }
@@ -90,7 +91,6 @@ pub async fn client(daemon: &RunningDaemon) -> Client {
 
 /// Runs `tamma` attached to a real PTY (controlling terminal), sends `input` after the prompt
 /// appears (or immediately if `wait_for` is empty), and returns `(exit_code, combined_output)`.
-#[cfg(unix)]
 pub async fn tamma_pty_async(
     home: &Path,
     args: &[&str],
@@ -196,9 +196,7 @@ pub async fn tamma_pty_async(
     .unwrap()
 }
 
-/// Extracts the JSON object emitted on stdout by a `--json` command run inside a PTY
-/// (after the interactive `/dev/tty` confirmation prompt line).
-#[cfg(unix)]
+/// Extracts the JSON object emitted on stdout by a `--json` command run inside a PTY.
 pub fn pty_json(output: &str) -> Value {
     for line in output.lines().rev() {
         let trimmed = line.trim();

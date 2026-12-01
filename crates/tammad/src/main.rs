@@ -13,6 +13,8 @@
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
 
+#![deny(unsafe_code)]
+
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;

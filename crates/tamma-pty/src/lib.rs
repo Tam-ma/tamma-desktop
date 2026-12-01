@@ -100,6 +100,11 @@ pub struct SpawnRequest {
     pub workflow_id: Option<String>,
     #[serde(default)]
     pub worktree_id: Option<String>,
+    /// Set ONLY by `tammad` when a verified Desktop capability session opens an interactive user
+    /// terminal. Never deserialized from IPC. When `false` (the default), the spawned terminal
+    /// carries `TAMMA_AGENT_SESSION=1` and registers its PID as a tracked agent process.
+    #[serde(skip)]
+    pub user_opened: bool,
 }
 
 /// The registry of supervised terminals.
@@ -229,6 +234,7 @@ impl PtySupervisor {
         }
         let spec = terminal::SpawnSpec {
             login,
+            user_opened: req.user_opened && !login,
             cwd,
             argv,
             env: req.env.clone(),

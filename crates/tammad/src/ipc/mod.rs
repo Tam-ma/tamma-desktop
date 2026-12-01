@@ -15,6 +15,8 @@ mod saqr;
 mod terminal;
 mod threads;
 pub mod transport;
+#[cfg(windows)]
+pub(crate) mod win_peer;
 mod workflows;
 mod workspace;
 
