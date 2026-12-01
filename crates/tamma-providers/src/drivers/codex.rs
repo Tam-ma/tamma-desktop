@@ -230,6 +230,11 @@ fn spawn_stderr_reader(mut r: impl Read + Send + 'static) -> JoinHandle<String> 
 impl RpcLauncher for ProcessLauncher {
     fn launch(&self, launch: &RpcLaunch) -> Result<RpcChannel, ProviderError> {
         let mut cmd = Command::new(&launch.program);
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut cmd,
+            crate::detect::WINDOWS_CREATE_NO_WINDOW,
+        );
         cmd.args(&launch.args)
             .env_clear()
             .envs(&launch.env)

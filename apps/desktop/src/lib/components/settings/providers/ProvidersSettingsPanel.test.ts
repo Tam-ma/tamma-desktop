@@ -1,7 +1,10 @@
-import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { daemon } from "../../../stores/daemon.svelte";
+import { normalizeDetection, normalizeProviderInstance } from "./providerStatus";
+import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
+import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
 import ProvidersSettingsPanel from "../ProvidersSettingsPanel.svelte";
 import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.svelte";
 
@@ -48,6 +51,10 @@ describe("ProvidersSettingsPanel", () => {
       daemonCalls.push(op);
 
       switch (op["op"]) {
+        case "provider_acp_agents":
+          return ["Kimi Code", "GLM Agent", "Qwen Code", "Goose"].map((name) => ({
+            id: name.toLowerCase().replaceAll(" ", "-"), name, binary: "fixture", install: "fixture",
+          }));
         case "provider_account_list":
           return { accounts: daemonInstances };
 
@@ -203,6 +210,45 @@ describe("ProvidersSettingsPanel", () => {
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(screen.queryByText(/Paste API key/i)).toBeNull();
     expect(screen.queryByText(/API key \(BYOK\)/i)).toBeNull();
+  });
+
+  it("keeps a verification error visible across the four-second status poll", async () => {
+    vi.useFakeTimers();
+    try {
+      const instance = normalizeProviderInstance({instance_id:"kimi", driver:"acpRegistry:kimi-code", display_name:"Kimi Code"})!;
+      const detection = normalizeDetection({driver:instance.driver, installed:true, binary_name:"kimi"})!;
+      vi.mocked(daemon.request).mockImplementation(async (_method, params) => {
+        const op = (params as {op:{op:string}}).op.op;
+        if (op === "provider_acp_verify") throw new Error("Verification failed");
+        return {};
+      });
+      render(ProviderAuthenticationSection, {instance, detection, autoOpenTerminal:true, onRefreshDetection:vi.fn()});
+      await fireEvent.click(screen.getByTestId("provider-recheck-btn"));
+      expect(screen.getByText("Verification failed")).toBeInTheDocument();
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(screen.getByText("Verification failed")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("lets the operator close failed ACP authentication", async () => {
+    const close = vi.fn();
+    vi.mocked(daemon.request).mockResolvedValueOnce({acp_authenticate:true}).mockRejectedValueOnce(new Error("Handshake failed"));
+    render(ProviderAuthTerminal, {instanceId:"agent", driverLabel:"Agent", loginCommandDisplay:"Agent", onCancel:close});
+    expect(await screen.findByRole("alert")).toHaveTextContent("Handshake failed");
+    await userEvent.click(screen.getByRole("button",{name:"Close"}));
+    expect(close).toHaveBeenCalled();
+  });
+
+  it("lists registry agents by plain name in Add provider", async () => {
+    render(ProvidersSettingsPanel);
+    await userEvent.click(await screen.findByTestId("add-provider-btn"));
+    const picker = await screen.findByRole("combobox", { name: "ACP agents" });
+    for (const name of ["Kimi Code", "GLM Agent", "Qwen Code", "Goose"]) {
+      expect(within(picker).getByRole("option", { name })).toBeInTheDocument();
+    }
+    expect(picker).not.toHaveTextContent("acpRegistry:");
   });
 
   it("adds multiple instances of the same CLI driver via the 3-step wizard and persists locally", async () => {

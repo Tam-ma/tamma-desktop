@@ -52,6 +52,10 @@ impl AccountFolders<'_> {
                         "CURSOR_CONFIG_DIR" => ".cursor",
                         "PI_CODING_AGENT_DIR" => ".pi/agent",
                         "GEMINI_HOME" => ".gemini",
+                        "KIMI_CODE_HOME" => ".kimi-code",
+                        "KIMI_SHARE_DIR" => ".kimi",
+                        "QWEN_HOME" => ".qwen",
+                        "XDG_CONFIG_HOME" => ".config",
                         _ => return None,
                     }))
                 })
@@ -185,7 +189,7 @@ impl AccountFolders<'_> {
             }
             let same_system = *mode == AccountHome::System
                 && other.account_home == AccountHome::System
-                && other.driver == *driver
+                && other.driver.system_tool() == driver.system_tool()
                 && driver.default_billing() == crate::ids::Billing::Subscription;
             let other_folder = self
                 .folder(&other.account_home, &other.driver, &other.instance_id)

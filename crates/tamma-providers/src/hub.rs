@@ -160,10 +160,47 @@ impl SwitchReason {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AcpLoginIdentity {
+    binary: String,
+    folder: Option<String>,
+    credential_generation: u64,
+}
+
+impl AcpLoginIdentity {
+    fn from_context(ctx: &DriverContext) -> Option<Self> {
+        if !matches!(ctx.instance.driver, crate::ids::DriverKind::AcpRegistry(_)) {
+            return None;
+        }
+        let binary = ctx.instance.config["binary"].as_str()?;
+        if !std::path::Path::new(binary).is_absolute() {
+            return None;
+        }
+        let folder = ctx
+            .instance
+            .driver
+            .profile_env_var()
+            .and_then(|var| ctx.env.get(var))
+            .or_else(|| {
+                ctx.env
+                    .get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+            })
+            .map(str::to_owned);
+        Some(Self {
+            binary: binary.into(),
+            folder,
+            credential_generation: ctx.instance.credential_generation,
+        })
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct HubState {
     version: u32,
     registry: Registry,
+    /// Generations last verified by an explicit ACP sign-in or foreground session check.
+    #[serde(default)]
+    verified_acp_logins: BTreeMap<String, AcpLoginIdentity>,
     usage: BTreeMap<String, UsageState>,
     chains: ChainConfig,
     routes: BTreeMap<String, WorkflowRoute>,
@@ -858,7 +895,7 @@ impl HubState {
                     account.instance_id == author.instance_id
                         || (account.billing == Billing::Subscription
                             && author.billing == Billing::Subscription
-                            && account.driver == author.driver
+                            && account.driver.system_tool() == author.driver.system_tool()
                             && account.account_home == crate::registry::AccountHome::System
                             && author.account_home == crate::registry::AccountHome::System)
                 })
@@ -1485,6 +1522,7 @@ impl ProviderHub {
             "env_keys": inst.env.keys().collect::<Vec<_>>(),
             "credential": credential,
             "account_home": inst.account_home,
+            "profile_env": inst.driver.profile_env_var(),
             "account_folder": crate::account_folder::AccountFolders { layout: &self.layout, ambient: &self.ambient_vars() }.display(&inst.account_home, &inst.driver, &inst.instance_id),
             "plan_limits": inst.plan_limits,
             "config_generation": inst.config_generation,
@@ -1544,12 +1582,22 @@ impl ProviderHub {
         // Pass the resolved program through the same override used by driver runs.
         let mut runtime = inst.clone();
         let candidates = crate::detect::driver_binary_candidates(&inst.driver);
+        let agent = Self::acp_agent(&inst.driver)?;
         let configured = inst
             .config
             .get("binary")
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let configured = if let Some(agent) = agent {
+            let program = agent.program(configured)?;
+            // Reconstruct at launch, including accounts persisted by older builds.
+            runtime.config = json!({"binary":program,"args":agent.args});
+            runtime.env.clone_from(&agent.env);
+            Some(program)
+        } else {
+            configured
+        };
         if let Some(path) = configured
             .into_iter()
             .chain(candidates.iter().copied().filter(|_| configured.is_none()))
@@ -1557,12 +1605,15 @@ impl ProviderHub {
                 crate::detect::resolve_executable_in_env(name, &ambient, cfg!(windows))
             })
         {
+            if agent.is_some() {
+                crate::acp_catalog::Agent::validate_target(&path)?;
+            }
             if runtime.config.is_null() || runtime.config.is_object() {
                 runtime.config["binary"] = json!(path);
             }
         }
         Ok(DriverContext {
-            env: LaunchEnv::build(inst, &profile, &ambient, secret.as_deref()),
+            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref()),
             instance: runtime,
             profile_root: profile.root,
             cwd: None,
@@ -1593,9 +1644,34 @@ impl ProviderHub {
 
     // ----------------------------------------------------------------- accounts (D3-1)
 
+    /// Refresh the ACP catalog on demand when Settings opens.
+    pub fn acp_agents(&self) -> Result<Value, HubError> {
+        Ok(serde_json::to_value(crate::acp_catalog::catalog(
+            self.layout.root(),
+            true,
+        ))?)
+    }
+
+    fn acp_agent(
+        kind: &crate::ids::DriverKind,
+    ) -> Result<Option<&'static crate::acp_catalog::Agent>, HubError> {
+        let crate::ids::DriverKind::AcpRegistry(slug) = kind else {
+            return Ok(None);
+        };
+        crate::acp_catalog::trusted(slug)
+            .map(Some)
+            .ok_or_else(|| HubError::invalid("This agent has no reviewed local launch recipe."))
+    }
+
     /// `provider.account.register`.
-    pub fn register(self: &Arc<Self>, spec: RegisterSpec) -> Result<Value, HubError> {
+    pub fn register(self: &Arc<Self>, mut spec: RegisterSpec) -> Result<Value, HubError> {
         let now = self.now();
+        if let Some(agent) = Self::acp_agent(&crate::ids::DriverKind::parse(&spec.driver)?)? {
+            let binary = spec.config.as_ref().and_then(|c| c["binary"].as_str());
+            agent.program(binary)?;
+            spec.config = binary.map(|bin| json!({"binary":bin}));
+            spec.env.clear();
+        }
         let mut inner = self.lock();
         let (mut instance_spec, credential) = spec.split();
         let mut registry = inner.state.registry.clone();
@@ -2261,8 +2337,10 @@ impl ProviderHub {
             .into_iter()
             .filter_map(|inst| {
                 let ctx = self.context(&inst).ok()?;
-                let auth = self.factory.driver(&inst).auth_status(&ctx);
-                if auth.state != crate::setup::AuthState::Authenticated {
+                if !self.acp_verified(&ctx)
+                    && self.factory.driver(&inst).auth_status(&ctx).state
+                        != crate::setup::AuthState::Authenticated
+                {
                     return None;
                 }
                 Some(crate::chains::ChainEntry {
@@ -3185,13 +3263,68 @@ impl ProviderHub {
         Ok((inst, ctx))
     }
 
+    fn acp_verified(&self, ctx: &DriverContext) -> bool {
+        ctx.instance.state == InstanceState::Active
+            && AcpLoginIdentity::from_context(ctx).is_some_and(|key| {
+                self.lock()
+                    .state
+                    .verified_acp_logins
+                    .get(&ctx.instance.instance_id.fold_key())
+                    == Some(&key)
+            })
+    }
+
+    pub fn verify_acp_session(&self, id: &str) -> Result<Value, HubError> {
+        let (inst, ctx) = self.live_context(id)?;
+        if !matches!(inst.driver, crate::ids::DriverKind::AcpRegistry(_)) {
+            return Err(HubError::invalid("Expected a registry agent."));
+        }
+        let identity = AcpLoginIdentity::from_context(&ctx)
+            .ok_or_else(|| HubError::invalid("Install the agent before signing in."))?;
+        let result = crate::drivers::AcpDriver::new(inst.driver.clone()).verify_session(&ctx);
+        let mut inner = self.lock();
+        let current = inner.state.registry.live_mut(id)?;
+        if AcpLoginIdentity::from_context(&self.context(current)?).as_ref() != Some(&identity) {
+            return Err(HubError::conflict("The account changed during sign-in."));
+        }
+        let key = current.instance_id.fold_key();
+        match result {
+            Ok(()) => {
+                if current.state == InstanceState::AuthRequired {
+                    current.state = InstanceState::Active;
+                    current.config_generation += 1;
+                }
+                let current = current.clone();
+                let usage = inner.state.usage_mut(&current);
+                if usage.unavailable == Some(Unavailability::AuthRequired) {
+                    usage.unavailable = None;
+                }
+                inner.state.verified_acp_logins.insert(key, identity);
+                self.save(&inner)?;
+                Ok(json!({"verified":true}))
+            }
+            Err(e) => {
+                inner.state.verified_acp_logins.remove(&key);
+                self.save(&inner)?;
+                Err(HubError::invalid(e.message))
+            }
+        }
+    }
+
     /// `provider.account.setup.check`: explicit binary / profile / auth / endpoint check with
     /// the recommended ToS-safe setup steps. Read-only: it never changes the instance state.
     pub fn setup_check(&self, id: &str) -> Result<Value, HubError> {
         let (inst, ctx) = self.live_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
-        let auth = driver.auth_status(&ctx);
+        let auth = if self.acp_verified(&ctx) {
+            crate::setup::AuthStatus::new(
+                crate::setup::AuthState::Authenticated,
+                "Verified through the agent.",
+            )
+        } else {
+            driver.auth_status(&ctx)
+        };
         let report = crate::setup::setup_report(&ctx, &health, auth);
         let mut v = serde_json::to_value(&report)?;
         if let Some(o) = v.as_object_mut() {
@@ -3222,6 +3355,7 @@ impl ProviderHub {
             let driver = self.factory.driver(&inst);
             let login_id = view.login_id.clone();
             let generation = inst.credential_generation;
+            let identity = AcpLoginIdentity::from_context(&ctx);
             let spawned = std::thread::Builder::new()
                 .name("tamma-provider-login".into())
                 .spawn(move || {
@@ -3234,7 +3368,7 @@ impl ProviderHub {
                     };
                     let result = driver.login(&ctx, &control, &progress);
                     if let Some(hub) = weak.upgrade() {
-                        hub.finish_login(&login_id, generation, result);
+                        hub.finish_login(&login_id, generation, identity, result);
                     }
                 });
             if spawned.is_err() {
@@ -3250,15 +3384,16 @@ impl ProviderHub {
         &self,
         login_id: &str,
         generation: u64,
+        identity: Option<AcpLoginIdentity>,
         result: Result<LoginOutcome, ProviderError>,
     ) {
-        let now = self.now();
         let Some(view) = self.logins.get(login_id) else {
             return;
         };
+        let now = self.now();
         let result = result.and_then(|outcome| {
             if outcome.verified {
-                self.apply_login(&view, generation, &outcome, now)
+                self.apply_login(&view, generation, identity, &outcome, now)
                     .map_err(|e| ProviderError::new(ErrorKind::Unknown, e.message))?;
             }
             Ok(outcome)
@@ -3272,6 +3407,7 @@ impl ProviderHub {
         &self,
         view: &LoginView,
         generation: u64,
+        identity: Option<AcpLoginIdentity>,
         outcome: &LoginOutcome,
         now: i64,
     ) -> Result<(), HubError> {
@@ -3280,7 +3416,11 @@ impl ProviderHub {
         let id = view.instance_id.as_str();
         let inst = {
             let i = inner.state.registry.live_mut(id)?;
-            if i.credential_generation != generation {
+            if i.credential_generation != generation
+                || (matches!(i.driver, crate::ids::DriverKind::AcpRegistry(_))
+                    && (identity.is_none()
+                        || AcpLoginIdentity::from_context(&self.context(i)?) != identity))
+            {
                 return Err(HubError::conflict(
                     "the credential changed while signing in; start sign-in again",
                 ));
@@ -3303,6 +3443,12 @@ impl ProviderHub {
             if u.unavailable == Some(Unavailability::AuthRequired) {
                 u.unavailable = None;
             }
+        }
+        if let Some(identity) = identity {
+            inner
+                .state
+                .verified_acp_logins
+                .insert(inst.instance_id.fold_key(), identity);
         }
         self.save(inner)?;
         let status = inner.state.account_status(&inst, now);
@@ -3516,6 +3662,13 @@ impl ProviderHub {
             .registry
             .check_generation(&spec.instance_id, spec.expected_generation)?;
         let old = inner.state.registry.live(&spec.instance_id)?;
+        if let Some(path) = spec.binary.as_deref() {
+            if let Some(agent) =
+                Self::acp_agent(&old.driver)?
+            {
+                agent.program(Some(path))?;
+            }
+        }
         let old_generation = old.credential_generation;
         let previous_binary = old.config.get("binary").cloned();
         let changing_folder = spec.account_home.is_some();
@@ -3662,14 +3815,22 @@ impl ProviderHub {
                 .iter()
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
-            let result = crate::detect::detect_driver(
+            if let Some(agent) = Self::acp_agent(&inst.driver)? {
+                agent.program(override_bin)?;
+                if let Some(path) = override_bin.and_then(|bin| {
+                    crate::detect::resolve_executable_in_env(bin, &env_vars, cfg!(windows))
+                }) {
+                    crate::acp_catalog::Agent::validate_target(&path)?;
+                }
+            }
+            let mut result = crate::detect::detect_driver(
                 &inst.driver,
                 override_bin,
                 &env_vars,
                 Some(&ctx.profile_root),
                 now,
             );
-            if spec
+            let same_binary = spec
                 .binary
                 .as_deref()
                 .map(str::trim)
@@ -3677,8 +3838,11 @@ impl ProviderHub {
                 .is_none_or(|bin| {
                     Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
                         || Some(bin) == inst.config.get("binary").and_then(Value::as_str)
-                })
-            {
+                });
+            if result.installed && same_binary && self.acp_verified(&ctx) {
+                result.auth_state = crate::setup::AuthState::Authenticated;
+            }
+            if same_binary {
                 self.observe_cli_auth(&inst, result.auth_state)?;
             }
             let mut val = serde_json::to_value(&result)?;
@@ -3694,13 +3858,32 @@ impl ProviderHub {
             .ok_or_else(|| HubError::invalid("pass `instance_id` or `driver`"))?;
         let driver = crate::ids::DriverKind::parse(driver_raw)?;
         let env_vars = self.ambient_vars();
-        let result =
-            crate::detect::detect_driver(&driver, spec.binary.as_deref(), &env_vars, None, now);
+        let mut env_vars = env_vars;
+        let mut binary = spec.binary;
+        if let Some(agent) = Self::acp_agent(&driver)? {
+            let name = agent.program(binary.as_deref())?;
+            let path = crate::detect::resolve_executable_in_env(name, &env_vars, cfg!(windows));
+            if let Some(path) = &path {
+                crate::acp_catalog::Agent::validate_target(path)?;
+            }
+            binary = Some(path.map_or_else(|| name.to_owned(), |p| p.display().to_string()));
+            env_vars.retain(|(k, _)| crate::launch_env::allowed_ambient(&driver, k));
+        }
+        let result = crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now);
         Ok(serde_json::to_value(&result)?)
     }
 
     /// Prepares an isolated PTY launch for running an instance's official CLI login command.
     pub fn login_terminal_launch(&self, id: &str) -> Result<LoginTerminalLaunch, HubError> {
+        self.prepare_login_terminal(id)?
+            .ok_or_else(|| HubError::invalid("Use this agent’s ACP sign-in flow."))
+    }
+
+    /// None selects the agent's own authenticate RPC instead of a PTY.
+    pub fn prepare_login_terminal(
+        &self,
+        id: &str,
+    ) -> Result<Option<LoginTerminalLaunch>, HubError> {
         let (inst, ctx) = self.live_context(id)?;
         let mut env_vars: Vec<(String, String)> = ctx
             .env
@@ -3725,14 +3908,32 @@ impl ProviderHub {
                     HubError::not_found(format!("`{name}` was not found on PATH"))
                 })?
         };
-        let login_args = crate::detect::driver_login_args(&inst.driver).ok_or_else(|| {
-            HubError::invalid(format!(
-                "driver `{}` does not have a CLI login command",
-                inst.driver.wire()
-            ))
-        })?;
         let path = resolved.to_string_lossy();
-        let login_args = crate::detect::login_args_for_binary(&inst.driver, &path, login_args);
+        let login_args: Vec<String> =
+            if let Some(args) = crate::detect::driver_login_args(&inst.driver) {
+                crate::detect::login_args_for_binary(&inst.driver, &path, args)
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            } else if matches!(inst.driver, crate::ids::DriverKind::AcpRegistry(_)) {
+                let agent = crate::drivers::AcpDriver::new(inst.driver.clone());
+                let Some((args, env)) = agent
+                    .terminal_auth(&ctx)
+                    .map_err(|e| HubError::invalid(e.message))?
+                else {
+                    return Ok(None);
+                };
+                let recipe = Self::acp_agent(&inst.driver)?
+                    .ok_or_else(|| HubError::invalid("Missing agent recipe"))?;
+                if env.iter().any(|(k, v)| recipe.env.get(k) != Some(v)) {
+                    return Err(HubError::invalid(
+                        "Unsupported terminal sign-in environment.",
+                    ));
+                }
+                args
+            } else {
+                return Err(HubError::invalid("This provider has no CLI login command."));
+            };
         let mut argv = Vec::with_capacity(login_args.len() + 1);
         if cfg!(windows) && crate::detect::is_windows_batch_shim(&resolved) {
             argv.push("cmd.exe".into());
@@ -3745,17 +3946,17 @@ impl ProviderHub {
         } else {
             argv.push(resolved.to_string_lossy().into_owned());
         }
-        argv.extend(login_args.iter().map(|s| (*s).to_owned()));
+        argv.extend(login_args);
         self.lock().observed_cli_auth.insert(
             inst.instance_id.fold_key(),
             (inst.credential_generation, crate::setup::AuthState::Unknown),
         );
-        Ok(LoginTerminalLaunch {
+        Ok(Some(LoginTerminalLaunch {
             instance_id: inst.instance_id.to_string(),
             cwd: ctx.profile_root,
             argv,
             env: env_vars,
-        })
+        }))
     }
 }
 

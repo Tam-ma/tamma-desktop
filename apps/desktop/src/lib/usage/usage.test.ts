@@ -18,6 +18,7 @@ import {
   type LimitAccount,
 } from "./limits";
 import {
+  providerLabel,
   costOf,
   effectiveModel,
   environmentsOf,
@@ -248,4 +249,10 @@ describe("limits", () => {
     expect(b).toMatchObject({ actualUsd: 1.5, estimatedUsd: 2.25, imputedUsd: 400, priceBookVersion: "pb-7" });
     expect(normalizeBudget(null)).toMatchObject({ actualUsd: 0, priceBookVersion: "—" });
   });
+});
+
+it("shows registry product names after reload", () => {
+  expect(providerLabel("glm-acp-agent")).toBe("GLM Agent");
+  const [account] = normalizeQuotaSnapshot({ accounts: [{instance_id: "work", projection: {driver: "acpRegistry:kimi-code"}}] });
+  expect(account?.authProfile).toBe("Kimi Code");
 });

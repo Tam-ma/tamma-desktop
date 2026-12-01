@@ -3,6 +3,7 @@
   popover with the pooled Limits snapshot and a link into Usage & Limits (⌘U).
 -->
 <script lang="ts">
+  import { providerLabel } from "../../usage/model";
   import { Popover } from "bits-ui";
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
@@ -27,7 +28,7 @@
 <Popover.Root bind:open>
   <Popover.Trigger
     class="flex h-7 items-center gap-2 rounded-control px-2 text-xs transition-colors hover:bg-hover data-[state=open]:bg-active {ui.view === 'providers' ? 'bg-active' : ''}"
-    aria-label="Provider limits: {q.provider} {q.account}, session {pct === null ? 'unknown' : `${pct}% used`}"
+    aria-label="Provider limits: {providerLabel(q.provider)} {q.account}, session {pct === null ? 'unknown' : `${pct}% used`}"
     title="Usage & Limits"
     data-testid="quota-pill"
   >

@@ -4,7 +4,7 @@ import type { AccountHome } from "../../../ipc/daemon-ops";
  * modeled on T3 Code's `providerStatus.ts`.
  */
 import { arr, b, n, obj, s, sOrNull } from "../../../ipc/daemon-ops";
-import { canonicalDriverKind, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
+import { canonicalDriverKind, registryLabel, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
 
 export type ProviderAuthState = "authenticated" | "required" | "not_needed" | "unknown";
 
@@ -28,6 +28,7 @@ export interface ProviderInstance {
   readonly instanceId: string;
   readonly driver: string;
   readonly displayName: string;
+  readonly profileEnvVar?: string | null;
   readonly accountHome?: AccountHome;
   readonly accountFolder?: string;
   readonly account: string;
@@ -73,7 +74,7 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
   const loginRaw = arr(o["login_command"]).filter((x): x is string => typeof x === "string" && x.length > 0);
   return {
     driver,
-    binaryName: s(o["binary_name"]) || getDriverMeta(driver)?.defaultBinary || driver,
+    binaryName: s(o["binary_name"]) || getDriverMeta(driver)?.defaultBinary || registryLabel(driver) || driver,
     binaryPath: sOrNull(o["binary_path"]),
     installed: b(o["installed"]),
     version: sOrNull(o["version"]),
@@ -109,6 +110,7 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
     instanceId,
     driver,
     displayName: s(o["display_name"]).trim() || getDriverMeta(driver)?.label || instanceId,
+    profileEnvVar: sOrNull(o["profile_env"]),
     accountHome: typeof obj(o["account_home"])["custom"] === "string"
       ? { custom: String(obj(o["account_home"])["custom"]) }
       : o["account_home"] === "isolated" ? "isolated" : "system",

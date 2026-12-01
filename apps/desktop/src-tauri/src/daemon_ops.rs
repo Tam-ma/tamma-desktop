@@ -269,6 +269,10 @@ pub enum DaemonOp {
         #[serde(default)]
         default_model: Option<String>,
     },
+    ProviderAcpVerify {
+        instance_id: String,
+    },
+    ProviderAcpAgents,
     ProviderDetect {
         #[serde(default)]
         instance_id: Option<String>,
@@ -1528,6 +1532,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             }
             "provider.account.update"
         }
+        DaemonOp::ProviderAcpVerify { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.acp.verify"
+        }
+        DaemonOp::ProviderAcpAgents => "provider.acp.agents",
         DaemonOp::ProviderDetect {
             instance_id,
             driver,

@@ -5,6 +5,7 @@
   including the PROVIDER.QUOTA.RECOVERED auto switch-back.
 -->
 <script lang="ts">
+  import { providerLabel } from "../../usage/model";
   import { FAILOVER_REASON_LABEL, modelLabel } from "../../config/studio";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { AccountStatus, FailoverEntry, ProviderAccount } from "../../ipc/types";
@@ -33,7 +34,7 @@
 
   const name = (id: string) => {
     const a = accounts.find((x) => x.id === id);
-    return a ? `${a.provider} ${a.account}` : id;
+    return a ? `${providerLabel(a.provider)} ${a.account}` : id;
   };
   const time = (t: number | null) => (t === null ? "—" : new Date(t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }));
   const ago = (t: number | null) => {
@@ -80,11 +81,11 @@
     {:else}
       <div class="grid gap-3 md:grid-cols-2">
         {#each accounts as a (a.id)}
-          <article class="card flex flex-col gap-3 p-4 {a.status === 'active' ? 'ring-1 ring-ok/40' : ''}" data-testid="account-{a.id}" aria-label="{a.provider} {a.account}">
+          <article class="card flex flex-col gap-3 p-4 {a.status === 'active' ? 'ring-1 ring-ok/40' : ''}" data-testid="account-{a.id}" aria-label="{providerLabel(a.provider)} {a.account}">
             <div class="flex items-start gap-3">
               <span class="flex size-9 items-center justify-center rounded-lg bg-raised text-sm font-bold">{a.provider.slice(0, 1)}</span>
               <div class="min-w-0 flex-1">
-                <p class="truncate text-sm font-semibold">{a.provider} {a.account}</p>
+                <p class="truncate text-sm font-semibold">{providerLabel(a.provider)} {a.account}</p>
                 <p class="truncate text-xs text-muted">{a.plan || "plan unknown"}</p>
               </div>
               <span class="chip {STATUS[a.status].cls}">{STATUS[a.status].label}</span>

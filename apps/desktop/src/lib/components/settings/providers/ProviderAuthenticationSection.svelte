@@ -30,39 +30,54 @@
   } = $props();
 
   let terminalOpen = $state(false);
+  let openedAutomatically = $state(false);
   let busy = $state<"check" | "signout" | null>(null);
   let error = $state<string | null>(null);
 
   const folder = $derived(instance.accountFolder ?? (typeof instance.accountHome === "object" ? instance.accountHome.custom : null));
   const meta = $derived(getDriverMeta(instance.driver));
-  const driverLabel = $derived(meta?.label ?? instance.driver);
+  const driverLabel = $derived(meta?.label ?? instance.displayName);
   const loginCmd = $derived(
-    detection?.loginCommand?.join(" ") ?? meta?.loginCommandDisplay ?? `${instance.driver} login`,
+    detection?.loginCommand?.join(" ") ?? meta?.loginCommandDisplay ?? driverLabel,
   );
   const installed = $derived(detection?.installed ?? false);
   const signedIn = $derived(detection?.authState === "authenticated");
 
   $effect(() => {
-    if (autoOpenTerminal && installed && !signedIn && !daemonOffline) {
+    if (!openedAutomatically && autoOpenTerminal && installed && !signedIn && !daemonOffline) {
+      openedAutomatically = true;
       terminalOpen = true;
     }
   });
 
   $effect(() => {
-    if (!terminalOpen || daemonOffline || signedIn) return;
+    if (!terminalOpen || daemonOffline || signedIn || error) return;
     let pending = false;
     const timer = setInterval(async () => {
       if (pending) return;
       pending = true;
-      try { await recheck(); } finally { pending = false; }
+      try {
+        await onRefreshDetection();
+        if (detection?.authState === "authenticated") {
+          terminalOpen = false;
+          void usage.checkAccount(instance.instanceId);
+        }
+      } catch {
+        /* Keep the last explicit sign-in result visible. */
+      } finally {
+        pending = false;
+      }
     }, 4000);
     return () => clearInterval(timer);
   });
 
-  async function recheck(): Promise<void> {
+  async function recheck(verify = false): Promise<void> {
     busy = "check";
     error = null;
     try {
+      if (verify && installed && instance.driver.startsWith("acpRegistry:")) {
+        await daemon.request("daemon_call", { op: { op: "provider_acp_verify", instance_id: instance.instanceId } });
+      }
       await onRefreshDetection();
       if (detection?.authState === "authenticated") {
         terminalOpen = false;
@@ -148,7 +163,7 @@
         class="btn btn-sm btn-ghost"
         disabled={busy !== null}
         data-testid="provider-recheck-btn"
-        onclick={() => void recheck()}
+        onclick={() => void recheck(true)}
       >
         <Icon name="refresh" size={12} />{busy === "check" ? "Checking…" : "Check status"}
       </button>
@@ -171,7 +186,7 @@
       instanceId={instance.instanceId}
       {driverLabel}
       loginCommandDisplay={loginCmd}
-      onExit={() => void recheck()}
+      onExit={(code) => void recheck(code === 0)}
       onCancel={() => (terminalOpen = false)}
     />
   {/if}

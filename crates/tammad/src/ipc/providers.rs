@@ -215,12 +215,19 @@ fn call(
         "provider.account.register" => hub.register(params::<RegisterSpec>(raw)?),
         "provider.account.update" => hub.update(params::<InstanceUpdateSpec>(raw)?),
         "provider.account.list" => Ok(hub.list(params::<ListParams>(raw)?.include_removed)),
+        "provider.acp.verify" => {
+            hub.verify_acp_session(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.acp.agents" => hub.acp_agents(),
         "provider.detect" => hub.detect(params::<DetectSpec>(raw)?),
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
-            let launch = hub
-                .login_terminal_launch(&p.instance_id)
-                .map_err(hub_error)?;
+            let Some(launch) = hub
+                .prepare_login_terminal(&p.instance_id)
+                .map_err(hub_error)?
+            else {
+                return Ok(serde_json::json!({"acp_authenticate": true}));
+            };
             let size = tamma_pty::TermSize {
                 rows: p.rows.unwrap_or(24).clamp(4, 200),
                 cols: p.cols.unwrap_or(88).clamp(20, 500),

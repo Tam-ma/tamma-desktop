@@ -9,6 +9,7 @@
   import AccountFolder from "./AccountFolder.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { untrack } from "svelte";
+  import { i18n } from "../../../i18n/i18n.svelte";
   import { Dialog } from "bits-ui";
   import { daemon } from "../../../stores/daemon.svelte";
   import Icon from "../../primitives/Icon.svelte";
@@ -26,6 +27,8 @@
     FEATURED_DRIVERS,
     getDriverMeta,
     MORE_DRIVERS,
+    registryDrivers,
+    type ProviderDriverMeta,
     type ProviderDriverKind,
   } from "./providerDriverMeta";
   import {
@@ -60,6 +63,17 @@
 
   let step = $state(0);
   let selectedDriver = $state<ProviderDriverKind>("claudeAgent");
+  let agents = $state<ProviderDriverMeta[]>([]);
+  let catalogFailed = $state(false);
+  async function loadAgents() {
+    try {
+      agents = registryDrivers(await daemon.request("daemon_call", { op: { op: "provider_acp_agents" } }));
+      catalogFailed = agents.length === 0;
+    } catch {
+      catalogFailed = true;
+    }
+  }
+
   let showMore = $state(false);
   let drafts = $state<Record<string, ProviderIdentityDraft>>({});
   let probingAll = $state(false);
@@ -70,7 +84,8 @@
   let error = $state<string | null>(null);
   let createdInstance = $state<ProviderInstance | null>(null);
 
-  const selectedMeta = $derived(getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
+  const selectedMeta = $derived(agents.find((agent) => agent.driverKind === selectedDriver) ?? getDriverMeta(selectedDriver) ?? FEATURED_DRIVERS[0]!);
+  const isolationUnavailable = $derived(selectedDriver.startsWith("acpRegistry:") && !selectedMeta.profileEnvVar);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -98,12 +113,12 @@
   ]);
 
   function resetFolder(driver: ProviderDriverKind) {
-    const folderVariable = getDriverMeta(driver)?.profileEnvVar;
+    const folderVariable = getDriverMeta(driver)?.profileEnvVar ?? providerSettingsStore.instances.find(i => i.driver === driver)?.profileEnvVar;
     const alreadyUsed = providerSettingsStore.instances.some(instance => {
       const tool = getDriverMeta(instance.driver);
       return tool?.driverKind === driver || (!!folderVariable && tool?.profileEnvVar === folderVariable);
     });
-    accountHome = alreadyUsed ? "isolated" : "system";
+    accountHome = alreadyUsed && (!driver.startsWith("acpRegistry:") || !!folderVariable) ? "isolated" : "system";
   }
 
   function resetWizard(): void {
@@ -161,6 +176,7 @@
     if (open) {
       untrack(resetWizard);
       void probeAll();
+      void loadAgents();
     }
   });
 
@@ -397,7 +413,17 @@
               </div>
             {/if}
 
-
+            <label class="flex flex-col gap-1 text-xs font-medium">
+              {i18n.t("providers.acpAgents")}
+              <select class="field" value={selectedDriver.startsWith("acpRegistry:") ? selectedDriver : ""}
+                onchange={(event) => { selectedDriver = event.currentTarget.value as ProviderDriverKind; resetFolder(selectedDriver); }}>
+                <option value="" disabled>{i18n.t("providers.chooseAgent")}</option>
+                {#each agents as agent (agent.driverKind)}
+                  <option value={agent.driverKind} disabled={!agent.available}>{agent.label}</option>
+                {/each}
+              </select>
+            </label>
+            {#if catalogFailed}<p class="text-xs text-muted">{i18n.t("providers.registryUnavailable")}</p>{/if}
           </div>
         {:else if step === 1}
           <div class="flex flex-col gap-4" data-testid="wizard-panel-setup">
@@ -434,7 +460,11 @@
                 <p class="truncate font-mono text-2xs text-muted">{activeDetection.binaryPath}</p>
               {:else if activeDetection && !activeDetection.installed}
                 <p class="text-xs text-muted">
+                  {#if selectedMeta.installHint}
+                    {i18n.t("providers.installAgent")}<code class="mt-1 block break-all select-all">{selectedMeta.installHint}</code>
+                  {:else}
                   Install <code class="font-mono text-fg">{selectedMeta.defaultBinary}</code> or enter its full path below. You can still finish adding this instance now.
+                  {/if}
                 </p>
               {/if}
 
@@ -452,7 +482,11 @@
               </label>
             </div>
 
-            <AccountFolder bind:home={accountHome} custom={!!selectedMeta.profileEnvVar} />
+            {#if isolationUnavailable}
+              <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
+            {:else}
+              <AccountFolder bind:home={accountHome} custom={!!selectedMeta.profileEnvVar} />
+            {/if}
 
             <!-- Identity -->
             <div class="flex flex-wrap items-end gap-3">

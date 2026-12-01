@@ -22,6 +22,7 @@
     type RingLine,
   } from "../../../terminal/session";
   import { safeUserCode, safeVerificationUri } from "../../../usage/provider-setup";
+  import ProviderSetup from "../../usage/ProviderSetup.svelte";
   import Icon from "../../primitives/Icon.svelte";
 
   let {
@@ -40,6 +41,7 @@
     onCancel?: () => void;
   } = $props();
 
+  let acpLogin = $state(false);
   let terminalId = $state<string | null>(null);
   let commandText = $state("");
   let lines = $state<RingLine[]>([]);
@@ -181,6 +183,10 @@
         op: { op: "provider_login_terminal_start", instance_id: instanceId, rows: 22, cols: 88 },
       });
       const o = obj(raw);
+      if (o["acp_authenticate"] === true) {
+        acpLogin = true;
+        return;
+      }
       const info = normalizeTerminal(o["terminal"]);
       if (!info) {
         throw new Error("Could not start sign-in terminal.");
@@ -266,6 +272,9 @@
   });
 </script>
 
+{#if acpLogin}
+  <ProviderSetup {instanceId} initialLogin onClose={onCancel} />
+{:else}
 <div
   class="flex flex-col gap-2 rounded-lg border border-line bg-bg p-2.5"
   data-testid="provider-auth-terminal"
@@ -365,3 +374,4 @@
     </p>
   {/if}
 </div>
+{/if}

@@ -83,6 +83,8 @@ export type DaemonOp =
       models?: string[];
       default_model?: string;
     }
+  | { op: "provider_acp_verify"; instance_id: string }
+  | { op: "provider_acp_agents" }
   | { op: "provider_detect"; instance_id?: string; driver?: string; binary?: string }
   | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }
   | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }

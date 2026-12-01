@@ -47,7 +47,7 @@ export function deriveAvailableInstanceId(
   defaultLabel: string,
   existingIds: ReadonlySet<string>,
 ): string {
-  const basePrefix = driver === "claudeAgent" ? "claude" : driver.toLowerCase();
+  const basePrefix = driver === "claudeAgent" ? "claude" : driver.replace(/^acpRegistry:/, "").toLowerCase();
   const labelSlug = slugifySegment(label);
   const defaultSlug = slugifySegment(defaultLabel);
   const candidate =

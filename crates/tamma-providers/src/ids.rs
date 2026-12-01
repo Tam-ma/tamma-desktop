@@ -221,7 +221,32 @@ impl DriverKind {
             DriverKind::Codex | DriverKind::OpenAiApi => "openai".into(),
             DriverKind::Antigravity | DriverKind::Gemini => "google".into(),
             DriverKind::Ollama | DriverKind::LmStudio => "local".into(),
-            DriverKind::AcpRegistry(slug) => slug.clone(),
+            DriverKind::AcpRegistry(slug) => match slug.as_str() {
+                "kimi" | "kimi-code" => "moonshot".into(),
+                "glm-acp-agent" => "zhipu".into(),
+                "qwen-code" => "alibaba".into(),
+                "claude-acp" => "anthropic".into(),
+                "codex-acp" => "openai".into(),
+                "gemini" | "antigravity-acp" => "google".into(),
+                "opencode-v2" => "opencode".into(),
+                other => other.into(),
+            },
+            other => other.wire(),
+        }
+    }
+
+    /// Registry adapters for a native CLI can share the same on-disk system sign-in.
+    pub(crate) fn system_tool(&self) -> String {
+        match self {
+            DriverKind::AcpRegistry(id) => match id.as_str() {
+                "claude-acp" => "claudeAgent",
+                "codex-acp" => "codex",
+                "antigravity-acp" => "antigravity",
+                "pi-acp" => "pi",
+                "opencode-v2" => "opencode",
+                other => other,
+            }
+            .to_owned(),
             other => other.wire(),
         }
     }
