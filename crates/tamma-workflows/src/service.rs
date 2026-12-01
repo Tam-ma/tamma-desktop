@@ -67,6 +67,8 @@ pub struct Ports {
     pub workspace: Option<Arc<tamma_git::Workspace>>,
     /// Provider accounts, quotas and costs for the orchestrator's read tools.
     pub hub: Option<Arc<tamma_providers::ProviderHub>>,
+    /// Native runtime hosting the headless browser broker for visual UI verification.
+    pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
 }
 
 impl Default for Ports {
@@ -80,6 +82,7 @@ impl Default for Ports {
             chat: Arc::new(LocalChat),
             workspace: None,
             hub: None,
+            native: None,
         }
     }
 }

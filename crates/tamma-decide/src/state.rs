@@ -221,6 +221,7 @@ pub enum StageKind {
     Plan,
     TestPlan,
     Implement,
+    VisualVerify,
     Review,
     DiffReview,
     Triage,
@@ -233,6 +234,8 @@ impl StageKind {
         let lower = stage_id.trim().to_ascii_lowercase();
         if lower.contains("diff_review") || lower.contains("diff-review") {
             Self::DiffReview
+        } else if lower.contains("visual_verify") || lower.contains("visual-verify") {
+            Self::VisualVerify
         } else if lower.contains("review") {
             Self::Review
         } else if lower.contains("test_plan") || lower.contains("test-plan") {

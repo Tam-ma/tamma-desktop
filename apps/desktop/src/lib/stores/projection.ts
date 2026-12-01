@@ -120,6 +120,7 @@ export const PROJECTED_TYPES = [
   "WORKFLOW.STAGE.COMPLETED",
   "WORKFLOW.STAGE.FAILED",
   "WORKFLOW.EFFECT.COMPLETED",
+  "WORKFLOW.VISUAL_VERIFY.COMPLETED",
   "WORKFLOW.COMPLETION.CHECKED",
   "PROVIDER_RUN.TURN.STREAMED",
   "THREAD.MESSAGE.DELIVERED",
@@ -198,6 +199,7 @@ const WORKFLOW_STAGE_META: Record<string, { title: string; agent: string }> = {
   plan: { title: "Plan", agent: "planner" },
   test_spec: { title: "Plan tests", agent: "tester" },
   implement: { title: "Implement", agent: "implementer" },
+  visual_verify: { title: "Check app screens", agent: "tester" },
   diff_review: { title: "Review changes", agent: "reviewer" },
   push: { title: "Push changes", agent: "forge" },
   pr: { title: "Open pull request", agent: "forge" },
@@ -1367,6 +1369,32 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const project = str(p, "project_id");
       const base = str(p, "local_merge_base");
       if (project && base) state.localMergeBases[project] = base;
+      return;
+    }
+    case "WORKFLOW.VISUAL_VERIFY.COMPLETED": {
+      const workflowId = str(p, "workflow_id");
+      if (!workflowId) return;
+      const run = state.workflowRuns[workflowId];
+      const projectId = str(p, "project_id") ?? run?.projectId ?? "default";
+      const stageId = str(p, "stage_id") ?? "visual_verify";
+      const passed = bool(p, "passed") ?? true;
+      const skipped = bool(p, "skipped") ?? false;
+      upsertWorkflowStageSubThread(state, {
+        workflowId,
+        projectId,
+        stageId,
+        status: !passed && !skipped ? "error" : "done",
+        ...(!passed && !skipped
+          ? {
+              failure: {
+                code: "VISUAL_VERIFY.FAILED",
+                message: "Screen checks found visual issues that block completion.",
+                details: { finding_count: p["finding_count"], screenshot_count: p["screenshot_count"] },
+              },
+            }
+          : {}),
+      });
+      syncProjectWorkflowStatus(state, projectId);
       return;
     }
     case "WORKFLOW.COMPLETION.CHECKED": {

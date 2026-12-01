@@ -431,3 +431,32 @@ fn external_grant_is_single_tab_and_scope_bound() {
     assert_eq!(pop["transfers"], "url_only");
     assert_eq!(pop["telemetry_url"], "https://app.test/x?token=[REDACTED]");
 }
+
+#[test]
+fn headless_sessions_enforce_ephemeral_profile_and_never_open_visible_tab() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualClock::new(0);
+    let headless = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    let rt = runtime(dir.path(), &clock, std::slice::from_ref(&headless));
+
+    // Even if a caller asks for a persistent profile on HeadlessChromium, the broker forces ephemeral.
+    let s = call(
+        &rt,
+        "browser.session.open",
+        json!({"thread_id": "t-qa", "backend": "headless_chromium", "profile": "default", "url": "http://127.0.0.1:8080/"}),
+    )
+    .unwrap();
+    assert_eq!(s["backend"], "headless_chromium");
+    assert_eq!(s["profile_id"], "ephemeral");
+    assert_eq!(s["profile_kind"], "ephemeral");
+    assert_eq!(s["capabilities"]["headless"], true);
+
+    let sid = s["session_id"].as_str().unwrap();
+    let closed = call(
+        &rt,
+        "browser.session.close",
+        json!({"thread_id": "t-qa", "session_id": sid}),
+    )
+    .unwrap();
+    assert_eq!(closed["ephemeral_cleaned"], true);
+}

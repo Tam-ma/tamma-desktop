@@ -15,6 +15,8 @@ use crate::error::{CuError, Result};
 pub enum BackendKind {
     /// Native child WebView (`wry`) inside the Browser split pane.
     WryChild,
+    /// Dedicated headless Chromium / Chrome instance with an ephemeral profile (never a visible window or tab).
+    HeadlessChromium,
     /// An external Chromium debug profile over a local CDP endpoint.
     CdpChromium,
     /// A tab-scoped extension bridge in an existing browser profile.
@@ -24,8 +26,9 @@ pub enum BackendKind {
 }
 
 impl BackendKind {
-    pub const ALL: [BackendKind; 4] = [
+    pub const ALL: [BackendKind; 5] = [
         BackendKind::WryChild,
+        BackendKind::HeadlessChromium,
         BackendKind::CdpChromium,
         BackendKind::ExtensionTab,
         BackendKind::SafariWebdriver,
@@ -34,6 +37,7 @@ impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
             BackendKind::WryChild => "wry_child",
+            BackendKind::HeadlessChromium => "headless_chromium",
             BackendKind::CdpChromium => "cdp_chromium",
             BackendKind::ExtensionTab => "extension_tab",
             BackendKind::SafariWebdriver => "safari_webdriver",
@@ -42,7 +46,12 @@ impl BackendKind {
 
     /// External backends attach to a tab the person already has open.
     pub fn is_external(self) -> bool {
-        !matches!(self, BackendKind::WryChild)
+        !matches!(self, BackendKind::WryChild | BackendKind::HeadlessChromium)
+    }
+
+    /// Headless backends never create a visible window or hidden visible browser tab.
+    pub fn is_headless(self) -> bool {
+        matches!(self, BackendKind::HeadlessChromium)
     }
 }
 
@@ -117,6 +126,7 @@ pub enum PasskeySupport {
 pub struct BackendCapabilities {
     pub backend: BackendKind,
     pub available: bool,
+    pub headless: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     pub supported: Vec<PreviewOp>,
@@ -218,6 +228,13 @@ pub struct ScreenshotInfo {
     pub digest: String,
 }
 
+/// Captured PNG screenshot bytes plus metadata (for local run artifacts outside the repo).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenshotCapture {
+    pub info: ScreenshotInfo,
+    pub png_bytes: Vec<u8>,
+}
+
 /// What a new tab binds to.
 #[derive(Debug, Clone, Copy)]
 pub enum TabTarget<'a> {
@@ -261,6 +278,14 @@ pub trait BrowserBackend: Send + Sync + Debug {
     fn screenshot(&self, _tab: &str) -> Result<ScreenshotInfo> {
         unsupported(self.kind(), PreviewOp::Screenshot)
     }
+    /// Captures a PNG screenshot with raw image bytes for artifact persistence.
+    fn capture_screenshot_png(&self, _tab: &str) -> Result<ScreenshotCapture> {
+        unsupported(self.kind(), PreviewOp::Screenshot)
+    }
+    /// Evaluates a JavaScript expression in the page and returns its JSON value (headless audits).
+    fn evaluate_json(&self, _tab: &str, _script: &str) -> Result<serde_json::Value> {
+        unsupported(self.kind(), PreviewOp::Snapshot)
+    }
     fn console(&self, _tab: &str) -> Result<Vec<ConsoleEntry>> {
         unsupported(self.kind(), PreviewOp::Console)
     }
@@ -300,6 +325,9 @@ impl UnattachedBackend {
                 "the native child WebView is hosted by the Desktop shell, which is not attached"
                     .to_owned()
             }
+            BackendKind::HeadlessChromium => {
+                "no Chromium-based browser binary was found for headless execution".to_owned()
+            }
             BackendKind::CdpChromium => {
                 "no authorized local CDP endpoint is attached by the Desktop broker".to_owned()
             }
@@ -322,6 +350,7 @@ impl BrowserBackend for UnattachedBackend {
         BackendCapabilities {
             backend: self.kind,
             available: false,
+            headless: self.kind.is_headless(),
             reason: Some(self.reason()),
             supported: Vec::new(),
             persistent_profiles: false,

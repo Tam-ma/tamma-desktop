@@ -906,4 +906,9 @@ export const ar: Record<MessageKey, string> = {
   "fastDecisions.act.disabledStatus": "Fast decisions are back to compare-only.",
   "fastDecisions.act.saveError": "Could not update this fast decisions setting.",
   "fastDecisions.sharedDecisionsLabel": "Shared decisions",
+  "visualVerify.stageTitle": "Check app screens",
+  "visualVerify.passed": "App screens checked with no visual issues.",
+  "visualVerify.failed": "App screen checks found {count} issue(s).",
+  "visualVerify.skipped": "App screen checks skipped for this project.",
+  "visualVerify.blockedCompletion": "Visual screen checks must pass before this work can finish.",
 };

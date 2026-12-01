@@ -33,6 +33,7 @@ mod review_history;
 pub mod schedule;
 pub mod service;
 pub mod tasks;
+pub mod visual_verify;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};

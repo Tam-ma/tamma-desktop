@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tamma-computer-use.workspace = true
 tamma-decide.workspace = true
 tamma-core.workspace = true
 tamma-git.workspace = true

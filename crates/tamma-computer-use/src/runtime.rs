@@ -61,7 +61,7 @@ impl Backends {
     pub fn platform_default() -> Self {
         let runner: Arc<dyn CommandRunner> = Arc::new(SystemRunner);
         Backends {
-            browser: Vec::new(),
+            browser: vec![Arc::new(crate::browser::HeadlessChromiumBackend::auto())],
             devices: vec![
                 Arc::new(SimctlBackend::new(runner.clone())),
                 Arc::new(AdbBackend::new(runner.clone())),

@@ -46,7 +46,9 @@ impl FakeBrowserBackend {
     /// A backend of `kind` with that backend's realistic supported subset.
     pub fn new(kind: BackendKind) -> Self {
         let supported = match kind {
-            BackendKind::WryChild | BackendKind::CdpChromium => PreviewOp::ALL.to_vec(),
+            BackendKind::WryChild | BackendKind::HeadlessChromium | BackendKind::CdpChromium => {
+                PreviewOp::ALL.to_vec()
+            }
             BackendKind::ExtensionTab => PreviewOp::ALL
                 .into_iter()
                 .filter(|op| !matches!(op, PreviewOp::Recording | PreviewOp::Viewport))
@@ -209,6 +211,7 @@ impl BrowserBackend for FakeBrowserBackend {
         BackendCapabilities {
             backend: self.kind,
             available: true,
+            headless: self.kind.is_headless(),
             reason: None,
             supported: self.supported.clone(),
             persistent_profiles: matches!(self.kind, BackendKind::WryChild),

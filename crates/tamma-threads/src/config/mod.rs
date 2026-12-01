@@ -1178,7 +1178,12 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
     {
         out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P3–P7 modes, probability thresholds, positive deadlines and retry budgets"));
     }
-    for key in ["test_command", "lint_command", "build_command"] {
+    for key in [
+        "test_command",
+        "lint_command",
+        "build_command",
+        "preview_command",
+    ] {
         if !v["project"][key].as_array().is_some_and(|args| {
             args.len() <= 64
                 && args.iter().all(|a| {
@@ -1190,6 +1195,32 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
                 "CONFIG.INVALID_VALUE",
                 format!("project.{key}"),
                 "expected a command argument array",
+            ));
+        }
+    }
+    if let Some(url) = v["project"].get("preview_url") {
+        let ok = url.as_str().is_some_and(|s| {
+            s.is_empty()
+                || (s.len() <= 2048
+                    && !s.chars().any(char::is_control)
+                    && (s.starts_with("http://") || s.starts_with("https://")))
+        });
+        if !ok {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                "project.preview_url",
+                "expected empty string or http(s) URL",
+            ));
+        }
+    }
+    if let Some(mode) = v["project"].get("visual_verify") {
+        let ok =
+            mode.is_boolean() || matches!(mode.as_str(), Some("auto" | "enabled" | "disabled"));
+        if !ok {
+            out.push(Diagnostic::error(
+                "CONFIG.INVALID_VALUE",
+                "project.visual_verify",
+                "expected \"auto\", \"enabled\", \"disabled\", or a boolean",
             ));
         }
     }

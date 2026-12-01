@@ -55,6 +55,11 @@ const englishFallback = new Set([
   "fastDecisions.act.disabledStatus",
   "fastDecisions.act.saveError",
   "fastDecisions.sharedDecisionsLabel",
+  "visualVerify.stageTitle",
+  "visualVerify.passed",
+  "visualVerify.failed",
+  "visualVerify.skipped",
+  "visualVerify.blockedCompletion",
 ]);
 
 const keys = Object.keys(en) as MessageKey[];

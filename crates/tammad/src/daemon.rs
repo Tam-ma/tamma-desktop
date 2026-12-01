@@ -323,6 +323,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     let decisions: Arc<dyn tamma_decide::DecisionEngine> =
         config.decision_engine.clone().unwrap_or(decisions);
     server_state.providers = open_providers(&store, provider_config, decisions.clone()).await;
+    server_state.native = open_native(&store, &config).await;
     let forge_connectors = Arc::new(std::sync::OnceLock::new());
     server_state.workflows = open_workflows(
         &store,
@@ -332,6 +333,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.turns.clone(),
         forge_connectors.clone(),
         decisions,
+        server_state.native.clone(),
     )
     .await;
     if let Some(wf) = &server_state.workflows {
@@ -394,7 +396,6 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     server_state.lawh = open_lawh(&store, &config, server_state.workflows.clone()).await;
     server_state.saqr = open_saqr(&store, &config).await;
-    server_state.native = open_native(&store, &config).await;
     server_state.native_consent_executable = config
         .native_consent_executable
         .as_ref()
@@ -533,6 +534,7 @@ async fn open_providers(
 
 /// Opens the workflow runtime (documents, lifecycle, orchestrator, governance, schedules). A
 /// corrupt workflow database disables the D4 methods instead of failing daemon startup.
+#[allow(clippy::too_many_arguments)]
 async fn open_workflows(
     store: &Store,
     config: &DaemonConfig,
@@ -541,6 +543,7 @@ async fn open_workflows(
     turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
     connectors: Arc<std::sync::OnceLock<std::sync::Weak<tamma_connectors::Connectors>>>,
     decisions: Arc<dyn tamma_decide::DecisionEngine>,
+    native: Option<Arc<tamma_computer_use::NativeRuntime>>,
 ) -> Option<Arc<tamma_workflows::Workflows>> {
     let mut cfg = config.workflows.clone();
     if !config.workflow_ports_injected {
@@ -572,6 +575,9 @@ async fn open_workflows(
     }
     if cfg.ports.hub.is_none() {
         cfg.ports.hub = hub;
+    }
+    if cfg.ports.native.is_none() {
+        cfg.ports.native = native;
     }
     let sink = tamma_workflows::store_sink(store.clone());
     match tokio::task::spawn_blocking(move || tamma_workflows::Workflows::open(cfg, sink)).await {
