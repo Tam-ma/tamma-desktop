@@ -325,6 +325,8 @@
   <Dialog.Portal>
     <Dialog.Overlay class="fixed inset-0 z-40 bg-scrim" />
     <Dialog.Content
+      escapeKeydownBehavior={busy || syncing ? "ignore" : "close"}
+      interactOutsideBehavior={busy || syncing ? "ignore" : "close"}
       class="pop-surface fixed top-1/2 left-1/2 z-50 flex max-h-[85vh] w-full max-w-lg -translate-x-1/2 -translate-y-1/2 flex-col gap-4 overflow-y-auto p-5"
       data-testid="connector-connect-dialog"
     >
@@ -367,7 +369,7 @@
                 <div class="rounded-lg border border-line bg-surface-2 p-3" data-testid="gh-cli-confirm">
                   <p class="font-medium text-fg">Read your GitHub CLI sign-in?</p>
                   <p class="mt-1 text-muted">
-                    Tamma will read your current GitHub CLI token once and save it in a local owner-only file in Tamma's credential folder on this computer (protected by file permissions, not application-level encryption). It is never shown or logged.
+                    Tamma will read your current GitHub CLI token once and save it in a local file in Tamma’s credential folder. On Windows, the file inherits the folder’s access permissions. On macOS and Linux, only your user account has file permissions. It is never shown or logged.
                   </p>
                   <div class="mt-2.5 flex items-center gap-2">
                     <button

@@ -191,6 +191,7 @@ pub struct Connectors {
     git: Option<tamma_git::Git>,
     locks: tamma_git::RepoLocks,
     flush_lock: Mutex<()>,
+    credential_change: Mutex<()>,
     /// Supplies accepted D4 documents for publication (`None` → repository sources only).
     documents: Mutex<Option<DocumentSource>>,
 }
@@ -249,6 +250,7 @@ impl Connectors {
             git,
             locks: tamma_git::RepoLocks::new(),
             flush_lock: Mutex::new(()),
+            credential_change: Mutex::new(()),
             documents: Mutex::new(None),
         };
         Ok(svc)
@@ -265,6 +267,16 @@ impl Connectors {
 
     /// Dispatches one JSON-RPC method.
     pub fn call(&self, method: &str, principal: &str, raw: Value) -> Result<Value> {
+        // Staging and pruning span two stores and must be serialized with each other.
+        let _credential_change = matches!(
+            method,
+            "connector.account.bind" | "connector.account.remove"
+        )
+        .then(|| {
+            self.credential_change
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
         match method {
             "connector.account.bind" => self.account_bind(raw, principal),
             "connector.account.list" => self.account_list(raw),

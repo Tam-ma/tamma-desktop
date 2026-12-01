@@ -8,6 +8,7 @@
 //!   forwards it to `tammad`'s `connector.account.bind` (which stores it in the connector vault).
 //!   The token never crosses into the WebView and is never logged or echoed in errors.
 
+use command_group::CommandGroup;
 use serde::Serialize;
 use serde_json::Value;
 use std::io::Read;
@@ -55,10 +56,10 @@ pub fn run_command_with_timeout(
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn().map_err(CommandRunError::Spawn)?;
+    let mut child = cmd.group_spawn().map_err(CommandRunError::Spawn)?;
 
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.inner().stdout.take();
+    let stderr_pipe = child.inner().stderr.take();
 
     let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
         let mut buf = Vec::new();
@@ -77,26 +78,26 @@ pub fn run_command_with_timeout(
 
     let deadline = Instant::now() + timeout;
     let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st,
-            Ok(None) => {
-                let now = Instant::now();
-                if now >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
-                    return Err(CommandRunError::TimedOut);
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                std::thread::sleep(remaining.min(Duration::from_millis(15)));
+        match child.inner().try_wait() {
+            Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
+                break status
             }
-            Err(e) => {
+            Ok(_) if Instant::now() < deadline => {
+                std::thread::sleep(
+                    deadline
+                        .saturating_duration_since(Instant::now())
+                        .min(Duration::from_millis(10)),
+                );
+            }
+            result => {
                 let _ = child.kill();
-                let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
-                return Err(CommandRunError::Io(e));
+                // Reap asynchronously. Pipe holders outside the group cannot extend the deadline.
+                std::thread::spawn(move || {
+                    let _ = child.inner().wait();
+                });
+                return Err(result
+                    .err()
+                    .map_or(CommandRunError::TimedOut, CommandRunError::Io));
             }
         }
     };
@@ -414,6 +415,19 @@ github.com
             "hanging process was not killed promptly: {:?}",
             start.elapsed()
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descendant_pipe_is_bounded_by_deadline() {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "sleep 3 & exit 0"]);
+        let start = Instant::now();
+        assert!(matches!(
+            run_command_with_timeout(&mut cmd, Duration::from_millis(150)),
+            Err(CommandRunError::TimedOut)
+        ));
+        assert!(start.elapsed() < Duration::from_secs(2));
     }
 
     #[cfg(unix)]

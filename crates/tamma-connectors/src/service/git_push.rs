@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, path::Path};
 use super::Connectors;
 use crate::{
     error::{ConnectorError, Result},
-    http::{status_error, Api, Auth},
+    http::{Api, Auth},
     ids::ConnectorKind,
 };
 use tamma_git::runner::{is_full_oid, Git};
@@ -46,9 +46,6 @@ fn publish(
         None,
         None,
     )?;
-    if !raw.is_success() {
-        return Err(status_error(&raw, false));
-    }
     let mut refs = BTreeMap::new();
     for line in packets(&raw.body)? {
         let record = line.split(|b| *b == 0).next().unwrap_or_default();
@@ -96,9 +93,6 @@ fn publish(
         Some("application/x-git-receive-pack-request"),
         Some(body),
     )?;
-    if !raw.is_success() {
-        return Err(status_error(&raw, true));
-    }
     let status = packets(&raw.body)?;
     if !status.contains(&b"unpack ok\n".as_slice())
         || !status.contains(&format!("ok {branch}\n").as_bytes())

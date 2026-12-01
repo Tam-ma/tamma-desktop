@@ -258,15 +258,15 @@ fn disconnect_surfaces_cleanup_failure_and_keeps_account_for_retry() {
     let err = fx.err("connector.account.remove", json!({"account_id": "gh-lock"}));
     assert_eq!(err.stable_code(), Some("CONNECTOR.CLEANUP_FAILED"));
 
-    // Account must still be active so the user can retry Disconnect, and the secret is still tracked.
+    // A pending removal stays visible so the user can retry cleanup.
     let listed = fx.call("connector.account.list", json!({}));
     assert!(
         listed["accounts"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|a| a["account_id"] == "gh-lock"),
-        "account must remain active when credential cleanup fails"
+            .any(|a| a["account_id"] == "gh-lock" && a["status"] == "removing"),
+        "pending removal must remain visible when credential cleanup fails"
     );
     assert_eq!(fx.vault.generations("gh-lock"), vec![1]);
 
@@ -388,4 +388,20 @@ fn bind_rejects_identity_echoing_submitted_secret() {
         !dumped_events.contains(echoed),
         "echoed secret landed in events"
     );
+}
+
+#[test]
+fn failed_disconnect_commit_leaves_retryable_removing_account() {
+    let fx = Fx::new();
+    fx.bind_github("gh-db", GH_TOKEN_A);
+    let db =
+        rusqlite::Connection::open(fx.dir.path().join("connectors/connectors.sqlite")).unwrap();
+    db.execute_batch("CREATE TRIGGER fail_remove BEFORE UPDATE ON connector_accounts WHEN NEW.status = 'removed' BEGIN SELECT RAISE(ABORT, 'injected failure'); END;").unwrap();
+    let p = json!({"account_id":"gh-db"});
+    fx.err("connector.account.remove", p.clone());
+    let listed = fx.call("connector.account.list", json!({}));
+    assert_eq!(listed["accounts"][0]["status"], "removing");
+    assert!(fx.vault.generations("gh-db").is_empty());
+    db.execute_batch("DROP TRIGGER fail_remove").unwrap();
+    assert_eq!(fx.call("connector.account.remove", p)["removed"], true);
 }

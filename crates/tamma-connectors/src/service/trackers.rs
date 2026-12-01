@@ -12,7 +12,7 @@ use crate::cache::{self, Entity};
 use crate::error::{codes, ConnectorError, Result};
 use crate::events::ev;
 use crate::github_projects::{self as ghp, FieldValue, ProjectField};
-use crate::http::{encode_segment, status_error, Api};
+use crate::http::{encode_segment, Api};
 use crate::ids::validate_remote_id;
 use crate::jira::{self, FieldContext};
 
@@ -203,19 +203,13 @@ fn synced(account_id: &str, payload: Value, source: &str) -> crate::events::Ev {
 
 /// Read-only POST (search APIs): a lost response is never an uncertain effect.
 fn post_read(api: &Api<'_>, path: &str, body: &Value) -> Result<Value> {
-    let resp = api.send("POST", path, Some(body), false)?;
-    if !resp.is_success() {
-        return Err(status_error(&resp, false));
-    }
+    let resp = api.send_checked("POST", path, Some(body), false)?;
     resp.parse_json()
 }
 
 /// Effect POST whose success response may be empty (`204`).
 fn post_effect(api: &Api<'_>, path: &str, body: &Value) -> Result<()> {
-    let resp = api.send("POST", path, Some(body), true)?;
-    if !resp.is_success() {
-        return Err(status_error(&resp, true));
-    }
+    api.send_checked("POST", path, Some(body), true)?;
     Ok(())
 }
 

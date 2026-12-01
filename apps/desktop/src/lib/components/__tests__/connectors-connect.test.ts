@@ -43,6 +43,7 @@ class ConnectorFlowTransport extends DemoTransport {
   ghConnectCalls: unknown[] = [];
   openedUrls: string[] = [];
   openedExternalCommands: string[] = [];
+  bindGate?: Promise<void>;
   failRemove = false;
   failResourcesFor = new Set<string>();
   partialSyncFor = new Set<string>();
@@ -124,6 +125,7 @@ class ConnectorFlowTransport extends DemoTransport {
           return { account: acct, probe: op["probe"] ? { ok: true } : null, sync: synced, budget: { remaining: 4999, limit: 5000 }, mutations: {} };
         }
         case "connector_account_bind": {
+          await this.bindGate;
           const secret = String(op["secret"] ?? "");
           if (secret === FAKE_BAD) {
             throw new TransportError("CONNECTOR.AUTH.EXPIRED", `provider rejected the credential (${FAKE_BAD})`);
@@ -187,7 +189,7 @@ class ConnectorFlowTransport extends DemoTransport {
     return super.request(command as never, args as never);
   }
 
-  private bindAccount(kind: string, host: string, login: string, existingId?: string): MockAccount {
+  bindAccount(kind: string, host: string, login: string, existingId?: string): MockAccount {
     const id = existingId ?? `${kind}.${login.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
     const next: MockAccount = {
       account_id: id,
@@ -397,8 +399,26 @@ describe("In-app connectors setup & CLI installer", () => {
     await userEvent.click(await within(sheet).findByRole("button", { name: /Use your GitHub CLI sign-in/i }));
 
     const confirmPrompt = await within(sheet).findByTestId("gh-cli-confirm");
-    expect(confirmPrompt.textContent).not.toMatch(/\bencrypted\b/i);
-    expect(confirmPrompt.textContent).toMatch(/file permissions|local/i);
+    expect(confirmPrompt.textContent).not.toMatch(/owner-only|\bencrypted\b/i);
+    expect(confirmPrompt).toHaveTextContent(/On Windows, the file inherits the folder.s access permissions/i);
+  });
+
+  it("keeps the dialog open while binding even when Escape is pressed", async () => {
+    const transport = new ConnectorFlowTransport();
+    let finish!: () => void;
+    transport.bindGate = new Promise<void>((resolve) => { finish = resolve; });
+    const view = await openConnectors(transport);
+    await userEvent.click(within(within(view).getByTestId("connector-catalog-linear")).getByRole("button", { name: /^Connect$/i }));
+    const sheet = await screen.findByTestId("connector-connect-dialog");
+    await userEvent.type(within(sheet).getByLabelText(/API key/i), FAKE_LINEAR);
+    await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
+    try {
+      await userEvent.keyboard("{Escape}");
+      expect(screen.getByTestId("connector-connect-dialog")).toHaveAttribute("data-state", "open");
+    } finally {
+      finish();
+    }
+    await within(sheet).findByTestId("connect-signed-in");
   });
 
   it("Connect dialog traps/moves focus inside the modal and closes on Escape", async () => {
@@ -447,15 +467,8 @@ describe("In-app connectors setup & CLI installer", () => {
 
   it("keeps account visible for retry when Disconnect cleanup fails", async () => {
     const transport = new ConnectorFlowTransport();
+    transport.bindAccount("linear", "linear.app", "Ada Linear");
     const view = await openConnectors(transport);
-
-    await userEvent.click(within(within(view).getByTestId("connector-catalog-linear")).getByRole("button", { name: /^Connect$/i }));
-    const sheet = await screen.findByTestId("connector-connect-dialog");
-    await userEvent.type(within(sheet).getByLabelText(/API key/i), FAKE_LINEAR);
-    await userEvent.click(within(sheet).getByRole("button", { name: /Connect account/i }));
-    await within(sheet).findByTestId("connect-signed-in");
-    await userEvent.click(within(sheet).getByRole("button", { name: /^Done$/i }));
-
     transport.failRemove = true;
     const card = await within(view).findByTestId("connector-linear.ada-linear");
     await userEvent.click(within(card).getByRole("button", { name: /Disconnect/i }));

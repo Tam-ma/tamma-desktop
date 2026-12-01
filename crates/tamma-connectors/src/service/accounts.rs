@@ -473,6 +473,12 @@ impl Connectors {
             Ok(active(c)?.into_iter().find(|a| a.identity == identity))
         })?;
         if let Some(e) = &existing {
+            if e.status == "removing" {
+                return Err(ConnectorError::conflict(
+                    codes::CLEANUP_FAILED,
+                    "finish disconnecting this account before reconnecting",
+                ));
+            }
             if e.status == "active" && e.identity != identity && p.account_id.is_none() {
                 return Err(ConnectorError::conflict(
                     codes::STALE_GENERATION,
@@ -634,7 +640,7 @@ impl Connectors {
         })?;
         let list: Vec<Value> = accounts
             .iter()
-            .filter(|a| p.include_removed || a.status == "active")
+            .filter(|a| p.include_removed || a.status != "removed")
             .filter(|a| kind.is_none_or(|k| a.kind == k))
             .map(Account::to_json)
             .collect();
@@ -668,14 +674,16 @@ impl Connectors {
                 ));
             }
         }
-        // Remove stored credentials BEFORE marking the account removed in SQLite. If cleanup
-        // fails, keep the account active so the user gets a plain error and can retry disconnecting.
+        self.tx(|tx| {
+            tx.execute("UPDATE connector_accounts SET status = 'removing', auth_status = 'disconnected', vault_ref = NULL WHERE account_id = ?1 AND status != 'removed'", [&account.account_id])?;
+            Ok(())
+        })?;
         if let Err(e) = self.vault.prune(&account.account_id, None) {
             tracing::warn!(error = %e, account_id = %account.account_id, "removing account credentials failed");
             return Err(ConnectorError::coded(
                 ErrorCode::Internal,
                 codes::CLEANUP_FAILED,
-                "could not remove the saved credential for this account; the account is still connected so you can retry disconnecting",
+                "could not remove the saved credential for this account; retry disconnecting to finish cleanup",
             ));
         }
         let now = tamma_core::now_rfc3339();

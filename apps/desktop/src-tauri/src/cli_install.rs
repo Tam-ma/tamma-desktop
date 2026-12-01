@@ -185,7 +185,17 @@ impl UnixInstallError {
 
 #[cfg(unix)]
 fn file_fingerprint(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
+    use std::{io::Read, os::unix::fs::OpenOptionsExt};
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in &bytes {
         hash ^= u64::from(*b);
@@ -261,6 +271,7 @@ fn is_owned_appimage_copy(dest: &Path, source: &Path, marker: Option<&Path>) -> 
 fn verify_unix_dest_for_install(
     source: &Path,
     dest: &Path,
+    logical_dest: &Path,
     copy_mode: bool,
     marker: Option<&Path>,
 ) -> Result<bool, UnixInstallError> {
@@ -271,7 +282,7 @@ fn verify_unix_dest_for_install(
     };
     if meta.file_type().is_symlink() {
         let target = std::fs::read_link(dest).map_err(UnixInstallError::from_io)?;
-        if is_owned_unix_symlink(&target, dest, source) {
+        if is_owned_unix_symlink(&target, logical_dest, source) {
             return Ok(true);
         }
         return Err(UnixInstallError::ExistingForeign(dest.to_path_buf()));
@@ -289,26 +300,81 @@ fn install_unix_link_with_marker(
     copy_instead_of_link: bool,
     marker: Option<&Path>,
 ) -> Result<(), UnixInstallError> {
-    let existed = verify_unix_dest_for_install(source, dest, copy_instead_of_link, marker)?;
-    if let Some(parent) = dest.parent() {
-        std::fs::create_dir_all(parent).map_err(UnixInstallError::from_io)?;
+    let existed = verify_unix_dest_for_install(source, dest, dest, copy_instead_of_link, marker)?;
+    publish_unix_install(source, dest, copy_instead_of_link, marker, existed)
+}
+
+#[cfg(unix)]
+fn publish_unix_install(
+    source: &Path,
+    dest: &Path,
+    copy_instead_of_link: bool,
+    marker: Option<&Path>,
+    existed: bool,
+) -> Result<(), UnixInstallError> {
+    use rustix::fs::{renameat_with, RenameFlags, CWD};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let parent = dest
+        .parent()
+        .ok_or_else(|| UnixInstallError::ExistingForeign(dest.to_owned()))?;
+    std::fs::create_dir_all(parent).map_err(UnixInstallError::from_io)?;
+    let staging = tempfile::Builder::new()
+        .prefix(".tamma-install-")
+        .tempdir_in(parent)
+        .map_err(UnixInstallError::from_io)?;
+    let next = staging.path().join("next");
+    if copy_instead_of_link {
+        std::fs::copy(source, &next).map_err(UnixInstallError::from_io)?;
+        std::fs::set_permissions(&next, std::fs::Permissions::from_mode(0o755))
+            .map_err(UnixInstallError::from_io)?;
+    } else {
+        std::os::unix::fs::symlink(source, &next).map_err(UnixInstallError::from_io)?;
     }
+    let expected = std::fs::symlink_metadata(&next).map_err(UnixInstallError::from_io)?;
+    let previous = staging.path().join("previous");
+    let publish = |from: &Path| {
+        renameat_with(CWD, from, CWD, dest, RenameFlags::NOREPLACE).map_err(|e| {
+            if e == rustix::io::Errno::EXIST {
+                UnixInstallError::ExistingForeign(dest.to_owned())
+            } else {
+                UnixInstallError::from_io(e.into())
+            }
+        })
+    };
     if existed {
-        std::fs::remove_file(dest).map_err(UnixInstallError::from_io)?;
+        std::fs::rename(dest, &previous).map_err(UnixInstallError::from_io)?;
+    }
+    // Check the entry we actually moved. Another installer may have replaced the
+    // original between discovery and rename. Never unlink a competing destination.
+    let result = (|| {
+        if existed {
+            verify_unix_dest_for_install(source, &previous, dest, copy_instead_of_link, marker)?;
+        }
+        publish(&next)
+    })();
+    if let Err(e) = result {
+        if existed && publish(&previous).is_err() {
+            // A competing entry occupies dest. Preserve the displaced file for recovery.
+            let saved = staging.keep();
+            return Err(UnixInstallError::Io(std::io::Error::other(format!(
+                "destination changed during installation; previous entry retained at {}",
+                saved.join("previous").display()
+            ))));
+        }
+        return Err(e);
+    }
+    let installed = std::fs::symlink_metadata(dest).map_err(UnixInstallError::from_io)?;
+    if (installed.dev(), installed.ino()) != (expected.dev(), expected.ino()) {
+        return Err(UnixInstallError::ExistingForeign(dest.to_owned()));
     }
     if copy_instead_of_link {
-        std::fs::copy(source, dest).map_err(UnixInstallError::from_io)?;
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))
-            .map_err(UnixInstallError::from_io)?;
-        if let (Some(marker_path), Some(fp)) = (marker, file_fingerprint(dest)) {
+        if let (Some(marker_path), Some(fp)) = (marker, file_fingerprint(source)) {
             if let Some(parent) = marker_path.parent() {
                 let _ = std::fs::create_dir_all(parent);
             }
             let _ = std::fs::write(marker_path, fp);
         }
-    } else {
-        std::os::unix::fs::symlink(source, dest).map_err(UnixInstallError::from_io)?;
     }
     Ok(())
 }
@@ -358,20 +424,10 @@ fn build_macos_admin_shell_script(source: &Path, dest: &Path) -> Result<String, 
         ));
     }
     let sq = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-    let sidecar = expected_sidecar_name();
+    // The privileged fallback only creates absent links. An existing identical link
+    // needs no update, and stale links require explicit removal by the administrator.
     Ok(format!(
-        "src={src}; dst={dst}; mkdir -p {parent} || exit 1; \
-if [ -L \"$dst\" ]; then \
-  cur=$(readlink \"$dst\") || exit 1; \
-  case \"$cur\" in \
-    \"$src\"|*/TammaDesktop.app/Contents/MacOS/tamma|*/TammaDesktop.app/Contents/MacOS/{sidecar}) rm -f \"$dst\" && ln -s \"$src\" \"$dst\" ;; \
-    *) exit 42 ;; \
-  esac; \
-elif [ -e \"$dst\" ]; then \
-  exit 42; \
-else \
-  ln -s \"$src\" \"$dst\"; \
-fi",
+        r#"src={src}; dst={dst}; mkdir -p {parent} || exit 1; if [ -L "$dst" ]; then [ "$(readlink "$dst")" = "$src" ] || exit 42; elif [ -e "$dst" ]; then exit 42; else ln -s "$src" "$dst" || exit 1; [ -L "$dst" ] && [ "$(readlink "$dst")" = "$src" ] || exit 42; fi"#,
         src = sq(src_str),
         dst = sq(dst_str),
         parent = sq(parent_str),
@@ -430,10 +486,10 @@ pub fn append_windows_path(existing: &str, dir: &str) -> (String, bool) {
     if present {
         return (existing.to_owned(), false);
     }
-    let next = if existing.trim().is_empty() {
-        dir.to_owned()
+    let next = if existing.is_empty() || existing.ends_with(';') {
+        format!("{existing}{dir}")
     } else {
-        format!("{};{dir}", existing.trim_end_matches(';'))
+        format!("{existing};{dir}")
     };
     (next, true)
 }
@@ -475,15 +531,11 @@ pub fn encode_windows_utf16_z(value: &str) -> Vec<u8> {
 /// `REG_EXPAND_SZ` and refusing unknown registry value types.
 pub fn preserved_windows_path_reg_type(
     existing_type: Option<u32>,
-    next_value: &str,
+    _next_value: &str,
 ) -> Result<u32, CommandError> {
     match existing_type {
         None | Some(WINDOWS_REG_EXPAND_SZ) => Ok(WINDOWS_REG_EXPAND_SZ),
-        Some(WINDOWS_REG_SZ) => Ok(if next_value.contains('%') {
-            WINDOWS_REG_EXPAND_SZ
-        } else {
-            WINDOWS_REG_SZ
-        }),
+        Some(WINDOWS_REG_SZ) => Ok(WINDOWS_REG_SZ),
         Some(_) => Err(err(
             "CLI.INSTALL_FAILED",
             "Windows user PATH has an unexpected registry value type and was not modified",
@@ -525,20 +577,26 @@ pub fn expand_windows_percent_vars(raw: &str, lookup: &impl Fn(&str) -> Option<S
 /// install accurately report the installed binary.
 pub fn resolve_windows_install_status(
     process_path: Option<&OsStr>,
-    persisted_user_path: Option<&str>,
+    persisted_user_path: Option<(&str, u32)>,
     local_app_data: Option<&Path>,
     env_lookup: &impl Fn(&str) -> Option<String>,
 ) -> (Option<PathBuf>, bool, Option<String>) {
     if let Some(p) = find_tamma_on_path_with_name(process_path, "tamma.exe") {
         return (Some(p), true, None);
     }
-    if let Some(user_path) = persisted_user_path {
+    if let Some((user_path, reg_type @ (WINDOWS_REG_EXPAND_SZ | WINDOWS_REG_SZ))) =
+        persisted_user_path
+    {
         for raw_entry in user_path.split(';') {
             let trimmed = raw_entry.trim().trim_matches('"');
             if trimmed.is_empty() {
                 continue;
             }
-            let expanded = expand_windows_percent_vars(trimmed, env_lookup);
+            let expanded = if reg_type == WINDOWS_REG_EXPAND_SZ {
+                expand_windows_percent_vars(trimmed, env_lookup)
+            } else {
+                trimmed.to_owned()
+            };
             let candidate = Path::new(&expanded).join("tamma.exe");
             if candidate.is_file() {
                 return (
@@ -754,14 +812,11 @@ pub fn cli_install_status() -> CliInstallStatus {
 
     #[cfg(windows)]
     let (installed_path, on_path, path_hint) = {
-        let persisted = win_registry::read_windows_user_path()
-            .ok()
-            .flatten()
-            .map(|(v, _)| v);
+        let persisted = win_registry::read_windows_user_path().ok().flatten();
         let local_app_data = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
         resolve_windows_install_status(
             path_env.as_deref(),
-            persisted.as_deref(),
+            persisted.as_ref().map(|(path, ty)| (path.as_str(), *ty)),
             local_app_data.as_deref(),
             &|name| std::env::var(name).ok(),
         )
@@ -983,7 +1038,7 @@ mod tests {
         );
         assert_eq!(
             preserved_windows_path_reg_type(Some(WINDOWS_REG_SZ), &p1).unwrap(),
-            WINDOWS_REG_EXPAND_SZ
+            WINDOWS_REG_SZ
         );
         assert_eq!(
             preserved_windows_path_reg_type(Some(WINDOWS_REG_SZ), r"C:\Tools;C:\Tamma\bin")
@@ -1020,9 +1075,18 @@ mod tests {
         // Inherited process PATH does NOT contain Tamma's bin dir, but persisted user Path does.
         let sep = std::path::MAIN_SEPARATOR;
         let persisted = format!(r"%JAVA_HOME%\bin;%LOCALAPPDATA%{sep}Tamma{sep}bin");
+        assert!(
+            !resolve_windows_install_status(
+                None,
+                Some((&persisted, WINDOWS_REG_SZ)),
+                None,
+                &lookup
+            )
+            .1
+        );
         let (installed, on_path, hint) = resolve_windows_install_status(
             Some(OsStr::new("")),
-            Some(&persisted),
+            Some((&persisted, WINDOWS_REG_EXPAND_SZ)),
             Some(dir.path()),
             &lookup,
         );
@@ -1100,6 +1164,46 @@ mod tests {
         std::fs::write(&bundled, b"bundled-tamma-v2").unwrap();
         install_unix_link_with_marker(&bundled, &dest_copy, true, Some(&marker)).unwrap();
         assert_eq!(std::fs::read(&dest_copy).unwrap(), b"bundled-tamma-v2");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn publish_refuses_replacements_after_the_destination_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("bundled");
+        let dest = dir.path().join("tamma");
+        std::fs::write(&source, b"bundled cli").unwrap();
+        for existed in [false, true] {
+            if existed {
+                std::os::unix::fs::symlink(&source, &dest).unwrap();
+            }
+            let observed =
+                verify_unix_dest_for_install(&source, &dest, &dest, false, None).unwrap();
+            if existed {
+                std::fs::remove_file(&dest).unwrap();
+            }
+            std::fs::write(&dest, b"foreign cli").unwrap();
+            assert!(matches!(
+                publish_unix_install(&source, &dest, false, None, observed),
+                Err(UnixInstallError::ExistingForeign(_))
+            ));
+            assert_eq!(std::fs::read(&dest).unwrap(), b"foreign cli");
+            std::fs::remove_file(&dest).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_copy_preparation_preserves_previous_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("bundle");
+        let dest = dir.path().join("tamma");
+        let marker = dir.path().join("marker");
+        std::fs::write(&source, b"old cli").unwrap();
+        install_unix_link_with_marker(&source, &dest, true, Some(&marker)).unwrap();
+        std::fs::remove_file(&source).unwrap();
+        assert!(install_unix_link_with_marker(&source, &dest, true, Some(&marker)).is_err());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"old cli");
     }
 
     #[cfg(unix)]

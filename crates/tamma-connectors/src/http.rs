@@ -373,6 +373,27 @@ impl Api<'_> {
         )
     }
 
+    pub(crate) fn send_checked(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        mutation: bool,
+    ) -> Result<HttpResponse> {
+        self.checked(self.send(method, path, body, mutation)?, mutation)
+    }
+
+    fn checked(&self, response: HttpResponse, mutation: bool) -> Result<HttpResponse> {
+        if response.is_success() {
+            Ok(response)
+        } else {
+            Err(scrub_secret_error(
+                status_error_with_secret(&response, mutation, Some(self.secret)),
+                self.secret,
+            ))
+        }
+    }
+
     pub(crate) fn send_bytes(
         &self,
         method: &str,
@@ -381,7 +402,11 @@ impl Api<'_> {
         content_type: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<HttpResponse> {
-        self.send_payload(method, path, accept, content_type, body, method != "GET")
+        let mutation = method != "GET";
+        self.checked(
+            self.send_payload(method, path, accept, content_type, body, mutation)?,
+            mutation,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -451,25 +476,13 @@ impl Api<'_> {
     /// JSON request with status mapping.
     pub fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let mutation = method != "GET";
-        let resp = self.send(method, path, body, mutation)?;
-        if !resp.is_success() {
-            return Err(scrub_secret_error(
-                status_error_with_secret(&resp, mutation, Some(self.secret)),
-                self.secret,
-            ));
-        }
+        let resp = self.send_checked(method, path, body, mutation)?;
         resp.parse_json()
     }
 
     /// Text GET (CI logs).
     pub fn text(&self, path: &str) -> Result<String> {
-        let resp = self.send("GET", path, None, false)?;
-        if !resp.is_success() {
-            return Err(scrub_secret_error(
-                status_error_with_secret(&resp, false, Some(self.secret)),
-                self.secret,
-            ));
-        }
+        let resp = self.send_checked("GET", path, None, false)?;
         Ok(resp.text())
     }
 
@@ -483,13 +496,7 @@ impl Api<'_> {
         mutation: bool,
     ) -> Result<GraphqlResponse> {
         let body = json!({"operationName": operation, "query": query, "variables": variables});
-        let resp = self.send("POST", url, Some(&body), mutation)?;
-        if !resp.is_success() {
-            return Err(scrub_secret_error(
-                status_error_with_secret(&resp, mutation, Some(self.secret)),
-                self.secret,
-            ));
-        }
+        let resp = self.send_checked("POST", url, Some(&body), mutation)?;
         let v = resp.parse_json()?;
         let errors: Vec<String> = v["errors"]
             .as_array()
@@ -702,6 +709,56 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("fake-echoed-secret-7777"));
+    }
+
+    fn check_rejected_request(method: &str, path: &str, git: bool, mutation: bool) {
+        #[derive(Debug)]
+        struct Echo;
+        impl HttpTransport for Echo {
+            fn send(&self, req: &HttpRequest) -> std::result::Result<HttpResponse, TransportError> {
+                let value = &req.headers[0].1;
+                Ok(HttpResponse::json(
+                    400,
+                    &json!({"message":format!("{} {value}", "x".repeat(260))}),
+                ))
+            }
+        }
+        let secret = Secret::new("fixture-opaque-prefix-extends-beyond-the-budget").unwrap();
+        let api = Api {
+            transport: &Echo,
+            base: "https://example.invalid".into(),
+            auth: Auth::Raw,
+            secret: &secret,
+            budgets: &Budgets::new(),
+            budget_key: "fixture".into(),
+        };
+        let response = if git {
+            api.send_bytes(method, path, "application/octet-stream", None, None)
+        } else {
+            api.send_checked(method, path, Some(&json!({})), mutation)
+        };
+        let error = response.unwrap_err();
+        assert!(!error.data.unwrap().to_string().contains("fixture-opaque"));
+    }
+
+    #[test]
+    fn jira_search_error_redacts_credentials() {
+        check_rejected_request("POST", "/search", false, false);
+    }
+
+    #[test]
+    fn jira_effect_error_redacts_credentials() {
+        check_rejected_request("POST", "/transitions", false, true);
+    }
+
+    #[test]
+    fn git_advertisement_error_redacts_credentials() {
+        check_rejected_request("GET", "/info/refs", true, false);
+    }
+
+    #[test]
+    fn git_receive_error_redacts_credentials() {
+        check_rejected_request("POST", "/git-receive-pack", true, true);
     }
 
     #[test]
