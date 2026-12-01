@@ -129,15 +129,36 @@ pub enum ModelTier {
 }
 
 /// Compact, client-supplied description of the work item.
+///
+/// On the wire the title, summary and labels go through [`crate::scrub`]: pasted credentials and
+/// home folders (the computer's user name) never leave, whoever built the request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IssueContext {
+    #[serde(serialize_with = "scrub_title")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "scrub_summary")]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, serialize_with = "scrub_labels")]
     pub labels: Vec<String>,
     #[serde(default, skip_serializing)]
     pub language: Option<String>,
+}
+
+fn scrub_title<S: serde::Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::scrub::scrub_clipped(v, limits::MAX_TITLE_CHARS))
+}
+
+fn scrub_summary<S: serde::Serializer>(v: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.serialize_str(&crate::scrub::scrub_clipped(v, limits::MAX_SUMMARY_CHARS))
+}
+
+fn scrub_labels<S: serde::Serializer>(v: &[String], s: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeSeq;
+    let mut seq = s.serialize_seq(Some(v.len()))?;
+    for label in v {
+        seq.serialize_element(&crate::scrub::scrub_clipped(label, limits::MAX_LABEL_CHARS))?;
+    }
+    seq.end()
 }
 
 // ---------------------------------------------------------------------------------------------

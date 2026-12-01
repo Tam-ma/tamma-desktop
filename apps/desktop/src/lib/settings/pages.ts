@@ -151,14 +151,14 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     label: "Tamma AI account",
     icon: "sparkles",
     group: "Advanced",
-    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional github app updates webhooks events issues installation repositories" }],
+    pages: [{ id: "main", label: "Tamma AI account", summary: "The optional online planning service and your sign-in to it.", keywords: "account sign in cloud tamma ai optional github app updates webhooks events issues installation repositories privacy download data delete account" }],
   },
   {
     id: "about",
     label: "About",
     icon: "info",
     group: "Advanced",
-    pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support" }],
+    pages: [{ id: "main", label: "About", summary: "Which version of Tamma you are running.", keywords: "about version build support privacy policy terms legal" }],
   },
 ];
 

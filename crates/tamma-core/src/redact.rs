@@ -118,6 +118,33 @@ pub fn redact(input: &str) -> String {
     out
 }
 
+/// Scrubs only well-known credential shapes (provider keys, forge tokens, JWTs, PEM private
+/// keys). Unlike [`redact`] it leaves `token …` / `password: …` wording alone, so it is safe for
+/// prose a person wrote, where those words are ordinary English.
+pub fn redact_known_tokens(input: &str) -> String {
+    let mut out = input.to_owned();
+    for re in token_patterns() {
+        let mut next = String::with_capacity(out.len());
+        let mut last = 0;
+        for m in re.find_iter(&out) {
+            // A credential starts a word: `disk-usage-monitoring` must not lose its `sk-…` tail.
+            let joined = out[..m.start()]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
+            if joined {
+                continue;
+            }
+            next.push_str(&out[last..m.start()]);
+            next.push_str(REDACTED);
+            last = m.end();
+        }
+        next.push_str(&out[last..]);
+        out = next;
+    }
+    out
+}
+
 /// Clips `input` to at most `budget` bytes on a char boundary, appending a marker when cut.
 pub fn truncate_to_budget(input: &str, budget: usize) -> std::borrow::Cow<'_, str> {
     if input.len() <= budget {
@@ -207,6 +234,23 @@ mod tests {
             .unwrap_or_else(|e| panic!("invalid inner JSON: {e}\n{inner}"));
         assert_eq!(parsed_inner["input_tokens"], REDACTED);
         assert_eq!(parsed_inner["api_key"], REDACTED);
+    }
+
+    #[test]
+    fn known_tokens_only_in_prose() {
+        let key = fake(&["sk", "-", "ant", "-", "api03-"], 40);
+        let gh = fake(&["gh", "p_"], 36);
+        let text = format!(
+            "Fix the token expiry and the password: validation bug in \
+             disk-usage-monitoring-service-for-teams; my key is {key} and ({gh})"
+        );
+        let out = redact_known_tokens(&text);
+        assert!(!out.contains(&key) && !out.contains(&gh), "{out}");
+        assert!(
+            out.contains(&format!("my key is {REDACTED} and ({REDACTED})")),
+            "{out}"
+        );
+        assert!(out.starts_with("Fix the token expiry and the password: validation bug in disk-usage-monitoring-service-for-teams;"), "{out}");
     }
 
     #[test]

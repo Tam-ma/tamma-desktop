@@ -665,3 +665,47 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
     );
     assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
 }
+
+/// Regression: a typed request reaches Tamma AI without pasted credentials or the computer's
+/// user name (home folders become `~`), whichever caller built it. Paths and the key are
+/// assembled at runtime so the source holds neither.
+#[tokio::test]
+async fn the_request_sent_never_carries_credentials_or_home_folders() {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
+    let user = "privacyprobeuser";
+    let mac_home = format!("/{}/{user}", "Users");
+    let win_home = format!("{}\\{}\\{user}", "D:", "Users");
+    let key = format!(
+        "{}{}",
+        ["sk", "ant", "api03"].join("-"),
+        "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"
+    );
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "feature.v1",
+        "issue": {
+            "title": format!("Fix {mac_home}/acme/src/lib.rs"),
+            "summary": format!("Fails in {win_home}\\acme\\main.rs with key {key}"),
+            "labels": [format!("{mac_home}/x")],
+        },
+        "wait": true,
+    }))
+    .unwrap();
+    let run = svc.run_start(params).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    let bodies = mock.request_bodies();
+    let start = bodies
+        .iter()
+        .find(|b| b.get("issue").is_some())
+        .expect("start request");
+    assert_eq!(start["issue"]["title"], "Fix ~/acme/src/lib.rs");
+    assert_eq!(
+        start["issue"]["summary"],
+        "Fails in ~\\acme\\main.rs with key [REDACTED]"
+    );
+    assert_eq!(start["issue"]["labels"], json!(["~/x"]));
+    let wire = serde_json::to_string(&bodies).unwrap();
+    assert!(!wire.contains(user), "{wire}");
+    assert!(!wire.contains(&key), "{wire}");
+}

@@ -18,6 +18,7 @@
   import PreferencesView from "../prefs/PreferencesView.svelte";
   import TammaAiPanel from "../prefs/TammaAiPanel.svelte";
   import GithubAppPanel from "./GithubAppPanel.svelte";
+  import LegalLinks from "../legal/LegalLinks.svelte";
   import Icon from "../primitives/Icon.svelte";
   import AgentsMessagingSection from "../views/AgentsMessagingSection.svelte";
   import ConfigStudio from "../views/ConfigStudio.svelte";
@@ -188,6 +189,8 @@
         {/each}
       {/if}
     </nav>
+    <!-- Always in reach from every settings page. -->
+    <LegalLinks links={["privacy", "terms"]} place="settings" class="mt-2 border-t border-line px-2 pt-2" />
   </aside>
 
   <div class="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="settings-content" data-section={section.id} data-page={page.id}>
@@ -274,6 +277,7 @@
             <summary class="cursor-pointer select-none">Details</summary>
             <p class="mt-1.5 font-mono">app {version} · core {daemon.state.live?.daemon?.version ?? "not running"}</p>
           </details>
+          <LegalLinks links={["privacy", "terms"]} place="about" class="px-1" />
         </section>
       {/if}
     </div>

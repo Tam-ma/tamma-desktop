@@ -14,6 +14,7 @@
 //! * [`auth_flow`] — one-click browser sign-in (RFC 8628 device flow) and silent seat refresh.
 //! * [`client`] — pooled HTTP/2 client with TLS enforcement and typed errors.
 //! * [`store`] — `brain.sqlite` holding opaque run metadata only.
+//! * [`scrub`] — credentials and home folders removed from a typed request before it is sent.
 //! * [`driver`] — the volatile-directive run loop and the `ExactCallExecutor` port.
 //! * [`service`] — the daemon-facing facade.
 //! * [`github`] / [`github_app`] — the Tamma Desktop GitHub App: install, repo bindings and
@@ -31,6 +32,7 @@ pub mod mock;
 #[cfg(any(test, feature = "mock"))]
 pub mod mock_auth;
 pub mod protocol;
+pub mod scrub;
 pub mod service;
 pub mod store;
 

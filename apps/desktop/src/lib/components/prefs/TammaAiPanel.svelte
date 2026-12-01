@@ -18,6 +18,7 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import { isCompletionAllDone } from "../../workflows/completion";
   import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
+  import LegalLinks from "../legal/LegalLinks.svelte";
   import Icon from "../primitives/Icon.svelte";
 
   $effect(() => {
@@ -123,12 +124,17 @@
         <button type="button" class="btn btn-sm btn-primary self-start" disabled={tammaAi.busy} onclick={() => tammaAi.signIn()} data-testid="tamma-ai-sign-in"><Icon name="key" size={13} />{i18n.t("tammaAi.signIn")}</button>
         <p class="text-xs text-faint">{i18n.t("tammaAi.signIn.cliHint")} <code class="font-mono" dir="ltr">tamma ai login</code></p>
       {/if}
+      <!-- Shown signed in or out: deleting an account must not depend on this computer's sign-in. -->
+      <LegalLinks links={["your-data"]} place="account" />
     </div>
 
     <div class="flex flex-wrap gap-2">
       {#if paid && st.signedIn && !st.registered}
         {#if !st.workflowConsent}
-          <p class="text-xs">{i18n.t("tammaAi.workflowNotice")}</p>
+          <div class="flex basis-full flex-col gap-1" data-testid="tamma-ai-consent">
+            <p class="text-xs">{i18n.t("tammaAi.workflowNotice")}</p>
+            <LegalLinks links={["privacy"]} place="consent" />
+          </div>
         {/if}
         <button type="button" class="btn btn-sm btn-primary" disabled={tammaAi.busy} onclick={() => tammaAi.register(!st.workflowConsent)} data-testid="tamma-ai-register"><Icon name="key" size={13} />{i18n.t(st.workflowConsent ? "tammaAi.register" : "tammaAi.acceptRegister")}</button>
       {/if}
