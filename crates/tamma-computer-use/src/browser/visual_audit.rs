@@ -171,42 +171,46 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     if (skipLinkCache.has(el)) return skipLinkCache.get(el);
     let result = false;
     if (el && el.nodeType === 1) {
-      const st = window.getComputedStyle(el);
-      const r = el.getBoundingClientRect();
-      const positioned = st.position === 'absolute' || st.position === 'fixed';
-      const offTopOrLeft = r.left < -1 || r.bottom < 0;
-      const isTinyOrHidden = r.width <= 2 || r.height <= 2 || isVisuallyHiddenSelf(el, st, r);
       const tag = el.tagName ? el.tagName.toLowerCase() : '';
       const href = (el.getAttribute('href') || '').trim();
-      const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
-      const ident = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${text}`;
-      if (tag === 'a' && href.startsWith('#') && /\bskip\b|jump\s+to/i.test(ident) && (positioned || offTopOrLeft || isTinyOrHidden)) {
-        result = true;
-      } else if ((positioned && offTopOrLeft) || isTinyOrHidden) {
-        // Test whether focusing this interactive element reveals it cleanly on screen.
-        if (typeof el.focus === 'function') {
-          const prevActive = document.activeElement;
-          try {
-            el.focus({ preventScroll: true });
-            const fr = el.getBoundingClientRect();
-            const fst = window.getComputedStyle(el);
-            if (
-              fr.width > 2 &&
-              fr.height > 2 &&
-              fr.left >= -1 &&
-              fr.top >= -1 &&
-              (vw === 0 || fr.right <= vw + 2) &&
-              fst.visibility !== 'hidden' &&
-              parseFloat(fst.opacity) > 0
-            ) {
-              result = true;
-            }
-          } catch (_e) {
-            // ignore non-focusable
-          } finally {
-            try { el.blur(); } catch (_e) {}
-            if (prevActive && prevActive !== el && typeof prevActive.focus === 'function') {
-              try { prevActive.focus({ preventScroll: true }); } catch (_e) {}
+      // Only fragment links (`a[href^="#"]`) can be skip links; never call `.focus()` on
+      // arbitrary off-screen controls during the audit.
+      if (tag === 'a' && href.startsWith('#')) {
+        const st = window.getComputedStyle(el);
+        const r = el.getBoundingClientRect();
+        const positioned = st.position === 'absolute' || st.position === 'fixed';
+        const offTopOrLeft = r.left < -1 || r.bottom < 0;
+        const isTinyOrHidden = r.width <= 2 || r.height <= 2 || isVisuallyHiddenSelf(el, st, r);
+        const text = (el.textContent || el.getAttribute('aria-label') || '').trim();
+        const ident = `${el.id || ''} ${typeof el.className === 'string' ? el.className : ''} ${text}`;
+        if (/\bskip\b|jump\s+to/i.test(ident) && (positioned || offTopOrLeft || isTinyOrHidden)) {
+          result = true;
+        } else if ((positioned && offTopOrLeft) || isTinyOrHidden) {
+          // For an unlabeled fragment skip link, verify it reveals on focus and restore focus.
+          if (typeof el.focus === 'function') {
+            const prevActive = document.activeElement;
+            try {
+              el.focus({ preventScroll: true });
+              const fr = el.getBoundingClientRect();
+              const fst = window.getComputedStyle(el);
+              if (
+                fr.width > 2 &&
+                fr.height > 2 &&
+                fr.left >= -1 &&
+                fr.top >= -1 &&
+                (vw === 0 || fr.right <= vw + 2) &&
+                fst.visibility !== 'hidden' &&
+                parseFloat(fst.opacity) > 0
+              ) {
+                result = true;
+              }
+            } catch (_e) {
+              // ignore non-focusable
+            } finally {
+              try { el.blur(); } catch (_e) {}
+              if (prevActive && prevActive !== el && typeof prevActive.focus === 'function') {
+                try { prevActive.focus({ preventScroll: true }); } catch (_e) {}
+              }
             }
           }
         }
@@ -225,19 +229,34 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     return false;
   };
 
-  const isClippedByInViewportAncestor = (el) => {
+  // Exempt an element from horizontal offscreen checks ONLY when it lies inside a true
+  // scrollable container (`overflow-x: auto|scroll`) whose own box is visible in the viewport
+  // AND the element falls within the container's scrollable content range (not negative/escaped).
+  const isInsideVisibleScrollContainer = (el, r) => {
     let cur = el.parentElement;
     while (cur && cur !== document.body && cur !== document.documentElement) {
       const st = window.getComputedStyle(cur);
-      if (
-        st.overflowX === 'hidden' ||
-        st.overflowX === 'clip' ||
-        st.overflowX === 'scroll' ||
-        st.overflowX === 'auto'
-      ) {
+      const isScrollX = st.overflowX === 'auto' || st.overflowX === 'scroll';
+      if (isScrollX && cur.scrollWidth > cur.clientWidth + 1) {
         const cr = cur.getBoundingClientRect();
-        if (cr.left >= -2 && (vw === 0 || cr.right <= vw + 2)) {
-          return true;
+        const containerVisible =
+          cr.width > 0 &&
+          cr.height > 0 &&
+          cr.left >= -2 &&
+          (vw === 0 || cr.right <= vw + 2) &&
+          cr.bottom > 0 &&
+          (vh === 0 || cr.top < vh);
+        if (containerVisible) {
+          const contentLeft = cr.left - cur.scrollLeft;
+          const contentRight = contentLeft + cur.scrollWidth;
+          const withinScrollX = r.left >= contentLeft - 2 && r.right <= contentRight + 2;
+          const isScrollY = st.overflowY === 'auto' || st.overflowY === 'scroll';
+          const withinY = isScrollY
+            ? r.top >= cr.top - cur.scrollTop - 2 && r.bottom <= cr.top - cur.scrollTop + cur.scrollHeight + 2
+            : r.bottom > cr.top && r.top < cr.bottom;
+          if (withinScrollX && withinY) {
+            return true;
+          }
         }
       }
       cur = cur.parentElement;
@@ -277,9 +296,9 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
       pushLayout('invisible_interactive', sel, `interactive element is invisible (visibility=${st.visibility}, opacity=${st.opacity})`);
       continue;
     }
-    if (vw > 0 && (r.right > vw + 1 || r.left < -1) && !isClippedByInViewportAncestor(el)) {
+    if (vw > 0 && (r.right > vw + 1 || r.left < -1) && !isInsideVisibleScrollContainer(el, r)) {
       pushLayout('offscreen', sel, `interactive element extends outside viewport horizontally (left=${Math.round(r.left)}, right=${Math.round(r.right)}, viewport=${Math.round(vw)})`);
-    } else if (window.scrollY === 0 && r.bottom < 0 && !isClippedByInViewportAncestor(el)) {
+    } else if (window.scrollY === 0 && r.bottom < 0 && !isInsideVisibleScrollContainer(el, r)) {
       pushLayout('offscreen', sel, `interactive element is above the viewport (bottom=${Math.round(r.bottom)})`);
     }
     visibleInteractive.push({ el, sel, r, z: parseInt(st.zIndex, 10) || 0, pe: st.pointerEvents });
@@ -294,7 +313,7 @@ pub const VISUAL_AUDIT_SCRIPT: &str = r##"(async () => {
     if (st.visibility === 'hidden' || parseFloat(st.opacity) === 0) continue;
     const r = el.getBoundingClientRect();
     if (r.width <= 0 || r.height <= 0) continue;
-    if (vw > 0 && (r.right > vw + 2 || r.left < -2) && !isClippedByInViewportAncestor(el)) {
+    if (vw > 0 && (r.right > vw + 2 || r.left < -2) && !isInsideVisibleScrollContainer(el, r)) {
       const sel = describeEl(el);
       if (!layoutIssues.some((x) => x.kind === 'offscreen' && x.selector === sel)) {
         pushLayout('offscreen', sel, `element extends outside viewport (left=${Math.round(r.left)}, right=${Math.round(r.right)}, viewport=${Math.round(vw)})`);

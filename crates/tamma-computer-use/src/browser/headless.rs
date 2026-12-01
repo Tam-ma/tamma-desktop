@@ -6,8 +6,9 @@
 //! on every error path, on `close_tab`, and on `Drop`.
 
 use std::collections::{HashMap, HashSet};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -134,6 +135,26 @@ pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<Strin
     ]
 }
 
+/// Returns true when Chromium's captured stderr indicates a sandbox initialization failure
+/// (as opposed to a timeout or unrelated crash).
+pub fn is_sandbox_launch_failure(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("no usable sandbox")
+        || lower.contains("failed to move to new namespace")
+        || lower.contains("setuid sandbox")
+        || lower.contains("suid sandbox")
+        || lower.contains("running as root without --no-sandbox")
+    {
+        return true;
+    }
+    let mentions_sandbox =
+        lower.contains("sandbox") || lower.contains("namespace") || lower.contains("zygote");
+    let mentions_perm = lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("apparmor");
+    mentions_sandbox && mentions_perm
+}
+
 /// RAII guard for a Chromium process spawned in its own process group.
 ///
 /// Guarantees that the browser AND every helper/renderer/GPU subprocess it spawned are
@@ -142,6 +163,7 @@ pub fn headless_launch_args(profile_dir: &Path, viewport: Viewport) -> Vec<Strin
 struct ChromeProcessGuard {
     child: Child,
     pid: u32,
+    stderr_buf: Arc<Mutex<String>>,
 }
 
 impl ChromeProcessGuard {
@@ -150,20 +172,50 @@ impl ChromeProcessGuard {
         cmd.args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt as _;
             cmd.process_group(0);
         }
-        let child = cmd
-            .spawn()
-            .map_err(|e| CuError::unavailable(format!("failed to launch headless browser: {e}")))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            CuError::unavailable(format!("failed to launch headless browser: {e}"))
+                .with_data(json!({"browser_launch_failed": true, "sandbox_failed": false}))
+        })?;
         let pid = child.id();
-        Ok(ChromeProcessGuard { child, pid })
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        if let Some(mut stderr) = child.stderr.take() {
+            let buf_clone = stderr_buf.clone();
+            std::thread::spawn(move || {
+                const MAX_STDERR_BYTES: usize = 16 * 1024;
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stderr.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let mut guard = lock(&buf_clone);
+                            if guard.len() < MAX_STDERR_BYTES {
+                                let room = MAX_STDERR_BYTES - guard.len();
+                                let text = String::from_utf8_lossy(&chunk[..n.min(room)]);
+                                guard.push_str(&text);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Ok(ChromeProcessGuard {
+            child,
+            pid,
+            stderr_buf,
+        })
     }
 
-    fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+    fn stderr_text(&self) -> String {
+        lock(&self.stderr_buf).clone()
+    }
+
+    fn try_wait(&mut self) -> std::io::Result<Option<ExitStatus>> {
         self.child.try_wait()
     }
 
@@ -484,6 +536,35 @@ impl Drop for HeadlessState {
     }
 }
 
+enum StartupFailure {
+    Exited { status: ExitStatus, stderr: String },
+    TimedOut,
+}
+
+impl StartupFailure {
+    fn into_error(self) -> CuError {
+        match self {
+            StartupFailure::Exited { status, stderr } => {
+                let sandbox_failed = is_sandbox_launch_failure(&stderr);
+                CuError::unavailable(format!(
+                    "headless browser exited before opening CDP ({status})"
+                ))
+                .with_data(json!({
+                    "browser_launch_failed": true,
+                    "sandbox_failed": sandbox_failed,
+                }))
+            }
+            StartupFailure::TimedOut => {
+                CuError::unavailable("timed out waiting for headless browser DevToolsActivePort")
+                    .with_data(json!({
+                        "browser_launch_failed": true,
+                        "sandbox_failed": false,
+                    }))
+            }
+        }
+    }
+}
+
 fn spawn_and_wait_cdp(
     bin: &Path,
     profile_dir: &Path,
@@ -493,30 +574,41 @@ fn spawn_and_wait_cdp(
     let mut guard = ChromeProcessGuard::spawn(bin, &args)?;
     match wait_for_devtools_port(profile_dir, &mut guard) {
         Ok(ws_url) => Ok((guard, ws_url)),
-        Err(first_err) => {
+        Err(first_failure) => {
             drop(guard);
             #[cfg(target_os = "linux")]
             {
                 let allow_fallback = std::env::var(HEADLESS_ALLOW_NO_SANDBOX_ENV)
                     .ok()
                     .is_some_and(|v| matches!(v.trim(), "1" | "true" | "yes"));
-                if allow_fallback {
+                // Only retry with `--no-sandbox` when Chromium actually exited with a recognized
+                // sandbox error (NEVER on a startup timeout or unrelated crash).
+                let should_retry_no_sandbox = allow_fallback
+                    && matches!(
+                        &first_failure,
+                        StartupFailure::Exited { stderr, .. } if is_sandbox_launch_failure(stderr)
+                    );
+                if should_retry_no_sandbox {
                     let mut fallback_args = headless_launch_args(profile_dir, viewport);
                     if let Some(last) = fallback_args.pop() {
                         fallback_args.push("--no-sandbox".to_owned());
                         fallback_args.push(last);
                     }
                     let mut retry_guard = ChromeProcessGuard::spawn(bin, &fallback_args)?;
-                    let ws_url = wait_for_devtools_port(profile_dir, &mut retry_guard)?;
+                    let ws_url = wait_for_devtools_port(profile_dir, &mut retry_guard)
+                        .map_err(StartupFailure::into_error)?;
                     return Ok((retry_guard, ws_url));
                 }
             }
-            Err(first_err)
+            Err(first_failure.into_error())
         }
     }
 }
 
-fn wait_for_devtools_port(profile_dir: &Path, process: &mut ChromeProcessGuard) -> Result<String> {
+fn wait_for_devtools_port(
+    profile_dir: &Path,
+    process: &mut ChromeProcessGuard,
+) -> std::result::Result<String, StartupFailure> {
     let port_file = profile_dir.join("DevToolsActivePort");
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     loop {
@@ -532,14 +624,15 @@ fn wait_for_devtools_port(profile_dir: &Path, process: &mut ChromeProcessGuard) 
             }
         }
         if let Ok(Some(status)) = process.try_wait() {
-            return Err(CuError::unavailable(format!(
-                "headless browser exited before opening CDP ({status})"
-            )));
+            // Brief grace for the stderr reader thread to flush Chromium's exit diagnostic.
+            std::thread::sleep(Duration::from_millis(40));
+            return Err(StartupFailure::Exited {
+                status,
+                stderr: process.stderr_text(),
+            });
         }
         if Instant::now() >= deadline {
-            return Err(CuError::unavailable(
-                "timed out waiting for headless browser DevToolsActivePort",
-            ));
+            return Err(StartupFailure::TimedOut);
         }
         std::thread::sleep(Duration::from_millis(25));
     }
@@ -783,18 +876,26 @@ impl BrowserBackend for HeadlessChromiumBackend {
                     "navigation failed: {err_text}"
                 )));
             }
-            let (loaded, events) =
-                t.cdp
-                    .wait_for_event(&t.session_id, "Page.loadEventFired", NAV_TIMEOUT);
-            t.ingest(events);
-            if !loaded {
-                // Fallback: verify readyState in case load fired synchronously before wait.
-                let ready = Self::eval_in_tab(t, "document.readyState", false)?;
-                if ready.as_str() != Some("complete") && ready.as_str() != Some("interactive") {
-                    return Err(CuError::unavailable(format!(
-                        "page load timed out for {}",
-                        crate::redact::strip_url_credentials(url)
-                    )));
+            // Same-document navigations (e.g. `#hash` fragment changes) omit `loaderId` in CDP
+            // and never emit `Page.loadEventFired`; skip the full load wait when it is absent.
+            let has_loader_id = nav
+                .get("loaderId")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
+            if has_loader_id {
+                let (loaded, events) =
+                    t.cdp
+                        .wait_for_event(&t.session_id, "Page.loadEventFired", NAV_TIMEOUT);
+                t.ingest(events);
+                if !loaded {
+                    // Fallback: verify readyState in case load fired synchronously before wait.
+                    let ready = Self::eval_in_tab(t, "document.readyState", false)?;
+                    if ready.as_str() != Some("complete") && ready.as_str() != Some("interactive") {
+                        return Err(CuError::unavailable(format!(
+                            "page load timed out for {}",
+                            crate::redact::strip_url_credentials(url)
+                        )));
+                    }
                 }
             }
             Self::wait_for_settle(t, Duration::from_millis(1500));
@@ -1170,5 +1271,26 @@ mod tests {
         assert!(caps.headless);
         assert!(!caps.persistent_profiles);
         assert!(caps.reason.is_some());
+    }
+
+    #[test]
+    fn sandbox_launch_failure_matcher_discriminates_sandbox_errors() {
+        assert!(is_sandbox_launch_failure(
+            "[0101/000000.000:FATAL:zygote_host_impl_linux.cc(127)] No usable sandbox!"
+        ));
+        assert!(is_sandbox_launch_failure(
+            "Failed to move to new namespace: PID namespaces supported, Network namespace supported, but failed: errno = Operation not permitted"
+        ));
+        assert!(is_sandbox_launch_failure(
+            "The SUID sandbox helper binary was found, but is not configured correctly."
+        ));
+        assert!(is_sandbox_launch_failure(
+            "AppArmor denied user namespace creation"
+        ));
+        assert!(!is_sandbox_launch_failure(""));
+        assert!(!is_sandbox_launch_failure(
+            "ERROR:browser_main_loop.cc: segmentation fault"
+        ));
+        assert!(!is_sandbox_launch_failure("timed out waiting for DevTools"));
     }
 }

@@ -1415,6 +1415,24 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
             at: at(ev),
           });
         }
+        const acceptances = Array.isArray(p["acceptances"]) ? (p["acceptances"] as Payload[]) : [];
+        for (const [idx, acc] of acceptances.entries()) {
+          const findingId = str(acc, "finding_id");
+          const acceptedBy = str(acc, "accepted_by");
+          const reason = str(acc, "reason");
+          if (!findingId || !acceptedBy) continue;
+          const accText = reason
+            ? `Accepted ${findingId} by ${acceptedBy}: ${reason}`
+            : `Accepted ${findingId} by ${acceptedBy}`;
+          if (!sub.lines.some((l) => l.text === accText)) {
+            sub.lines.push({
+              id: `${ev.event_id}:acc:${idx}`,
+              who: "user",
+              text: accText,
+              at: at(ev),
+            });
+          }
+        }
       }
       syncProjectWorkflowStatus(state, projectId);
       return;

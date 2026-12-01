@@ -2222,7 +2222,108 @@ impl Workflows {
                 if let Ok(mut vv) = serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
                     raw_vv.clone(),
                 ) {
-                    if crate::visual_verify::accept_findings_from_review(&mut vv, &review) {
+                    let proposals =
+                        crate::visual_verify::extract_review_finding_acceptances(&review);
+                    let mut warning_proposals = Vec::new();
+                    let mut blocking_proposals = Vec::new();
+                    for p in proposals {
+                        if let Some(f) = vv
+                            .findings
+                            .iter()
+                            .find(|f| f.id == p.finding_id && !f.accepted)
+                        {
+                            if f.severity == "blocking" {
+                                blocking_proposals.push(p);
+                            } else {
+                                warning_proposals.push(p);
+                            }
+                        }
+                    }
+
+                    let mut persisted = false;
+                    if !warning_proposals.is_empty()
+                        && crate::visual_verify::record_finding_acceptances(
+                            &mut vv,
+                            &warning_proposals,
+                            "diff_review",
+                        )
+                    {
+                        persisted = true;
+                    }
+
+                    // Accepting any BLOCKING finding MUST go through always-ask human governance
+                    // (never automatic, even at dial 100).
+                    if !blocking_proposals.is_empty() {
+                        let accept_stage = format!("visual_verify:accept-r{round}");
+                        let details: Vec<String> = blocking_proposals
+                            .iter()
+                            .map(|p| {
+                                let msg = vv
+                                    .findings
+                                    .iter()
+                                    .find(|f| f.id == p.finding_id)
+                                    .map(|f| f.message.as_str())
+                                    .unwrap_or("");
+                                format!("{} ({msg}) — Reason: {}", p.finding_id, p.reason)
+                            })
+                            .collect();
+                        let summary = format!(
+                            "The reviewer asked to accept blocking screen check findings so this work can continue: {}.",
+                            details.join("; ")
+                        );
+                        let subject = json!({
+                            "kind": "action",
+                            "id": accept_stage,
+                            "action_key": crate::visual_verify::ACTION_VISUAL_ACCEPT_BLOCKING,
+                            "findings": blocking_proposals.iter().map(|p| json!({
+                                "finding_id": p.finding_id,
+                                "reason": p.reason,
+                            })).collect::<Vec<_>>(),
+                        });
+                        match self.action_gate_human_required(
+                            wf,
+                            &accept_stage,
+                            crate::visual_verify::ACTION_VISUAL_ACCEPT_BLOCKING,
+                            "Accept blocking screen check findings?",
+                            &summary,
+                            subject,
+                        )? {
+                            Some(Step::Waiting { bookmark_id, kind }) => {
+                                return Ok(Step::Waiting { bookmark_id, kind });
+                            }
+                            Some(Step::Rejected { .. }) => {
+                                // User declined accepting the blocking findings; leave them blocking.
+                            }
+                            Some(other) => return Ok(other),
+                            None => {
+                                let revision = format!("g{}", wf.generation);
+                                let bm_id = crate::tasks::bookmark_id(
+                                    &wf.workflow_id,
+                                    wf.generation,
+                                    "action",
+                                    &accept_stage,
+                                    &revision,
+                                    0,
+                                );
+                                let approver = self
+                                    .read(|c| {
+                                        Ok(crate::tasks::get_bookmark(c, &bm_id)?
+                                            .and_then(|b| b.response)
+                                            .and_then(|r| r["by"].as_str().map(str::to_owned)))
+                                    })?
+                                    .unwrap_or_else(|| "user".to_owned());
+                                if crate::visual_verify::record_finding_acceptances(
+                                    &mut vv,
+                                    &blocking_proposals,
+                                    &approver,
+                                ) {
+                                    persisted = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if persisted {
                         let mut outputs = wf.outputs.clone();
                         outputs.insert("visual_verify".to_owned(), serde_json::to_value(&vv)?);
                         let now = self.now();

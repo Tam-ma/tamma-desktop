@@ -52,6 +52,8 @@ struct FakeState {
     fail_navigate_contains: Option<String>,
     /// When true, `capture_screenshot_png` fails to simulate screenshot write/capture errors.
     fail_screenshot: bool,
+    /// When set, `open_tab` fails with this error (simulates Chrome failing to start).
+    fail_open_tab: Option<CuError>,
     /// URLs passed to `navigate` (test evidence).
     navigated_urls: Vec<String>,
 }
@@ -163,6 +165,11 @@ impl FakeBrowserBackend {
     /// Causes `capture_screenshot_png` to return an error.
     pub fn set_fail_screenshot(&self, fail: bool) {
         lock(&self.state).fail_screenshot = fail;
+    }
+
+    /// Causes `open_tab` to return `err` (simulates a browser launch / sandbox failure).
+    pub fn set_fail_open_tab(&self, err: Option<CuError>) {
+        lock(&self.state).fail_open_tab = err;
     }
 
     /// Returns all URLs passed to `navigate` (in order).
@@ -277,6 +284,9 @@ impl BrowserBackend for FakeBrowserBackend {
 
     fn open_tab(&self, target: TabTarget<'_>) -> Result<String> {
         let mut st = lock(&self.state);
+        if let Some(err) = st.fail_open_tab.clone() {
+            return Err(err);
+        }
         st.next_tab += 1;
         let (id, store, url) = match target {
             TabTarget::Profile(p) => (

@@ -39,13 +39,14 @@ use tamma_computer_use::browser::{
 use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, RuntimeConfig};
 use tamma_workflows::documents::DocumentTypeKey;
 use tamma_workflows::governance::{
-    resolve_threshold, shipped_catalog, AutonomyPolicy, Decision,
+    resolve_threshold, shipped_catalog, AutonomyPolicy, Decision, ALWAYS_HUMAN,
     PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
 };
 use tamma_workflows::ports::{ImplementPhase, Scripted};
 use tamma_workflows::visual_verify::{
     ACTION_BROWSER_CLICK, ACTION_BROWSER_OPEN, ACTION_BROWSER_SCREENSHOT, ACTION_BROWSER_TYPE,
-    ACTION_VISUAL_VERIFY, EVENT_VISUAL_VERIFY_COMPLETED, VISUAL_VERIFY_ROLE,
+    ACTION_VISUAL_ACCEPT_BLOCKING, ACTION_VISUAL_VERIFY, EVENT_VISUAL_VERIFY_COMPLETED,
+    VISUAL_VERIFY_ROLE,
 };
 
 /// Minimal 1x1 PNG (valid image for the clean fixture page).
@@ -159,10 +160,36 @@ const EXCLUDED_PATTERNS_HTML: &str = r##"<!doctype html>
     .spacer {
       height: 6000px;
     }
+    .unlabeled-skip {
+      position: absolute;
+      left: -9999px;
+      top: 8px;
+      padding: 6px 10px;
+      background: #0f4c81;
+      color: #ffffff;
+    }
+    .unlabeled-skip:focus {
+      left: 16px;
+    }
+    .scroll-strip {
+      width: 300px;
+      overflow-x: auto;
+      display: flex;
+      gap: 12px;
+    }
+    .scroll-strip button {
+      min-width: 200px;
+      flex-shrink: 0;
+      padding: 8px 12px;
+      background: #0f4c81;
+      color: #ffffff;
+      border: 0;
+    }
   </style>
 </head>
 <body>
   <a class="skip-link" href="#main-content">Skip to main content</a>
+  <a class="unlabeled-skip" href="#main-content">Main</a>
   <header>
     <a class="nav-item" href="/next">Very long navigation label that intentionally truncates with ellipsis</a>
     <span class="sr-only">Screen reader only context that is intentionally clipped into a 1px box</span>
@@ -171,9 +198,46 @@ const EXCLUDED_PATTERNS_HTML: &str = r##"<!doctype html>
   <main id="main-content">
     <h1>Accessible App</h1>
     <p>Standard UI and accessibility patterns should pass with zero false positives.</p>
+    <div class="scroll-strip">
+      <button type="button">First tab</button>
+      <button type="button">Second tab</button>
+    </div>
     <div class="spacer"></div>
     <img loading="lazy" src="/pixel.png" width="40" height="40" alt="Below fold lazy image" />
   </main>
+</body>
+</html>"##;
+
+/// Fixture verifying N4 (overflow-x:hidden/auto ancestors do NOT hide genuinely off-screen
+/// interactive controls placed at negative coordinates) and N5 (the audit NEVER calls `.focus()`
+/// on off-screen buttons).
+const OVERFLOW_AND_FOCUS_HTML: &str = r##"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Overflow And Focus Fixture</title>
+  <style>
+    body { margin: 0; padding: 24px; font-family: sans-serif; background: #ffffff; color: #111111; }
+    .clip-wrap { overflow-x: hidden; width: 400px; }
+    .scroll-wrap { overflow-x: auto; width: 400px; }
+    .escaped-btn {
+      position: relative;
+      left: -500px;
+      padding: 8px 16px;
+      background: #0f4c81;
+      color: #ffffff;
+      border: 0;
+    }
+  </style>
+</head>
+<body>
+  <h1>Overflow Ancestor Test</h1>
+  <main class="clip-wrap">
+    <button id="hidden-off" class="escaped-btn" type="button" onfocus="console.error('HIDDEN_BTN_FOCUSED_BY_AUDIT')">Hidden Off</button>
+  </main>
+  <section class="scroll-wrap">
+    <button id="auto-off" class="escaped-btn" type="button" onfocus="console.error('AUTO_BTN_FOCUSED_BY_AUDIT')">Auto Off</button>
+  </section>
 </body>
 </html>"##;
 
@@ -382,6 +446,11 @@ fn serve_fixture(mut stream: TcpStream) {
             "text/html; charset=utf-8",
             EXCLUDED_PATTERNS_HTML.as_bytes(),
         ),
+        "/overflow-and-focus" => (
+            "200 OK",
+            "text/html; charset=utf-8",
+            OVERFLOW_AND_FOCUS_HTML.as_bytes(),
+        ),
         "/react" => (
             "200 OK",
             "text/html; charset=utf-8",
@@ -452,6 +521,15 @@ fn governance_registers_provisional_browser_actions_and_launch_is_strictly_headl
         );
         assert_eq!(at_auto.decision, Decision::Automated, "{key} at level");
     }
+
+    // Accepting a blocking visual finding is ALWAYS human (101), never automated even at dial 100.
+    let accept_desc = catalog
+        .get(ACTION_VISUAL_ACCEPT_BLOCKING)
+        .expect("missing ACTION_VISUAL_ACCEPT_BLOCKING");
+    assert_eq!(accept_desc.shipped_min_autonomy, ALWAYS_HUMAN);
+    let at_100 = resolve_threshold(catalog, &default_policy, ACTION_VISUAL_ACCEPT_BLOCKING, 100);
+    assert_eq!(at_100.decision, Decision::Human);
+    assert!(at_100.always_escalate);
 
     let tmp = tempfile::tempdir().unwrap();
     let args = headless_launch_args(
@@ -594,13 +672,28 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
         "contrast_measured_count": 2
     });
 
-    // Case A: Reviewer approves WITHOUT accepting visual findings -> still rejected (blocks completion).
+    // Case A: Reviewer summary quotes/negates free-text acceptance directive -> MUST NOT accept!
     let (h1, repo1) = Harness::new().with_git();
     let fake1 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake1.set_console(vec![]);
     fake1.set_visual_audit(broken_audit.clone());
     let rt1 = fake_native_runtime(&h1.base.join("native-1"), fake1);
     let h1 = h1.with_native(rt1);
+    h1.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::Review {
+            verdict: "approve".to_owned(),
+            issues: vec![],
+        },
+    );
+    h1.agent.push(
+        DocumentTypeKey::Review,
+        Scripted::ReviewPatch(json!({
+            "verdict": "approve",
+            "summary": "I did NOT use `accept-visual-findings: all` because the overflow looks real. The brief also mentions acceptedVisualFindings.",
+            "issues": []
+        })),
+    );
     let wf1 = h1.open();
     wf1.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
@@ -622,7 +715,10 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
             "local:test",
         )
         .unwrap();
-    assert_eq!(s1["status"], "rejected", "{s1}");
+    assert_eq!(
+        s1["status"], "rejected",
+        "negated/quoted prose must NEVER accept blocking findings: {s1}"
+    );
     assert_eq!(s1["outputs"]["visual_verify"]["blocks_completion"], true);
     assert_eq!(
         s1["outputs"]["visual_verify"]["findings"][0]["severity"],
@@ -632,8 +728,12 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
         s1["outputs"]["visual_verify"]["findings"][0]["accepted"],
         false
     );
+    assert!(s1["outputs"]["visual_verify"]["acceptances"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
-    // User can explicitly accept visual findings on the run, clearing blocks_completion.
+    // User can explicitly accept visual findings on the run, recording who/which/why.
     let id1 = s1["workflow_id"].as_str().unwrap();
     let accepted = wf1
         .accept_visual_findings(
@@ -652,16 +752,27 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
         accepted["visual_verify"]["findings"][0]["accepted_by"],
         "user:reviewer"
     );
+    assert_eq!(
+        accepted["visual_verify"]["findings"][0]["accepted_reason"],
+        "Intentional wide table"
+    );
+    assert_eq!(
+        accepted["visual_verify"]["acceptances"],
+        json!([{
+            "finding_id": "vf-1",
+            "accepted_by": "user:reviewer",
+            "reason": "Intentional wide table",
+        }])
+    );
 
-    // Case B: Reviewer explicitly accepts the visual findings in diff_review -> workflow completes!
+    // Case B: Reviewer proposes accepting a BLOCKING finding via structured `acceptedVisualFindings`
+    // at DIAL 100 -> MUST pause for explicit user approval (NEVER automatic at dial 100!).
     let (h2, repo2) = Harness::new().with_git();
     let fake2 = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
     fake2.set_console(vec![]);
     fake2.set_visual_audit(broken_audit);
     let rt2 = fake_native_runtime(&h2.base.join("native-2"), fake2);
     let h2 = h2.with_native(rt2);
-    // First review is `plan` (reviewers=1); second review is `diff_review`, which explicitly
-    // accepts visual finding `vf-1` via a non-blocking nit with proposedAction `accept`.
     h2.agent.push(
         DocumentTypeKey::Review,
         Scripted::Review {
@@ -671,16 +782,17 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
     );
     h2.agent.push(
         DocumentTypeKey::Review,
-        Scripted::Review {
-            verdict: "approve".to_owned(),
-            issues: vec![json!({
-                "id": "vf-1",
-                "severity": "nit",
-                "category": "other",
-                "description": "Intentional wide container verified during diff review.",
-                "proposedAction": "accept"
-            })],
-        },
+        Scripted::ReviewPatch(json!({
+            "verdict": "approve",
+            "summary": "Diff is sound; wide data container is intentional.",
+            "issues": [],
+            "acceptedVisualFindings": [
+                {
+                    "findingId": "vf-1",
+                    "reason": "Intentional wide data container verified in review"
+                }
+            ]
+        })),
     );
     let wf2 = h2.open();
     wf2.governance_dial_set(json!({"value": 100}), "local:test")
@@ -703,15 +815,99 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
             "local:test",
         )
         .unwrap();
-    assert_eq!(s2["status"], "completed", "{s2}");
-    let vv2 = &s2["outputs"]["visual_verify"];
+    assert_eq!(
+        s2["status"], "waiting",
+        "accepting a blocking visual finding must ALWAYS ask the user even at dial 100: {s2}"
+    );
+    let id2 = s2["workflow_id"].as_str().unwrap().to_owned();
+    let task2 = pending_task(&wf2, &id2);
+    assert_eq!(task2["action_key"], ACTION_VISUAL_ACCEPT_BLOCKING);
+    assert!(
+        task2["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Intentional wide data container verified in review"),
+        "approval task must show finding id and reason: {task2}"
+    );
+    assert!(
+        h2.forge.performed().is_empty(),
+        "must not push/PR/merge before user approves accepting blocking visual finding"
+    );
+
+    // User approves -> acceptance is recorded (who, finding, reason) and workflow completes!
+    let finished2 = respond(&wf2, &task2, "accept", json!({}));
+    assert_eq!(finished2["workflow"]["status"], "completed", "{finished2}");
+    let st2 = status(&wf2, &id2);
+    let vv2 = &st2["outputs"]["visual_verify"];
     assert_eq!(vv2["blocks_completion"], false, "{vv2}");
     assert_eq!(vv2["findings_accepted"], true, "{vv2}");
-    assert_eq!(vv2["accepted_by"], "diff_review", "{vv2}");
+    assert_eq!(vv2["accepted_by"], "local:test", "{vv2}");
     assert_eq!(vv2["findings"][0]["accepted"], true, "{vv2}");
+    assert_eq!(
+        vv2["acceptances"],
+        json!([{
+            "finding_id": "vf-1",
+            "accepted_by": "local:test",
+            "reason": "Intentional wide data container verified in review",
+        }])
+    );
+    let vv_events = h2.events_of(EVENT_VISUAL_VERIFY_COMPLETED);
+    let last_vv = vv_events.last().expect("final visual verify event");
+    assert_eq!(last_vv["acceptances"], vv2["acceptances"]);
     assert!(
         !h2.forge.performed().is_empty(),
-        "once reviewer accepted the visual findings, push/PR/merge should run"
+        "once user approved accepting the blocking visual finding, push/PR/merge should run"
+    );
+}
+
+#[test]
+fn fake_broker_chrome_launch_failure_skips_with_plain_sandbox_hint() {
+    let (h, repo) = Harness::new().with_git();
+    let fake = FakeBrowserBackend::new(BackendKind::HeadlessChromium);
+    fake.set_fail_open_tab(Some(
+        tamma_computer_use::CuError::unavailable(
+            "headless browser exited before opening CDP (exit status: 1)",
+        )
+        .with_data(json!({
+            "browser_launch_failed": true,
+            "sandbox_failed": true,
+        })),
+    ));
+    let rt = fake_native_runtime(&h.base.join("native-launch-fail"), fake);
+    let h = h.with_native(rt);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/c.txt", "c\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "LAUNCH-FAIL",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": "http://127.0.0.1:4173/",
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "completed", "{s}");
+    let vv = &s["outputs"]["visual_verify"];
+    assert_eq!(vv["skipped"], true, "{vv}");
+    assert_eq!(vv["passed"], false, "{vv}");
+    assert_eq!(vv["blocks_completion"], false, "{vv}");
+    assert_eq!(vv["skip_reason"], "headless_browser_failed_to_start");
+    let summary = vv["summary"].as_str().unwrap_or("");
+    assert!(
+        summary.starts_with("Screen checks skipped:")
+            && summary.contains("sandbox")
+            && summary.contains("TAMMA_HEADLESS_ALLOW_NO_SANDBOX=1"),
+        "expected plain-English sandbox hint in summary: {summary}"
     );
 }
 
@@ -1098,6 +1294,85 @@ fn headless_excluded_patterns_produce_zero_false_positives() {
     assert!(
         vv["findings"].as_array().unwrap().is_empty(),
         "expected zero findings on excluded patterns: {vv}"
+    );
+}
+
+#[test]
+fn headless_overflow_ancestors_catch_offscreen_controls_without_focusing_them() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/of.txt", "of\n")]);
+    h.runner.outcomes(&[false, true]);
+
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "UI-OF",
+                "project_id": "web-app",
+                "repo_path": repo.to_string_lossy(),
+                "test_command": ["cargo", "test"],
+                "preview_url": server.url("/overflow-and-focus"),
+                "visual_verify": "enabled",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s["status"], "rejected", "{s}");
+    let vv = &s["outputs"]["visual_verify"];
+    let layout_text: String = vv["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["check"] == "layout")
+        .filter_map(|f| f["message"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        layout_text.contains("button#hidden-off") && layout_text.contains("offscreen"),
+        "overflow-x:hidden ancestor must not hide off-screen button: {layout_text}"
+    );
+    assert!(
+        layout_text.contains("button#auto-off") && layout_text.contains("offscreen"),
+        "overflow-x:auto ancestor must not hide negatively escaped off-screen button: {layout_text}"
+    );
+    assert_eq!(
+        vv["checks"]["console_errors"]["issue_count"], 0,
+        "audit must NOT call .focus() on off-screen buttons: {vv}"
+    );
+}
+
+#[test]
+fn headless_same_document_hash_navigate_skips_full_load_timeout() {
+    if !require_or_skip_chromium() {
+        return;
+    }
+    let server = FixtureServer::start();
+    let tmp = tempfile::tempdir().unwrap();
+    let mut cfg = RuntimeConfig::new(tmp.path().to_path_buf());
+    cfg.backends.browser = vec![Arc::new(HeadlessChromiumBackend::auto())];
+    let rt = NativeRuntime::open(cfg, memory_sink().0).unwrap();
+
+    let sess = rt
+        .browser
+        .open_headless_session("t-hash", Some(server.url("/clean")))
+        .unwrap();
+    let t0 = std::time::Instant::now();
+    rt.browser
+        .navigate("t-hash", &sess.session_id, &server.url("/clean#top"))
+        .unwrap();
+    let elapsed = t0.elapsed();
+    let _ = rt.browser.close_session("t-hash", &sess.session_id);
+    assert!(
+        elapsed < Duration::from_secs(5),
+        "same-document #hash navigate should skip the 15s loadEventFired wait, took {elapsed:?}"
     );
 }
 

@@ -279,6 +279,14 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 "Run headless visual UI verification as the tester role (provisional browser automation level).",
             ),
             d(
+                "agent-action:visual-verify-accept-blocking",
+                "ci-and-test",
+                "mutating",
+                true,
+                ALWAYS_HUMAN,
+                "Accept a blocking visual verification finding so work can continue (always asks the user; provisional).",
+            ),
+            d(
                 "tool:browser.open",
                 "ci-and-test",
                 "command",

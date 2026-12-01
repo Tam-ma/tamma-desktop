@@ -50,6 +50,8 @@ pub const VISUAL_VERIFY_ROLE: &str = "tester";
 
 /// Governance action id for the visual verify step (provisional browser automation level).
 pub const ACTION_VISUAL_VERIFY: &str = "agent-action:visual-verify";
+/// Governance action id for accepting a blocking visual finding (always asks the user; provisional).
+pub const ACTION_VISUAL_ACCEPT_BLOCKING: &str = "agent-action:visual-verify-accept-blocking";
 /// Governance action id for opening/navigating a page headlessly (provisional).
 pub const ACTION_BROWSER_OPEN: &str = "tool:browser.open";
 /// Governance action id for clicking an element headlessly (provisional).
@@ -479,6 +481,14 @@ impl VisualChecks {
     }
 }
 
+/// One recorded acceptance of a visual finding (who accepted, which finding, and why).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisualFindingAcceptance {
+    pub finding_id: String,
+    pub accepted_by: String,
+    pub reason: String,
+}
+
 /// One short, non-secret visual finding with severity and reviewer/user acceptance state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisualFinding {
@@ -492,6 +502,8 @@ pub struct VisualFinding {
     pub accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_by: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accepted_reason: Option<String>,
 }
 
 /// Metadata for one screenshot saved outside the repo under the workflow's folder.
@@ -520,13 +532,16 @@ pub struct VisualVerifyResult {
     pub summary: String,
     /// True whenever visual checks ran and left unaccepted blocking findings.
     pub blocks_completion: bool,
-    /// True when blocking findings were explicitly accepted by the reviewer or user.
+    /// True when blocking findings were explicitly accepted by the user.
     #[serde(default)]
     pub findings_accepted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub accepted_reason: Option<String>,
+    /// Audit trail of every accepted finding (who accepted, which finding, and why).
+    #[serde(default)]
+    pub acceptances: Vec<VisualFindingAcceptance>,
     /// Always `"tester"`, never a provider name.
     pub role: String,
     pub backend: String,
@@ -552,6 +567,7 @@ impl VisualVerifyResult {
             findings_accepted: false,
             accepted_by: None,
             accepted_reason: None,
+            acceptances: Vec::new(),
             role: VISUAL_VERIFY_ROLE.to_owned(),
             backend: BackendKind::HeadlessChromium.as_str().to_owned(),
             headless: true,
@@ -581,8 +597,93 @@ impl VisualVerifyResult {
     }
 }
 
-/// Applies reviewer or user acceptance to visual findings, updating `blocks_completion` so only
-/// unaccepted blocking findings stop completion.
+/// One structured acceptance entry proposed by a reviewer or submitted by a user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FindingAcceptanceProposal {
+    pub finding_id: String,
+    pub reason: String,
+}
+
+/// Reads ONLY the structured `acceptedVisualFindings: [{ findingId, reason }]` field from a
+/// `Review` document. Free-text prose in `summary` or `issues` is never interpreted as
+/// acceptance, so quoting or negating instructions cannot hide real findings.
+pub fn extract_review_finding_acceptances(review: &Value) -> Vec<FindingAcceptanceProposal> {
+    let Some(arr) = review["acceptedVisualFindings"].as_array() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(id) = item["findingId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let Some(reason) = item["reason"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if !out
+            .iter()
+            .any(|p: &FindingAcceptanceProposal| p.finding_id == id)
+        {
+            out.push(FindingAcceptanceProposal {
+                finding_id: id.to_owned(),
+                reason: scrub_text(reason),
+            });
+        }
+    }
+    out
+}
+
+/// Records structured acceptances for specific finding IDs (with who accepted and per-finding
+/// reason), updating `blocks_completion` and the human-readable run summary.
+pub fn record_finding_acceptances(
+    result: &mut VisualVerifyResult,
+    proposals: &[FindingAcceptanceProposal],
+    accepted_by: &str,
+) -> bool {
+    let mut changed = false;
+    for p in proposals {
+        if let Some(f) = result.findings.iter_mut().find(|f| f.id == p.finding_id) {
+            if !f.accepted {
+                f.accepted = true;
+                f.accepted_by = Some(accepted_by.to_owned());
+                f.accepted_reason = Some(p.reason.clone());
+                result.acceptances.push(VisualFindingAcceptance {
+                    finding_id: f.id.clone(),
+                    accepted_by: accepted_by.to_owned(),
+                    reason: p.reason.clone(),
+                });
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        let still_blocking = !result.skipped && result.has_unaccepted_blocking();
+        result.blocks_completion = still_blocking;
+        if !still_blocking && !result.findings.is_empty() {
+            result.findings_accepted = true;
+            result.accepted_by = Some(accepted_by.to_owned());
+            let details: Vec<String> = result
+                .acceptances
+                .iter()
+                .map(|a| format!("{} ({})", a.finding_id, a.reason))
+                .collect();
+            let joined = details.join("; ");
+            result.accepted_reason = Some(joined.clone());
+            result.summary = format!("Screen check findings accepted by {accepted_by}: {joined}.");
+        }
+    }
+    changed
+}
+
+/// Applies user acceptance to visual findings, updating `blocks_completion` so only unaccepted
+/// blocking findings stop completion.
 pub fn apply_finding_acceptance(
     result: &mut VisualVerifyResult,
     accepted_ids: Option<&[String]>,
@@ -590,106 +691,26 @@ pub fn apply_finding_acceptance(
     by: &str,
     reason: Option<&str>,
 ) -> bool {
-    let mut changed = false;
-    for f in &mut result.findings {
-        let matches = accept_all
-            || accepted_ids
-                .is_some_and(|ids| ids.iter().any(|id| id == &f.id || id == "all" || id == "*"));
-        if matches && !f.accepted {
-            f.accepted = true;
-            f.accepted_by = Some(by.to_owned());
-            changed = true;
-        }
-    }
-    if changed || accept_all {
-        let still_blocking = !result.skipped && result.has_unaccepted_blocking();
-        result.blocks_completion = still_blocking;
-        if !still_blocking && !result.findings.is_empty() {
-            result.findings_accepted = true;
-            result.accepted_by = Some(by.to_owned());
-            if let Some(r) = reason.filter(|s| !s.trim().is_empty()) {
-                result.accepted_reason = Some(r.to_owned());
-            }
-            result.summary = format!("Screen check findings accepted by {by}.");
-        }
-    }
-    changed
-}
-
-/// Inspects a `diff_review` document for explicit reviewer acceptance of visual findings.
-///
-/// Works strictly within the closed `Review` document schema (`subject`, `verdict`, `summary`,
-/// `issues`):
-/// - In `summary`: `accept-visual-findings: all` or `accept-visual-findings: vf-1, vf-2`
-/// - In `issues`: an entry whose `id` matches a visual finding ID (`vf-N`) with non-blocking
-///   severity (`minor` / `nit`) and `proposedAction` mentioning `accept`, `allow`, or `intentional`.
-pub fn accept_findings_from_review(result: &mut VisualVerifyResult, review: &Value) -> bool {
-    let mut accept_all = review["visual_findings_accepted"] == true
-        || review["accepted_visual_findings"]
-            .as_str()
-            .is_some_and(|s| s.eq_ignore_ascii_case("all"));
-    let mut ids: Vec<String> = review["accepted_visual_findings"]
-        .as_array()
-        .map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect()
+    let reason_text = reason
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(scrub_text)
+        .unwrap_or_else(|| "Accepted by user".to_owned());
+    let proposals: Vec<FindingAcceptanceProposal> = result
+        .findings
+        .iter()
+        .filter(|f| {
+            !f.accepted
+                && (accept_all
+                    || accepted_ids
+                        .is_some_and(|ids| ids.iter().any(|id| id == &f.id || id == "all")))
         })
-        .unwrap_or_default();
-
-    if let Some(summary) = review["summary"].as_str() {
-        static ACCEPT_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-            regex::Regex::new(r"(?i)accept-visual-findings\s*:\s*([a-z0-9_,\-\s*]+)")
-                .expect("accept-visual-findings regex compiles")
-        });
-        for cap in ACCEPT_RE.captures_iter(summary) {
-            for token in cap[1].split([',', ' ', '\t']) {
-                let t = token.trim();
-                if t.is_empty() {
-                    continue;
-                }
-                if t.eq_ignore_ascii_case("all") || t == "*" {
-                    accept_all = true;
-                } else if t.starts_with("vf-") || t.starts_with("VF-") {
-                    ids.push(t.to_ascii_lowercase());
-                }
-            }
-        }
-    }
-
-    if let Some(issues) = review["issues"].as_array() {
-        for item in issues {
-            let sev = item["severity"].as_str().unwrap_or_default();
-            let id = item["id"].as_str().unwrap_or_default();
-            let action = item["proposedAction"]
-                .as_str()
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            let is_non_blocking = matches!(sev, "minor" | "nit");
-            let accepts = action.contains("accept")
-                || action.contains("allow")
-                || action.contains("intentional")
-                || action.contains("ignore");
-            if is_non_blocking && accepts && !id.is_empty() {
-                ids.push(id.to_owned());
-            }
-        }
-    }
-
-    if !accept_all && ids.is_empty() {
-        return false;
-    }
-    let reason = review["visual_findings_reason"]
-        .as_str()
-        .or_else(|| review["summary"].as_str());
-    apply_finding_acceptance(
-        result,
-        (!ids.is_empty()).then_some(ids.as_slice()),
-        accept_all,
-        "diff_review",
-        reason,
-    )
+        .map(|f| FindingAcceptanceProposal {
+            finding_id: f.id.clone(),
+            reason: reason_text.clone(),
+        })
+        .collect();
+    record_finding_acceptances(result, &proposals, by)
 }
 
 /// Relative artifacts directory inside `TAMMA_HOME/workflows` for one workflow run.
@@ -718,7 +739,7 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
     } else if !result.blocks_completion {
         "ACCEPTED (findings accepted)"
     } else {
-        "FAILED (blocking findings — blocks completion unless fixed or explicitly accepted)"
+        "FAILED (blocking findings — blocks completion unless fixed or accepted by the user)"
     };
     let mut lines = vec![format!(
         "Visual UI verification (role: {}, background {}): {} — layout={}, console_errors={}, broken_links={}, broken_images={}, interactions={}, contrast={}, screenshots={}.",
@@ -734,7 +755,15 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
         result.screenshots.len(),
     )];
     for f in result.findings.iter().take(12) {
-        let state = if f.accepted { " accepted" } else { "" };
+        let state = if f.accepted {
+            match (&f.accepted_by, &f.accepted_reason) {
+                (Some(by), Some(r)) => format!(" accepted by {by}: {r}"),
+                (Some(by), None) => format!(" accepted by {by}"),
+                _ => " accepted".to_owned(),
+            }
+        } else {
+            String::new()
+        };
         lines.push(format!(
             "- [{}][{}{}] ({}) {}",
             f.id, f.severity, state, f.check, f.message
@@ -742,7 +771,7 @@ pub fn format_review_brief(result: &VisualVerifyResult) -> String {
     }
     if result.blocks_completion {
         lines.push(
-            "If these visual findings are intentional or acceptable, include `accept-visual-findings: all` (or specific IDs like `accept-visual-findings: vf-1`) in your review summary, or downgrade them as minor/nit issues with proposedAction `accept`; otherwise request changes to fix them."
+            "To request user approval to accept specific findings, populate the structured `acceptedVisualFindings` array with `{ findingId, reason }` entries (blocking findings always require user confirmation); otherwise request changes to fix them."
                 .to_owned(),
         );
     }
@@ -1457,6 +1486,28 @@ impl Workflows {
                         "no compatible background browser found on this machine.",
                     ));
                 }
+                let launch_failed = e
+                    .data
+                    .as_ref()
+                    .and_then(|d| d["browser_launch_failed"].as_bool())
+                    == Some(true)
+                    || e.message.contains("DevToolsActivePort")
+                    || e.message.contains("exited before opening CDP")
+                    || e.message.contains("failed to launch headless browser");
+                if launch_failed {
+                    let sandbox_failed =
+                        e.data.as_ref().and_then(|d| d["sandbox_failed"].as_bool()) == Some(true);
+                    let hint = if sandbox_failed {
+                        "Chrome could not start because the browser sandbox is unavailable on this machine. To allow it without the sandbox, set TAMMA_HEADLESS_ALLOW_NO_SANDBOX=1, or turn off screen checks in project settings."
+                    } else {
+                        "Chrome could not start on this machine (its sandbox may be unavailable). Check that Chrome works locally, set TAMMA_HEADLESS_ALLOW_NO_SANDBOX=1 on Linux if the sandbox is blocked, or turn off screen checks in project settings."
+                    };
+                    return Ok(VisualVerifyResult::skipped_result(
+                        &wf.workflow_id,
+                        "headless_browser_failed_to_start",
+                        hint,
+                    ));
+                }
                 return Ok(failed_setup_result(
                     &wf.workflow_id,
                     &format!("could not open the app in the background browser: {e}"),
@@ -1792,6 +1843,7 @@ impl Workflows {
             findings_accepted: false,
             accepted_by: None,
             accepted_reason: None,
+            acceptances: Vec::new(),
             role: VISUAL_VERIFY_ROLE.to_owned(),
             backend: session.backend.as_str().to_owned(),
             headless: session.capabilities.headless && session.backend.is_headless(),
@@ -1838,6 +1890,7 @@ pub(crate) fn emit_visual_verify_event(
         "skipped": result.skipped,
         "blocks_completion": result.blocks_completion,
         "findings_accepted": result.findings_accepted,
+        "acceptances": result.acceptances,
         "headless": result.headless,
         "backend": result.backend,
         "checks": result.checks,
@@ -1853,6 +1906,9 @@ pub(crate) fn emit_visual_verify_event(
     }
     if let Some(by) = &result.accepted_by {
         payload["accepted_by"] = Value::String(by.clone());
+    }
+    if let Some(reason) = &result.accepted_reason {
+        payload["accepted_reason"] = Value::String(reason.clone());
     }
     crate::events::ev(EVENT_VISUAL_VERIFY_COMPLETED, payload)
         .tag("workflowId", &wf.workflow_id)
@@ -1875,6 +1931,7 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
         findings_accepted: false,
         accepted_by: None,
         accepted_reason: None,
+        acceptances: Vec::new(),
         role: VISUAL_VERIFY_ROLE.to_owned(),
         backend: BackendKind::HeadlessChromium.as_str().to_owned(),
         headless: true,
@@ -1887,6 +1944,7 @@ fn failed_setup_result(workflow_id: &str, reason: &str) -> VisualVerifyResult {
             message: clean,
             accepted: false,
             accepted_by: None,
+            accepted_reason: None,
         }],
         screenshots: Vec::new(),
         artifacts_dir_rel: artifacts_rel_dir(workflow_id),
@@ -1908,6 +1966,7 @@ fn push_finding(out: &mut Vec<VisualFinding>, check: &str, severity: &str, messa
             message: clean,
             accepted: false,
             accepted_by: None,
+            accepted_reason: None,
         });
     }
 }
