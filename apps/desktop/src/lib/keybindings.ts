@@ -2,7 +2,13 @@
  * Locked 4-zone keybindings (DESKTOP-UI-UX-DESIGN §2/§13). Pure so it can be
  * unit-tested; `⌘` maps to Ctrl on Windows/Linux.
  */
+import { en } from "./i18n/catalog.en";
+
 export type ShortcutAction =
+  | "addProject"
+  | "openSettings"
+  | "quit"
+  | "openFileMenu"
   | "toggleLeft" // ⌘B   — Left Nav, collapses fully to 0 px
   | "toggleRight" // ⌘⇧B — Right preview/Lawh pane
   | "toggleDock" // ⌘J   — Bottom sub-thread dock
@@ -27,23 +33,15 @@ export function isMacPlatform(platform: string): boolean {
 }
 
 export function resolveShortcut(e: KeyLike, isMac: boolean): ShortcutAction | null {
-  if (e.key === "F6" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-    return e.shiftKey ? "cycleRegionBack" : "cycleRegion";
-  }
-  const mod = isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
-  if (!mod || e.altKey) return null;
-  const key = e.key.toLowerCase();
-  if (key === "b" || e.code === "KeyB") return e.shiftKey ? "toggleRight" : "toggleLeft";
-  if (e.shiftKey) return null;
-  if (key === "j" || e.code === "KeyJ") return "toggleDock";
-  if (key === "\\" || e.code === "Backslash") return "toggleZen";
-  if (key === "k" || e.code === "KeyK") return "openPalette";
-  if (key === "u" || e.code === "KeyU") return "openUsage";
-  if (key === "l" || e.code === "KeyL") return "openDial";
-  return null;
+  const chord = chordFromEvent(e, isMac);
+  return SHORTCUT_ACTIONS.find(action => (action !== "openFileMenu" || !isMac) && DEFAULT_BINDINGS[action] === chord) ?? null;
 }
 
 export const SHORTCUT_LABELS: Record<ShortcutAction, string> = {
+  addProject: "⌘O",
+  openSettings: "⌘,",
+  quit: "⌘Q",
+  openFileMenu: "Alt+F",
   toggleLeft: "⌘B",
   toggleRight: "⌘⇧B",
   toggleDock: "⌘J",
@@ -93,9 +91,17 @@ export const SHORTCUT_ACTIONS: readonly ShortcutAction[] = [
   "openDial",
   "cycleRegion",
   "cycleRegionBack",
+  "addProject",
+  "openSettings",
+  "quit",
+  "openFileMenu",
 ];
 
 export const SHORTCUT_TITLES: Record<ShortcutAction, string> = {
+  addProject: en["project.add"],
+  openSettings: en["menu.settings"],
+  quit: en["menu.quit"],
+  openFileMenu: en["menu.file"],
   openPalette: "Open command palette",
   toggleLeft: "Toggle left navigation",
   toggleRight: "Toggle right inspector",
@@ -108,6 +114,10 @@ export const SHORTCUT_TITLES: Record<ShortcutAction, string> = {
 };
 
 export const DEFAULT_BINDINGS: Readonly<Record<ShortcutAction, string>> = {
+  addProject: "Mod+O",
+  openSettings: "Mod+,",
+  quit: "Mod+Q",
+  openFileMenu: "Alt+F",
   openPalette: "Mod+K",
   toggleLeft: "Mod+B",
   toggleRight: "Mod+Shift+B",
@@ -175,6 +185,7 @@ export function chordFromEvent(e: KeyLike, isMac: boolean): string | null {
   if (e.code?.startsWith("Key")) key = e.code.slice(3);
   else if (e.code?.startsWith("Digit")) key = e.code.slice(5);
   else if (e.code === "Backslash") key = "\\";
+  else if (e.code === "Comma") key = ",";
   const name = normalizeKeyName(key);
   if (!name) return null;
   return normalizeChord([...parts, name].join("+"));
@@ -232,7 +243,13 @@ export class KeybindingRegistry {
   }
 
   binding(action: ShortcutAction): string {
-    return this.overrides[action] ?? DEFAULT_BINDINGS[action];
+    const custom = this.overrides[action];
+    if (custom) return custom;
+    const fallback = DEFAULT_BINDINGS[action];
+    // These defaults were introduced after users could already claim their chords.
+    if (["addProject", "openSettings", "quit", "openFileMenu"].includes(action)
+        && Object.values(this.overrides).includes(fallback)) return "";
+    return fallback;
   }
 
   bindings(): Record<ShortcutAction, string> {
@@ -246,8 +263,8 @@ export class KeybindingRegistry {
   }
 
   /** Action currently bound to `chord`, if any. */
-  actionFor(chord: string): ShortcutAction | null {
-    return SHORTCUT_ACTIONS.find((a) => this.binding(a) === chord) ?? null;
+  actionFor(chord: string, isMac = typeof navigator !== "undefined" && isMacPlatform(navigator.userAgent)): ShortcutAction | null {
+    return SHORTCUT_ACTIONS.find((a) => (a !== "openFileMenu" || !isMac) && this.binding(a) === chord) ?? null;
   }
 
   /** Rebinds `action`; refuses invalid chords and chords already owned by another action. */
@@ -271,7 +288,8 @@ export class KeybindingRegistry {
   conflicts(): BindingConflict[] {
     const byChord = new Map<string, ShortcutAction[]>();
     for (const a of SHORTCUT_ACTIONS) {
-      const c = this.overrides[a] ?? DEFAULT_BINDINGS[a];
+      const c = this.binding(a);
+      if (!c) continue;
       byChord.set(c, [...(byChord.get(c) ?? []), a]);
     }
     return [...byChord.entries()].filter(([, as]) => as.length > 1).map(([chord, actions]) => ({ chord, actions }));
@@ -279,7 +297,7 @@ export class KeybindingRegistry {
 
   resolve(e: KeyLike, isMac: boolean): ShortcutAction | null {
     const chord = chordFromEvent(e, isMac);
-    return chord ? this.actionFor(chord) : null;
+    return chord ? this.actionFor(chord, isMac) : null;
   }
 
   label(action: ShortcutAction, isMac: boolean): string {

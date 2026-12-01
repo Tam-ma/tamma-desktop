@@ -88,3 +88,28 @@ describe("KeybindingRegistry", () => {
     expect(new KeybindingRegistry(storage).bindings()).toEqual(DEFAULT_BINDINGS);
   });
 });
+
+it("preserves saved shortcuts that predate the new File commands", () => {
+  const storage = memoryStorage();
+  storage.setItem(KEYBINDINGS_STORAGE_KEY, JSON.stringify({
+    openPalette: "Mod+O", toggleDock: "Mod+,", toggleLeft: "Alt+F", openUsage: "Mod+Q",
+  }));
+  const keys = new KeybindingRegistry(storage);
+  expect(keys.resolve(ev("o", {ctrlKey: true}), false)).toBe("openPalette");
+  expect(keys.resolve(ev(",", {ctrlKey: true}), false)).toBe("toggleDock");
+  expect(keys.resolve(ev("f", {altKey: true}), false)).toBe("toggleLeft");
+  expect(keys.resolve(ev("q", {ctrlKey: true}), false)).toBe("openUsage");
+  expect(keys.conflicts()).toEqual([]);
+  expect(keys.label("addProject", false)).toBe("");
+  keys.reset("openPalette");
+  expect(keys.resolve(ev("o", {ctrlKey: true}), false)).toBe("addProject");
+  expect(keys.resolve(ev("f", {altKey: true}), true)).toBe("toggleLeft");
+  keys.reset();
+  expect(keys.resolve(ev("f", {altKey: true}), true)).toBeNull();
+});
+
+it("resolves File commands using physical letter and comma keys on Arabic layouts", () => {
+  const keys = new KeybindingRegistry();
+  expect(keys.resolve(ev("خ", {code: "KeyO", ctrlKey: true}), false)).toBe("addProject");
+  expect(keys.resolve(ev("و", {code: "Comma", ctrlKey: true}), false)).toBe("openSettings");
+});

@@ -109,3 +109,51 @@ it("moves between File commands with arrows and restores focus on Escape", async
   await waitFor(() => expect(file).toHaveFocus());
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 });
+
+it("honors rebound File commands and already-handled key events", async () => {
+  try {
+    expect(ui.setBinding("openFileMenu", "Alt+M")).toEqual({ok: true});
+    expect(ui.setBinding("openPalette", "Alt+F")).toEqual({ok: true});
+    await fireEvent.keyDown(window, {key: "f", altKey: true});
+    expect(ui.paletteOpen).toBe(true);
+    expect(ui.fileMenuOpen).toBe(false);
+    ui.paletteOpen = false;
+
+    const handled = new KeyboardEvent("keydown", {key: "m", altKey: true, cancelable: true});
+    handled.preventDefault();
+    await fireEvent(window, handled);
+    expect(ui.fileMenuOpen).toBe(false);
+    await fireEvent.keyDown(window, {key: "m", altKey: true});
+    expect(ui.fileMenuOpen).toBe(true);
+    ui.fileMenuOpen = false;
+
+    expect(ui.setBinding("addProject", "Mod+P")).toEqual({ok: true});
+    expect(ui.setBinding("openPalette", "Mod+O")).toEqual({ok: true});
+    await fireEvent.keyDown(window, {key: "خ", code: "KeyO", ctrlKey: true});
+    expect(ui.paletteOpen).toBe(true);
+    expect(daemon.call).not.toHaveBeenCalledWith({op: "project_add"});
+    ui.paletteOpen = false;
+    await fireEvent.keyDown(window, {key: "p", ctrlKey: true});
+    expect(daemon.call).toHaveBeenCalledWith({op: "project_add"});
+  } finally {
+    ui.resetBindings();
+    ui.paletteOpen = false;
+    ui.fileMenuOpen = false;
+  }
+});
+
+it("keeps File closed on key repeat and while a dialog owns the window", async () => {
+  await fireEvent.keyDown(window, {key: "f", altKey: true, repeat: true});
+  expect(ui.fileMenuOpen).toBe(false);
+  for (const role of ["dialog", "alertdialog"]) {
+    const modal = document.createElement("div");
+    modal.setAttribute("role", role);
+    document.body.append(modal);
+    try {
+      await fireEvent.keyDown(modal, {key: "f", altKey: true});
+      expect(ui.fileMenuOpen).toBe(false);
+    } finally {
+      modal.remove();
+    }
+  }
+});

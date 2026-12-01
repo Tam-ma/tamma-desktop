@@ -100,6 +100,7 @@ describe("Settings: one home, two levels", () => {
     await userEvent.click(within(hub).getByRole("button", { name: "Projects" }));
     at("git", "projects");
     expect(within(content()).getByRole("button", {name: "Add project…"})).toBeVisible();
+    expect(screen.getByTestId("settings-page-title")).toHaveTextContent("Your projects");
     expect(screen.getByTestId("settings-page-git-worktrees")).toHaveTextContent("Git & worktrees");
 
     await userEvent.type(search, "worktrees");

@@ -24,6 +24,7 @@ export const en = {
   "menu.settings": "Settings",
   "menu.quit": "Quit",
   "project.worktrees": "Git & worktrees",
+  "project.yours": "Your projects",
   "project.projects": "Projects",
   "routing.applied": "Settings saved.",
   "routing.reverted": "Previous settings restored.",

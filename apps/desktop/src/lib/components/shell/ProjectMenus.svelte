@@ -8,28 +8,18 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
 
-  let fileOpen = $state(false);
-  let fileTrigger = $state<HTMLButtonElement | null>(null);
   const itemClass = "flex cursor-default items-center gap-5 rounded-control px-2 py-1.5 text-[13px] data-highlighted:bg-active data-disabled:opacity-50";
-  function onKeydown(e: KeyboardEvent) {
-    if (fileTrigger && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key.toLowerCase() === "f") {
-      e.preventDefault();
-      fileTrigger.focus();
-      fileOpen = true;
-    }
-  }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
 {#if windowChrome.customControls}
-  <DropdownMenu.Root bind:open={fileOpen}>
-    <DropdownMenu.Trigger bind:ref={fileTrigger} class="btn btn-sm btn-ghost" aria-keyshortcuts="Alt+F">{i18n.t("menu.file")}</DropdownMenu.Trigger>
+  <DropdownMenu.Root bind:open={ui.fileMenuOpen}>
+    <DropdownMenu.Trigger class="btn btn-sm btn-ghost" aria-keyshortcuts={ui.shortcutLabel("openFileMenu", false).replace("Ctrl+", "Control+") || undefined}>{i18n.t("menu.file")}</DropdownMenu.Trigger>
     <DropdownMenu.Portal>
       <DropdownMenu.Content class="pop-surface z-50 min-w-44 p-1" align="start" sideOffset={4}>
-        <DropdownMenu.Item class={itemClass} disabled={!daemon.isLive} onSelect={() => void addProjectFromWindow()}>{i18n.t("project.add")} <span class="kbd ms-auto">Ctrl+O</span></DropdownMenu.Item>
-        <DropdownMenu.Item class={itemClass} onSelect={() => ui.showSettings(ui.settingsSection, ui.settingsPage)}>{i18n.t("menu.settings")} <span class="kbd ms-auto">Ctrl+,</span></DropdownMenu.Item>
+        <DropdownMenu.Item class={itemClass} disabled={!daemon.isLive} onSelect={() => void addProjectFromWindow()}>{i18n.t("project.add")} <span class="kbd ms-auto">{ui.shortcutLabel("addProject", false)}</span></DropdownMenu.Item>
+        <DropdownMenu.Item class={itemClass} onSelect={() => ui.showSettings(ui.settingsSection, ui.settingsPage)}>{i18n.t("menu.settings")} <span class="kbd ms-auto">{ui.shortcutLabel("openSettings", false)}</span></DropdownMenu.Item>
         <DropdownMenu.Separator class="my-1 h-px bg-line" />
-        <DropdownMenu.Item class={itemClass} onSelect={() => void requestQuit()}>{i18n.t("menu.quit")} <span class="kbd ms-auto">Ctrl+Q</span></DropdownMenu.Item>
+        <DropdownMenu.Item class={itemClass} onSelect={() => void requestQuit()}>{i18n.t("menu.quit")} <span class="kbd ms-auto">{ui.shortcutLabel("quit", false)}</span></DropdownMenu.Item>
       </DropdownMenu.Content>
     </DropdownMenu.Portal>
   </DropdownMenu.Root>

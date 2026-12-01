@@ -24,6 +24,7 @@ export const ar: Record<MessageKey, string> = {
   "menu.settings": "الإعدادات",
   "menu.quit": "إنهاء",
   "project.worktrees": "Git وأشجار العمل",
+  "project.yours": "مشاريعك",
   "project.projects": "المشاريع",
   "routing.applied": "تم حفظ الإعدادات.",
   "routing.reverted": "تمت استعادة الإعدادات السابقة.",

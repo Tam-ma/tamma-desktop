@@ -62,7 +62,7 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     icon: "branch",
     group: "Work",
     pages: [
-      { id: "projects", label: "Projects", summary: "The repositories Tamma knows about.", keywords: "repositories repos git projects workspace" },
+      { id: "projects", label: en["project.yours"], summary: "The repositories Tamma knows about.", keywords: "repositories repos git projects workspace" },
       { id: "worktrees", label: en["project.worktrees"], summary: "The working copies Tamma has created, with their branches.", keywords: "worktrees working copies branches checkout" },
     ],
   },

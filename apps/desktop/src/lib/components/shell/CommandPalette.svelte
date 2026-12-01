@@ -31,7 +31,7 @@
 
   const items = $derived.by((): PaletteItem[] => {
     const out: PaletteItem[] = [
-      ...(daemon.isLive ? [{ id: "add-project", group: "App", label: i18n.t("project.add"), hint: isMac ? "⌘O" : "Ctrl+O", run: () => void addProjectFromWindow() }] : []),
+      ...(daemon.isLive ? [{ id: "add-project", group: "App", label: i18n.t("project.add"), hint: key("addProject"), run: () => void addProjectFromWindow() }] : []),
       { id: "check-updates", group: "Settings", label: i18n.t("updates.check"), run: () => { ui.showSettings("updates"); void updates.check(); } },
       // Every Settings page is reachable by name; the list comes from the same map as the Settings sidebar.
       ...settingsSections(i18n.experimental).flatMap((s) => s.pages.map((p) => ({

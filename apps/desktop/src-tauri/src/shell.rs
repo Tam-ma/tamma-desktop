@@ -87,6 +87,8 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
 
 #[cfg(target_os = "macos")]
 fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
+    // The webview shortcut registry handles key events, including saved rebindings.
+    // Cocoa accelerators here would intercept those chords before the registry.
     let application = Submenu::with_items(
         app,
         "Tamma",
@@ -102,8 +104,8 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             &PredefinedMenuItem::hide(app, None)?,
             &MenuItem::with_id(app, "open", "Open Tamma", true, None::<&str>)?,
             &MenuItem::with_id(app, "new_workflow", "New workflow", true, None::<&str>)?,
-            &MenuItem::with_id(app, "settings", "Settings", true, Some("Cmd+,"))?,
-            &MenuItem::with_id(app, "quit_ui", "Quit Tamma", true, Some("Cmd+Q"))?,
+            &MenuItem::with_id(app, "settings", "Settings", true, None::<&str>)?,
+            &MenuItem::with_id(app, "quit_ui", "Quit Tamma", true, None::<&str>)?,
         ],
     )?;
     let file = Submenu::with_items(
@@ -115,7 +117,7 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
             MenuAction::AddProject.id(),
             MenuAction::AddProject.label(),
             true,
-            Some("Cmd+O"),
+            None::<&str>,
         )?],
     )?;
     let edit = Submenu::with_items(
