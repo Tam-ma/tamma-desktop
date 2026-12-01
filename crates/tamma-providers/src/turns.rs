@@ -16,7 +16,7 @@
 //! * `respond` resolves a pending [`ApprovalRequest`] by `request_id`. Approvals **fail closed**:
 //!   no answer within the bound, cancellation, or the turn ending all deny.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -24,6 +24,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
+use tamma_decide::decision::{
+    ActionTrait, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome, DecisionKind,
+    DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink, ReasonCode,
+    ALWAYS_HUMAN, DECISION_MADE_EVENT,
+};
 use tamma_decide::DecisionEngine;
 
 use crate::driver::{
@@ -181,15 +186,42 @@ struct Steer {
     ack: mpsc::Sender<()>,
 }
 
+/// Lightweight abstract metadata cached per `request_id` (zero concrete tool input).
+#[derive(Debug, Clone)]
+struct DecisionMeta {
+    action_id: String,
+    action_label: String,
+    level: u8,
+}
+
+#[derive(Debug)]
+struct FastDecisionsTighten;
+
+impl Decider for FastDecisionsTighten {
+    fn kind(&self) -> DeciderKind {
+        DeciderKind::FastDecisions
+    }
+
+    fn choose(&self, _req: &DecisionRequest, _dial: u8, _baseline: &ChoiceId) -> DeciderOutcome {
+        DeciderOutcome::Escalate {
+            reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
+        }
+    }
+}
+
 struct ReviewSlot {
     fingerprint: [u8; 32],
-    review: Arc<OnceLock<ApprovalReview>>,
+    review: Arc<OnceLock<(ApprovalReview, DecisionMeta)>>,
     published: bool,
     consumed: bool,
 }
 
 struct TurnState {
     reviews: HashMap<String, ReviewSlot>,
+    /// Per-turn aggregation of auto-allowed read-only tool calls:
+    /// `(action_id, action_label) -> (level, count)`. Flushed as one summary audit event
+    /// when the turn finishes so read-heavy turns do not flood the event store.
+    readonly_auto_allowed: BTreeMap<(String, String), (u8, u32)>,
     status: LiveTurnStatus,
     events: VecDeque<BufferedEvent>,
     next_seq: u64,
@@ -237,6 +269,16 @@ impl LiveTurn {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    fn emit_decision_audit(&self, audit: &AuditEvent) {
+        let mut event = ProviderEvent::new(DECISION_MADE_EVENT, audit.to_payload())
+            .tag(ev::TAG_WORKFLOW, &self.workflow_id)
+            .tag("decisionId", &audit.audit_id);
+        if let Some(pid) = self.project_id.as_deref().filter(|s| !s.is_empty()) {
+            event = event.tag(ev::TAG_PROJECT, pid);
+        }
+        (self.store)(event);
+    }
+
     /// The event sink and handler may arrive in either order. Evaluate once outside the
     /// registry lock. Recheck local policy before dispatch in case a path has changed.
     fn approval(
@@ -279,14 +321,70 @@ impl LiveTurn {
         } else {
             Disposition::Ask
         };
-        let review = entry.get_or_init(|| {
-            ApprovalReview::evaluate(
+        let (review, _) = entry.get_or_init(|| {
+            // Run ApprovalReview first so any fast-decisions tightening (Run -> Ask) is
+            // reflected accurately in the emitted decision audit.
+            let review = ApprovalReview::evaluate(
                 self.decisions.as_ref(),
                 &self.turn_id,
                 req,
                 baseline,
                 self.policy.dial,
-            )
+            );
+            let final_disposition = if review.disposition == Disposition::Run {
+                baseline
+            } else {
+                review.disposition
+            };
+            let tightened_by_fast_decisions =
+                baseline == Disposition::Run && review.disposition == Disposition::Ask;
+
+            let project_id = self.project_id.as_deref().unwrap_or("");
+            let mut decision_req = self.policy.classify_decision(
+                project_id,
+                &self.workflow_id,
+                self.cwd.as_deref(),
+                req,
+            );
+            let meta = DecisionMeta {
+                action_id: decision_req.action.primary.action_id.clone(),
+                action_label: decision_req.action.primary.label.clone(),
+                level: decision_req.action.primary.level.unwrap_or(ALWAYS_HUMAN),
+            };
+
+            let is_readonly_auto_allowed = final_disposition == Disposition::Run
+                && decision_req
+                    .abstract_view
+                    .traits
+                    .contains(&ActionTrait::ReadOnly);
+
+            if is_readonly_auto_allowed {
+                let mut st = self.lock();
+                let entry = st
+                    .readonly_auto_allowed
+                    .entry((meta.action_id.clone(), meta.action_label.clone()))
+                    .or_insert((meta.level, 0));
+                entry.1 = entry.1.saturating_add(1);
+            } else {
+                let (_, audit) = if final_disposition == Disposition::Refuse {
+                    decision_req.action.primary.refused = true;
+                    decision_req.action.primary.force_reason =
+                        Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
+                    DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req)
+                } else if tightened_by_fast_decisions {
+                    DecisionModule::new(
+                        self.policy.dial,
+                        Arc::new(FastDecisionsTighten),
+                        Arc::new(NoopAuditSink),
+                    )
+                    .decide_with_audit(&decision_req)
+                } else {
+                    DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req)
+                };
+                self.emit_decision_audit(&audit);
+            }
+
+            (review, meta)
         });
         let disposition = if review.disposition == Disposition::Run {
             baseline
@@ -459,9 +557,52 @@ impl ApprovalHandler for RegistryApprovals {
                 break (ApprovalDecision::deny("approval timed out"), "timeout");
             }
         };
-        let removed = self.turn.lock().pending.remove(&req.request_id).is_some();
+        let (removed, meta) = {
+            let mut st = self.turn.lock();
+            let removed = st.pending.remove(&req.request_id).is_some();
+            let meta = st
+                .reviews
+                .get(&req.request_id)
+                .and_then(|s| s.review.get())
+                .map(|(_, m)| m.clone());
+            (removed, meta)
+        };
         // An operator answer already recorded its own resolution event in `respond`.
         if removed || cause != "operator" {
+            if cause != "operator" {
+                let reason_code = match cause {
+                    "timeout" => ReasonCode::ApprovalTimeout,
+                    "cancelled" => ReasonCode::TurnCancelled,
+                    _ => ReasonCode::ChannelClosed,
+                };
+                let (action_id, action_label, level) = meta
+                    .map(|m| (m.action_id, m.action_label, m.level))
+                    .unwrap_or_else(|| {
+                        (
+                            "tool:unknown".to_owned(),
+                            "Run tool".to_owned(),
+                            ALWAYS_HUMAN,
+                        )
+                    });
+                let audit = AuditEvent {
+                    audit_id: uuid::Uuid::now_v7().to_string(),
+                    event_type: DECISION_MADE_EVENT.to_owned(),
+                    project_id: self.turn.project_id.clone().unwrap_or_default(),
+                    run_id: self.turn.workflow_id.clone(),
+                    kind: DecisionKind::ToolApproval,
+                    action_id,
+                    action_label,
+                    level,
+                    dial: self.turn.policy.dial.min(100),
+                    outcome: DecisionOutcome::Refuse,
+                    escalate: false,
+                    choice: Some(ChoiceId::deny()),
+                    reason: DecisionReason::new(reason_code),
+                    decider: DeciderKind::Rules,
+                    count: 1,
+                };
+                self.turn.emit_decision_audit(&audit);
+            }
             self.turn.push(json!({
                 "type": "approval_resolved", "request_id": req.request_id,
                 "decision": decision, "cause": cause,
@@ -642,6 +783,7 @@ impl ActiveTurnRegistry {
             control: control.clone(),
             state: Mutex::new(TurnState {
                 reviews: HashMap::new(),
+                readonly_auto_allowed: BTreeMap::new(),
                 status: LiveTurnStatus::Running,
                 events: VecDeque::new(),
                 next_seq: 1,
@@ -717,7 +859,7 @@ impl ActiveTurnRegistry {
                 json!({"status": "error", "error": {"code": e.code, "message": e.message}}),
             ),
         };
-        {
+        let readonly_summary = {
             let mut st = turn.lock();
             // Any approval still parked fails closed now.
             st.pending.clear();
@@ -728,6 +870,22 @@ impl ActiveTurnRegistry {
             st.status = status;
             st.result = Some(payload.clone());
             st.finished_at_ms = Some(now_ms());
+            std::mem::take(&mut st.readonly_auto_allowed)
+        };
+        let project_id = turn.project_id.as_deref().unwrap_or("");
+        for ((action_id, action_label), (level, count)) in readonly_summary {
+            if count > 0 {
+                let audit = AuditEvent::read_only_summary(
+                    project_id,
+                    &turn.workflow_id,
+                    action_id,
+                    action_label,
+                    level,
+                    turn.policy.dial,
+                    count,
+                );
+                turn.emit_decision_audit(&audit);
+            }
         }
         let consumed = std::mem::take(&mut turn.lock().consumed_steers);
         turn.push(json!({"type": "turn_finished", "consumed_steers": consumed, "status": status, "result": payload}));
@@ -815,9 +973,14 @@ impl ActiveTurnRegistry {
     ) -> Result<Value, HubError> {
         let turn = self.get(turn_id)?;
         let decision = choice.decision(reason);
-        let tx = {
+        let (tx, meta) = {
             let mut st = turn.lock();
-            st.pending.remove(request_id).map(|(_, tx)| tx)
+            let meta = st
+                .reviews
+                .get(request_id)
+                .and_then(|s| s.review.get())
+                .map(|(_, m)| m.clone());
+            (st.pending.remove(request_id).map(|(_, tx)| tx), meta)
         };
         let Some(tx) = tx else {
             return Err(HubError::not_found(
@@ -825,6 +988,36 @@ impl ActiveTurnRegistry {
             ));
         };
         let delivered = tx.send(decision.clone()).is_ok();
+        if delivered {
+            let (choice_id, outcome) = match choice {
+                ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
+                ApprovalChoice::AllowSession => {
+                    (ChoiceId::allow_session(), DecisionOutcome::Proceed)
+                }
+                ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
+            };
+            let (action_id, action_label, level) = meta
+                .map(|m| (m.action_id, m.action_label, m.level))
+                .unwrap_or_else(|| {
+                    (
+                        "tool:unknown".to_owned(),
+                        "Run tool".to_owned(),
+                        ALWAYS_HUMAN,
+                    )
+                });
+            let audit = AuditEvent::human_resolution(
+                turn.project_id.as_deref().unwrap_or(""),
+                &turn.workflow_id,
+                DecisionKind::ToolApproval,
+                action_id,
+                action_label,
+                level,
+                turn.policy.dial,
+                outcome,
+                choice_id,
+            );
+            turn.emit_decision_audit(&audit);
+        }
         turn.push(json!({
             "type": "approval_resolved", "request_id": request_id,
             "decision": decision, "cause": if delivered { "operator" } else { "disconnected" },
@@ -1021,5 +1214,250 @@ mod tests {
             json!({"workflow_id": "w", "input": "x", "bogus": 1})
         )
         .is_err());
+    }
+
+    #[test]
+    fn tool_approval_audits_reflect_fast_decisions_tightening_human_resolution_and_readonly_batching(
+    ) {
+        use tamma_decide::{Answer, DecisionMode, DecisionPoint, DecisionState, Evaluation};
+
+        #[derive(Debug)]
+        struct TightenToAskEngine;
+        impl DecisionEngine for TightenToAskEngine {
+            fn configure(&self, point: &mut DecisionPoint) {
+                point.mode = DecisionMode::Act;
+                point.thresholds.insert("ask".into(), 0.5);
+            }
+            fn evaluate(&self, point: &DecisionPoint, _state: &DecisionState) -> Evaluation {
+                let mut answers = BTreeMap::new();
+                answers.insert(
+                    "disposition".into(),
+                    Answer::Choice {
+                        choice: "ask".into(),
+                        confidence: 0.9,
+                        probabilities: [
+                            ("run".into(), 0.1),
+                            ("ask".into(), 0.8),
+                            ("refuse".into(), 0.1),
+                        ]
+                        .into(),
+                    },
+                );
+                Evaluation {
+                    point_id: point.id.clone(),
+                    inputs_hash: "h".into(),
+                    answers,
+                    option_order: BTreeMap::new(),
+                    chosen_action: "ask".into(),
+                    engine: "jev".into(),
+                    fallback_reason: None,
+                    model: Some("jev".into()),
+                    latency_ms: 1,
+                    input_tokens: 0,
+                    cost_usd: 0.0,
+                }
+            }
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("a.txt"), "hello").unwrap();
+
+        // 1. Fast decisions tightening Run -> Ask records escalate + decider=fast_decisions,
+        //    and human resolution records decider=user + choice=allow_session without leaking reason.
+        let stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let cap = stored.clone();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(move |e| {
+            cap.lock().unwrap().push(e);
+        })));
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-tighten", "project_id": "proj-real", "input": "read"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(root.path().to_path_buf());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 80,
+            worktree_edits: false,
+            commands: Vec::new(),
+        };
+        let (turn, exec) = registry
+            .register(
+                Arc::new(TightenToAskEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        let req = ApprovalRequest {
+            request_id: "req-tighten".into(),
+            tool_name: "Read".into(),
+            input: json!({"file_path": root.path().join("a.txt")}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        exec.sink
+            .on_event(TurnEvent::ApprovalRequested(req.clone()));
+
+        {
+            let audits: Vec<_> = stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == DECISION_MADE_EVENT)
+                .cloned()
+                .collect();
+            assert_eq!(audits.len(), 1);
+            assert_eq!(audits[0].payload["projectId"], "proj-real");
+            assert_eq!(audits[0].payload["outcome"], "escalate");
+            assert_eq!(audits[0].payload["escalate"], true);
+            assert_eq!(audits[0].payload["decider"], "fast_decisions");
+            assert_eq!(audits[0].payload["reasonCode"], "fast_decisions_tightened");
+            assert!(audits[0].payload.get("choice").is_none());
+        }
+
+        // Human resolves with allow_session and a free-text comment that must never leak.
+        const OPERATOR_SECRET: &str = "CANARY_OPERATOR_NOTE_99";
+        registry
+            .respond(
+                &turn.turn_id,
+                "req-tighten",
+                ApprovalChoice::AllowSession,
+                Some(OPERATOR_SECRET),
+            )
+            .unwrap();
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowSession);
+        {
+            let audits: Vec<_> = stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == DECISION_MADE_EVENT)
+                .cloned()
+                .collect();
+            assert_eq!(audits.len(), 2);
+            let human = &audits[1].payload;
+            assert_eq!(human["decider"], "user");
+            assert_eq!(human["outcome"], "proceed");
+            assert_eq!(human["escalate"], false);
+            assert_eq!(human["choice"], "allow_session");
+            assert_eq!(human["reasonCode"], "human_resolved");
+            assert!(!serde_json::to_string(human)
+                .unwrap()
+                .contains(OPERATOR_SECRET));
+        }
+
+        // 2. Five auto-allowed read-only calls emit 0 audits mid-turn and 1 aggregated summary on finish.
+        let ro_stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let ro_cap = ro_stored.clone();
+        let ro_registry = ActiveTurnRegistry::new(Arc::new(move |e| {
+            ro_cap.lock().unwrap().push(e);
+        }));
+        let mut ro_spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-ro", "project_id": "proj-real", "input": "read many"}),
+        )
+        .unwrap()
+        .turn_spec();
+        ro_spec.cwd = Some(root.path().to_path_buf());
+        ro_spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 80,
+            worktree_edits: false,
+            commands: Vec::new(),
+        };
+        let (ro_turn, ro_exec) = ro_registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &ro_spec,
+                None,
+                true,
+                Duration::from_secs(2),
+                None,
+                None,
+            )
+            .unwrap();
+        for i in 0..5 {
+            let r = ApprovalRequest {
+                request_id: format!("ro-{i}"),
+                tool_name: "Read".into(),
+                input: json!({"file_path": root.path().join("a.txt")}),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            assert_eq!(ro_exec.decide(&r), ApprovalDecision::AllowOnce);
+        }
+        assert_eq!(
+            ro_stored
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|e| e.event_type == DECISION_MADE_EVENT)
+                .count(),
+            0,
+            "auto-allowed read-only calls must not write per-call audit events"
+        );
+        ActiveTurnRegistry::finish(&ro_turn, &Ok(json!({"status": "completed"})));
+        let summary_events: Vec<_> = ro_stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == DECISION_MADE_EVENT)
+            .cloned()
+            .collect();
+        assert_eq!(summary_events.len(), 1);
+        assert_eq!(summary_events[0].payload["count"], 5);
+        assert_eq!(summary_events[0].payload["actionId"], "tool:file_read");
+        assert_eq!(summary_events[0].payload["outcome"], "proceed");
+        assert_eq!(summary_events[0].payload["choice"], "allow_once");
+        assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
+
+        // 3. Non-interactive turn (timeout=None) records outcome=refuse, escalate=false, choice=deny.
+        let ni_stored: Arc<Mutex<Vec<ProviderEvent>>> = Arc::default();
+        let ni_cap = ni_stored.clone();
+        let ni_registry = ActiveTurnRegistry::new(Arc::new(move |e| {
+            ni_cap.lock().unwrap().push(e);
+        }));
+        let ni_spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf-ni", "input": "non-interactive", "interactive": false}),
+        )
+        .unwrap()
+        .turn_spec();
+        let (_, ni_exec) = ni_registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &ni_spec,
+                None,
+                false,
+                Duration::from_secs(1),
+                None,
+                None,
+            )
+            .unwrap();
+        let ni_req = ApprovalRequest {
+            request_id: "ni-1".into(),
+            tool_name: "Write".into(),
+            input: json!({"file_path": "x.txt"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        ni_exec.sink.on_event(TurnEvent::ApprovalRequested(ni_req));
+        let ni_audits: Vec<_> = ni_stored
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| e.event_type == DECISION_MADE_EVENT)
+            .cloned()
+            .collect();
+        assert_eq!(ni_audits.len(), 1);
+        assert_eq!(ni_audits[0].payload["outcome"], "refuse");
+        assert_eq!(ni_audits[0].payload["escalate"], false);
+        assert_eq!(ni_audits[0].payload["choice"], "deny");
+        assert_eq!(
+            ni_audits[0].payload["reasonCode"],
+            "non_interactive_refused"
+        );
+        // Missing project_id must not fabricate "default".
+        assert!(ni_audits[0].payload.get("projectId").is_none());
     }
 }

@@ -17,6 +17,7 @@
 
 pub mod canonical;
 pub mod db;
+pub mod decision;
 pub mod docs;
 pub mod documents;
 pub mod engine;

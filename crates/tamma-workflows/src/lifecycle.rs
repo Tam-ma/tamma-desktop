@@ -1136,13 +1136,38 @@ impl Workflows {
             // Routed by the requesting project's own agent (created on first use).
             let project_id = bm.request["project_id"]
                 .as_str()
-                .unwrap_or(crate::orc::DEFAULT_PROJECT)
-                .to_owned();
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or_else(|| {
+                    tx.query_row(
+                        "SELECT project_id FROM workflows WHERE workflow_id = ?1",
+                        [&bm.workflow_id],
+                        |r| r.get::<_, Option<String>>(0),
+                    )
+                    .ok()
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| crate::orc::DEFAULT_PROJECT.to_owned());
             let orc = crate::orc::ensure_orc(tx, &project_id, &now)?;
-            let decision = match resolved.decision {
-                Decision::Automated => "self_accept",
-                Decision::Human => "route_human",
-                Decision::Denied => "route_human",
+            let req = crate::decision::acceptance_request(
+                &project_id,
+                &bm.workflow_id,
+                key,
+                &resolved,
+                &bm.subject_id,
+                doc.envelope.revision,
+                bm.request["stage_id"].as_str(),
+            );
+            let (governed, audit) =
+                crate::decision::DecisionModule::with_rules(resolved.dial).decide_with_audit(&req);
+            crate::decision::emit_decision_audit(tx, &audit)?;
+            let automated = !governed.escalate
+                && governed.choice.as_ref() == Some(&crate::decision::ChoiceId::accept());
+            let decision = if automated {
+                "self_accept"
+            } else {
+                "route_human"
             };
             crate::orc::record_message(tx, &crate::orc::OrcMessage {
                 channel: "acceptance",
@@ -1168,7 +1193,7 @@ impl Workflows {
             .tag("workflowId", &bm.workflow_id)
             .tag("projectId", &project_id)
             .emit(tx)?;
-            if resolved.decision == Decision::Automated {
+            if automated {
                 let principal = crate::orc::principal(&project_id, &orc);
                 consume_bookmark(tx, bookmark_id, &principal, &json!({
                     "decision": "accept",
