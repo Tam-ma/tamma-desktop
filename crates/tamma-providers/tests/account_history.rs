@@ -245,6 +245,13 @@ fn upgrading_turns_tombstones_into_history_and_frees_their_names() {
     first.add("claude", "claude");
     first.add("codex", "codex");
     let dir = first.dir;
+    // Background catalog refreshes hold the hub and may still save; wait for them to finish
+    // so nothing overwrites the old-format file written below.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while Arc::strong_count(&first.hub) > 1 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert_eq!(Arc::strong_count(&first.hub), 1);
     drop(first.hub);
     // Saved state from before this change: version 1, with a tombstone for `claude`.
     let path = dir.path().join("providers/state.json");
@@ -265,7 +272,11 @@ fn upgrading_turns_tombstones_into_history_and_frees_their_names() {
     let f = open_at(dir);
     let saved = f.state();
     assert_eq!(saved["version"], 2);
-    assert!(saved.pointer("/registry/instances/claude").is_none());
+    assert!(
+        saved.pointer("/registry/instances/claude").is_none(),
+        "{}",
+        saved["registry"]
+    );
     assert!(!saved["registry"]["instances"]["codex"]["instance_nonce"]
         .as_str()
         .unwrap()
