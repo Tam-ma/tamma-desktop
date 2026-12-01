@@ -11,12 +11,13 @@
 //! Home folders are recognised in two ways:
 //! 1. this computer's own home folder (`USERPROFILE` and `HOME`), matched exactly, ignoring case
 //!    and slash style for Windows paths;
-//! 2. the usual home locations of any user: macOS `/Users/<name>`, Linux `/home/<name>/`, and
+//! 2. the usual home locations of any user: macOS `/Users/<name>`, Linux `/home/<name>`, and
 //!    Windows `X:\Users\<name>` in every spelling people paste (`\`, `\\` or `/`, any case,
 //!    names with spaces, Git Bash `/c/Users/<name>` and WSL `/mnt/c/Users/<name>`).
 //!
 //! A path is only rewritten where a path can start: at the start of the text, after a space, a
-//! quote, a bracket, `=`, `,`, `;`, `*` or `|`, or right after `file://`. Web addresses
+//! quote, a bracket, `=`, `:` (as in `host:/home/…`, but never a web address's `://`), `,`, `;`,
+//! `*` or `|`, or right after `file://`. Web addresses
 //! (`https://host/users/me`), API routes (`GET /users/me`) and files such as `/home/hero.tsx`
 //! are left alone, and punctuation that ends a sentence is never consumed.
 //!
@@ -65,21 +66,23 @@ fn posix_users() -> &'static Regex {
     })
 }
 
-/// Linux `/home/<name>/`: only when the path goes on inside the folder, so `/home/hero.tsx`
-/// (a file, not a home folder) is left alone.
+/// Linux `/home/<name>`, either with the path going on inside it (`/home/dana/x`) or as the bare
+/// folder (`cd /home/dana`). A bare name with a dot is a file such as `/home/hero.tsx`, not a
+/// home folder, and is left alone.
 fn linux_home() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| compile(&format!(r"/home/{WORD}/")))
+    RE.get_or_init(|| compile(&format!(r"/home/(?P<name>{WORD})(?P<inside>/)?")))
 }
 
 /// Whether a path may start at byte `at`: the start of the text, after a space, a quote, an
-/// opening bracket or a list/assignment mark, or right after `file://`. Never inside a word or
-/// a web address.
+/// opening bracket, a list/assignment mark or a `:` (`host:/home/…`, `PATH=…:/home/…`), or right
+/// after `file://`. Never inside a word or a web address (`https://…`).
 fn path_starts_at(text: &str, at: usize) -> bool {
     let before = &text[..at];
     match before.chars().next_back() {
         None => true,
         Some(c) if c.is_whitespace() || "\"'`([{<=,;*|".contains(c) => true,
+        Some(':') => !text[at..].starts_with("//"),
         Some(_) => before.ends_with("file://"),
     }
 }
@@ -196,7 +199,10 @@ pub fn scrub_with_homes(text: &str, homes: &[&str]) -> String {
         // `/Users/Shared` is not anyone's home folder.
         (c.name("name")?.as_str() != "Shared").then(|| HOME.to_owned())
     });
-    replace_paths(&out, linux_home(), |_| Some([HOME, "/"].concat()))
+    replace_paths(&out, linux_home(), |c| match c.name("inside") {
+        Some(_) => Some([HOME, "/"].concat()),
+        None => (!c.name("name")?.as_str().contains('.')).then(|| HOME.to_owned()),
+    })
 }
 
 /// Scrubs one piece of request text for this computer.
@@ -252,6 +258,17 @@ mod tests {
             "open file://~/x.txt"
         );
         assert_eq!(scrub("log in /home/carol/w/x.py!"), "log in ~/w/x.py!");
+        assert_eq!(scrub("cd /home/carol"), "cd ~");
+        assert_eq!(scrub("(/home/carol)."), "(~).");
+        assert_eq!(
+            scrub("scp build:/home/carol/out.log ."),
+            "scp build:~/out.log ."
+        );
+        assert_eq!(
+            scrub("PATH=/usr/bin:/home/carol/bin"),
+            "PATH=/usr/bin:~/bin"
+        );
+        assert_eq!(scrub(&format!("rsync host:{u}alice/x")), "rsync host:~/x");
         assert_eq!(scrub(&format!("HOME={u}john.doe/a")), "HOME=~/a");
         assert_eq!(scrub(&format!("{u}Shared/x")), format!("{u}Shared/x"));
     }
@@ -320,6 +337,7 @@ mod tests {
             "GET /users/me",
             "GET /users/123/orders and /home/hero.tsx",
             "see https://example.test/Users/guide and https://example.test/home/alice/x",
+            "see s3://home/carol/x and https://home/carol",
             "Add users/home pages; the token refresh flow; sk-adapter-cloudflare.",
             "Use a/Users/b and C:Users",
         ] {

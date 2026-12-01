@@ -768,6 +768,16 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
         (format!("/c{u}alice/proj"), "~/proj".into()),
         (format!("/mnt/c{u}alice/proj"), "~/proj".into()),
         ("/home/carol/w/x.py".into(), "~/w/x.py".into()),
+        ("cd /home/erin".into(), "cd ~".into()),
+        (
+            "scp build:/home/erin/out.log".into(),
+            "scp build:~/out.log".into(),
+        ),
+        // A random key whose body holds a dash is still a key.
+        (
+            ["sk", "Ab3x", "9KqZ_t7Lm2Np4Rs"].join("-"),
+            "[REDACTED]".into(),
+        ),
         (format!("{u}dave/src"), "~/src".into()),
         ("GET /users/me".into(), "GET /users/me".into()),
         ("/users/123/orders".into(), "/users/123/orders".into()),
@@ -804,7 +814,14 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
     }
     let (issue, wire) = sent_issue("Check home folders", &summary, &[]).await;
     assert_eq!(issue["summary"], want.as_str());
-    for name in ["John Doe", "alice", "carol", "dave"] {
+    for name in [
+        "John Doe",
+        "alice",
+        "carol",
+        "dave",
+        "erin",
+        "9KqZ_t7Lm2Np4Rs",
+    ] {
         assert!(!wire.contains(name), "{name}: {wire}");
     }
     if let Some(home) = local {

@@ -791,7 +791,8 @@ fn looks_secret_like(raw: &str) -> bool {
     let bytes = lower.as_bytes();
     AMBIGUOUS_KEY_PREFIXES.iter().any(|prefix| {
         lower.match_indices(prefix).any(|(at, _)| {
-            let tail = tamma_core::redact::sk_key_tail(&lower[at + prefix.len()..]);
+            // ASCII lowercasing keeps byte offsets, and the shared rule needs the original case.
+            let tail = tamma_core::redact::sk_key_tail(&raw[at + prefix.len()..]);
             at_word_start(bytes, at) && tail >= MIN_SECRET_TAIL
         })
     })
@@ -3728,6 +3729,8 @@ mod tests {
             key("sk-", "abcdefgh12345678"),
             key("sk-or-v1-", &"0a1b2c3d".repeat(8)),
             key("sk-None-", "Ab12Cd34Ef56Gh78Ij90Kl12"),
+            key("sk-", "Ab3x-9KqZ_t7Lm2Np4Rs"),
+            key("sk-", "q-w-e-r-t9-y-u-i"),
             key("sk_", "test_FAKE_MARKER_XYZ"),
             ["key=", &key("sk_", "live_abcdefghijk")].concat(),
             key("ghp_", "0123456789abcdefghij"),

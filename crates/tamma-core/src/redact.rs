@@ -24,11 +24,7 @@ fn token_patterns() -> &'static [Regex] {
     PATTERNS.get_or_init(|| {
         [
             r"tamma_agent_[0-9a-f]{64}",
-            // `sk-` keys (see [`sk_key_tail`]): the `ant`, `proj`, `svcacct` and `admin` scopes,
-            // whose bodies may hold dashes; up to two short scope segments before a long
-            // dash-free body (`or` + `v1`, `None`); or a legacy dash-free body. Kebab-case names
-            // such as `sk-adapter-cloudflare` are words, not keys.
-            r"sk-(?:(?:ant|proj|svcacct|admin)-[A-Za-z0-9_\-]{16,}|(?:[A-Za-z0-9]{1,8}-){1,2}[A-Za-z0-9_]{20,}|[A-Za-z0-9_]{16,})",
+            // `sk-` keys are matched by [`redact_sk_keys`], which needs more than a pattern.
             // GitHub tokens (classic, OAuth, user/server, refresh) and fine-grained PATs.
             r"gh[pousr]_[A-Za-z0-9]{20,}",
             r"github_pat_[A-Za-z0-9_]{20,}",
@@ -115,59 +111,88 @@ pub fn redact(input: &str) -> String {
             format!("{prefix}{quote}{REDACTED}{quote}")
         })
         .into_owned();
+    out = redact_sk_keys(&out, false);
     for re in token_patterns() {
         out = re.replace_all(&out, REDACTED).into_owned();
     }
     out
 }
 
-/// Scopes after `sk-` whose key bodies may contain `-` (Anthropic and OpenAI project, service
-/// account and admin keys).
+/// Scopes after `sk-` used by Anthropic and OpenAI project, service account and admin keys.
 const SK_SCOPES: &[&str] = &["ant-", "proj-", "svcacct-", "admin-"];
 
-/// Length of the key-shaped tail after an `sk-` / `sk_` prefix, by the same rule as the `sk-`
-/// redaction pattern: a known scope followed by `[A-Za-z0-9_-]`; up to two short scope segments
-/// (1–8 letters or digits and a dash, as in `or-v1-` or `None-`) followed by a dash-free body of
-/// at least [`SK_SCOPED_BODY`] characters; otherwise a dash-free run of `[A-Za-z0-9_]`.
-/// Dash-separated words (`adapter-cloudflare`, `loading-skeleton`) therefore stop at the first
-/// dash. Shared with the activity feed's secret check, so both agree on what a key is.
-pub fn sk_key_tail(after_prefix: &str) -> usize {
-    let lower = after_prefix.to_ascii_lowercase();
-    if let Some(scope) = SK_SCOPES.iter().find(|s| lower.starts_with(**s)) {
-        return lower[scope.len()..]
-            .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            .count();
-    }
-    let run = |s: &str| {
-        s.bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-            .count()
+/// Shortest key body that [`redact`] and [`redact_known_tokens`] treat as an `sk-` key.
+const SK_MIN_BODY: usize = 16;
+
+/// Splits what follows an `sk-` / `sk_` prefix into `(scope length, key body length)`.
+///
+/// The body is the whole run of `[A-Za-z0-9_-]` after any known scope, so random keys whose
+/// base64url body holds dashes (`sk-Ab3x-9KqZ…`, `sk-or-v1-…`, `sk-None-…`) count in full and a
+/// check fails closed. The one exception is a name made only of lowercase words joined by dashes
+/// (`adapter-cloudflare`, `loading-skeleton`): only its first word counts, exactly as if the
+/// dash ended it, so such names are not taken for keys.
+fn sk_parts(after_prefix: &str) -> (usize, usize) {
+    let scope = SK_SCOPES
+        .iter()
+        .find(|s| after_prefix.starts_with(**s))
+        .map_or(0, |s| s.len());
+    let body = &after_prefix[scope..];
+    let run = &body[..body
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        .count()];
+    let lowercase_words = run.contains('-')
+        && run
+            .split('-')
+            .all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase()));
+    let len = if lowercase_words {
+        run.split('-').next().map_or(0, str::len)
+    } else {
+        run.len()
     };
-    let plain = run(&lower);
-    let mut rest = lower.as_str();
-    for _ in 0..2 {
-        let seg = rest.bytes().take_while(u8::is_ascii_alphanumeric).count();
-        if !(1..=8).contains(&seg) || rest.as_bytes().get(seg) != Some(&b'-') {
-            break;
-        }
-        rest = &rest[seg + 1..];
-        let body = run(rest);
-        if body >= SK_SCOPED_BODY {
-            return body;
-        }
-    }
-    plain
+    (scope, len)
 }
 
-/// Shortest dash-free body accepted after short scope segments (`sk-or-v1-…`).
-const SK_SCOPED_BODY: usize = 20;
+/// Length of the key body after an `sk-` / `sk_` prefix (and any known scope), by the rule in
+/// [`sk_parts`]. Pass the text in its original case: case tells a key from a kebab-case name.
+/// Shared with the activity feed's secret check, so both agree on what a key is.
+pub fn sk_key_tail(after_prefix: &str) -> usize {
+    sk_parts(after_prefix).1
+}
+
+/// Replaces `sk-` keys with [`REDACTED`]. With `word_start`, a key must start a word, so
+/// `disk-usage-…` is never touched.
+fn redact_sk_keys(input: &str, word_start: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0;
+    for (at, prefix) in input.match_indices("sk-") {
+        if at < last {
+            continue;
+        }
+        let joined = input[..at]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '-'));
+        if word_start && joined {
+            continue;
+        }
+        let (scope, body) = sk_parts(&input[at + prefix.len()..]);
+        if body < SK_MIN_BODY {
+            continue;
+        }
+        out.push_str(&input[last..at]);
+        out.push_str(REDACTED);
+        last = at + prefix.len() + scope + body;
+    }
+    out.push_str(&input[last..]);
+    out
+}
 
 /// Scrubs only well-known credential shapes (provider keys, forge tokens, JWTs, PEM private
 /// keys). Unlike [`redact`] it leaves `token …` / `password: …` wording alone, so it is safe for
 /// prose a person wrote, where those words are ordinary English.
 pub fn redact_known_tokens(input: &str) -> String {
-    let mut out = input.to_owned();
+    let mut out = redact_sk_keys(input, true);
     for re in token_patterns() {
         let mut next = String::with_capacity(out.len());
         let mut last = 0;
@@ -300,15 +325,20 @@ mod tests {
             assert_eq!(redact(word), word);
         }
         assert_eq!(sk_key_tail("adapter-cloudflare"), "adapter".len());
-        // Other providers' scoped keys are still keys (assembled so no literal key sits here).
-        for scoped in [
+        // Keys whose bodies hold dashes are keys, whole (assembled so no literal key sits here).
+        for dashed in [
             ["sk", "or", "v1", &"0a1b2c3d".repeat(8)].join("-"),
             ["sk", "None", "Ab12Cd34Ef56Gh78Ij90Kl12"].join("-"),
+            ["sk", "Ab3x", "9KqZ_t7Lm2Np4Rs"].join("-"),
+            [
+                "sk", "q", "w", "e", "r", "t9", "y", "u", "i", "o", "p", "a", "s",
+            ]
+            .join("-"),
         ] {
-            let text = format!("key {scoped} end");
+            let text = format!("key {dashed} end");
             assert_eq!(redact_known_tokens(&text), format!("key {REDACTED} end"));
             assert_eq!(redact(&text), format!("key {REDACTED} end"));
-            assert!(sk_key_tail(&scoped[3..]) >= SK_SCOPED_BODY);
+            assert_eq!(sk_key_tail(&dashed[3..]), dashed.len() - 3);
         }
         assert_eq!(sk_key_tail("proj-Ab12-cd_34"), "Ab12-cd_34".len());
         assert!(
