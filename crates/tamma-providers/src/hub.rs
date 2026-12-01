@@ -3296,6 +3296,7 @@ impl ProviderHub {
                 }
                 let current = current.clone();
                 let usage = inner.state.usage_mut(&current);
+                usage.probe_supported = None;
                 if usage.unavailable == Some(Unavailability::AuthRequired) {
                     usage.unavailable = None;
                 }

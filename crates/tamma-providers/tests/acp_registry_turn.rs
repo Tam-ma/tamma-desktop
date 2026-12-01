@@ -212,3 +212,16 @@ fn stale_login_cannot_verify_replacement() {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 }
+
+#[test]
+fn quota_probe_marks_acp_agent_without_quota_method_unsupported() {
+    let (_tmp, hub) = fixture();
+    hub.verify_acp_session("kimi-work").unwrap();
+    let probed = hub.probe("kimi-work").unwrap();
+    assert_eq!(probed["usage"]["probe_supported"], false);
+    assert_eq!(probed["usage"]["unavailable"]["reason"], "unsupported");
+    assert!(probed["usage"]["checked_at_ms"].as_i64().is_some());
+    let snap = hub.quota_snapshot(Some("kimi-work")).unwrap();
+    assert_eq!(snap["accounts"][0]["probe_supported"], false);
+    assert_eq!(snap["accounts"][0]["unavailable"]["reason"], "unsupported");
+}
