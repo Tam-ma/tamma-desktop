@@ -35,6 +35,8 @@ use crate::lifecycle::TurnIntegrity;
 
 /// Files hashed per control-plane directory before the fingerprint gives up (and fails closed).
 const MAX_HASHED_FILES: usize = 512;
+/// Files hashed under `.git/modules` (the Git folders of every submodule) before giving up.
+const MAX_MODULE_FILES: usize = 20_000;
 /// Bytes read per hashed control-plane file.
 const MAX_HASHED_BYTES: u64 = 16 * 1024 * 1024;
 /// Blob bytes fetched per `git cat-file --batch` call while building the copy.
@@ -157,8 +159,13 @@ fn digest(bytes: &[u8]) -> String {
 /// `/`-joined path relative to `path` and leaves matching entries out. `None` when something
 /// could not be read or there were too many files, which callers treat as a change.
 fn hash_path(path: &Path, skip: &dyn Fn(&str) -> bool) -> Option<String> {
+    hash_path_within(path, skip, MAX_HASHED_FILES)
+}
+
+fn hash_path_within(path: &Path, skip: &dyn Fn(&str) -> bool, max_files: usize) -> Option<String> {
     let mut hasher = Sha256::new();
-    let mut files = 0;
+    // Counts down; running out fails the hash.
+    let mut files = usize::MAX - max_files;
     hash_into(path, "", &mut hasher, &mut files, skip)?;
     Some(hex::encode(hasher.finalize()))
 }
@@ -185,10 +192,7 @@ fn hash_into(
         hasher.update(b"symlink");
         hasher.update(std::fs::read_link(path).ok()?.to_string_lossy().as_bytes());
     } else if kind.is_file() {
-        *files += 1;
-        if *files > MAX_HASHED_FILES {
-            return None;
-        }
+        *files = files.checked_add(1)?;
         hasher.update(b"file");
         hasher.update(metadata.len().to_le_bytes());
         hasher.update(unix_mode(&metadata).to_le_bytes());
@@ -355,6 +359,7 @@ fn foreign_worktrees(listing: &str, managed: Option<&str>) -> String {
 /// * linked worktrees, except Tamma's own;
 /// * `config`, `config.worktree`, the hooks folder (and the configured `core.hooksPath` when it
 ///   is elsewhere), `info/` and `objects/info/alternates` / `http-alternates`;
+/// * the Git folders of every submodule (`.git/modules`, without objects, reflogs or index);
 /// * every Git setting in effect for the project, from every scope and included file
 ///   (`git config --list --show-origin`), so a change to the person's own Git settings counts.
 ///
@@ -369,6 +374,7 @@ fn foreign_worktrees(listing: &str, managed: Option<&str>) -> String {
 /// * every untracked file and every ignored file: size, modification time and a content hash
 ///   (up to 4 MiB per file and 64 MiB in all); files past that limit add their change time and
 ///   file id, which ordinary tools cannot set back;
+/// * every file in each checked-out submodule, the same way (Git is never run inside them);
 /// * ignored folders are walked the same way, except known build caches ([`BUILD_CACHE_DIRS`])
 ///   whose presence alone is compared, and dependency folders ([`DEPENDENCY_DIRS`]) whose
 ///   top-level entries are compared.
@@ -448,6 +454,15 @@ impl LiveFingerprint {
         }
         parts.insert("hooks", hooks.join(","));
         parts.insert("info", hash_path(&repo.common_dir.join("info"), &no_skip)?);
+        let modules = repo.common_dir.join("modules");
+        parts.insert(
+            "modules",
+            hash_path_within(
+                &modules,
+                &|relative| module_git_skip(&modules, relative),
+                MAX_MODULE_FILES,
+            )?,
+        );
         let objects_info = repo.common_dir.join("objects").join("info");
         parts.insert(
             "alternates",
@@ -501,8 +516,8 @@ impl LiveFingerprint {
         );
         parts.insert("worktrees", digest(worktrees.as_bytes()));
 
-        // Submodule checkouts are compared by commit only: looking inside them would run Git
-        // with the submodule's own settings, which are not part of the fingerprint.
+        // Git does not look inside submodule checkouts (that would run Git with each
+        // submodule's own settings). Their files and Git folders are hashed directly instead.
         let diff_args = [
             "--no-ext-diff",
             "--no-textconv",
@@ -537,6 +552,19 @@ impl LiveFingerprint {
             entries: LIVE_ENTRY_BUDGET,
             truncated: false,
         };
+        // Submodule checkouts: their files are hashed directly, like untracked files, because
+        // Git is never run inside them (see `diff_args`).
+        let index = run_ok(&["ls-files", "-z", "--stage"])?;
+        let mut listing = Sha256::new();
+        for entry in nul_separated(&index) {
+            if let Some(path) = entry
+                .strip_prefix("160000 ")
+                .and_then(|rest| rest.split_once('\t'))
+            {
+                describe_entry(root, path.1, &mut budget, &mut listing);
+            }
+        }
+        parts.insert("submodules", hex::encode(listing.finalize()));
         let untracked = run_ok(&["ls-files", "-z", "--others", "--exclude-standard"])?;
         let mut listing = Sha256::new();
         for path in nul_separated(&untracked) {
@@ -725,6 +753,24 @@ enum Expected {
 struct CopyFingerprint {
     files: BTreeMap<String, Expected>,
     git: String,
+}
+
+/// Leaves out what Git rewrites during read-only use in every submodule's Git folder under
+/// `.git/modules` (nested ones included): object storage except `objects/info`, reflogs and the
+/// index. Settings, hooks, `info/`, `HEAD` and refs stay in. Those names are skipped only
+/// directly inside a Git folder (one with a `HEAD` file), so a submodule named `logs` or
+/// `objects` is still hashed.
+fn module_git_skip(modules: &Path, relative: &str) -> bool {
+    let segments: Vec<&str> = relative.split('/').collect();
+    segments.iter().enumerate().any(|(i, segment)| {
+        let skipped = match *segment {
+            "logs" => true,
+            "index" | "index.lock" => i + 1 == segments.len(),
+            "objects" => segments.get(i + 1).is_some_and(|next| *next != "info"),
+            _ => false,
+        };
+        skipped && modules.join(segments[..i].join("/")).join("HEAD").is_file()
+    })
 }
 
 fn copy_git_skip(relative: &str) -> bool {
@@ -1638,6 +1684,42 @@ mod tests {
             r"a\..\b",
         ] {
             assert!(safe_join(root, bad).is_none(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn submodule_git_folders_keep_settings_hooks_and_refs_in_the_fingerprint() {
+        let modules = tempfile::tempdir().unwrap();
+        for git_dir in ["packages/ui", "packages/ui/modules/nested", "logs"] {
+            std::fs::create_dir_all(modules.path().join(git_dir)).unwrap();
+            std::fs::write(modules.path().join(git_dir).join("HEAD"), "ref: x\n").unwrap();
+        }
+        let modules = modules.path();
+        for kept in [
+            "packages/ui/config",
+            "packages/ui/hooks/pre-commit",
+            "packages/ui/info/attributes",
+            "packages/ui/HEAD",
+            "packages/ui/refs/heads/main",
+            "packages/ui/objects/info/alternates",
+            "packages/ui/modules/nested/config",
+            "indexes/config",
+            // A submodule named `logs` is still hashed; only its own reflogs are not.
+            "logs/config",
+            "logs/hooks/pre-commit",
+        ] {
+            assert!(!module_git_skip(modules, kept), "{kept}");
+        }
+        for skipped in [
+            "packages/ui/index",
+            "packages/ui/logs/HEAD",
+            "packages/ui/objects/pack/pack-1.pack",
+            "packages/ui/objects/ab/cdef",
+            "packages/ui/modules/nested/index",
+            "packages/ui/modules/nested/objects/12/34",
+            "logs/logs/HEAD",
+        ] {
+            assert!(module_git_skip(modules, skipped), "{skipped}");
         }
     }
 

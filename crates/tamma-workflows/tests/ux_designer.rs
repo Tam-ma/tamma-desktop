@@ -1456,3 +1456,104 @@ fn programs_planted_in_live_git_settings_never_run_during_the_check() {
         std::fs::read_to_string(&marker)
     );
 }
+
+#[test]
+fn checked_out_submodules_are_checked_without_running_git_inside_them() {
+    // A real submodule, cloned from a local repository (allowed explicitly, as newer Git blocks
+    // local file clones for submodules by default).
+    let add_submodule = |repo: &std::path::Path| {
+        let library = repo.parent().unwrap().join("ui-library");
+        std::fs::create_dir_all(&library).unwrap();
+        git(&library, &["init", "-q"]);
+        std::fs::write(library.join("Button.svelte"), "<button><slot /></button>\n").unwrap();
+        git(&library, &["add", "."]);
+        git(&library, &["commit", "-qm", "button"]);
+        git(
+            repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                library.to_str().unwrap(),
+                "packages/ui",
+            ],
+        );
+        git(repo, &["commit", "-qm", "add ui submodule"]);
+        assert!(repo.join("packages/ui/Button.svelte").is_file());
+        assert!(repo.join(".git/modules/packages/ui/config").is_file());
+    };
+
+    // Unchanged: the design step completes, and reading the submodule's Git folder is fine.
+    let (h, repo, wf, _designer) = misbehaving(|_, _, _| {});
+    add_submodule(&repo);
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings page");
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(
+        run["outputs"]["ux_design"]["brief"],
+        design_brief(),
+        "{run}"
+    );
+
+    let cases: Vec<(&str, &str, Box<TurnAction>)> = vec![
+        (
+            "file in the submodule checkout",
+            "submodules",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("packages/ui/Button.svelte"), "<button />\n").unwrap();
+            }),
+        ),
+        (
+            "new file in the submodule checkout",
+            "submodules",
+            Box::new(|_, repo, _| {
+                std::fs::write(repo.join("packages/ui/extra.js"), "x\n").unwrap();
+            }),
+        ),
+        (
+            "submodule Git settings",
+            "modules",
+            Box::new(|_, repo, _| {
+                let marker = repo.join(".git").join("planted-ran");
+                let marker = marker.to_str().unwrap().replace('\\', "/");
+                git(
+                    &repo.join("packages/ui"),
+                    &[
+                        "config",
+                        "core.fsmonitor",
+                        &format!("pwd >> '{marker}'; exit 1"),
+                    ],
+                );
+            }),
+        ),
+        (
+            "submodule hook",
+            "modules",
+            Box::new(|_, repo, _| {
+                let hooks = repo.join(".git/modules/packages/ui/hooks");
+                std::fs::write(hooks.join("post-checkout"), "#!/bin/sh\n").unwrap();
+            }),
+        ),
+    ];
+    for (name, part, action) in cases {
+        let (h, repo, wf, designer) = misbehaving(action);
+        add_submodule(&repo);
+        h.agent.push_body(K::UxSpec, poisoned_brief());
+        let run = start(&wf, &repo, "Design a settings page");
+        let run = status(&wf, run["workflow_id"].as_str().unwrap());
+        assert_eq!(
+            run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED",
+            "{name}: {run}"
+        );
+        let changed = run["escalation"]["details"]["changed"].to_string();
+        assert!(changed.contains(part), "{name}: {changed}");
+        assert_eq!(designer.calls(), 1, "{name}");
+        assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
+        assert!(
+            !repo.join(".git/planted-ran").exists(),
+            "{name}: a planted program ran"
+        );
+    }
+}
