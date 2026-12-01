@@ -11,18 +11,19 @@
 //! Home folders are recognised in two ways, and where both match the longest match wins:
 //! 1. this computer's own home folder (`USERPROFILE` and `HOME`) is replaced wherever it
 //!    appears (inside a web address, after any prefix, even inside a longer word). The text is
-//!    read in layers: as written, then after each round of percent-decoding, JSON unescaping
-//!    (`\\`, `\u` after an odd number of backslashes, `\/`) and shell unescaping (`\ `, `\'`,
-//!    `\$`, POSIX `'\''` and `'"'"'`, PowerShell backticks), up to three rounds, so an escape
-//!    inside an escape (`%2520`, JSON holding a shell-escaped space) is read too. A second chain
-//!    leaves shell backslash unescaping out (quotes are still read), so a Windows path needing a
-//!    later round keeps its backslashes. Every reading is normalised the same way (any
-//!    run of `\` or `/` one separator, `+` a space, typographic and doubled apostrophes one `'`,
-//!    Unicode decomposed and case-folded), and the home's forms (as given and percent-decoded, its
-//!    real path with links resolved, without `\\?\` or `/private` prefixes, and a drive's Git
-//!    Bash and admin-share spellings) are found in each by plain substring search, then mapped
-//!    back to the original bytes. Only a match followed by a letter or digit is skipped: that is
-//!    another user's longer name, caught by the next rule when it is in a usual location;
+//!    read in layers: as written, then after each round of percent-decoding, backslash
+//!    unescaping (`\\` halved once per round; `\u` after an odd number of backslashes, `\/`, and
+//!    a shell's `\ `, `\'`, `\$`) and quote unescaping (POSIX `'\''` and `'"'"'`, PowerShell
+//!    backticks), up to three rounds, so an escape inside an escape (`%2520`, JSON holding a
+//!    shell-escaped space) is read too. A second chain reads only JSON's backslash escapes, so a
+//!    Windows path needing a later round keeps its backslashes. Every reading is normalised the
+//!    same way (any run of `\` or `/` one separator, `+` a space, typographic and doubled
+//!    apostrophes one `'`, Unicode decomposed and case-folded), and the home's forms (as given
+//!    and percent-decoded, its real path with links resolved, without `\\?\` or `/private`
+//!    prefixes, and a drive's Git Bash and admin-share spellings) are found in each by plain
+//!    substring search, then mapped back to the original bytes. Only a match followed by a letter
+//!    or digit is skipped: that is another user's longer name, caught by the next rule when it is
+//!    in a usual location;
 //! 2. the usual home locations of any other user: macOS `/Users/<name>`, Linux `/home/<name>`,
 //!    and Windows homes in any case and with `\`, `\\` or `/` separators: `C:\Users\<name>` (also
 //!    `C%3A`), Git Bash `/c/Users/<name>`, WSL `/mnt/c/Users/<name>` and UNC shares
@@ -38,8 +39,8 @@
 //! Windows forbids in names, `;`, a line break, the start of a second path or the end of the
 //! text (at most 255 characters). After a quote it ends at the closing quote, unless a separator
 //! and an unmatched closing quote follow on the line, which shows the quote was inside the name;
-//! after a bracket it ends at the matching closer. A bare name that ends the path may take ordinary words after it with it: privacy wins
-//! over exact wording.
+//! after a bracket it ends at the matching closer. A bare name that ends the path may take
+//! ordinary words after it with it: privacy wins over exact wording.
 //!
 //! [`split_request`] scrubs a whole request before cutting it into title and summary, so nothing
 //! can slip through by straddling the cut. [`crate::protocol::IssueContext`] scrubs each field
@@ -320,8 +321,9 @@ fn windows_name_len(s: &str, open: Opening) -> usize {
 /// closing quote is left. Runs of the quote (`~~`, `__`) count once, and quotes between two
 /// letters or digits (`don't`, `O''Brien`) are apostrophes, not quotes. With no later quote (a
 /// path whose quote never closes), an apostrophe-like quote (`'`, U+2019, which names also hold)
-/// is inside the name when at most one word stands between it and the separator (`'C:\Users\James' Office\proj`), so a name is never cut short; otherwise it
-/// closes the path, keeping the prose in `` `C:\Users\alice` and the bug is in src/main.rs ``.
+/// is inside the name when at most one word stands between it and the separator
+/// (`'C:\Users\James' Office\proj`), so a name is never cut short; otherwise it closes the path,
+/// keeping the prose in `` `C:\Users\alice` and the bug is in src/main.rs ``.
 fn quote_inside_name(s: &str, at: usize, sep: usize, close: char) -> bool {
     let openers: &[char] = match close {
         '\u{201D}' => &['\u{201C}', '\u{201E}'],
@@ -552,10 +554,19 @@ fn push_pairs(r: &[(char, Range<usize>)], i: usize, run: usize, out: &mut Readin
     }
 }
 
-/// One JSON-unescaping layer: `\\` is one backslash, and after an odd number of backslashes
-/// `\uXXXX` (any hex case) is its character and `\/` and `\"` are themselves. An even run before
-/// `u` is escaped backslashes and a plain `u` (`C:\\Users\\ubbe1234`). `None` when nothing changes.
-fn decode_json(r: &[(char, Range<usize>)]) -> Option<Reading> {
+/// One backslash-unescaping layer, halving each run of backslashes exactly once: `\\` is one
+/// backslash, and after an odd number of backslashes `\uXXXX` (any hex case, surrogate pairs) is
+/// its character and `\/` and `\"` are themselves (JSON). With `shell_punc`, an odd backslash
+/// before any other character but a letter, a digit or a line break is that character too
+/// (`\ `, `\'`, `\$`, `\+`, as a shell, Python `repr()` or a JavaScript string writes it), and
+/// `shell_used` is set. An even run before `u` is escaped backslashes and a plain `u`
+/// (`C:\\Users\\ubbe1234`); a backslash before a letter or digit stays, as a Windows separator.
+/// `None` when nothing changes.
+fn decode_backslashes(
+    r: &[(char, Range<usize>)],
+    shell_punc: bool,
+    shell_used: &mut bool,
+) -> Option<Reading> {
     if !r.iter().any(|(c, _)| *c == '\\') {
         return None;
     }
@@ -580,13 +591,24 @@ fn decode_json(r: &[(char, Range<usize>)]) -> Option<Reading> {
                 i = end;
                 continue;
             }
-            if let Some((c @ ('/' | '"'), range)) = r.get(j) {
-                out.push((*c, joined(last, range)));
-                changed = true;
-                i = j + 1;
-                continue;
+            match r.get(j) {
+                Some((c @ ('/' | '"'), range)) => {
+                    out.push((*c, joined(last, range)));
+                    changed = true;
+                    i = j + 1;
+                    continue;
+                }
+                Some((c, range))
+                    if shell_punc && !c.is_alphanumeric() && !matches!(c, '\n' | '\r') =>
+                {
+                    out.push((*c, joined(last, range)));
+                    changed = true;
+                    *shell_used = true;
+                    i = j + 1;
+                    continue;
+                }
+                _ => out.push(r[j - 1].clone()),
             }
-            out.push(r[j - 1].clone());
         }
         i = j;
     }
@@ -645,103 +667,55 @@ fn decode_quotes(r: &[(char, Range<usize>)]) -> Option<Reading> {
     changed.then_some(out)
 }
 
-/// One shell-backslash layer: `\\` is one backslash, and an odd backslash before anything but a
-/// letter or digit is that character (`\ `, `\'`, `\$`, `\+`). A backslash before a letter or
-/// digit stays: it is a Windows separator. `None` when nothing changes.
-fn decode_shell_backslashes(r: &[(char, Range<usize>)]) -> Option<Reading> {
-    if !r.iter().any(|(c, _)| *c == '\\') {
-        return None;
-    }
-    let mut out = Vec::with_capacity(r.len());
-    let mut changed = false;
-    let mut i = 0;
-    while i < r.len() {
-        if r[i].0 != '\\' {
-            out.push(r[i].clone());
-            i += 1;
-            continue;
-        }
-        let run = backslash_run(r, i);
-        let j = i + run;
-        push_pairs(r, i, run, &mut out);
-        changed |= run >= 2;
-        if run % 2 == 1 {
-            match r.get(j) {
-                Some((n, range)) if !n.is_alphanumeric() && !matches!(n, '\n' | '\r') => {
-                    out.push((*n, joined(&r[j - 1].1, range)));
-                    changed = true;
-                    i = j + 1;
-                    continue;
-                }
-                _ => out.push(r[j - 1].clone()),
-            }
-        }
-        i = j;
-    }
-    changed.then_some(out)
-}
-
-/// A decoding layer: one linear pass, `None` when it changes nothing.
-type Layer = fn(&[(char, Range<usize>)]) -> Option<Reading>;
-
-/// Calls `visit` with every reading of `text`: as written, then after each decoding layer, in two
-/// chains, each repeated for up to [`MAX_DECODE_ROUNDS`] rounds or until nothing changes:
-/// percent, JSON, quotes and shell backslashes; and percent, JSON and quotes. Shell backslash
-/// decoding halves backslashes and drops one before punctuation, which is right for a shell
-/// command but breaks a Windows path that needs another round (`\\\u00dc` in double JSON,
-/// `\_work\John%2520Doe`), so the second chain leaves it out but keeps the quotes. Each layer
-/// keeps the original bytes of every character, so the byte maps compose; only the latest
-/// reading of a chain is kept.
+/// Calls `visit` with every reading of `text`: as written, then after each decoding layer
+/// (percent, backslashes, quotes), repeated for up to [`MAX_DECODE_ROUNDS`] rounds or until
+/// nothing changes, in two chains. The first reads every backslash escape a shell writes; the
+/// second only JSON's (`\uXXXX`, `\/`, `\"`). Dropping a backslash before punctuation is right
+/// for a shell command but breaks a Windows path that needs another round (`\\\u00dc` in double
+/// JSON, `\_work\John%2520Doe`), so the second chain runs whenever the first did that. Each round
+/// halves backslashes once, and each layer keeps the original bytes of every character, so the
+/// byte maps compose; only the latest reading of a chain is kept.
 fn for_each_reading(text: &str, mut visit: impl FnMut(&[(char, Range<usize>)])) {
     let base: Reading = text
         .char_indices()
         .map(|(i, c)| (c, i..i + c.len_utf8()))
         .collect();
     visit(&base);
-    let backslashes_used = decode_chain(
-        &base,
-        &[
-            decode_percent,
-            decode_json,
-            decode_quotes,
-            decode_shell_backslashes,
-        ],
-        &mut visit,
-    );
-    // Without a shell-backslash step the first chain already was the second one.
-    if backslashes_used {
-        decode_chain(
-            &base,
-            &[decode_percent, decode_json, decode_quotes],
-            &mut visit,
-        );
+    if decode_chain(&base, true, &mut visit) {
+        decode_chain(&base, false, &mut visit);
     }
 }
 
-/// Applies `layers` in order to `base`, round after round, visiting each new reading. Returns
-/// whether the last layer ever changed anything.
+/// Applies percent, backslash (with or without `shell_punc`) and quote decoding to `base`, round
+/// after round, visiting each new reading. Returns whether a shell-only backslash escape was
+/// decoded.
 fn decode_chain(
     base: &[(char, Range<usize>)],
-    layers: &[Layer],
+    shell_punc: bool,
     visit: &mut impl FnMut(&[(char, Range<usize>)]),
 ) -> bool {
     let mut current: Option<Reading> = None;
-    let mut last_used = false;
+    let mut shell_used = false;
     for _ in 0..MAX_DECODE_ROUNDS {
         let mut changed = false;
-        for (k, layer) in layers.iter().enumerate() {
-            if let Some(next) = layer(current.as_deref().unwrap_or(base)) {
+        for step in 0..3 {
+            let reading = current.as_deref().unwrap_or(base);
+            let next = match step {
+                0 => decode_percent(reading),
+                1 => decode_backslashes(reading, shell_punc, &mut shell_used),
+                _ => decode_quotes(reading),
+            };
+            if let Some(next) = next {
                 visit(&next);
                 current = Some(next);
                 changed = true;
-                last_used |= k + 1 == layers.len();
             }
         }
         if !changed {
             break;
         }
     }
-    last_used
+    shell_used
 }
 
 /// Folds case for matching: lower case, with the full folds lower case misses.
@@ -973,9 +947,9 @@ fn home_forms(home: &str) -> Vec<String> {
 
 /// Byte ranges of every occurrence of this computer's home folders, in any of their
 /// [`home_forms`], wherever they start (inside a web address, after any prefix, inside a longer
-/// word), found in every reading of `text` ([`for_each_reading`]), each normalised the same way. Only
-/// an occurrence followed by a letter, digit or combining mark is skipped: that is another user's
-/// longer name, still caught by [`standard_spans`] when it is in a usual location.
+/// word), found in every reading of `text` ([`for_each_reading`]), each normalised the same
+/// way. Only an occurrence followed by a letter, digit or combining mark is skipped: that is
+/// another user's longer name, still caught by [`standard_spans`] when it is in a usual location.
 fn local_spans(text: &str, forms: &[String]) -> Vec<Range<usize>> {
     let mut spans = Vec::new();
     if forms.is_empty() {
@@ -1783,6 +1757,54 @@ mod tests {
         );
     }
 
+    /// A single layer of backslash escaping (an unquoted shell command, Python `repr()`, a
+    /// JavaScript string) halves `\\` once: the escaped separator before a `_` segment is kept.
+    #[test]
+    fn one_backslash_layer_is_halved_once() {
+        let check = |home: &str, text: &str, names: &[&str]| {
+            let out = scrub_with_homes(text, &[home]);
+            for name in names {
+                assert!(!out.contains(name), "{name} in {out:?} (from {text:?})");
+            }
+            assert!(out.contains('~'), "{text:?} -> {out:?}");
+        };
+        let alice = ["C:", "Users", "_alice John Doe"].join("\\");
+        let text = format!(
+            "cd {}",
+            ["C:", "Users", r"_alice\ John\ Doe", "proj"].join(r"\\")
+        );
+        check(&alice, &text, &["alice", "John", "Doe"]);
+        let obrien = ["C:", "Users", "_O'Brien"].join("\\");
+        let text = format!("'{}'", ["C:", "Users", r"_O\'Brien", "proj"].join(r"\\"));
+        check(&obrien, &text, &["Brien"]);
+        let work = ["D:", "_work", "John Doe"].join("\\");
+        for text in [
+            format!("cd {}", ["D:", "_work", r"John\ Doe", "proj"].join(r"\\")),
+            format!(
+                r"cd \\\\HOST\\d\$\\{}",
+                ["_work", r"John\ Doe", "proj"].join(r"\\")
+            ),
+            format!(
+                "cd {}",
+                ["D:", "_work", r"John\ Doe", "proj"].join("%5C%5C")
+            ),
+        ] {
+            check(&work, &text, &["John", "Doe"]);
+        }
+        let unc = format!(r"\\{}", ["fs1", "_profiles", "John Doe"].join("\\"));
+        let text = format!(
+            r"cd \\\\{}",
+            ["fs1", "_profiles", r"John\ Doe", "proj"].join(r"\\")
+        );
+        check(&unc, &text, &["John", "Doe"]);
+        // Double JSON around a shell-escaped apostrophe and a non-ASCII name.
+        let uber = ["C:", "Users", "_\u{dc}berq O'Brien"].join("\\");
+        let shell = ["C:", "Users", r"_\u{dc}berq O\'Brien", "proj"].join(r"\\");
+        let shell = shell.replace(r"\u{dc}", "\u{dc}");
+        let text = json_string(&json_ascii(&shell));
+        check(&uber, &text, &["berq", "Brien"]);
+    }
+
     /// A match covers every original character it was built from, even after canonical
     /// reordering moved a combining mark from the middle of the text to the end of the match.
     #[test]
@@ -2380,6 +2402,16 @@ mod tests {
                         json_string(&format!("cd 'D:\\{bs}\\{}'", enc(shlex))),
                         json_shlex,
                     ),
+                    // One layer of backslash escaping, as an unquoted shell command or Python
+                    // `repr()` writes it: doubled separators, `\ `, `\'`, `\$`.
+                    (
+                        format!(r"cd D:\\{}\\{}", dirs.join(r"\\"), enc(shell)),
+                        shell,
+                    ),
+                    (
+                        format!(r"cd \\\\HOST\\d\$\\{}\\{}", dirs.join(r"\\"), enc(shell)),
+                        shell,
+                    ),
                 ] {
                     out.push((spelling, f));
                 }
@@ -2406,6 +2438,10 @@ mod tests {
                     (format!("//fs1/{fs}/{name}"), plain),
                     (format!(r"\\?\UNC\fs1\{bs}\{name}"), plain),
                     (format!("file://fs1/{fs}/{}", enc(pct)), pct),
+                    (
+                        format!(r"cd \\\\fs1\\{}\\{}", dirs.join(r"\\"), enc(shell)),
+                        shell,
+                    ),
                     (home.to_uppercase(), upper),
                     (
                         format!(r"\\\\fs1\\{}\\{}", dirs.join(r"\\"), enc(json_u)),
@@ -2497,11 +2533,13 @@ mod tests {
 
     /// Generated names as this computer's home on a drive, a UNC share and Unix, each pasted in
     /// every escape: percent-encoding (any hex case), JSON (once and twice, `\u` for any
-    /// character), `\/`, shell and POSIX quoting, `+` for spaces, NFD, device, admin-share
-    /// (also with `\$`) and UNC prefixes, and two layers at once (shell or POSIX quoting inside
-    /// JSON, `shlex.quote` quoting (also on drive paths), PowerShell backticks, percent inside percent, percent inside JSON, `\u` inside double
-    /// JSON, backslash paths needing a later round, escaped typographic apostrophes); homes
-    /// holding `+`, `%20`, a typographic apostrophe or a `u` + hex word; and homes given as `\\?\...`, `/private/var/...` or
+    /// character), `\/`, shell and POSIX quoting, `+` for spaces, NFD, device, admin-share (also
+    /// with `\$`) and UNC prefixes; two layers at once (shell, POSIX or `shlex.quote` quoting
+    /// inside JSON, percent inside percent or JSON, `\u` inside double JSON, escaped typographic
+    /// apostrophes); `shlex.quote` quoting and PowerShell backticks on drive paths; one layer of
+    /// backslash escaping (as a shell or Python `repr()` writes it) on drive and UNC paths;
+    /// backslash paths needing a later round; homes holding `+`, `%20`, a typographic apostrophe
+    /// or a `u` + hex word; and homes given as `\\?\...`, `/private/var/...` or
     /// `/System/Volumes/Data/...` pasted in their short form. No name token survives.
     #[test]
     fn generated_local_homes_in_every_escape_never_survive() {
