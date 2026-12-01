@@ -16,7 +16,8 @@
 //! it never contacts `tamma-brain` unless Tamma AI is ON (for the automatic device
 //! registration that follows an approval).
 
-use std::sync::{Arc, Mutex};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use reqwest::header::{HeaderValue, CACHE_CONTROL, CONTENT_TYPE};
@@ -28,10 +29,89 @@ use zeroize::{Zeroize as _, Zeroizing};
 use crate::client::{
     api_error, is_loopback, read_bounded, transport_reason, validate_brain_url, RemoteWorkflowBrain,
 };
-use crate::device::{now_ms, DeviceIdentity, SeatSession, SessionStore, MAX_BEARER_CHARS};
+use crate::device::{
+    now_ms, sanitize_email, unverified_seat_email, DeviceIdentity, SeatSession, SessionStore,
+    MAX_BEARER_CHARS,
+};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::SeatTier;
 use crate::store::BrainStore;
+
+/// Shared, rotatable handle to the installation's Ed25519 device identity.
+#[derive(Debug, Clone)]
+pub(crate) struct DeviceSlot {
+    dir: PathBuf,
+    current: Arc<RwLock<Arc<DeviceIdentity>>>,
+    rotate_lock: Arc<Mutex<()>>,
+}
+
+impl DeviceSlot {
+    pub(crate) fn new(dir: PathBuf, initial: Arc<DeviceIdentity>) -> Self {
+        DeviceSlot {
+            dir,
+            current: Arc::new(RwLock::new(initial)),
+            rotate_lock: Arc::new(Mutex::new(())),
+        }
+    }
+
+    pub(crate) fn current(&self) -> Arc<DeviceIdentity> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Archives the previous `device.json` / `device.key` and swaps in a fresh identity.
+    pub(crate) fn rotate(&self) -> BrainResult<Arc<DeviceIdentity>> {
+        let _guard = self
+            .rotate_lock
+            .lock()
+            .map_err(|_| BrainClientError::Local("device rotation lock poisoned".into()))?;
+        let next = Arc::new(DeviceIdentity::rotate(&self.dir)?);
+        *self.current.write().unwrap_or_else(|e| e.into_inner()) = next.clone();
+        Ok(next)
+    }
+}
+
+/// Sanitizes a denial reason token from the identity portal (ASCII lowercase, bounded).
+pub(crate) fn sanitize_reason(raw: Option<String>) -> Option<String> {
+    let raw = raw?;
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .take(64)
+        .collect();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned.to_ascii_lowercase())
+    }
+}
+
+/// Whether a denial reason indicates the stored device identity was tombstoned or collided
+/// server-side and should be rotated once.
+pub(crate) fn is_rotatable_denial_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some("device_revoked") | Some("device_key_conflict"))
+}
+
+/// Detects a server API error whose payload indicates this device identity was revoked or
+/// conflicted with an existing key.
+pub(crate) fn rotatable_reason_from_error(err: &BrainClientError) -> Option<&'static str> {
+    match err {
+        BrainClientError::Api { message, .. } => {
+            let lower = message.to_ascii_lowercase();
+            if lower.contains("device_revoked") || lower.contains("device has been revoked") {
+                Some("device_revoked")
+            } else if lower.contains("device_key_conflict") {
+                Some("device_key_conflict")
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
 
 /// Default Tamma Desktop identity portal origin.
 pub const DEFAULT_AUTH_URL: &str = "https://desktop.tamma.dev";
@@ -124,7 +204,10 @@ pub enum PollResponse {
         #[serde(default)]
         interval: Option<u64>,
     },
-    Denied,
+    Denied {
+        #[serde(default)]
+        reason: Option<String>,
+    },
     Expired,
     Approved(ApprovedSeat),
 }
@@ -139,6 +222,8 @@ pub struct ApprovedSeat {
     pub tamma_ai_enabled: bool,
     #[serde(default)]
     pub brain_url: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 impl std::fmt::Debug for ApprovedSeat {
@@ -174,6 +259,8 @@ pub struct RefreshedSeat {
     pub expires_at_ms: u64,
     pub seat_tier: SeatTier,
     pub tamma_ai_enabled: bool,
+    #[serde(default)]
+    pub email: Option<String>,
 }
 
 impl std::fmt::Debug for RefreshedSeat {
@@ -375,7 +462,7 @@ pub struct SeatAuth {
     session: SessionStore,
     brain_origin: String,
     auth: Option<DeviceAuthClient>,
-    device: Arc<DeviceIdentity>,
+    device: DeviceSlot,
     store: Arc<BrainStore>,
     refresh_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -394,7 +481,7 @@ impl SeatAuth {
         session: SessionStore,
         brain_origin: String,
         auth: Option<DeviceAuthClient>,
-        device: Arc<DeviceIdentity>,
+        device: DeviceSlot,
         store: Arc<BrainStore>,
         refresh_lock: Arc<tokio::sync::Mutex<()>>,
     ) -> Self {
@@ -467,7 +554,24 @@ impl SeatAuth {
         let (Some(auth), Some(current)) = (&self.auth, &s.refresh_token) else {
             return Err(BrainClientError::NotSignedIn);
         };
-        let mut r = auth.refresh(current, &self.device).await?;
+        let device = self.device.current();
+        let mut r = match auth.refresh(current, &device).await {
+            Ok(r) => r,
+            Err(e) => {
+                if rotatable_reason_from_error(&e).is_some() {
+                    if let Ok(next_device) = self.device.rotate() {
+                        let _ = self.session.clear();
+                        let _ = self.store.set_device_registered(false);
+                        tracing::info!(
+                            old_device_id = %device.device_id(),
+                            new_device_id = %next_device.device_id(),
+                            "device identity rotated after refresh reported device revocation"
+                        );
+                    }
+                }
+                return Err(e);
+            }
+        };
         let seat = Zeroizing::new(std::mem::take(&mut r.seat_jwt));
         let next_refresh = Zeroizing::new(std::mem::take(&mut r.refresh_token));
         if !valid_opaque(&seat) || !valid_opaque(&next_refresh) {
@@ -475,6 +579,12 @@ impl SeatAuth {
                 "token/refresh: malformed sign-in values".into(),
             ));
         }
+        let email = r
+            .email
+            .as_deref()
+            .and_then(sanitize_email)
+            .or_else(|| unverified_seat_email(&seat))
+            .or_else(|| s.email.clone());
         let next = SeatSession {
             brain_origin: s.brain_origin.clone(),
             auth_origin: s.auth_origin.clone(),
@@ -483,6 +593,7 @@ impl SeatAuth {
             expires_at_ms: Some(r.expires_at_ms),
             seat_tier: Some(r.seat_tier),
             tamma_ai_enabled: Some(r.tamma_ai_enabled),
+            email,
         };
         self.session.save_session(&next)?;
         self.store.set_seat_tier(r.seat_tier)?;
@@ -522,6 +633,10 @@ pub struct LoginView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub email: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub seat_tier: Option<SeatTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tamma_ai_enabled: Option<bool>,
@@ -544,13 +659,14 @@ struct Completed {
     seat_tier: SeatTier,
     tamma_ai_enabled: bool,
     device_registered: bool,
+    email: Option<String>,
     detail: Option<String>,
 }
 
 #[derive(Debug)]
 enum Outcome {
     Completed(Completed),
-    Denied,
+    Denied(Option<String>),
     Expired,
     Cancelled,
     Failed(String),
@@ -560,7 +676,7 @@ enum Outcome {
 pub(crate) struct LoginFlow {
     pub auth: DeviceAuthClient,
     pub http: reqwest::Client,
-    pub device: Arc<DeviceIdentity>,
+    pub device: DeviceSlot,
     pub store: Arc<BrainStore>,
     pub session: SessionStore,
     pub refresh_lock: Arc<tokio::sync::Mutex<()>>,
@@ -574,6 +690,8 @@ pub(crate) struct LoginFlow {
     pub slot: LoginSlot,
     pub login_id: String,
     pub cancel: CancellationToken,
+    /// Whether `login_start` already rotated and retried once before polling began.
+    pub initial_retried: bool,
     /// Cancels live remote runs (used when the Brain origin changes).
     pub cancel_runs: Arc<dyn Fn() + Send + Sync>,
 }
@@ -623,6 +741,8 @@ pub(crate) fn accept_start(
         verification_uri_complete: Some(complete),
         expires_at_ms: Some(expires_at_ms),
         detail: None,
+        reason: None,
+        email: None,
         seat_tier: None,
         tamma_ai_enabled: None,
         device_registered: None,
@@ -633,14 +753,20 @@ pub(crate) fn accept_start(
 impl LoginFlow {
     /// Polls until approved / denied / expired / cancelled, then records the outcome.
     pub(crate) async fn run(self, device_code: Zeroizing<String>, interval: u64, deadline_ms: u64) {
-        let outcome = self.poll_loop(&device_code, interval, deadline_ms).await;
-        drop(device_code);
+        let outcome = self.poll_loop(device_code, interval, deadline_ms).await;
         self.finish(outcome);
     }
 
-    async fn poll_loop(&self, device_code: &str, interval: u64, deadline_ms: u64) -> Outcome {
+    async fn poll_loop(
+        &self,
+        mut device_code: Zeroizing<String>,
+        interval: u64,
+        mut deadline_ms: u64,
+    ) -> Outcome {
         let mut interval = interval.clamp(1, MAX_INTERVAL_SECS);
         let mut failures = 0u32;
+        let mut retried = self.initial_retried;
+        let mut current_device = self.device.current();
         loop {
             let secs = u32::try_from(interval).unwrap_or(60);
             tokio::select! {
@@ -652,7 +778,7 @@ impl LoginFlow {
             }
             let polled = tokio::select! {
                 _ = self.cancel.cancelled() => return Outcome::Cancelled,
-                r = self.auth.poll(device_code, &self.device) => r,
+                r = self.auth.poll(&device_code, &current_device) => r,
             };
             match polled {
                 Ok(PollResponse::Pending) => failures = 0,
@@ -660,10 +786,53 @@ impl LoginFlow {
                     failures = 0;
                     interval = asked.unwrap_or(0).max(interval + 5).min(MAX_INTERVAL_SECS);
                 }
-                Ok(PollResponse::Denied) => return Outcome::Denied,
+                Ok(PollResponse::Denied { reason }) => {
+                    let reason = sanitize_reason(reason);
+                    if !retried && is_rotatable_denial_reason(reason.as_deref()) {
+                        retried = true;
+                        let new_device = match self.device.rotate() {
+                            Ok(d) => d,
+                            Err(e) => return Outcome::Failed(e.stable_code()),
+                        };
+                        let _ = self.store.set_device_registered(false);
+                        let started = tokio::select! {
+                            _ = self.cancel.cancelled() => return Outcome::Cancelled,
+                            r = self.auth.start(&new_device, self.label.as_deref()) => r,
+                        };
+                        let started = match started {
+                            Ok(s) => s,
+                            Err(e) => return Outcome::Failed(e.stable_code()),
+                        };
+                        let (next_code, mut next_view, next_interval, next_deadline) =
+                            match accept_start(
+                                started,
+                                self.allow_insecure_http,
+                                self.login_id.clone(),
+                            ) {
+                                Ok(v) => v,
+                                Err(e) => return Outcome::Failed(e.stable_code()),
+                            };
+                        next_view.reason = reason.clone();
+                        self.update_pending(next_view);
+                        tracing::info!(
+                            login_id = %self.login_id,
+                            reason = ?reason,
+                            old_device_id = %current_device.device_id(),
+                            new_device_id = %new_device.device_id(),
+                            "device identity rotated after denial; restarting sign-in once"
+                        );
+                        current_device = new_device;
+                        device_code = next_code;
+                        interval = next_interval.clamp(1, MAX_INTERVAL_SECS);
+                        deadline_ms = next_deadline;
+                        failures = 0;
+                        continue;
+                    }
+                    return Outcome::Denied(reason);
+                }
                 Ok(PollResponse::Expired) => return Outcome::Expired,
                 Ok(PollResponse::Approved(seat)) => {
-                    return match self.complete(seat).await {
+                    return match self.complete(seat, &current_device).await {
                         Ok(done) => Outcome::Completed(done),
                         Err(e) => Outcome::Failed(e.stable_code()),
                     }
@@ -682,9 +851,21 @@ impl LoginFlow {
         }
     }
 
+    fn update_pending(&self, view: LoginView) {
+        if let Ok(mut slot) = self.slot.lock() {
+            if let Some(entry) = slot.as_mut().filter(|e| e.view.login_id == self.login_id) {
+                entry.view = view;
+            }
+        }
+    }
+
     /// Stores the approved seat (origin-bound, `0600`) and, when Tamma AI is ON and the seat
     /// includes it, registers this device with the Brain.
-    async fn complete(&self, mut seat: ApprovedSeat) -> BrainResult<Completed> {
+    async fn complete(
+        &self,
+        mut seat: ApprovedSeat,
+        device: &Arc<DeviceIdentity>,
+    ) -> BrainResult<Completed> {
         let seat_value = Zeroizing::new(std::mem::take(&mut seat.seat_jwt));
         let refresh_value = Zeroizing::new(std::mem::take(&mut seat.refresh_token));
         if !valid_opaque(&seat_value) || !valid_opaque(&refresh_value) {
@@ -692,6 +873,11 @@ impl LoginFlow {
                 "device/poll: malformed sign-in values".into(),
             ));
         }
+        let email = seat
+            .email
+            .as_deref()
+            .and_then(sanitize_email)
+            .or_else(|| unverified_seat_email(&seat_value));
         let mut brain_origin = self.brain_origin.clone();
         if let Some(raw) = seat.brain_url.as_deref() {
             match validate_brain_url(raw, self.allow_insecure_http) {
@@ -714,6 +900,7 @@ impl LoginFlow {
                 expires_at_ms: Some(seat.expires_at_ms),
                 seat_tier: Some(seat.seat_tier),
                 tamma_ai_enabled: Some(seat.tamma_ai_enabled),
+                email: email.clone(),
             })?;
         }
         self.store.set_seat_tier(seat.seat_tier)?;
@@ -728,6 +915,7 @@ impl LoginFlow {
             seat_tier: seat.seat_tier,
             tamma_ai_enabled: seat.tamma_ai_enabled,
             device_registered: false,
+            email,
             detail: None,
         };
         // Mode invariant: the Brain is contacted only while Tamma AI is ON.
@@ -735,14 +923,14 @@ impl LoginFlow {
             let brain = RemoteWorkflowBrain::new(
                 self.http.clone(),
                 brain_origin,
-                self.device.clone(),
+                device.clone(),
                 Some(seat_value),
                 self.store.clone(),
             );
             match brain.register_device(self.label.clone(), None).await {
                 Ok(r)
-                    if r.device_id == self.device.device_id()
-                        && r.key_thumbprint == self.device.thumbprint() =>
+                    if r.device_id == device.device_id()
+                        && r.key_thumbprint == device.thumbprint() =>
                 {
                     self.store.set_device_registered(true)?;
                     done.device_registered = true;
@@ -768,13 +956,25 @@ impl LoginFlow {
                 v.seat_tier = Some(done.seat_tier);
                 v.tamma_ai_enabled = Some(done.tamma_ai_enabled);
                 v.device_registered = Some(done.device_registered);
+                v.email = done.email;
+                v.reason = None;
                 v.detail = done.detail;
                 LoginStatus::Completed
             }
-            Outcome::Denied => LoginStatus::Denied,
-            Outcome::Expired => LoginStatus::Expired,
-            Outcome::Cancelled => LoginStatus::Cancelled,
+            Outcome::Denied(reason) => {
+                v.reason = reason;
+                LoginStatus::Denied
+            }
+            Outcome::Expired => {
+                v.reason = None;
+                LoginStatus::Expired
+            }
+            Outcome::Cancelled => {
+                v.reason = None;
+                LoginStatus::Cancelled
+            }
             Outcome::Failed(code) => {
+                v.reason = None;
                 v.detail = Some(code);
                 LoginStatus::Failed
             }
@@ -784,7 +984,12 @@ impl LoginFlow {
         v.user_code = None;
         v.verification_uri = None;
         v.verification_uri_complete = None;
-        tracing::info!(login_id = %self.login_id, status = ?status, "tamma desktop sign-in finished");
+        tracing::info!(
+            login_id = %self.login_id,
+            status = ?status,
+            reason = ?v.reason,
+            "tamma desktop sign-in finished"
+        );
     }
 }
 

@@ -757,6 +757,11 @@ export interface CliInstallResult {
   message: string;
 }
 
+export interface FocusMainWindowResult {
+  focused: boolean;
+  attentionRequested: boolean;
+}
+
 export interface CommandMap {
   // Native host commands (src-tauri/src/ipc.rs)
   shell_info: { args: NoArgs; result: ShellInfo };
@@ -765,6 +770,7 @@ export interface CommandMap {
   quit_ui: { args: { choice?: "quit" | "background" }; result: null };
   open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
+  focus_main_window: { args: NoArgs; result: FocusMainWindowResult };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
   // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
   gh_cli_status: { args: { host?: string }; result: GhCliStatus };
@@ -792,6 +798,7 @@ export const SHELL_COMMANDS = [
   "quit_ui",
   "open_external",
   "open_externally",
+  "focus_main_window",
   "set_close_behavior",
   "gh_cli_status",
   "connector_connect_gh_cli",

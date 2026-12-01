@@ -26,6 +26,7 @@
     "allow-quit-ui",
     "allow-open-external",
     "allow-open-externally",
+    "allow-focus-main-window",
     "allow-set-close-behavior",
     "allow-daemon-attach",
     "allow-set-project-completed",

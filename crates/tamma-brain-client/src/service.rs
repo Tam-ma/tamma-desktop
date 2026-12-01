@@ -16,8 +16,9 @@ use tokio_util::sync::CancellationToken;
 use zeroize::Zeroize as _;
 
 use crate::auth_flow::{
-    accept_start, validate_auth_url, DeviceAuthClient, LoginEntry, LoginFlow, LoginSlot,
-    LoginStatus, LoginView, SeatAuth, AUTH_URL_ENV, DEFAULT_AUTH_URL,
+    accept_start, rotatable_reason_from_error, validate_auth_url, DeviceAuthClient, DeviceSlot,
+    LoginEntry, LoginFlow, LoginSlot, LoginStatus, LoginView, SeatAuth, AUTH_URL_ENV,
+    DEFAULT_AUTH_URL,
 };
 use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflowBrain};
 use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionStore};
@@ -190,7 +191,7 @@ type ActiveRuns = Arc<Mutex<HashMap<String, CancellationToken>>>;
 pub struct BrainService {
     cfg: BrainConfig,
     store: Arc<BrainStore>,
-    device: Arc<DeviceIdentity>,
+    device: DeviceSlot,
     session: SessionStore,
     http: reqwest::Client,
     exec: RwLock<Arc<dyn ExactCallExecutor>>,
@@ -234,7 +235,10 @@ impl BrainService {
         if interrupted > 0 {
             tracing::info!(interrupted, "brain runs marked interrupted at startup");
         }
-        let device = Arc::new(DeviceIdentity::load_or_create(&cfg.dir)?);
+        let device = DeviceSlot::new(
+            cfg.dir.clone(),
+            Arc::new(DeviceIdentity::load_or_create(&cfg.dir)?),
+        );
         let session = SessionStore::new(&cfg.dir);
         let http = build_http(&cfg.http)?;
         Ok(BrainService {
@@ -270,8 +274,8 @@ impl BrainService {
         &self.store
     }
 
-    pub fn device(&self) -> &DeviceIdentity {
-        &self.device
+    pub fn device(&self) -> Arc<DeviceIdentity> {
+        self.device.current()
     }
 
     /// Effective Brain origin and where it came from (`env` | `config`).
@@ -364,18 +368,21 @@ impl BrainService {
         let refreshable = session
             .as_ref()
             .is_some_and(|ss| ss.refresh_token.is_some());
+        let email = session.as_ref().and_then(|ss| ss.email.clone());
         let signed_in = session.is_some();
         drop(session);
+        let device = self.device.current();
         Ok(json!({
             "mode": if s.tamma_ai_enabled { MODE_PAID } else { MODE_FREE },
             "tamma_ai_enabled": s.tamma_ai_enabled,
             "workflow_consent": self.store.workflow_consent()?,
             "brain_url": url,
             "brain_url_source": source,
-            "device_id": self.device.device_id(),
-            "key_thumbprint": self.device.thumbprint(),
+            "device_id": device.device_id(),
+            "key_thumbprint": device.thumbprint(),
             "device_registered": s.device_registered,
             "signed_in": signed_in,
+            "email": email,
             "seat_tier": s.seat_tier,
             "tamma_ai_entitled": entitled,
             "seat_expires_at_ms": expires,
@@ -441,7 +448,7 @@ impl BrainService {
         Ok(RemoteWorkflowBrain::with_seat_auth(
             self.http.clone(),
             url,
-            self.device.clone(),
+            self.device.current(),
             seat,
             self.store.clone(),
         ))
@@ -464,10 +471,31 @@ impl BrainService {
         let (auth_url, _) = self.auth_url()?;
         let (brain_origin, brain_source) = self.brain_url()?;
         let auth = DeviceAuthClient::new(self.http.clone(), auth_url);
-        let started = auth.start(&self.device, label.as_deref()).await?;
+        let device = self.device.current();
+        let (started, restarted_reason) = match auth.start(&device, label.as_deref()).await {
+            Ok(s) => (s, None),
+            Err(e) => {
+                if let Some(reason) = rotatable_reason_from_error(&e) {
+                    let next_device = self.device.rotate()?;
+                    let _ = self.store.set_device_registered(false);
+                    tracing::info!(
+                        reason,
+                        old_device_id = %device.device_id(),
+                        new_device_id = %next_device.device_id(),
+                        "device identity rotated after start rejection; retrying sign-in once"
+                    );
+                    let s = auth.start(&next_device, label.as_deref()).await?;
+                    (s, Some(reason.to_owned()))
+                } else {
+                    return Err(e);
+                }
+            }
+        };
         let login_id = format!("login-{}", uuid::Uuid::new_v4().simple());
-        let (device_code, view, interval, deadline) =
+        let (device_code, mut view, interval, deadline) =
             accept_start(started, self.cfg.http.allow_insecure_http, login_id.clone())?;
+        let initial_retried = restarted_reason.is_some();
+        view.reason = restarted_reason;
         let cancel = self.shutdown.child_token();
         if let Ok(mut slot) = self.login.lock() {
             if let Some(old) = slot.take() {
@@ -494,6 +522,7 @@ impl BrainService {
             slot: self.login.clone(),
             login_id,
             cancel,
+            initial_retried,
             cancel_runs: Arc::new(move || {
                 if let Ok(a) = active.lock() {
                     for t in a.values() {
@@ -554,6 +583,7 @@ impl BrainService {
         }
         self.cancel_all();
         let guard = self.refresh_lock.lock().await;
+        let device = self.device.current();
         let mut revoked = false;
         if let Some(s) = self.session.load_any()? {
             if let (Some(current), Some(bound), Ok((auth_url, _))) =
@@ -563,7 +593,7 @@ impl BrainService {
                     let auth = DeviceAuthClient::new(self.http.clone(), auth_url);
                     match tokio::time::timeout(
                         std::time::Duration::from_secs(10),
-                        auth.revoke(current, &self.device),
+                        auth.revoke(current, &device),
                     )
                     .await
                     {
@@ -578,6 +608,14 @@ impl BrainService {
             }
         }
         let existed = self.session.clear()?;
+        if existed || revoked {
+            let next_device = self.device.rotate()?;
+            tracing::info!(
+                old_device_id = %device.device_id(),
+                new_device_id = %next_device.device_id(),
+                "rotated device identity after sign-out"
+            );
+        }
         drop(guard);
         self.store.set_device_registered(false)?;
         self.store.set_seat_tier(SeatTier::Free)?;
@@ -628,10 +666,11 @@ impl BrainService {
     pub async fn register_device(&self, p: RegisterParams) -> BrainResult<Value> {
         self.require_enabled()?;
         let label = valid_label(p.label)?;
-        let resp = self.client()?.register_device(label, None).await?;
-        if resp.device_id != self.device.device_id()
-            || resp.key_thumbprint != self.device.thumbprint()
-        {
+        let client = self.client()?;
+        let device_id = client.device().device_id().to_owned();
+        let thumbprint = client.device().thumbprint();
+        let resp = client.register_device(label, None).await?;
+        if resp.device_id != device_id || resp.key_thumbprint != thumbprint {
             return Err(BrainClientError::Protocol(
                 "registration acknowledged a different device key".into(),
             ));
@@ -648,6 +687,7 @@ impl BrainService {
     /// `brain.device.revoke` (`POST /v1/devices/revoke`), defaulting to this device.
     pub async fn revoke_device(&self, p: RevokeParams) -> BrainResult<Value> {
         self.require_enabled()?;
+        let device = self.device.current();
         let target = match p.device_id {
             Some(d) => {
                 let d = d.trim().to_owned();
@@ -656,10 +696,10 @@ impl BrainService {
                 }
                 d
             }
-            None => self.device.device_id().to_owned(),
+            None => device.device_id().to_owned(),
         };
         let resp = self.client()?.revoke_device(&target).await?;
-        let own = target == self.device.device_id();
+        let own = target == device.device_id();
         if own {
             self.cancel_all();
             self.store.set_device_registered(false)?;

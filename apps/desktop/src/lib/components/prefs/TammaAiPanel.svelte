@@ -13,7 +13,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
-  import { accountUrl, isTerminalRunStatus, runStatusKey, shortThumb } from "../../brain/tamma-ai";
+  import { accountUrl, denialMessageKey, isReconnectingReason, isTerminalRunStatus, runStatusKey, shortThumb } from "../../brain/tamma-ai";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import { isCompletionAllDone } from "../../workflows/completion";
@@ -89,6 +89,9 @@
           <button type="button" class="btn btn-sm" disabled={tammaAi.busy} onclick={() => tammaAi.signOut()} data-testid="tamma-ai-sign-out"><Icon name="power" size={13} />{i18n.t("tammaAi.signOut")}</button>
         </div>
       {:else if login?.status === "pending"}
+        {#if isReconnectingReason(login.reason)}
+          <p class="text-xs text-warn" role="status" data-testid="tamma-ai-sign-in-note">{i18n.t("tammaAi.signIn.reconnecting")}</p>
+        {/if}
         <p class="text-xs font-medium" data-testid="tamma-ai-sign-in-pending">{i18n.t("tammaAi.signIn.pending")}</p>
         {#if verifyLink}
           <a class="btn btn-sm btn-primary self-start" href={verifyLink} target="_blank" rel="noopener noreferrer" data-testid="tamma-ai-verify-link"><Icon name="external" size={13} />{i18n.t("tammaAi.signIn.open")}</a>
@@ -109,8 +112,12 @@
       {:else}
         <p class="text-xs text-muted">{i18n.t("tammaAi.signIn.body")}</p>
         {#if login && login.status !== "completed"}
-          <p class="text-xs text-warn" role="status" data-testid="tamma-ai-sign-in-result" data-status={login.status}>
-            {login.status === "failed" ? i18n.t("tammaAi.signIn.failed", { code: login.detail ?? "BRAIN.LOCAL_STATE" }) : i18n.t(`tammaAi.signIn.${login.status}`)}
+          <p class="text-xs text-warn" role="status" data-testid="tamma-ai-sign-in-result" data-status={login.status} data-reason={login.reason ?? undefined}>
+            {login.status === "failed"
+              ? i18n.t("tammaAi.signIn.failed", { code: login.detail ?? "BRAIN.LOCAL_STATE" })
+              : login.status === "denied"
+                ? i18n.t(denialMessageKey(login.reason))
+                : i18n.t(`tammaAi.signIn.${login.status}`)}
           </p>
         {/if}
         <button type="button" class="btn btn-sm btn-primary self-start" disabled={tammaAi.busy} onclick={() => tammaAi.signIn()} data-testid="tamma-ai-sign-in"><Icon name="key" size={13} />{i18n.t("tammaAi.signIn")}</button>

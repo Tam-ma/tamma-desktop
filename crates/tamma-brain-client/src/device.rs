@@ -159,11 +159,31 @@ impl DeviceIdentity {
                 created_at: record.created_at,
             });
         }
+        Self::create_and_persist(dir)
+    }
+
+    /// Archives any existing `device.json` / `device.key` to
+    /// `device.json.revoked-<timestamp>` / `device.key.revoked-<timestamp>` (preserving
+    /// owner-only permissions; never deleting) and persists a fresh Ed25519 identity.
+    pub fn rotate(dir: &Path) -> BrainResult<Self> {
+        fs::create_dir_all(dir)?;
+        let (identity, seed, body) = Self::generate_material()?;
+        Self::archive_existing(dir)?;
+        Self::persist_material(dir, &seed, &body)?;
+        Ok(identity)
+    }
+
+    fn create_and_persist(dir: &Path) -> BrainResult<Self> {
+        let (identity, seed, body) = Self::generate_material()?;
+        Self::persist_material(dir, &seed, &body)?;
+        Ok(identity)
+    }
+
+    fn generate_material() -> BrainResult<(Self, Zeroizing<[u8; 32]>, Vec<u8>)> {
         let seed = Zeroizing::new(random_bytes::<32>()?);
         let signing = SigningKey::from_bytes(&seed);
         let device_id = format!("dev-{}", uuid::Uuid::new_v4().simple());
         let created_at = now_rfc3339();
-        write_private(&seed_path, seed.as_slice())?;
         let record = DeviceRecord {
             device_id: device_id.clone(),
             public_key: b64e(signing.verifying_key().as_bytes()),
@@ -171,12 +191,51 @@ impl DeviceIdentity {
         };
         let body = serde_json::to_vec_pretty(&record)
             .map_err(|e| BrainClientError::Local(e.to_string()))?;
-        write_private(&meta, &body)?;
-        Ok(DeviceIdentity {
-            device_id,
-            signing,
-            created_at,
-        })
+        Ok((
+            DeviceIdentity {
+                device_id,
+                signing,
+                created_at,
+            },
+            seed,
+            body,
+        ))
+    }
+
+    fn persist_material(dir: &Path, seed: &[u8; 32], body: &[u8]) -> BrainResult<()> {
+        let meta = dir.join(DEVICE_FILE);
+        let seed_path = dir.join(DEVICE_SEED_FILE);
+        write_private(&seed_path, seed.as_slice())?;
+        write_private(&meta, body)?;
+        Ok(())
+    }
+
+    fn archive_existing(dir: &Path) -> BrainResult<()> {
+        let meta = dir.join(DEVICE_FILE);
+        let seed_path = dir.join(DEVICE_SEED_FILE);
+        if !meta.exists() && !seed_path.exists() {
+            return Ok(());
+        }
+        let base_ts = archive_timestamp();
+        let mut suffix = base_ts.clone();
+        let mut attempt = 0u32;
+        loop {
+            let meta_dst = dir.join(format!("{DEVICE_FILE}.revoked-{suffix}"));
+            let seed_dst = dir.join(format!("{DEVICE_SEED_FILE}.revoked-{suffix}"));
+            if !meta_dst.exists() && !seed_dst.exists() {
+                if meta.is_file() {
+                    fs::rename(&meta, &meta_dst)?;
+                    restrict(&meta_dst);
+                }
+                if seed_path.is_file() {
+                    fs::rename(&seed_path, &seed_dst)?;
+                    restrict(&seed_dst);
+                }
+                return Ok(());
+            }
+            attempt += 1;
+            suffix = format!("{base_ts}-{attempt}");
+        }
     }
 
     /// An ephemeral in-memory identity (tests and tooling).
@@ -253,6 +312,7 @@ pub struct SeatSession {
     pub expires_at_ms: Option<u64>,
     pub seat_tier: Option<crate::protocol::SeatTier>,
     pub tamma_ai_enabled: Option<bool>,
+    pub email: Option<String>,
 }
 
 impl std::fmt::Debug for SeatSession {
@@ -264,6 +324,7 @@ impl std::fmt::Debug for SeatSession {
             .field("expires_at_ms", &self.expires_at_ms)
             .field("seat_tier", &self.seat_tier)
             .field("tamma_ai_enabled", &self.tamma_ai_enabled)
+            .field("has_email", &self.email.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -282,6 +343,7 @@ impl SeatSession {
             expires_at_ms: None,
             seat_tier: None,
             tamma_ai_enabled: None,
+            email: unverified_seat_email(seat_jwt),
         }
     }
 
@@ -312,6 +374,8 @@ struct SessionDiskOut<'a> {
     seat_tier: Option<crate::protocol::SeatTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tamma_ai_enabled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    email: Option<&'a str>,
 }
 
 #[derive(Deserialize)]
@@ -328,6 +392,8 @@ struct SessionDiskIn {
     seat_tier: Option<String>,
     #[serde(default)]
     tamma_ai_enabled: Option<bool>,
+    #[serde(default)]
+    email: Option<String>,
 }
 
 /// The stored seat sign-in, **bound to the Brain origin it was issued for and (for browser
@@ -411,6 +477,7 @@ impl SessionStore {
             expires_at_ms: s.expires_at_ms,
             seat_tier: s.seat_tier,
             tamma_ai_enabled: s.tamma_ai_enabled,
+            email: s.email.as_deref(),
         };
         let body = Zeroizing::new(
             serde_json::to_vec(&out).map_err(|e| BrainClientError::Local(e.to_string()))?,
@@ -437,6 +504,11 @@ impl SessionStore {
             if seat.trim().is_empty() {
                 return Ok(None);
             }
+            let email = d
+                .email
+                .as_deref()
+                .and_then(sanitize_email)
+                .or_else(|| unverified_seat_email(&seat));
             return Ok(Some(SeatSession {
                 brain_origin: d.brain_origin,
                 auth_origin: d.auth_origin,
@@ -448,6 +520,7 @@ impl SessionStore {
                     .as_deref()
                     .and_then(crate::protocol::SeatTier::parse),
                 tamma_ai_enabled: d.tamma_ai_enabled,
+                email,
             }));
         }
         // Legacy `<origin>\n<bearer>` (Wave 14C).
@@ -512,10 +585,53 @@ pub fn unverified_seat_tier(bearer: &str) -> Option<crate::protocol::SeatTier> {
     crate::protocol::SeatTier::parse(v.get("seat_tier")?.as_str()?)
 }
 
+/// Validates a display-only account email string (non-empty, bounded, no control/whitespace).
+pub(crate) fn sanitize_email(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.len() < 3
+        || s.len() > 254
+        || !s.contains('@')
+        || s.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return None;
+    }
+    Some(s.to_owned())
+}
+
+/// Reads the **unverified** `email` (or `account_email`) claim from a compact JWT, for display
+/// only.
+pub fn unverified_seat_email(bearer: &str) -> Option<String> {
+    let payload = bearer.split('.').nth(1)?;
+    if payload.len() > MAX_BEARER_CHARS {
+        return None;
+    }
+    let bytes = Zeroizing::new(b64d(payload)?);
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("email")
+        .or_else(|| v.get("account_email"))
+        .and_then(serde_json::Value::as_str)
+        .and_then(sanitize_email)
+}
+
 pub(crate) fn now_rfc3339() -> String {
     time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .unwrap_or_default()
+}
+
+/// Filesystem-safe UTC timestamp for archived revoked device files (`YYYYMMDDTHHMMSSmmmZ`).
+fn archive_timestamp() -> String {
+    let now = time::OffsetDateTime::now_utc();
+    format!(
+        "{:04}{:02}{:02}T{:02}{:02}{:02}{:03}Z",
+        now.year(),
+        u8::from(now.month()),
+        now.day(),
+        now.hour(),
+        now.minute(),
+        now.second(),
+        now.millisecond(),
+    )
 }
 
 pub fn now_ms() -> u64 {
@@ -674,6 +790,7 @@ mod tests {
             expires_at_ms: Some(10),
             seat_tier: Some(crate::protocol::SeatTier::Team),
             tamma_ai_enabled: Some(true),
+            email: Some("ada@example.com".into()),
         };
         store.save_session(&s).unwrap();
         let back = store
@@ -697,11 +814,78 @@ mod tests {
 
     #[test]
     fn seat_tier_is_read_for_display_only() {
-        let payload = b64e(br#"{"seat_tier":"pro","sub":"s"}"#);
+        let payload = b64e(br#"{"seat_tier":"pro","sub":"s","email":"ada@example.com"}"#);
         assert_eq!(
             unverified_seat_tier(&format!("h.{payload}.s")),
             Some(crate::protocol::SeatTier::Pro)
         );
+        assert_eq!(
+            unverified_seat_email(&format!("h.{payload}.s")).as_deref(),
+            Some("ada@example.com")
+        );
         assert_eq!(unverified_seat_tier("opaque"), None);
+        assert_eq!(unverified_seat_email("opaque"), None);
+    }
+
+    #[test]
+    fn rotate_archives_previous_identity_with_private_permissions() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        let first_json = fs::read(dir.path().join(DEVICE_FILE)).unwrap();
+        let first_key = fs::read(dir.path().join(DEVICE_SEED_FILE)).unwrap();
+
+        let second = DeviceIdentity::rotate(dir.path()).unwrap();
+        assert_ne!(first.device_id(), second.device_id());
+        assert_ne!(first.thumbprint(), second.thumbprint());
+
+        let reloaded = DeviceIdentity::load_or_create(dir.path()).unwrap();
+        assert_eq!(reloaded.device_id(), second.device_id());
+        assert_eq!(reloaded.thumbprint(), second.thumbprint());
+
+        let third = DeviceIdentity::rotate(dir.path()).unwrap();
+        assert_ne!(second.device_id(), third.device_id());
+
+        let mut archived_json: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("device.json.revoked-"))
+            })
+            .collect();
+        let mut archived_key: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("device.key.revoked-"))
+            })
+            .collect();
+        archived_json.sort();
+        archived_key.sort();
+        assert_eq!(
+            archived_json.len(),
+            2,
+            "every rotation archives without overwriting"
+        );
+        assert_eq!(archived_key.len(), 2);
+        assert!(archived_json
+            .iter()
+            .any(|p| fs::read(p).unwrap() == first_json));
+        assert!(archived_key
+            .iter()
+            .any(|p| fs::read(p).unwrap() == first_key));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for p in archived_json.iter().chain(archived_key.iter()) {
+                let mode = fs::metadata(p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{}", p.display());
+            }
+        }
     }
 }

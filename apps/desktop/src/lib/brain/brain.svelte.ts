@@ -6,10 +6,13 @@
  * user code + verification link, and polls `brain_login_status` until the sign-in finishes.
  * The device code, seat value and refresh value stay inside tammad.
  */
+import { focusMainWindow } from "../shell/focus-window";
 import { openExternal } from "../shell/open-external";
+import { i18n } from "../i18n/i18n.svelte";
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
+import { ui } from "../stores/ui.svelte";
 import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus } from "./tamma-ai";
 
 /** Label sent with a sign-in started from the Desktop. */
@@ -157,9 +160,24 @@ class TammaAiStore {
       if (this.login?.loginId !== current.loginId) return;
       this.login = next;
       if (next?.status === "pending") {
+        const nextUrl = next.verificationUriComplete ?? next.verificationUri;
+        const prevUrl = current.verificationUriComplete ?? current.verificationUri;
+        if (nextUrl && (nextUrl !== prevUrl || next.userCode !== current.userCode)) {
+          void openExternal(nextUrl).catch(() => {});
+        }
         this.schedulePoll();
       } else {
         await this.refresh();
+        if (current.status === "pending" && next?.status === "completed") {
+          void focusMainWindow().catch(() => {});
+          const email = next.email ?? this.status?.email ?? null;
+          ui.notice = {
+            level: "info",
+            message: email
+              ? i18n.t("tammaAi.signIn.confirmed", { email })
+              : i18n.t("tammaAi.signIn.confirmedNoEmail"),
+          };
+        }
       }
     } catch (e) {
       this.fail(e);

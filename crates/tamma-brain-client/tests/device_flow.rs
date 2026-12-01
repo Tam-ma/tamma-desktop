@@ -367,3 +367,231 @@ async fn logout_revokes_the_refresh_value_and_clears_the_session() {
     assert_eq!(v["signed_out"], false);
     assert_eq!(r.auth.count(auth_paths::TOKEN_REVOKE), 1);
 }
+
+fn archived_files(brain_dir: &std::path::Path, prefix: &str) -> Vec<std::path::PathBuf> {
+    let mut out: Vec<_> = std::fs::read_dir(brain_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+        .collect();
+    out.sort();
+    out
+}
+
+#[tokio::test]
+async fn sign_out_then_sign_in_succeeds_with_new_device_id_and_archives_old_files() {
+    let r = rig(
+        MockAuthOptions {
+            email: Some("ada@example.com".into()),
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    let brain_dir = r.dir.path().join("brain");
+    let old_status = r.svc.status().unwrap();
+    let old_device_id = old_status["device_id"].as_str().unwrap().to_owned();
+    let old_thumb = old_status["key_thumbprint"].as_str().unwrap().to_owned();
+    let old_json_bytes = std::fs::read(brain_dir.join("device.json")).unwrap();
+    let old_key_bytes = std::fs::read(brain_dir.join("device.key")).unwrap();
+
+    let first = signed_in(&r).await;
+    assert_eq!(first["email"], "ada@example.com");
+
+    // Sign out: revokes the old device at the portal, archives old device files, and creates a new identity.
+    let out = r.svc.logout().await.unwrap();
+    assert_eq!(out["signed_out"], true);
+    assert_eq!(out["revoked"], true);
+    let new_device_id = out["device_id"].as_str().unwrap().to_owned();
+    let new_thumb = out["key_thumbprint"].as_str().unwrap().to_owned();
+    assert_ne!(
+        new_device_id, old_device_id,
+        "sign-out must rotate device_id"
+    );
+    assert_ne!(new_thumb, old_thumb, "sign-out must rotate key pair");
+
+    // Old files are archived, not deleted, with owner-only permissions.
+    let archived_json = archived_files(&brain_dir, "device.json.revoked-");
+    let archived_key = archived_files(&brain_dir, "device.key.revoked-");
+    assert_eq!(archived_json.len(), 1, "device.json must be archived");
+    assert_eq!(archived_key.len(), 1, "device.key must be archived");
+    assert_eq!(std::fs::read(&archived_json[0]).unwrap(), old_json_bytes);
+    assert_eq!(std::fs::read(&archived_key[0]).unwrap(), old_key_bytes);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for p in [&archived_json[0], &archived_key[0]] {
+            let mode = std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode,
+                0o600,
+                "{} must keep owner-only permissions",
+                p.display()
+            );
+        }
+    }
+
+    // Signing in again succeeds with the fresh device_id even though the portal tombstoned the old one.
+    let second = signed_in(&r).await;
+    assert_eq!(second["status"], "completed", "{second}");
+    assert_eq!(second["device_registered"], true, "{second}");
+    assert_eq!(second["email"], "ada@example.com");
+    assert_eq!(
+        r.auth.started_device_ids(),
+        vec![old_device_id, new_device_id]
+    );
+    let run = r.svc.run_start(run_params()).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+}
+
+#[tokio::test]
+async fn revoked_device_poll_rotates_and_retries_sign_in_once_without_looping() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    let brain_dir = r.dir.path().join("brain");
+    let old_id = r.svc.status().unwrap()["device_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let old_json = std::fs::read(brain_dir.join("device.json")).unwrap();
+    let old_key = std::fs::read(brain_dir.join("device.key")).unwrap();
+
+    // Simulate a device already tombstoned on the server (e.g. signed out on v0.1.9).
+    r.auth.tombstone_device(&old_id);
+
+    let login = r.svc.login_start(start(Some("CI laptop"))).await.unwrap();
+    let first_code = login["user_code"].as_str().unwrap().to_owned();
+    assert!(r.auth.approve_latest());
+
+    // The poll receives {status:"denied", reason:"device_revoked"}; client rotates and retries ONCE.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if r.auth.count(auth_paths::DEVICE_START) >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected automatic retry after device_revoked; status={}",
+            r.svc.login_status(id(&login)).unwrap()
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let pending = r.svc.login_status(id(&login)).unwrap();
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert_eq!(pending["reason"], "device_revoked", "{pending}");
+    assert_ne!(pending["user_code"].as_str().unwrap(), first_code);
+
+    let rotated_id = r.svc.status().unwrap()["device_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(rotated_id, old_id);
+    assert_eq!(
+        std::fs::read(&archived_files(&brain_dir, "device.json.revoked-")[0]).unwrap(),
+        old_json
+    );
+    assert_eq!(
+        std::fs::read(&archived_files(&brain_dir, "device.key.revoked-")[0]).unwrap(),
+        old_key
+    );
+
+    // Approving the retried sign-in succeeds cleanly.
+    assert!(r.auth.approve_latest());
+    let done = wait_for(&r.svc, &login, "completed").await;
+    assert_eq!(done["device_registered"], true, "{done}");
+    assert!(done.get("reason").is_none());
+
+    // No loops: if the retry ALSO fails with device_key_conflict, stop after exactly one retry.
+    let starts_before = r.auth.count(auth_paths::DEVICE_START);
+    let login2 = r.svc.login_start(start(None)).await.unwrap();
+    assert!(r.auth.deny_latest_with_reason("device_key_conflict"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if r.auth.count(auth_paths::DEVICE_START) >= starts_before + 2 {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(r.auth.deny_latest_with_reason("device_key_conflict"));
+    let denied = wait_for(&r.svc, &login2, "denied").await;
+    assert_eq!(denied["reason"], "device_key_conflict", "{denied}");
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(
+        r.auth.count(auth_paths::DEVICE_START),
+        starts_before + 2,
+        "must retry at most once (no loops)"
+    );
+}
+
+#[tokio::test]
+async fn user_denial_preserves_reason_without_rotating_or_retrying() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    let before_id = r.svc.status().unwrap()["device_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let login = r.svc.login_start(start(None)).await.unwrap();
+    assert!(r.auth.deny_latest_with_reason("user_denied"));
+    let denied = wait_for(&r.svc, &login, "denied").await;
+    assert_eq!(denied["reason"], "user_denied", "{denied}");
+    assert_eq!(r.auth.count(auth_paths::DEVICE_START), 1);
+    assert_eq!(r.svc.status().unwrap()["device_id"], before_id);
+}
+
+#[tokio::test]
+async fn re_registration_after_rotation_still_requires_workflow_consent() {
+    let ledger = SeatLedger::default();
+    let brain = MockBrain::start_with_ledger(ledger.clone(), MARKER)
+        .await
+        .unwrap();
+    let auth = MockAuthServer::start(ledger, MockAuthOptions::default())
+        .await
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = BrainConfig::new(dir.path().join("brain"));
+    cfg.auth_url_override = Some(auth.url());
+    cfg.login_poll_unit = Duration::from_millis(10);
+    let svc = BrainService::open(cfg, Arc::new(Pass)).unwrap();
+    // Note: workflow consent is NOT accepted.
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(brain.url()),
+    })
+    .unwrap();
+
+    // Sign in, sign out (rotates identity), then sign in again without consent.
+    let login1 = svc.login_start(start(Some("CI laptop"))).await.unwrap();
+    assert!(auth.approve_latest());
+    let done1 = wait_for(&svc, &login1, "completed").await;
+    assert_eq!(done1["device_registered"], false);
+    assert_eq!(brain.request_count(), 0);
+
+    let out = svc.logout().await.unwrap();
+    assert_eq!(out["revoked"], true);
+
+    let login2 = svc.login_start(start(Some("CI laptop"))).await.unwrap();
+    assert!(auth.approve_latest());
+    let done2 = wait_for(&svc, &login2, "completed").await;
+    assert_eq!(done2["device_registered"], false);
+    assert_eq!(
+        brain.request_count(),
+        0,
+        "re-registration after rotation must not bypass workflow consent"
+    );
+
+    // Accepting consent then allows registering the new device.
+    svc.accept_workflow_consent().unwrap();
+    svc.register_device(tamma_brain_client::RegisterParams {
+        label: Some("CI laptop".into()),
+    })
+    .await
+    .unwrap();
+    assert_eq!(brain.count("/v1/devices/register"), 1);
+}

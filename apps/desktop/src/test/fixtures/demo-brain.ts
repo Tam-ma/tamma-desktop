@@ -38,6 +38,8 @@ interface DemoLogin {
   verification_uri?: string;
   verification_uri_complete?: string;
   expires_at_ms?: number;
+  reason?: string;
+  email?: string;
   seat_tier?: string;
   tamma_ai_enabled?: boolean;
   device_registered?: boolean;
@@ -53,6 +55,8 @@ const KNOWN_WORKFLOWS = new Set(["feature.v1", "bugfix.v1", "review.v1"]);
 export class DemoBrain {
   private enabled = false;
   private readonly url = "https://brain.tamma.dev";
+  private deviceId = "dev-demo0c0ffee";
+  private deviceGen = 1;
   private registered = false;
   private signedIn = true;
   private login: DemoLogin | null = null;
@@ -73,10 +77,11 @@ export class DemoBrain {
       workflow_consent: this.workflowConsent,
       brain_url: this.url,
       brain_url_source: "config",
-      device_id: "dev-demo0c0ffee",
+      device_id: this.deviceId,
       key_thumbprint: "q7Xn2c9VdemoThumbprintFv0sKpL3aZ1yR8wE5tUo",
       device_registered: this.registered,
       signed_in: this.signedIn,
+      email: this.signedIn ? "demo@tamma.dev" : null,
       seat_tier: this.signedIn ? "pro" : "free",
       tamma_ai_entitled: this.signedIn,
       seat_refreshable: this.signedIn,
@@ -148,11 +153,11 @@ export class DemoBrain {
       case "brain_device_register":
         if (!this.enabled) throw new TransportError("ENTITLEMENT.TAMMA_AI_REQUIRED", "Tamma AI is off");
         this.registered = true;
-        return { device_id: "dev-demo0c0ffee", key_thumbprint: "q7Xn2c9VdemoThumbprintFv0sKpL3aZ1yR8wE5tUo", registered_at_ms: this.now(), device_registered: true };
+        return { device_id: this.deviceId, key_thumbprint: "q7Xn2c9VdemoThumbprintFv0sKpL3aZ1yR8wE5tUo", registered_at_ms: this.now(), device_registered: true };
       case "brain_device_revoke":
         if (!this.enabled) throw new TransportError("ENTITLEMENT.TAMMA_AI_REQUIRED", "Tamma AI is off");
         this.registered = false;
-        return { device_id: op.device_id ?? "dev-demo0c0ffee", revoked: true, this_device: op.device_id === undefined };
+        return { device_id: op.device_id ?? this.deviceId, revoked: true, this_device: op.device_id === undefined };
       case "brain_run_start": {
         if (!this.enabled) throw new TransportError("ENTITLEMENT.TAMMA_AI_REQUIRED", "Tamma AI is off: remote workflows need Tamma AI");
         if (!this.registered) throw new TransportError("BRAIN.DEVICE_NOT_REGISTERED", "this device is not registered with Tamma AI");
@@ -201,6 +206,7 @@ export class DemoBrain {
             this.signedIn = true;
             this.registered = this.enabled;
             this.finishLogin(l, "completed");
+            l.email = "demo@tamma.dev";
             l.seat_tier = "pro";
             l.tamma_ai_enabled = true;
             l.device_registered = this.registered;
@@ -219,6 +225,10 @@ export class DemoBrain {
         if (this.login?.status === "pending") this.finishLogin(this.login, "cancelled");
         this.signedIn = false;
         this.registered = false;
+        if (was) {
+          this.deviceGen += 1;
+          this.deviceId = `dev-demo0c0ffee-${this.deviceGen}`;
+        }
         return { ...this.status(), signed_out: was, revoked: was };
       }
     }
