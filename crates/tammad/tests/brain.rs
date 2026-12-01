@@ -380,7 +380,7 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     assert_eq!(factory.account("lax").counters().turns, 0);
     let served = factory.account("strict").requests();
     assert_eq!(served.len(), 1, "exactly one live provider turn");
-    assert_eq!(served[0].allowed_tools, Some(vec!["read".to_owned()]));
+    assert_eq!(served[0].allowed_tools, Some(vec!["Read".to_owned()]));
     assert_eq!(served[0].max_turns, Some(3));
     assert!(
         served[0].input.contains(MARKER),

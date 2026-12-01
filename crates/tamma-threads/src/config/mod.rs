@@ -1209,7 +1209,7 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
     {
         out.push(Diagnostic::error("CONFIG.INVALID_VALUE","decisions","expected consent and valid P1–P7 modes, probability thresholds, positive deadlines and retry budgets"));
     }
-    for key in ["test_command", "lint_command"] {
+    for key in ["test_command", "lint_command", "build_command"] {
         if !v["project"][key].as_array().is_some_and(|args| {
             args.len() <= 64
                 && args.iter().all(|a| {

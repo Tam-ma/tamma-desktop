@@ -69,6 +69,7 @@ export type BrainGuidance =
   | "url"
   | "rateLimited"
   | "forbidden"
+  | "providerRestrictions"
   | "badRequest"
   | "offline"
   | null;
@@ -287,6 +288,8 @@ export function guidanceFor(code: string | null | undefined): BrainGuidance {
       return "rateLimited";
     case "BRAIN.FORBIDDEN":
       return "forbidden";
+    case "BRAIN.RESTRICTIONS_UNENFORCED":
+      return "providerRestrictions";
     case "BRAIN.BAD_REQUEST":
     case "DAEMON_OP.INVALID":
       return "badRequest";

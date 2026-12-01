@@ -351,8 +351,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         let folder = threads.clone();
         wf.set_project_folder(Arc::new(move |project| {
             folder
-                .project_repository(project)
-                .map(|root| root.map(|(_, path)| std::path::PathBuf::from(path)))
+                .project_path(project)
+                .and_then(|registered| match registered {
+                    Some(path) => Ok(Some(path)),
+                    None => folder
+                        .project_repository(project)
+                        .map(|repo| repo.map(|(_, path)| path)),
+                })
+                .map(|root| root.map(std::path::PathBuf::from))
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
         let threads = threads.clone();
@@ -765,7 +771,7 @@ async fn open_brain(
     config: &DaemonConfig,
     state: &ServerState,
 ) -> Option<Arc<tamma_brain_client::BrainService>> {
-    let exec = Arc::new(crate::brain_exec::DaemonExecutor::new(
+    let mut exec = crate::brain_exec::DaemonExecutor::new(
         state.providers.clone(),
         config
             .workspace_roots
@@ -777,7 +783,9 @@ async fn open_brain(
             .map(Arc::downgrade)
             .unwrap_or_default(),
         None,
-    ));
+    );
+    exec.projects = state.threads.as_ref().map(Arc::downgrade);
+    let exec = Arc::new(exec);
     let cfg = config.brain.clone();
     match tokio::task::spawn_blocking(move || tamma_brain_client::BrainService::open(cfg, exec))
         .await

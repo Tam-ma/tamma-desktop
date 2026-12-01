@@ -1,0 +1,85 @@
+[
+  [
+    "clarify",
+    "planner",
+    []
+  ],
+  [
+    "plan",
+    "planner",
+    []
+  ],
+  [
+    "implement",
+    "implementer",
+    [
+      {
+        "type": "provider_turn",
+        "role": "implementer",
+        "tier": "balanced",
+        "allowed_tools": [
+          "read_file",
+          "search",
+          "edit_file",
+          "run_tests"
+        ],
+        "max_turns": 60
+      },
+      {
+        "type": "git_action",
+        "action_key": "commit_work_in_progress"
+      }
+    ]
+  ],
+  [
+    "verify",
+    "tester",
+    [
+      {
+        "type": "provider_turn",
+        "role": "tester",
+        "tier": "fast",
+        "allowed_tools": [
+          "read_file",
+          "run_tests",
+          "run_lint"
+        ],
+        "max_turns": 20
+      },
+      {
+        "type": "verify_gate",
+        "gate_id": "ci-equivalent",
+        "required_checks": [
+          "tests",
+          "lint"
+        ]
+      }
+    ]
+  ],
+  [
+    "review",
+    "reviewer",
+    [
+      {
+        "type": "provider_turn",
+        "role": "reviewer",
+        "tier": "frontier",
+        "allowed_tools": [
+          "read_file",
+          "search"
+        ],
+        "max_turns": 30
+      },
+      {
+        "type": "mcp_tool",
+        "server": "github",
+        "tool": "get_pull_request_diff",
+        "args_schema_ref": "schemas/github/pr-diff.json"
+      },
+      {
+        "type": "git_action",
+        "action_key": "open_pull_request"
+      }
+    ]
+  ]
+]

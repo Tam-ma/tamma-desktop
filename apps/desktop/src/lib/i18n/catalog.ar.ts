@@ -621,6 +621,7 @@ export const ar: Record<MessageKey, string> = {
   "tammaAi.guide.url": "يجب أن يستخدم عنوان خادم Tamma AI ‎https://‎ (يُسمح بـ http فقط لـ 127.0.0.1 أو localhost أو [::1]).",
   "tammaAi.guide.rateLimited": "طلبات كثيرة جدًا إلى Tamma AI. انتظر قليلًا ثم حاول مجددًا.",
   "tammaAi.guide.forbidden": "لا يملك حسابك صلاحية تشغيل مسار العمل هذا.",
+  "tammaAi.guide.providerRestrictions": "اختر من الإعدادات ← المزوّدون حسابًا يمكنه فرض قيود الأدوات وعدد الأدوار لهذه الخطوة.",
   "tammaAi.guide.badRequest": "رفضت الخدمة تفاصيل مسار العمل. تحقّق من معرّف مسار العمل والحقول ثم حاول مجددًا.",
   "tammaAi.guide.offline": "Tamma لا يعمل الآن. أعد الاتصال ثم حاول مجددًا.",
   "tammaAi.guide.generic": "تعذّر الإكمال: {message}",

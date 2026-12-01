@@ -6,17 +6,14 @@
 //!   closed (`provider_turn.restrictions_unenforced`). The turn is marked `ephemeral`, so
 //!   the compiled brief and the model output are kept out of the hub's persisted lineage;
 //!   only a SHA-256 digest of the output goes into the receipt. The hub's account list is also the `orc/decide` provider offer.
-//! * `verify_gate` — a fixed table of check ids → argv (never a server-supplied command), run
-//!   in the first configured workspace root with a timeout; output is discarded.
-//! * `git_action` — read-only keys (`status`, `diff_stat`) run locally; every mutating key
-//!   is refused (fail closed) because it needs a human approval this path cannot collect.
-//! * `mcp_tool` — refused unless the exact `server`/`tool` pair is approved (none by
-//!   default): the gate fails closed.
+//!
+//! Verification and delivery run inside a project-managed checkout. Only the immutable,
+//! locally verified and approved commit can enter the normal forge effect ledger.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::sync::Mutex;
 use std::sync::{Arc, OnceLock, Weak};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tamma_providers::driver::{ApprovalDecision, ApprovalRequest, FnApprovals};
 use tamma_workflows::{engine::WorkflowRow, Workflows};
 
@@ -33,12 +30,23 @@ use zeroize::Zeroizing;
 /// Upper bound for one verification command.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+#[derive(Default)]
+struct Delivery {
+    change: Option<Value>,
+    authors: Vec<String>,
+    verified: bool,
+    approved: bool,
+    check_output: Zeroizing<String>,
+}
+
 pub(crate) struct DaemonExecutor {
     hub: Option<Arc<ProviderHub>>,
     workspace_root: Option<PathBuf>,
+    pub(crate) projects: Option<Weak<tamma_threads::Threads>>,
     workflows: Weak<Workflows>,
     workflow: Option<WorkflowRow>,
     worktree: OnceLock<PathBuf>,
+    delivery: Mutex<Delivery>,
 }
 
 impl std::fmt::Debug for DaemonExecutor {
@@ -60,9 +68,11 @@ impl DaemonExecutor {
         DaemonExecutor {
             hub,
             workspace_root,
+            projects: None,
             workflows,
             workflow,
             worktree: OnceLock::new(),
+            delivery: Mutex::default(),
         }
     }
 
@@ -96,8 +106,15 @@ impl DaemonExecutor {
         true
     }
 
-    fn root(&self) -> Option<&PathBuf> {
-        self.worktree.get().or(self.workspace_root.as_ref())
+    fn root(&self) -> Option<PathBuf> {
+        self.worktree
+            .get()
+            .or(self.workspace_root.as_ref())
+            .cloned()
+            .or_else(|| {
+                let projects = self.projects.as_ref()?.upgrade()?;
+                std::fs::canonicalize(projects.sole_project_path().ok()??).ok()
+            })
     }
 
     fn commands(&self) -> Vec<Vec<String>> {
@@ -113,6 +130,7 @@ impl DaemonExecutor {
         role: Role,
         allowed_tools: &[String],
         max_turns: u16,
+        delivery: &mut Delivery,
     ) -> CallOutcome {
         let Some(permissions) = TurnPermissions::for_call(role, allowed_tools) else {
             return CallOutcome::blocked("provider_turn.invalid_tool_allowlist");
@@ -145,12 +163,35 @@ impl DaemonExecutor {
                 input.push('\n');
             }
         }
+        if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
+            delivery.change = None;
+            delivery.approved = false;
+            delivery.verified = false;
+        }
+        if role == Role::Repairer {
+            input.push_str("\nLocal verification output:\n");
+            input.push_str(&delivery.check_output);
+        }
+        if role == Role::Reviewer {
+            delivery.approved = false;
+            if delivery.change.is_some() {
+                let Ok(diff) = self.review_diff(ctx, delivery) else {
+                    return CallOutcome::blocked("git_action.failed");
+                };
+                input.push_str("\nLocal diff to review:\n");
+                input.push_str(&String::from_utf8_lossy(&diff));
+            }
+            input.push_str(
+                r#"
+Return a JSON object with verdict equal to "approve", "request_changes", or "reject"."#,
+            );
+        }
         let mut workflow_id = format!("brain-{}", ctx.run_id);
         workflow_id.truncate(128);
         let spec = TurnSpec {
             required_session: None,
             approval_policy: Default::default(),
-            cwd: self.root().cloned(),
+            cwd: self.root(),
             workflow_id,
             input: input.to_string(),
             project_id: self.workflow.as_ref().map(|wf| wf.project_id.clone()),
@@ -162,7 +203,11 @@ impl DaemonExecutor {
             estimated_input_tokens: None,
             max_output_tokens: None,
             checkpoint_id: None,
-            review_authors: Vec::new(),
+            review_authors: if role == Role::Reviewer {
+                delivery.authors.clone()
+            } else {
+                Vec::new()
+            },
             ephemeral: true,
             mcp_servers: Vec::new(),
             allowed_tools: Some(permissions.tools),
@@ -224,9 +269,29 @@ impl DaemonExecutor {
                         .pointer("/selected/instance_id")
                         .and_then(Value::as_str)
                         .map(str::to_owned);
+                    if permissions.write || matches!(role, Role::Implementer | Role::Repairer) {
+                        if let Some(author) = &provider {
+                            if !delivery.authors.contains(author) {
+                                delivery.authors.push(author.clone());
+                            }
+                        }
+                    }
+                    let verdict = (role == Role::Reviewer).then(|| reviewer_verdict(&output));
+                    delivery.approved = verdict == Some(Some(true));
                     CallOutcome {
+                        review_approved: verdict.map(|v| v.unwrap_or(false)),
+                        status: match verdict {
+                            Some(None) => CallStatus::Blocked,
+                            Some(Some(false)) => CallStatus::NeedsRevision,
+                            _ => CallStatus::Succeeded,
+                        },
+                        note: (verdict == Some(None)).then(|| "review.missing_verdict".into()),
                         artifacts: vec![Artifact {
-                            kind: document_kind(role),
+                            kind: if role == Role::Planner && d.stage_id == "clarify" {
+                                DocumentKind::Summary
+                            } else {
+                                document_kind(role)
+                            },
                             bytes: output,
                             summary: format!("{} turn output", role.as_str()),
                         }],
@@ -257,9 +322,18 @@ impl DaemonExecutor {
         }
     }
 
-    fn verify_gate(&self, ctx: &StepContext<'_>, checks: &[String]) -> CallOutcome {
+    fn verify_gate(
+        &self,
+        ctx: &StepContext<'_>,
+        checks: &[String],
+        delivery: &mut Delivery,
+    ) -> CallOutcome {
+        delivery.verified = false;
+        delivery.approved = false;
         let confirmed = self.commands();
-        if confirmed.is_empty()
+        if checks.is_empty()
+            || checks.len() > 16
+            || confirmed.is_empty()
             || !self.allowed(ctx, "tool:test_run", "Run the project checks?")
             || !self.allowed(ctx, "tool:shell_execute", "Run confirmed project commands?")
             || !self.ensure_worktree(ctx)
@@ -269,12 +343,23 @@ impl DaemonExecutor {
         let Some(root) = self.worktree.get() else {
             return CallOutcome::blocked("verify_gate.no_workspace");
         };
+        let matches_commit = || match (&delivery.change, self.workflows.upgrade(), &self.workflow) {
+            (Some(change), Some(w), Some(wf)) => w.cloud_checkout_matches(wf, change),
+            (None, _, _) => true, // Some playbooks only request checks, with no delivery.
+            _ => false,
+        };
+        if !matches_commit() {
+            return CallOutcome::failed("verify_gate.changed_checkout");
+        }
         let mut tests: Option<bool> = None;
         let mut lint: Option<bool> = None;
+        let mut build_ok = true;
         let mut report = String::new();
+        delivery.check_output.clear();
         for check in checks.iter().take(16) {
             let configured = match check.as_str() {
-                "tests" => Some(("tests", "test_command")),
+                "test" | "tests" => Some(("tests", "test_command")),
+                "build" => Some(("build", "build_command")),
                 "lint" => Some(("lint", "lint_command")),
                 _ => None,
             }
@@ -292,9 +377,21 @@ impl DaemonExecutor {
             if !confirmed.contains(&argv) || ctx.cancel.is_cancelled() {
                 return CallOutcome::blocked("governance.denied");
             }
-            let passed = run_bounded(root, &argv, ctx).unwrap_or(false);
+            let output = run_bounded(root, &argv, ctx);
+            let passed = output.passed();
+            delivery.check_output.push_str(&output.output_tail);
+            delivery.check_output.push('\n');
             if ctx.cancel.is_cancelled() {
                 return CallOutcome::failed("verify_gate.cancelled");
+            }
+            report.push_str(&format!(
+                "{}: {}\n",
+                sanitize_id(check),
+                if passed { "pass" } else { "fail" }
+            ));
+            if family == "build" {
+                build_ok &= passed;
+                continue;
             }
             let slot = if family == "lint" {
                 &mut lint
@@ -302,13 +399,18 @@ impl DaemonExecutor {
                 &mut tests
             };
             *slot = Some(slot.unwrap_or(true) && passed);
-            report.push_str(&format!(
-                "{}: {}\n",
-                sanitize_id(check),
-                if passed { "pass" } else { "fail" }
-            ));
         }
-        let ok = tests.unwrap_or(true) && lint.unwrap_or(true);
+        if !matches_commit() {
+            return CallOutcome::failed("verify_gate.changed_checkout");
+        }
+        let ok = build_ok && tests.unwrap_or(true) && lint.unwrap_or(true);
+        delivery.verified = ok
+            && tests == Some(true)
+            && (self
+                .workflow
+                .as_ref()
+                .is_none_or(|wf| wf.params["lint_command"].is_null())
+                || lint == Some(true));
         CallOutcome {
             status: if ok {
                 CallStatus::Succeeded
@@ -326,7 +428,78 @@ impl DaemonExecutor {
         }
     }
 
-    fn git_action(&self, ctx: &StepContext<'_>, key: &str) -> CallOutcome {
+    fn review_diff(&self, ctx: &StepContext<'_>, delivery: &Delivery) -> Result<Vec<u8>, ()> {
+        let change = delivery.change.as_ref().ok_or(())?;
+        let root = self.worktree.get().ok_or(())?;
+        if !self.allowed(
+            ctx,
+            "tool:git_operations.read",
+            "Read the changes proposed for review?",
+        ) {
+            return Err(());
+        }
+        let git = tamma_git::Git::system().map_err(|_| ())?;
+        let result = git
+            .cmd(root)
+            .args([
+                "diff",
+                "--no-ext-diff",
+                "--no-textconv",
+                change["base_oid"].as_str().ok_or(())?,
+                change["head"].as_str().ok_or(())?,
+                "--",
+            ])
+            .run()
+            .map_err(|_| ())?;
+        Ok(result.stdout)
+    }
+
+    fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
+        if matches!(
+            key,
+            "commit" | "commit_work_in_progress" | "open_pull_request"
+        ) {
+            let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+                return CallOutcome::blocked("git_action.requires_approval");
+            };
+            if key == "open_pull_request" {
+                if !delivery.verified
+                    || !delivery.approved
+                    || !self.allowed(
+                        ctx,
+                        "document-type:review",
+                        "Accept the review and deliver this change?",
+                    )
+                {
+                    return CallOutcome::blocked("git_action.requires_approval");
+                }
+                if let Some(change) = &delivery.change {
+                    if w.cloud_deliver(wf, change, || ctx.cancel.is_cancelled())
+                        .unwrap_or(false)
+                    {
+                        return CallOutcome::default();
+                    }
+                }
+            } else if self.allowed(
+                ctx,
+                "agent-action:implement-task",
+                "Commit the changes in this worktree?",
+            ) && self.ensure_worktree(ctx)
+            {
+                delivery.approved = false;
+                delivery.verified = false;
+                delivery.change = w
+                    .cloud_commit(
+                        wf,
+                        &format!("commit-{}-{}", ctx.run_id, ctx.directive.step_seq),
+                    )
+                    .ok();
+                if delivery.change.is_some() {
+                    return CallOutcome::default();
+                }
+            }
+            return CallOutcome::failed("git_action.failed");
+        }
         let argv: &[&str] = match key {
             "status" => &["git", "status", "--porcelain"],
             "diff_stat" => &["git", "diff", "--stat"],
@@ -344,9 +517,10 @@ impl DaemonExecutor {
             return CallOutcome::blocked("git_action.no_workspace");
         };
         let argv: Vec<String> = argv.iter().map(|s| (*s).to_owned()).collect();
-        match run_bounded(root, &argv, ctx) {
-            Some(true) => CallOutcome::default(),
-            _ => CallOutcome::failed("git_action.failed"),
+        if run_bounded(&root, &argv, ctx).passed() {
+            CallOutcome::default()
+        } else {
+            CallOutcome::failed("git_action.failed")
         }
     }
 }
@@ -405,7 +579,8 @@ impl ExactCallExecutor for DaemonExecutor {
         if ctx.cancel.is_cancelled() {
             return CallOutcome::failed("cancelled");
         }
-        match call {
+        let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = match call {
             ExactCall::ProviderTurn {
                 role,
                 allowed_tools,
@@ -413,14 +588,34 @@ impl ExactCallExecutor for DaemonExecutor {
                 ..
             } => match turn_restriction_gap(allowed_tools, *max_turns) {
                 Some(reason) => CallOutcome::blocked(reason),
-                None => self.provider_turn(ctx, *role, allowed_tools, *max_turns),
+                None => self.provider_turn(ctx, *role, allowed_tools, *max_turns, &mut delivery),
             },
             ExactCall::VerifyGate {
                 required_checks, ..
-            } => self.verify_gate(ctx, required_checks),
-            ExactCall::GitAction { action_key } => self.git_action(ctx, action_key),
+            } => self.verify_gate(ctx, required_checks, &mut delivery),
+            ExactCall::GitAction { action_key } => self.git_action(ctx, action_key, &mut delivery),
+            ExactCall::McpTool { server, tool, .. }
+                if server == "github" && tool == "get_pull_request_diff" =>
+            {
+                if !self.allowed(
+                    ctx,
+                    "effect:mcp.tool.invoke",
+                    "Allow the requested pull request diff read?",
+                ) {
+                    delivery.approved = false;
+                    return CallOutcome::blocked("mcp_tool.not_approved");
+                }
+                match self.review_diff(ctx, &delivery) {
+                    Ok(_) => CallOutcome::default(),
+                    Err(_) => CallOutcome::blocked("mcp_tool.not_approved"),
+                }
+            }
             ExactCall::McpTool { .. } => CallOutcome::blocked("mcp_tool.not_approved"),
+        };
+        if outcome.status != CallStatus::Succeeded {
+            delivery.approved = false;
         }
+        outcome
     }
 }
 
@@ -463,7 +658,7 @@ impl TurnPermissions {
                 "read" | "Read" | "read_file" | "Grep" | "search" | "Glob" => {
                     p.require(("tool:file_read", "Read project files?"));
                     match name.as_str() {
-                        "read_file" => "Read",
+                        "read_file" | "read" => "Read",
                         "search" => "Grep",
                         other => other,
                     }
@@ -478,7 +673,7 @@ impl TurnPermissions {
                         name
                     }
                 }
-                "Bash" | "run_tests" | "run_lint" => {
+                "bash" | "Bash" | "run_tests" | "run_lint" => {
                     p.shell = true;
                     p.tests |= name != "run_lint";
                     p.lint |= name != "run_tests";
@@ -548,31 +743,30 @@ fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)
     Some((family, argv.iter().map(|s| (*s).to_owned()).collect()))
 }
 
-/// Runs `argv` in `cwd` with output discarded, honouring cancellation and a timeout.
-fn run_bounded(cwd: &Path, argv: &[String], ctx: &StepContext<'_>) -> Option<bool> {
-    let (program, args) = argv.split_first()?;
-    let mut child = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Some(status.success()),
-            Ok(None) => {}
-            Err(_) => return None,
-        }
-        if ctx.cancel.is_cancelled() || started.elapsed() > CHECK_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Some(false);
-        }
-        std::thread::sleep(Duration::from_millis(100));
+fn reviewer_verdict(bytes: &[u8]) -> Option<bool> {
+    let doc: Value = serde_json::from_slice(bytes).ok()?;
+    if doc["issues"]
+        .as_array()
+        .is_some_and(|issues| issues.iter().any(|i| i["severity"] == "blocking"))
+    {
+        return Some(false);
     }
+    match doc["verdict"].as_str()? {
+        "approve" => Some(true),
+        "request_changes" | "reject" => Some(false),
+        _ => None,
+    }
+}
+
+fn run_bounded(
+    cwd: &Path,
+    argv: &[String],
+    ctx: &StepContext<'_>,
+) -> tamma_workflows::ports::CommandOutcome {
+    tamma_workflows::ports::ProcessRunner {
+        terminate_tree: Some(tamma_pty::process::terminate_tree),
+    }
+    .run_cancellable(cwd, argv, CHECK_TIMEOUT, || ctx.cancel.is_cancelled())
 }
 
 /// The reason a ProviderTurn is malformed, if any. `allowed_tools` (empty = no tools) and
@@ -738,6 +932,21 @@ mod tests {
         for name in ["git.push", "forge.pr.create", "forge.pr.merge", "*", "Task"] {
             assert!(TurnPermissions::for_call(Role::Implementer, &[name.into()]).is_none());
         }
+    }
+
+    #[test]
+    fn only_an_explicit_approval_can_authorize_delivery() {
+        assert_eq!(reviewer_verdict(br#"{"verdict":"approve"}"#), Some(true));
+        assert_eq!(
+            reviewer_verdict(br#"{"verdict":"request_changes"}"#),
+            Some(false)
+        );
+        assert_eq!(
+            reviewer_verdict(br#"{"verdict":"approve","issues":[{"severity":"blocking"}]}"#),
+            Some(false)
+        );
+        assert_eq!(reviewer_verdict(b"probably approved"), None);
+        assert_eq!(reviewer_verdict(br#"{"summary":"approve"}"#), None);
     }
 
     #[test]

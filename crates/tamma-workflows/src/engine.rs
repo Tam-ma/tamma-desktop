@@ -507,6 +507,8 @@ struct StartParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lint_command: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    build_command: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     title: Option<String>,
@@ -655,7 +657,7 @@ impl Workflows {
         }) {
             self.require_git_identity(repo)?;
         }
-        let mut confirmed: Vec<Vec<String>> = [&p.test_command, &p.lint_command]
+        let mut confirmed: Vec<Vec<String>> = [&p.test_command, &p.lint_command, &p.build_command]
             .into_iter()
             .flatten()
             .cloned()
@@ -667,6 +669,7 @@ impl Workflows {
             for (command, key) in [
                 (&mut p.test_command, "test_command"),
                 (&mut p.lint_command, "lint_command"),
+                (&mut p.build_command, "build_command"),
             ] {
                 if command.is_none() && config[key].as_array().is_some_and(|a| !a.is_empty()) {
                     *command =
@@ -679,7 +682,10 @@ impl Workflows {
                 }
             }
         }
-        for cmd in [&p.test_command, &p.lint_command].into_iter().flatten() {
+        for cmd in [&p.test_command, &p.lint_command, &p.build_command]
+            .into_iter()
+            .flatten()
+        {
             if cmd.is_empty()
                 || cmd.len() > 64
                 || cmd
@@ -703,7 +709,7 @@ impl Workflows {
             let project_id = p.project_id.clone().unwrap_or_else(|| "default".into());
             let params = json!({
                 "repo_id": p.repo_id, "repo_path": repo_path, "base_ref": p.base_ref,
-                "test_command": p.test_command, "lint_command": p.lint_command, "brief": p.brief, "title": p.title, "input": p.input,
+                "test_command": p.test_command, "lint_command": p.lint_command, "build_command": p.build_command, "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed,
             });
             tx.execute(
@@ -1707,8 +1713,136 @@ impl Workflows {
         let git_error = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
         let repo = std::path::Path::new(repo);
         self.require_git_identity(repo)?;
-        let record = workflow_checkout(ws, wf, repo).map_err(git_error)?;
+        let mut pinned = wf.clone();
+        if pinned.params["base_ref"].as_str().unwrap_or("HEAD") == "HEAD" {
+            let base = ws
+                .git()
+                .cmd(repo)
+                .args(["symbolic-ref", "HEAD"])
+                .run()
+                .map_err(git_error)?
+                .text();
+            pinned.params["base_ref"] = json!(base);
+        }
+        let record = workflow_checkout(ws, &pinned, repo).map_err(git_error)?;
         ws.active_path(&record.worktree_id).map_err(git_error)
+    }
+
+    /// Seal a local snapshot, using the same reviewed-object pin as the ADL implementation.
+    pub fn cloud_commit(&self, wf: &WorkflowRow, turn: &str) -> Result<Value> {
+        let ws = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .ok_or_else(|| WorkflowError::conflict("Missing workspace"))?;
+        let repo = std::path::Path::new(
+            wf.params["repo_path"]
+                .as_str()
+                .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
+        );
+        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let rec = workflow_checkout(ws, wf, repo).map_err(git_err)?;
+        let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
+        let cp = ws
+            .checkpoint_for_turn(&rec.worktree_id, turn)
+            .or_else(|_| ws.checkpoint_begin(&rec.worktree_id, &wf.workflow_id, turn))
+            .map_err(git_err)?;
+        let cp = if cp.after.is_none() {
+            ws.checkpoint_end(&cp.checkpoint_id).map_err(git_err)?
+        } else {
+            cp
+        };
+        let snap = cp
+            .after
+            .as_ref()
+            .ok_or_else(|| WorkflowError::conflict("Missing checkpoint"))?;
+        if snap.conflicted || !snap.skipped.is_empty() {
+            return Err(WorkflowError::conflict("Incomplete snapshot"));
+        }
+        let head = if let Some(head) = &cp.reviewed_commit {
+            head.clone()
+        } else {
+            let head = ws
+                .git()
+                .cmd(&root)
+                .repository_identity()
+                .map_err(git_err)?
+                .args([
+                    "commit-tree",
+                    &snap.tree,
+                    "-p",
+                    &rec.resolved_base_oid,
+                    "-m",
+                    "Implement the requested change",
+                ])
+                .run()
+                .map_err(git_err)?
+                .text();
+            ws.pin_reviewed(&cp, &head).map_err(git_err)?;
+            head
+        };
+        Ok(
+            json!({"head":head,"tree":snap.tree,"base_oid":rec.resolved_base_oid,"base_branch":rec.resolved_base_ref,
+                 "worktree_id":rec.worktree_id,"branch":rec.branch}),
+        )
+    }
+
+    /// Check the files about to be tested against the tree that will be reviewed and delivered.
+    pub fn cloud_checkout_matches(&self, wf: &WorkflowRow, change: &Value) -> bool {
+        let Some(ws) = &self.cfg.ports.workspace else {
+            return false;
+        };
+        let Some(id) = change["worktree_id"].as_str() else {
+            return false;
+        };
+        ws.get(id).is_ok_and(|r| r.workflow_id == wf.workflow_id)
+            && ws
+                .active_path(id)
+                .and_then(|path| ws.snapshot(&path))
+                .is_ok_and(|s| !s.conflicted && s.skipped.is_empty() && change["tree"] == s.tree)
+    }
+
+    /// Run the ordinary push and PR effects. A local-only PR result goes through the merge gate.
+    pub fn cloud_deliver(
+        &self,
+        wf: &WorkflowRow,
+        change: &Value,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<bool> {
+        let mut previous = None;
+        for (stage, action) in [
+            ("push", "effect:git.push"),
+            ("pr", "effect:forge.pr.create"),
+            ("merge", "effect:forge.pr.merge"),
+        ] {
+            let stage = format!(
+                "cloud-{stage}-{}",
+                change["head"].as_str().unwrap_or_default()
+            );
+            loop {
+                if cancelled() {
+                    return Ok(false);
+                }
+                match self.run_effect_for(wf, &stage, action, Some(change), previous.clone())? {
+                    Step::Waiting { .. } => {
+                        std::thread::sleep(std::time::Duration::from_millis(50))
+                    }
+                    Step::Done {
+                        output: Some(result),
+                        ..
+                    } => {
+                        if action == "effect:forge.pr.create" && result["mode"] != "local" {
+                            return Ok(true);
+                        }
+                        previous = Some(result);
+                        break;
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Opens (or re-reads) a governed approval gate for `action_key` on this stage. Returns
@@ -2258,6 +2392,28 @@ impl Workflows {
     /// row `dispatched`; recovery reconciles with the forge by effect key before re-dispatching
     /// under the same key (never a second logical effect).
     fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
+        let implement = wf.graph.iter().find_map(|s| match s {
+            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
+            _ => None,
+        });
+        let previous = wf.graph[..wf.stage_index]
+            .iter()
+            .rev()
+            .find_map(|s| match s {
+                StageDef::Effect { stage_id, .. } => wf.outputs.get(stage_id).cloned(),
+                _ => None,
+            });
+        self.run_effect_for(wf, stage_id, action_key, implement, previous)
+    }
+
+    fn run_effect_for(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        implement: Option<&Value>,
+        previous: Option<Value>,
+    ) -> Result<Step> {
         let effect_key = format!("{}:{stage_id}:g{}", wf.workflow_id, wf.generation);
         let row: Option<(String, Option<String>)> = self.read(|c| {
             Ok(c.query_row(
@@ -2272,17 +2428,6 @@ impl Workflows {
                 return self.finish_effect(serde_json::from_str(result)?);
             }
         }
-        let implement = wf.graph.iter().find_map(|s| match s {
-            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
-            _ => None,
-        });
-        let previous = wf.graph[..wf.stage_index]
-            .iter()
-            .rev()
-            .find_map(|s| match s {
-                StageDef::Effect { stage_id, .. } => wf.outputs.get(stage_id).cloned(),
-                _ => None,
-            });
         let req = EffectRequest {
             repo_path: wf.params["repo_path"].as_str().map(PathBuf::from),
             project_id: wf.project_id.clone(),

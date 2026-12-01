@@ -384,6 +384,8 @@ impl RemoteRunDriver {
                             previous_provider.take(),
                         )
                         .await?;
+                    let unsupported =
+                        receipt.notes.as_deref() == Some("provider_turn.restrictions_unenforced");
                     previous_provider = provider;
                     let resp = self
                         .next(NextStepRequest {
@@ -393,6 +395,9 @@ impl RemoteRunDriver {
                             receipt,
                         })
                         .await?;
+                    if unsupported {
+                        return Err(BrainClientError::RestrictionsUnenforced);
+                    }
                     run_token = resp.run_token;
                     resp.decision
                 }
@@ -602,7 +607,11 @@ impl RemoteRunDriver {
                 if o.provider.is_some() {
                     provider.clone_from(&o.provider);
                 }
+                let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
+                if stop {
+                    break;
+                }
             }
             drop(calls);
             drop(directive);
