@@ -105,6 +105,112 @@ fn workflow_checkout(
     })
 }
 
+#[derive(Debug)]
+struct DesignSnapshot {
+    workspace: std::sync::Arc<tamma_git::Workspace>,
+    record: tamma_git::WorktreeRecord,
+    path: PathBuf,
+}
+
+impl DesignSnapshot {
+    fn acquire(wf: &WorkflowRow, workspace: &std::sync::Arc<tamma_git::Workspace>) -> Result<Self> {
+        let unavailable = || {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "UX_DESIGN.SNAPSHOT_UNAVAILABLE",
+                "A temporary project snapshot could not be prepared for the design step.",
+            )
+        };
+        let repo = wf.params["repo_path"]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(unavailable)?;
+        let workflow_id = format!("{}-ux-design", wf.workflow_id);
+        let existing = workspace
+            .list(None)
+            .map_err(|_| unavailable())?
+            .into_iter()
+            .find(|record| record.workflow_id == workflow_id);
+        let record = match existing {
+            Some(record) => record,
+            None => workspace
+                .create(&tamma_git::CreateRequest {
+                    repo_path: repo,
+                    workflow_id,
+                    base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
+                    mode: tamma_git::CheckoutMode::Detached,
+                })
+                .map_err(|_| unavailable())?,
+        };
+        let path = workspace
+            .active_path(&record.worktree_id)
+            .map_err(|_| unavailable())?;
+        let snapshot = DesignSnapshot {
+            workspace: workspace.clone(),
+            record,
+            path,
+        };
+        if let Err(error) = snapshot.verify() {
+            let _ = snapshot.cleanup();
+            return Err(error);
+        }
+        Ok(snapshot)
+    }
+
+    fn verify(&self) -> Result<()> {
+        let modified = || {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "UX_DESIGN.SNAPSHOT_MODIFIED",
+                "The design step changed its temporary project snapshot. The change was discarded; please try again.",
+            )
+        };
+        let head = self
+            .workspace
+            .git()
+            .head(&self.path)
+            .map_err(|_| modified())?;
+        let status = self
+            .workspace
+            .git()
+            .cmd(&self.path)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--ignored=matching",
+            ])
+            .run()
+            .map_err(|_| modified())?;
+        if head.as_deref() != Some(self.record.resolved_base_oid.as_str())
+            || !status.stdout.is_empty()
+        {
+            return Err(modified());
+        }
+        Ok(())
+    }
+
+    fn cleanup(&self) -> Result<()> {
+        self.workspace
+            .remove(
+                &self.record.worktree_id,
+                &tamma_git::RemoveOptions {
+                    force: true,
+                    expected_generation: None,
+                },
+            )
+            .map(|_| ())
+            .map_err(|_| {
+                WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    "UX_DESIGN.SNAPSHOT_CLEANUP",
+                    "The temporary design snapshot could not be removed. No project branch was changed.",
+                )
+            })
+    }
+}
+
 /// One stage of a workflow definition.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -2102,11 +2208,36 @@ impl Workflows {
                     if round > 0 {
                         spec.stage_id = format!("{}-r{round}", spec.stage_id);
                     }
+                    let design_snapshot = if spec.role == crate::ux_design::ROLE
+                        && wf.params["repo_path"].as_str().is_some()
+                    {
+                        let workspace = self.cfg.ports.workspace.as_ref().ok_or_else(|| {
+                            WorkflowError::coded(
+                                tamma_core::ErrorCode::Conflict,
+                                "UX_DESIGN.SNAPSHOT_UNAVAILABLE",
+                                "A temporary project snapshot could not be prepared for the design step.",
+                            )
+                        })?;
+                        let snapshot = DesignSnapshot::acquire(wf, workspace)?;
+                        ctx.cwd = Some(snapshot.path.clone());
+                        Some(snapshot)
+                    } else {
+                        None
+                    };
                     if spec.role == crate::ux_design::ROLE {
+                        ctx.approval_policy.commands.clear();
+                        ctx.approval_policy.worktree_edits = false;
                         let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
                         ctx.brief_extra.push(evidence);
                     }
-                    let outcome = self.run_stage(&ctx, &spec)?;
+                    let outcome = self.run_stage(&ctx, &spec);
+                    if let Some(snapshot) = design_snapshot {
+                        let verification = snapshot.verify();
+                        let cleanup = snapshot.cleanup();
+                        verification?;
+                        cleanup?;
+                    }
+                    let outcome = outcome?;
                     match (review_of, outcome) {
                         (None, StageOutcome::Accepted { document_id })
                             if spec.role == crate::ux_design::ROLE =>

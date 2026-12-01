@@ -518,7 +518,15 @@ export const UxSpecBody = z
           name: Title,
           purpose: ShortText,
           layout: ShortText.optional(),
-          components: z.array(ShortText).max(128).optional(),
+          components: z
+            .array(
+              z.union([
+                ShortText,
+                z.strictObject({ name: ShortText, new: z.literal(true), reason: ShortText }),
+              ]),
+            )
+            .max(128)
+            .optional(),
           copy: ShortText.optional(),
           states: z.strictObject({
             empty: StateSpec,

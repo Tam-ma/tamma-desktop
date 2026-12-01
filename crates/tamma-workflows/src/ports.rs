@@ -137,6 +137,15 @@ impl AgentRequest {
             out.push_str(&format!("Review subject: {}\n", s.key()));
         }
         for input in &self.inputs {
+            if input.document_type == DocumentTypeKey::UxSpec {
+                out.push_str(&format!(
+                    "Input {} ({}):",
+                    input.document_id, input.document_type
+                ));
+                out.push_str(&crate::ux_design::render_design_brief(&input.body));
+                out.push('\n');
+                continue;
+            }
             let mut body = input.body.to_string();
             if body.len() > MAX_INPUT {
                 let mut cut = MAX_INPUT;

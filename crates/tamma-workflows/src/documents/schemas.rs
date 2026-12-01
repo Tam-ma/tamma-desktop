@@ -582,7 +582,21 @@ fn ux_spec() -> Shape {
                     req("name", title()),
                     req("purpose", short_text()),
                     opt("layout", short_text()),
-                    opt("components", arr(short_text(), 0, 128)),
+                    opt(
+                        "components",
+                        arr(
+                            Shape::Union(vec![
+                                short_text(),
+                                obj(vec![
+                                    req("name", short_text()),
+                                    req("new", Shape::Lit(Lit::Bool(true))),
+                                    req("reason", short_text()),
+                                ]),
+                            ]),
+                            0,
+                            128,
+                        ),
+                    ),
                     opt("copy", short_text()),
                     req(
                         "states",

@@ -3107,9 +3107,38 @@
                   },
                   "components": {
                     "items": {
-                      "maxLength": 2000,
-                      "minLength": 1,
-                      "type": "string"
+                      "anyOf": [
+                        {
+                          "maxLength": 2000,
+                          "minLength": 1,
+                          "type": "string"
+                        },
+                        {
+                          "additionalProperties": false,
+                          "properties": {
+                            "name": {
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
+                            },
+                            "new": {
+                              "const": true,
+                              "type": "boolean"
+                            },
+                            "reason": {
+                              "maxLength": 2000,
+                              "minLength": 1,
+                              "type": "string"
+                            }
+                          },
+                          "required": [
+                            "name",
+                            "new",
+                            "reason"
+                          ],
+                          "type": "object"
+                        }
+                      ]
                     },
                     "maxItems": 128,
                     "type": "array"
