@@ -120,6 +120,12 @@ describe("no internal names in what people read", () => {
     expect(offenders).toEqual([]);
   });
 
+  it("describes Tamma AI accounts in terms of plans", () => {
+    for (const [key, message] of Object.entries(en)) {
+      if (key.startsWith("tammaAi.")) expect(message, key).not.toMatch(/\bseats?\b/i);
+    }
+  });
+
   it("components", () => {
     const files = walk(SRC).filter((p) => p.endsWith(".svelte") && !p.includes(`${sep}test${sep}`));
     expect(files.length).toBeGreaterThan(60);

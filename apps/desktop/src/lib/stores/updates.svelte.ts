@@ -1,3 +1,4 @@
+import { openExternal } from "../shell/open-external";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 interface Release {
@@ -29,7 +30,7 @@ export class Updates {
     if (this.phase !== "available") return;
     if (this.release?.manual) {
       try {
-        await invoke("open_externally", { target: { kind: "url", url: "https://github.com/Tam-ma/tamma-desktop/releases/latest" } });
+        await openExternal("https://github.com/Tam-ma/tamma-desktop/releases/latest");
       } catch {
         this.fail("link");
       }

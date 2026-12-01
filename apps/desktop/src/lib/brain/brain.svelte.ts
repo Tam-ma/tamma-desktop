@@ -6,6 +6,7 @@
  * user code + verification link, and polls `brain_login_status` until the sign-in finishes.
  * The device code, seat value and refresh value stay inside tammad.
  */
+import { openExternal } from "../shell/open-external";
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
@@ -172,7 +173,12 @@ class TammaAiStore {
     this.failure = null;
     try {
       this.login = normalizeBrainLogin(await this.call({ op: "brain_login_start", label: DESKTOP_LABEL }));
-      if (this.login?.status === "pending") this.schedulePoll();
+      if (this.login?.status === "pending") {
+        this.schedulePoll();
+        const url = this.login.verificationUriComplete ?? this.login.verificationUri;
+        // The manual link and user code remain available if the browser cannot launch.
+        if (url) await openExternal(url).catch(() => {});
+      }
     } catch (e) {
       this.fail(e);
     } finally {

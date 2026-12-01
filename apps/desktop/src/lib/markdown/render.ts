@@ -2,9 +2,8 @@
  * Shared safe Markdown renderer for chat replies and review panels.
  *
  * Parses CommonMark/GFM with `marked` and sanitizes the output with `DOMPurify`
- * using a strict tag/attribute allowlist. External links are validated against
- * the same rule as the Tauri `open_externally` broker (`https://` anywhere,
- * `http://` only on loopback, no embedded credentials, max 2048 chars).
+ * using a strict tag/attribute allowlist. Links are screened here before display. The host also checks the
+ * destination against its allowlist before launching the system browser.
  */
 import DOMPurify from "dompurify";
 import { Marked, type Tokens } from "marked";

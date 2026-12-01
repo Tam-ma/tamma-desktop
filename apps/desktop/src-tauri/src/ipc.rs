@@ -313,8 +313,21 @@ pub async fn quit_ui<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoice>) 
 }
 
 #[tauri::command]
-pub fn open_externally(target: ExternalTarget) -> Result<(), CommandError> {
-    external::open(&target).map_err(|e| CommandError::new(e.code(), e.message()))
+pub async fn open_external(
+    link: State<'_, Arc<DaemonLink>>,
+    url: String,
+) -> Result<(), CommandError> {
+    open_externally(link, ExternalTarget::Url { url }).await
+}
+
+#[tauri::command]
+pub async fn open_externally(
+    link: State<'_, Arc<DaemonLink>>,
+    target: ExternalTarget,
+) -> Result<(), CommandError> {
+    external::open(&target, &link)
+        .await
+        .map_err(|e| CommandError::new(e.code(), e.message()))
 }
 
 #[tauri::command]

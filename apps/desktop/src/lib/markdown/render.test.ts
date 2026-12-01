@@ -96,7 +96,7 @@ describe("renderMarkdown", () => {
 });
 
 describe("MarkdownText and OrcRow chat replies", () => {
-  it("renders formatted markdown in assistant messages and confirms before opening links externally", async () => {
+  it.each(["primary", "middle"])("confirms a %s click on a formatted assistant message link before opening it", async (button) => {
     const req = vi.spyOn(daemon, "request").mockResolvedValue(null as never);
     render(OrcRow, {
       props: {
@@ -118,15 +118,22 @@ describe("MarkdownText and OrcRow chat replies", () => {
     expect(content.textContent).not.toContain("**");
 
     // Clicking the link opens the confirmation dialog instead of launching immediately.
-    await userEvent.click(screen.getByRole("link", { name: "guide" }));
+    const link = screen.getByRole("link", { name: "guide" });
+    if (button === "middle") {
+      const event = new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true });
+      link.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    } else {
+      await userEvent.click(link);
+    }
     expect(req).not.toHaveBeenCalled();
     const dialog = await screen.findByTestId("markdown-link-dialog");
     expect(dialog).toHaveTextContent("https://tamma.dev/guide");
 
     await userEvent.click(screen.getByRole("button", { name: "Open in browser" }));
     await waitFor(() =>
-      expect(req).toHaveBeenCalledWith("open_externally", {
-        target: { kind: "url", url: "https://tamma.dev/guide" },
+      expect(req).toHaveBeenCalledWith("open_external", {
+        url: "https://tamma.dev/guide",
       }),
     );
   });

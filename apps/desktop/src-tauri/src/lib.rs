@@ -43,6 +43,7 @@ pub fn run() {
             ipc::daemon_status,
             ipc::validate_deep_link,
             ipc::quit_ui,
+            ipc::open_external,
             ipc::open_externally,
             ipc::set_close_behavior,
             daemon_link::daemon_attach,
