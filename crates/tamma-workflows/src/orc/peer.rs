@@ -1472,6 +1472,7 @@ impl Workflows {
             text: rec.text.clone(),
             allowed_tools: Some(Vec::new()),
             workflow_id: Some(peer_turn_key(message_id)),
+            run_id: None,
         };
         let chat_reply = self.cfg.ports.chat.reply(&req).map_err(|e| {
             WorkflowError::internal(format!("receiving Tamma could not reply: {}", e.message))
