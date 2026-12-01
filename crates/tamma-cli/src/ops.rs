@@ -1368,6 +1368,18 @@ fn run_exit(status: &str) -> Exit {
     }
 }
 
+fn ai_run_error_detail(code: Option<&str>) -> Option<&'static str> {
+    match code {
+        Some("BRAIN.NO_WORKSPACE") => {
+            Some("Choose a project folder before running this Tamma AI step.")
+        }
+        Some("BRAIN.RESTRICTIONS_UNENFORCED") => Some(
+            "Choose a provider account that can enforce this step’s allowed tools and turn limit.",
+        ),
+        _ => None,
+    }
+}
+
 /// Browser sign-in (`brain.login.*`): prints the link and code on stderr and waits for the
 /// daemon's background poller. Nothing secret ever reaches this process.
 async fn ai_browser_login(
@@ -1594,6 +1606,9 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                     .await?;
                 let st = cell(&v, &["status"]);
                 let mut human = format!("run {} · {st}", cell(&v, &["run_id"]));
+                if let Some(detail) = ai_run_error_detail(v["last_error_code"].as_str()) {
+                    let _ = write!(human, "\n{detail}");
+                }
                 let children = array(&v, "children");
                 if !children.is_empty() {
                     let _ = write!(human, "\n{}", run_rows(&children));
