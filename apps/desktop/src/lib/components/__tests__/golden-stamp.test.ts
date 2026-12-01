@@ -361,7 +361,22 @@ describe("Tam golden completion stamp", () => {
     const card = screen.getByTestId("run-completion-card");
     expect(within(card).queryByTestId("tam-stamp")).toBeNull();
     expect(card).toHaveTextContent("Not finished: 2 pagination tests are still failing");
-    expect(within(card).getByRole("button", { name: "Re-run tests" })).toBeInTheDocument();
+    const rerunBtn = within(card).getByRole("button", { name: "Re-run tests" });
+    expect(rerunBtn).toBeInTheDocument();
+
+    // N-A: clicking "Re-run tests" calls `workflow_resume` with `force_retest: true` directly.
+    const callSpy = vi.spyOn(daemon, "call").mockResolvedValue({ status: "running" });
+    const sendSpy = vi.spyOn(daemon, "sendOrc").mockResolvedValue(undefined as never);
+    fireEvent.click(rerunBtn);
+    expect(callSpy).toHaveBeenCalledWith({
+      op: "workflow_resume",
+      workflow_id: "wf-unfinished",
+      force_retest: true,
+      wait: false,
+    });
+    expect(sendSpy).not.toHaveBeenCalled();
+    callSpy.mockRestore();
+    sendSpy.mockRestore();
   });
 
   it("blocks the stamp for each failing precondition and shows its reason and next-step button", () => {

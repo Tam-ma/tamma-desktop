@@ -33,6 +33,7 @@ export type DaemonOp =
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }
   | { op: "workflow_status"; workflow_id: string }
+  | { op: "workflow_resume"; workflow_id: string; force_retest?: boolean; wait?: boolean }
   | { op: "thread_send"; thread_id: string; text: string }
   | { op: "orc_steer_mirror"; project_id: string; sub_thread_id: string; text: string; source_message_id?: string }
   | { op: "provider_turn_list" }

@@ -47,6 +47,15 @@
         await onNextStep(step);
         return;
       }
+      if (step.action === "rerun_tests") {
+        await daemon.call({
+          op: "workflow_resume",
+          workflow_id: completion.workflowId,
+          force_retest: true,
+          wait: false,
+        });
+        return;
+      }
       if (step.action === "answer_decision") {
         const pending =
           daemon.pendingDecisions.find((d) => d.workflowId === completion.workflowId) ??

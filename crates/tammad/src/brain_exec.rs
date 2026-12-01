@@ -192,7 +192,9 @@ impl DaemonExecutor {
             }
             input.push_str(
                 r#"
-Return a JSON object with verdict equal to "approve", "request_changes", or "reject"."#,
+Return a JSON object with:
+- "verdict": "approve", "request_changes", or "reject"
+- "issues": array of every unaddressed issue or comment (empty array [] only when there are none), each with {"id": string, "severity": "blocking" | "major" | "minor", "description": string}."#,
             );
         }
         let mut workflow_id = format!("brain-{}", ctx.run_id);

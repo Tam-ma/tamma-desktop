@@ -479,3 +479,96 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     assert!(!json!(mock.request_bodies()).to_string().contains(MARKER));
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "CLOUD-REVIEW-ISSUES-MARKER";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    let verify = "const value = require('fs').readFileSync('change.txt','utf8');
+                  require('node:assert/strict').equal(value,'CLOUD-REVIEW-ISSUES-MARKER');";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER}},
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{
+                "verdict":"approve",
+                "issues":[{"id":"minor-1","severity":"minor","description":"Clarify error message."}]
+            }}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    let started = call(&mut c, "workflow.start", json!({
+        "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+        "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+    })).await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
+            if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+                accept(
+                    &mut c,
+                    task,
+                    &format!("accept-{}", task["task_id"].as_str().unwrap()),
+                )
+                .await;
+            }
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    let check = &run["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(check["summary"], "1 review comment still needs a response.");
+    assert_eq!(check["next_step"]["action"], "address_review");
+    assert_eq!(check["next_step"]["label"], "Address 1 review comment");
+
+    // Verify the cloud reviewer prompt actually asked for the `issues` schema.
+    let calls = fake_provider::calls(home.dir.path());
+    let review_call = calls
+        .iter()
+        .find(|t| {
+            t["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("## review"))
+        })
+        .expect("missing cloud review turn");
+    let review_prompt = review_call["prompt"].as_str().unwrap();
+    assert!(
+        review_prompt.contains("\"issues\"") && review_prompt.contains("\"severity\""),
+        "cloud reviewer prompt must request issues schema: {review_prompt}"
+    );
+    daemon.shutdown().await;
+}
