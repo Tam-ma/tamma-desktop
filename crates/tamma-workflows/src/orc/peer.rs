@@ -278,6 +278,23 @@ fn bounded_text(field: &str, text: &str) -> Result<String> {
     Ok(t.to_owned())
 }
 
+/// Validates a Saqr device handle (`[A-Za-z0-9_-]{1,128}`).
+///
+/// Saqr generates device IDs via unpadded base64url (`tamma_saqr::util::random_id`), which may
+/// start with `-` or `_`, and validates them with `tamma_saqr::util::is_handle` (`[A-Za-z0-9_-]`).
+fn validate_device_id(field: &str, v: &str) -> Result<()> {
+    if (1..=128).contains(&v.len())
+        && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        Ok(())
+    } else {
+        Err(WorkflowError::invalid(format!(
+            "`{field}` must be a device handle ([A-Za-z0-9_-]{{1,128}})"
+        )))
+    }
+}
+
 fn out_dedupe_key(message_id: &str) -> String {
     format!("out:{message_id}")
 }
@@ -831,7 +848,7 @@ impl Workflows {
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
         if let Some(dev) = &to_device_id {
-            stable_id("to_device_id", dev)?;
+            validate_device_id("to_device_id", dev)?;
         }
         let remote = to_device_id.is_some();
         if !remote && p.from_project_id == p.to_project_id {
@@ -1308,7 +1325,16 @@ impl Workflows {
         reject_secrets(&text, &metadata)?;
         let now = self.now();
         let local_computer = self.peer_transport().local_computer_name();
-        let remote = p.from_device_id.as_deref().is_some_and(|s| !s.is_empty());
+        let from_device_id = p
+            .from_device_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(dev) = &from_device_id {
+            validate_device_id("from_device_id", dev)?;
+        }
+        let remote = from_device_id.is_some();
 
         let has_folder = self.known_project_folder(&p.to_project_id)?.is_some();
         let (rec, state, duplicate) = self.tx(|tx| {
@@ -1327,7 +1353,7 @@ impl Workflows {
                 message_id: p.message_id.clone(),
                 from_project_id: p.from_project_id.clone(),
                 from_computer,
-                from_device_id: p.from_device_id.clone(),
+                from_device_id: from_device_id.clone(),
                 to_project_id: p.to_project_id.clone(),
                 to_computer: local_computer,
                 remote,
@@ -2013,5 +2039,31 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(nested_err.code, ErrorCode::InvalidParams);
+    }
+
+    #[test]
+    fn validate_device_id_matches_saqr_base64url_handles() {
+        for ok in [
+            "-AbC_12345678901234567",
+            "_XyZ-12345678901234567",
+            "dev-studio",
+            "a",
+            &"A".repeat(128),
+        ] {
+            assert!(validate_device_id("to_device_id", ok).is_ok(), "{ok}");
+        }
+        let too_long = "A".repeat(129);
+        for bad in [
+            "",
+            "has space",
+            "dot.not.allowed",
+            "colon:not:allowed",
+            "slash/bad",
+            "ctrl\nchar",
+            &too_long,
+        ] {
+            let err = validate_device_id("to_device_id", bad).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidParams, "{bad}");
+        }
     }
 }

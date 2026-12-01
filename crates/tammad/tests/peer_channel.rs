@@ -657,7 +657,8 @@ async fn remote_peer_stays_queued_offline_when_ws_peer_does_not_ack_or_forges_re
         }
     });
 
-    let peer_keys = DeviceKeys::generate();
+    // Deterministically exercise a leading-dash/underscore Saqr base64url device handle end-to-end.
+    let peer_keys = DeviceKeys::from_seeds("-silent_studio_0123456", &[0x11; 32], &[0x22; 32]);
     pair_desktop_peer(
         &mut client_a,
         &peer_keys,
