@@ -704,6 +704,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.feedbackLabel": "ما الذي ينبغي تغييره؟",
   "decision.feedbackPlaceholder": "صف التعديل المطلوب قبل الإرسال…",
   "decision.planLoading": "جارٍ تحميل التفاصيل…",
+  "decision.showMore": "عرض الكل",
   "decision.planSummary": "الملخّص",
   "decision.planTasks": "الخطوات المخطّطة",
   "decision.planFiles": "الملفات",

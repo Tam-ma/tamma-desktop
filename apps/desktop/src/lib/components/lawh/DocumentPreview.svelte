@@ -4,6 +4,7 @@
   directly without requiring an external Reading Room HTML page.
 -->
 <script lang="ts">
+  import CollapsibleSummary from "./CollapsibleSummary.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { LawhDecision } from "../../ipc/types";
   import { extractDocumentView } from "../../lawh/document-view";
@@ -13,7 +14,8 @@
     decision,
     maxHeight = "16rem",
     projectName = null,
-  }: { decision: LawhDecision; maxHeight?: string; projectName?: string | null } = $props();
+    hideVerdict = false,
+  }: { decision: LawhDecision; maxHeight?: string; hideVerdict?: boolean; projectName?: string | null } = $props();
 
   let loading = $state(false);
   let attemptedId = $state<string | null>(null);
@@ -48,7 +50,7 @@
     {#if view.summary}
       <div>
         <p class="text-2xs font-medium text-faint">{i18n.t("decision.planSummary")}</p>
-        <p class="mt-0.5 leading-relaxed whitespace-pre-wrap text-fg">{view.summary}</p>
+        <CollapsibleSummary text={view.summary} class="mt-0.5 leading-relaxed whitespace-pre-wrap text-fg" />
       </div>
     {/if}
     {#if view.bodyText}
@@ -85,7 +87,7 @@
         </ol>
       </div>
     {/if}
-    {#each view.sections as sec (sec.heading)}
+    {#each view.sections.filter(section => !hideVerdict || section.heading !== "Verdict") as sec (sec.heading)}
       <div>
         <p class="text-2xs font-medium text-faint">{sec.heading}</p>
         <ul class="mt-1 flex list-disc flex-col gap-1 ps-4 text-muted">

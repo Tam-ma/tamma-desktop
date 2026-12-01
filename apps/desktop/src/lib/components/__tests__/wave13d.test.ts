@@ -120,11 +120,44 @@ describe("Wave 13D Account Connection and Approval Card", () => {
     expect(after.events.map((e) => e.type)).toContain("approval_resolved");
   });
 
+  it("suppresses a one-poll approval and keeps a persistent card mounted across snapshots", async () => {
+    vi.useFakeTimers();
+    const turn = { turn_id: "live", project_id: "project", workflow_id: "orc-project", status: "running" };
+    let ids = ["brief", "persistent"];
+    const request = vi.spyOn(daemon, "request").mockImplementation(async (_method, args) => {
+      const { op } = args as { op: { op: string } };
+      if (op.op === "provider_turn_list") return { turns: [turn] };
+      return { turn_id: turn.turn_id, pending_approvals: ids.map(request_id => ({ request: { request_id, tool_name: "Write" } })) };
+    });
+    render(Approvals, { props: { projectId: "project" } });
+    const stop = daemon.watchApprovals();
+    try {
+      await vi.advanceTimersByTimeAsync(5);
+      expect(request).toHaveBeenCalledWith("daemon_call", { op: { op: "provider_turn_events", turn_id: "live", limit: 256 } });
+      expect(screen.queryAllByTestId("approval-card")).toHaveLength(0);
+      ids = ["persistent"];
+      await vi.advanceTimersByTimeAsync(294);
+      expect(screen.queryAllByTestId("approval-card")).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(41);
+      const card = screen.getByTestId("approval-card");
+      expect(card).toHaveAttribute("data-approval-request", "persistent");
+      await vi.advanceTimersByTimeAsync(40);
+      expect(screen.getByTestId("approval-card")).toBe(card);
+    } finally {
+      stop();
+      vi.useRealTimers();
+    }
+  });
+
   it("discovers an outstanding dock request and sends its exact identifiers", async () => {
-    const request = vi.spyOn(daemon, "request")
-      .mockResolvedValueOnce({ turns: [{ turn_id: "live-1", project_id: "project", sub_thread_id: "child", status: "running", pending_approvals: 1 }] })
-      .mockResolvedValueOnce({ turn_id: "live-1", pending_approvals: [{ request: { request_id: "req", tool_name: "Write" }, expires_at_ms: Date.now() + 120_000 }] })
-      .mockResolvedValueOnce({ decision: "deny" });
+    const live = { turns: [{ turn_id: "live-1", project_id: "project", sub_thread_id: "child", status: "running", pending_approvals: 1 }] };
+    const page = { turn_id: "live-1", pending_approvals: [{ request: { request_id: "req", tool_name: "Write" }, expires_at_ms: Date.now() + 120_000 }] };
+    const request = vi.spyOn(daemon, "request").mockImplementation(async (_command, args) => {
+      const { op } = args as { op: { op: string } };
+      if (op.op === "provider_turn_list") return live;
+      if (op.op === "provider_turn_events") return page;
+      return { decision: "deny" };
+    });
     const stop = daemon.watchApprovals();
     try {
       render(Approvals, { props: { projectId: "project", subThreadId: "child" } });
