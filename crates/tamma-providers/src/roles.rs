@@ -193,8 +193,11 @@ fn entry_for(entry: &ChainEntry, from: Option<&str>, to: &str) -> ChainEntry {
 /// Copied entries keep their rules, with the source role's name replaced by the new role's.
 /// Nothing is invented: a role with no source stays unranked and work that needs it asks.
 /// Running it again adds nothing, since every role it fills is then ranked.
-pub fn inherited_rankings(cfg: &ChainConfig) -> RolesSetup {
-    let mut cfg = cfg.clone();
+pub fn inherited_rankings(saved: &ChainConfig) -> RolesSetup {
+    // Sources and "already ranked" are read from what the person saved, never from the
+    // rankings this pass adds: a step set up a moment ago is not a sibling to copy from.
+    let cfg = saved;
+    let mut taken: std::collections::BTreeSet<String> = cfg.chains.keys().cloned().collect();
     let mut projects: Vec<Option<String>> = vec![None];
     let mut named: Vec<String> = cfg
         .chains
@@ -245,13 +248,11 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> RolesSetup {
                 let sibling = |cfg: &ChainConfig, w: &WorkRole| {
                     w.routing_roles.iter().find_map(|r| saved_here(cfg, r))
                 };
-                let source = sibling(&cfg, work)
-                    .or_else(|| roleless.clone())
-                    .or_else(|| {
-                        closest_work_role(work.id)
-                            .and_then(work_role)
-                            .and_then(|w| sibling(&cfg, w))
-                    });
+                let source = sibling(cfg, work).or_else(|| roleless.clone()).or_else(|| {
+                    closest_work_role(work.id)
+                        .and_then(work_role)
+                        .and_then(|w| sibling(cfg, w))
+                });
                 let Some(source) = source else {
                     continue;
                 };
@@ -260,7 +261,7 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> RolesSetup {
                     Some(p) => format!("{base}@{p}"),
                     None => base,
                 };
-                while cfg.chains.contains_key(&id) {
+                while taken.contains(&id) {
                     id.push_str("-set-up");
                 }
                 let from = source.scope.role.as_deref();
@@ -278,7 +279,7 @@ pub fn inherited_rankings(cfg: &ChainConfig) -> RolesSetup {
                         .collect(),
                     policy: source.policy.clone(),
                 };
-                cfg.chains.insert(id, chain.clone());
+                taken.insert(id);
                 setup.added.push(chain);
             }
         }
@@ -673,6 +674,44 @@ mod tests {
             .find(|c| c.id == "desktop-implementer")
             .unwrap();
         assert_eq!(developer.entries[0].deny_roles, ["implementer"]);
+    }
+
+    /// A step set up in this pass is never a source for its siblings. With only a chain
+    /// without a role, whose entries carry per-step rules (cheap never implements, strong only
+    /// implements), every developer step takes that chain's rules as they are: rewriting the
+    /// new implementer ranking's rules for debugger, repairer and devops would invert them.
+    #[test]
+    fn steps_set_up_in_one_pass_never_copy_each_other() {
+        let mut roleless = saved("default", None, None, "cheap");
+        roleless.entries[0].deny_roles = vec!["implementer".into()];
+        let mut strong = roleless.entries[0].clone();
+        strong.instance_id = "strong".into();
+        strong.deny_roles = vec![];
+        strong.allow_roles = vec!["implementer".into()];
+        roleless.entries.push(strong);
+        let added = inherited_rankings(&config(vec![roleless])).added;
+        for step in ["implementer", "debugger", "repairer", "devops"] {
+            let chain = added
+                .iter()
+                .find(|c| c.id == chain_id(step))
+                .unwrap_or_else(|| panic!("{step} not set up: {added:?}"));
+            assert_eq!(chain.entries[0].deny_roles, ["implementer"], "{step}");
+            assert_eq!(chain.entries[1].allow_roles, ["implementer"], "{step}");
+        }
+        // A project's own developer order sets up its other developer steps for that project,
+        // even when the global pass just set those steps up from another source.
+        let cfg = config(vec![
+            saved("default", None, None, "cli"),
+            saved(
+                "desktop-implementer@shop",
+                Some("shop"),
+                Some("implementer"),
+                "shop-acct",
+            ),
+        ]);
+        let added = inherited_rankings(&cfg).added;
+        assert_eq!(account_for(&added, "desktop-repairer"), "cli");
+        assert_eq!(account_for(&added, "desktop-repairer@shop"), "shop-acct");
     }
 
     /// A project's own steps are set up for that project from its own choices.

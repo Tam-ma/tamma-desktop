@@ -173,7 +173,10 @@ export function changedRoles(
     const list = draft[row.id] ?? [];
     const sameList = list.length === row.entries.length && list.every((e, i) => entryKey(e) === entryKey(row.entries[i]!));
     const rulesChanged = !sameRules(row.rules, rules[row.id]);
-    const pending = !row.saved || row.olderOrders.length > 0;
+    // A role the upgrade set up (or any role while it notes a project's unused order) is
+    // pending until the person saves: saving keeps them and retires the note.
+    const noted = view.setupNotice.includes(row.id) || view.unusedProjectOrders.length > 0;
+    const pending = !row.saved || row.olderOrders.length > 0 || (noted && list.length > 0);
     if (!pending && sameList && !rulesChanged) return [];
     // A role with no ranking yet and nothing in its list has nothing to save. (A saved role
     // emptied out is sent so the save can refuse it.)

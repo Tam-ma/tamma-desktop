@@ -76,8 +76,11 @@ export class RolesPrompt {
     } catch {
       // Unreadable storage: show it this time.
     }
-    const message = view.setupNotice.length ? "roles.setupNotice" : "roles.unusedProjectsNotice";
-    this.ui.notice = { level: "info", message: i18n.t(message) };
+    const parts = [
+      ...(view.setupNotice.length ? [i18n.t("roles.setupNotice")] : []),
+      ...(view.unusedProjectOrders.length ? [i18n.t("roles.unusedProjectsNotice")] : []),
+    ];
+    this.ui.notice = { level: "info", message: parts.join(" ") };
   }
 
   /**

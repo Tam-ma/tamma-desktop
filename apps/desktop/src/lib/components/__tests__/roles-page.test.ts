@@ -69,23 +69,40 @@ describe("Settings → Roles", () => {
 
   it("notes the roles an upgrade set up from the person's choices, until they save", async () => {
     const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
-    serve({ ...rolesView(ranked), setup_notice: ["developer", "ux_designer"] });
+    const ops = serve({ ...rolesView(ranked), setup_notice: ["developer", "ux_designer"] });
     render(RolesPanel);
     const note = await screen.findByTestId("roles-setup-notice");
     expect(note).toHaveTextContent("Set up from your existing choices");
     expect(note).toHaveTextContent("UX designer");
     expect(screen.queryByTestId("roles-needs-ranking")).toBeNull();
     expect(screen.queryByTestId("roles-unused-project-orders")).toBeNull();
+    // Every role is saved, yet Save keeps the set-up roles (which retires the note).
+    const save = screen.getByTestId("roles-save");
+    expect(save).toBeEnabled();
+    await fireEvent.click(save);
+    await vi.waitFor(() => expect(ops.some((o) => o.op === "roles_set")).toBe(true));
+    const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
+    expect(set.roles).toEqual([
+      { role: "developer", entries: [claude] },
+      { role: "ux_designer", entries: [claude] },
+    ]);
   });
 
   it("notes the projects whose own order the upgrade left unused, until they save", async () => {
     const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
-    serve({ ...rolesView(ranked), setup_unused_projects: ["shop", "blog"] });
+    const ops = serve({ ...rolesView(ranked), setup_unused_projects: ["shop", "blog"] });
     render(RolesPanel);
     const note = await screen.findByTestId("roles-unused-project-orders");
     expect(note).toHaveTextContent("shop · blog");
     expect(note).toHaveTextContent("no longer used");
     expect(screen.queryByTestId("roles-setup-notice")).toBeNull();
+    // Saving the roles as they are confirms them for every project and hides the note.
+    const save = screen.getByTestId("roles-save");
+    expect(save).toBeEnabled();
+    await fireEvent.click(save);
+    await vi.waitFor(() => expect(ops.some((o) => o.op === "roles_set")).toBe(true));
+    const set = ops.find((o) => o.op === "roles_set") as Extract<DaemonOp, { op: "roles_set" }>;
+    expect(set.roles.map((r) => r.role)).toEqual([...WORK_ROLE_IDS]);
   });
 
   it("reorders with the keyboard, announces the move and saves the new order", async () => {
