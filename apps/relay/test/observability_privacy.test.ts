@@ -99,6 +99,14 @@ describe("AC12 deployment and privacy statement", () => {
     expect(active).not.toMatch(/account_id|zone_id|routes\s*=|\btoken\b|[0-9a-f]{32}/i);
   });
 
+  it("wrangler.toml keeps Cloudflare per-request invocation logs off (they would record client IPs)", () => {
+    const toml = readFileSync(join(ROOT, "wrangler.toml"), "utf8");
+    const active = toml.split("\n").filter((l) => !l.trim().startsWith("#")).join("\n");
+    expect(active).toMatch(/\[observability\.logs\]\s*\n\s*invocation_logs\s*=\s*false/);
+    expect(active).not.toMatch(/invocation_logs\s*=\s*true/);
+    expect(active).not.toMatch(/logpush|tail_consumers/);
+  });
+
   it("no personal machine paths or secret-looking tokens in the relay app", () => {
     const files = [
       "wrangler.toml",

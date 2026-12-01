@@ -37,7 +37,8 @@ new_sqlite_classes = ["HostRelayDO"]
 enabled = true
 
 # Per-request invocation logs would record client IP addresses. The relay's
-# own counter logs stay on; the privacy statement promises IPs are not logged.
+# own counter-only logs stay on. The Tamma privacy policy says the relay does
+# not log IP addresses, so keep this off.
 [observability.logs]
 invocation_logs = false
 
