@@ -247,6 +247,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     accept(&mut c, &merge, "accept-merge").await;
     let result = settled(&mut c, &id).await;
     assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(result["completion_check"]["verdict"], "not_finished");
     assert_eq!(
         git(&repo, &["rev-parse", "main"]),
         result["outputs"]["implement"]["head"]

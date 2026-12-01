@@ -144,6 +144,16 @@ impl GitHub {
             .collect()
     }
 
+    pub(super) fn set_pr_merge_sha(&mut self, repo: &str, number: u64, sha: &str) {
+        if let Some(r) = self.repos.get_mut(repo) {
+            if let Some(p) = r.prs.get_mut(&number) {
+                p.merge_sha = Some(sha.to_owned());
+                let base = p.base_ref.clone();
+                r.branches.insert(base, sha.to_owned());
+            }
+        }
+    }
+
     pub(super) fn merge_external(&mut self, repo: &str, number: u64, now: &str) {
         if let Some(p) = self
             .repos

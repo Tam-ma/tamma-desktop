@@ -173,6 +173,9 @@ impl DaemonExecutor {
             delivery.change = None;
             delivery.approved = false;
             delivery.verified = false;
+            if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
+                let _ = w.record_cloud_review(wf, false, 0);
+            }
         }
         if role == Role::Repairer {
             input.push_str("\nLocal verification output:\n");
@@ -290,8 +293,34 @@ Return a JSON object with verdict equal to "approve", "request_changes", or "rej
                             }
                         }
                     }
-                    let verdict = (role == Role::Reviewer).then(|| reviewer_verdict(&output));
+                    let review_details =
+                        (role == Role::Reviewer).then(|| reviewer_verdict_details(&output));
+                    let verdict = review_details.map(|d| d.map(|(approved, _)| approved));
+                    let open_comments = review_details.flatten().map_or(0, |(_, count)| count);
                     delivery.approved = verdict == Some(Some(true));
+                    if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
+                    {
+                        if role == Role::Reviewer {
+                            let _ = w.record_cloud_review(wf, delivery.approved, open_comments);
+                        } else if role == Role::Planner && d.stage_id != "clarify" {
+                            let tasks = serde_json::from_slice::<Value>(&output)
+                                .ok()
+                                .and_then(|v| v["tasks"].as_array().cloned())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|t| {
+                                            t.as_str()
+                                                .or_else(|| t["title"].as_str())
+                                                .or_else(|| t["summary"].as_str())
+                                                .map(str::to_owned)
+                                        })
+                                        .collect::<Vec<_>>()
+                                })
+                                .filter(|v| !v.is_empty())
+                                .unwrap_or_else(|| vec![format!("Complete {}", d.stage_id)]);
+                            let _ = w.record_cloud_plan(wf, tasks);
+                        }
+                    }
                     CallOutcome {
                         review_approved: verdict.map(|v| v.unwrap_or(false)),
                         status: match verdict {
@@ -757,20 +786,25 @@ fn check_command(root: &Path, check: &str) -> Option<(&'static str, Vec<String>)
     Some((family, argv.iter().map(|s| (*s).to_owned()).collect()))
 }
 
-fn reviewer_verdict(bytes: &[u8]) -> Option<bool> {
+fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, usize)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = tamma_workflows::ports::extract_json_object(text)?;
-    if doc["issues"]
-        .as_array()
-        .is_some_and(|issues| issues.iter().any(|i| i["severity"] == "blocking"))
-    {
-        return Some(false);
+    let issues = doc["issues"].as_array();
+    let open_comments = issues.map_or(0, Vec::len);
+    if issues.is_some_and(|list| list.iter().any(|i| i["severity"] == "blocking")) {
+        return Some((false, open_comments));
     }
-    match doc["verdict"].as_str()? {
-        "approve" => Some(true),
-        "request_changes" | "reject" => Some(false),
-        _ => None,
-    }
+    let approved = match doc["verdict"].as_str()? {
+        "approve" => true,
+        "request_changes" | "reject" => false,
+        _ => return None,
+    };
+    Some((approved, open_comments))
+}
+
+#[cfg(test)]
+fn reviewer_verdict(bytes: &[u8]) -> Option<bool> {
+    reviewer_verdict_details(bytes).map(|(approved, _)| approved)
 }
 
 fn run_bounded(
@@ -973,6 +1007,12 @@ mod tests {
         );
         assert_eq!(reviewer_verdict(b"probably approved"), None);
         assert_eq!(reviewer_verdict(br#"{"summary":"approve"}"#), None);
+        assert_eq!(
+            reviewer_verdict_details(
+                br#"{"verdict":"approve","issues":[{"severity":"minor","description":"nit"}]}"#
+            ),
+            Some((true, 1))
+        );
     }
 
     #[test]

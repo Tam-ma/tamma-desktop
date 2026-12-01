@@ -815,7 +815,28 @@ async fn open_brain(
     match tokio::task::spawn_blocking(move || tamma_brain_client::BrainService::open(cfg, exec))
         .await
     {
-        Ok(Ok(svc)) => Some(Arc::new(svc)),
+        Ok(Ok(svc)) => {
+            let workflows = state
+                .workflows
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default();
+            Some(Arc::new(svc.with_standalone_observer(Arc::new(
+                move |id, status| {
+                    // Only record a failure verdict for standalone Brain runs that did not
+                    // complete. Completed standalone runs have no project workflow or landed
+                    // git artifact and must remain completed with no completion verdict.
+                    if status == "completed" {
+                        return;
+                    }
+                    if let Some(workflows) = workflows.upgrade() {
+                        if let Err(e) = workflows.standalone_completion(id, status) {
+                            tracing::warn!(error = %e, "could not record local completion check");
+                        }
+                    }
+                },
+            ))))
+        }
         Ok(Err(e)) => {
             tracing::warn!(code = %e.stable_code(), "tamma ai brain client disabled");
             None

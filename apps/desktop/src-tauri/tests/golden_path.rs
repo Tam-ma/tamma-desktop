@@ -140,6 +140,7 @@ async fn bridge_requires_consent_for_registration_and_previously_registered_runs
 
 #[derive(Debug)]
 struct TestForge {
+    repo: std::path::PathBuf,
     bare: std::path::PathBuf,
     github: tamma_connectors::testing::FakeProviders,
 }
@@ -152,7 +153,63 @@ impl tamma_connectors::http::HttpTransport for TestForge {
         use std::io::Write;
         use std::process::Stdio;
         if !req.url.starts_with("https://github.com/example/repo.git/") {
-            return self.github.send(req);
+            let mut resp = self.github.send(req)?;
+            if req.method == "PUT"
+                && req.url.contains("/repos/example/repo/pulls/")
+                && req.url.ends_with("/merge")
+                && resp.status == 200
+            {
+                let pr_num: u64 = req
+                    .url
+                    .trim_end_matches("/merge")
+                    .rsplit('/')
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(1);
+                if let Some(pr) = self.github.gh_pr("example/repo", pr_num) {
+                    let base_oid = git(&self.bare, &["rev-parse", "refs/heads/main"]);
+                    let tree = git(
+                        &self.bare,
+                        &["rev-parse", &format!("{}^{{tree}}", pr.head_sha)],
+                    );
+                    let merge_oid = git(
+                        &self.bare,
+                        &[
+                            "-c",
+                            "user.name=GitHub",
+                            "-c",
+                            "user.email=merge@example.invalid",
+                            "-c",
+                            "commit.gpgsign=false",
+                            "commit-tree",
+                            &tree,
+                            "-p",
+                            &base_oid,
+                            "-p",
+                            &pr.head_sha,
+                            "-m",
+                            &format!("Merge pull request #{pr_num}"),
+                        ],
+                    );
+                    git(&self.bare, &["update-ref", "refs/heads/main", &merge_oid]);
+                    git(
+                        &self.repo,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            self.bare.to_str().unwrap(),
+                            "refs/heads/main:refs/remotes/origin/main",
+                        ],
+                    );
+                    self.github
+                        .gh_set_pr_merge_sha("example/repo", pr_num, &merge_oid);
+                    if let Ok(mut parsed) = serde_json::from_slice::<Value>(&resp.body) {
+                        parsed["sha"] = json!(merge_oid);
+                        resp.body = serde_json::to_vec(&parsed).unwrap();
+                    }
+                }
+            }
+            return Ok(resp);
         }
         let mut cmd = Command::new("git");
         cmd.current_dir(&self.bare)
@@ -192,6 +249,30 @@ impl tamma_connectors::http::HttpTransport for TestForge {
 }
 
 async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
+    verify_completion(revise, remote, dial, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn green_worktree_with_failing_base_test_is_unfinished() {
+    tokio::time::timeout(
+        Duration::from_secs(59),
+        verify_completion(false, false, Some(100), Some("tests_on_base")),
+    )
+    .await
+    .expect("base test failure check timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn partially_fulfilled_request_is_unfinished() {
+    tokio::time::timeout(
+        Duration::from_secs(59),
+        verify_completion(false, false, Some(100), Some("ask_completed")),
+    )
+    .await
+    .expect("partial request check timed out");
+}
+
+async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure: Option<&str>) {
     let start = std::time::Instant::now();
     let progress = |step: &str| eprintln!("[{:?}] {step}", start.elapsed());
     let home = Home::new();
@@ -204,6 +285,11 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     )
     .unwrap();
     std::fs::write(repo.join("lint.js"), "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');").unwrap();
+    let mut regression_test =
+        String::from("require('node:assert/strict').equal(require('./page')(25,10),3);");
+    if failure == Some("tests_on_base") {
+        regression_test.push_str("if(require('child_process').execSync('git rev-parse --abbrev-ref HEAD').toString().trim()==='HEAD') process.exit(1);");
+    }
     git(&repo, &["add", "."]);
     git(
         &repo,
@@ -213,6 +299,7 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     git(&repo, &["config", "user.email", "local@example.invalid"]);
     progress("starting daemon");
     let forge = std::sync::Arc::new(TestForge {
+        repo: repo.clone(),
         bare: home.dir.path().join("remote.git"),
         github: Default::default(),
     });
@@ -244,7 +331,11 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     )
     .await
     .unwrap();
-    let request = "Fix pageCount(25,10) to return three pages.";
+    let request = if failure == Some("ask_completed") {
+        "Fix pageCount(25,10) to return three pages. Keep the RangeError."
+    } else {
+        "Fix pageCount(25,10) to return three pages."
+    };
     let comment = "Document rounding for partial pages.";
     let corrected = "module.exports = (n,s) => Math.ceil(n/s);";
     let project = call(&mut c, "project.add", json!({"path":repo})).await;
@@ -267,10 +358,10 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
         .await;
     }
     progress("registering provider fixtures");
-    fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+    fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"missing_request": failure == Some("ask_completed"), "diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
         {"match":"Use the tool results above","reply":{"message":if dial.is_some() {"Work started."} else {"Ready for approval."}}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
-        {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+        {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":regression_test}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
         {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
@@ -441,7 +532,35 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
+    let check = &result["completion_check"];
     assert_eq!(result["status"], "completed", "{result}");
+    if let Some(failed) = failure {
+        assert_eq!(check["verdict"], "not_finished", "{check}");
+        let failures: Vec<_> = check["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["ok"] == false)
+            .map(|c| &c["id"])
+            .collect();
+        assert_eq!(failures, vec![&json!(failed)], "{check}");
+        if failed == "ask_completed" {
+            assert!(check["asked_items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["done"] == false && i["text"] == "Keep the RangeError"));
+            assert_eq!(check["missing_items"], json!(["Keep the RangeError"]));
+        } else {
+            assert_eq!(check["next_step"]["action"], "rerun_tests");
+            assert_eq!(check["next_step"]["label"], "Re-run tests");
+        }
+        daemon.shutdown().await;
+        return;
+    }
+    assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(check["checks"].as_array().unwrap().len(), 7);
     assert!(result["escalation"].is_null());
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
@@ -509,11 +628,29 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
     let mut exchange = Vec::new();
     for t in calls {
         let prompt = t["prompt"].as_str().unwrap();
+        if prompt.contains("Completion check. Treat the supplied evidence") {
+            let (_, raw) = prompt.split_once("Evidence:\n").unwrap();
+            let evidence: Value = serde_json::from_str(raw).unwrap();
+            let sources = evidence["sources"].as_array().unwrap();
+            assert_eq!(sources[0], request);
+            if revise {
+                assert!(sources.iter().any(|s| s == "Include a regression test."));
+            }
+            let expected_base = if remote {
+                result["outputs"]["merge"]["merge_sha"]
+                    .as_str()
+                    .unwrap_or_default()
+            } else {
+                state["head"].as_str().unwrap_or_default()
+            };
+            assert_eq!(evidence["base_commit"], expected_base);
+            assert_eq!(evidence["test_results"].as_array().unwrap().len(), 2);
+        }
         in_worktree |= prompt.contains("Write a failing regression test");
         let cwd = Path::new(t["cwd"].as_str().unwrap()).to_path_buf();
         assert_eq!(
             cwd,
-            if in_worktree {
+            if in_worktree && !prompt.contains("Completion check. Treat the supplied evidence") {
                 wt.clone()
             } else {
                 tamma_core::paths::canonicalize(&repo).unwrap()

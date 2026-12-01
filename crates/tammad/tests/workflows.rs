@@ -1056,12 +1056,17 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         json!({
             "definition_id": "adl.issue-to-pr",
             "project_id": "role-models",
+            "brief": "Fix the failing regression test.",
             "repo_path": repo,
             "dry_run": false,
         }),
     )
     .await;
     assert_eq!(result["status"], "completed", "{result}");
+    assert_eq!(
+        result["completion_check"]["verdict"], "all_done",
+        "{result}"
+    );
 
     let calls = fake_provider::calls(home.dir.path());
     assert!(
@@ -1080,6 +1085,10 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
     };
 
     assert_eq!(models_for("You are Tamma."), vec!["model-chat"]);
+    assert_eq!(
+        models_for("Completion check. Treat the supplied evidence"),
+        vec!["model-chat"]
+    );
     assert_eq!(models_for("Produce a `findings`"), vec!["model-research"]);
     assert_eq!(
         models_for("Produce a `ambiguity-assessment`"),
@@ -1169,7 +1178,8 @@ async fn chat_context_reflects_live_run_status_after_completion() {
         json!({"text": "Start run 2 for negative total", "project_id": "shop"}),
     )
     .await;
-    let after = &fx.chat.calls()[1].prompt;
+    let calls = fx.chat.calls();
+    let after = &calls.last().unwrap().prompt;
     assert!(
         after.contains("0 active runs"),
         "expected 0 active runs after completion: {after}"

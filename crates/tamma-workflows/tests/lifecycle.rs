@@ -93,6 +93,7 @@ fn repair_review_revise_and_human_accept() {
         "TASK.GATE.RESOLVED",
         "LAWH.DECISION.LOCKED",
         "DOCUMENT.ACCEPT.RECORDED",
+        "WORKFLOW.COMPLETION.CHECKED",
         "WORKFLOW.RUN.COMPLETED",
     ] {
         assert!(types.iter().any(|t| t == ty), "missing {ty}");

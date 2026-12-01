@@ -188,7 +188,10 @@ pub struct RunListParams {
 
 type ActiveRuns = Arc<Mutex<HashMap<String, CancellationToken>>>;
 
+type LocalRunObserver = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
 pub struct BrainService {
+    standalone_finished: Option<LocalRunObserver>,
     cfg: BrainConfig,
     store: Arc<BrainStore>,
     device: DeviceSlot,
@@ -242,6 +245,7 @@ impl BrainService {
         let session = SessionStore::new(&cfg.dir);
         let http = build_http(&cfg.http)?;
         Ok(BrainService {
+            standalone_finished: None,
             cfg,
             store,
             device,
@@ -254,6 +258,13 @@ impl BrainService {
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             login: Arc::new(Mutex::new(None)),
         })
+    }
+
+    /// Registers a callback invoked when a standalone `brain.run.start` finishes so the daemon
+    /// can record a local completion check for it.
+    pub fn with_standalone_observer(mut self, observer: LocalRunObserver) -> Self {
+        self.standalone_finished = Some(observer);
+        self
     }
 
     /// Replaces the step executor (daemon wiring).
@@ -710,7 +721,8 @@ impl BrainService {
     /// `brain.run.start`. Free mode fails here with `ENTITLEMENT.TAMMA_AI_REQUIRED` before any
     /// request is built (zero network I/O).
     pub async fn run_start(&self, p: RunStartParams) -> BrainResult<Value> {
-        self.run_with_executor(p, self.executor()).await
+        self.run_with_executor(p, self.executor(), self.standalone_finished.clone())
+            .await
     }
 
     pub async fn run_from_chat(
@@ -718,13 +730,14 @@ impl BrainService {
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
     ) -> BrainResult<Value> {
-        self.run_with_executor(p, exec).await
+        self.run_with_executor(p, exec, None).await
     }
 
     async fn run_with_executor(
         &self,
         p: RunStartParams,
         exec: Arc<dyn ExactCallExecutor>,
+        observer: Option<LocalRunObserver>,
     ) -> BrainResult<Value> {
         self.require_enabled()?;
         if !self.signed_in() {
@@ -769,6 +782,9 @@ impl BrainService {
             let outcome = driver
                 .drive(id.clone(), started.run_token, started.directive, 0)
                 .await;
+            if let Some(observer) = observer {
+                observer(&id, outcome.status());
+            }
             if let Ok(mut a) = active.lock() {
                 a.remove(&id);
             }

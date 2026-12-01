@@ -1,0 +1,1024 @@
+//! End-to-end integration tests for Tamma's completion decision (`WORKFLOW.COMPLETION.CHECKED`),
+//! shared `DecisionModule` (`DecisionKind::Completion`) governance, per-project Tamma ownership,
+//! abstract-only Jev inputs, and standalone Tamma AI runs.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use common::{git, Harness};
+use serde_json::{json, Value};
+use tamma_decide::{Answer, DecisionEngine, DecisionPoint, DecisionState, Evaluation};
+use tamma_workflows::decision::DECISION_MADE_EVENT;
+use tamma_workflows::documents::DocumentTypeKey as K;
+use tamma_workflows::ports::{
+    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError, Scripted,
+};
+use tamma_workflows::{WorkflowEvent, Workflows};
+
+const SECRET_CANARY: &str = "CANARY_COMPLETION_SECRET_ASK_991";
+
+/// Minimal local-merge forge that performs a real `git merge --ff-only` into the base branch,
+/// matching `workflow_forge.rs` in local-only mode.
+#[derive(Debug)]
+struct LocalMergeForge;
+
+impl Forge for LocalMergeForge {
+    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
+        if matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.create"
+        ) {
+            return Ok(Some(json!({
+                "mode": "local",
+                "skipped": req.action_key,
+                "reason": "skipped — no remote",
+            })));
+        }
+        Ok(None)
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        assert_eq!(req.action_key, "effect:forge.pr.merge");
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        let base = req
+            .base_branch
+            .as_deref()
+            .unwrap_or("refs/heads/main")
+            .trim_start_matches("refs/heads/");
+        git(repo, &["merge", "--ff-only", head]);
+        Ok(json!({
+            "mode": "local",
+            "merged": true,
+            "base": base,
+            "head": head,
+        }))
+    }
+}
+
+/// Capturing Jev test engine that verifies it ONLY sees abstract `DecisionState::Module`
+/// metadata (never concrete briefs, diffs, or secrets) and returns a scripted answer.
+#[derive(Debug)]
+struct CapturingJev {
+    escalate: bool,
+    choice: String,
+    seen: Mutex<Vec<String>>,
+}
+
+impl CapturingJev {
+    fn new(escalate: bool, choice: &str) -> Arc<Self> {
+        Arc::new(Self {
+            escalate,
+            choice: choice.to_owned(),
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn seen(&self) -> Vec<String> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl DecisionEngine for CapturingJev {
+    fn decision_module_act_enabled(&self) -> bool {
+        true
+    }
+
+    fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+        let serialized = serde_json::to_string(state).unwrap();
+        self.seen.lock().unwrap().push(serialized);
+        let mut answers = BTreeMap::new();
+        answers.insert(
+            "escalate".into(),
+            Answer::Choice {
+                choice: if self.escalate {
+                    "escalate".into()
+                } else {
+                    "proceed".into()
+                },
+                confidence: 0.95,
+                probabilities: BTreeMap::from([(
+                    if self.escalate {
+                        "escalate".into()
+                    } else {
+                        "proceed".into()
+                    },
+                    0.95,
+                )]),
+            },
+        );
+        answers.insert(
+            "choice".into(),
+            Answer::Choice {
+                choice: self.choice.clone(),
+                confidence: 0.95,
+                probabilities: BTreeMap::from([(self.choice.clone(), 0.95)]),
+            },
+        );
+        Evaluation {
+            point_id: point.id.clone(),
+            inputs_hash: "fake".into(),
+            answers,
+            option_order: BTreeMap::new(),
+            chosen_action: if self.escalate {
+                "escalate".into()
+            } else {
+                self.choice.clone()
+            },
+            engine: "jev".into(),
+            fallback_reason: None,
+            model: Some("jev-test".into()),
+            latency_ms: 5,
+            input_tokens: 20,
+            output_tokens: None,
+            cost_usd: 0.0,
+        }
+    }
+}
+
+/// Completion-aware test chat model that parses the supplied `Evidence:\n{...}` JSON and
+/// returns one group per source in order, with configurable landing_goal, missing item, or
+/// unfinished plan task.
+#[derive(Debug)]
+struct CompletionChat {
+    landing_goal: String,
+    missing_item: Option<String>,
+    fail_task_index: Option<usize>,
+}
+
+impl CompletionChat {
+    fn all_done() -> Arc<Self> {
+        Arc::new(Self {
+            landing_goal: "local_merge".into(),
+            missing_item: None,
+            fail_task_index: None,
+        })
+    }
+}
+
+impl ChatModel for CompletionChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let (_, raw) = req
+            .prompt
+            .split_once("Evidence:\n")
+            .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        let sources = ev["sources"].as_array().unwrap();
+        let mut groups: Vec<Vec<Value>> = sources
+            .iter()
+            .enumerate()
+            .map(|(idx, s)| {
+                let text = s.as_str().unwrap_or("User requirement");
+                let mut items = vec![json!({"text": text, "done": true})];
+                if idx == 0 {
+                    if let Some(missing) = &self.missing_item {
+                        items.push(json!({"text": missing, "done": false}));
+                    }
+                }
+                items
+            })
+            .collect();
+        if groups.is_empty() {
+            groups.push(vec![json!({"text": "Request", "done": true})]);
+        }
+        let task_count = ev["plan_tasks"].as_array().map_or(0, Vec::len);
+        let tasks: Vec<bool> = (0..task_count)
+            .map(|i| self.fail_task_index != Some(i))
+            .collect();
+        Ok(ChatReply {
+            text: json!({
+                "landing_goal": self.landing_goal,
+                "sources": groups,
+                "tasks": tasks,
+            })
+            .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 32,
+        })
+    }
+}
+
+fn open_with_local_forge(
+    h: &Harness,
+    decisions: Option<Arc<dyn DecisionEngine>>,
+    chat: Option<Arc<dyn ChatModel>>,
+) -> Workflows {
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    if let Some(d) = decisions {
+        cfg.ports.decisions = d;
+    }
+    if let Some(c) = chat {
+        cfg.ports.chat = c;
+    }
+    let events = h.events.clone();
+    Workflows::open(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap()
+}
+
+fn start_local_adl(wf: &Workflows, repo: &Path, project_id: &str, brief: &str) -> Value {
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({
+            "test_command": ["cargo", "test"],
+            "confirmed_commands": [["cargo", "test"]],
+        }))
+    }));
+    wf.workflow_start(
+        json!({
+            "definition_id": "adl.issue-to-pr",
+            "issue_id": "ISSUE-COMP-1",
+            "project_id": project_id,
+            "repo_path": repo.to_string_lossy(),
+            "brief": brief,
+            "test_command": ["cargo", "test"],
+        }),
+        "local:test",
+    )
+    .unwrap()
+}
+
+#[test]
+fn all_preconditions_and_tamma_check_passing_produces_all_done_and_abstract_audit() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Red fails, Green passes, post-merge base test passes.
+    h.runner.outcomes(&[false, true, true]);
+
+    let status = start_local_adl(
+        &wf,
+        &repo,
+        "shop",
+        &format!("Fix pagination and add regression test ({SECRET_CANARY})."),
+    );
+
+    assert_eq!(status["status"], "completed", "{status}");
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(check["missing_items"], json!([]));
+    assert!(check.get("next_step").is_none());
+    assert!(check["decided_by"]
+        .as_str()
+        .is_some_and(|p| p.starts_with("orc:shop:")));
+    assert!(check["summary"]
+        .as_str()
+        .is_some_and(|s| s.contains("Merged into main") && s.contains("1 of 1 check passing")));
+
+    let checked_events = h.events_of(tamma_workflows::completion::EVENT);
+    assert_eq!(checked_events.len(), 1);
+    assert_eq!(checked_events[0]["verdict"], "all_done");
+
+    // Shared DecisionModule audit event for DecisionKind::Completion must exist and leak NO canary.
+    let audits = h.events_of(DECISION_MADE_EVENT);
+    let comp_audit = audits
+        .iter()
+        .find(|a| a["decisionKind"] == "completion")
+        .expect("completion audit event");
+    assert_eq!(comp_audit["projectId"], "shop");
+    assert_eq!(comp_audit["outcome"], "proceed");
+    assert_eq!(comp_audit["choice"], "done");
+    for a in &audits {
+        let raw = serde_json::to_string(a).unwrap();
+        assert!(
+            !raw.contains(SECRET_CANARY),
+            "secret/brief canary leaked into decision audit: {raw}"
+        );
+    }
+}
+
+#[test]
+fn partially_delivered_ask_with_all_preconditions_passing_gives_no_stamp_and_lists_missing() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CompletionChat {
+        landing_goal: "local_merge".into(),
+        missing_item: Some("Keep the RangeError".into()),
+        fail_task_index: None,
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount and keep the RangeError.");
+
+    assert_eq!(status["status"], "completed", "{status}");
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    let failed_ids: Vec<&str> = check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] == false)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(failed_ids, vec!["ask_completed"], "{check}");
+    assert_eq!(check["missing_items"], json!(["Keep the RangeError"]));
+    assert_eq!(check["next_step"]["action"], "continue");
+    assert_eq!(check["next_step"]["label"], "Continue");
+}
+
+#[test]
+fn base_branch_test_failure_after_merge_blocks_done_with_rerun_tests_button() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Red fails, Green passes in worktree, post-merge base test FAILS.
+    h.runner.outcomes(&[false, true, false]);
+
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(status["status"], "completed", "{status}");
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(check["next_step"]["action"], "rerun_tests");
+    assert_eq!(check["next_step"]["label"], "Re-run tests");
+}
+
+#[test]
+fn unaddressed_review_comment_blocks_done_with_singular_button_label() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    // First review is for plan (clean approve); second review is diff review with 1 non-blocking
+    // issue left unaddressed.
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![json!({
+                "id": "note-1",
+                "severity": "minor",
+                "category": "style",
+                "description": "Rename temporary variable.",
+                "proposedAction": "Use a clearer name."
+            })],
+        },
+    );
+
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(status["status"], "completed", "{status}");
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(check["summary"], "1 review comment still needs a response.");
+    assert_eq!(check["next_step"]["action"], "address_review");
+    assert_eq!(check["next_step"]["label"], "Address 1 review comment");
+}
+
+#[test]
+fn unfinished_plan_task_and_mismatched_landing_goal_each_block_done() {
+    // 1. Unfinished plan task.
+    let (h, repo) = Harness::new().with_git();
+    let chat1 = Arc::new(CompletionChat {
+        landing_goal: "local_merge".into(),
+        missing_item: None,
+        fail_task_index: Some(1),
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat1));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(status["status"], "completed", "{status}");
+    assert!(status["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "tasks" && c["ok"] == false));
+
+    // 2. User asked for a PR, but only a local merge happened.
+    let (h2, repo2) = Harness::new().with_git();
+    let chat2 = Arc::new(CompletionChat {
+        landing_goal: "pr_open".into(),
+        missing_item: None,
+        fail_task_index: None,
+    });
+    let wf2 = open_with_local_forge(&h2, None, Some(chat2));
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h2.runner.outcomes(&[false, true, true]);
+    let status2 = start_local_adl(&wf2, &repo2, "shop", "Open a PR for pageCount.");
+    assert_eq!(status2["status"], "completed", "{status2}");
+    assert!(status2["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "landed" && c["ok"] == false));
+}
+
+#[test]
+fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
+    // 1. All checks pass -> acting Jev sees abstract state only and tightens `done` -> `not_finished`.
+    let (h, repo) = Harness::new().with_git();
+    let jev = CapturingJev::new(false, "not_finished");
+    let wf = open_with_local_forge(&h, Some(jev.clone()), Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+
+    let status = start_local_adl(&wf, &repo, "shop", &format!("Fix bug ({SECRET_CANARY})"));
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(status["completion_check"]["verdict"], "not_finished");
+    let seen = jev.seen();
+    assert!(!seen.is_empty(), "Jev should have evaluated completion");
+    for wire in &seen {
+        assert!(
+            !wire.contains(SECRET_CANARY),
+            "Jev must never see concrete brief/secret text: {wire}"
+        );
+    }
+
+    // 2. When a check fails, acting Jev attempting to choose `done` cannot override `not_finished`.
+    let (h2, repo2) = Harness::new().with_git();
+    let jev_looser = CapturingJev::new(false, "done");
+    let wf2 = open_with_local_forge(&h2, Some(jev_looser), Some(CompletionChat::all_done()));
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h2.runner.outcomes(&[false, true, false]);
+    let status2 = start_local_adl(&wf2, &repo2, "shop", "Fix bug");
+    assert_eq!(status2["status"], "completed", "{status2}");
+    assert_eq!(status2["completion_check"]["verdict"], "not_finished");
+}
+
+#[test]
+fn standalone_tamma_ai_run_records_completion_check_and_decision_audit() {
+    let h = Harness::new();
+    let wf = h.open();
+    let check = wf.standalone_completion("run-remote-1", "failed").unwrap();
+    assert_eq!(check["workflow_id"], "brain-run-remote-1");
+    assert_eq!(check["verdict"], "not_finished");
+    assert!(check["audit_id"].as_str().is_some());
+
+    let recorded = wf.recorded_brain_completion("run-remote-1").unwrap();
+    assert_eq!(recorded, Some(check));
+
+    let audits = h.events_of(DECISION_MADE_EVENT);
+    assert!(audits
+        .iter()
+        .any(|a| a["decisionKind"] == "completion" && a["runId"] == "brain-run-remote-1"));
+}
+
+#[derive(Debug)]
+struct RawChat {
+    reply: std::result::Result<String, String>,
+}
+
+impl ChatModel for RawChat {
+    fn reply(&self, _req: &ChatRequest) -> Result<ChatReply, PortError> {
+        match &self.reply {
+            Ok(text) => Ok(ChatReply {
+                text: text.clone(),
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 4,
+            }),
+            Err(msg) => Err(PortError::fatal(msg.clone())),
+        }
+    }
+}
+
+#[test]
+fn malformed_and_failing_chat_replies_fail_closed_without_stamp() {
+    for reply in [
+        Ok("Looks good to me!".to_owned()),
+        Ok(String::new()),
+        Err("provider offline".to_owned()),
+    ] {
+        let (h, repo) = Harness::new().with_git();
+        let wf = open_with_local_forge(&h, None, Some(Arc::new(RawChat { reply })));
+        wf.governance_dial_set(json!({"value": 100}), "local:test")
+            .unwrap();
+        h.implementer
+            .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+        h.runner.outcomes(&[false, true, true]);
+        let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+        assert_eq!(status["status"], "completed", "{status}");
+        assert_eq!(status["completion_check"]["verdict"], "not_finished");
+        assert!(status["completion_check"]["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c["id"] == "ask_completed" && c["ok"] == false));
+    }
+}
+
+#[test]
+fn read_only_plan_workflow_completes_and_earns_all_done_via_tamma() {
+    let h = Harness::new();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let status = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "brief": "Plan pagination fix."
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(status["status"], "completed", "{status}");
+    let check = &status["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(check["summary"], "Plan accepted");
+    assert!(check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|c| c["ok"] == true));
+}
+
+#[test]
+fn dirty_main_checkout_does_not_block_local_post_merge_verification() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    // Leave an untracked scratch file in the main working checkout.
+    std::fs::write(repo.join("UNTRACKED_SCRATCH.txt"), "local notes\n").unwrap();
+
+    let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(status["status"], "completed", "{status}");
+    assert_eq!(
+        status["completion_check"]["verdict"], "all_done",
+        "{status}"
+    );
+    assert!(repo.join("UNTRACKED_SCRATCH.txt").exists());
+}
+
+#[derive(Debug)]
+struct PrMergeForge {
+    real_merge_commit: bool,
+}
+
+impl Forge for PrMergeForge {
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        let base = req
+            .base_branch
+            .as_deref()
+            .unwrap_or("refs/heads/main")
+            .trim_start_matches("refs/heads/");
+        match req.action_key.as_str() {
+            "effect:git.push" => Ok(json!({"mode": "github", "head": head})),
+            "effect:forge.pr.create" => Ok(json!({
+                "mode": "github",
+                "pr": {
+                    "number": 7,
+                    "state": "open",
+                    "merged": false,
+                    "head_sha": head,
+                    "base_ref": base,
+                }
+            })),
+            "effect:forge.pr.merge" => {
+                let merge_sha = if self.real_merge_commit {
+                    // Create a real merge commit distinct from `head`.
+                    let base_oid = git(repo, &["rev-parse", &format!("refs/heads/{base}")]);
+                    let tree = git(repo, &["rev-parse", &format!("{head}^{{tree}}")]);
+                    git(
+                        repo,
+                        &[
+                            "-c",
+                            "user.name=GitHub",
+                            "-c",
+                            "user.email=merge@example.invalid",
+                            "-c",
+                            "commit.gpgsign=false",
+                            "commit-tree",
+                            &tree,
+                            "-p",
+                            &base_oid,
+                            "-p",
+                            head,
+                            "-m",
+                            "Merge pull request #7",
+                        ],
+                    )
+                } else {
+                    "ffffffffffffffffffffffffffffffffffffffff".to_owned()
+                };
+                Ok(json!({
+                    "mode": "github",
+                    "merged": true,
+                    "merge_sha": merge_sha,
+                    "base": base,
+                    "head": head,
+                    "pr": {
+                        "number": 7,
+                        "state": "merged",
+                        "merged": true,
+                        "merge_sha": merge_sha,
+                        "head_sha": head,
+                        "base_ref": base,
+                    }
+                }))
+            }
+            other => Err(PortError::fatal(format!("unexpected action {other}"))),
+        }
+    }
+}
+
+#[test]
+fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
+    // 1. Real merge commit whose post-merge tests FAIL -> not_finished with Re-run tests.
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(PrMergeForge {
+        real_merge_commit: true,
+    });
+    cfg.ports.chat = Arc::new(CompletionChat {
+        landing_goal: "pr_merge".into(),
+        missing_item: None,
+        fail_task_index: None,
+    });
+    let events = h.events.clone();
+    let wf = Workflows::open(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // Red fails, Green passes on PR head, post-merge verification on merge_sha FAILS.
+    h.runner.outcomes(&[false, true, false]);
+    let s1 = start_local_adl(&wf, &repo, "shop", "Merge a PR for pageCount.");
+    assert_eq!(s1["status"], "completed", "{s1}");
+    assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
+    assert_eq!(s1["completion_check"]["next_step"]["action"], "rerun_tests");
+    assert!(s1["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
+
+    // 2. Unresolvable merge_sha -> fails closed (never falls back to PR head).
+    let (h2, repo2) = Harness::new().with_git();
+    let mut cfg2 = h2.config();
+    cfg2.ports.forge = Arc::new(PrMergeForge {
+        real_merge_commit: false,
+    });
+    cfg2.ports.chat = Arc::new(CompletionChat {
+        landing_goal: "pr_merge".into(),
+        missing_item: None,
+        fail_task_index: None,
+    });
+    let events2 = h2.events.clone();
+    let wf2 = Workflows::open(
+        cfg2,
+        Arc::new(move |e: &WorkflowEvent| {
+            events2.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h2.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h2.runner.outcomes(&[false, true, true]);
+    let s2 = start_local_adl(&wf2, &repo2, "shop", "Merge a PR for pageCount.");
+    assert_eq!(s2["status"], "completed", "{s2}");
+    assert_eq!(s2["completion_check"]["verdict"], "not_finished", "{s2}");
+    assert!(s2["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
+}
+
+#[test]
+fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
+    // 1. Cancelled workflow.
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Plan something."
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    wf.workflow_cancel(json!({"workflow_id": id}), "local:test")
+        .unwrap();
+    let cancelled = wf.workflow_status(json!({"workflow_id": id})).unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
+    assert_eq!(cancelled["completion_check"]["verdict"], "not_finished");
+    assert!(cancelled["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "end_state" && c["ok"] == false));
+
+    // 2. Failed workflow (missing test command).
+    let (h2, repo2) = Harness::new().with_git();
+    let wf2 = open_with_local_forge(&h2, None, Some(CompletionChat::all_done()));
+    wf2.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let failed = wf2
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "project_id": "shop",
+                "repo_path": repo2.to_string_lossy(),
+                "brief": "Fix without configured test command."
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(failed["status"], "failed");
+    assert_eq!(failed["completion_check"]["verdict"], "not_finished");
+    assert!(failed["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "end_state" && c["ok"] == false));
+
+    // 3. Rejected workflow (reviewer rejects plan).
+    let (h3, repo3) = Harness::new().with_git();
+    let wf3 = open_with_local_forge(&h3, None, Some(CompletionChat::all_done()));
+    wf3.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h3.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "reject".into(),
+            issues: vec![],
+        },
+    );
+    let rejected = wf3
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "repo_path": repo3.to_string_lossy(),
+                "brief": "Plan rejected by reviewer."
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(rejected["status"], "rejected");
+    assert_eq!(rejected["completion_check"]["verdict"], "not_finished");
+    assert!(rejected["completion_check"]["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "end_state" && c["ok"] == false));
+}
+
+#[derive(Debug)]
+struct SteerCheckChat {
+    seen_sources: Mutex<Vec<Vec<String>>>,
+    undelivered_needle: Option<String>,
+}
+
+impl ChatModel for SteerCheckChat {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let (_, raw) = req
+            .prompt
+            .split_once("Evidence:\n")
+            .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        let sources: Vec<String> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s.as_str().unwrap_or_default().to_owned())
+            .collect();
+        self.seen_sources.lock().unwrap().push(sources.clone());
+        let groups: Vec<Vec<Value>> = sources
+            .iter()
+            .map(|s| {
+                let done = self
+                    .undelivered_needle
+                    .as_deref()
+                    .is_none_or(|needle| !s.contains(needle));
+                vec![json!({"text": s, "done": done})]
+            })
+            .collect();
+        let task_count = ev["plan_tasks"].as_array().map_or(0, Vec::len);
+        Ok(ChatReply {
+            text: json!({
+                "landing_goal": "local_merge",
+                "sources": groups,
+                "tasks": vec![true; task_count],
+            })
+            .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 16,
+        })
+    }
+}
+
+#[test]
+fn steer_deduplication_and_undelivered_mid_task_steer_block_stamp() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(SteerCheckChat {
+        seen_sources: Mutex::new(Vec::new()),
+        undelivered_needle: Some("Add retry cap".into()),
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat.clone()));
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    wf.set_project_config(Arc::new(|_| {
+        Ok(json!({
+            "test_command": ["node", "test.js"],
+            "confirmed_commands": [["node", "test.js"]]
+        }))
+    }));
+    let started = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Plan pagination fix."
+            }),
+            "local:test",
+        )
+        .unwrap();
+    let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
+    // Simulate desktop sending the same steer through BOTH `provider.turn.steer`
+    // (`record_turn_input`) AND `orc.steer.mirror` (`orc_messages` steer channel).
+    wf.record_turn_input(&wf_id, "steer-1", "Add retry cap")
+        .unwrap();
+    wf.orc_steer_mirror(json!({
+        "project_id": "shop",
+        "sub_thread_id": format!("{wf_id}:plan"),
+        "text": "Add retry cap",
+    }))
+    .unwrap();
+
+    // Start a second concurrent waiting workflow in the same project, then send an
+    // untargeted project chat message — neither concurrent run should absorb it.
+    let other = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.plan",
+                "project_id": "shop",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Plan unrelated work."
+            }),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(other["status"], "waiting");
+    let _ = wf.orc_project_chat(
+        json!({"project_id": "shop", "text": "Unrelated chatter for another thread"}),
+        "local:test",
+        None,
+    );
+
+    // Raise dial and accept pending tasks on `wf_id` to reach completion.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    loop {
+        let st = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
+        if st["status"] == "completed" {
+            assert_eq!(st["completion_check"]["verdict"], "not_finished", "{st}");
+            assert_eq!(
+                st["completion_check"]["missing_items"],
+                json!(["Add retry cap"]),
+                "{st}"
+            );
+            break;
+        }
+        let inbox = wf.task_inbox(json!({"workflow_id": wf_id})).unwrap();
+        let task = &inbox["tasks"].as_array().unwrap()[0];
+        wf.task_respond(
+            json!({
+                "task_id": task["task_id"],
+                "expected_revision": task["revision"],
+                "command_id": format!("accept-{}", task["task_id"]),
+                "response": "accept",
+            }),
+            "local:test",
+        )
+        .unwrap();
+    }
+
+    let seen = chat.seen_sources.lock().unwrap();
+    let sources = seen.last().unwrap();
+    assert_eq!(
+        sources.iter().filter(|s| *s == "Add retry cap").count(),
+        1,
+        "double-captured steer must be deduped: {sources:?}"
+    );
+    assert!(
+        !sources
+            .iter()
+            .any(|s| s.contains("Unrelated chatter for another thread")),
+        "untargeted chat must not leak across concurrent runs: {sources:?}"
+    );
+}
+
+#[test]
+fn cached_base_test_results_skip_redundant_rerun_until_forced() {
+    let (h, repo) = Harness::new().with_git();
+    let chat = Arc::new(CompletionChat {
+        landing_goal: "local_merge".into(),
+        missing_item: Some("Keep the RangeError".into()),
+        fail_task_index: None,
+    });
+    let wf = open_with_local_forge(&h, None, Some(chat));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    // 1. Red (fail), 2. Green (pass), 3. Post-merge base verification (pass).
+    // 4. Forced retest (pass) — ONLY consumed when `force_retest: true`.
+    h.runner.outcomes(&[false, true, true, true]);
+    let s1 = start_local_adl(&wf, &repo, "shop", "Fix pageCount and keep the RangeError.");
+    assert_eq!(s1["status"], "completed", "{s1}");
+    assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
+    let wf_id = s1["workflow_id"].as_str().unwrap().to_owned();
+    let calls_after_first = h.runner.calls().len();
+    assert_eq!(calls_after_first, 3);
+
+    // Resume without force_retest on the same commit -> hits cache, 0 extra runner calls.
+    let s2 = wf
+        .workflow_resume(json!({"workflow_id": wf_id}), "local:test")
+        .unwrap();
+    assert_eq!(s2["status"], "completed", "{s2}");
+    assert_eq!(
+        h.runner.calls().len(),
+        calls_after_first,
+        "unchanged verified commit must reuse cached test results"
+    );
+
+    // Resume with force_retest: true -> busts cache and re-runs the command.
+    let s3 = wf
+        .workflow_resume(
+            json!({"workflow_id": wf_id, "force_retest": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(s3["status"], "completed", "{s3}");
+    assert_eq!(
+        h.runner.calls().len(),
+        calls_after_first + 1,
+        "force_retest must re-run verification commands"
+    );
+}

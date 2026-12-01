@@ -997,6 +997,7 @@ impl Workflows {
                 text: question.clone(),
                 allowed_tools: Some(Vec::new()),
                 workflow_id: Some(help_turn_key(&p.request_id)),
+                run_id: None,
             };
             match self.cfg.ports.chat.reply(&req) {
                 Ok(r) if !r.text.trim().is_empty() => {

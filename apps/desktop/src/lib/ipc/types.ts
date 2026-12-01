@@ -331,6 +331,7 @@ export interface RunCompletionItem {
   verdict: CompletionVerdict;
   checks: CompletionCheck[];
   askedItems: CompletionAskedItem[];
+  missingItems?: string[];
   summary: string;
   nextStep: CompletionNextStep | null;
   at: number;
