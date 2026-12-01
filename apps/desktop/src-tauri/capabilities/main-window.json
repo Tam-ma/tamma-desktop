@@ -30,6 +30,7 @@
     "allow-daemon-attach",
     "allow-set-project-completed",
     "allow-task-focus",
+    "allow-pick-account-folder",
     "allow-daemon-call"
   ]
 }

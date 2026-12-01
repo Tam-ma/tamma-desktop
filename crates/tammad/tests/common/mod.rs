@@ -23,7 +23,18 @@ impl Home {
     }
 
     pub fn config(&self) -> DaemonConfig {
-        DaemonConfig::new(self.root.clone())
+        let mut config = DaemonConfig::new(self.root.clone());
+        // Fake Codex accounts share fixture sessions, never the developer's sessions.
+        let mut ambient: Vec<_> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| !k.eq_ignore_ascii_case("CODEX_HOME"))
+            .collect();
+        ambient.push((
+            "CODEX_HOME".into(),
+            self.root.path().join("codex-home").display().to_string(),
+        ));
+        config.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
+        config
     }
 
     pub async fn start(&self) -> RunningDaemon {

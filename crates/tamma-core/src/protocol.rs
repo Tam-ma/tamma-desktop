@@ -10,6 +10,16 @@ use crate::error::CoreError;
 use crate::seq::Seq;
 use crate::{MAX_FRAME_BYTES, REPLAY_WINDOW};
 
+/// Selects the credential directories used by the official CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountHome {
+    #[default]
+    System,
+    Isolated,
+    Custom(std::path::PathBuf),
+}
+
 /// A `major.minor` protocol version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ProtocolVersion {
