@@ -317,6 +317,13 @@ describe("ProvidersSettingsPanel", () => {
       "~/.claude is already used by your Claude account 'Claude Code'. Choose 'Separate account' to sign in fresh, or pick a different folder.");
     expect(wizard.queryByText(/-32010|Tamma reported/)).toBeNull();
 
+    // A removed account's name is explained, never shown as a raw refusal.
+    registerFailure = {code: "DAEMON.CONFLICT", message: "Tamma reported an error -32010: provider instance `claude-2` was removed and its id is retired (tombstone); ids are compared case-insensitively"};
+    await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+    expect(await wizard.findByText(/An account you removed used this name/)).toHaveTextContent(
+      "An account you removed used this name. For now, give the new account a different name, for example claude-2-2. Reusing removed names is coming in the next update.");
+    expect(wizard.queryByText(/tombstone|-32010/)).toBeNull();
+
     // Any other raw failure falls back to plain English.
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     registerFailure = {code: "DAEMON.RPC_ERROR", message: "Tamma reported an error -32603: internal: registry poisoned"};
