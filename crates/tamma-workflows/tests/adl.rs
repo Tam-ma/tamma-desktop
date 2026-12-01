@@ -231,6 +231,7 @@ impl Implementer for EscapingImplementer {
             derived: false,
             provider: None,
             provider_instance_id: None,
+            model: None,
             changed_files: vec!["../outside.rs".into()],
             summary: "escaped".into(),
         })

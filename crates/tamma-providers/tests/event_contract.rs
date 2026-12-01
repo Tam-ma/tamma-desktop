@@ -130,7 +130,7 @@ fn every_emitted_event_is_accepted_by_the_store() {
     ))
     .unwrap();
     hub.set_chain(spec(
-        json!({"chain": {"id": "paid", "scope": {"project": "billing"}, "entries": [
+        json!({"chain": {"id": "paid", "scope": {"project": "billing", "role": "orchestrator"}, "entries": [
             {"instance_id": "api-work", "model": "claude-sonnet-5-5"}
         ]}}),
     ))
@@ -273,4 +273,18 @@ fn changing_the_binary_retries_an_unsupported_quota_method() {
     ))
     .unwrap();
     assert!(supported().is_null());
+}
+
+/// Run history (which account and model did each role's work) is a record of runs, not a
+/// change to the account: it must never be folded into the `provider_instances` read model.
+#[test]
+fn run_history_never_patches_the_account_projection() {
+    use tamma_providers::events as ev;
+    let t = ev::ROLE_RESOLVED;
+    let parsed = EventType::parse(t).unwrap();
+    assert_ne!(parsed.aggregate(), "PROVIDER", "{t}");
+    assert!(
+        tamma_store::projection::spec_for(parsed.aggregate()).is_none(),
+        "{t} would patch a read model"
+    );
 }

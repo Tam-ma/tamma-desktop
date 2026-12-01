@@ -12,6 +12,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
+import { rolesPrompt } from "../stores/rolesPrompt.svelte";
 import { ui } from "../stores/ui.svelte";
 import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus } from "./tamma-ai";
 
@@ -46,6 +47,8 @@ class TammaAiStore {
   }
 
   private fail(e: unknown): void {
+    // A run refused because some work has no ranked accounts asks who does it.
+    if (rolesPrompt.handle(e)) return;
     const t = toTransportError(e);
     this.failure = { code: t.code, message: t.message, guidance: guidanceFor(t.code) };
   }

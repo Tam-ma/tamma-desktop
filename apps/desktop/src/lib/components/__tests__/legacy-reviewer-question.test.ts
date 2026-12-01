@@ -2,10 +2,9 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { StoredEvent } from "../../ipc/types";
-import { daemon } from "../../stores/daemon.svelte";
+import { daemon, REVIEWER_OPTIONS } from "../../stores/daemon.svelte";
 import { applyStoredEvents } from "../../stores/projection";
 import { initialDaemonState } from "../../stores/reducer";
-import { ui } from "../../stores/ui.svelte";
 import DecisionCard from "../lawh/DecisionCard.svelte";
 
 function published(): StoredEvent {
@@ -20,13 +19,13 @@ function published(): StoredEvent {
       decisionId: "task-rev-1",
       projectId: "proj",
       title: "Who should review this work?",
-      summary: "No independent reviewer is available. Review it yourself, or add another account.",
+      summary: "Choose who reviews this work.",
       url: "",
       severity: "normal",
       options: [
         { id: "accept", label: "Review it myself", votes: 0, recommended: true },
-        { id: "add_account", label: "Add an account", votes: 0, recommended: false },
         { id: "retry", label: "Try again", votes: 0, recommended: false },
+        { id: "add_account", label: "Add an account", votes: 0, recommended: false },
         { id: "reject", label: "Cancel", votes: 0, recommended: false },
       ],
       source: "task",
@@ -59,29 +58,22 @@ afterEach(() => {
   resetStore();
 });
 
-describe("No independent reviewer", () => {
-  it("asks in plain words and offers review it myself, add an account, try again, cancel", () => {
+describe("A reviewer question left open by an earlier version", () => {
+  it("never offers to add an account: reviews no longer need a second one", () => {
     applyStoredEvents(daemon.state, [published()], false, []);
     const decision = daemon.state.decisions.find((d) => d.id === "task-rev-1");
     expect(decision?.taskKind).toBe("reviewer");
     render(DecisionCard, { props: { decision: decision! } });
-    expect(screen.getByText(/No independent reviewer is available/)).toBeInTheDocument();
-    for (const id of ["accept", "add_account", "retry", "reject"]) {
+    for (const id of ["accept", "retry", "reject"]) {
       expect(screen.getByTestId(`decision-option-${id}`)).toBeInTheDocument();
     }
-    expect(screen.getByTestId("decision-option-accept")).toHaveTextContent("Review it myself");
+    expect(screen.queryByTestId("decision-option-add_account")).toBeNull();
+    expect(decision?.options.map((o) => o.id)).toEqual(["accept", "retry", "reject"]);
     expect(document.body.textContent?.toLowerCase()).not.toContain("orchestrator");
   });
 
-  it("Add an account opens Settings → AI accounts without answering", async () => {
-    applyStoredEvents(daemon.state, [published()], false, []);
-    const decision = daemon.state.decisions.find((d) => d.id === "task-rev-1")!;
-    const answer = vi.spyOn(daemon, "answerDecision");
-    const settings = vi.spyOn(ui, "showSettings").mockImplementation(() => {});
-    render(DecisionCard, { props: { decision } });
-    await fireEvent.click(screen.getByTestId("decision-option-add_account"));
-    expect(settings).toHaveBeenCalledWith("providers", "accounts");
-    expect(answer).not.toHaveBeenCalled();
+  it("its built-in options carry no Add an account either", () => {
+    expect(REVIEWER_OPTIONS.map((o) => o.id)).toEqual(["accept", "retry", "reject"]);
   });
 
   it("Try again answers the task with retry", async () => {

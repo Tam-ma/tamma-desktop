@@ -119,6 +119,18 @@ pub struct Suspension {
 pub struct WorkflowRoute {
     #[serde(default)]
     pub review_authors: Vec<String>,
+    /// The models `review_authors` used (same order), so a later switch back still knows
+    /// which reviewer is independent.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_author_models: Vec<String>,
+    /// The current entry was chosen for one turn only ([`TurnSpec::start_at`]): the next
+    /// turn starts from the top of the ranking again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub one_turn: bool,
+    /// The current entry was picked by the person (`provider.routing.select`) for the next
+    /// turn only: that turn keeps it, and the one after starts from the ranking again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub picked: bool,
     pub workflow_id: String,
     pub request: RoutingRequest,
     pub task: String,
@@ -365,7 +377,8 @@ impl RouteSpec {
     fn request(&self) -> RoutingRequest {
         RoutingRequest {
             project: self.project_id.clone(),
-            role: self.role.clone(),
+            // Like a turn: no role is Chat work, which follows the Chat ranking.
+            role: Some(self.role.clone().unwrap_or_else(|| "orchestrator".into())),
             task_type: self.task_type.clone(),
             phase: self.phase.clone(),
         }
@@ -388,6 +401,15 @@ pub struct TurnSpec {
     pub cwd: Option<PathBuf>,
     #[serde(default)]
     pub review_authors: Vec<String>,
+    /// The model each of `review_authors` actually used (same order; missing = the account's
+    /// default). Decides whether a same-provider reviewer is a different model.
+    #[serde(default)]
+    pub review_author_models: Vec<String>,
+    /// Start this one turn at this entry of the role's ranking (a review panel member's
+    /// model family, or a person's live switch). Ignored when the entry is not in the ranking
+    /// or cannot run; never saved, so the next turn follows the ranking again.
+    #[serde(default)]
+    pub start_at: Option<StartAt>,
     #[serde(skip)]
     pub mcp_servers: Vec<McpServerSpec>,
     pub workflow_id: String,
@@ -556,6 +578,28 @@ fn pin_option_name(id: &str) -> &'static str {
     }
 }
 
+/// Key of one `(account, model)` entry in a turn's exclusion set (an account alone is its
+/// fold key).
+fn entry_key(inst: &ProviderInstance, model: &str) -> String {
+    format!("{}\u{0}{model}", inst.instance_id.fold_key())
+}
+
+/// A review turn: it names the authors, or it is reviewer work. Reviews never resume or are
+/// handed another session's conversation.
+fn is_review(spec: &TurnSpec) -> bool {
+    !spec.review_authors.is_empty()
+        || crate::roles::work_role_id(spec.role.as_deref()) == "reviewer"
+}
+
+/// One ranked entry a single turn starts at (see [`TurnSpec::start_at`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartAt {
+    pub instance_id: String,
+    /// Empty: any model of that account in the ranking.
+    #[serde(default)]
+    pub model: String,
+}
+
 /// Structured reason carried by [`HubError::data`] when no account can enforce a restricted
 /// turn.
 pub const RESTRICTIONS_UNENFORCED: &str = "provider_turn.restrictions_unenforced";
@@ -569,6 +613,52 @@ pub struct ChainSetSpec {
     pub additional_chains: Vec<ProviderChain>,
     #[serde(default)]
     pub tiers: Option<Vec<ModelTier>>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+/// `provider.roles.get` params.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolesGetSpec {
+    #[serde(default)]
+    pub project_id: Option<String>,
+}
+
+/// One kind of work's ranking (`provider.roles.set`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoleRanking {
+    /// A work role id (`developer`, `reviewer`, …; see [`crate::roles::WORK_ROLES`]).
+    pub role: String,
+    pub entries: Vec<crate::chains::ChainEntry>,
+    /// The role's allow / deny rules. Omitted: the rules already saved are kept.
+    #[serde(default)]
+    pub rules: Option<crate::chains::RoleModels>,
+}
+
+/// No account can do the work: none is registered (or none can run).
+fn no_ready_provider() -> HubError {
+    HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
+}
+
+/// `provider.roles.set` params.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RolesSetSpec {
+    pub roles: Vec<RoleRanking>,
+    #[serde(default)]
+    pub expected_revision: Option<u64>,
+}
+
+/// `provider.routing.switching.set` params: the "When one runs out" settings, the one place
+/// switching is saved (rankings are saved only by `provider.roles.set`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwitchingSetSpec {
+    pub mode: crate::chains::SwitchMode,
+    pub preemptive_threshold_pct: f64,
+    pub auto_return_on_recovery: bool,
     #[serde(default)]
     pub expected_revision: Option<u64>,
 }
@@ -697,6 +787,7 @@ impl Episode {
 
 struct EpisodeInput<'a> {
     review_authors: &'a [String],
+    review_author_models: &'a [String],
     fallback: Option<&'a ProviderChain>,
     workflow_id: &'a str,
     request: &'a RoutingRequest,
@@ -709,6 +800,8 @@ struct EpisodeInput<'a> {
     /// The account and model a turn was pinned to from the message box: admitted for this
     /// one turn even when the routing order does not list it.
     pin: Option<(&'a str, &'a str)>,
+    /// This turn only: start at this ranked entry when it can run (see [`TurnSpec::start_at`]).
+    start_at: Option<&'a StartAt>,
     /// Accounts (fold keys) that cannot enforce this turn's restrictions.
     unenforcing: Option<&'a BTreeSet<String>>,
 }
@@ -745,6 +838,9 @@ impl Oracle for StateOracle<'_> {
     fn budget(&self, inst: &ProviderInstance, model: &str) -> Result<(), String> {
         if self.excluded.contains(&inst.instance_id.fold_key()) {
             return Err("budget admission denied earlier in this selection episode".into());
+        }
+        if self.excluded.contains(&entry_key(inst, model)) {
+            return Err("this model could not take the review; the next reviewer is tried".into());
         }
         if inst.billing != Billing::Api {
             return Ok(());
@@ -869,6 +965,45 @@ fn suspension(
 }
 
 /// The structured fail-closed error for a restricted turn no account can enforce.
+/// Run history for one completed turn: the role, the work role it belongs to, and the account
+/// and model that actually did it (and its place in the ranking). Metadata only.
+fn role_resolved_event(
+    spec: &TurnSpec,
+    d: &Dispatch,
+    inst: &ProviderInstance,
+    actual_model: &str,
+    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
+) -> ProviderEvent {
+    let role = crate::turn_usage::canonical_role(spec.role.as_deref());
+    let mut e = ProviderEvent::new(
+        ev::ROLE_RESOLVED,
+        json!({
+            "workflowId": spec.workflow_id,
+            "runId": spec.run_id,
+            "role": role,
+            "workRole": crate::roles::work_role_of(&role).map(|w| w.id),
+            "accountId": inst.instance_id,
+            "provider": inst.driver.display_provider(),
+            "model": actual_model,
+            "rankPosition": d.selection.position,
+            "fellBack": d.selection.position > 0,
+            "reviewer_independence": reviewer_independence,
+        }),
+    )
+    .tag(
+        ev::TAG_WORKFLOW,
+        spec.run_id
+            .clone()
+            .filter(|r| !r.is_empty())
+            .unwrap_or_else(|| spec.workflow_id.clone()),
+    )
+    .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
+    if let Some(p) = &spec.project_id {
+        e = e.tag(ev::TAG_PROJECT, p.clone());
+    }
+    e
+}
+
 fn restrictions_unenforced(attempts: &[Value]) -> HubError {
     HubError::invalid(
         "no healthy provider account can enforce this turn's tool allowlist / turn budget",
@@ -1005,22 +1140,22 @@ impl HubState {
         None
     }
 
-    /// Resolves the effective chain and applies reviewer-independence filtering identically for
-    /// both routing episodes and the restriction gate.
+    /// Resolves the effective chain and applies the reviewer-independence order identically for
+    /// both routing episodes and the restriction gate. A review never fails for want of a
+    /// second provider: see [`crate::roles::reviewer_order`].
     fn resolve_turn_chain(
         &self,
         request: &RoutingRequest,
         fallback: Option<&ProviderChain>,
         review_authors: &[String],
+        review_author_models: &[String],
     ) -> Result<ProviderChain, HubError> {
         let mut chain = self
             .chains
             .resolve(request)
             .or(fallback)
             .cloned()
-            .ok_or_else(|| {
-                HubError::not_found("No AI provider is ready yet. Sign in to Claude, Codex or another provider in Settings → Providers.").with_data(json!({"reason":"provider_turn.no_ready_provider"}))
-            })?;
+            .ok_or_else(no_ready_provider)?;
         for entry in &mut chain.entries {
             if entry.model.is_empty() {
                 if let Some(model) = self
@@ -1033,49 +1168,36 @@ impl HubState {
             }
         }
         if !review_authors.is_empty() {
-            let authors: Vec<_> = review_authors
-                .iter()
-                .filter_map(|id| self.registry.get(id))
-                .collect();
-            let mut unverified = false;
-            chain.entries.retain(|entry| {
-                let Some(account) = self.registry.get(&entry.instance_id) else {
-                    return false;
-                };
-                let independent =
-                    authors
-                        .iter()
-                        .all(|author| match independence(account, author) {
-                            Independence::Same => false,
-                            Independence::Unverified => {
-                                unverified = true;
-                                true
-                            }
-                            Independence::Independent => true,
-                        });
-                independent
-            });
-            if unverified && !chain.entries.is_empty() {
-                // No raw identity in logs: only that the folders could not be compared.
-                tracing::warn!(
-                    "reviewer independence is unverified: the sign-in identity of one account is unknown, so a different account folder is used"
-                );
-            }
-            if chain.entries.is_empty() {
-                return Err(HubError::conflict("no second reviewer available")
-                    .with_data(json!({"reason": "workflow.review.no_second_account"})));
-            }
-            let vendors: BTreeSet<_> = authors
-                .iter()
-                .map(|author| author.driver.vendor())
-                .collect();
-            chain.entries.sort_by_key(|entry| {
-                self.registry
-                    .get(&entry.instance_id)
-                    .is_some_and(|account| vendors.contains(&account.driver.vendor()))
-            });
+            let authors = crate::roles::Authors::resolve(
+                &self.registry,
+                review_authors,
+                review_author_models,
+            );
+            let rules = chain.policy.role_models.clone();
+            chain.entries = crate::roles::reviewer_order(
+                &self.registry,
+                std::mem::take(&mut chain.entries),
+                &authors,
+                |account, model| rules.as_ref().is_none_or(|r| r.permits(account, model)),
+            );
         }
         Ok(chain)
+    }
+
+    /// How independent the selected reviewer is from the authors (`None` for other turns).
+    fn reviewer_independence(
+        &self,
+        selection: &Selection,
+        review_authors: &[String],
+        review_author_models: &[String],
+    ) -> Option<crate::roles::ReviewerIndependence> {
+        if review_authors.is_empty() {
+            return None;
+        }
+        let account = self.registry.get(&selection.instance_id)?;
+        let authors =
+            crate::roles::Authors::resolve(&self.registry, review_authors, review_author_models);
+        Some(crate::roles::classify(account, &selection.model, &authors))
     }
 
     /// Account preference (fold keys, best first) for a stage the user gave no order: the
@@ -1112,7 +1234,12 @@ impl HubState {
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
     fn episode(&mut self, now: i64, inp: &EpisodeInput<'_>) -> Result<Episode, HubError> {
-        let mut chain = self.resolve_turn_chain(inp.request, inp.fallback, inp.review_authors)?;
+        let mut chain = self.resolve_turn_chain(
+            inp.request,
+            inp.fallback,
+            inp.review_authors,
+            inp.review_author_models,
+        )?;
         // A pinned turn runs on its model first; the configured order follows it as fallback.
         let manual = match inp.pin {
             Some((target, model)) => {
@@ -1138,6 +1265,7 @@ impl HubState {
         };
         let revision = self.chains.revision;
         let prev = self.routes.get(inp.workflow_id).cloned();
+        let picked = prev.as_ref().is_some_and(|r| r.picked) && inp.manual.is_none();
         let was_suspended = prev.as_ref().is_some_and(|r| r.suspended.is_some());
         // A different role or subject starts its own selection in the configured order.
         let mut current = prev
@@ -1155,6 +1283,10 @@ impl HubState {
                 Some(p) => c.position = p,
                 None => current = None,
             }
+        }
+        // An entry chosen for one turn only does not carry over: start from the ranking.
+        if prev.as_ref().is_some_and(|r| r.one_turn) && inp.manual.is_none() {
+            current = None;
         }
         let via_failover = current.is_some() && prev.as_ref().is_some_and(|r| r.via_failover);
 
@@ -1176,7 +1308,38 @@ impl HubState {
         );
         let mut decisions = plain.clone();
 
-        let outcome = if let Some((target, model)) = manual {
+        // A turn that starts at a given ranked entry, when that entry can run now. Otherwise
+        // ordinary selection: the ranking decides and falls back down the list.
+        let start = manual
+            .is_none()
+            .then_some(inp.start_at)
+            .flatten()
+            .and_then(|s| {
+                chain
+                    .entries
+                    .iter()
+                    .position(|e| {
+                        e.instance_id.eq_ignore_ascii_case(&s.instance_id)
+                            && (s.model.is_empty() || e.model == s.model)
+                    })
+                    .filter(|&p| plain[p].hard_eligible())
+            });
+        let started_here = start.is_some();
+
+        let outcome = if let Some(pos) = start {
+            let d = &plain[pos];
+            match current {
+                Some(c) if c.position == pos => Outcome::Kept {
+                    selection: c,
+                    resumed: was_suspended,
+                },
+                from => Outcome::Switched(SwitchInfo {
+                    from,
+                    to: Some(sel_of(d)),
+                    reason: Some(SwitchReason::Manual),
+                }),
+            }
+        } else if let Some((target, model)) = manual {
             let pos = chain
                 .entries
                 .iter()
@@ -1348,6 +1511,9 @@ impl HubState {
             .entry(inp.workflow_id.to_owned())
             .or_insert_with(|| WorkflowRoute {
                 review_authors: Vec::new(),
+                review_author_models: Vec::new(),
+                one_turn: false,
+                picked: false,
                 workflow_id: inp.workflow_id.to_owned(),
                 request: inp.request.clone(),
                 task: String::new(),
@@ -1365,6 +1531,10 @@ impl HubState {
             route.manual_model = false;
         }
         route.review_authors = inp.review_authors.to_vec();
+        route.review_author_models = inp.review_author_models.to_vec();
+        // A person's pick is never pinned: it does the next turn, then the ranking decides.
+        route.one_turn = started_here || picked;
+        route.picked = inp.manual.is_some();
         route.request = inp.request.clone();
         route.task = inp.task.to_owned();
         route.project_id = inp.project_id.map(str::to_owned);
@@ -1636,6 +1806,8 @@ struct Dispatch {
     credential_generation: u64,
     /// When the driver was handed the turn (for the usage record's duration).
     started_at_ms: i64,
+    /// For a review: how independent the selected reviewer is from the authors.
+    reviewer_independence: Option<crate::roles::ReviewerIndependence>,
 }
 
 impl ProviderHub {
@@ -2049,80 +2221,6 @@ impl ProviderHub {
         self.record_identity(&inst, &auth);
     }
 
-    /// Whether an independent reviewer (a different signed-in account) exists for work
-    /// written by any account the `author_role` may run on (any account when `None`). `false`
-    /// means a review would certainly fail with `workflow.review.no_second_account`, so the
-    /// caller can ask the person before spending turns.
-    pub fn independent_reviewer_available(
-        &self,
-        project: Option<&str>,
-        author_role: Option<&str>,
-    ) -> bool {
-        let unknown: Vec<String> = {
-            let inner = self.lock();
-            inner
-                .state
-                .registry
-                .list(false)
-                .into_iter()
-                .filter(|i| {
-                    i.admissible()
-                        && i.billing == Billing::Subscription
-                        && i.account_home != crate::registry::AccountHome::System
-                        && i.identity().is_none()
-                })
-                .map(|i| i.instance_id.to_string())
-                .collect()
-        };
-        // Status checks run side by side; each is bounded by the harness status timeout.
-        std::thread::scope(|scope| {
-            for id in &unknown {
-                scope.spawn(move || self.refresh_identity(id));
-            }
-        });
-        let request = |role: Option<&str>| RoutingRequest {
-            project: project.map(str::to_owned),
-            role: role.map(str::to_owned),
-            ..RoutingRequest::default()
-        };
-        let (author_req, review_req) = (request(author_role), request(Some("reviewer")));
-        let author_fallback = self.default_chain(&author_req);
-        let review_fallback = self.default_chain(&review_req);
-        let inner = self.lock();
-        let state = &inner.state;
-        let authors: Vec<String> = match author_role {
-            Some(_) => state
-                .chains
-                .resolve(&author_req)
-                .or(author_fallback.as_ref())
-                .map(|c| c.entries.iter().map(|e| e.instance_id.clone()).collect())
-                .unwrap_or_default(),
-            None => state
-                .registry
-                .list(false)
-                .into_iter()
-                .filter(|i| i.admissible())
-                .map(|i| i.instance_id.to_string())
-                .collect(),
-        };
-        if authors.is_empty() {
-            return true;
-        }
-        authors.iter().any(|author| {
-            match state.resolve_turn_chain(
-                &review_req,
-                review_fallback.as_ref(),
-                std::slice::from_ref(author),
-            ) {
-                Ok(_) => true,
-                Err(e) => {
-                    e.data.as_ref().and_then(|d| d["reason"].as_str())
-                        != Some("workflow.review.no_second_account")
-                }
-            }
-        })
-    }
-
     /// `provider.account.list`. Each account also carries `model_options`: the reasoning
     /// options its driver can apply per discovered model (models with none are left out).
     pub fn list(&self, include_removed: bool) -> Value {
@@ -2404,11 +2502,16 @@ impl ProviderHub {
             inner.probing.insert(key);
             (inst, ctx)
         };
+        // Drivers stamp a reading when it arrives, but it may describe usage from before a
+        // quota error seen meanwhile. Date it no later than the probe's start, so a reading
+        // older than that error can never clear the block it caused.
+        let probe_started_at = self.now();
         let result = self
             .factory
             .driver(&inst)
             .probe_usage(&ctx)
             .map(|mut snap| {
+                snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
                 if snap.renewal.is_none() {
                     snap.renewal = self.plan_renewal(&inst, self.now());
                 }
@@ -2520,6 +2623,7 @@ impl ProviderHub {
         for r in candidates {
             let inp = EpisodeInput {
                 review_authors: &r.review_authors,
+                review_author_models: &r.review_author_models,
                 fallback: None,
                 workflow_id: &r.workflow_id,
                 request: &r.request,
@@ -2529,6 +2633,7 @@ impl ProviderHub {
                 max_output_tokens: None,
                 budget_excluded: &none,
                 manual: None,
+                start_at: None,
                 unenforcing: None,
                 pin: None,
             };
@@ -2727,6 +2832,33 @@ impl ProviderHub {
         Ok(json!({"revision": revision, "chain": chain, "tiers": inner.state.chains.tiers}))
     }
 
+    /// `provider.routing.switching.set`: the "When one runs out" settings on every chain and
+    /// on role rankings saved later, without touching any chain's accounts, models or role
+    /// rules. Saved even before anything is ranked.
+    pub fn set_switching(&self, spec: SwitchingSetSpec) -> Result<Value, HubError> {
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        let mut updated = inner.state.chains.clone();
+        let settings = crate::chains::SwitchingSettings {
+            mode: spec.mode,
+            preemptive_threshold_pct: spec.preemptive_threshold_pct,
+            auto_return_on_recovery: spec.auto_return_on_recovery,
+        };
+        let revision = updated.set_switching(&settings, spec.expected_revision)?;
+        let previous = std::mem::replace(&mut inner.state.chains, updated);
+        if let Err(error) = self.save(inner) {
+            inner.state.chains = previous;
+            return Err(error);
+        }
+        self.emit(inner.state.chains.chains.keys().map(|id| ProviderEvent::new(
+            ev::CHAIN_UPDATED,
+            json!({"chainId": id, "revision": revision, "chain": inner.state.chains.chains.get(id), "tiers": inner.state.chains.tiers}),
+        )).collect());
+        Ok(
+            json!({"revision": revision, "chains": inner.state.chains.chains.len(), "policy": inner.state.chains.default_policy}),
+        )
+    }
+
     /// `provider.routing.chain.remove`: drops one chain (e.g. a project's own Tamma model, so
     /// the project follows the global choice again).
     pub fn remove_chain(&self, spec: ChainRemoveSpec) -> Result<Value, HubError> {
@@ -2753,11 +2885,43 @@ impl ProviderHub {
     // This chain is ephemeral. Probe without holding the hub lock, then run the same
     // admission checks as an explicit chain when the caller reacquires it.
     fn default_chain(&self, request: &RoutingRequest) -> Option<ProviderChain> {
-        let accounts: Vec<_> = {
+        let policy = {
             let inner = self.lock();
-            if inner.state.chains.resolve(request).is_some() {
+            if inner.state.chains.is_ranked(request) {
                 return None;
             }
+            inner.state.chains.default_policy.clone()
+        };
+        let entries = self.signed_in_entries(request);
+        (!entries.is_empty()).then(|| ProviderChain {
+            id: "signed-in-providers".into(),
+            scope: Default::default(),
+            entries,
+            policy,
+        })
+    }
+
+    /// [`crate::roles::NEEDS_RANKING`] when accounts exist but none is ranked for this kind of
+    /// work. Whatever the account's billing (subscription or API key), Tamma never picks one on
+    /// the person's behalf. With no account at all, routing reports that none is ready.
+    fn ranking_error(&self, req: &RoutingRequest) -> Option<HubError> {
+        let inner = self.lock();
+        let unranked =
+            !inner.state.registry.list(false).is_empty() && !inner.state.chains.is_ranked(req);
+        unranked.then(|| {
+            crate::roles::needs_ranking(
+                req.project.as_deref(),
+                &[crate::roles::work_role_id(req.role.as_deref())],
+            )
+        })
+    }
+
+    /// Signed-in subscription accounts in the suggested order: the project's Chat account
+    /// first, then the order saved for other roles, then Claude / Codex / Gemini in the order
+    /// added (#119). Probes sign-in status without holding the hub lock.
+    fn signed_in_entries(&self, request: &RoutingRequest) -> Vec<crate::chains::ChainEntry> {
+        let accounts: Vec<_> = {
+            let inner = self.lock();
             let preferred = inner.state.default_preference(request);
             let mut accounts: Vec<_> = inner
                 .state
@@ -2781,7 +2945,7 @@ impl ProviderHub {
             });
             accounts
         };
-        let entries: Vec<_> = accounts
+        accounts
             .into_iter()
             .filter_map(|inst| {
                 let ctx = self.context(&inst).ok()?;
@@ -2804,12 +2968,167 @@ impl ProviderHub {
                     deny_roles: vec![],
                 })
             })
+            .collect()
+    }
+
+    /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
+    /// deny rules, and the suggested order for roles that have none.
+    pub fn roles(&self, spec: RolesGetSpec) -> Value {
+        use crate::roles::WORK_ROLES;
+        let base = RoutingRequest {
+            project: spec.project_id.clone(),
+            ..RoutingRequest::default()
+        };
+        let suggested = self.signed_in_entries(&base);
+        let inner = self.lock();
+        let chains = &inner.state.chains;
+        // Only a ranking saved for the role itself counts: a chain without a role would still
+        // route the turn, but nobody chose it for this kind of work.
+        let saved_for = |role: &str| {
+            chains.resolve_role_ranking(&RoutingRequest {
+                role: Some(role.to_owned()),
+                ..base.clone()
+            })
+        };
+        let entry_view =
+            |e: &crate::chains::ChainEntry| json!({"instance_id": e.instance_id, "model": e.model});
+        let roles: Vec<Value> = WORK_ROLES
+            .iter()
+            .map(|work| {
+                let each: Vec<_> = work.routing_roles.iter().map(|r| saved_for(r)).collect();
+                // What the page shows: the primary step's order, else any step's saved order.
+                let shown = each.iter().flatten().next().copied();
+                let primary = each[0].or(shown);
+                // Steps whose order differs from the one shown (including steps with none):
+                // saving the role gives them all the same order.
+                let older: Vec<&str> = if shown.is_some() {
+                    work.routing_roles
+                        .iter()
+                        .zip(&each)
+                        .filter(|(_, c)| c.map(|c| &c.entries) != primary.map(|c| &c.entries))
+                        .map(|(r, _)| *r)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                json!({
+                    "id": work.id,
+                    "routing_roles": work.routing_roles,
+                    "saved": each.iter().all(Option::is_some),
+                    "entries": primary.map_or_else(Vec::new, |c| c.entries.iter().map(entry_view).collect()),
+                    "rules": primary.and_then(|c| c.policy.role_models.clone()),
+                    "older_orders": older,
+                })
+            })
             .collect();
-        (!entries.is_empty()).then(|| ProviderChain {
-            id: "signed-in-providers".into(),
-            scope: Default::default(),
-            entries,
-            policy: Default::default(),
+        let needs_ranking = roles.iter().any(|r| r["saved"] == false);
+        json!({
+            "revision": chains.revision,
+            "roles": roles,
+            "suggested": suggested.iter().map(entry_view).collect::<Vec<_>>(),
+            "needs_ranking": needs_ranking,
+        })
+    }
+
+    /// Work roles (of `only`, or all) with a step that no saved chain routes for this project.
+    /// Work that needs one of them must not start: see [`crate::roles::NEEDS_RANKING`].
+    /// With no account at all there is nothing to rank: the work itself reports that no
+    /// account is ready (Settings → Providers → Accounts).
+    pub fn missing_rankings(
+        &self,
+        project_id: Option<&str>,
+        only: Option<&[&str]>,
+    ) -> Vec<&'static str> {
+        let inner = self.lock();
+        if inner.state.registry.list(false).is_empty() {
+            return Vec::new();
+        }
+        crate::roles::WORK_ROLES
+            .iter()
+            .filter(|w| only.is_none_or(|ids| ids.contains(&w.id)))
+            .filter(|w| {
+                w.routing_roles.iter().any(|r| {
+                    !inner.state.chains.is_ranked(&RoutingRequest {
+                        project: project_id.map(str::to_owned),
+                        role: Some((*r).to_owned()),
+                        ..RoutingRequest::default()
+                    })
+                })
+            })
+            .map(|w| w.id)
+            .collect()
+    }
+
+    /// Fails with [`crate::roles::NEEDS_RANKING`] when any of these work roles (or all, when
+    /// `None`) has no saved ranking for the project.
+    pub fn require_rankings(
+        &self,
+        project_id: Option<&str>,
+        only: Option<&[&str]>,
+    ) -> Result<(), HubError> {
+        let missing = self.missing_rankings(project_id, only);
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::roles::needs_ranking(project_id, &missing))
+        }
+    }
+
+    /// For work that can spend money or call out (workflows, Tamma AI runs): fails when no
+    /// account exists at all (nothing could do the work), else as [`Self::require_rankings`].
+    pub fn require_ready(
+        &self,
+        project_id: Option<&str>,
+        only: Option<&[&str]>,
+    ) -> Result<(), HubError> {
+        if self.lock().state.registry.list(false).is_empty() {
+            return Err(no_ready_provider());
+        }
+        self.require_rankings(project_id, only)
+    }
+
+    /// `provider.roles.set`: saves one or more kinds of work's rankings (each written to all of
+    /// its routing roles, keeping their switching policy, and their allow / deny rules unless
+    /// new ones are given), and/or the switching policy of every saved role ranking — which
+    /// never changes who is ranked.
+    pub fn set_roles(&self, spec: RolesSetSpec) -> Result<Value, HubError> {
+        if spec.roles.is_empty() || spec.roles.len() > crate::roles::WORK_ROLES.len() {
+            return Err(HubError::invalid("choose a ranking for 1-8 roles"));
+        }
+        let mut chains = Vec::new();
+        {
+            let inner = self.lock();
+            for ranking in &spec.roles {
+                let work = crate::roles::work_role(&ranking.role)
+                    .ok_or_else(|| HubError::invalid(format!("unknown role `{}`", ranking.role)))?;
+                if chains
+                    .iter()
+                    .any(|c: &ProviderChain| c.scope.role.as_deref() == Some(work.routing_roles[0]))
+                {
+                    return Err(HubError::invalid("each role can be ranked once"));
+                }
+                // A first ranking takes the switching settings already chosen.
+                let mut written = crate::roles::ranking_chains(work, &ranking.entries, |id| {
+                    Some(inner.state.chains.chains.get(id).map_or_else(
+                        || inner.state.chains.default_policy.clone(),
+                        |c| c.policy.clone(),
+                    ))
+                });
+                if let Some(rules) = &ranking.rules {
+                    let any = !rules.allow.is_empty() || !rules.deny.is_empty();
+                    for chain in &mut written {
+                        chain.policy.role_models = any.then(|| rules.clone());
+                    }
+                }
+                chains.extend(written);
+            }
+        }
+        let first = chains.remove(0);
+        self.set_chain(ChainSetSpec {
+            chain: first,
+            additional_chains: chains,
+            tiers: None,
+            expected_revision: spec.expected_revision,
         })
     }
 
@@ -2818,7 +3137,8 @@ impl ProviderHub {
         let fallback = self.default_chain(&req);
         let inner = self.lock();
         let configured = inner.state.chains.resolve(&req);
-        json!({"chain": configured.or(fallback.as_ref()), "automatic": configured.is_none(), "revision": inner.state.chains.revision})
+        let ranked = inner.state.chains.is_ranked(&req);
+        json!({"chain": if ranked { configured } else { fallback.as_ref().or(configured) }, "automatic": !ranked, "revision": inner.state.chains.revision})
     }
 
     /// `provider.routing.simulate`: a dry-run episode on a copy of the state.
@@ -2838,6 +3158,7 @@ impl ProviderHub {
             self.now(),
             &EpisodeInput {
                 review_authors: &[],
+                review_author_models: &[],
                 fallback: fallback.as_ref(),
                 workflow_id: &wf,
                 request: &req,
@@ -2850,6 +3171,7 @@ impl ProviderHub {
                     .target_instance_id
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
+                start_at: None,
                 unenforcing: None,
                 pin: None,
             },
@@ -2869,6 +3191,10 @@ impl ProviderHub {
             .clone()
             .ok_or_else(|| HubError::invalid("workflow_id is required"))?;
         let req = spec.request();
+        // An explicit pick is still one of the role's ranked entries, and lasts one turn.
+        if let Some(e) = self.ranking_error(&req) {
+            return Err(e);
+        }
         let fallback = self.default_chain(&req);
         let hint = if spec.target_instance_id.is_none() && spec.target_model.is_none() {
             self.model_hint(&wf, &req, spec.task.as_deref().unwrap_or(""), true)
@@ -2888,6 +3214,7 @@ impl ProviderHub {
             now,
             &EpisodeInput {
                 review_authors: &[],
+                review_author_models: &[],
                 fallback: fallback.as_ref(),
                 workflow_id: &wf,
                 request: &req,
@@ -2900,6 +3227,7 @@ impl ProviderHub {
                     .target_instance_id
                     .as_deref()
                     .map(|t| (t, spec.target_model.as_deref())),
+                start_at: None,
                 unenforcing: None,
                 pin: None,
             },
@@ -2989,9 +3317,10 @@ impl ProviderHub {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
         let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
+        // A turn without a role is Chat work: it follows the Chat ranking.
         let req = RoutingRequest {
             project: spec.project_id.clone(),
-            role: spec.role.clone(),
+            role: Some(spec.role.clone().unwrap_or_else(|| "orchestrator".into())),
             task_type: spec.task_type.clone(),
             phase: spec.phase.clone(),
         };
@@ -3002,6 +3331,11 @@ impl ProviderHub {
         let input_tokens = spec
             .estimated_input_tokens
             .unwrap_or((spec.input.len() as u64 / 4).max(1));
+        // No ranking is saved for this kind of work: never pick an account on the person's
+        // behalf. The caller asks (Settings → Providers → Roles).
+        if let Some(e) = self.ranking_error(&req) {
+            return Err(e);
+        }
         let fallback = self.default_chain(&req);
         // A pinned turn names a live account and a model that account discovered; an empty
         // model is the account's own default. The pin holds for the first admission only: once
@@ -3031,19 +3365,28 @@ impl ProviderHub {
             None => None,
         };
         let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
-        let hint = self.model_hint(&spec.workflow_id, &req, &task, false);
+        // A fast decision's model sizing never swaps a reviewer back onto the author's model.
+        let hint = if is_review(&spec) {
+            None
+        } else {
+            self.model_hint(&spec.workflow_id, &req, &task, false)
+        };
         let mut budget_excluded: BTreeSet<String> = BTreeSet::new();
         let mut attempts: Vec<Value> = Vec::new();
         // Set when the pinned account could not run and the turn fell back to the order.
         let mut pin_fallback: Option<Value> = None;
         let pinned = pin.clone();
+        // Counted on the chain a turn really walks (a review adds other models to it).
         let max_rounds = {
             let inner = self.lock();
             inner
                 .state
-                .chains
-                .resolve(&req)
-                .or(fallback.as_ref())
+                .resolve_turn_chain(
+                    &req,
+                    fallback.as_ref(),
+                    &spec.review_authors,
+                    &spec.review_author_models,
+                )
                 .map_or(1, |c| c.entries.len() + 2)
         };
         for _ in 0..max_rounds {
@@ -3061,6 +3404,7 @@ impl ProviderHub {
                     ($pin:expr) => {
                         EpisodeInput {
                             review_authors: &spec.review_authors,
+                            review_author_models: &spec.review_author_models,
                             fallback: fallback.as_ref(),
                             workflow_id: &spec.workflow_id,
                             request: &req,
@@ -3070,6 +3414,7 @@ impl ProviderHub {
                             max_output_tokens: spec.max_output_tokens,
                             budget_excluded: &budget_excluded,
                             manual: None,
+                            start_at: spec.start_at.as_ref(),
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
                         }
@@ -3138,6 +3483,11 @@ impl ProviderHub {
                         other.clone()
                     }
                 };
+                let reviewer_independence = inner.state.reviewer_independence(
+                    &selection,
+                    &spec.review_authors,
+                    &spec.review_author_models,
+                );
                 let fence = inner.attempts.begin(
                     &spec.workflow_id,
                     inst.instance_id.as_str(),
@@ -3210,7 +3560,14 @@ impl ProviderHub {
                     self.emit(events);
                     return Err(restrictions_unenforced(&attempts));
                 }
-                let lineage = inner.state.lineage_mut(&spec.workflow_id).clone();
+                // A review starts a fresh session: it never resumes or is handed the author's
+                // conversation, whichever account it lands on — even when the caller named no
+                // authors (any reviewer-role turn).
+                let lineage = if !is_review(&spec) {
+                    inner.state.lineage_mut(&spec.workflow_id).clone()
+                } else {
+                    Lineage::new(&spec.workflow_id)
+                };
                 let handoff = lineage.plan(
                     uuid::Uuid::now_v7().to_string(),
                     inst.instance_id.as_str(),
@@ -3291,6 +3648,7 @@ impl ProviderHub {
                     credential_generation: inst.credential_generation,
                     model_explanation: explanation,
                     started_at_ms: self.now(),
+                    reviewer_independence,
                 }
             };
 
@@ -3399,7 +3757,12 @@ impl ProviderHub {
             let inner = self.lock();
             let candidate_ids: Vec<String> = inner
                 .state
-                .resolve_turn_chain(req, fallback, &spec.review_authors)
+                .resolve_turn_chain(
+                    req,
+                    fallback,
+                    &spec.review_authors,
+                    &spec.review_author_models,
+                )
                 .map(|c| {
                     let studio_policy = req
                         .role
@@ -3539,7 +3902,14 @@ impl ProviderHub {
             at_ms: now,
             handoff_id: None,
         };
-        let ordinal = inner.state.lineage_mut(&spec.workflow_id).record_run(
+        // A review's session is kept apart from the author's lineage so neither resumes the
+        // other's conversation.
+        let lineage_key = if !is_review(spec) {
+            spec.workflow_id.clone()
+        } else {
+            format!("{}#review", spec.workflow_id)
+        };
+        let ordinal = inner.state.lineage_mut(&lineage_key).record_run(
             run,
             d.credential_generation,
             d.request.handoff.as_ref(),
@@ -3622,7 +3992,30 @@ impl ProviderHub {
         }
         let record = self.turn_usage_record(spec, d, &inst, &outcome, now);
         completed.payload["actualModel"] = json!(record.model);
+        // Judged on the model that actually ran (a driver may resolve or change it).
+        let reviewer_independence = inner
+            .state
+            .reviewer_independence(
+                &Selection {
+                    model: record.model.clone(),
+                    ..d.selection.clone()
+                },
+                &spec.review_authors,
+                &spec.review_author_models,
+            )
+            .or(d.reviewer_independence);
+        if let Some(independence) = reviewer_independence {
+            completed.payload["reviewer_independence"] = json!(independence);
+        }
         events.push(completed);
+        events.push(role_resolved_event(
+            spec,
+            d,
+            &inst,
+            &record.model,
+            reviewer_independence,
+        ));
+        let record_model = record.model.clone();
         let mut recorded = ProviderEvent::new(ev::TURN_USAGE_RECORDED, json!(record))
             .tag(ev::TAG_INSTANCE, inst.instance_id.as_str());
         if let Some(run) = &record.run_id {
@@ -3666,6 +4059,8 @@ impl ProviderHub {
             "ordinal": ordinal,
             "usage": outcome.usage,
             "handoff": d.request.handoff,
+            "model_used": record_model,
+            "reviewer_independence": reviewer_independence,
         }))
     }
 
@@ -3833,6 +4228,17 @@ impl ProviderHub {
                 }
                 ErrorKind::BudgetExceeded => {
                     budget_excluded.insert(inst.instance_id.fold_key());
+                    true
+                }
+                // Another model of the author's provider that cannot take the review (often one
+                // added only for a single-provider review) gives way to the next reviewer, down
+                // to the same model in a fresh session; the review never stops there.
+                ErrorKind::Unsupported | ErrorKind::Unknown
+                    if is_review(spec)
+                        && d.reviewer_independence
+                            == Some(crate::roles::ReviewerIndependence::CrossModel) =>
+                {
+                    budget_excluded.insert(entry_key(&inst, &d.selection.model));
                     true
                 }
                 ErrorKind::ContextOverflow
@@ -4675,44 +5081,6 @@ fn load_identity_salt(path: &std::path::Path) -> Result<[u8; 32], HubError> {
     }
     std::fs::rename(&tmp, path)?;
     Ok(salt)
-}
-
-/// Whether `account` may review work written by `author`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Independence {
-    /// The same signed-in account (same folder, the shared system login, or the same
-    /// identity in two folders).
-    Same,
-    /// A different signed-in identity, or a different tool altogether.
-    Independent,
-    /// A different folder of the same tool whose identity is unknown.
-    Unverified,
-}
-
-fn independence(
-    account: &crate::registry::ProviderInstance,
-    author: &crate::registry::ProviderInstance,
-) -> Independence {
-    use crate::registry::AccountHome;
-    if account.instance_id == author.instance_id {
-        return Independence::Same;
-    }
-    if account.driver.system_tool() != author.driver.system_tool() {
-        return Independence::Independent;
-    }
-    let subscriptions =
-        account.billing == Billing::Subscription && author.billing == Billing::Subscription;
-    if subscriptions
-        && account.account_home == AccountHome::System
-        && author.account_home == AccountHome::System
-    {
-        return Independence::Same;
-    }
-    match (account.identity(), author.identity()) {
-        (Some(a), Some(b)) if a == b => Independence::Same,
-        (Some(_), Some(_)) => Independence::Independent,
-        _ => Independence::Unverified,
-    }
 }
 
 /// Without any saved order, the main coding tools come first (in the order the user added

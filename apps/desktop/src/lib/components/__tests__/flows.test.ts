@@ -151,7 +151,8 @@ describe("Global views & interactive panes", () => {
     await userEvent.click(screen.getByTestId("settings-nav-providers"));
     await userEvent.click(screen.getByTestId("settings-page-providers-fallback"));
     const sim = await within(studio).findByTestId("simulate-routing");
-    expect(await within(sim).findByText("Saved order")).toBeInTheDocument();
+    // Nothing is ranked yet, so the page says work will ask instead of guessing an order.
+    expect(await within(sim).findByText(/No order chosen yet/)).toBeInTheDocument();
     expect(within(sim).getAllByRole("listitem").length).toBeGreaterThan(0);
   });
 

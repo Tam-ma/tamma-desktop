@@ -122,6 +122,8 @@ echo '{{"type":"result","subtype":"success","is_error":false,"result":"pong","se
             .lines()
             .any(|arg| arg == format!("--model={model}")));
     };
+    // A planner ranked with "the account's default" runs on the account default model.
+    hub.set_chain(spec(json!({"chain":{"id":"planning","scope":{"role":"planner"},"entries":[{"instance_id":"work","model":""}]}}))).unwrap();
     run("first", "planner", "haiku");
     hub.set_chain(spec(json!({"chain":{"id":"reviews","scope":{"role":"reviewer"},"entries":[{"instance_id":"work","model":"opus"}]}}))).unwrap();
     run("second", "reviewer", "opus");

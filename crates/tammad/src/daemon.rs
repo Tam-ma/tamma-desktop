@@ -338,6 +338,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     )
     .await;
     server_state.native = open_native(&store, &config).await;
+    server_state.workflows_use_accounts = !config.workflow_ports_injected;
     let forge_connectors = Arc::new(std::sync::OnceLock::new());
     server_state.workflows = open_workflows(
         &store,

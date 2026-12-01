@@ -18,6 +18,7 @@
   import { findModel } from "../../chat/model-picker";
   import { isMacPlatform } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
+  import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatProviderAccountLabel } from "../../usage/model";
 
@@ -127,6 +128,8 @@
       await daemon.sendOrc(text, crypto.randomUUID(), modelPick);
     } catch (cause) {
       if (!ui.draftFor(pid)) ui.setDraft(pid, text);
+      // No account is chosen for Chat yet: ask who does the work instead of showing an error.
+      if (rolesPrompt.handle(cause, pid)) return;
       error = startFailureMessage(cause, i18n.t("chat.uncertain"));
     } finally {
       sending = false;

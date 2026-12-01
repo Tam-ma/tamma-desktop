@@ -67,6 +67,14 @@ impl Fixture {
             "models": ["claude-haiku-4-5", "claude-sonnet-4-5"]
         })))
         .unwrap();
+        // The person ranked this account, with its default model, for every kind of work.
+        let roles: Vec<Value> = tamma_providers::roles::WORK_ROLES
+            .iter()
+            .map(
+                |w| json!({"role": w.id, "entries": [{"instance_id": "claude-work", "model": ""}]}),
+            )
+            .collect();
+        hub.set_roles(spec(json!({"roles": roles}))).unwrap();
         Fixture {
             _dir: dir,
             hub,

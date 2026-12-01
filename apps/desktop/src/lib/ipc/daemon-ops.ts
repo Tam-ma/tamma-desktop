@@ -12,11 +12,11 @@ export interface DiffCursorWire {
 }
 
 export interface SettingsEntry { instance_id: string; model: string }
-export interface SettingsOrder { role: string; entries: SettingsEntry[]; role_models?: {allow: string[]; deny: string[]} }
 /** The account and model a chat turn is pinned to (an empty `model` is the account's default). */
 export interface ChatModelPick { instance_id: string; model: string; options?: TurnOptions }
 /** Reasoning options for one turn; each value is checked by the daemon against the model. */
 export interface TurnOptions { reasoning_effort?: string; fast_mode?: boolean }
+export interface RoleRules { allow: string[]; deny: string[] }
 export interface DecisionRoleModelPairWire { small: string; large: string }
 export interface DecisionPointPolicyWire {
   mode: "off" | "observe" | "recommend" | "act";
@@ -29,11 +29,15 @@ export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
   | { op: "routing_order_get"; role: string; project_id?: string }
+  // Settings → Providers → Roles: each kind of work and its ranked accounts and models.
+  | { op: "roles_get"; project_id?: string }
+  // `rules` replaces the role's allow / deny rules (omitted: kept).
+  | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }
+  | { op: "routing_switching_set"; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision?: number }
   // One project's own Tamma chat model (outranks the global order for that project only).
   | { op: "project_tamma_model_set"; project_id: string; entries: SettingsEntry[]; expected_revision?: number }
   | { op: "project_tamma_model_clear"; project_id: string }
   | { op: "tamma_status"; project_id?: string }
-  | { op: "routing_order_set"; orders: SettingsOrder[]; threshold: number; within_tier: boolean; switch_back: boolean; expected_revision: number }
   | { op: "orc_chat"; project_id: string; text: string; command_id?: string; model?: ChatModelPick; options?: TurnOptions }
   | { op: "orc_approve_start"; project_id: string; proposal_id: string }
   | {
@@ -149,7 +153,7 @@ export type DaemonOp =
   | { op: "project_add"; drop_token?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
-  | { op: "thread_fork"; parent_thread_id: string; role: string; task: string; target_instance_id?: string }
+  | { op: "thread_fork"; parent_thread_id: string; role: string; task: string }
   | { op: "thread_cancel"; thread_id: string; reason?: string }
   | { op: "thread_merge_back"; thread_id: string }
   | { op: "config_resolve"; repo_path?: string; toml?: boolean }

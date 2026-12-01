@@ -1,5 +1,9 @@
-//! D9-2: local delegation — worktree children, multi-model-family review panels, explicit
-//! provider targets and live provider switches.
+//! D9-2: local delegation — worktree children, multi-model-family review panels and live
+//! provider switches.
+//!
+//! * **Roles, never accounts.** A delegated child names a role; its turns follow that role's
+//!   ranking (Settings → Providers → Roles). A `target_instance_id` / `target_model` sent by an older
+//!   caller is accepted and ignored, with a one-time notice.
 //!
 //! * **Local only (ADR-D7).** Every child turn launches through this daemon's provider hub;
 //!   a request (or workflow stage) asking for a CI runner fails with
@@ -433,30 +437,11 @@ impl Threads {
         let mut admission =
             self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
         let id = Uuid::now_v7().to_string();
-        let routing_role = role_def["routing_role"]
-            .as_str()
-            .unwrap_or(&role)
-            .to_owned();
-        let mut provider = None;
-        let mut model = None;
-        if let Some(target) = &p.target_instance_id {
-            let pinned = self.cfg.providers.pin(
-                &id,
-                &routing_role,
-                &parent.project_id,
-                target,
-                p.target_model.as_deref(),
-            )?;
-            provider = pinned["selected"]["instance_id"]
-                .as_str()
-                .map(str::to_owned)
-                .or(Some(target.clone()));
-            model = pinned["selected"]["model"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| p.target_model.clone());
-            admission["provider"] =
-                json!({"instance_id": provider, "model": model, "explicit": true});
+        // An account or model named by an older caller no longer pins the child: the role's
+        // ranking decides (and falls back down it).
+        let ignored_pin = p.target_instance_id.is_some() || p.target_model.is_some();
+        if ignored_pin {
+            admission["provider"] = json!({"ignored_pin": true});
         }
         let fork = match &p.fork_from {
             Some(src) => Some(self.fork_point(&parent, src)?),
@@ -476,9 +461,9 @@ impl Threads {
             autonomy,
             requires_approval: p.requires_approval.unwrap_or(false),
             one_shot: p.one_shot.unwrap_or(true),
-            target_instance_id: p.target_instance_id.clone(),
-            provider_instance_id: provider,
-            model_id: model,
+            target_instance_id: None,
+            provider_instance_id: None,
+            model_id: None,
             panel_id: None,
             family: None,
             fork_of: fork.as_ref().map(|f| f.0.clone()),
@@ -520,7 +505,14 @@ impl Threads {
             self.kick(&child.thread_id);
         }
         let view = self.read(|c| load_thread(c, &child.thread_id))?.view();
-        Ok(json!({"thread": view, "admission": admission, "launch": "local"}))
+        let mut out = json!({"thread": view, "admission": admission, "launch": "local"});
+        if ignored_pin {
+            out["ignored_pin"] = json!(true);
+            if let Some(notice) = pin_notice_once() {
+                out["notice"] = json!(notice);
+            }
+        }
+        Ok(out)
     }
 
     /// The pinned fork point of `src` (same tree only) plus the context that seeds the fork.
@@ -677,53 +669,51 @@ impl Threads {
             .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
             .unwrap_or_else(|| role.clone());
 
-        // Pick distinct families from admitted accounts (the hub enforces chain membership,
-        // eligibility and quota on every pin).
+        // Members come from the role's ranking, in order, one per model family. Each member's
+        // turn starts at its entry and falls back down the same ranking (never a pin).
+        let ranking = self
+            .cfg
+            .providers
+            .ranking(&routing_role, &parent.project_id)?;
+        if ranking.is_empty() {
+            return Err(needs_ranking(&routing_role, &parent.project_id));
+        }
         let inventory = self.cfg.providers.inventory()?;
         let mut members: Vec<(String, String, String, String)> = Vec::new(); // (thread, family, instance, model)
         let mut families = BTreeSet::new();
         let mut rejected = Vec::new();
-        for acct in &inventory {
+        for (instance, model) in &ranking {
             if u64::try_from(members.len()).unwrap_or(u64::MAX) >= want {
                 break;
             }
+            let Some(acct) = inventory.iter().find(|a| {
+                a["instance_id"]
+                    .as_str()
+                    .is_some_and(|id| id.eq_ignore_ascii_case(instance))
+            }) else {
+                rejected.push(
+                    json!({"instance_id": instance, "model": model, "code": "unknown_account"}),
+                );
+                continue;
+            };
             if acct["enabled"] == json!(false)
                 || matches!(acct["status"].as_str(), Some("exhausted" | "cooldown"))
             {
+                rejected
+                    .push(json!({"instance_id": instance, "model": model, "code": "unavailable"}));
                 continue;
             }
-            let Some(instance) = acct["instance_id"].as_str() else {
+            let fam = model_family(model, acct["vendor"].as_str());
+            if distinct && families.contains(&fam) {
                 continue;
-            };
-            let vendor = acct["vendor"].as_str();
-            let models: Vec<&str> = acct["models"]
-                .as_array()
-                .map(|m| m.iter().filter_map(Value::as_str).collect())
-                .unwrap_or_default();
-            for m in models {
-                let fam = model_family(m, vendor);
-                if distinct && families.contains(&fam) {
-                    continue;
-                }
-                let thread = Uuid::now_v7().to_string();
-                match self.cfg.providers.pin(
-                    &thread,
-                    &routing_role,
-                    &parent.project_id,
-                    instance,
-                    Some(m),
-                ) {
-                    Ok(v) => {
-                        let model = v["selected"]["model"].as_str().unwrap_or(m).to_owned();
-                        families.insert(fam.clone());
-                        members.push((thread, fam, instance.to_owned(), model));
-                        break;
-                    }
-                    Err(e) => rejected.push(
-                        json!({"instance_id": instance, "model": m, "code": e.stable_code()}),
-                    ),
-                }
             }
+            families.insert(fam.clone());
+            members.push((
+                Uuid::now_v7().to_string(),
+                fam,
+                instance.clone(),
+                model.clone(),
+            ));
         }
         if u64::try_from(members.len()).unwrap_or(0) < want {
             return Err(ThreadsError::conflict(
@@ -774,7 +764,7 @@ impl Threads {
                     autonomy,
                     requires_approval: false,
                     one_shot: true,
-                    target_instance_id: Some(instance.clone()),
+                    target_instance_id: None,
                     provider_instance_id: Some(instance.clone()),
                     model_id: Some(model.clone()),
                     panel_id: Some(panel_id.clone()),
@@ -898,31 +888,44 @@ impl Threads {
             .role(&row.role_id)
             .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
             .unwrap_or_else(|| row.role_id.clone());
-        let pinned = self.cfg.providers.pin(
-            &row.thread_id,
-            &routing_role,
-            &row.project_id,
-            &p.instance_id,
-            p.model.as_deref(),
-        )?;
-        let instance = pinned["selected"]["instance_id"]
-            .as_str()
-            .unwrap_or(&p.instance_id)
-            .to_owned();
-        let model = pinned["selected"]["model"]
-            .as_str()
-            .map(str::to_owned)
-            .or(p.model.clone());
+        // The person's choice must be in the role's ranking; it runs the next turn only.
+        let ranking = self.cfg.providers.ranking(&routing_role, &row.project_id)?;
+        let Some((instance, model)) = ranking
+            .iter()
+            .find(|(i, m)| {
+                i.eq_ignore_ascii_case(&p.instance_id)
+                    && p.model.as_deref().is_none_or(|want| want == m)
+            })
+            .cloned()
+        else {
+            return Err(ThreadsError::conflict(
+                codes::ADMISSION_DENIED,
+                format!(
+                    "`{}` is not in the ranking for this kind of work (Settings → Providers → Roles)",
+                    p.instance_id
+                ),
+            ));
+        };
+        let model = Some(model).filter(|m| !m.is_empty());
         self.tx(|tx| {
             let mut row = load_thread(tx, &p.thread_id)?;
             guard_live(&row)?;
             let previous = row.provider_instance_id.clone();
-            row.target_instance_id = Some(instance.clone());
+            // A live switch the person asked for: it starts the thread's next turn only.
+            // Nothing is pinned, so the turns after it follow the role's ranking again.
             row.provider_instance_id = Some(instance.clone());
             row.model_id = model.clone();
+            if let Some(o) = row.options.as_object_mut() {
+                o.insert(
+                    crate::tree::NEXT_TURN_START.into(),
+                    json!({"instance_id": instance, "model": model.clone().unwrap_or_default()}),
+                );
+            } else {
+                row.options = json!({crate::tree::NEXT_TURN_START: {"instance_id": instance, "model": model.clone().unwrap_or_default()}});
+            }
             tx.execute(
-                "UPDATE threads SET target_instance_id = ?2, provider_instance_id = ?2, model_id = ?3, updated_at = ?4 WHERE thread_id = ?1",
-                params![row.thread_id, instance, model, now()],
+                "UPDATE threads SET provider_instance_id = ?2, model_id = ?3, options = ?4, updated_at = ?5 WHERE thread_id = ?1",
+                params![row.thread_id, instance, model, row.options.to_string(), now()],
             )?;
             if previous.as_deref() != Some(instance.as_str()) {
                 self.provider_switched(tx, &row, previous.as_deref().unwrap_or("unassigned"), &instance, model.as_deref(), "manual", None)?;
@@ -930,6 +933,16 @@ impl Threads {
             Ok(json!({"thread_id": row.thread_id, "provider_instance_id": instance, "model_id": model, "previous": previous}))
         })
     }
+}
+
+/// The notice for an ignored account pin, once per process.
+fn pin_notice_once() -> Option<&'static str> {
+    static SHOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if SHOWN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    tracing::info!("a delegation named an account; it follows the role's ranking instead");
+    Some("The account chosen for this work was not used. Work now follows each role's ranking in Settings → Providers → Roles.")
 }
 
 fn record_fork(
@@ -1138,4 +1151,13 @@ pub(crate) fn panel_member_settled(
         params![parent, json!({"panel_id": panel_id, "result": result}).to_string(), now()],
     )?;
     Ok(())
+}
+
+/// No ranking is saved for this kind of work: ask, never pick accounts for the person.
+fn needs_ranking(routing_role: &str, project_id: &str) -> ThreadsError {
+    tamma_providers::roles::needs_ranking(
+        Some(project_id),
+        &[tamma_providers::roles::work_role_id(Some(routing_role))],
+    )
+    .into()
 }

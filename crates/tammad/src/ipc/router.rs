@@ -86,6 +86,9 @@ pub struct ServerState {
     pub workspace_roots: Vec<std::path::PathBuf>,
     /// Provider accounts, routing and spend guards; `None` if its state failed to open.
     pub providers: Option<Arc<tamma_providers::ProviderHub>>,
+    /// Workflows and Chat run on the provider accounts (not on injected ports), so starting
+    /// them needs every role's ranking first.
+    pub workflows_use_accounts: bool,
     /// Documents, workflows, the resident orchestrator, governance and schedules (Epic D4);
     /// `None` if its state failed to open.
     pub workflows: Option<Arc<tamma_workflows::Workflows>>,
@@ -153,6 +156,7 @@ impl ServerState {
             )),
             workspace_roots: Vec::new(),
             providers: None,
+            workflows_use_accounts: true,
             workflows: None,
             connectors: None,
             threads: None,
@@ -903,6 +907,7 @@ async fn dispatch(
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     super::governance::enforce_if_required(state, peer, method, raw.as_ref()).await?;
+    super::providers::require_rankings(state, method, raw.as_ref())?;
     if method.starts_with("worktree.") {
         return super::workspace::dispatch(state, method, raw).await;
     }

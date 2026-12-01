@@ -53,7 +53,7 @@ export class DemoOps {
   private localConfig = new Map<string, unknown>();
   private decisionKeyPresent = false;
   private decisionKeyLast4: string | null = null;
-  private orders: import("../../lib/ipc/daemon-ops").SettingsOrder[] = [];
+  private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
@@ -242,11 +242,13 @@ export class DemoOps {
           price_book_version: "demo-2026-11",
           note: "imputed_subscription_value_usd is informational and never counts against cash budgets",
         };
-      case "routing_order_set":
-        this.orders = op.orders;
+      case "routing_switching_set":
+        return { revision: 1 };
+      case "roles_set":
+        for (const r of op.roles) this.rankings = [...this.rankings.filter((x) => x.role !== r.role), r];
         return { revision: 1 };
       case "routing_order_get":
-        return {revision: this.orders.length ? 1 : 0, automatic: !this.orders.length, chain: this.orders.find(o => o.role === op.role)};
+        return {revision: this.rankings.length ? 1 : 0, automatic: !this.rankings.length, chain: this.rankings[0]};
       case "governance_dial_get": return { value: this.state().autonomy };
       case "routing_simulate":
         return this.simulate(op.role ?? "coder");

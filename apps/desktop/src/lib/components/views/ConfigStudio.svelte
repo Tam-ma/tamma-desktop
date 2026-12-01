@@ -3,18 +3,13 @@
   import {
     PRESET_IDS,
     PRESET_META,
-    ROLES,
     TASK_KINDS,
-    TASK_ROLE,
-    eligibleForRole,
 
     cloneConfig,
     diffConfig,
     fromToml,
     markCustom,
-    modelLabel,
     presetConfig,
-    providerOf,
     resetSection,
 
     toToml,
@@ -22,7 +17,6 @@
     type ConfigIssue,
     type ConfigSection,
     type PresetId,
-    type Role,
     type StudioConfig,
     type TaskKind,
   } from "../../config/studio";
@@ -42,11 +36,11 @@
    * `page` it renders everything, as before. One instance serves every page, so
    * the draft and its Apply bar carry across them.
    */
-  type StudioPage = "presets" | "approvals" | "fallback" | "task-models" | "roles" | "file" | "layers" | "assistant";
+  type StudioPage = "presets" | "approvals" | "fallback" | "file" | "layers" | "assistant";
   let { page = undefined }: { page?: StudioPage } = $props();
   const show = (...pages: StudioPage[]): boolean => page === undefined || pages.includes(page);
-  const editorPage = $derived(show("approvals", "fallback", "task-models", "roles", "file"));
-  const railPage = $derived(show("presets", "fallback", "task-models", "layers", "assistant"));
+  const editorPage = $derived(show("approvals", "fallback", "file"));
+  const railPage = $derived(show("presets", "fallback", "layers", "assistant"));
 
   const committed = $derived({...daemon.state.config, autonomy: daemon.state.autonomy});
   let draft = $state<StudioConfig>(cloneConfig(daemon.state.config));
@@ -143,32 +137,6 @@
     if (!prev) return;
     if (await apply(prev, { undo: true })) history = history.slice(0, -1);
   }
-
-  // -- task priority & role chips ------------------------------------------
-  function move(kind: TaskKind, i: number, dir: -1 | 1): void {
-    edit((c) => {
-      const list = c.tasks[kind];
-      const j = i + dir;
-      const a = list[i];
-      const b = list[j];
-      if (a === undefined || b === undefined) return;
-      list[i] = b;
-      list[j] = a;
-    });
-  }
-  const removeModel = (kind: TaskKind, model: string) => edit((c) => (c.tasks[kind] = c.tasks[kind].filter((m) => m !== model)));
-  const addModel = (kind: TaskKind, model: string) => model && edit((c) => c.tasks[kind].includes(model) || c.tasks[kind].push(model));
-  const models = $derived([...new Set(daemon.choices.map(c => c.key))].map((id) => ({ id, label: modelLabel(id) })));
-  const accountIds = $derived([...new Set(daemon.choices.map(c => c.instance_id))]);
-  function choiceLabel(key: string): string {
-    const c = daemon.choices.find(choice => choice.key === key);
-    return c?.accountLabel ? `${c.accountLabel} · ${c.model || i18n.t("accountModel.auto")}` : modelLabel(key);
-  }
-  const roleEntries = $derived([...new Set(models.map((m) => providerOf(m.id)))].concat(models.filter(m => !m.id.endsWith("#default")).map((m) => m.id)));
-  const addRole = (role: Role, list: "allow" | "deny", entry: string) =>
-    entry && edit((c) => c.roles[role][list].includes(entry) || c.roles[role][list].push(entry));
-  const removeRole = (role: Role, list: "allow" | "deny", entry: string) =>
-    edit((c) => (c.roles[role][list] = c.roles[role][list].filter((e) => e !== entry)));
 
   let simTask = $state<TaskKind>("coding");
   let refresh = $state(0);
@@ -346,71 +314,6 @@
         </section>
         {/if}
 
-        {#if show("task-models")}
-        <section class="card p-4" aria-label="Per-task model priority">
-          {@render sectionHead("Per-task model priority", "Try available models in this order.", "tasks")}
-          <div class="flex flex-col divide-y divide-line">
-            {#each TASK_KINDS as kind (kind)}
-              <div class="flex flex-wrap items-center gap-1.5 py-2.5" data-testid="priority-{kind}">
-                <span class="w-24 shrink-0 text-xs font-medium text-muted">{TASK_LABEL[kind]}</span>
-                {#each draft.tasks[kind] as model, i (model)}
-                  <span class="chip gap-0.5 bg-surface-2 pr-0.5">
-                    <span class="mr-0.5 font-mono text-2xs text-faint">{i + 1}</span>{choiceLabel(model)}
-                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} earlier for {kind}" disabled={i === 0} onclick={() => move(kind, i, -1)}><Icon name="chevronUp" size={12} /></button>
-                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-fg disabled:opacity-30" aria-label="Move {modelLabel(model)} later for {kind}" disabled={i === draft.tasks[kind].length - 1} onclick={() => move(kind, i, 1)}><Icon name="chevronDown" size={12} /></button>
-                    <button type="button" class="rounded p-0.5 text-muted hover:bg-raised hover:text-danger" aria-label="Remove {modelLabel(model)} from {kind}" onclick={() => removeModel(kind, model)}><Icon name="x" size={12} /></button>
-                  </span>
-                {/each}
-                <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add model to {kind}" value="" onchange={(e) => { addModel(kind, e.currentTarget.value); e.currentTarget.value = ""; }}>
-                  <option value="">＋ Add</option>
-                  {#each accountIds as id (id)}
-                    {@const choices = daemon.choices.filter(c => c.instance_id === id && !draft.tasks[kind].includes(c.key) && !eligibleForRole(draft, TASK_ROLE[kind], c.key, c))}
-                    {#if choices.length}
-                      <optgroup label={choices[0]?.accountLabel ?? id}>
-                        {#each choices as c (c.key)}
-                          <option value={c.key}>{choiceLabel(c.key)}</option>
-                        {/each}
-                      </optgroup>
-                    {/if}
-                  {/each}
-                </select>
-              </div>
-            {/each}
-          </div>
-        </section>
-        {/if}
-
-        {#if show("roles")}
-        <section class="card p-4" aria-label="Role policy">
-          {@render sectionHead("Role allow / deny", "Chips name a provider (all its models) or one model.", "roles")}
-          <div class="flex flex-col divide-y divide-line">
-            {#each ROLES as role (role)}
-              <div class="grid grid-cols-[5rem_1fr] items-start gap-2 py-2.5" data-testid="role-{role}">
-                <span class="pt-1 text-xs font-medium text-muted capitalize">{role}</span>
-                <div class="flex flex-col gap-1.5">
-                  {#each ["allow", "deny"] as const as list (list)}
-                    <div class="flex flex-wrap items-center gap-1.5">
-                      <span class="w-9 text-2xs {list === 'allow' ? 'text-ok' : 'text-danger'}">{list}</span>
-                      {#each draft.roles[role][list] as entry (entry)}
-                        <button type="button" class="chip {list === 'allow' ? 'border-ok/40 bg-ok/10 text-ok' : 'border-danger/40 bg-danger/10 text-danger'} hover:line-through" aria-label="Remove {entry} from {role} {list}" onclick={() => removeRole(role, list, entry)}>
-                          {entry.includes("/") ? modelLabel(entry) : entry}<Icon name="x" size={11} />
-                        </button>
-                      {/each}
-                      <select class="field !h-6 !w-auto !px-1.5 text-xs" aria-label="Add to {role} {list}" value="" onchange={(e) => { addRole(role, list, e.currentTarget.value); e.currentTarget.value = ""; }}>
-                        <option value="">＋</option>
-                        {#each roleEntries.filter((x) => !draft.roles[role][list].includes(x)) as x (x)}
-                          <option value={x}>{x.includes("/") ? modelLabel(x) : `${x} (all)`}</option>
-                        {/each}
-                      </select>
-                    </div>
-                  {/each}
-                </div>
-              </div>
-            {/each}
-          </div>
-        </section>
-        {/if}
-
         {#if page === undefined}
         <AgentsMessagingSection />
 
@@ -458,7 +361,7 @@
 
     <!-- Side rail -->
     <div class="flex min-w-0 flex-col gap-4" hidden={!railPage}>
-      {#if show("fallback", "task-models")}
+      {#if show("fallback")}
       <section class="card p-4" aria-label="Simulate routing" data-testid="simulate-routing">
         <div class="mb-3 flex items-center gap-2">
           <Icon name="play" size={15} class="text-faint" />

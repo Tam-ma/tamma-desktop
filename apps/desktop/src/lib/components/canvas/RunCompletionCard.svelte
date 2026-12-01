@@ -12,6 +12,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { CompletionNextStep, RunCompletionItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
+  import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
@@ -69,7 +70,8 @@
         daemon.selectProject(completion.projectId);
       }
       await daemon.sendOrc(step.label, crypto.randomUUID());
-    } catch {
+    } catch (cause) {
+      if (rolesPrompt.handle(cause, completion.projectId ?? undefined)) return;
       actionError = i18n.t("completion.nextStepError");
     } finally {
       busy = false;

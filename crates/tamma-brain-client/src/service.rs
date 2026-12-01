@@ -741,12 +741,9 @@ impl BrainService {
         self.run_with_executor(p, exec, None).await
     }
 
-    async fn run_with_executor(
-        &self,
-        p: RunStartParams,
-        exec: Arc<dyn ExactCallExecutor>,
-        observer: Option<LocalRunObserver>,
-    ) -> BrainResult<Value> {
+    /// Fails exactly as `brain.run.start` would before contacting Tamma AI: free mode, signed
+    /// out, this device not registered, or the notice not accepted (zero network I/O).
+    pub fn check_can_run(&self) -> BrainResult<()> {
         self.require_enabled()?;
         if !self.signed_in() {
             return Err(BrainClientError::NotSignedIn);
@@ -754,6 +751,19 @@ impl BrainService {
         if !self.store.settings()?.device_registered {
             return Err(BrainClientError::DeviceNotRegistered);
         }
+        if !self.store.workflow_consent()? {
+            return Err(BrainClientError::ConsentRequired);
+        }
+        Ok(())
+    }
+
+    async fn run_with_executor(
+        &self,
+        p: RunStartParams,
+        exec: Arc<dyn ExactCallExecutor>,
+        observer: Option<LocalRunObserver>,
+    ) -> BrainResult<Value> {
+        self.check_can_run()?;
         let req = StartRunRequest {
             workflow_id: p.workflow_id.trim().to_owned(),
             issue: IssueContext {

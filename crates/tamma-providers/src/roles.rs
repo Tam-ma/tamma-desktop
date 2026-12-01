@@ -1,0 +1,358 @@
+//! Roles: the kinds of work Tamma routes, and the ordered account + model list behind each.
+//!
+//! Workflows, delegations and Tamma AI runs name a *role* (`implementer`, `reviewer`, …),
+//! never an account. Each role resolves through its saved ranking (a [`ProviderChain`] with
+//! id `desktop-<routing role>`): the first available entry runs the turn and the hub falls
+//! back down the list when one is out of quota, unavailable or failing.
+//!
+//! The Roles settings page groups the routing roles into a short list of kinds of work
+//! ([`WORK_ROLES`]). Saving a work role writes the same ranking to each of its routing roles,
+//! keeping any switching policy and allow / deny rules already saved for them.
+//!
+//! Reviews add one rule ([`ReviewerIndependence`]): the reviewer is the first entry from a
+//! different provider than the author, else a different model from the same provider, else
+//! the same model in a fresh session that sees none of the author's conversation. A review
+//! never blocks because a second provider is missing.
+
+use serde::{Deserialize, Serialize};
+
+use crate::chains::{ChainEntry, ProviderChain, SwitchPolicy};
+use crate::registry::{ProviderInstance, Registry};
+
+/// Stable code (in `data.code`) when work needs a role that has no saved ranking. Nothing is
+/// ever routed to an account the person did not put in order: the caller asks instead (the
+/// app opens Settings → Providers → Roles; the command line says where to choose).
+pub const NEEDS_RANKING: &str = "ROLES.NEEDS_RANKING";
+
+/// What a person reads when a role has no ranking yet.
+pub const NEEDS_RANKING_MESSAGE: &str = "Choose which accounts do each kind of work first: in Tamma, open Settings → Providers → Roles.";
+
+/// The [`NEEDS_RANKING`] error for these work roles (ids from [`WORK_ROLES`]).
+pub fn needs_ranking(project_id: Option<&str>, roles: &[&str]) -> crate::HubError {
+    crate::HubError::new(tamma_core::ErrorCode::Conflict, NEEDS_RANKING_MESSAGE).with_data(
+        serde_json::json!({
+            "code": NEEDS_RANKING,
+            "reason": NEEDS_RANKING,
+            "project_id": project_id,
+            "roles": roles,
+        }),
+    )
+}
+
+/// The work role id a routing role belongs to, or the routing role itself when unknown.
+pub fn work_role_id(routing_role: Option<&str>) -> &str {
+    match routing_role {
+        Some(r) => work_role_of(r).map_or(r, |w| w.id),
+        None => "chat",
+    }
+}
+
+/// One kind of work on the Roles page and the routing roles it covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct WorkRole {
+    pub id: &'static str,
+    /// Routing roles (as workflows and agents name them). The first one is primary: its saved
+    /// ranking is what the page shows.
+    pub routing_roles: &'static [&'static str],
+}
+
+/// The kinds of work, Chat (the project's Tamma) first.
+pub const WORK_ROLES: &[WorkRole] = &[
+    WorkRole {
+        id: "chat",
+        routing_roles: &["orchestrator"],
+    },
+    WorkRole {
+        id: "developer",
+        routing_roles: &["implementer", "debugger", "repairer", "devops"],
+    },
+    WorkRole {
+        id: "tester",
+        routing_roles: &["tester"],
+    },
+    WorkRole {
+        id: "architect",
+        routing_roles: &["architect", "planner"],
+    },
+    WorkRole {
+        id: "reviewer",
+        routing_roles: &["reviewer", "security"],
+    },
+    WorkRole {
+        id: "writer",
+        routing_roles: &["tech-writer"],
+    },
+    WorkRole {
+        id: "ux_designer",
+        routing_roles: &["ux-designer"],
+    },
+    WorkRole {
+        id: "lead",
+        routing_roles: &["researcher", "analyst", "triager"],
+    },
+];
+
+/// The work role by its page id.
+pub fn work_role(id: &str) -> Option<&'static WorkRole> {
+    WORK_ROLES.iter().find(|r| r.id == id)
+}
+
+/// The work role a routing role belongs to (aliases such as `coder` or `orc` included).
+pub fn work_role_of(routing_role: &str) -> Option<&'static WorkRole> {
+    let role = canonical_role(routing_role);
+    WORK_ROLES
+        .iter()
+        .find(|w| w.routing_roles.contains(&role.as_str()))
+}
+
+/// The routing role a role name stands for (`orc` is `orchestrator`, `coder` is
+/// `implementer`, ...): names of the same kind of work route, and count as ranked, alike.
+pub fn canonical_role(role: &str) -> String {
+    let role = role.trim().to_ascii_lowercase();
+    match role.as_str() {
+        "orc" => "orchestrator".into(),
+        "coder" | "developer" | "senior_developer" => "implementer".into(),
+        "writer" | "tech_writer" => "tech-writer".into(),
+        "ux_designer" => "ux-designer".into(),
+        "qa" | "qa-lead" => "tester".into(),
+        r if r.starts_with("reviewer-") => "reviewer".into(),
+        _ => role,
+    }
+}
+
+/// The id of the saved ranking for one routing role (shared with the per-task settings).
+pub fn chain_id(routing_role: &str) -> String {
+    format!("desktop-{routing_role}")
+}
+
+/// One work role's ranking written to each of its routing roles. An existing chain keeps its
+/// switching policy and allow / deny rules; a new one gets the default policy.
+pub fn ranking_chains(
+    role: &WorkRole,
+    entries: &[ChainEntry],
+    existing: impl Fn(&str) -> Option<SwitchPolicy>,
+) -> Vec<ProviderChain> {
+    role.routing_roles
+        .iter()
+        .map(|routing| {
+            let id = chain_id(routing);
+            ProviderChain {
+                policy: existing(&id).unwrap_or_default(),
+                id,
+                scope: crate::chains::ChainScope {
+                    role: Some((*routing).to_owned()),
+                    ..Default::default()
+                },
+                entries: entries.to_vec(),
+            }
+        })
+        .collect()
+}
+
+/// How independent a reviewer is from the work's author. The wire names match the Tamma AI
+/// decision service (`cross_provider_unavailable` there means the run fell back past
+/// [`ReviewerIndependence::CrossProvider`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewerIndependence {
+    /// A different provider (company) than every author.
+    CrossProvider,
+    /// The same provider as an author, but a different model.
+    CrossModel,
+    /// The same model, in a fresh session holding none of the author's conversation.
+    FreshSession,
+}
+
+impl ReviewerIndependence {
+    pub const fn wire(self) -> &'static str {
+        match self {
+            ReviewerIndependence::CrossProvider => "cross_provider",
+            ReviewerIndependence::CrossModel => "cross_model",
+            ReviewerIndependence::FreshSession => "fresh_session",
+        }
+    }
+}
+
+/// A model name as it can be compared: lower case, without a `provider/` prefix. Empty means
+/// "the account's default".
+fn comparable(model: &str) -> String {
+    let m = model.trim().to_ascii_lowercase();
+    m.rsplit_once('/')
+        .map_or(m.clone(), |(_, tail)| tail.to_owned())
+}
+
+/// Whether two model names can be the same model (an alias such as `sonnet` matches
+/// `claude-sonnet-4-5`). Unknown (empty) matches everything: never claim more independence
+/// than is known.
+fn same_model(a: &str, b: &str) -> bool {
+    let (a, b) = (comparable(a), comparable(b));
+    a.is_empty() || b.is_empty() || a == b || a.contains(&b) || b.contains(&a)
+}
+
+/// An author of the work under review: the account and the model it actually used.
+#[derive(Debug, Clone)]
+pub struct Author<'a> {
+    pub account: &'a ProviderInstance,
+    pub model: String,
+}
+
+/// The authors of the work under review. An author whose account is gone (removed, or never
+/// known here) cannot be compared, so no reviewer can claim to be independent of it.
+#[derive(Debug, Clone, Default)]
+pub struct Authors<'a> {
+    pub known: Vec<Author<'a>>,
+    /// Some author could not be found: a review records at most [`ReviewerIndependence::FreshSession`].
+    pub unknown: bool,
+}
+
+impl<'a> Authors<'a> {
+    /// Authors from parallel lists of account ids and models (a missing model is the
+    /// account's default).
+    pub fn resolve(registry: &'a Registry, accounts: &[String], models: &[String]) -> Self {
+        let mut out = Authors::default();
+        for (i, id) in accounts.iter().enumerate() {
+            let Some(account) = registry.get(id) else {
+                out.unknown = true;
+                continue;
+            };
+            let model = models
+                .get(i)
+                .filter(|m| !m.trim().is_empty())
+                .cloned()
+                .or_else(|| account.default_model.clone())
+                .unwrap_or_default();
+            out.known.push(Author { account, model });
+        }
+        out
+    }
+
+    fn wrote_with(&self, account: &str) -> bool {
+        self.known
+            .iter()
+            .any(|a| a.account.instance_id.as_str().eq_ignore_ascii_case(account))
+    }
+}
+
+/// How independent `account` running `model` is from the known authors (ordering only).
+fn class_of(
+    account: &ProviderInstance,
+    model: &str,
+    authors: &[Author<'_>],
+) -> ReviewerIndependence {
+    let vendor = account.driver.vendor();
+    let model = if model.trim().is_empty() {
+        account.default_model.as_deref().unwrap_or_default()
+    } else {
+        model
+    };
+    let same_company: Vec<_> = authors
+        .iter()
+        .filter(|a| a.account.driver.vendor() == vendor)
+        .collect();
+    if same_company.is_empty() {
+        ReviewerIndependence::CrossProvider
+    } else if same_company.iter().all(|a| !same_model(model, &a.model)) {
+        ReviewerIndependence::CrossModel
+    } else {
+        ReviewerIndependence::FreshSession
+    }
+}
+
+/// How independent `account` running `model` is from `authors` — what a review records. With
+/// an author that cannot be found, never more than a fresh session.
+pub fn classify(
+    account: &ProviderInstance,
+    model: &str,
+    authors: &Authors<'_>,
+) -> ReviewerIndependence {
+    if authors.unknown {
+        return ReviewerIndependence::FreshSession;
+    }
+    class_of(account, model, &authors.known)
+}
+
+/// The reviewer order for a ranking: different provider first, then a different model from
+/// the same provider, then the same model in a fresh session — each group in ranking order,
+/// another account before the author's own. When the ranking names no different model, each
+/// ranked account's first other model that the role's rules allow (`permits`) is added, so a
+/// single-provider setup still gets a second opinion. Never empty when `entries` is not.
+pub fn reviewer_order(
+    registry: &Registry,
+    entries: Vec<ChainEntry>,
+    authors: &Authors<'_>,
+    permits: impl Fn(&ProviderInstance, &str) -> bool,
+) -> Vec<ChainEntry> {
+    let class = |e: &ChainEntry| {
+        registry
+            .get(&e.instance_id)
+            .map_or(ReviewerIndependence::FreshSession, |account| {
+                class_of(account, &e.model, &authors.known)
+            })
+    };
+    let mut out = entries;
+    if !out
+        .iter()
+        .any(|e| class(e) == ReviewerIndependence::CrossModel)
+    {
+        let mut extra: Vec<ChainEntry> = Vec::new();
+        for e in &out {
+            let Some(account) = registry.get(&e.instance_id) else {
+                continue;
+            };
+            let other = account.models.iter().find(|m| {
+                !m.trim().is_empty()
+                    && permits(account, m)
+                    && class_of(account, m, &authors.known) == ReviewerIndependence::CrossModel
+                    && !out.iter().chain(&extra).any(|x| {
+                        x.instance_id.eq_ignore_ascii_case(&e.instance_id) && x.model == **m
+                    })
+            });
+            if let Some(model) = other {
+                extra.push(ChainEntry {
+                    instance_id: e.instance_id.clone(),
+                    model: model.clone(),
+                    tier: None,
+                    allow_roles: e.allow_roles.clone(),
+                    deny_roles: e.deny_roles.clone(),
+                });
+            }
+        }
+        out.extend(extra);
+    }
+    // Stable: ranking order is kept within each group. Within a group another signed-in
+    // account goes before the author's own (its sessions and history are separate).
+    out.sort_by_key(|e| (class(e), authors.wrote_with(&e.instance_id)));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_routing_role_belongs_to_exactly_one_work_role() {
+        let mut seen = std::collections::BTreeSet::new();
+        for role in WORK_ROLES {
+            for r in role.routing_roles {
+                assert!(seen.insert(*r), "{r} is listed twice");
+            }
+        }
+        assert_eq!(WORK_ROLES[0].id, "chat", "Chat is always first");
+        assert_eq!(work_role_of("reviewer-security").unwrap().id, "reviewer");
+        assert_eq!(work_role_of("coder").unwrap().id, "developer");
+        assert_eq!(work_role_of("orc").unwrap().id, "chat");
+        assert_eq!(work_role_of("ux_designer").unwrap().id, "ux_designer");
+        assert!(work_role_of("unknown").is_none());
+    }
+
+    #[test]
+    fn model_aliases_compare_as_the_same_model() {
+        assert!(same_model("sonnet", "claude-sonnet-4-5"));
+        assert!(same_model("anthropic/claude-opus-5-5", "claude-opus-5-5"));
+        assert!(!same_model("claude-haiku-5-5", "claude-opus-5-5"));
+        assert!(
+            same_model("", "claude-opus-5-5"),
+            "unknown is never independent"
+        );
+    }
+}

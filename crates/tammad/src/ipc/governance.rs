@@ -194,6 +194,20 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("answer approval decisions")
         }
         "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
+        // Role rankings are routing chains: every write to a chain changes who does the work,
+        // so none of them may come from an agent or a client without the Desktop session.
+        "provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove" => {
+            Some("change which accounts do each kind of work")
+        }
+        // A person's pick of the account for a workflow's next turn.
+        "provider.routing.select" => Some("choose which account does the next turn"),
+        "provider.routing.switching.set" => Some("change how Tamma switches AI accounts"),
+        // A person's pick of the account, model or options for one turn (the message box, a
+        // live switch). The ranking is still checked; only Desktop may make the pick.
+        "orc.chat" | "provider.turn.run" if names_turn_pick(raw) => {
+            Some("choose the account or model for a turn")
+        }
+        "thread.switch_provider" => Some("choose which account does a thread's next turn"),
         m if m.starts_with("pty.") => Some("control daemon terminals"),
         "command.submit" if submit_contains_governance_event(raw) => {
             Some("submit governance or approval events")
@@ -206,6 +220,13 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         }
         _ => None,
     }
+}
+
+/// Whether a turn request names its own account, model, options or starting entry.
+fn names_turn_pick(raw: Option<&Value>) -> bool {
+    ["model", "options", "start_at"]
+        .iter()
+        .any(|k| raw.and_then(|v| v.get(*k)).is_some_and(|v| !v.is_null()))
 }
 
 fn has_confirmed_flag(raw: Option<&Value>) -> bool {
@@ -589,6 +610,12 @@ mod tests {
             "lawh.decision_answer",
             "reading_room.decision_answer",
             "provider.account.login.terminal",
+            "provider.roles.set",
+            "provider.routing.chain.set",
+            "provider.routing.chain.remove",
+            "provider.routing.select",
+            "provider.routing.switching.set",
+            "thread.switch_provider",
             "pty.spawn",
             "pty.write",
             "pty.resize",
@@ -644,6 +671,29 @@ mod tests {
             Some(&json!({"events": [{"type": "WORKFLOW.START.COMPLETED"}]}))
         )
         .is_none());
+        // A turn's own pick is Desktop-only; an ordinary message or turn is not.
+        for (method, pick) in [
+            (
+                "orc.chat",
+                json!({"model": {"instance_id": "work", "model": "opus"}}),
+            ),
+            ("orc.chat", json!({"options": {"fast_mode": true}})),
+            (
+                "provider.turn.run",
+                json!({"model": {"instance_id": "work", "model": ""}}),
+            ),
+            (
+                "provider.turn.run",
+                json!({"start_at": {"instance_id": "work", "model": ""}}),
+            ),
+        ] {
+            assert!(
+                required_action(method, Some(&pick)).is_some(),
+                "{method} {pick}"
+            );
+        }
+        assert!(required_action("orc.chat", Some(&json!({"text": "hi", "model": null}))).is_none());
+        assert!(required_action("provider.turn.run", Some(&json!({"input": "hi"}))).is_none());
         assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": true}))).is_some());
         assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": false}))).is_none());
         assert!(required_action("thread.delegate", Some(&json!({"confirmed": true}))).is_some());
@@ -663,6 +713,77 @@ mod tests {
                 "{allowed} must remain callable without a Desktop capability session"
             );
         }
+    }
+
+    /// A Windows process table as `(pid, recorded parent, created at)`.
+    fn table(rows: &[(u32, u32, u64)]) -> (HashMap<u32, u32>, HashMap<u32, u64>) {
+        (
+            rows.iter().map(|r| (r.0, r.1)).collect(),
+            rows.iter().map(|r| (r.0, r.2)).collect(),
+        )
+    }
+
+    /// Windows keeps a dead parent's PID on its children. Desktop's parent (explorer) was
+    /// started by a logon process that has exited; when a provider launched later gets that
+    /// PID, Desktop is still not an agent's descendant.
+    #[test]
+    fn a_reused_parent_pid_never_makes_a_person_look_like_an_agent() {
+        // 600 is explorer's recorded parent: the exited logon process's PID, now reused by a
+        // provider (created at 900) that tammad launched for an unrelated workflow.
+        let (parents, created) = table(&[
+            (4, 0, 1),
+            (700, 600, 100),  // explorer
+            (800, 700, 200),  // Tamma Desktop
+            (600, 1000, 900), // provider that got the reused PID
+            (1000, 4, 50),    // tammad
+        ]);
+        let tracked = HashSet::from([600]);
+        assert!(!walk_parents_intersects(800, &parents, &tracked, 0, |p| {
+            created.get(&p).copied()
+        }));
+        // Without creation times the stale link alone decides: the old refusal.
+        assert!(walk_parents_intersects(800, &parents, &tracked, 0, |_| {
+            None
+        }));
+    }
+
+    #[test]
+    fn a_real_agent_descendant_is_still_refused() {
+        let (parents, created) = table(&[
+            (1000, 4, 50),    // tammad
+            (600, 1000, 300), // provider
+            (610, 600, 310),  // shell the provider started
+            (620, 610, 320),  // the CLI calling tammad
+        ]);
+        let tracked = HashSet::from([600]);
+        assert!(walk_parents_intersects(620, &parents, &tracked, 0, |p| {
+            created.get(&p).copied()
+        }));
+        // A start time that can't be read keeps the link: unknown is refused, never allowed.
+        assert!(walk_parents_intersects(620, &parents, &tracked, 0, |p| {
+            (p != 610).then_some(1)
+        }));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_creation_times_order_a_parent_before_its_child() {
+        let me = std::process::id();
+        let mut child = std::process::Command::new("cmd")
+            .args(["/c", "ping -n 5 127.0.0.1 >NUL"])
+            .spawn()
+            .unwrap();
+        let child_pid = child.id();
+        let mine = super::super::win_peer::process_creation_time(me).unwrap();
+        let theirs = super::super::win_peer::process_creation_time(child_pid).unwrap();
+        assert!(mine <= theirs);
+        // The child descends from a tracked process; this process does not descend from its
+        // own tracked child. Each daemon has its own registry.
+        let reg = tamma_core::agent_pids::AgentPidRegistry::new();
+        assert!(is_agent_descendant(child_pid, &reg, &HashSet::from([me])));
+        assert!(!is_agent_descendant(me, &reg, &HashSet::from([child_pid])));
+        let _ = child.kill();
+        let _ = child.wait();
     }
 
     #[cfg(unix)]

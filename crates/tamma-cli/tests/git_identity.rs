@@ -61,25 +61,36 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
         "Baseline",
     ]);
 
+    // Started the way Desktop starts it, so the test can save which accounts do the work.
+    let secret = "identitytestsessionsecret0123456789abcdef";
     let mut daemon = Daemon(
-        tamma_cmd(home.path(), &["daemon", "run"])
+        tamma_cmd(home.path(), &["daemon", "run", "--user-session-stdin"])
             .env("HOME", home.path())
             .env("XDG_CONFIG_HOME", home.path())
             .env("GIT_CONFIG_GLOBAL", &global)
             .env("GIT_CONFIG_NOSYSTEM", "1")
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
             .unwrap(),
     );
+    {
+        use std::io::Write as _;
+        let mut stdin = daemon.0.stdin.take().unwrap();
+        stdin.write_all(secret.as_bytes()).unwrap();
+    }
     let line = BufReader::new(daemon.0.stdout.take().unwrap())
         .lines()
         .next()
         .unwrap()
         .unwrap();
     let ready: Value = serde_json::from_str(&line).unwrap();
-    let mut client = Client::connect_and_hello(
+    let mut client = Client::connect_with_user_session(
         Path::new(ready["endpoint"].as_str().unwrap()),
         "identity-test",
+        tamma_core::UserSessionAuth::Capability {
+            secret: secret.to_owned(),
+        },
     )
     .await
     .unwrap();

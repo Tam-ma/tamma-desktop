@@ -7,6 +7,7 @@
   import type { OrcItem } from "../../ipc/types";
   import { daemon } from "../../stores/daemon.svelte";
   import { plainDecisionTitle } from "../../stores/projection";
+  import { rolesPrompt } from "../../stores/rolesPrompt.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { formatStatusLabel } from "../../workflows/completion";
   import AgentMessageBubble from "./AgentMessageBubble.svelte";
@@ -26,12 +27,17 @@
     if (item.kind !== "activity" || busy) return;
     busy = true;
     try {
-      if (item.proposalId) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
+      if (item.proposalId) {
+        // The first run asks who does each kind of work instead of silently using one account.
+        if (await rolesPrompt.ensure(item.projectId)) await daemon.call({op:"orc_approve_start",project_id:item.projectId,proposal_id:item.proposalId});
+      }
       else if (item.runId) {
         const run = await daemon.call({op:"workflow_status", workflow_id:item.runId}) as {status:string; stages:{stage_id:string;state:string}[]};
         actionText = [formatStatusLabel(run.status), ...run.stages.map(s => s.stage_id + " · " + formatStatusLabel(s.state))].join("\n");
       }
-    } catch (cause) { actionText = startFailureMessage(cause, "Could not confirm the result. Try again."); }
+    } catch (cause) {
+      if (!rolesPrompt.handle(cause, item.kind === "activity" ? item.projectId : undefined)) actionText = startFailureMessage(cause, "Could not confirm the result. Try again.");
+    }
     finally { busy = false; }
   }
 </script>

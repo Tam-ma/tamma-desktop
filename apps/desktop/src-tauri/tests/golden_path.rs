@@ -132,6 +132,26 @@ async fn bridge_requires_consent_for_registration_and_previously_registered_runs
     assert_eq!(mock.request_count(), 0);
     host(&desktop, json!({"op":"brain_workflow_consent"})).await;
     host(&desktop, register).await;
+    // A paid run never starts on nothing: with no account it refuses before calling out.
+    let before = mock.request_count();
+    let refused = execute_with_client(&desktop, &serde_json::from_value(start.clone()).unwrap())
+        .await
+        .unwrap_err();
+    assert!(
+        refused.message.contains("No AI provider is ready"),
+        "{refused:?}"
+    );
+    assert_eq!(mock.request_count(), before);
+    host(
+        &desktop,
+        json!({"op":"provider_account_register","instance_id":"work","driver":"claude","models":["claude-opus-5-5"]}),
+    )
+    .await;
+    let every_role: Vec<Value> = tamma_providers::roles::WORK_ROLES
+        .iter()
+        .map(|w| json!({"role": w.id, "entries": [{"instance_id": "work", "model": ""}]}))
+        .collect();
+    host(&desktop, json!({"op":"roles_set","roles":every_role})).await;
     host(&desktop, start).await;
     assert_eq!(mock.count("/v1/workflows/start"), 1);
     drop(desktop);

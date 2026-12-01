@@ -52,7 +52,7 @@ async fn register_claude(c: &mut Client, id: &str) {
     .unwrap();
     c.call(
         "provider.routing.chain.set",
-        json!({"chain": {"id": format!("{id}-chain"), "scope": {"project": id},
+        json!({"chain": {"id": format!("{id}-chain"), "scope": {"project": id, "role": "orchestrator"},
                "entries": [{"instance_id": id, "model": "claude-opus-5-5"}]}}),
     )
     .await
@@ -561,7 +561,7 @@ async fn setup_check_login_and_models_refresh() {
 }
 
 #[tokio::test]
-async fn plan_review_uses_a_different_signed_in_account() {
+async fn plan_review_prefers_another_account_and_never_blocks_with_one() {
     use tamma_workflows::documents::{examples::valid_example, DocumentTypeKey as K};
 
     for with_codex in [false, true] {
@@ -595,27 +595,70 @@ async fn plan_review_uses_a_different_signed_in_account() {
                 serde_json::from_value(json!({"output":valid_example(kind).to_string()})).unwrap(),
             );
         }
+        if !with_codex {
+            factory
+                .account("a")
+                .fail_next_turn(ProviderError::unsupported(
+                    "Review fixture stopped after dispatch",
+                ));
+        }
         client
             .call("governance.dial.set", json!({"value":100}))
             .await
             .unwrap();
-        let run = client
-            .call(
-                "workflow.start",
-                json!({"definition_id":"adl.plan","issue_id":"issue","project_id":"project"}),
-            )
+        let start = json!({"definition_id":"adl.plan","issue_id":"issue","project_id":"project"});
+        // Nothing starts before the person ranks accounts for every kind of work.
+        let refused = client
+            .call("workflow.start", start.clone())
             .await
-            .unwrap();
+            .unwrap_err();
+        let tammad::ClientError::Rpc(refused) = refused else {
+            panic!("{refused:?}")
+        };
+        let data = refused.data.unwrap();
+        assert_eq!(data["code"], "ROLES.NEEDS_RANKING", "{data}");
+        assert_eq!(data["project_id"], "project", "{data}");
+        assert!(factory.account("a").requests().is_empty());
+        let ranked: &[(&str, &str)] = if with_codex {
+            &[("a", "sonnet"), ("b", "gpt-test")]
+        } else {
+            &[("a", "sonnet")]
+        };
+        common::rank_every_role(&mut client, ranked).await;
+        let run = client.call("workflow.start", start).await.unwrap();
         if !with_codex {
-            // One signed-in account can never review its own plan: ask before any turn.
-            assert_eq!(run["status"], "waiting", "{run}");
-            assert!(run["escalation"]["reviewer_bookmark"].is_string(), "{run}");
-            assert!(factory.account("a").requests().is_empty(), "{run}");
+            // One signed-in account still reviews: never a question, never blocked. The
+            // review runs on the same account in a fresh session that has none of the
+            // author's conversation.
+            let requests = factory.account("a").requests();
+            // Another model of the same account is tried first; it cannot review
+            // (unsupported), so the review falls back to a fresh session on the ranked model.
+            assert_eq!(requests.len(), 5, "{run}");
+            let (other_model, review) = (&requests[3], &requests[4]);
+            assert!(other_model
+                .input
+                .contains("Role: reviewer / action: review"));
+            assert_ne!(other_model.model, "sonnet");
+            assert!(other_model.native_thread_id.is_none());
+            assert!(review.input.contains("Role: reviewer / action: review"));
+            assert_eq!(review.model, "sonnet");
+            assert!(review.native_thread_id.is_none(), "fresh session");
+            assert!(review.handoff.is_none(), "no handoff of the author's turns");
             let inbox = client
-                .call("task.inbox", json!({"workflow_id": run["workflow_id"]}))
+                .call(
+                    "task.inbox",
+                    json!({"workflow_id": run["workflow_id"], "state": "all"}),
+                )
                 .await
                 .unwrap();
-            assert_eq!(inbox["tasks"][0]["kind"], "reviewer", "{inbox}");
+            assert!(
+                inbox["tasks"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|t| t["kind"] != "reviewer"),
+                "{inbox}"
+            );
             daemon.shutdown().await;
             continue;
         }

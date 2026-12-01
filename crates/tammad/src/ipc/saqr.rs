@@ -222,6 +222,20 @@ impl StoreExecutor {
                     "workflow.read" => "workflow.status",
                     m => m,
                 };
+                if method == "orc.chat" {
+                    // A remote prompt starts Chat like the app does: never on an unranked account.
+                    super::providers::require_rankings(&state, "orc.chat", Some(&p))
+                        .map_err(|e| failed(e.message))?;
+                    // Choosing the account, model or options for a turn is Desktop's alone.
+                    if ["model", "options", "start_at"]
+                        .iter()
+                        .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+                    {
+                        return Err(failed(
+                            "The model for a message can be chosen only in Tamma Desktop.".into(),
+                        ));
+                    }
+                }
                 if matches!(method, "orc.chat" | "task.respond") {
                     let obj = p
                         .as_object_mut()

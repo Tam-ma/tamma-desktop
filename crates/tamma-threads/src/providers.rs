@@ -17,6 +17,9 @@ use crate::error::{codes, Result, ThreadsError};
 pub struct TurnRequest {
     /// The thread id (the hub route key).
     pub route: String,
+    /// This turn only: start at this `(account, model)` entry of the role's ranking when it
+    /// can run (an empty model means any of that account's). Never saved by the hub.
+    pub start_at: Option<(String, String)>,
     pub cwd: Option<std::path::PathBuf>,
     pub role: String,
     /// The workflow run this thread belongs to, for usage totals.
@@ -50,18 +53,13 @@ pub trait ProviderPort: Send + Sync + std::fmt::Debug {
     /// Every configured account — including disabled, cooling and exhausted ones — with live
     /// usage. Never carries credentials, environment values or native session ids.
     fn inventory(&self) -> Result<Vec<Value>>;
-    /// Pins `route` to an explicit `(instance, model)` through hub admission. A denial is an
-    /// error; it never silently reroutes.
-    fn pin(
-        &self,
-        route: &str,
-        role: &str,
-        project_id: &str,
-        instance: &str,
-        model: Option<&str>,
-    ) -> Result<Value>;
     /// Runs one fenced turn on the route's current (or chain-selected) account.
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult>;
+    /// A role's saved ranking as `(account, model)` entries, best first. Empty when no
+    /// ranking is saved for the role (nothing is ever chosen automatically).
+    fn ranking(&self, _role: &str, _project_id: &str) -> Result<Vec<(String, String)>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Fail-closed default: no providers are configured.
@@ -79,10 +77,6 @@ fn unavailable() -> ThreadsError {
 impl ProviderPort for NoProviders {
     fn inventory(&self) -> Result<Vec<Value>> {
         Ok(Vec::new())
-    }
-
-    fn pin(&self, _: &str, _: &str, _: &str, _: &str, _: Option<&str>) -> Result<Value> {
-        Err(unavailable())
     }
 
     fn turn(&self, _: &TurnRequest) -> Result<TurnResult> {
@@ -154,37 +148,23 @@ impl ProviderPort for HubProviders {
         Ok(out)
     }
 
-    fn pin(
-        &self,
-        route: &str,
-        role: &str,
-        project_id: &str,
-        instance: &str,
-        model: Option<&str>,
-    ) -> Result<Value> {
-        let spec: tamma_providers::hub::RouteSpec = serde_json::from_value(json!({
-            "workflow_id": route,
-            "project_id": project_id,
-            "role": role,
-            "task": format!("pin {role}"),
-            "target_instance_id": instance,
-            "target_model": model,
-        }))
-        .map_err(|e| ThreadsError::invalid(format!("route spec: {e}")))?;
-        let v = self.hub.select(spec).map_err(|e| {
-            let mut err = ThreadsError::conflict(
-                codes::ADMISSION_DENIED,
-                format!(
-                    "explicit target `{instance}` was not admitted: {}",
-                    e.message
-                ),
-            );
-            if let Some(d) = e.data {
-                err = err.with_detail(json!({"admission": d}));
-            }
-            err
-        })?;
-        Ok(v)
+    fn ranking(&self, role: &str, project_id: &str) -> Result<Vec<(String, String)>> {
+        let spec: tamma_providers::hub::RouteSpec =
+            serde_json::from_value(json!({"role": role, "project_id": project_id}))
+                .map_err(|e| ThreadsError::invalid(format!("route spec: {e}")))?;
+        let effective = self.hub.effective_chain(spec);
+        if effective["automatic"] == json!(true) {
+            return Ok(Vec::new());
+        }
+        Ok(effective["chain"]["entries"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| {
+                let id = e["instance_id"].as_str()?.to_owned();
+                Some((id, e["model"].as_str().unwrap_or_default().to_owned()))
+            })
+            .collect())
     }
 
     fn turn(&self, req: &TurnRequest) -> Result<TurnResult> {
@@ -200,6 +180,13 @@ impl ProviderPort for HubProviders {
         }))
         .map_err(|e| ThreadsError::invalid(format!("turn spec: {e}")))?;
         spec.cwd = req.cwd.clone();
+        spec.start_at =
+            req.start_at
+                .as_ref()
+                .map(|(instance_id, model)| tamma_providers::hub::StartAt {
+                    instance_id: instance_id.clone(),
+                    model: model.clone(),
+                });
         if let Some(base) = self
             .hub
             .default_mcp_servers()

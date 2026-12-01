@@ -148,6 +148,8 @@ fn yes() -> bool {
 impl TurnStartSpec {
     fn turn_spec(&self) -> TurnSpec {
         TurnSpec {
+            review_author_models: Vec::new(),
+            start_at: None,
             required_session: None,
             approval_policy: Default::default(),
             cwd: None,

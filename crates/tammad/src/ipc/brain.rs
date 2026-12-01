@@ -94,7 +94,14 @@ pub(crate) async fn dispatch(
         }
         "brain.device.register" => brain.register_device(params(raw)?).await,
         "brain.device.revoke" => brain.revoke_device(params(raw)?).await,
-        "brain.run.start" => brain.run_start(params(raw)?).await,
+        "brain.run.start" => {
+            let p = params(raw)?;
+            // Tamma AI's own checks first; then its steps run on the accounts, which need
+            // every role's ranking.
+            brain.check_can_run().map_err(rpc_error)?;
+            super::providers::require_ready(state, None)?;
+            brain.run_start(p).await
+        }
         "brain.run.status" => brain.run_status(params(raw)?),
         "brain.run.list" => brain.run_list(params(raw)?),
         "brain.run.cancel" => brain.run_cancel(params(raw)?),

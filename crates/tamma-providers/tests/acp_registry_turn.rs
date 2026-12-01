@@ -46,6 +46,17 @@ fn fixture() -> (tempfile::TempDir, Arc<ProviderHub>) {
     (tmp, hub)
 }
 
+fn rank_developer(hub: &ProviderHub) {
+    hub.set_chain(
+        serde_json::from_value(json!({"chain": {
+            "id": "desktop-implementer", "scope": {"role": "implementer"},
+            "entries": [{"instance_id": "kimi-work", "model": ""}]
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn registry_agent_runs_in_the_project() {
     let (tmp, hub) = fixture();
@@ -61,7 +72,8 @@ fn registry_agent_runs_in_the_project() {
         .detect(serde_json::from_value(json!({"instance_id":"kimi-work"})).unwrap())
         .unwrap();
     assert_eq!(status["auth_state"], "authenticated");
-    // No configured fallback chain: the verified account is eligible for automatic routing.
+    // The person ranked this account for developer work.
+    rank_developer(&hub);
     let project = tmp.path().join("project");
     std::fs::create_dir(&project).unwrap();
     let mut turn: TurnSpec =
@@ -98,6 +110,7 @@ fn custom_folder_is_used_for_login_and_turns() {
         assert!(env.contains(&(key.into(), tmp.path().join(key).display().to_string())));
     }
     hub.verify_acp_session("kimi-work").unwrap();
+    rank_developer(&hub);
     let project = tmp.path().join("project");
     std::fs::create_dir(&project).unwrap();
     let mut turn: TurnSpec =

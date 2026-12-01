@@ -162,6 +162,11 @@ pub enum DaemonAction {
         /// Mirror structured logs to stderr.
         #[arg(long)]
         log_stderr: bool,
+        /// Read the Tamma Desktop session secret from stdin (the same as `tammad
+        /// --user-session-stdin`): settings that only Desktop may change are then accepted
+        /// from clients that present it.
+        #[arg(long)]
+        user_session_stdin: bool,
     },
 }
 
