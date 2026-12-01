@@ -8,6 +8,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import { normalizeWorktrees } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
+  import { modelChoices, type ModelChoice } from "../../config/settings-routing";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
@@ -33,6 +34,33 @@
     ? daemon.request("daemon_call", { op: { op: "worktree_list" } }).then(normalizeWorktrees)
     : Promise.resolve([]));
   const projects = $derived(daemon.state.projects.filter((project) => !project.scratch));
+
+  // Each project can chat with its own model; "" follows the model chosen for chat in Settings.
+  let choices = $state<ModelChoice[]>([]);
+  let chosen = $state<Record<string, string>>({});
+  const keyOf = (e: {instance_id: string; model: string}) => `${e.instance_id}\u0000${e.model}`;
+  $effect(() => {
+    if (daemon.connection.phase !== "connected") return;
+    const ids = projects.filter((p) => p.registered).map((p) => p.id);
+    if (!ids.length) return;
+    void (async () => {
+      try {
+        choices = modelChoices(await daemon.call({op: "provider_account_list"}));
+        for (const id of ids) {
+          const own = await daemon.projectTammaModel(id).catch(() => null);
+          chosen[id] = own ? keyOf(own) : "";
+        }
+      } catch { choices = []; }
+    })();
+  });
+  async function chooseModel(projectId: string, key: string) {
+    error = "";
+    const choice = choices.find((c) => keyOf(c) === key);
+    try {
+      await daemon.setProjectTammaModel(projectId, choice ? {instance_id: choice.instance_id, model: choice.model} : null);
+      chosen[projectId] = key;
+    } catch (e) { error = e instanceof Error ? e.message : String(e); }
+  }
 </script>
 
 <section class="mx-auto flex max-w-[44rem] flex-col gap-4 {show === undefined ? 'p-6' : 'px-6 pb-6'}" data-testid="projects-settings">
@@ -53,6 +81,15 @@
             </form>
           {:else}
             <span class="min-w-0 flex-1 truncate font-medium">{project.name}</span>
+            {#if project.registered && choices.length}
+              <select class="field max-w-[14rem] text-xs" aria-label="Model Tamma uses in {project.name}" data-testid="project-tamma-model"
+                value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget.value)}>
+                <option value="">Same as Chat (Tamma) in Settings</option>
+                {#each choices as c (c.key)}
+                  <option value={keyOf(c)}>{c.accountLabel} · {c.model || "Default model"}</option>
+                {/each}
+              </select>
+            {/if}
             {#if project.registered}
               <button onclick={() => { editing=project.id; name=project.name; }}>Rename</button>
               <button onclick={() => void change({op:"project_remove",project_id:project.id})}>Remove</button>

@@ -238,7 +238,7 @@
     coding: "Implement",
     review: "Review",
     debug: "Debug",
-    chat: "Chat",
+    chat: "Chat (Tamma)",
     docs: "Docs",
   };
 </script>

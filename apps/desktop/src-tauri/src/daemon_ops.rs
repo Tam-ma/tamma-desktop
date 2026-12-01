@@ -381,6 +381,26 @@ pub enum DaemonOp {
     },
     RoutingOrderGet {
         role: String,
+        /// The effective order for this project (its own choice, else the global one).
+        #[serde(default)]
+        project_id: Option<String>,
+    },
+    /// One project's own Tamma chat model order (a provider chain scoped to the project and
+    /// the `orchestrator` role, which outranks the global order for that project only).
+    ProjectTammaModelSet {
+        project_id: String,
+        entries: Vec<SettingsEntry>,
+        #[serde(default)]
+        expected_revision: Option<u64>,
+    },
+    /// Drops a project's own Tamma chat model so it follows the global order again.
+    ProjectTammaModelClear {
+        project_id: String,
+    },
+    /// Per-project Tamma state: one project, or every project that has used Tamma.
+    TammaStatus {
+        #[serde(default)]
+        project_id: Option<String>,
     },
     RoutingOrderSet {
         orders: Vec<SettingsOrder>,
@@ -953,6 +973,15 @@ fn id(field: &str, v: &str) -> Result<String, CommandError> {
         )));
     }
     Ok(t.to_owned())
+}
+
+/// The provider chain id holding one project's own Tamma chat model.
+fn project_tamma_chain(project: &str) -> Result<String, CommandError> {
+    let chain = format!("desktop-orchestrator@{project}");
+    if chain.len() > 128 {
+        return Err(bad("project_id is too long for its own model choice"));
+    }
+    Ok(chain)
 }
 
 fn opt_id(field: &str, v: &Option<String>) -> Result<Option<String>, CommandError> {
@@ -1730,9 +1759,35 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "surface", opt_id("surface", surface)?);
             "governance.dial.set"
         }
-        DaemonOp::RoutingOrderGet { role } => {
+        DaemonOp::RoutingOrderGet { role, project_id } => {
             m.insert("role".into(), json!(id("role", role)?));
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "provider.routing.chain.get"
+        }
+        DaemonOp::ProjectTammaModelSet {
+            project_id,
+            entries,
+            expected_revision,
+        } => {
+            let project = id("project_id", project_id)?;
+            if entries.is_empty() || entries.len() > 64 {
+                return Err(bad("choose 1–64 models"));
+            }
+            m.insert(
+                "chain".into(),
+                json!({"id": project_tamma_chain(&project)?, "scope": {"role": "orchestrator", "project": project}, "entries": entries}),
+            );
+            put(&mut m, "expected_revision", *expected_revision);
+            "provider.routing.chain.set"
+        }
+        DaemonOp::ProjectTammaModelClear { project_id } => {
+            let project = id("project_id", project_id)?;
+            m.insert("chain_id".into(), json!(project_tamma_chain(&project)?));
+            "provider.routing.chain.remove"
+        }
+        DaemonOp::TammaStatus { project_id } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            "orc.status"
         }
         DaemonOp::RoutingOrderSet {
             orders,
@@ -2770,6 +2825,20 @@ mod tests {
                 "orc.chat",
             ),
             (
+                json!({"op":"routing_order_get","role":"orchestrator","project_id":"p"}),
+                "provider.routing.chain.get",
+            ),
+            (
+                json!({"op":"project_tamma_model_set","project_id":"p","entries":[{"instance_id":"a","model":"m"}]}),
+                "provider.routing.chain.set",
+            ),
+            (
+                json!({"op":"project_tamma_model_clear","project_id":"p"}),
+                "provider.routing.chain.remove",
+            ),
+            (json!({"op":"tamma_status"}), "orc.status"),
+            (json!({"op":"tamma_status","project_id":"p"}), "orc.status"),
+            (
                 json!({"op":"thread_send","thread_id":"t","text":"hi"}),
                 "thread.send",
             ),
@@ -3761,6 +3830,30 @@ mod tests {
 
         assert!(!called, "picker error must not call project.add");
         assert_eq!(err.code, "DIALOG.CLOSED");
+    }
+
+    #[test]
+    fn project_tamma_model_is_a_project_scoped_chat_chain() {
+        let (method, params) = plan(
+            &op(json!({"op":"project_tamma_model_set","project_id":"shop","entries":[{"instance_id":"claude-1","model":"haiku"}],"expected_revision":4}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "provider.routing.chain.set");
+        assert_eq!(
+            params,
+            json!({"chain": {"id": "desktop-orchestrator@shop", "scope": {"role": "orchestrator", "project": "shop"},
+                "entries": [{"instance_id": "claude-1", "model": "haiku"}]}, "expected_revision": 4})
+        );
+        let (method, params) =
+            plan(&op(json!({"op":"project_tamma_model_clear","project_id":"shop"})).unwrap())
+                .unwrap();
+        assert_eq!(method, "provider.routing.chain.remove");
+        assert_eq!(params, json!({"chain_id": "desktop-orchestrator@shop"}));
+        assert!(plan(
+            &op(json!({"op":"project_tamma_model_set","project_id":"shop","entries":[]})).unwrap()
+        )
+        .is_err());
     }
 
     #[test]

@@ -15,7 +15,7 @@ const EXPECTED_STAGE_LABELS = [
   "Implement",
   "Review",
   "Debug",
-  "Chat",
+  "Chat (Tamma)",
   "Docs",
 ] as const;
 
