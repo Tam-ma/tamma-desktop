@@ -99,12 +99,31 @@ pub struct ProviderInstance {
     /// Profile/credential cleanup still owed after removal (retryable).
     #[serde(default)]
     pub pending_cleanup: bool,
+    /// Hash of the identity this account folder is signed in to, as last seen by a sign-in
+    /// status check. Never the raw email or user id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_identity: Option<AuthIdentity>,
+}
+
+/// The signed-in identity of an account folder, valid for one credential generation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuthIdentity {
+    pub hash: String,
+    pub credential_generation: u64,
 }
 
 impl ProviderInstance {
     /// Whether routing may admit new work on this instance.
     pub fn admissible(&self) -> bool {
         self.enabled && self.state == InstanceState::Active && self.driver.is_known()
+    }
+
+    /// The signed-in identity hash, if it was seen for the current credentials.
+    pub fn identity(&self) -> Option<&str> {
+        self.auth_identity
+            .as_ref()
+            .filter(|a| a.credential_generation == self.credential_generation)
+            .map(|a| a.hash.as_str())
     }
 }
 
@@ -275,6 +294,7 @@ impl Registry {
             created_at_ms: now_ms,
             removed_at_ms: None,
             pending_cleanup: false,
+            auth_identity: None,
         };
         let key = id.fold_key();
         self.instances.insert(key.clone(), instance);

@@ -205,6 +205,12 @@ pub trait Agent: Send + Sync + Debug {
     fn end_drive(&self, _workflow: &str) {}
     fn cancel(&self, _workflow: &str) {}
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError>;
+    /// Whether an independent reviewer (a different signed-in account) exists for work
+    /// written by `author_role` (any role when `None`). `Some(false)` means every review would
+    /// fail, so the workflow asks the person before spending turns; `None` = cannot tell.
+    fn reviewer_available(&self, _project_id: &str, _author_role: Option<&str>) -> Option<bool> {
+        None
+    }
 }
 
 /// Extracts the outermost JSON object from model output.
@@ -258,6 +264,12 @@ impl HubAgent {
 }
 
 impl Agent for HubAgent {
+    fn reviewer_available(&self, project_id: &str, author_role: Option<&str>) -> Option<bool> {
+        Some(
+            self.hub
+                .independent_reviewer_available(Some(project_id), author_role),
+        )
+    }
     fn begin_drive(&self, workflow: &str) {
         self.turns.begin_drive(workflow);
     }
@@ -338,6 +350,7 @@ pub enum Scripted {
 pub struct ScriptedAgent {
     queues: Mutex<HashMap<DocumentTypeKey, VecDeque<Scripted>>>,
     calls: Mutex<Vec<AgentRequest>>,
+    reviewer_available: Mutex<Option<bool>>,
 }
 
 impl ScriptedAgent {
@@ -351,6 +364,11 @@ impl ScriptedAgent {
 
     pub fn push_body(&self, key: DocumentTypeKey, body: Value) {
         self.push(key, Scripted::Body(body));
+    }
+
+    /// What [`Agent::reviewer_available`] answers (`None` = cannot tell, the default).
+    pub fn set_reviewer_available(&self, available: Option<bool>) {
+        *lock(&self.reviewer_available) = available;
     }
 
     /// Every request received, in order.
@@ -410,6 +428,9 @@ impl ScriptedAgent {
 }
 
 impl Agent for ScriptedAgent {
+    fn reviewer_available(&self, _project_id: &str, _author_role: Option<&str>) -> Option<bool> {
+        *lock(&self.reviewer_available)
+    }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
         lock(&self.calls).push(req.clone());
         let next = lock(&self.queues)

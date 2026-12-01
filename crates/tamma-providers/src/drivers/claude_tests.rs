@@ -1031,3 +1031,25 @@ echo 'FIXTURE'
     assert_eq!(result.windows[1].id, "weekly");
     assert_eq!(result.windows[1].resets_at_ms, Some(1784710800000));
 }
+
+#[test]
+fn builtin_catalog_lists_full_ids_and_each_reaches_the_model_flag() {
+    let (_tmp, ctx) = context(json!({}));
+    let models = ClaudeDriver::new().discover_models(&ctx).unwrap();
+    for id in [
+        "sonnet",
+        "opus",
+        "haiku",
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "claude-sonnet-5-5",
+        "claude-haiku-5-5",
+    ] {
+        assert!(models.iter().any(|m| m == id), "{id} in {models:?}");
+        let launch = ClaudeDriver::new()
+            .prepare(&ctx, &TurnRequest::new("wf", "a", id, "x"))
+            .unwrap();
+        let flag = format!("--model={id}");
+        assert!(launch.args.contains(&flag), "{flag} in {:?}", launch.args);
+    }
+}

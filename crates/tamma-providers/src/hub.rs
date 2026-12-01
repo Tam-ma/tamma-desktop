@@ -901,19 +901,30 @@ impl HubState {
                 .iter()
                 .filter_map(|id| self.registry.get(id))
                 .collect();
+            let mut unverified = false;
             chain.entries.retain(|entry| {
                 let Some(account) = self.registry.get(&entry.instance_id) else {
                     return false;
                 };
-                !authors.iter().any(|author| {
-                    account.instance_id == author.instance_id
-                        || (account.billing == Billing::Subscription
-                            && author.billing == Billing::Subscription
-                            && account.driver.system_tool() == author.driver.system_tool()
-                            && account.account_home == crate::registry::AccountHome::System
-                            && author.account_home == crate::registry::AccountHome::System)
-                })
+                let independent =
+                    authors
+                        .iter()
+                        .all(|author| match independence(account, author) {
+                            Independence::Same => false,
+                            Independence::Unverified => {
+                                unverified = true;
+                                true
+                            }
+                            Independence::Independent => true,
+                        });
+                independent
             });
+            if unverified && !chain.entries.is_empty() {
+                // No raw identity in logs: only that the folders could not be compared.
+                tracing::warn!(
+                    "reviewer independence is unverified: the sign-in identity of one account is unknown, so a different account folder is used"
+                );
+            }
             if chain.entries.is_empty() {
                 return Err(HubError::conflict("no second reviewer available")
                     .with_data(json!({"reason": "workflow.review.no_second_account"})));
@@ -929,6 +940,34 @@ impl HubState {
             });
         }
         Ok(chain)
+    }
+
+    /// Account preference (fold keys, best first) for a stage the user gave no order: the
+    /// Chat (Tamma) account for the project first, then the order the user saved for other
+    /// roles. Never the account id order.
+    fn default_preference(&self, request: &RoutingRequest) -> Vec<String> {
+        let chat = RoutingRequest {
+            project: request.project.clone(),
+            role: Some("orchestrator".into()),
+            ..RoutingRequest::default()
+        };
+        let mut out: Vec<String> = Vec::new();
+        let chat_chain = self.chains.resolve(&chat);
+        let saved = self
+            .chains
+            .chains
+            .values()
+            .filter(|c| c.id.starts_with("desktop-"))
+            .chain(self.chains.chains.values());
+        for chain in chat_chain.into_iter().chain(saved) {
+            for entry in &chain.entries {
+                let key = entry.instance_id.to_ascii_lowercase();
+                if !out.contains(&key) {
+                    out.push(key);
+                }
+            }
+        }
+        out
     }
 
     /// Runs one selection episode and updates the workflow route (pure w.r.t. drivers).
@@ -1765,6 +1804,117 @@ impl ProviderHub {
         Some((account.driver.display_provider(), label.clone()))
     }
 
+    /// Stores the signed-in identity hash a status check reported for `inst` (cleared when the
+    /// check says the folder is signed out). Ignored when the credentials changed meanwhile.
+    fn record_identity(&self, inst: &ProviderInstance, auth: &crate::setup::AuthStatus) {
+        use crate::setup::AuthState;
+        let next = match (auth.state, &auth.identity) {
+            (AuthState::Authenticated, Some(hash)) => Some(crate::registry::AuthIdentity {
+                hash: hash.clone(),
+                credential_generation: inst.credential_generation,
+            }),
+            (AuthState::Required, _) => None,
+            _ => return,
+        };
+        let mut inner = self.lock();
+        let Ok(current) = inner.state.registry.live_mut(inst.instance_id.as_str()) else {
+            return;
+        };
+        if current.credential_generation != inst.credential_generation
+            || current.auth_identity == next
+        {
+            return;
+        }
+        current.auth_identity = next;
+        if self.save(&inner).is_err() {
+            tracing::warn!("could not save the account sign-in identity");
+        }
+    }
+
+    /// Re-reads one account's sign-in status and records its identity (after sign-in or when
+    /// independence must be decided). Runs the harness's quiet status command.
+    pub fn refresh_identity(&self, id: &str) {
+        let Ok((inst, ctx)) = self.live_context(id) else {
+            return;
+        };
+        if self.acp_verified(&ctx) {
+            return;
+        }
+        let auth = self.factory.driver(&inst).auth_status(&ctx);
+        self.record_identity(&inst, &auth);
+    }
+
+    /// Whether an independent reviewer (a different signed-in account) exists for work
+    /// written by any account the `author_role` may run on (any account when `None`). `false`
+    /// means a review would certainly fail with `workflow.review.no_second_account`, so the
+    /// caller can ask the person before spending turns.
+    pub fn independent_reviewer_available(
+        &self,
+        project: Option<&str>,
+        author_role: Option<&str>,
+    ) -> bool {
+        let unknown: Vec<String> = {
+            let inner = self.lock();
+            inner
+                .state
+                .registry
+                .list(false)
+                .into_iter()
+                .filter(|i| {
+                    i.admissible()
+                        && i.billing == Billing::Subscription
+                        && i.account_home != crate::registry::AccountHome::System
+                        && i.identity().is_none()
+                })
+                .map(|i| i.instance_id.to_string())
+                .collect()
+        };
+        for id in unknown {
+            self.refresh_identity(&id);
+        }
+        let request = |role: Option<&str>| RoutingRequest {
+            project: project.map(str::to_owned),
+            role: role.map(str::to_owned),
+            ..RoutingRequest::default()
+        };
+        let (author_req, review_req) = (request(author_role), request(Some("reviewer")));
+        let author_fallback = self.default_chain(&author_req);
+        let review_fallback = self.default_chain(&review_req);
+        let inner = self.lock();
+        let state = &inner.state;
+        let authors: Vec<String> = match author_role {
+            Some(_) => state
+                .chains
+                .resolve(&author_req)
+                .or(author_fallback.as_ref())
+                .map(|c| c.entries.iter().map(|e| e.instance_id.clone()).collect())
+                .unwrap_or_default(),
+            None => state
+                .registry
+                .list(false)
+                .into_iter()
+                .filter(|i| i.admissible())
+                .map(|i| i.instance_id.to_string())
+                .collect(),
+        };
+        if authors.is_empty() {
+            return true;
+        }
+        authors.iter().any(|author| {
+            match state.resolve_turn_chain(
+                &review_req,
+                review_fallback.as_ref(),
+                std::slice::from_ref(author),
+            ) {
+                Ok(_) => true,
+                Err(e) => {
+                    e.data.as_ref().and_then(|d| d["reason"].as_str())
+                        != Some("workflow.review.no_second_account")
+                }
+            }
+        })
+    }
+
     /// `provider.account.list`.
     pub fn list(&self, include_removed: bool) -> Value {
         let inner = self.lock();
@@ -2367,24 +2517,43 @@ impl ProviderHub {
             if inner.state.chains.resolve(request).is_some() {
                 return None;
             }
-            inner
+            let preferred = inner.state.default_preference(request);
+            let mut accounts: Vec<_> = inner
                 .state
                 .registry
                 .list(false)
                 .into_iter()
                 .filter(|i| i.admissible() && i.billing == Billing::Subscription)
                 .cloned()
-                .collect()
+                .collect();
+            accounts.sort_by_cached_key(|i| {
+                let key = i.instance_id.fold_key();
+                (
+                    preferred
+                        .iter()
+                        .position(|p| *p == key)
+                        .unwrap_or(usize::MAX),
+                    default_driver_rank(&i.driver),
+                    i.created_at_ms,
+                    key,
+                )
+            });
+            accounts
         };
         let entries: Vec<_> = accounts
             .into_iter()
             .filter_map(|inst| {
                 let ctx = self.context(&inst).ok()?;
-                if !self.acp_verified(&ctx)
-                    && self.factory.driver(&inst).auth_status(&ctx).state
-                        != crate::setup::AuthState::Authenticated
-                {
-                    return None;
+                let auth = if self.acp_verified(&ctx) {
+                    None
+                } else {
+                    Some(self.factory.driver(&inst).auth_status(&ctx))
+                };
+                if let Some(auth) = &auth {
+                    self.record_identity(&inst, auth);
+                    if auth.state != crate::setup::AuthState::Authenticated {
+                        return None;
+                    }
                 }
                 Some(crate::chains::ChainEntry {
                     instance_id: inst.instance_id.to_string(),
@@ -3406,7 +3575,9 @@ impl ProviderHub {
                 "Verified through the agent.",
             )
         } else {
-            driver.auth_status(&ctx)
+            let auth = driver.auth_status(&ctx);
+            self.record_identity(&inst, &auth);
+            auth
         };
         let report = crate::setup::setup_report(&ctx, &health, auth);
         let mut v = serde_json::to_value(&report)?;
@@ -3451,7 +3622,12 @@ impl ProviderHub {
                     };
                     let result = driver.login(&ctx, &control, &progress);
                     if let Some(hub) = weak.upgrade() {
+                        let verified = result.as_ref().is_ok_and(|o| o.verified);
+                        let instance_id = ctx.instance.instance_id.to_string();
                         hub.finish_login(&login_id, generation, identity, result);
+                        if verified {
+                            hub.refresh_identity(&instance_id);
+                        }
                     }
                 });
             if spawned.is_err() {
@@ -4038,6 +4214,56 @@ impl ProviderHub {
             argv,
             env: env_vars,
         }))
+    }
+}
+
+/// Whether `account` may review work written by `author`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Independence {
+    /// The same signed-in account (same folder, the shared system login, or the same
+    /// identity in two folders).
+    Same,
+    /// A different signed-in identity, or a different tool altogether.
+    Independent,
+    /// A different folder of the same tool whose identity is unknown.
+    Unverified,
+}
+
+fn independence(
+    account: &crate::registry::ProviderInstance,
+    author: &crate::registry::ProviderInstance,
+) -> Independence {
+    use crate::registry::AccountHome;
+    if account.instance_id == author.instance_id {
+        return Independence::Same;
+    }
+    if account.driver.system_tool() != author.driver.system_tool() {
+        return Independence::Independent;
+    }
+    let subscriptions =
+        account.billing == Billing::Subscription && author.billing == Billing::Subscription;
+    if subscriptions
+        && account.account_home == AccountHome::System
+        && author.account_home == AccountHome::System
+    {
+        return Independence::Same;
+    }
+    match (account.identity(), author.identity()) {
+        (Some(a), Some(b)) if a == b => Independence::Same,
+        (Some(_), Some(_)) => Independence::Independent,
+        _ => Independence::Unverified,
+    }
+}
+
+/// Without any saved order, the main coding tools come first (in the order the user added
+/// them); everything else follows.
+fn default_driver_rank(driver: &crate::ids::DriverKind) -> u8 {
+    use crate::ids::DriverKind::*;
+    match driver {
+        ClaudeAgent => 0,
+        Codex => 1,
+        Gemini => 2,
+        _ => 3,
     }
 }
 

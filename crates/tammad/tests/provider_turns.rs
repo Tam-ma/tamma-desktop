@@ -606,21 +606,30 @@ async fn plan_review_uses_a_different_signed_in_account() {
             )
             .await
             .unwrap();
+        if !with_codex {
+            // One signed-in account can never review its own plan: ask before any turn.
+            assert_eq!(run["status"], "waiting", "{run}");
+            assert!(run["escalation"]["reviewer_bookmark"].is_string(), "{run}");
+            assert!(factory.account("a").requests().is_empty(), "{run}");
+            let inbox = client
+                .call("task.inbox", json!({"workflow_id": run["workflow_id"]}))
+                .await
+                .unwrap();
+            assert_eq!(inbox["tasks"][0]["kind"], "reviewer", "{inbox}");
+            daemon.shutdown().await;
+            continue;
+        }
         let authored = factory.account("a").requests();
         assert_eq!(authored.len(), 3, "{run}");
         assert!(authored[2]
             .input
             .contains("Role: planner / action: plan-work"));
         let reviewed = factory.account("b").requests();
-        assert_eq!(reviewed.len(), usize::from(with_codex), "{run}");
-        let reason = if with_codex {
-            assert!(reviewed[0]
-                .input
-                .contains("Role: reviewer / action: review"));
-            "Review fixture stopped after dispatch"
-        } else {
-            "no second reviewer available"
-        };
+        assert_eq!(reviewed.len(), 1, "{run}");
+        assert!(reviewed[0]
+            .input
+            .contains("Role: reviewer / action: review"));
+        let reason = "Review fixture stopped after dispatch";
         assert!(
             run["escalation"]["message"]
                 .as_str()
@@ -649,28 +658,26 @@ async fn plan_review_uses_a_different_signed_in_account() {
                 "{kind}"
             );
         }
-        if with_codex {
-            let docs = client
-                .call(
-                    "document.list",
-                    json!({"workflow_id":run["workflow_id"], "document_type":"plan"}),
-                )
-                .await
-                .unwrap();
-            let plan = &docs["documents"][0]["envelope"];
-            let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
-                "subject":{"kind":"document","id":plan["documentId"],"revision":plan["revision"].to_string()}});
-            factory
-                .account("b")
-                .next_turn(serde_json::from_value(json!({"output":answer.to_string()})).unwrap());
-            let resumed = client
-                .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
-                .await
-                .unwrap();
-            assert_eq!(resumed["status"], "completed", "{resumed}");
-            assert_eq!(factory.account("a").requests().len(), 3);
-            assert_eq!(factory.account("b").requests().len(), 2);
-        }
+        let docs = client
+            .call(
+                "document.list",
+                json!({"workflow_id":run["workflow_id"], "document_type":"plan"}),
+            )
+            .await
+            .unwrap();
+        let plan = &docs["documents"][0]["envelope"];
+        let answer = json!({"verdict":"approve","issues":[],"summary":"Plan checked.",
+            "subject":{"kind":"document","id":plan["documentId"],"revision":plan["revision"].to_string()}});
+        factory
+            .account("b")
+            .next_turn(serde_json::from_value(json!({"output":answer.to_string()})).unwrap());
+        let resumed = client
+            .call("workflow.resume", json!({"workflow_id":run["workflow_id"]}))
+            .await
+            .unwrap();
+        assert_eq!(resumed["status"], "completed", "{resumed}");
+        assert_eq!(factory.account("a").requests().len(), 3);
+        assert_eq!(factory.account("b").requests().len(), 2);
         daemon.shutdown().await;
     }
 }

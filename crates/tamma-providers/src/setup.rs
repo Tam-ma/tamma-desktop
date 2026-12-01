@@ -55,7 +55,8 @@ pub enum AuthState {
     Unknown,
 }
 
-/// Result of a quiet sign-in status check. Never carries account identifiers or tokens.
+/// Result of a quiet sign-in status check. Never carries raw account identifiers or tokens:
+/// the signed-in identity is kept only as a one-way hash ([`identity_hash`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuthStatus {
     pub state: AuthState,
@@ -63,6 +64,11 @@ pub struct AuthStatus {
     #[serde(default)]
     pub method: Option<String>,
     pub detail: String,
+    /// Stable hash of the signed-in identity (email / organization / user id) when the
+    /// harness's status command reports one. Used to tell whether two account folders are
+    /// signed in to the same account.
+    #[serde(skip)]
+    pub identity: Option<String>,
 }
 
 impl AuthStatus {
@@ -71,8 +77,59 @@ impl AuthStatus {
             state,
             method: None,
             detail: tamma_core::redact::sanitize(detail.as_ref(), 512),
+            identity: None,
         }
     }
+}
+
+/// One-way, stable hash of a signed-in identity. Case and surrounding spaces in the email are
+/// ignored; organization and user ids are compared exactly. `None` when nothing identifies
+/// the account.
+pub fn identity_hash(email: Option<&str>, org: Option<&str>, user: Option<&str>) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    fn clean(v: Option<&str>) -> Option<&str> {
+        v.map(str::trim).filter(|v| !v.is_empty() && v.len() <= 256)
+    }
+    let email = clean(email).map(str::to_lowercase);
+    let (org, user) = (clean(org), clean(user));
+    if email.is_none() && user.is_none() {
+        return None;
+    }
+    let mut h = Sha256::new();
+    for (k, v) in [("email", email.as_deref()), ("org", org), ("user", user)] {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.unwrap_or_default().as_bytes());
+        h.update(b"\n");
+    }
+    Some(hex::encode(&h.finalize()[..16]))
+}
+
+/// The signed-in identity a JSON status answer reports (Claude: `email`, `orgId`,
+/// `accountUuid`; other harnesses use similar names).
+fn json_identity(v: &Value) -> Option<String> {
+    let pick = |keys: &[&str]| {
+        keys.iter()
+            .find_map(|k| v.get(*k).and_then(Value::as_str))
+            .map(str::to_owned)
+    };
+    let email = pick(&["email", "accountEmail", "account_email", "emailAddress"]);
+    let org = pick(&[
+        "orgId",
+        "org_id",
+        "organizationId",
+        "organizationUuid",
+        "organization_id",
+    ]);
+    let user = pick(&[
+        "accountUuid",
+        "account_uuid",
+        "userId",
+        "user_id",
+        "accountId",
+        "account_id",
+    ]);
+    identity_hash(email.as_deref(), org.as_deref(), user.as_deref())
 }
 
 /// How an instance signs in.
@@ -215,6 +272,12 @@ pub fn interpret_status(success: bool, timed_out: bool, stdout: &str, stderr: &s
             AuthStatus::new(AuthState::Required, "signed out (official status check)")
         };
         s.method = method;
+        if logged {
+            s.identity = serde_json::from_str::<Value>(stdout.trim())
+                .ok()
+                .as_ref()
+                .and_then(json_identity);
+        }
         return s;
     }
     if timed_out {

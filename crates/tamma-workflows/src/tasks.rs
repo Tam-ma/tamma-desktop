@@ -207,7 +207,7 @@ pub(crate) fn consume_bookmark(
     Ok(changed == 1)
 }
 
-/// The four Task View responses.
+/// The Task View responses. `Retry` only answers a "no independent reviewer" card.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskResponse {
@@ -215,6 +215,7 @@ pub enum TaskResponse {
     RequestRevision,
     Reject,
     Escalate,
+    Retry,
 }
 
 impl TaskResponse {
@@ -224,6 +225,7 @@ impl TaskResponse {
             TaskResponse::RequestRevision => "request_revision",
             TaskResponse::Reject => "reject",
             TaskResponse::Escalate => "escalate",
+            TaskResponse::Retry => "retry",
         }
     }
 }
@@ -233,7 +235,7 @@ impl TaskResponse {
 pub struct TaskItem {
     pub task_id: String,
     pub bookmark_id: String,
-    /// `acceptance` | `clarification` | `action` | `escalation`.
+    /// `acceptance` | `clarification` | `action` | `escalation` | `reviewer`.
     pub kind: String,
     pub workflow_id: String,
     pub issue_id: String,
@@ -320,11 +322,24 @@ pub(crate) struct NewTask {
     pub always_escalate: bool,
 }
 
+/// Task kind for "No independent reviewer is available" (see `engine::ask_for_reviewer`).
+pub(crate) const REVIEWER_TASK: &str = "reviewer";
+
 fn options_for(kind: &str, escalated: bool) -> Value {
     if kind == "governance_change" {
         return json!([
             {"id": "accept", "label": "Allow", "votes": 0, "recommended": false},
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
+        ]);
+    }
+    if kind == REVIEWER_TASK {
+        // `add_account` only opens Settings → AI accounts; the card stays open until the
+        // person reviews it themselves, tries again, or cancels.
+        return json!([
+            {"id": "accept", "label": "Review it myself", "votes": 0, "recommended": true},
+            {"id": "add_account", "label": "Add an account", "votes": 0, "recommended": false},
+            {"id": "retry", "label": "Try again", "votes": 0, "recommended": false},
+            {"id": "reject", "label": "Cancel", "votes": 0, "recommended": false},
         ]);
     }
     let all = [
@@ -352,6 +367,7 @@ fn static_task_kind(kind: &str) -> &'static str {
         "clarification" => "clarification",
         "action" => "action",
         "governance_change" => "governance_change",
+        REVIEWER_TASK => REVIEWER_TASK,
         _ => "escalation",
     }
 }
@@ -605,6 +621,12 @@ impl Workflows {
                 }
                 TaskResponse::Escalate if task.kind == "escalation" || task.subject.get("escalated_from").is_some() => {
                     return Err(WorkflowError::invalid("this task is already escalated and waiting for your decision"));
+                }
+                TaskResponse::Retry if task.kind != REVIEWER_TASK => {
+                    return Err(WorkflowError::invalid("only a reviewer question can be tried again"));
+                }
+                TaskResponse::RequestRevision | TaskResponse::Escalate if task.kind == REVIEWER_TASK => {
+                    return Err(WorkflowError::invalid("review it yourself, try again after adding an account, or cancel"));
                 }
                 _ => {}
             }
