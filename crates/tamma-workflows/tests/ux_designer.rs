@@ -372,6 +372,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         .unwrap(),
     )
     .unwrap();
+    rank_ux_designer(&hub, "codex-account");
     let account = factory.account("codex-account");
     account.set_enforces_restrictions(false);
     account.next_turn(scripted_turn(
@@ -383,6 +384,7 @@ fn hub_agent_runs_design_role_on_a_non_claude_account() {
         approval_policy: Default::default(),
         cwd: None,
         review_authors: Vec::new(),
+        review_author_models: Vec::new(),
         sub_thread_id: "wf:ux_design".into(),
         op_id: "ux-op".into(),
         workflow_id: "wf".into(),
@@ -630,8 +632,8 @@ impl Agent for SnapshotWritingAgent {
         self.design.cancel(workflow);
     }
 
-    fn reviewer_available(&self, project_id: &str, role: Option<&str>) -> Option<bool> {
-        self.fallback.reviewer_available(project_id, role)
+    fn ready(&self, project_id: &str, routing_roles: &[&str]) -> tamma_workflows::Result<()> {
+        self.fallback.ready(project_id, routing_roles)
     }
 
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
@@ -678,6 +680,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
         .unwrap(),
     )
     .unwrap();
+    rank_ux_designer(&hub, "codex-writer");
     let account = factory.account("codex-writer");
     account.set_enforces_restrictions(false);
     account.next_turn(scripted_turn(design_brief().to_string()));
@@ -751,8 +754,8 @@ impl Agent for MisbehavingDesigner {
         self.fallback.cancel(workflow);
     }
 
-    fn reviewer_available(&self, project_id: &str, role: Option<&str>) -> Option<bool> {
-        self.fallback.reviewer_available(project_id, role)
+    fn ready(&self, project_id: &str, routing_roles: &[&str]) -> tamma_workflows::Result<()> {
+        self.fallback.ready(project_id, routing_roles)
     }
 
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
@@ -1676,4 +1679,16 @@ fn files_git_is_told_to_trust_are_still_checked() {
         assert_eq!(designer.calls(), 1, "{name}");
         assert!(run["outputs"].get("ux_design").is_none(), "{name}: {run}");
     }
+}
+
+/// The design step routes only through a ranked account, like every other role.
+fn rank_ux_designer(hub: &ProviderHub, account: &str) {
+    hub.set_chain(
+        serde_json::from_value(json!({"chain": {
+            "id": "ux-designer", "scope": {"role": "ux_designer"},
+            "entries": [{"instance_id": account, "model": "fixture-model"}]
+        }}))
+        .unwrap(),
+    )
+    .unwrap();
 }

@@ -242,6 +242,18 @@ fn ui_only_project(root: &Path) -> bool {
     ui && !backend
 }
 
+/// Whether a run of `graph` can include the design step: it is already there, or the graph has
+/// the point [`ensure_stage`] inserts it before (at the start, or once an accepted plan touches
+/// the interface). A start check cannot know which runs will need it, so it counts every one
+/// that can.
+pub(crate) fn can_run_in(graph: &[StageDef]) -> bool {
+    graph.iter().any(|stage| {
+        stage.id() == STAGE_ID
+            || stage.id() == "test_spec"
+            || matches!(stage, StageDef::Implement { .. })
+    })
+}
+
 pub(crate) fn ensure_stage(
     graph: &mut Vec<StageDef>,
     plan: Option<&Value>,

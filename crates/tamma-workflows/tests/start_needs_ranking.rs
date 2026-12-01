@@ -92,3 +92,48 @@ fn nothing_starts_without_a_ranking_whatever_starts_it() {
     )
     .unwrap();
 }
+
+/// Each workflow needs the roles its steps can run as, and only those. Implementing work can
+/// gain the design step (from the request at the start, or once an accepted plan touches the
+/// interface), so it needs the UX designer too; planning and triage never do. Tamma AI
+/// playbooks need the roles their steps run as on this computer.
+#[test]
+fn each_workflow_needs_the_roles_its_steps_can_run_as() {
+    let roles = |id: &str| {
+        let mut r: Vec<String> = tamma_workflows::engine::definition(id)
+            .unwrap()
+            .routing_roles()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        r.sort();
+        r
+    };
+    let issue_to_pr = roles("adl.issue-to-pr");
+    for role in [
+        "ux_designer",
+        "implementer",
+        "debugger",
+        "tester",
+        "reviewer",
+        "orchestrator",
+    ] {
+        assert!(
+            issue_to_pr.iter().any(|r| r == role),
+            "{role}: {issue_to_pr:?}"
+        );
+    }
+    for id in ["adl.plan", "adl.triage"] {
+        assert!(
+            !roles(id).iter().any(|r| r == "ux_designer"),
+            "{id}: {:?}",
+            roles(id)
+        );
+    }
+    let mut tamma_ai: Vec<String> = tamma_providers::roles::TAMMA_AI_ROUTING_ROLES
+        .iter()
+        .map(|r| (*r).to_owned())
+        .collect();
+    tamma_ai.sort();
+    assert_eq!(roles("tamma-ai.issue-to-pr"), tamma_ai);
+}

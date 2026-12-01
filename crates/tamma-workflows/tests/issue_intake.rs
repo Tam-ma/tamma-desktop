@@ -1833,3 +1833,33 @@ fn recovery_and_a_new_request_together_start_one_run() {
         );
     }
 }
+
+/// Working on an issue starts its run like any other start, so it needs the work ranked: until
+/// then the intake fails with the reason in chat and starts nothing, and asking again once the
+/// work is ranked starts the run.
+#[test]
+fn an_intake_waits_for_the_work_to_be_ranked() {
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#140", &[]));
+    f.h.agent
+        .set_not_ready(Some(tamma_workflows::WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            "ROLES.NEEDS_RANKING",
+            "Choose which accounts do each kind of work first.",
+        )));
+    let refused = work(&f, &person(), "#140");
+    assert_eq!(refused["state"], "failed", "{refused}");
+    assert_eq!(intake_state(&f, "#140"), "failed");
+    assert_eq!(workflows(&f), 0);
+    assert!(
+        chat(&f).iter().any(|m| m
+            == "Tamma could not start work on #140: Choose which accounts do each kind of work first."),
+        "{:?}",
+        chat(&f)
+    );
+
+    f.h.agent.set_not_ready(None);
+    let started = work(&f, &person(), "#140");
+    assert_eq!(started["state"], "running", "{started}");
+    assert_eq!(workflows(&f), 1);
+}

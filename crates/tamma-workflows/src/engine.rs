@@ -220,6 +220,10 @@ impl WorkflowDefinition {
                 StageDef::Effect { .. } => {}
             }
         }
+        // The design step for interface work joins a run before code is written.
+        if crate::ux_design::can_run_in(&self.stages) {
+            add(crate::ux_design::ROLE, &mut roles);
+        }
         roles
     }
 }
