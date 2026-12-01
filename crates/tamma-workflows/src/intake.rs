@@ -247,6 +247,19 @@ fn stable_issue_id(tracker: &str, display: &str) -> String {
     id.chars().take(120).collect()
 }
 
+/// The one key an issue has in its project's intake records, however it was named.
+///
+/// A project's issue tools only reach the project's own GitHub repository (the tracker refuses
+/// any other), so `#7`, `acme/app#7` and an issue link are the same issue: `#7`. Linear keys
+/// are compared without case.
+pub fn intake_key(issue: &IssueRef) -> String {
+    match (issue.tracker, issue.number, &issue.key) {
+        (crate::issues::Tracker::Linear, _, Some(key)) => key.to_ascii_uppercase(),
+        (_, Some(n), _) => format!("#{n}"),
+        _ => issue.display(),
+    }
+}
+
 fn tracker_name(issue: &IssueRef) -> &'static str {
     match issue.tracker {
         crate::issues::Tracker::Github => "github",
@@ -305,7 +318,7 @@ fn load_intake(
 }
 
 /// Intake states in which the issue is already being worked on (a new request is a no-op).
-const ACTIVE: &[&str] = &["running", "awaiting_check", "done"];
+const ACTIVE: &[&str] = &["running", "awaiting_check"];
 
 impl Workflows {
     /// The project's Tamma as a tool caller (for progress updates and triggers).
@@ -430,35 +443,53 @@ impl Workflows {
         Ok(crate::decision::forecast_planned_actions(dial, &planned))
     }
 
-    /// True when `issue` of `project_id` went through intake and its completion check said
-    /// the work is done.
-    pub fn intake_done(&self, project_id: &str, issue: &str) -> Result<bool> {
+    /// True when the latest intake of `issue` in `project_id` finished, its completion check
+    /// said the work is done, and the issue has not been closed for it yet. A new intake of
+    /// the issue, or the close itself, clears it.
+    pub fn intake_done(&self, project_id: &str, issue: &IssueRef) -> Result<bool> {
+        let key = intake_key(issue);
         self.read(|c| {
             Ok(c.query_row(
-                "SELECT done FROM intakes WHERE project_id = ?1 AND issue = ?2",
-                params![project_id, issue],
-                |r| r.get::<_, i64>(0),
+                "SELECT 1 FROM intakes
+                 WHERE project_id = ?1 AND issue = ?2 AND state = 'done' AND done = 1",
+                params![project_id, key],
+                |_| Ok(()),
             )
             .optional()?
-                == Some(1))
+            .is_some())
+        })
+    }
+
+    /// The issue was closed (by anyone): its finished intake no longer permits a close.
+    pub(crate) fn intake_mark_closed(&self, project_id: &str, issue: &IssueRef) -> Result<()> {
+        let key = intake_key(issue);
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE intakes SET state = 'closed', done = 0, updated_at = ?3
+                 WHERE project_id = ?1 AND issue = ?2 AND state = 'done'",
+                params![project_id, key, now],
+            )?;
+            Ok(())
         })
     }
 
     /// One intake for `caller`'s project (already governed as `issue.work`).
     pub(crate) fn intake_run(&self, caller: &ToolCaller, issue: &IssueRef) -> Result<Value> {
         let project_id = caller.project_id().to_owned();
-        let display = issue.display();
-        if let Some(row) = self.read(|c| load_intake(c, &project_id, &display))? {
+        let key = intake_key(issue);
+        if let Some(row) = self.read(|c| load_intake(c, &project_id, &key))? {
             if ACTIVE.contains(&row.state.as_str()) {
                 return Ok(json!({
                     "intake_id": row.intake_id, "state": row.state, "workflow_id": row.workflow_id,
-                    "message": format!("Tamma is already working on {display}."),
+                    "message": format!("Tamma is already working on {key}."),
                 }));
             }
         }
+        let display = key.clone();
 
         // 2. Read the issue in full (governed).
-        let read = self.builtin_tool_call(caller, "issue.read", json!({"issue": display}))?;
+        let read = self.builtin_tool_call(caller, "issue.read", json!({"issue": key}))?;
         if read["status"] != "completed" {
             let text = format!(
                 "Needs you first: may Tamma read {display}? Reading issues needs your OK at the current automation level."
@@ -482,9 +513,33 @@ impl Workflows {
         }))
         .map_err(|_| WorkflowError::invalid("the issue could not be read"))?;
 
-        // 3. Verdict: clarity + risk + rules-only forecast of every planned step.
+        // 3. Verdict: clarity + risk + rules-only forecast of every planned step, plus the
+        // start itself: the same `workflow.control` gate as any other flow start. Tamma or an
+        // agent starts only when that is automatic; a person asking at Tamma Desktop is the OK.
         let forecast = self.intake_forecast()?;
-        let v = verdict(clarity_questions(&found), issue_risk(&found), &forecast);
+        let start_gate = self
+            .read(|c| Ok(crate::policy::decide(c, "platform-task:workflow.control")?.decision))?;
+        let person = matches!(
+            caller,
+            ToolCaller::Person {
+                confirmed: true,
+                ..
+            }
+        );
+        let mut questions = clarity_questions(&found);
+        match start_gate {
+            crate::governance::Decision::Automated => {}
+            crate::governance::Decision::Human if person => {}
+            crate::governance::Decision::Human => questions.push(
+                "May Tamma start work on this issue? Starting work needs your OK at the current automation level."
+                    .to_owned(),
+            ),
+            crate::governance::Decision::Denied => questions.push(
+                "Starting work is turned off in this project's automation settings. Should it be turned on?"
+                    .to_owned(),
+            ),
+        }
+        let v = verdict(questions, issue_risk(&found), &forecast);
 
         let now = self.now();
         let tracker = tracker_name(issue);
@@ -500,7 +555,8 @@ impl Workflows {
                 Some(p) => {
                     tx.execute(
                         "UPDATE intakes SET attempt = attempt + 1, verdict = ?2, state = ?3,
-                            workflow_id = NULL, last_status = NULL, origin = ?4, updated_at = ?5
+                            workflow_id = NULL, last_status = NULL, done = 0, origin = ?4,
+                            updated_at = ?5
                          WHERE intake_id = ?1",
                         params![p.intake_id, v.kind.as_str(), state, origin, now],
                     )?;
@@ -589,15 +645,13 @@ impl Workflows {
             }));
         }
 
-        // 4. Start the flow (its own gates still apply at run time).
-        let disabled = self.read(|c| {
-            Ok(
-                crate::policy::decide(c, "platform-task:workflow.control")?.decision
-                    == crate::governance::Decision::Denied,
-            )
-        })?;
-        let start = if disabled {
-            Err(WorkflowError::invalid("Starting work is disabled."))
+        // 4. Start the flow (its own gates still apply at run time). The verdict above already
+        // held the start back unless the `workflow.control` gate allows it for this caller; the
+        // flow's start carries no check commands, so nothing else needs a proposal.
+        let may_start = start_gate == crate::governance::Decision::Automated
+            || (person && start_gate == crate::governance::Decision::Human);
+        let start = if !may_start {
+            Err(WorkflowError::invalid("Starting work needs your OK."))
         } else {
             let brief = clip(
                 &format!("{}\n\n{}", found.title.trim(), found.body.trim()),
@@ -607,7 +661,7 @@ impl Workflows {
                 json!({
                     "definition_id": INTAKE_DEFINITION,
                     "project_id": project_id,
-                    "issue_id": stable_issue_id(tracker, &display),
+                    "issue_id": stable_issue_id(tracker, &found.reference),
                     "title": clip(found.title.trim(), 200),
                     "brief": brief,
                     "wait": false,
@@ -815,9 +869,13 @@ impl Workflows {
             _ => " (Not posted on the issue: updating it needs your OK.)",
         };
         self.intake_say(&row.project_id, &format!("{text}{note}"))?;
-        Ok(
-            json!({"intake_id": row.intake_id, "state": state, "closed": close && comment == "completed"}),
-        )
+        let closed = close && comment == "completed";
+        if closed {
+            // The close used up this attempt's permission to close (see `intake_mark_closed`).
+            row.state = "closed".to_owned();
+            self.intake_event("ORC.INTAKE.UPDATED", &row, json!({"closed": true}))?;
+        }
+        Ok(json!({"intake_id": row.intake_id, "state": row.state, "closed": closed}))
     }
 
     /// A start-work trigger fired: take on each matched issue through the same `issue.work`
@@ -921,6 +979,19 @@ mod tests {
             url: String::new(),
             updated_at: String::new(),
         }
+    }
+
+    #[test]
+    fn every_name_of_an_issue_has_one_intake_key() {
+        for raw in [
+            "#7",
+            "acme/app#7",
+            "ACME/app#7",
+            "https://github.com/acme/app/issues/7",
+        ] {
+            assert_eq!(intake_key(&IssueRef::parse(raw).unwrap()), "#7", "{raw}");
+        }
+        assert_eq!(intake_key(&IssueRef::parse("eng-12").unwrap()), "ENG-12");
     }
 
     #[test]

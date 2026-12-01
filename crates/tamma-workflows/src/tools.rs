@@ -307,6 +307,20 @@ impl Planned {
             Planned::List => None,
         }
     }
+
+    /// A watcher that starts work on the issues it finds.
+    fn starts_work(&self) -> bool {
+        matches!(
+            self,
+            Planned::Watch(
+                WatchSpec::Alert {
+                    start_work: true,
+                    ..
+                },
+                _
+            )
+        )
+    }
 }
 
 fn args_object(args: Value) -> Value {
@@ -419,6 +433,11 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
             if start_work && source != AlertSource::Issues {
                 return Err(WorkflowError::invalid(
                     "`start_work` applies to issue watchers only",
+                ));
+            }
+            if start_work && labels.is_empty() {
+                return Err(WorkflowError::invalid(
+                    "`start_work` needs at least one label, so Tamma only takes on issues marked for it",
                 ));
             }
             let label = a.label.unwrap_or_else(|| match source {
@@ -547,6 +566,16 @@ impl Workflows {
         let tool = builtin_tool(tool_name)
             .ok_or_else(|| WorkflowError::invalid(format!("unknown tool `{tool_name}`")))?;
         let planned = plan(tool, args, self.now_ms())?;
+        // Issues anyone can file must not start work on their own unless the person set
+        // that up themselves: only a person at Tamma Desktop creates a start-work watcher.
+        if planned.starts_work() && !matches!(caller, ToolCaller::Person { .. }) {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Only you can set up a watcher that starts work on issues. Create it from Tamma Desktop.",
+            }));
+        }
         let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
         let confirmed = matches!(
@@ -653,6 +682,9 @@ impl Workflows {
                     .issue_tracker()
                     .update(&ctx()?, &issue, &change, &command_id, confirmed)
                     .map_err(port)?;
+                if change.state == Some(IssueState::Closed) {
+                    self.intake_mark_closed(project_id, &issue)?;
+                }
                 self.tool_event(
                     caller,
                     tool,
@@ -695,7 +727,7 @@ impl Workflows {
         if change.state != Some(IssueState::Closed) || matches!(caller, ToolCaller::Person { .. }) {
             return Ok(());
         }
-        if self.intake_done(caller.project_id(), &issue.display())? {
+        if self.intake_done(caller.project_id(), issue)? {
             return Ok(());
         }
         Err(WorkflowError::invalid(

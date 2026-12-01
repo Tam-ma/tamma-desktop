@@ -117,6 +117,38 @@ fn workflows(f: &Fx) -> i64 {
         .unwrap()
 }
 
+/// Sets one action's level (`min`) or turns it off, keeping the rest of the policy.
+fn set_action(f: &Fx, key: &str, min: Option<u8>, enabled: Option<bool>) {
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let mut policy: tamma_workflows::governance::AutonomyPolicy =
+        serde_json::from_str(&body).unwrap();
+    policy.action_assignments.retain(|a| a.action_key != key);
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: key.into(),
+            min_autonomy: min,
+            enabled,
+        });
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+}
+
+fn close_by(f: &Fx, caller: &ToolCaller, issue: &str) -> tamma_workflows::Result<Value> {
+    f.wf.builtin_tool_call(
+        caller,
+        "issue.update",
+        json!({"issue": issue, "state": "closed"}),
+    )
+}
+
 fn set_run_status(f: &Fx, workflow_id: &str, status: &str) {
     let conn =
         rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
@@ -207,7 +239,9 @@ fn work_on_an_issue_from_chat_end_to_end() {
     assert_eq!(f.issues.issue("acme/app#12").unwrap().state, "open");
     f.wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
-    f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    let checked = f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    assert_eq!(checked["closed"], true);
+    assert_eq!(checked["state"], "closed");
     assert_eq!(f.issues.issue("acme/app#12").unwrap().state, "closed");
 }
 
@@ -333,6 +367,83 @@ fn an_issue_is_never_closed_without_done() {
 }
 
 #[test]
+fn done_permits_one_close_of_that_issue_however_it_is_named() {
+    // Below the maximum level Tamma's close waits for the person, so "done" stays pending.
+    let f = fx(90);
+    f.issues.add(clear_issue("acme/app#10", &[]));
+    let r = work(&f, &person(), "#10");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    set_run_status(&f, &wf_id, "completed");
+    f.wf.intake_tick().unwrap();
+    let checked = f.wf.intake_completion_checked(&wf_id, true).unwrap();
+    assert_eq!(
+        checked["closed"], false,
+        "closing needs the person's OK at 90"
+    );
+    assert_eq!(f.issues.issue("acme/app#10").unwrap().state, "open");
+
+    // The same issue under another name is still the issue the check said is done.
+    f.wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let out = close_by(&f, &agent(), "acme/app#10").unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(f.issues.issue("acme/app#10").unwrap().state, "closed");
+    // That close used it up: a reopened issue is not closed again without a new check.
+    let e = close_by(&f, &tamma(), "#10").unwrap_err();
+    assert!(e.message.contains("completion check"), "{}", e.message);
+}
+
+#[test]
+fn a_new_intake_clears_an_earlier_done() {
+    let f = fx(90);
+    f.issues.add(clear_issue("acme/app#11", &[]));
+    let first = work(&f, &person(), "#11");
+    let old = first["workflow_id"].as_str().unwrap().to_owned();
+    set_run_status(&f, &old, "completed");
+    f.wf.intake_tick().unwrap();
+    f.wf.intake_completion_checked(&old, true).unwrap();
+
+    // Asked again (under its full name): a new attempt starts and the earlier "done" is gone.
+    let again = work(&f, &person(), "acme/app#11");
+    assert_eq!(again["state"], "running", "{again}");
+    assert_ne!(again["workflow_id"], first["workflow_id"]);
+    assert_eq!(workflows(&f), 2);
+    f.wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    assert!(close_by(&f, &tamma(), "#11").is_err());
+    // The earlier run's check no longer speaks for the issue.
+    assert!(f.wf.intake_completion_checked(&old, true).is_err());
+    assert_eq!(f.issues.issue("acme/app#11").unwrap().state, "open");
+}
+
+#[test]
+fn starting_work_follows_the_same_gate_as_any_flow_start() {
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#13", &[]));
+    f.issues.add(clear_issue("acme/app#14", &[]));
+    f.issues.add(clear_issue("acme/app#15", &[]));
+    // Starting a flow always needs the person: Tamma asks instead of starting.
+    set_action(&f, "platform-task:workflow.control", Some(101), None);
+    let r = work(&f, &tamma(), "#13");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["headline"]
+        .as_str()
+        .unwrap()
+        .contains("Starting work needs your OK"));
+    assert_eq!(workflows(&f), 0);
+    // A person asking at Tamma Desktop is that OK.
+    let r = work(&f, &person(), "#14");
+    assert_eq!(r["state"], "running", "{r}");
+    assert_eq!(workflows(&f), 1);
+    // Turned off: nobody starts work through intake.
+    set_action(&f, "platform-task:workflow.control", None, Some(false));
+    let r = work(&f, &person(), "#15");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["headline"].as_str().unwrap().contains("turned off"));
+    assert_eq!(workflows(&f), 1);
+}
+
+#[test]
 fn asking_again_while_work_runs_starts_nothing_new() {
     let f = fx(100);
     f.issues.add(clear_issue("acme/app#9", &[]));
@@ -354,14 +465,18 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
     }));
     f.issues.add(clear_issue("acme/app#21", &["tamma"]));
     f.issues.add(vague_issue("acme/app#22"));
-    let w = f
-        .wf
-        .builtin_tool_call(
-            &tamma(),
-            "watch.alert",
-            json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
-        )
-        .unwrap();
+    // Only the person sets up a watcher that starts work, even at the maximum level.
+    let args =
+        json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5});
+    for caller in [tamma(), agent()] {
+        let w =
+            f.wf.builtin_tool_call(&caller, "watch.alert", args.clone())
+                .unwrap();
+        assert_eq!(w["status"], "denied", "{w}");
+    }
+    let w =
+        f.wf.builtin_tool_call(&person(), "watch.alert", args)
+            .unwrap();
     assert_eq!(w["status"], "completed", "{w}");
     // Baseline: nothing matched yet.
     f.issues.push_search(vec![]);
@@ -433,4 +548,13 @@ fn start_work_applies_to_issue_watchers_only() {
         )
         .unwrap_err();
     assert!(e.message.contains("issue watchers only"));
+    // Without a label filter every new issue anyone files would start work.
+    let e =
+        f.wf.builtin_tool_call(
+            &person(),
+            "watch.alert",
+            json!({"repo": "acme/app", "start_work": true}),
+        )
+        .unwrap_err();
+    assert!(e.message.contains("at least one label"), "{}", e.message);
 }
