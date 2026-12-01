@@ -80,9 +80,15 @@ async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
             .port
             .set(daemon.decision_port.clone().unwrap())
             .unwrap();
-        let mut client = crate::Client::connect_and_hello(daemon.endpoint(), "test")
-            .await
-            .unwrap();
+        let mut client = crate::Client::connect_with_user_session(
+            daemon.endpoint(),
+            "test",
+            tamma_core::UserSessionAuth::Capability {
+                secret: daemon.user_session_secret().to_owned(),
+            },
+        )
+        .await
+        .unwrap();
         let key = client.call("decision.key.check", json!({})).await.unwrap();
         assert_eq!(key["present"], has_key);
         let mut settings = json!(tamma_decide::DecisionSettings::default());

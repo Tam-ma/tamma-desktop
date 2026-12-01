@@ -155,8 +155,15 @@ async fn scripting_json_contracts_and_exit_codes() {
     let v = ok(&tamma_async(p, &["inbox", "--json"]).await);
     assert_eq!(v["pending"], 1);
     assert_eq!(v["items"][0]["pill"], "pending");
-    let out = tamma_async(p, &["inbox", "respond", "t-missing", "--option", "accept"]).await;
-    assert_eq!(code(&out), 6);
+    let (st, raw) = tamma_pty_async(
+        p,
+        &["inbox", "respond", "t-missing", "--option", "accept"],
+        &[],
+        "[y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 6, "{raw}");
     let out = tamma_async(p, &["inbox", "respond", "t-1", "--option", "revise"]).await;
     assert_eq!(code(&out), 2, "revise without feedback is a usage error");
 
@@ -222,10 +229,17 @@ async fn scripting_json_contracts_and_exit_codes() {
         "desktop and phone codes match"
     );
     let request = pending["requestId"].as_str().unwrap().to_owned();
-    let out = tamma_async(p, &["devices", "approve", "req-unknown", "--json"]).await;
-    assert_eq!(code(&out), 6);
+    let (st, raw) = tamma_pty_async(
+        p,
+        &["devices", "approve", "req-unknown", "--json"],
+        &[],
+        "[y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 6, "{raw}");
     let phone_code = pairing.sas();
-    let v = ok(&tamma_async(
+    let (st, raw) = tamma_pty_async(
         p,
         &[
             "devices",
@@ -237,8 +251,13 @@ async fn scripting_json_contracts_and_exit_codes() {
             "--",
             &request,
         ],
+        &[],
+        "[y/N]",
+        "y\n",
     )
-    .await);
+    .await;
+    assert_eq!(st, 0, "{raw}");
+    let v = pty_json(&raw);
     assert_eq!(v["state"], "approved");
     assert_eq!(v["deviceId"], json!(phone.device_id));
     let v = ok(&tamma_async(p, &["devices", "list", "--json"]).await);
@@ -255,12 +274,15 @@ async fn scripting_json_contracts_and_exit_codes() {
     assert_eq!(v["count"], 0);
     let v = ok(&tamma_async(p, &["lawh", "decisions", "--json"]).await);
     assert_eq!(v["count"], 0);
-    let out = tamma_async(
+    let (st, raw) = tamma_pty_async(
         p,
         &["lawh", "answer", "dc-missing", "--option", "a", "--json"],
+        &[],
+        "[y/N]",
+        "y\n",
     )
     .await;
-    assert_eq!(code(&out), 6);
+    assert_eq!(st, 6, "{raw}");
 
     daemon.shutdown().await;
 }

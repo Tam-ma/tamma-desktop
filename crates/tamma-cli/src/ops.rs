@@ -357,6 +357,13 @@ pub async fn config(ctx: &Ctx, action: &ConfigAction) -> Result<Outcome, CliErro
             repo: r,
             expected_generation,
         } => {
+            crate::governance::confirm_governance_change(&format!(
+                "Change configuration `{}`?",
+                format::clean(path)
+            ))?;
+            drop(s);
+            let mut s = ctx.user_session().await?;
+            require(&s, "config", "`tamma config`")?;
             let mut p = json!({"path": path, "value": parse_value(value)});
             if let Some(sc) = scope {
                 p["scope"] = json!(sc);
@@ -563,7 +570,12 @@ pub async fn inbox_respond(
             }
         )));
     }
-    let mut s = ctx.session().await?;
+    crate::governance::confirm_governance_change(&format!(
+        "Respond `{}` to task `{}`?",
+        option.wire(),
+        format::clean(id)
+    ))?;
+    let mut s = ctx.user_session().await?;
     require(&s, "workflows", "`tamma inbox respond`")?;
     let task = task_rows(&mut s, "all")
         .await?
@@ -1072,6 +1084,13 @@ pub async fn devices(ctx: &Ctx, action: &DevicesAction) -> Result<Outcome, CliEr
             ))
         }
         DevicesAction::Approve { id, sas } => {
+            crate::governance::confirm_governance_change(&format!(
+                "Approve device pairing `{}`?",
+                format::clean(id)
+            ))?;
+            drop(s);
+            let mut s = ctx.user_session().await?;
+            require(&s, PAIRING_FEATURE, "`tamma devices`")?;
             // Accept either the pairing request id or the requesting device id.
             let p = s.client.call("device.pair.pending", json!({})).await?;
             let request = array(&p, "pending")
@@ -1200,6 +1219,14 @@ pub async fn lawh(ctx: &Ctx, action: &LawhAction) -> Result<Outcome, CliError> {
             revision,
             expected_seq,
         } => {
+            crate::governance::confirm_governance_change(&format!(
+                "Answer decision `{}` with `{}`?",
+                format::clean(decision_id),
+                format::clean(option)
+            ))?;
+            drop(s);
+            let mut s = ctx.user_session().await?;
+            require(&s, "lawh", "`tamma lawh`")?;
             // Compare-and-swap inputs default to what the daemon reports right now.
             let (rev, seq) = match (revision, expected_seq) {
                 (Some(r), Some(q)) => (*r, *q),

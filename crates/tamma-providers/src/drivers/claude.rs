@@ -137,7 +137,10 @@ impl Peer {
     }
 }
 
-struct ChildProcess(Child);
+struct ChildProcess(
+    Child,
+    #[allow(dead_code)] tamma_core::agent_pids::AgentPidGuard,
+);
 
 impl PeerProcess for ChildProcess {
     fn kill(&mut self) {
@@ -225,6 +228,7 @@ fn spawn_peer(
         .env_clear()
         .envs(ctx.env.vars())
         .envs(extra_env.iter().copied())
+        .env(tamma_core::AGENT_SESSION_ENV, "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -237,10 +241,12 @@ fn spawn_peer(
         };
         ProviderError::new(ErrorKind::Unavailable, msg)
     })?;
+    let pid_guard = tamma_core::agent_pids::register(child.id());
     let (Some(stdin), Some(stdout), Some(stderr)) =
         (child.stdin.take(), child.stdout.take(), child.stderr.take())
     else {
         let _ = child.kill();
+        let _ = child.wait();
         return Err(ProviderError::new(
             ErrorKind::Unavailable,
             "the Claude peer has no stdio pipes",
@@ -249,7 +255,7 @@ fn spawn_peer(
     Ok(Peer::from_parts(
         Box::new(stdin),
         spawn_line_reader(stdout),
-        Box::new(ChildProcess(child)),
+        Box::new(ChildProcess(child, pid_guard)),
         Some(spawn_stderr_reader(stderr)),
     ))
 }

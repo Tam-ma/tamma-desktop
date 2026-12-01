@@ -117,6 +117,31 @@ fn err(code: &str, message: impl Into<String>) -> CommandError {
 // Link state
 // ---------------------------------------------------------------------------
 
+/// Per-launch capability secret shared in memory between this Desktop host and the `tammad`
+/// process it launched (delivered via stdin pipe, never via env var, argv, or disk).
+#[derive(Clone)]
+struct UserSessionSecret(String);
+
+impl std::fmt::Debug for UserSessionSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("UserSessionSecret(<redacted>)")
+    }
+}
+
+impl UserSessionSecret {
+    fn generate() -> Self {
+        UserSessionSecret(format!(
+            "{}{}",
+            uuid::Uuid::new_v4().simple(),
+            uuid::Uuid::new_v4().simple()
+        ))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 #[derive(Debug, Default)]
 struct Inner {
     client: Option<Arc<DaemonClient>>,
@@ -128,6 +153,7 @@ struct Inner {
     child: Option<std::process::Child>,
     owned_instance: Option<String>,
     publication: Option<(PathBuf, Vec<u8>)>,
+    user_session_secret: Option<UserSessionSecret>,
 }
 
 /// Snapshot of the link for `daemon_status`.
@@ -196,10 +222,13 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
     None
 }
 
-/// Spawn `tammad` detached against `root` with null stdio (and no console
-/// window on Windows). Authorizes the current desktop executable for native
-/// consent automatically.
-fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
+/// Spawn `tammad` detached against `root` (with no console window on Windows).
+/// Authorizes the current desktop executable for native consent and delivers a per-launch
+/// user-session capability secret over a private stdin pipe (never in any env var or argv).
+fn spawn_tammad(
+    root: &std::path::Path,
+    secret: &UserSessionSecret,
+) -> Result<std::process::Child, String> {
     let bin = find_tammad_binary().ok_or_else(|| {
         "A part of Tamma is missing from this installation. Reinstalling should fix it".to_owned()
     })?;
@@ -208,12 +237,13 @@ fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
     let mut cmd = std::process::Command::new(&bin);
     cmd.arg("run")
         .arg("--desktop-child")
+        .arg("--user-session-stdin")
         .arg("--home")
         .arg(root);
     if let Ok(exe) = std::env::current_exe() {
         cmd.arg("--consent-executable").arg(exe);
     }
-    cmd.stdin(std::process::Stdio::null())
+    cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
 
@@ -225,8 +255,16 @@ fn spawn_tammad(root: &std::path::Path) -> Result<std::process::Child, String> {
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
-    cmd.spawn()
-        .map_err(|e| format!("failed to start {}: {e}", bin.display()))
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write as _;
+        let _ = stdin.write_all(secret.as_str().as_bytes());
+        let _ = stdin.write_all(b"\n");
+        let _ = stdin.flush();
+    }
+    Ok(child)
 }
 
 fn autospawn_allowed() -> bool {
@@ -294,6 +332,7 @@ impl DaemonLink {
     async fn try_dial_once(
         root: &std::path::Path,
         timeout: Duration,
+        user_session_secret: Option<&str>,
     ) -> Result<
         (Endpoint, Arc<DaemonClient>, mpsc::Receiver<Notification>),
         (Option<Endpoint>, ClientError),
@@ -302,7 +341,14 @@ impl DaemonLink {
             Ok(e) => e,
             Err(e) => return Err((None, e)),
         };
-        match DaemonClient::connect(&endpoint, env!("CARGO_PKG_VERSION"), timeout).await {
+        match DaemonClient::connect_with_user_session(
+            &endpoint,
+            env!("CARGO_PKG_VERSION"),
+            timeout,
+            user_session_secret,
+        )
+        .await
+        {
             Ok((client, notes)) => Ok((endpoint, client, notes)),
             Err(e) => Err((Some(endpoint), e)),
         }
@@ -313,7 +359,10 @@ impl DaemonLink {
     /// via `TAMMA_NO_AUTOSPAWN=1`) and waits briefly for it to accept IPC.
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
-        let exiting = self.inner.lock().await.exiting;
+        let (exiting, existing_secret) = {
+            let g = self.inner.lock().await;
+            (g.exiting, g.user_session_secret.clone())
+        };
         if exiting || self.client().await.is_some() {
             return self.status().await;
         }
@@ -326,23 +375,33 @@ impl DaemonLink {
             return self.status().await;
         };
 
-        let mut attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
+        let mut attempt = Self::try_dial_once(
+            &root,
+            CONNECT_TIMEOUT,
+            existing_secret.as_ref().map(UserSessionSecret::as_str),
+        )
+        .await;
         let mut spawn_err: Option<String> = None;
 
         let mut g = self.inner.lock().await;
         if let Some(child) = &mut g.child {
             if child.try_wait().ok().flatten().is_some() {
                 g.child = None;
+                g.user_session_secret = None;
             }
         }
         if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
-            match spawn_tammad(&root) {
+            let secret = UserSessionSecret::generate();
+            match spawn_tammad(&root, &secret) {
                 Ok(child) => {
                     g.child = Some(child);
+                    g.user_session_secret = Some(secret.clone());
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
                         tokio::time::sleep(AUTOSPAWN_POLL).await;
-                        attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT).await;
+                        attempt =
+                            Self::try_dial_once(&root, CONNECT_TIMEOUT, Some(secret.as_str()))
+                                .await;
                         if attempt.is_ok() {
                             break;
                         }
@@ -914,7 +973,7 @@ mod tests {
             service.shutdown_seen.store(false, Ordering::SeqCst);
             service.activity.store(count, Ordering::SeqCst);
             std::fs::write(service.root.join("desktop-service"), marker).unwrap();
-            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
                 .await
                 .unwrap();
             let link = DaemonLink::default();
@@ -943,7 +1002,7 @@ mod tests {
         service.activity.store(2, Ordering::SeqCst);
         for (marker, owned) in [("stale", false), ("current", true)] {
             std::fs::write(service.root.join("desktop-service"), marker).unwrap();
-            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT)
+            let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
                 .await
                 .unwrap();
             let link = DaemonLink::default();

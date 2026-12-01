@@ -61,10 +61,14 @@ const ISOLATION_VARS: &[&str] = &[
     "CURSOR_CONFIG_DIR",
     "PI_CODING_AGENT_DIR",
     "PATH",
+    "TAMMA_AGENT_SESSION",
 ];
 
 /// Exact names that inject code, leak sockets or carry ambient credentials.
 const FORBIDDEN_EXACT: &[&str] = &[
+    "TAMMA_USER_SESSION_SECRET",
+    "TAMMA_USER_SESSION",
+    "TAMMA_CONSENT_EXECUTABLE",
     "AGY_ACP_FORCE_FILE_STORAGE",
     "NODE_OPTIONS",
     "NODE_PATH",
@@ -288,6 +292,9 @@ impl LaunchEnv {
             vars.insert(var.into(), secret.to_owned());
             secret_keys.push(var.to_owned());
         }
+        // Mark every launched provider/agent process so governance CLI commands refuse to run
+        // inside an agent session regardless of TTY, and never inherit a user-session secret.
+        vars.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
         LaunchEnv { vars, secret_keys }
     }
 }
@@ -383,6 +390,10 @@ mod tests {
         );
         assert_eq!(env.get("MY_FEATURE_FLAG"), Some("on"));
         assert_eq!(env.get("LANG"), Some("en_US.UTF-8"));
+        assert_eq!(env.get(tamma_core::AGENT_SESSION_ENV), Some("1"));
+        assert_eq!(system.get(tamma_core::AGENT_SESSION_ENV), Some("1"));
+        assert!(is_forbidden_override(tamma_core::AGENT_SESSION_ENV));
+        assert!(is_forbidden_override("TAMMA_USER_SESSION_SECRET"));
         // Mixed-case `Path` folds onto the canonical key instead of adding a second entry.
         assert_eq!(
             vars.keys()

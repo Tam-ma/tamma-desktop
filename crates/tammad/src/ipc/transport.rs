@@ -29,6 +29,8 @@ pub struct Peer {
     /// Set once when the connection starts: the peer was verified as the configured native
     /// consent surface (see `ipc::native`). Never derived from anything the peer sends.
     pub consent_surface: bool,
+    /// Verified user-session level established during `daemon.hello` (see `ipc::governance`).
+    pub user_session: super::UserSessionKind,
 }
 
 pub use imp::{connect, Listener};
@@ -102,6 +104,7 @@ mod imp {
                         principal: PrincipalId::local_user(uid),
                         pid,
                         consent_surface: false,
+                        user_session: crate::ipc::UserSessionKind::None,
                     },
                 ));
             }
@@ -171,6 +174,7 @@ mod imp {
                     // Named-pipe client PIDs need an unsafe Win32 call; consent stays unavailable.
                     pid: None,
                     consent_surface: false,
+                    user_session: crate::ipc::UserSessionKind::None,
                 },
             ))
         }

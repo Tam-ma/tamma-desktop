@@ -107,6 +107,10 @@ pub struct ServerState {
     pub native_consent: super::ConsentProof,
     /// Canonical path of the consent-surface executable; `None` disables human consent.
     pub native_consent_executable: Option<std::path::PathBuf>,
+    /// Per-launch user-session capability secret for governance/policy changes (redacted `Debug`).
+    pub user_session_secret: super::UserSessionSecret,
+    /// Extra tracked agent PIDs (used in tests alongside the global `tamma_core::agent_pids` set).
+    extra_agent_pids: Mutex<std::collections::HashSet<u32>>,
     /// Tamma AI remote workflow Brain client (Wave 14C); `None` if its state failed to open.
     pub brain: Option<Arc<tamma_brain_client::BrainService>>,
     /// Live streaming provider turns (`provider.turn.*`, Wave 13D).
@@ -149,6 +153,8 @@ impl ServerState {
             native: None,
             native_consent: super::ConsentProof::default(),
             native_consent_executable: None,
+            user_session_secret: super::UserSessionSecret::generate(),
+            extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
             turns,
             health: Arc::new(crate::telemetry::HealthEngine::new(
@@ -158,6 +164,13 @@ impl ServerState {
             next_subscription: AtomicU64::new(1),
             next_connection: AtomicU64::new(1),
         }
+    }
+
+    pub(crate) fn extra_agent_pids_snapshot(&self) -> std::collections::HashSet<u32> {
+        self.extra_agent_pids
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 }
 
@@ -606,8 +619,19 @@ impl Conn {
             store_id: self.state.store.store_id().to_owned(),
             head,
         };
+        self.peer.user_session = super::governance::authenticate_hello(
+            &self.state,
+            &self.peer,
+            &hello.client.name,
+            hello.user_session.as_ref(),
+        )
+        .await;
         self.negotiated = true;
-        tracing::debug!(client = %hello.client.name, "client negotiated");
+        tracing::debug!(
+            client = %hello.client.name,
+            user_session = ?self.peer.user_session,
+            "client negotiated"
+        );
         self.out
             .respond(
                 id,
@@ -836,6 +860,7 @@ async fn dispatch(
     method: &str,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
+    super::governance::enforce_if_required(state, peer, method, raw.as_ref()).await?;
     if method.starts_with("worktree.") {
         return super::workspace::dispatch(state, method, raw).await;
     }

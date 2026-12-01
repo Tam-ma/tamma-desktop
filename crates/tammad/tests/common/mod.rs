@@ -43,9 +43,15 @@ impl Home {
 }
 
 pub async fn client(daemon: &RunningDaemon) -> Client {
-    Client::connect_and_hello(daemon.endpoint(), "test")
-        .await
-        .unwrap()
+    Client::connect_with_user_session(
+        daemon.endpoint(),
+        "test",
+        tamma_core::UserSessionAuth::Capability {
+            secret: daemon.user_session_secret().to_owned(),
+        },
+    )
+    .await
+    .unwrap()
 }
 
 pub fn submit_params(command_id: CommandId, events: Value) -> Value {

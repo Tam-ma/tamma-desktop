@@ -80,6 +80,29 @@ fn default_encodings() -> Vec<String> {
     vec![ENCODING_JSON.to_owned()]
 }
 
+/// Optional user-session authentication presented during `daemon.hello`.
+///
+/// `Debug` redacts any capability secret so it can never reach logs or diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum UserSessionAuth {
+    /// Desktop app per-launch capability secret (never placed in any child-process environment).
+    Capability { secret: String },
+    /// Interactive CLI after explicit confirmation on a real controlling TTY.
+    CliTty,
+}
+
+impl std::fmt::Debug for UserSessionAuth {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UserSessionAuth::Capability { .. } => {
+                f.write_str("UserSessionAuth::Capability { secret: <redacted> }")
+            }
+            UserSessionAuth::CliTty => f.write_str("UserSessionAuth::CliTty"),
+        }
+    }
+}
+
 /// `daemon.hello` request params.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
@@ -89,6 +112,8 @@ pub struct Hello {
     pub encodings: Vec<String>,
     #[serde(default)]
     pub features: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_session: Option<UserSessionAuth>,
 }
 
 impl Hello {
@@ -101,7 +126,13 @@ impl Hello {
             },
             encodings: default_encodings(),
             features: Vec::new(),
+            user_session: None,
         }
+    }
+
+    pub fn with_user_session(mut self, auth: UserSessionAuth) -> Self {
+        self.user_session = Some(auth);
+        self
     }
 }
 

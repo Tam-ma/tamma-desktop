@@ -53,6 +53,10 @@ impl Ctx {
     pub async fn session(&self) -> Result<Session, CliError> {
         session::connect(&self.root, self.bootstrap).await
     }
+
+    pub async fn user_session(&self) -> Result<Session, CliError> {
+        session::connect_user_session(&self.root, self.bootstrap).await
+    }
 }
 
 fn row_json(row: &ProjectionRow) -> Value {
@@ -295,23 +299,33 @@ pub async fn daemon_stop(ctx: &Ctx) -> Result<Outcome, CliError> {
 // ── inbox ───────────────────────────────────────────────────────────────────────────────────
 
 pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
-    let mut s = ctx.session().await?;
-    let m = model::load(&mut s.client).await?;
     if let Some(action) = &args.action {
-        let (id, decision, feedback) = match action {
-            InboxAction::Approve { id } => (id, Decision::Approve, None),
-            InboxAction::Reject { id, feedback } => (id, Decision::Reject, feedback.as_deref()),
+        let (id, decision, feedback, prompt) = match action {
+            InboxAction::Approve { id } => (
+                id,
+                Decision::Approve,
+                None,
+                format!("Approve decision `{}`?", format::clean(id)),
+            ),
+            InboxAction::Reject { id, feedback } => (
+                id,
+                Decision::Reject,
+                feedback.as_deref(),
+                format!("Reject decision `{}`?", format::clean(id)),
+            ),
             InboxAction::Respond {
                 id,
                 option,
                 feedback,
                 revision,
             } => {
-                drop(s);
                 return crate::ops::inbox_respond(ctx, id, *option, feedback.as_deref(), *revision)
                     .await;
             }
         };
+        crate::governance::confirm_governance_change(&prompt)?;
+        let mut s = ctx.user_session().await?;
+        let m = model::load(&mut s.client).await?;
         let item = m
             .inbox(&StateFilter::All)
             .into_iter()
@@ -334,6 +348,8 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
             format!("{} {}", decision.status(), item.id),
         ));
     }
+    let mut s = ctx.session().await?;
+    let m = model::load(&mut s.client).await?;
 
     let filter = StateFilter::parse(&args.state);
     let mut items = m.inbox(&filter);
@@ -400,10 +416,18 @@ pub async fn inbox(ctx: &Ctx, args: &InboxArgs) -> Result<Outcome, CliError> {
 // ── dial ────────────────────────────────────────────────────────────────────────────────────
 
 pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
-    let mut s = ctx.session().await?;
     let dt = args.document_type.as_deref();
     let scope = dt.map_or_else(|| "global".to_owned(), |d| format!("document `{d}`"));
     if let Some(value) = args.value {
+        let prompt = match dt {
+            Some(d) => format!(
+                "Change the automation level to {value} for `{}`?",
+                format::clean(d)
+            ),
+            None => format!("Change the automation level to {value}?"),
+        };
+        crate::governance::confirm_governance_change(&prompt)?;
+        let mut s = ctx.user_session().await?;
         let result = model::set_dial(&mut s.client, value, dt).await?;
         let dial = model::read_dial(&mut s.client, dt).await?;
         return Ok(Outcome::ok(
@@ -412,6 +436,7 @@ pub async fn dial(ctx: &Ctx, args: &DialArgs) -> Result<Outcome, CliError> {
             format!("dial set to {} ({scope})", dial.value),
         ));
     }
+    let mut s = ctx.session().await?;
     let dial = model::read_dial(&mut s.client, dt).await?;
     let mut human = format!("dial {} ({scope}, source: {})", dial.value, dial.source);
     let floors = governance_floors(&mut s).await;

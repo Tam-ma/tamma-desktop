@@ -133,6 +133,7 @@ pub(crate) fn run_bounded(
     let mut cmd = crate::detect::build_command_no_window(program, args, &env_vec);
     cmd.env_clear()
         .envs(ctx.env.vars())
+        .env(tamma_core::AGENT_SESSION_ENV, "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -142,6 +143,7 @@ pub(crate) fn run_bounded(
         cmd.current_dir(&ctx.profile_root);
     }
     let mut child = cmd.spawn()?;
+    let _pid_guard = tamma_core::agent_pids::register(child.id());
     let out = child.stdout.take().map(read_bounded);
     let err = child.stderr.take().map(read_bounded);
     let deadline = Instant::now() + timeout;

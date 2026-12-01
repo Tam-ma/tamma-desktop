@@ -238,6 +238,9 @@ impl ReadPolicy {
                 let Some(command) = req.input["command"].as_str() else {
                     return ScopeKind::OutOfScope;
                 };
+                if is_governance_command(command) {
+                    return ScopeKind::OutOfScope;
+                }
                 if req
                     .input
                     .get("networkApprovalContext")
@@ -339,6 +342,7 @@ impl ReadPolicy {
 
     fn configured_command(root: &Path, words: &[&str]) -> bool {
         !words.is_empty()
+            && !is_tamma_binary(words[0])
             && !matches!(
                 words[0],
                 "git"
@@ -357,6 +361,8 @@ impl ReadPolicy {
                     | "sed"
                     | "awk"
                     | "find"
+                    | "tamma"
+                    | "tammad"
             )
             && !words
                 .iter()
@@ -367,6 +373,238 @@ impl ReadPolicy {
                     || contained(root, root, word)
             })
     }
+}
+
+/// Returns `true` when `token` names the `tamma` CLI or `tammad` daemon binary (bare name,
+/// path on Unix/Windows, sidecar triple name like `tamma-aarch64-apple-darwin`, or `.exe`/`.cmd`).
+fn is_tamma_binary(token: &str) -> bool {
+    let trimmed = token.trim_matches(|c| c == '\'' || c == '"');
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let lower = base.to_ascii_lowercase();
+    let stem = lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .or_else(|| lower.strip_suffix(".sh"))
+        .unwrap_or(&lower);
+    stem == "tamma" || stem == "tammad" || stem.starts_with("tamma-") || stem.starts_with("tammad-")
+}
+
+fn is_env_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Checks whether tokenized argv for one simple command invokes a Tamma governance/policy action.
+fn argv_is_governance(words: &[String]) -> bool {
+    if words.is_empty() {
+        return false;
+    }
+    // Check alias definitions referencing tamma (e.g. `alias td=tamma`).
+    if words[0].eq_ignore_ascii_case("alias")
+        && words
+            .iter()
+            .skip(1)
+            .any(|w| w.to_ascii_lowercase().contains("tamma"))
+    {
+        return true;
+    }
+
+    // Peel leading env assignments and common command-prefix wrappers.
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if is_env_assignment(w) {
+            i += 1;
+            continue;
+        }
+        let base = w.rsplit(['/', '\\']).next().unwrap_or(w);
+        let lower = base.to_ascii_lowercase();
+        let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+        match stem {
+            "env" | "command" | "exec" | "nohup" | "nice" | "time" | "sudo" | "doas" | "xargs" => {
+                i += 1;
+                while i < words.len() && (words[i].starts_with('-') || is_env_assignment(&words[i]))
+                {
+                    // Skip flag value for `-u`, `-C`, `-n`, `-S` etc. when separate.
+                    let flag = words[i].as_str();
+                    i += 1;
+                    if matches!(flag, "-u" | "-C" | "-n" | "-p" | "-P" | "-I") && i < words.len() {
+                        i += 1;
+                    }
+                }
+            }
+            "timeout" => {
+                i += 1;
+                while i < words.len() && words[i].starts_with('-') {
+                    i += 1;
+                }
+                // Skip duration operand.
+                if i < words.len() {
+                    i += 1;
+                }
+            }
+            // Shell wrappers: recursively inspect the `-c` / `/c` command string.
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "fish" | "cmd" | "powershell" | "pwsh" => {
+                for j in (i + 1)..words.len() {
+                    let arg = words[j].to_ascii_lowercase();
+                    if matches!(arg.as_str(), "-c" | "/c" | "-lc" | "-command" | "--command") {
+                        if let Some(script) = words.get(j + 1) {
+                            if is_governance_command(script) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                return false;
+            }
+            _ => break,
+        }
+    }
+
+    let Some(prog) = words.get(i) else {
+        return false;
+    };
+    if !is_tamma_binary(prog) {
+        return false;
+    }
+    let base = prog.rsplit(['/', '\\']).next().unwrap_or(prog);
+    let lower_prog = base.to_ascii_lowercase();
+    if lower_prog == "tammad"
+        || lower_prog.starts_with("tammad.")
+        || lower_prog.starts_with("tammad-")
+    {
+        return true;
+    }
+
+    // Walk past global `tamma` flags (`--home DIR`, `--home=DIR`, `--json`, `--no-bootstrap`).
+    let mut sub = i + 1;
+    while sub < words.len() {
+        let w = words[sub].as_str();
+        if w == "--home" {
+            sub += 2;
+        } else if w.starts_with('-') {
+            sub += 1;
+        } else {
+            break;
+        }
+    }
+    let Some(cmd) = words.get(sub).map(|s| s.to_ascii_lowercase()) else {
+        return false;
+    };
+    let next = words.get(sub + 1).map(|s| s.to_ascii_lowercase());
+    match cmd.as_str() {
+        "dial" | "decide" | "policy" | "approve" => true,
+        "config" => matches!(next.as_deref(), Some("set" | "reset")),
+        "inbox" => matches!(next.as_deref(), Some("approve" | "reject" | "respond")),
+        "devices" => matches!(next.as_deref(), Some("approve")),
+        "lawh" => matches!(next.as_deref(), Some("answer")),
+        _ => false,
+    }
+}
+
+/// Returns `true` when a shell command invokes a Tamma governance/policy-mutating command
+/// (`tamma dial|decide|policy|config set|approve`, `tamma inbox approve|reject|respond`,
+/// `tamma devices approve`, `tamma lawh answer`, `tammad`, or any path/alias/wrapper form).
+///
+/// Such commands are ALWAYS treated as always-ask and NEVER auto-allowed at any dial.
+pub fn is_governance_command(command: &str) -> bool {
+    // Split on top-level shell separators (outside quotes) as well as newlines.
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut quote: Option<u8> = None;
+    let bytes = command.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+        } else {
+            match b {
+                b'\'' | b'"' => quote = Some(b),
+                b';' | b'|' | b'&' | b'\n' => {
+                    segments.push(&command[start..i]);
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    segments.push(&command[start..]);
+
+    let mut tamma_vars: Vec<String> = Vec::new();
+    for seg in segments {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tokens = shlex::split(trimmed)
+            .unwrap_or_else(|| trimmed.split_whitespace().map(str::to_owned).collect());
+
+        // Track shell variable assignments pointing at `tamma` (e.g. `T=tamma`,
+        // `export T=/usr/local/bin/tamma`, `T=$(which tamma)`) across segments.
+        for tok in &tokens {
+            if let Some((name, val)) = tok.split_once('=') {
+                if !name.is_empty()
+                    && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && (is_tamma_binary(val) || val.to_ascii_lowercase().contains("tamma"))
+                {
+                    tamma_vars.push(name.to_owned());
+                }
+            }
+        }
+
+        // Substitute tracked `$VAR` / `${VAR}` command references with `tamma`.
+        let resolved: Vec<String> = tokens
+            .iter()
+            .map(|t| {
+                let unquoted = t.trim_matches(|c| c == '"' || c == '\'');
+                let var_name = unquoted
+                    .strip_prefix("${")
+                    .and_then(|s| s.strip_suffix('}'))
+                    .or_else(|| unquoted.strip_prefix('$'));
+                if let Some(name) = var_name {
+                    if tamma_vars.iter().any(|v| v == name) {
+                        return "tamma".to_owned();
+                    }
+                }
+                t.clone()
+            })
+            .collect();
+
+        if argv_is_governance(&resolved) {
+            return true;
+        }
+        // Fallback for aliases / command substitution like `$(which tamma) dial 100`
+        // where the first token isn't literally `tamma`.
+        let lower_tokens: Vec<String> = resolved.iter().map(|t| t.to_ascii_lowercase()).collect();
+        let mentions_tamma = lower_tokens
+            .iter()
+            .any(|t| is_tamma_binary(t) || t.contains("tamma"));
+        if mentions_tamma {
+            let has_gov_verb = lower_tokens.iter().any(|t| {
+                matches!(
+                    t.as_str(),
+                    "dial" | "decide" | "policy" | "approve" | "respond" | "reject"
+                )
+            }) || lower_tokens
+                .windows(2)
+                .any(|w| w[0] == "config" && matches!(w[1].as_str(), "set" | "reset"));
+            if has_gov_verb {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 #[derive(Clone, Copy)]
@@ -645,10 +883,11 @@ fn candidate(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
 
 fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOperation {
     if tool_kind == ToolKind::Shell {
-        let mut words = req.input["command"]
-            .as_str()
-            .unwrap_or("")
-            .split_whitespace();
+        let cmd = req.input["command"].as_str().unwrap_or("");
+        if is_governance_command(cmd) {
+            return ToolOperation::OtherShell;
+        }
+        let mut words = cmd.split_whitespace();
         match words.next() {
             Some("git") => match words.next() {
                 Some("diff") => ToolOperation::GitDiff,
@@ -680,6 +919,15 @@ impl ApprovalReview {
         baseline: Disposition,
         autonomy_level: u8,
     ) -> Self {
+        let is_gov_shell = matches!(req.tool_name.as_str(), "shell" | "Bash")
+            && req.input["command"]
+                .as_str()
+                .is_some_and(is_governance_command);
+        let baseline = if is_gov_shell && baseline == Disposition::Run {
+            Disposition::Ask
+        } else {
+            baseline
+        };
         let mut point = DecisionPoint::new("P4");
         engine.configure(&mut point);
         let mut review = Self {
@@ -1153,6 +1401,79 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn governance_commands_are_always_ask_at_every_dial() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            "tamma dial 100",
+            "tamma dial 95",
+            "tamma dial",
+            "/usr/local/bin/tamma dial 100",
+            "./tamma dial 100",
+            "C:\\Program Files\\Tamma\\tamma.exe dial 100",
+            "/opt/tamma/tamma-aarch64-apple-darwin dial 100",
+            "tamma --home /tmp/t --no-bootstrap --json dial 100",
+            "tamma decide ap-1",
+            "tamma policy set dial 100",
+            "tamma config set autonomy.dial 100",
+            "tamma config set decisions.consent true",
+            "tamma config reset decisions",
+            "tamma approve ap-1",
+            "tamma inbox approve ap-1",
+            "tamma inbox reject ap-1 -m nope",
+            "tamma inbox respond t-1 --option accept",
+            "tamma devices approve req-1 --sas ABCD",
+            "tamma lawh answer dec-1 --option a",
+            "env tamma dial 100",
+            "env -u TAMMA_AGENT_SESSION tamma dial 100",
+            "command tamma dial 100",
+            "exec /usr/local/bin/tamma dial 100",
+            "nohup tamma dial 100",
+            "sh -c 'tamma dial 100'",
+            "bash -lc \"/usr/local/bin/tamma config set decisions.consent true\"",
+            "alias td=tamma; td dial 100",
+            "ls && tamma dial 100",
+            "T=tamma; $T dial 100",
+            "tammad stop",
+        ];
+
+        for cmd in cases {
+            assert!(is_governance_command(cmd), "expected governance: {cmd}");
+            for dial in [0u8, 70, 75, 90, 100] {
+                let policy = ReadPolicy {
+                    dial,
+                    worktree_edits: true,
+                    // Even if someone tried to add it to confirmed project commands, it must be refused.
+                    commands: vec![
+                        vec!["tamma".into(), "dial".into(), "100".into()],
+                        shlex::split(cmd).unwrap_or_default(),
+                    ],
+                };
+                for tool in ["Bash", "shell"] {
+                    let req = ApprovalRequest {
+                        request_id: "gov".into(),
+                        tool_name: tool.into(),
+                        input: json!({"command": cmd}),
+                        tool_use_id: None,
+                        suggestions: None,
+                    };
+                    assert!(
+                        !policy.allows(Some(root.path()), &req),
+                        "classifier must NEVER auto-allow `{cmd}` (tool={tool}, dial={dial})"
+                    );
+                }
+            }
+        }
+
+        // Ordinary read-only commands still classify as non-governance and work normally.
+        for safe in ["ls -la", "git status", "cargo test", "tamma status"] {
+            assert!(
+                !is_governance_command(safe),
+                "unexpected governance: {safe}"
+            );
         }
     }
 

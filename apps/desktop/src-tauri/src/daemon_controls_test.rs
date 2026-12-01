@@ -11,6 +11,52 @@ async fn invoke(client: &DaemonClient, op: Value) -> Value {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_user_session_can_change_dial_and_unauthenticated_client_cannot() {
+    #[cfg(unix)]
+    let home = tempfile::tempdir_in("/tmp").unwrap();
+    #[cfg(windows)]
+    let home = tempfile::tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    let mut config = tammad::DaemonConfig::new(root);
+    config.inject_tamma_mcp = false;
+    let daemon = tammad::start(config).await.unwrap();
+    let endpoint = discover_endpoint(home.path()).unwrap();
+
+    // Unauthenticated client cannot change the dial.
+    let (unauth, _notes) = DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(5))
+        .await
+        .unwrap();
+    let op: DaemonOp =
+        serde_json::from_value(json!({"op": "governance_dial_set", "value": 100})).unwrap();
+    let err = execute_with_client(&unauth, &op)
+        .await
+        .expect_err("unauthenticated desktop client must be refused");
+    assert_eq!(err.code, "GOVERNANCE.USER_SESSION_REQUIRED");
+    assert_eq!(
+        invoke(&unauth, json!({"op": "governance_dial_get"})).await["value"],
+        75
+    );
+
+    // Desktop session holding the per-launch capability secret CAN change the dial.
+    let (desktop, _notes2) = DaemonClient::connect_with_user_session(
+        &endpoint,
+        "0.1.0",
+        Duration::from_secs(5),
+        Some(daemon.user_session_secret()),
+    )
+    .await
+    .unwrap();
+    let set = invoke(&desktop, json!({"op": "governance_dial_set", "value": 90})).await;
+    assert_eq!(set["value"], 90);
+    assert_eq!(
+        invoke(&desktop, json!({"op": "governance_dial_get"})).await["value"],
+        90
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_reaches_model_and_running_driver_receives_answers_and_input() {
     #[cfg(unix)]
     let home = tempfile::tempdir_in("/tmp").unwrap();
@@ -23,10 +69,14 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
     config.inject_tamma_mcp = false;
     let daemon = tammad::start(config).await.unwrap();
     let endpoint = discover_endpoint(home.path()).unwrap();
-    let (client, _notifications) =
-        DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(5))
-            .await
-            .unwrap();
+    let (client, _notifications) = DaemonClient::connect_with_user_session(
+        &endpoint,
+        "0.1.0",
+        Duration::from_secs(5),
+        Some(daemon.user_session_secret()),
+    )
+    .await
+    .unwrap();
     let unavailable = invoke(
         &client,
         json!({"op":"orc_chat","project_id":"work","text":"First message"}),
@@ -209,10 +259,14 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     config.inject_tamma_mcp = false;
     let daemon = tammad::start(config).await.unwrap();
     let endpoint = discover_endpoint(home.path()).unwrap();
-    let (client, _notifications) =
-        DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(5))
-            .await
-            .unwrap();
+    let (client, _notifications) = DaemonClient::connect_with_user_session(
+        &endpoint,
+        "0.1.0",
+        Duration::from_secs(5),
+        Some(daemon.user_session_secret()),
+    )
+    .await
+    .unwrap();
 
     // Start `adl.plan` at default dial (75 < Plan threshold 85) so it pauses at "Accept Plan r1".
     let started = client
@@ -310,10 +364,14 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
     config.inject_tamma_mcp = false;
     let daemon = tammad::start(config).await.unwrap();
     let endpoint = discover_endpoint(home.path()).unwrap();
-    let (client, _notifications) =
-        DaemonClient::connect(&endpoint, "0.1.0", Duration::from_secs(5))
-            .await
-            .unwrap();
+    let (client, _notifications) = DaemonClient::connect_with_user_session(
+        &endpoint,
+        "0.1.0",
+        Duration::from_secs(5),
+        Some(daemon.user_session_secret()),
+    )
+    .await
+    .unwrap();
 
     // Register a subscription account with an empty model list (default model = "").
     invoke(

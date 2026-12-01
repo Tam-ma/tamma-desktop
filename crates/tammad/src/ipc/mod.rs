@@ -4,6 +4,7 @@ mod brain;
 pub mod codec;
 mod connectors;
 pub(crate) mod gateway;
+pub mod governance;
 mod health;
 mod lawh;
 mod native;
@@ -18,6 +19,9 @@ mod workflows;
 mod workspace;
 
 pub(crate) use connectors::{document_source as connector_document_source, WorkflowGovernance};
+pub use governance::{
+    UserSessionKind, UserSessionSecret, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED,
+};
 pub(crate) use lawh::{drain_gates as lawh_drain_gates, store_sink as lawh_store_sink};
 pub(crate) use native::{
     reconcile_at_start as native_reconcile_at_start, store_sink as native_store_sink,

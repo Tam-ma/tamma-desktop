@@ -3257,6 +3257,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "portable-pty",
  "ratatui",
  "serde",
  "serde_json",

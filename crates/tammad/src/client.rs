@@ -71,11 +71,25 @@ impl Client {
         })
     }
 
-    /// Connects and negotiates with this build's protocol version.
+    /// Connects and negotiates with this build's protocol version (unprivileged local peer).
     pub async fn connect_and_hello(endpoint: &Path, name: &str) -> Result<Client, ClientError> {
         let mut client = Self::connect(endpoint).await?;
         client
             .hello(Hello::new(name, env!("CARGO_PKG_VERSION")))
+            .await?;
+        Ok(client)
+    }
+
+    /// Connects and negotiates with an explicit user-session proof (Desktop capability secret or
+    /// interactive CLI TTY confirmation).
+    pub async fn connect_with_user_session(
+        endpoint: &Path,
+        name: &str,
+        auth: tamma_core::UserSessionAuth,
+    ) -> Result<Client, ClientError> {
+        let mut client = Self::connect(endpoint).await?;
+        client
+            .hello(Hello::new(name, env!("CARGO_PKG_VERSION")).with_user_session(auth))
             .await?;
         Ok(client)
     }

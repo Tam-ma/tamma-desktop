@@ -92,9 +92,16 @@ async fn inbox_decisions_and_conflicts() {
     assert!(table.starts_with("ID"), "{table}");
     assert!(table.contains("Merge PR #12"));
 
-    let out = tamma_async(home.path(), &["inbox", "approve", "ap-1", "--json"]).await;
-    assert_eq!(code(&out), 0, "{}", String::from_utf8_lossy(&out.stdout));
-    let v = stdout_json(&out);
+    let (st, raw) = tamma_pty_async(
+        home.path(),
+        &["inbox", "approve", "ap-1", "--json"],
+        &[],
+        "[y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 0, "{raw}");
+    let v = pty_json(&raw);
     assert_eq!(v["command"], "inbox.approve");
     assert_eq!(v["state"], "approved");
     assert!(v["receipt"].is_object());
@@ -103,12 +110,26 @@ async fn inbox_decisions_and_conflicts() {
     assert_eq!(stdout_json(&out)["count"], 0);
 
     // Second decision on a resolved item: conflict, not a fake success.
-    let out = tamma_async(home.path(), &["inbox", "reject", "ap-1", "--json"]).await;
-    assert_eq!(code(&out), 7);
-    assert_eq!(stdout_json(&out)["error"]["category"], "conflict");
+    let (st, raw) = tamma_pty_async(
+        home.path(),
+        &["inbox", "reject", "ap-1", "--json"],
+        &[],
+        "[y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 7, "{raw}");
+    assert_eq!(pty_json(&raw)["error"]["category"], "conflict");
 
-    let out = tamma_async(home.path(), &["inbox", "approve", "ap-404"]).await;
-    assert_eq!(code(&out), 6);
+    let (st, raw) = tamma_pty_async(
+        home.path(),
+        &["inbox", "approve", "ap-404"],
+        &[],
+        "[y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 6, "{raw}");
 
     // The decision is in the event trail with its tags.
     let out = tamma_async(home.path(), &["replay", "wf-1", "--json"]).await;
@@ -157,9 +178,16 @@ async fn dial_accounts_and_threads() {
     assert_eq!(stdout_json(&out)["autonomy"]["source"], "default");
     let st = tamma_async(home.path(), &["status", "--json"]).await;
     assert_eq!(stdout_json(&st)["autonomy"]["value"], 75);
-    let out = tamma_async(home.path(), &["dial", "92", "--json"]).await;
-    assert_eq!(code(&out), 0);
-    let v = stdout_json(&out);
+    let (st, raw) = tamma_pty_async(
+        home.path(),
+        &["dial", "92", "--json"],
+        &[],
+        "Change the automation level to 92? [y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 0, "{raw}");
+    let v = pty_json(&raw);
     assert_eq!(v["updated"], true);
     assert_eq!(v["autonomy"]["value"], 92);
     assert_eq!(v["autonomy"]["source"], "daemon");
@@ -169,12 +197,16 @@ async fn dial_accounts_and_threads() {
     assert_eq!(gov["value"], 92);
     let st2 = tamma_async(home.path(), &["status", "--json"]).await;
     assert_eq!(stdout_json(&st2)["autonomy"]["value"], 92);
-    let out = tamma_async(
+    let (st, raw) = tamma_pty_async(
         home.path(),
         &["dial", "75", "--document-type", "prd", "--json"],
+        &[],
+        "[y/N]",
+        "y\n",
     )
     .await;
-    assert_eq!(stdout_json(&out)["autonomy"]["documentType"], "prd");
+    assert_eq!(st, 0, "{raw}");
+    assert_eq!(pty_json(&raw)["autonomy"]["documentType"], "prd");
     // Per-document override does not change the global value…
     let out = tamma_async(home.path(), &["dial"]).await;
     let human = String::from_utf8_lossy(&out.stdout);
@@ -326,7 +358,14 @@ async fn subscription_streams_and_recovers() {
     let mut c = client(&daemon).await;
     seed(&mut c).await;
 
-    let s = session::try_attach(&home.root).await.unwrap();
+    let s = session::try_attach_with_auth(
+        &home.root,
+        Some(tamma_core::UserSessionAuth::Capability {
+            secret: daemon.user_session_secret().to_owned(),
+        }),
+    )
+    .await
+    .unwrap();
     let (cmd_tx, cmd_rx) = mpsc::channel(8);
     let (ev_tx, mut ev_rx) = mpsc::channel(256);
     let worker = tokio::spawn(net::run(
@@ -556,9 +595,16 @@ async fn untrusted_payloads_are_redacted_and_escaped() {
         );
         assert!(!String::from_utf8_lossy(&out.stdout).contains("zz-secret-value-987"));
     }
-    let out = tamma_async(home.path(), &["inbox", "approve", "nope\u{1b}[2J"]).await;
-    assert_eq!(code(&out), 6);
-    assert!(!out.stderr.contains(&0x1b));
+    let (st, raw) = tamma_pty_async(
+        home.path(),
+        &["inbox", "approve", "nope\u{1b}[2J"],
+        &[],
+        "[y/N]",
+        "y\n",
+    )
+    .await;
+    assert_eq!(st, 6, "{raw}");
+    assert!(!raw.contains('\u{1b}'));
 
     // #7: `tamma logs --json` keeps valid JSON (string "[REDACTED]", never bare [REDACTED])
     // even when events contain numeric `*_tokens` fields.

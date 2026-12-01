@@ -77,9 +77,140 @@ pub fn stdout_json(out: &Output) -> Value {
 }
 
 pub async fn client(daemon: &RunningDaemon) -> Client {
-    Client::connect_and_hello(daemon.endpoint(), "test")
-        .await
-        .unwrap()
+    Client::connect_with_user_session(
+        daemon.endpoint(),
+        "test",
+        tamma_core::UserSessionAuth::Capability {
+            secret: daemon.user_session_secret().to_owned(),
+        },
+    )
+    .await
+    .unwrap()
+}
+
+/// Runs `tamma` attached to a real PTY (controlling terminal), sends `input` after the prompt
+/// appears (or immediately if `wait_for` is empty), and returns `(exit_code, combined_output)`.
+#[cfg(unix)]
+pub async fn tamma_pty_async(
+    home: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    wait_for: &str,
+    input: &str,
+) -> (u32, String) {
+    use portable_pty::{native_pty_system, CommandBuilder, PtySize};
+    use std::io::{Read, Write};
+
+    let home = home.to_path_buf();
+    let args: Vec<String> = args.iter().map(|s| (*s).to_owned()).collect();
+    let extra_env: Vec<(String, String)> = extra_env
+        .iter()
+        .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+        .collect();
+    let wait_for = wait_for.to_owned();
+    let input = input.to_owned();
+
+    tokio::task::spawn_blocking(move || {
+        let pty_system = native_pty_system();
+        let pair = pty_system
+            .openpty(PtySize {
+                rows: 24,
+                cols: 120,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tamma"));
+        cmd.arg("--home");
+        cmd.arg(&home);
+        for a in &args {
+            cmd.arg(a);
+        }
+        cmd.env_remove("TAMMA_HOME");
+        cmd.env_remove("TAMMA_DAEMON_BIN");
+        cmd.env_remove(tamma_core::AGENT_SESSION_ENV);
+        cmd.env("TAMMA_NO_BOOTSTRAP", "1");
+        for (k, v) in &extra_env {
+            cmd.env(k, v);
+        }
+        let mut child = pair.slave.spawn_command(cmd).unwrap();
+        drop(pair.slave);
+
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        let read_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            let mut full = Vec::new();
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        full.extend_from_slice(&buf[..n]);
+                        let _ = tx.send(buf[..n].to_vec());
+                    }
+                }
+            }
+            full
+        });
+
+        let mut acc = String::new();
+        let mut sent = false;
+        if wait_for.is_empty() && !input.is_empty() {
+            let _ = writer.write_all(input.as_bytes());
+            let _ = writer.flush();
+            sent = true;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !sent && std::time::Instant::now() < deadline {
+            match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                Ok(chunk) => {
+                    acc.push_str(&String::from_utf8_lossy(&chunk));
+                    if acc.contains(&wait_for) {
+                        if !input.is_empty() {
+                            let _ = writer.write_all(input.as_bytes());
+                            let _ = writer.flush();
+                        }
+                        sent = true;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    if matches!(child.try_wait(), Ok(Some(_))) {
+                        break;
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        drop(writer);
+        let status = child.wait().unwrap();
+        drop(pair.master);
+        let raw = read_thread.join().unwrap_or_default();
+        (
+            status.exit_code(),
+            String::from_utf8_lossy(&raw).into_owned(),
+        )
+    })
+    .await
+    .unwrap()
+}
+
+/// Extracts the JSON object emitted on stdout by a `--json` command run inside a PTY
+/// (after the interactive `/dev/tty` confirmation prompt line).
+#[cfg(unix)]
+pub fn pty_json(output: &str) -> Value {
+    for line in output.lines().rev() {
+        let trimmed = line.trim();
+        if let Some(idx) = trimmed.find('{') {
+            if trimmed.ends_with('}') {
+                if let Ok(v) = serde_json::from_str::<Value>(&trimmed[idx..]) {
+                    return v;
+                }
+            }
+        }
+    }
+    panic!("no JSON object found in PTY output:\n{output}");
 }
 
 /// Commits one event through `command.submit`.

@@ -2617,13 +2617,14 @@ where
     Ok((method, params))
 }
 
-/// Daemon error families surfaced to the UI for account, connector and pairing guidance.
-const SURFACED_CODE_FAMILIES: [&str; 9] = [
+/// Daemon error families surfaced to the UI for account, connector, governance and pairing guidance.
+const SURFACED_CODE_FAMILIES: [&str; 10] = [
     "ENTITLEMENT.",
     "WORKFLOW.",
     "CELL.",
     "BRAIN.",
     "CONNECTOR.",
+    "GOVERNANCE.",
     "PAIRING.",
     "DEVICE.",
     "REMOTE.",

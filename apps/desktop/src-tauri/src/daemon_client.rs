@@ -503,20 +503,32 @@ pub struct DaemonClient {
 }
 
 impl DaemonClient {
-    /// Dial `endpoint` and negotiate. Returns the client plus the single
-    /// notification receiver for this connection.
+    /// Dial `endpoint` and negotiate (unprivileged connection without a user-session secret).
     pub async fn connect(
         endpoint: &Endpoint,
         client_version: &str,
         timeout: Duration,
     ) -> Result<(Arc<DaemonClient>, mpsc::Receiver<Notification>), ClientError> {
+        Self::connect_with_user_session(endpoint, client_version, timeout, None).await
+    }
+
+    /// Dial `endpoint` and negotiate with an optional Desktop per-launch capability secret.
+    pub async fn connect_with_user_session(
+        endpoint: &Endpoint,
+        client_version: &str,
+        timeout: Duration,
+        user_session_secret: Option<&str>,
+    ) -> Result<(Arc<DaemonClient>, mpsc::Receiver<Notification>), ClientError> {
         let stream = tokio::time::timeout(timeout, dial(endpoint))
             .await
             .map_err(|_| ClientError::Timeout)??;
         let (client, notes) = Self::over(stream);
-        tokio::time::timeout(timeout, client.hello(client_version))
-            .await
-            .map_err(|_| ClientError::Timeout)??;
+        tokio::time::timeout(
+            timeout,
+            client.hello_with_user_session(client_version, user_session_secret),
+        )
+        .await
+        .map_err(|_| ClientError::Timeout)??;
         Ok((client, notes))
     }
 
@@ -647,12 +659,23 @@ impl DaemonClient {
     }
 
     pub async fn hello(&self, client_version: &str) -> Result<HelloAck, ClientError> {
-        let params = json!({
+        self.hello_with_user_session(client_version, None).await
+    }
+
+    pub async fn hello_with_user_session(
+        &self,
+        client_version: &str,
+        user_session_secret: Option<&str>,
+    ) -> Result<HelloAck, ClientError> {
+        let mut params = json!({
             "protocol": {"major": PROTOCOL_MAJOR, "minor": PROTOCOL_MINOR},
             "client": {"name": "tamma-desktop", "version": client_version},
             "encodings": ["json"],
             "features": [],
         });
+        if let Some(secret) = user_session_secret {
+            params["user_session"] = json!({"kind": "capability", "secret": secret});
+        }
         let ack: HelloAck = serde_json::from_value(self.call("daemon.hello", params).await?)?;
         if let Ok(mut g) = self.ack.lock() {
             *g = Some(ack.clone());

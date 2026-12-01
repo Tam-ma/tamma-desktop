@@ -156,18 +156,28 @@ pub struct Session {
 
 /// Attempts a single attach without spawning anything.
 pub async fn try_attach(root: &StateRoot) -> Result<Session, CliError> {
+    try_attach_with_auth(root, None).await
+}
+
+/// Attempts a single attach with an optional user-session proof.
+pub async fn try_attach_with_auth(
+    root: &StateRoot,
+    auth: Option<tamma_core::UserSessionAuth>,
+) -> Result<Session, CliError> {
     let info = read_pid_info(root).ok_or_else(|| {
         CliError::unavailable(format!(
             "tammad is not running for {} (start it with `tamma daemon start`)",
             root.path().display()
         ))
     })?;
-    let client = Client::connect_and_hello(&info.endpoint, CLIENT_NAME)
-        .await
-        .map_err(|e| match e {
-            ClientError::Rpc(_) => CliError::from(e),
-            other => CliError::unavailable(format!("cannot reach tammad: {other}")),
-        })?;
+    let client = match auth {
+        Some(auth) => Client::connect_with_user_session(&info.endpoint, CLIENT_NAME, auth).await,
+        None => Client::connect_and_hello(&info.endpoint, CLIENT_NAME).await,
+    }
+    .map_err(|e| match e {
+        ClientError::Rpc(_) => CliError::from(e),
+        other => CliError::unavailable(format!("cannot reach tammad: {other}")),
+    })?;
     Ok(Session {
         client,
         info,
@@ -177,25 +187,45 @@ pub async fn try_attach(root: &StateRoot) -> Result<Session, CliError> {
 
 /// Attaches, bootstrapping the daemon first when allowed and needed.
 pub async fn connect(root: &StateRoot, bootstrap: bool) -> Result<Session, CliError> {
-    match try_attach(root).await {
+    connect_with_auth(root, bootstrap, None).await
+}
+
+/// Attaches as an interactive CLI user session (`UserSessionAuth::CliTty`), bootstrapping if needed.
+pub async fn connect_user_session(root: &StateRoot, bootstrap: bool) -> Result<Session, CliError> {
+    connect_with_auth(root, bootstrap, Some(tamma_core::UserSessionAuth::CliTty)).await
+}
+
+async fn connect_with_auth(
+    root: &StateRoot,
+    bootstrap: bool,
+    auth: Option<tamma_core::UserSessionAuth>,
+) -> Result<Session, CliError> {
+    match try_attach_with_auth(root, auth.clone()).await {
         Ok(s) => Ok(s),
         // A protocol mismatch is a real answer from a live daemon: never spawn a second one.
         Err(e) if !bootstrap || e.is_protocol_mismatch() => Err(e),
-        Err(_) => self::bootstrap(root).await,
+        Err(_) => self::bootstrap_with_auth(root, auth).await,
     }
 }
 
 /// Single-launcher cold start: take the bootstrap lock, re-probe (another client may have
 /// won while we waited), and only then spawn and wait for the handshake.
 pub async fn bootstrap(root: &StateRoot) -> Result<Session, CliError> {
+    bootstrap_with_auth(root, None).await
+}
+
+async fn bootstrap_with_auth(
+    root: &StateRoot,
+    auth: Option<tamma_core::UserSessionAuth>,
+) -> Result<Session, CliError> {
     let _lock = BootstrapLock::acquire(root, BOOTSTRAP_TIMEOUT * 2).await?;
-    match try_attach(root).await {
+    match try_attach_with_auth(root, auth.clone()).await {
         Ok(s) => return Ok(s),
         Err(e) if e.is_protocol_mismatch() => return Err(e),
         Err(_) => {}
     }
     spawn_daemon(root)?;
-    let mut session = wait_for_daemon(root, BOOTSTRAP_TIMEOUT).await?;
+    let mut session = wait_for_daemon_with_auth(root, BOOTSTRAP_TIMEOUT, auth).await?;
     session.bootstrapped = true;
     Ok(session)
 }
@@ -252,10 +282,18 @@ fn detach(_cmd: &mut Command) {}
 
 /// Polls with bounded exponential backoff until the daemon answers `daemon.ping`.
 pub async fn wait_for_daemon(root: &StateRoot, timeout: Duration) -> Result<Session, CliError> {
+    wait_for_daemon_with_auth(root, timeout, None).await
+}
+
+async fn wait_for_daemon_with_auth(
+    root: &StateRoot,
+    timeout: Duration,
+    auth: Option<tamma_core::UserSessionAuth>,
+) -> Result<Session, CliError> {
     let deadline = Instant::now() + timeout;
     let mut delay = Duration::from_millis(10);
     loop {
-        match try_attach(root).await {
+        match try_attach_with_auth(root, auth.clone()).await {
             Ok(mut s) => {
                 if s.client.call("daemon.ping", json!({})).await.is_ok() {
                     return Ok(s);

@@ -19,6 +19,7 @@ mod decision_export;
 pub mod desktop;
 pub mod exit;
 pub mod format;
+pub mod governance;
 pub mod handoff;
 pub mod model;
 pub mod ops;

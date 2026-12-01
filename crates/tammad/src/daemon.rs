@@ -76,6 +76,9 @@ pub struct DaemonConfig {
     /// methods is accepted only from peers running exactly this executable; `None` (default)
     /// disables human consent, so every consent-gated native call is refused.
     pub native_consent_executable: Option<PathBuf>,
+    /// Optional per-launch user-session capability secret supplied by Desktop at startup
+    /// (via `--user-session-stdin`). When `None`, `start()` mints a fresh secret in memory.
+    pub user_session_secret: Option<crate::ipc::UserSessionSecret>,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
     /// Tamma AI remote workflow Brain client (default `TAMMA_HOME/brain`, honouring
@@ -120,6 +123,7 @@ pub fn tamma_mcp_spec(
         .arg(root.path().to_string_lossy())
         .arg("--no-bootstrap")
         .arg("mcp")
+        .env(tamma_core::AGENT_SESSION_ENV, "1")
 }
 
 /// Environment variable naming the consent-surface executable (see
@@ -141,6 +145,15 @@ impl DaemonConfig {
     /// human consent rather than failing startup).
     pub fn with_native_consent_executable(mut self, path: Option<PathBuf>) -> Self {
         self.native_consent_executable = path;
+        self
+    }
+
+    /// Sets the per-launch user-session capability secret supplied by Desktop at startup.
+    pub fn with_user_session_secret(
+        mut self,
+        secret: Option<crate::ipc::UserSessionSecret>,
+    ) -> Self {
+        self.user_session_secret = secret;
         self
     }
 
@@ -168,6 +181,7 @@ impl DaemonConfig {
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
+            user_session_secret: None,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
@@ -196,6 +210,7 @@ pub struct RunningDaemon {
     #[cfg(test)]
     pub(crate) decision_port: Option<Arc<dyn tamma_decide::DecisionEngine>>,
     pub info: PidInfo,
+    user_session_secret: crate::ipc::UserSessionSecret,
     shutdown: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -203,6 +218,11 @@ pub struct RunningDaemon {
 impl RunningDaemon {
     pub fn endpoint(&self) -> &std::path::Path {
         &self.info.endpoint
+    }
+
+    /// Per-launch capability secret for authenticating a Desktop USER session in-process.
+    pub fn user_session_secret(&self) -> &str {
+        self.user_session_secret.as_str()
     }
 
     /// Token that triggers a graceful drain when cancelled.
@@ -272,6 +292,11 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     let shutdown = CancellationToken::new();
     let mut server_state =
         ServerState::new(store.clone(), root, shutdown.clone(), config.hello_timeout);
+    let user_session_secret = config
+        .user_session_secret
+        .clone()
+        .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
+    server_state.user_session_secret = user_session_secret.clone();
     let pty = Arc::new(tamma_pty::PtySupervisor::new(config.pty.clone()));
     pty.set_event_sink(crate::ipc::terminal_event_sink(store.clone()));
     server_state.pty = pty;
@@ -411,6 +436,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         #[cfg(test)]
         decision_port,
         info,
+        user_session_secret,
         shutdown,
         task,
     })
@@ -985,6 +1011,12 @@ mod tests {
         assert_eq!(spec.args.first().map(String::as_str), Some("--home"));
         assert_eq!(spec.args.last().map(String::as_str), Some("mcp"));
         assert!(spec.args.iter().any(|a| a == "--no-bootstrap"));
-        assert!(spec.env.is_empty());
+        assert_eq!(spec.env.len(), 1);
+        assert_eq!(
+            spec.env
+                .get(tamma_core::AGENT_SESSION_ENV)
+                .map(String::as_str),
+            Some("1")
+        );
     }
 }

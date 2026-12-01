@@ -122,7 +122,7 @@ pub(crate) fn peer_executable(pid: u32) -> Option<std::path::PathBuf> {
 /// Linux: refuses peers that are being traced or that run with any `LD_*` loader variable.
 /// A hint layered on the executable check, not authentication on its own.
 #[cfg(target_os = "linux")]
-fn peer_tampered(pid: u32) -> bool {
+pub(crate) fn peer_tampered(pid: u32) -> bool {
     let traced = std::fs::read_to_string(format!("/proc/{pid}/status"))
         .ok()
         .and_then(|s| {
@@ -140,7 +140,7 @@ fn peer_tampered(pid: u32) -> bool {
 /// macOS / BSD: refuses peers the kernel marks as traced (`P_TRACED`, shown as `X` in the
 /// kernel-sourced `ps` state column). Unknown state fails closed.
 #[cfg(all(unix, not(target_os = "linux")))]
-fn peer_tampered(pid: u32) -> bool {
+pub(crate) fn peer_tampered(pid: u32) -> bool {
     let Ok(out) = std::process::Command::new("ps")
         .args(["-o", "stat=", "-p", &pid.to_string()])
         .env_clear()
@@ -154,7 +154,7 @@ fn peer_tampered(pid: u32) -> bool {
 }
 
 #[cfg(not(unix))]
-fn peer_tampered(_pid: u32) -> bool {
+pub(crate) fn peer_tampered(_pid: u32) -> bool {
     true
 }
 

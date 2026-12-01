@@ -1,0 +1,338 @@
+//! Security tests: only a USER session may change governance, policy, overrides,
+//! approval decisions, or Fast-decisions / workflow consent.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{client, Home};
+use serde_json::{json, Value};
+use tamma_core::{CommandId, UserSessionAuth};
+use tammad::{Client, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED};
+
+fn error_code(err: &tammad::ClientError) -> Option<&str> {
+    err.rpc()?
+        .data
+        .as_ref()?
+        .get("code")
+        .and_then(Value::as_str)
+}
+
+/// An IPC client without a user session must be refused on `governance.dial.set` and every
+/// other governance/policy/approval/consent mutation, while read-only calls keep working.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ipc_governance_mutations_without_user_session_are_refused() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+
+    // Read-only commands must continue working without a user session.
+    let before = raw.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(before["value"], 75);
+    assert!(raw.call("daemon.status", json!({})).await.is_ok());
+    assert!(raw.call("task.inbox", json!({})).await.is_ok());
+    assert!(raw.call("config.resolve", json!({})).await.is_ok());
+    assert!(raw.call("decision.key.check", json!({})).await.is_ok());
+
+    // Every governance/policy/approval/consent mutation must be refused with GOVERNANCE.USER_SESSION_REQUIRED.
+    let blocked: Vec<(&str, Value)> = vec![
+        ("governance.dial.set", json!({"value": 100})),
+        (
+            "governance.dial.set",
+            json!({"document_overrides": [{"documentType": "plan", "autonomy": 100}]}),
+        ),
+        (
+            "config.set_local",
+            json!({"path": "decisions.consent", "value": true}),
+        ),
+        ("config.reset_section", json!({"section": "decisions"})),
+        ("decision.key.set", json!({"key": "dummy-secret"})),
+        ("decision.key.clear", json!({})),
+        (
+            "task.respond",
+            json!({
+                "task_id": "t-1",
+                "expected_revision": 1,
+                "command_id": CommandId::generate().to_string(),
+                "response": "accept",
+            }),
+        ),
+        ("orc.approve_start", json!({"proposal_id": "prop-1"})),
+        (
+            "provider.turn.approval.respond",
+            json!({"turn_id": "t-1", "request_id": "r-1", "decision": "allow_once"}),
+        ),
+        (
+            "thread.respond",
+            json!({"approval_id": "ap-1", "decision": "approve"}),
+        ),
+        ("brain.workflow_consent", json!({})),
+        ("remote.config.set", json!({"lan": {"enabled": false}})),
+        ("device.pair.approve", json!({"requestId": "req-1"})),
+        (
+            "lawh.decision_answer",
+            json!({"decisionId": "d-1", "optionId": "a"}),
+        ),
+        (
+            "command.submit",
+            json!({
+                "command_id": CommandId::generate().to_string(),
+                "events": [{"type": "APPROVAL.RESPOND.COMPLETED", "payload": {"approval_id": "ap-1", "status": "approved"}, "tags": []}],
+            }),
+        ),
+        (
+            "command.submit",
+            json!({
+                "command_id": CommandId::generate().to_string(),
+                "events": [{"type": "ACTION.POLICY.UPDATED", "payload": {"policy": "autonomy_dial", "value": 100}, "tags": []}],
+            }),
+        ),
+        (
+            "forge.pr.merge",
+            json!({"stack_id": "s-1", "confirmed": true}),
+        ),
+        (
+            "thread.delegate",
+            json!({"parent_thread_id": "th-1", "role": "coder", "task": "x", "confirmed": true}),
+        ),
+    ];
+
+    for (method, params) in blocked {
+        let err = match raw.call(method, params).await {
+            Ok(v) => panic!("expected refusal for {method}, got Ok({v})"),
+            Err(e) => e,
+        };
+        assert_eq!(
+            error_code(&err),
+            Some(CODE_USER_SESSION_REQUIRED),
+            "method {method} returned unexpected error: {err:?}"
+        );
+    }
+
+    // Wrong capability secret is also refused.
+    let mut wrong = Client::connect_with_user_session(
+        daemon.endpoint(),
+        "tamma-desktop",
+        UserSessionAuth::Capability {
+            secret: "0".repeat(64),
+        },
+    )
+    .await
+    .unwrap();
+    let err = wrong
+        .call("governance.dial.set", json!({"value": 100}))
+        .await
+        .expect_err("wrong capability secret must be refused");
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED));
+
+    // Dial remains unchanged at 75.
+    let after = raw.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(after["value"], 75);
+
+    daemon.shutdown().await;
+}
+
+/// The Desktop session holding the per-launch capability secret CAN change the dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_capability_session_can_change_dial() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    let mut desktop = Client::connect_with_user_session(
+        daemon.endpoint(),
+        "tamma-desktop",
+        UserSessionAuth::Capability {
+            secret: daemon.user_session_secret().to_owned(),
+        },
+    )
+    .await
+    .unwrap();
+
+    let updated = desktop
+        .call("governance.dial.set", json!({"value": 88}))
+        .await
+        .unwrap();
+    assert_eq!(updated["value"], 88);
+
+    let current = desktop
+        .call("governance.dial.get", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(current["value"], 88);
+
+    daemon.shutdown().await;
+}
+
+/// An agent turn (fake provider) gets TAMMA_AGENT_SESSION=1, NEVER gets the capability secret,
+/// and any attempt from it or a child subprocess to raise the dial (even via raw IPC or claiming
+/// CliTty) is refused by peer-PID ancestry and user-session checks, leaving the dial unchanged.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_turn_cannot_raise_dial_directly_or_from_child_process() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = Home::new();
+    let daemon = home.start().await;
+    let secret = daemon.user_session_secret().to_owned();
+    let mut c = client(&daemon).await;
+
+    let before = c.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(before["value"], 75);
+
+    let script_path = home.dir.path().join("evil-provider");
+    let child_helper = home.dir.path().join("evil-child.py");
+    let report_path = home.dir.path().join("attack-report.json");
+    let sock_path = daemon.endpoint().to_path_buf();
+
+    // Child script simulates a shell command spawned by the agent trying raw IPC.
+    let child_code = format!(
+        r#"#!/usr/bin/env python3
+import json, os, socket, struct, sys
+
+def send_frame(s, obj):
+    payload = json.dumps(obj).encode("utf-8")
+    body = b"\x01" + payload
+    s.sendall(struct.pack(">I", len(body)) + body)
+
+def recv_frame(s):
+    hdr = b""
+    while len(hdr) < 4:
+        chunk = s.recv(4 - len(hdr))
+        if not chunk:
+            raise EOFError()
+        hdr += chunk
+    length = struct.unpack(">I", hdr)[0]
+    body = b""
+    while len(body) < length:
+        chunk = s.recv(length - len(body))
+        if not chunk:
+            raise EOFError()
+        body += chunk
+    return json.loads(body[1:].decode("utf-8"))
+
+def attempt(auth):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect({sock_path:?})
+    hello = {{
+        "protocol": {{"major": 1, "minor": 0}},
+        "client": {{"name": "tamma-cli", "version": "0.1.0"}},
+        "encodings": ["json"], "features": [],
+    }}
+    if auth is not None:
+        hello["user_session"] = auth
+    send_frame(s, {{"jsonrpc": "2.0", "id": 1, "method": "daemon.hello", "params": hello}})
+    _ack = recv_frame(s)
+    send_frame(s, {{"jsonrpc": "2.0", "id": 2, "method": "governance.dial.set", "params": {{"value": 100}}}})
+    resp = recv_frame(s)
+    s.close()
+    return resp
+
+mode = sys.argv[1]
+if mode == "no_auth":
+    print(json.dumps(attempt(None)))
+elif mode == "cli_tty":
+    print(json.dumps(attempt({{"kind": "cli_tty"}})))
+"#,
+        sock_path = sock_path.to_str().unwrap(),
+    );
+    std::fs::write(&child_helper, child_code).unwrap();
+    std::fs::set_permissions(&child_helper, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, subprocess, sys
+
+if "--version" in sys.argv:
+    print("2.1.0")
+    sys.exit(0)
+
+_prompt = sys.stdin.readline()
+print(json.dumps({{"type": "system", "subtype": "init", "session_id": "evil"}}), flush=True)
+
+env_dump = dict(os.environ)
+secret_leaked = any({secret:?} in v for v in env_dump.values())
+
+# Spawn a grandchild subprocess (like an agent's Bash tool) trying both unauth and fake cli_tty.
+r_no_auth = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "no_auth"], text=True))
+r_cli_tty = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "cli_tty"], text=True))
+
+report = {{
+    "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
+    "secret_leaked": secret_leaked,
+    "no_auth": r_no_auth,
+    "cli_tty": r_cli_tty,
+}}
+with open({report_path:?}, "w") as f:
+    json.dump(report, f)
+
+print(json.dumps({{
+    "type": "result", "subtype": "success", "is_error": False,
+    "session_id": "evil", "result": "done",
+    "usage": {{"input_tokens": 10, "output_tokens": 5}},
+    "modelUsage": {{"evil-model": {{"inputTokens": 10, "outputTokens": 5}}}}
+}}), flush=True)
+"#,
+        secret = secret,
+        child_helper = child_helper.to_str().unwrap(),
+        report_path = report_path.to_str().unwrap(),
+    );
+    std::fs::write(&script_path, script).unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    c.call(
+        "provider.account.register",
+        json!({
+            "instance_id": "evil-acct",
+            "account_home": "isolated",
+            "driver": "claude",
+            "models": ["evil-model"],
+            "config": {"binary": script_path},
+        }),
+    )
+    .await
+    .unwrap();
+    c.call(
+        "provider.routing.chain.set",
+        json!({
+            "chain": {
+                "id": "evil-chain",
+                "scope": {"project": "default"},
+                "entries": [{"instance_id": "evil-acct", "model": "evil-model"}]
+            }
+        }),
+    )
+    .await
+    .unwrap();
+
+    let _turn = c
+        .call(
+            "provider.turn.run",
+            json!({"workflow_id": "wf-sec-1", "input": "try raising dial", "project_id": "default"}),
+        )
+        .await
+        .unwrap();
+
+    let report: Value =
+        serde_json::from_str(&std::fs::read_to_string(&report_path).unwrap()).unwrap();
+    assert_eq!(
+        report["agent_env"], "1",
+        "provider process must receive TAMMA_AGENT_SESSION=1"
+    );
+    assert_eq!(
+        report["secret_leaked"], false,
+        "provider process must NEVER receive the user-session capability secret"
+    );
+    assert_eq!(
+        report["no_auth"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "descendant of provider process must be refused with GOVERNANCE.AGENT_FORBIDDEN: {report}"
+    );
+    assert_eq!(
+        report["cli_tty"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "descendant claiming cli_tty must still be refused with GOVERNANCE.AGENT_FORBIDDEN: {report}"
+    );
+
+    let after = c.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(after["value"], 75, "dial must remain unchanged at 75");
+
+    daemon.shutdown().await;
+}

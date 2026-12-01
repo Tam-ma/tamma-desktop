@@ -31,7 +31,7 @@ open = "5.4.4"
 notify-rust = "4.18"
 # Live tammad client (UDS / Named Pipe framing); the runtime is Tauri's own Tokio.
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt"] }
-uuid = { version = "1", features = ["v7"] }
+uuid = { version = "1", features = ["v4", "v7"] }
 tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"

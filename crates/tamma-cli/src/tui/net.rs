@@ -87,6 +87,8 @@ pub struct NetConfig {
     /// Start the first subscription at the current head instead of hydrating from seq 0
     /// (service mode streams only new events).
     pub start_at_head: bool,
+    /// Authenticate reconnections as an interactive CLI user session (`CliTty`).
+    pub user_session: bool,
 }
 
 fn backoff(attempt: u32) -> Duration {
@@ -114,7 +116,14 @@ pub async fn run(
     loop {
         let session = match pending.take() {
             Some(s) => s,
-            None => match session::try_attach(&root).await {
+            None => match session::try_attach_with_auth(
+                &root,
+                config
+                    .user_session
+                    .then_some(tamma_core::UserSessionAuth::CliTty),
+            )
+            .await
+            {
                 Ok(s) => s,
                 Err(e) => {
                     attempt = attempt.saturating_add(1);
