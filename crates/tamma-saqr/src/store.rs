@@ -110,6 +110,8 @@ pub(crate) fn open(path: &Path) -> Result<Connection> {
     ensure_column(&conn, "devices", "remote_host_id", "TEXT")?;
     ensure_column(&conn, "devices", "account_subject", "TEXT")?;
     ensure_column(&conn, "devices", "peer_route", "TEXT")?;
+    ensure_column(&conn, "devices", "peer_relay_handle", "TEXT")?;
+    ensure_column(&conn, "devices", "peer_relay_key", "BLOB")?;
     ensure_column(
         &conn,
         "pairing_requests",

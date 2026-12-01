@@ -26,7 +26,10 @@ use tamma_core::ErrorCode;
 use tamma_saqr::pty_guard::{authorize_pty as saqr_authorize_pty, Principal, PtyOp};
 use tamma_saqr::{CommandExecutor, ErrorKind, RemoteCommand, Saqr, SaqrError, SaqrEvent};
 
-use super::gateway::{gateway_rpc_ws, send_peer_envelope_ws, PeerWireOutcome};
+use super::gateway::{
+    gateway_rpc_ws, send_peer_envelope_ws, send_peer_via_relay, PeerWireOutcome, RelayPeerOutcome,
+    RelayPeerSend,
+};
 use super::router::ServerState;
 use super::rpc::RpcError;
 
@@ -351,6 +354,8 @@ struct PendingPeerPair {
     remote_host_id: String,
     remote_noise_public: [u8; 32],
     route: String,
+    /// The other computer's relay mailbox handle (thumbprint of its verified signing key).
+    relay_handle: String,
     sas: String,
     expires_at: u64,
 }
@@ -362,8 +367,8 @@ pub struct SaqrHost {
     store: tamma_store::Store,
     pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
     slot: Mutex<Option<Arc<Saqr>>>,
-    relay_outbound: Mutex<Option<tokio::sync::mpsc::UnboundedSender<Vec<u8>>>>,
-    pending_receipts: Mutex<HashMap<String, tokio::sync::oneshot::Sender<Vec<u8>>>>,
+    /// The relay origin while the relay is turned on; peer messages fall back to it.
+    relay_base: Mutex<Option<String>>,
     pending_peer_pairs: Mutex<HashMap<String, PendingPeerPair>>,
 }
 
@@ -383,8 +388,7 @@ impl SaqrHost {
             store,
             state: Arc::default(),
             slot: Mutex::new(None),
-            relay_outbound: Mutex::new(None),
-            pending_receipts: Mutex::new(HashMap::new()),
+            relay_base: Mutex::new(None),
             pending_peer_pairs: Mutex::new(HashMap::new()),
         }
     }
@@ -408,80 +412,15 @@ impl SaqrHost {
         }
     }
 
-    pub(super) fn set_relay_outbound(&self, tx: tokio::sync::mpsc::UnboundedSender<Vec<u8>>) {
-        if let Ok(mut slot) = self.relay_outbound.lock() {
-            *slot = Some(tx);
+    /// Records the relay origin while the relay is turned on (`None` when it is off).
+    pub(super) fn set_relay_base(&self, base: Option<String>) {
+        if let Ok(mut slot) = self.relay_base.lock() {
+            *slot = base;
         }
     }
 
-    pub(super) fn clear_relay_outbound(&self) {
-        if let Ok(mut slot) = self.relay_outbound.lock() {
-            *slot = None;
-        }
-        if let Ok(mut waiters) = self.pending_receipts.lock() {
-            waiters.clear();
-        }
-    }
-
-    pub(super) fn complete_relay_receipt(&self, command_id: &str, receipt_bytes: Vec<u8>) -> bool {
-        let waiter = self
-            .pending_receipts
-            .lock()
-            .ok()
-            .and_then(|mut map| map.remove(command_id));
-        if let Some(tx) = waiter {
-            let _ = tx.send(receipt_bytes);
-            true
-        } else {
-            false
-        }
-    }
-
-    async fn send_via_relay(
-        &self,
-        remote_host_id: &str,
-        device_id: &str,
-        command_id: &str,
-        sealed_frame: &[u8],
-        wait_timeout: Duration,
-    ) -> Option<Result<PeerWireOutcome, String>> {
-        let sender = self
-            .relay_outbound
-            .lock()
-            .ok()
-            .and_then(|slot| slot.clone())?;
-        let header = tamma_saqr::envelope::FrameHeader {
-            v: 1,
-            host_id: remote_host_id.to_owned(),
-            device_id: device_id.to_owned(),
-            frame_type: tamma_saqr::envelope::FrameType::Command,
-            holdable: true,
-            command_id: Some(command_id.to_owned()),
-            dedupe_key: Some(command_id.to_owned()),
-        };
-        let wire = match tamma_saqr::envelope::encode_envelope(&header, sealed_frame) {
-            Ok(w) => w,
-            Err(e) => return Some(Err(e.message)),
-        };
-        let (tx, rx) = tokio::sync::oneshot::channel();
-        if let Ok(mut map) = self.pending_receipts.lock() {
-            map.insert(command_id.to_owned(), tx);
-        }
-        if sender.send(wire).is_err() {
-            if let Ok(mut map) = self.pending_receipts.lock() {
-                map.remove(command_id);
-            }
-            return Some(Err("relay connection closed".into()));
-        }
-        let waited = tokio::time::timeout(wait_timeout, rx).await;
-        if let Ok(mut map) = self.pending_receipts.lock() {
-            map.remove(command_id);
-        }
-        match waited {
-            Ok(Ok(bytes)) => Some(Ok(PeerWireOutcome::Receipt(bytes))),
-            Ok(Err(_)) => Some(Err("relay disconnected before peer ack".into())),
-            Err(_) => Some(Err("timed out waiting for peer ack over relay".into())),
-        }
+    fn relay_base(&self) -> Option<String> {
+        self.relay_base.lock().ok().and_then(|slot| slot.clone())
     }
 
     /// Whether Saqr state already exists on disk (remote access was used before).
@@ -552,9 +491,65 @@ impl SaqrPeerTransport {
         }
     }
 
+    /// Sends the sealed frame over the peer's direct route, falling back to the other computer's
+    /// relay mailbox when the direct route is missing or unreachable.
+    fn transmit(
+        &self,
+        rt: &Arc<Saqr>,
+        peer: &tamma_saqr::VerifiedPeerDevice,
+        owner: Option<&str>,
+        command_id: &str,
+        sealed_frame: &[u8],
+    ) -> PeerWire {
+        let direct_error = match peer.peer_route.as_deref() {
+            Some(route) => match self.runtime.block_on(send_peer_envelope_ws(
+                route,
+                sealed_frame,
+                PEER_ACK_TIMEOUT,
+            )) {
+                Ok(PeerWireOutcome::Receipt(bytes)) => return PeerWire::Receipt(bytes),
+                Ok(PeerWireOutcome::Refused(code)) => return PeerWire::Refused(code),
+                Err(e) => e.to_string(),
+            },
+            None => "no direct route".to_owned(),
+        };
+        let Some(base) = self.host.relay_base() else {
+            return PeerWire::Unreachable(direct_error);
+        };
+        let target = match rt.peer_relay_target(&peer.device_id, owner) {
+            Ok(Some(target)) => target,
+            Ok(None) => return PeerWire::Unreachable(direct_error),
+            Err(e) => return PeerWire::Unreachable(e.message),
+        };
+        let device_id = target.device_id.clone();
+        let auth = |htu: &str| {
+            rt.peer_relay_auth(&device_id, htu)
+                .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.message.into() })
+        };
+        let sent = self.runtime.block_on(send_peer_via_relay(
+            RelayPeerSend {
+                base: &base,
+                handle: &target.handle,
+                device_id: &target.device_id,
+                command_id,
+                sealed_frame,
+            },
+            auth,
+            PEER_ACK_TIMEOUT,
+        ));
+        match sent {
+            Ok(RelayPeerOutcome::Receipt(bytes)) => PeerWire::Receipt(bytes),
+            Ok(RelayPeerOutcome::Held) => PeerWire::Held,
+            Ok(RelayPeerOutcome::AlreadyDelivered) => PeerWire::AlreadyDelivered,
+            Ok(RelayPeerOutcome::Rejected(rejection)) => PeerWire::RelayRejected(rejection),
+            Err(e) => PeerWire::Unreachable(e.to_string()),
+        }
+    }
+
     fn transmit_and_verify(
         &self,
         to_device_id: &str,
+        command_id: &str,
         method: &str,
         params: Value,
         expires_at_ms: u64,
@@ -570,11 +565,10 @@ impl SaqrPeerTransport {
             }
         };
         let owner = self.effective_owner(&rt);
-        let command_id = tamma_core::CommandId::generate().to_string();
         let (peer, sealed_frame) = match rt.seal_peer_frame(
             to_device_id,
             owner.as_deref(),
-            &command_id,
+            command_id,
             method,
             params,
             expires_at_ms,
@@ -587,40 +581,13 @@ impl SaqrPeerTransport {
                 };
             }
         };
-        let Some(remote_host_id) = peer.remote_host_id.clone() else {
-            return RemoteDelivery::Refused {
-                code: tamma_saqr::codes::PEER_OWNER_MISMATCH.to_owned(),
-                reason: "paired desktop peer is missing its remote host identity".into(),
-            };
-        };
 
-        let wire_result: Option<Result<PeerWireOutcome, String>> =
-            if let Some(route) = peer.peer_route.as_deref() {
-                Some(
-                    self.runtime
-                        .block_on(send_peer_envelope_ws(
-                            route,
-                            &sealed_frame,
-                            PEER_ACK_TIMEOUT,
-                        ))
-                        .map_err(|e| e.to_string()),
-                )
-            } else {
-                self.runtime.block_on(self.host.send_via_relay(
-                    &remote_host_id,
-                    &peer.device_id,
-                    &command_id,
-                    &sealed_frame,
-                    PEER_ACK_TIMEOUT,
-                ))
-            };
-
-        match wire_result {
-            Some(Ok(PeerWireOutcome::Receipt(receipt_bytes))) => {
+        match self.transmit(&rt, &peer, owner.as_deref(), command_id, &sealed_frame) {
+            PeerWire::Receipt(receipt_bytes) => {
                 match rt.open_peer_receipt(
                     &peer.device_id,
                     owner.as_deref(),
-                    &command_id,
+                    command_id,
                     &receipt_bytes,
                 ) {
                     Ok(receipt) => {
@@ -651,7 +618,35 @@ impl SaqrPeerTransport {
                     }
                 }
             }
-            Some(Ok(PeerWireOutcome::Refused(code))) => {
+            // The relay holds it for the offline computer. The message stays queued; retries
+            // reuse the same command id, so they collapse onto the held frame.
+            PeerWire::Held => RemoteDelivery::Offline {
+                computer_name: peer.label,
+            },
+            // The relay already handed this message to the other computer, which acknowledged
+            // it to the relay. No sealed receipt came back to this computer, so it is "sent".
+            PeerWire::AlreadyDelivered => RemoteDelivery::Delivered {
+                computer_name: peer.label,
+                acked_at: None,
+            },
+            PeerWire::RelayRejected(rejection) => {
+                if rejection.is_permanent() {
+                    RemoteDelivery::Refused {
+                        code: rejection.typed_code(),
+                        reason: rejection.message().to_owned(),
+                    }
+                } else {
+                    tracing::warn!(
+                        device_id = %peer.device_id,
+                        code = %rejection.code,
+                        "relay refused the peer message for now; keeping message queued"
+                    );
+                    RemoteDelivery::Offline {
+                        computer_name: peer.label,
+                    }
+                }
+            }
+            PeerWire::Refused(code) => {
                 if matches!(
                     code.as_str(),
                     tamma_saqr::codes::PEER_OWNER_MISMATCH
@@ -676,7 +671,7 @@ impl SaqrPeerTransport {
                     }
                 }
             }
-            Some(Err(err)) => {
+            PeerWire::Unreachable(err) => {
                 tracing::debug!(
                     device_id = %peer.device_id,
                     error = %err,
@@ -686,11 +681,37 @@ impl SaqrPeerTransport {
                     computer_name: peer.label,
                 }
             }
-            None => RemoteDelivery::Offline {
-                computer_name: peer.label,
-            },
         }
     }
+}
+
+/// How one attempt to reach a desktop peer ended.
+#[derive(Debug)]
+enum PeerWire {
+    /// The peer's sealed receipt (direct route or relay).
+    Receipt(Vec<u8>),
+    /// The peer itself refused the message (direct route).
+    Refused(String),
+    /// The relay is holding the message for the offline peer.
+    Held,
+    /// The relay already delivered this message to the peer earlier.
+    AlreadyDelivered,
+    /// The relay refused the message.
+    RelayRejected(super::gateway::RelayRejection),
+    /// Neither route reached the peer.
+    Unreachable(String),
+}
+
+/// A command id that stays the same for every attempt to send one peer message, so the relay
+/// collapses retries onto the frame it already holds and the other computer runs it at most
+/// once. Shaped as a UUIDv7 so every Saqr validator accepts it.
+fn peer_command_id(kind: &str, message_id: &str) -> String {
+    let digest = tamma_saqr::util::sha256(format!("tamma-peer\0{kind}\0{message_id}").as_bytes());
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    uuid::Uuid::from_bytes(bytes).to_string()
 }
 
 impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
@@ -726,6 +747,7 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
         });
         self.transmit_and_verify(
             &envelope.to_device_id,
+            &peer_command_id("request", &envelope.message_id),
             "peer.message.deliver",
             params,
             expires_at_ms,
@@ -747,6 +769,7 @@ impl tamma_workflows::orc::peer::PeerTransport for SaqrPeerTransport {
         });
         self.transmit_and_verify(
             &reply.to_device_id,
+            &peer_command_id("reply", &reply.message_id),
             "peer.message.reply",
             params,
             expires_at_ms,
@@ -927,6 +950,7 @@ async fn peer_connect(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcError
                 remote_host_id: remote_host_id.clone(),
                 remote_noise_public: verified_keys.noise,
                 route: route.clone(),
+                relay_handle: tamma_saqr::dpop::jwk_thumbprint(&verified_keys.signing),
                 sas: sas.clone(),
                 expires_at,
             },
@@ -968,7 +992,18 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
         .map(str::to_owned);
     let now = tamma_saqr::util::now_ms();
 
-    let (m1, pending_sess, route, device_id, jkt, signing_pub, noise_pub, remote_host_id) = {
+    let (
+        m1,
+        pending_sess,
+        route,
+        device_id,
+        jkt,
+        signing_pub,
+        noise_pub,
+        remote_host_id,
+        relay_handle,
+        relay_seed,
+    ) = {
         let mut map = host
             .pending_peer_pairs
             .lock()
@@ -1012,6 +1047,8 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
             tamma_saqr::util::b64url(&p.keys.signing_public()),
             tamma_saqr::util::b64url(&p.keys.noise_public()),
             p.remote_host_id.clone(),
+            p.relay_handle.clone(),
+            p.keys.signing_seed(),
         )
     };
 
@@ -1068,6 +1105,8 @@ async fn peer_complete(host: Arc<SaqrHost>, raw: Value) -> Result<Value, RpcErro
             generation,
             envelope_epoch,
             envelope_secret: &secret,
+            relay_handle: Some(&relay_handle),
+            relay_signing_seed: Some(&relay_seed),
         })
     })
     .await
