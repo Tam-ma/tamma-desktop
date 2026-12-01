@@ -19,8 +19,10 @@
 //!
 //! * **chat** — user ↔ orc; each user message is one model turn through the [`ChatModel`]
 //!   port, and proposed tool calls run only through the governed gateway below;
-//! * **acceptance** — lifecycle acceptance requests and the orc's routing decisions (a fresh
-//!   policy read, never a model turn: see `Workflows::route_acceptance`);
+//! * **agent** — requests from the project's sub-agents and threads ([`agent`]): tool
+//!   approvals, help requests and plan/review/merge decisions, each decided by the shared
+//!   decision module (acceptance routing is a fresh policy read, never a model turn: see
+//!   `Workflows::route_acceptance`). Schema 3 folded the old `acceptance` channel in;
 //! * **steer** — silent mirrors of direct sub-thread steering: recorded into the orc's context
 //!   with **zero** orc turns and tokens.
 //!
@@ -31,6 +33,7 @@
 //!
 //! [`ChatModel`]: crate::ports::ChatModel
 
+pub mod agent;
 mod intent;
 
 use std::{io::Read, path::Path};
@@ -1110,6 +1113,8 @@ impl Workflows {
             project_id: project.clone(),
             prompt,
             text: text.clone(),
+            allowed_tools: None,
+            workflow_id: None,
         };
         let mut tool_results = Vec::new();
         let mut provider = None;

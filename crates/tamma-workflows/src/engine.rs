@@ -2228,6 +2228,34 @@ impl Workflows {
     ) -> Result<Option<Step>> {
         let now = self.now();
         let resolved = self.read(|c| crate::policy::decide(c, action_key))?;
+        let revision = format!("g{}", wf.generation);
+        // The project's Tamma decides through the shared module (same outcome as the policy
+        // read); the request and its routing are recorded in the project's agent channel once
+        // per gate, not on every poll.
+        let gate_bookmark = crate::tasks::bookmark_id(
+            &wf.workflow_id,
+            wf.generation,
+            "action",
+            stage_id,
+            &revision,
+            0,
+        );
+        let routed_before = self
+            .read(|c| crate::tasks::get_bookmark(c, &gate_bookmark))?
+            .is_some();
+        if !routed_before {
+            self.tx(|tx| {
+                crate::orc::agent::route_action_gate(
+                    tx,
+                    wf,
+                    stage_id,
+                    action_key,
+                    &resolved,
+                    &gate_bookmark,
+                    &now,
+                )
+            })?;
+        }
         match resolved.decision {
             Decision::Automated => return Ok(None),
             Decision::Denied => {
@@ -2239,7 +2267,6 @@ impl Workflows {
             }
             Decision::Human => {}
         }
-        let revision = format!("g{}", wf.generation);
         let gate = Gate {
             workflow_id: &wf.workflow_id,
             generation: wf.generation,

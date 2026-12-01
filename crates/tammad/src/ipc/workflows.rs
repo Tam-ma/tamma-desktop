@@ -12,6 +12,7 @@
 //! | `document.register` / `validate` / `get` / `list` / `lineage` | D4-1 registry, validators, lineage |
 //! | `workflow.start` / `status` / `list` / `resume` / `cancel` / `bookmarks` | D4-2/D4-3 lifecycle engine and ADL catalog |
 //! | `orc.chat` / `steer_mirror` / `tools` / `status` | D4-4 resident orchestrator |
+//! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma |
 //! | `governance.dial.get` / `dial.set` / `policy.check` | D4-5 autonomy dial and Action Catalog |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
@@ -71,6 +72,8 @@ pub(super) fn call(
         "orc.approve_start" => wf.orc_approve_start(raw, principal),
         "orc.tools" => wf.orc_tools(),
         "orc.status" => wf.orc_status(raw),
+        "orc.agent.request" => wf.orc_agent_request(raw, principal),
+        "orc.agent.reply" => wf.orc_agent_reply(raw),
         "governance.dial.get" => wf.governance_dial_get(),
         "governance.dial.set" => wf.governance_dial_set(raw, principal),
         "governance.dial.request" => wf.governance_dial_request(raw, principal, false),

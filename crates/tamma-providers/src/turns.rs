@@ -15,6 +15,10 @@
 //! * `cancel` triggers [`TurnControl::cancel`];
 //! * `respond` resolves a pending [`ApprovalRequest`] by `request_id`. Approvals **fail closed**:
 //!   no answer within the bound, cancellation, or the turn ending all deny.
+//! * every governed tool-approval decision (automated, asked, answered, timed out, or the
+//!   per-turn read-only summary) is also handed to the project's [`AgentChannel`] when the daemon
+//!   attached one, so the requesting project's Tamma records it in its `agent` channel. The
+//!   channel only records: outcomes are decided here exactly as before.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
@@ -54,6 +58,34 @@ pub const DEFAULT_INTERACTIVE_APPROVAL_TIMEOUT: Duration = Duration::from_secs(5
 /// Longest steering message.
 pub const MAX_STEER_BYTES: usize = 64 * 1024;
 const APPROVAL_POLL: Duration = Duration::from_millis(25);
+
+/// One governed tool-approval decision, as reported to the requesting project's
+/// [`AgentChannel`]. Carries only the abstract audit (never tool input) plus who asked.
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentToolApproval {
+    /// The requesting turn's project (resolved from its workflow when the turn named none).
+    pub project_id: String,
+    /// The requesting agent's workflow run.
+    pub workflow_id: String,
+    pub turn_id: String,
+    /// The provider's approval request id (`None` for the per-turn read-only summary).
+    pub request_id: Option<String>,
+    pub sub_thread_id: Option<String>,
+    /// The requesting agent's role (e.g. `implementer`, `reviewer`).
+    pub role: Option<String>,
+    pub audit: AuditEvent,
+}
+
+/// The daemon's link from live provider turns to each project's Tamma (`agent` channel).
+///
+/// Implementations must not block for long and must not call back into the turn registry:
+/// they run on the turn's approval path.
+pub trait AgentChannel: Send + Sync {
+    /// The project a workflow run belongs to, for turns started without a `project_id`.
+    fn project_for(&self, workflow_id: &str) -> Option<String>;
+    /// Records one governed tool-approval decision in the requesting project's agent channel.
+    fn tool_approval(&self, record: AgentToolApproval);
+}
 
 /// `provider.turn.start` params: [`TurnSpec`] plus interactive options.
 #[derive(Debug, Clone, Deserialize)]
@@ -240,6 +272,8 @@ struct LiveTurn {
     cwd: Option<std::path::PathBuf>,
     policy: crate::approvals::ReadPolicy,
     project_id: Option<String>,
+    role: Option<String>,
+    agent: Option<Arc<dyn AgentChannel>>,
     sub_thread_id: Option<String>,
     turn_id: String,
     workflow_id: String,
@@ -269,7 +303,7 @@ impl LiveTurn {
         self.state.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn emit_decision_audit(&self, audit: &AuditEvent) {
+    fn emit_decision_audit(&self, audit: &AuditEvent, request_id: Option<&str>) {
         let mut event = ProviderEvent::new(DECISION_MADE_EVENT, audit.to_payload())
             .tag(ev::TAG_WORKFLOW, &self.workflow_id)
             .tag("decisionId", &audit.audit_id);
@@ -277,6 +311,17 @@ impl LiveTurn {
             event = event.tag(ev::TAG_PROJECT, pid);
         }
         (self.store)(event);
+        if let Some(agent) = &self.agent {
+            agent.tool_approval(AgentToolApproval {
+                project_id: self.project_id.clone().unwrap_or_default(),
+                workflow_id: self.workflow_id.clone(),
+                turn_id: self.turn_id.clone(),
+                request_id: request_id.map(str::to_owned),
+                sub_thread_id: self.sub_thread_id.clone(),
+                role: self.role.clone(),
+                audit: audit.clone(),
+            });
+        }
     }
 
     /// The event sink and handler may arrive in either order. Evaluate once outside the
@@ -381,7 +426,7 @@ impl LiveTurn {
                 } else {
                     DecisionModule::with_rules(self.policy.dial).decide_with_audit(&decision_req)
                 };
-                self.emit_decision_audit(&audit);
+                self.emit_decision_audit(&audit, Some(&req.request_id));
             }
 
             (review, meta)
@@ -601,7 +646,7 @@ impl ApprovalHandler for RegistryApprovals {
                     decider: DeciderKind::Rules,
                     count: 1,
                 };
-                self.turn.emit_decision_audit(&audit);
+                self.turn.emit_decision_audit(&audit, Some(&req.request_id));
             }
             self.turn.push(json!({
                 "type": "approval_resolved", "request_id": req.request_id,
@@ -618,6 +663,8 @@ pub struct ActiveTurnRegistry {
     drives: Mutex<HashMap<String, TurnControl>>,
     turns: Mutex<HashMap<String, Arc<LiveTurn>>>,
     store: EventSink,
+    /// The daemon's link to each project's Tamma; attached once workflows are open.
+    agent: OnceLock<Arc<dyn AgentChannel>>,
 }
 
 impl std::fmt::Debug for ActiveTurnRegistry {
@@ -635,7 +682,14 @@ impl ActiveTurnRegistry {
             drives: Mutex::new(HashMap::new()),
             turns: Mutex::new(HashMap::new()),
             store,
+            agent: OnceLock::new(),
         }
+    }
+
+    /// Attaches the project agent channel (first call wins). Turns registered afterwards
+    /// report their governed tool-approval decisions to it.
+    pub fn set_agent_channel(&self, agent: Arc<dyn AgentChannel>) {
+        let _ = self.agent.set(agent);
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Arc<LiveTurn>>> {
@@ -740,6 +794,14 @@ impl ActiveTurnRegistry {
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
+        let agent = self.agent.get().cloned();
+        // Audits and agent-channel records carry the requesting agent's project: a turn that
+        // named none inherits its workflow's project. Resolved before taking the registry lock.
+        let project_id = spec
+            .project_id
+            .clone()
+            .filter(|p| !p.is_empty())
+            .or_else(|| agent.as_ref()?.project_for(&spec.workflow_id));
         let mut map = self.lock();
         Self::prune(&mut map);
         let running: Vec<&Arc<LiveTurn>> = map
@@ -777,7 +839,9 @@ impl ActiveTurnRegistry {
             policy: spec.approval_policy.clone(),
             turn_id: turn_id.clone(),
             workflow_id: spec.workflow_id.clone(),
-            project_id: spec.project_id.clone(),
+            project_id,
+            role: spec.role.clone(),
+            agent,
             sub_thread_id: sub_thread_id.map(str::to_owned),
             started_at_ms: now_ms(),
             control: control.clone(),
@@ -884,7 +948,7 @@ impl ActiveTurnRegistry {
                     turn.policy.dial,
                     count,
                 );
-                turn.emit_decision_audit(&audit);
+                turn.emit_decision_audit(&audit, None);
             }
         }
         let consumed = std::mem::take(&mut turn.lock().consumed_steers);
@@ -1016,7 +1080,7 @@ impl ActiveTurnRegistry {
                 outcome,
                 choice_id,
             );
-            turn.emit_decision_audit(&audit);
+            turn.emit_decision_audit(&audit, Some(request_id));
         }
         turn.push(json!({
             "type": "approval_resolved", "request_id": request_id,
@@ -1459,5 +1523,119 @@ mod tests {
         );
         // Missing project_id must not fabricate "default".
         assert!(ni_audits[0].payload.get("projectId").is_none());
+    }
+
+    /// Agent channel (design step 4): every governed tool approval reaches the requesting
+    /// project's agent channel with the agent's role, the project is filled from the workflow
+    /// when the turn named none, and outcomes are identical with or without the channel.
+    #[test]
+    fn tool_approvals_reach_the_project_agent_channel_without_changing_outcomes() {
+        #[derive(Default)]
+        struct Recorder(Mutex<Vec<AgentToolApproval>>);
+        impl AgentChannel for Recorder {
+            fn project_for(&self, workflow_id: &str) -> Option<String> {
+                (workflow_id == "wf-agent").then(|| "proj-from-workflow".to_owned())
+            }
+            fn tool_approval(&self, record: AgentToolApproval) {
+                self.0.lock().unwrap().push(record);
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::write(root.join("a.txt"), "hello").unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let in_scope = ApprovalRequest {
+            request_id: "edit-in".into(),
+            tool_name: "Edit".into(),
+            input: json!({"file_path": root.join("a.txt"), "old_string": "hello", "new_string": "bye"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let out_of_scope = ApprovalRequest {
+            request_id: "edit-out".into(),
+            tool_name: "Write".into(),
+            input: json!({"file_path": outside.path().join("b.txt"), "content": "x"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+
+        let run = |channel: Option<Arc<Recorder>>| {
+            let registry = ActiveTurnRegistry::new(Arc::new(|_| {}));
+            if let Some(c) = &channel {
+                registry.set_agent_channel(c.clone());
+            }
+            let mut spec = serde_json::from_value::<TurnStartSpec>(
+                json!({"workflow_id": "wf-agent", "role": "implementer", "input": "edit"}),
+            )
+            .unwrap()
+            .turn_spec();
+            spec.cwd = Some(root.clone());
+            spec.approval_policy = crate::approvals::ReadPolicy {
+                dial: 75,
+                worktree_edits: true,
+                commands: Vec::new(),
+            };
+            let (turn, exec) = registry
+                .register(
+                    Arc::new(tamma_decide::RulesEngine),
+                    &spec,
+                    None,
+                    true,
+                    Duration::from_secs(1),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let allowed = exec.decide(&in_scope);
+            let asked = turn.approval(&out_of_scope, Some(Duration::from_secs(1)), false);
+            (allowed, asked)
+        };
+
+        let baseline = run(None);
+        let recorder = Arc::new(Recorder::default());
+        let routed = run(Some(recorder.clone()));
+        assert_eq!(
+            baseline.0,
+            ApprovalDecision::AllowOnce,
+            "in-scope edit at dial 75 runs"
+        );
+        assert_eq!(
+            baseline.1,
+            Disposition::Ask,
+            "out-of-scope write asks the user"
+        );
+        assert_eq!(
+            routed, baseline,
+            "outcomes are unchanged by the agent channel"
+        );
+
+        let records = recorder.0.lock().unwrap().clone();
+        assert_eq!(records.len(), 2, "{records:?}");
+        for r in &records {
+            assert_eq!(r.project_id, "proj-from-workflow");
+            assert_eq!(r.workflow_id, "wf-agent");
+            assert_eq!(r.role.as_deref(), Some("implementer"));
+            assert_eq!(
+                r.audit.project_id, "proj-from-workflow",
+                "audits carry the project"
+            );
+            assert_eq!(r.audit.run_id, "wf-agent");
+            assert_eq!(r.audit.kind, DecisionKind::ToolApproval);
+        }
+        let by_request = |id: &str| {
+            records
+                .iter()
+                .find(|r| r.request_id.as_deref() == Some(id))
+                .unwrap()
+        };
+        assert_eq!(
+            by_request("edit-in").audit.outcome,
+            DecisionOutcome::Proceed
+        );
+        assert_eq!(
+            by_request("edit-out").audit.outcome,
+            DecisionOutcome::Escalate
+        );
     }
 }

@@ -916,7 +916,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer" || kind === "help"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -926,9 +926,23 @@ export class DaemonStore {
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : null;
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
+    const helpOptions =
+      taskKind === "help" && Array.isArray(subject["options"])
+        ? [
+            ...(subject["options"] as unknown[]).flatMap((raw) => {
+              const opt = obj(raw);
+              const optId = sOrNull(opt["id"]);
+              return optId ? [{ id: optId, label: s(opt["label"], optId), votes: 0, recommended: opt["recommended"] === true }] : [];
+            }),
+            { id: "request_revision", label: "Reply in your own words", votes: 0, recommended: false },
+            { id: "reject", label: "Tell it to stop", votes: 0, recommended: false },
+          ]
+        : null;
     const options =
       existing?.options.length
         ? existing.options
+        : helpOptions
+          ? helpOptions
         : taskKind === "reviewer"
           ? REVIEWER_OPTIONS.map((o) => ({ ...o }))
         : taskKind === "governance_change"
@@ -1020,8 +1034,14 @@ export class DaemonStore {
     optionId: string,
     opts: { notes?: string; idempotencyKey?: string },
   ): Promise<DecisionAnswerResult> {
-    const valid = optionId === "accept" || optionId === "request_revision" || optionId === "reject" || optionId === "escalate" || optionId === "retry";
-    if (!valid) {
+    // An agent's question offers its own options (`option_<n>`): answered as accept + choice.
+    const agentChoice = /^option_\d{1,2}$/.test(optionId) ? optionId : null;
+    const plain =
+      optionId === "accept" || optionId === "request_revision" || optionId === "reject" || optionId === "escalate" || optionId === "retry"
+        ? optionId
+        : null;
+    const response = agentChoice ? "accept" : plain;
+    if (!response) {
       return { state: "denied", code: "TASK.INVALID_OPTION", reason: i18n.t("decision.notRecorded", { state: "denied" }) };
     }
     let current = this.state.decisions.find((d) => d.id === decisionId);
@@ -1044,7 +1064,8 @@ export class DaemonStore {
           op: "task_respond",
           task_id: decisionId,
           expected_revision: current.taskRevision,
-          response: optionId,
+          response,
+          ...(agentChoice ? { choice: agentChoice } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },

@@ -562,5 +562,5 @@ fn acceptance_is_routed_by_the_requesting_projects_agent() {
     );
     let shop_status = wf.orc_status(json!({"project_id": "shop"})).unwrap();
     assert_eq!(shop_status["turns"], 0, "routing is never a model turn");
-    assert!(shop_status["channels"]["acceptance"].as_i64().unwrap() >= 2);
+    assert!(shop_status["channels"]["agent"].as_i64().unwrap() >= 2);
 }

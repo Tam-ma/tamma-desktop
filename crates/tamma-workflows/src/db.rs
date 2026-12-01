@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -423,7 +423,20 @@ fn migrate_1(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(tx.execute_batch(MIGRATION_1)?)
 }
 
-const MIGRATIONS: &[(i64, Migration)] = &[(1, migrate_1), (2, migrate_2)];
+/// Schema 3: acceptance is no longer its own channel. Acceptance rows become `agent` channel
+/// plan/review decision rows (ids, order, bodies and projects unchanged).
+fn migrate_3(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "UPDATE orc_messages SET channel = 'agent', kind = 'decision.request'
+            WHERE channel = 'acceptance' AND kind = 'acceptance.request';
+         UPDATE orc_messages SET channel = 'agent', kind = 'decision.route'
+            WHERE channel = 'acceptance' AND kind = 'acceptance.route';
+         UPDATE orc_messages SET channel = 'agent' WHERE channel = 'acceptance';",
+    )?;
+    Ok(())
+}
+
+const MIGRATIONS: &[(i64, Migration)] = &[(1, migrate_1), (2, migrate_2), (3, migrate_3)];
 
 /// Opens (creating if needed) and migrates the database.
 ///

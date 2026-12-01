@@ -538,6 +538,9 @@ pub enum DaemonOp {
         reason: Option<String>,
         #[serde(default)]
         wait: Option<bool>,
+        /// An agent question's chosen option (`option_{n}`), only with `accept`.
+        #[serde(default)]
+        choice: Option<String>,
     },
     ConnectorAccountList {
         #[serde(default)]
@@ -2036,6 +2039,7 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             feedback,
             reason,
             wait,
+            choice,
         } => {
             if *expected_revision < 1 {
                 return Err(bad("expected_revision must be >= 1"));
@@ -2077,6 +2081,16 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "feedback", fb);
             put(&mut m, "reason", rs);
             put(&mut m, "wait", *wait);
+            if let Some(c) = choice {
+                let c = c.trim();
+                let numbered = c.strip_prefix("option_").is_some_and(|n| {
+                    !n.is_empty() && n.len() <= 2 && n.bytes().all(|b| b.is_ascii_digit())
+                });
+                if !numbered || resp != "accept" {
+                    return Err(bad("choice must be option_<n> and only with accept"));
+                }
+                m.insert("choice".into(), json!(c));
+            }
             "task.respond"
         }
         DaemonOp::ConnectorAccountList { kind } => {
@@ -3770,6 +3784,23 @@ mod tests {
             .unwrap()
         )
         .is_err());
+    }
+
+    #[test]
+    fn task_respond_carries_an_agent_option_only_with_accept() {
+        let (m, p) = plan(
+            &op(json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept", "choice": "option_2"}))
+                .unwrap(),
+        )
+        .expect("an agent option with accept is valid");
+        assert_eq!(m, "task.respond");
+        assert_eq!(p["choice"], "option_2");
+        for bad in [
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "reject", "choice": "option_2"}),
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1, "response": "accept", "choice": "anything"}),
+        ] {
+            assert!(plan(&op(bad).unwrap()).is_err());
+        }
     }
 
     #[tokio::test]

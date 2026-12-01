@@ -288,10 +288,7 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     let orc = call(&mut c, "orc.status", json!({"project_id": "proj"})).await;
     assert!(orc["orc_id"].is_string(), "{orc}");
     assert_eq!(orc["boots"], 1, "{orc}");
-    assert!(
-        orc["channels"]["acceptance"].as_i64().unwrap_or(0) >= 2,
-        "{orc}"
-    );
+    assert!(orc["channels"]["agent"].as_i64().unwrap_or(0) >= 2, "{orc}");
     daemon.shutdown().await;
 }
 

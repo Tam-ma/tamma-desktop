@@ -206,3 +206,21 @@ it("keeps both review rounds under plain numbered conversation titles", () => {
     "Review 2 of the change",
   ]);
 });
+
+it("shows an agent's question in its own project with the agent's options", () => {
+  const s = live();
+  applyStoredEvents(s, [ev("LAWH.DECISION.PUBLISHED", {
+    decisionId: "task-help-1", title: "The developer agent needs your help", summary: "Which retry count should I use?",
+    projectId: "proj-a", source: "task", taskKind: "help", revision: 1,
+    options: [
+      { id: "option_1", label: "Proceed with the reset", votes: 0, recommended: false },
+      { id: "option_2", label: "Skip it", votes: 0, recommended: false },
+      { id: "request_revision", label: "Reply in your own words", votes: 0, recommended: false },
+      { id: "reject", label: "Tell it to stop", votes: 0, recommended: false },
+    ],
+  })], false, []);
+  const d = s.decisions.find((x) => x.id === "task-help-1");
+  expect(d).toMatchObject({ projectId: "proj-a", taskKind: "help", status: "pending" });
+  expect(d?.options.map((o) => o.id)).toEqual(["option_1", "option_2", "request_revision", "reject"]);
+  expect(s.decisions.filter((x) => x.projectId === "proj-b")).toHaveLength(0);
+});
