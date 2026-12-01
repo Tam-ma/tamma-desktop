@@ -655,7 +655,8 @@ print(json.dumps({{
             json!({
                 "chain": {
                     "id": "probe-chain",
-                    "scope": {"project": "default"},
+                    // The Chat ranking: a chain without a role routes no work.
+                    "scope": {"project": "default", "role": "orchestrator"},
                     "entries": [{"instance_id": "probe-acct", "model": "probe-model"}]
                 }
             }),

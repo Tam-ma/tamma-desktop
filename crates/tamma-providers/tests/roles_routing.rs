@@ -912,3 +912,47 @@ fn a_picked_account_does_one_turn_then_the_ranking_decides() {
         ))
         .is_err());
 }
+
+/// A chain without a role never outranks a role's ranking, even scoped to the project: the
+/// Roles view, turns, `chain.get` and a pick all see the same ranking.
+#[test]
+fn a_chain_without_a_role_never_outranks_a_ranking() {
+    let dir = tempfile::tempdir().unwrap();
+    let (factory, hub, _events) = open(dir.path());
+    add(&factory, &hub, "acct-a", "claude", &["opus"]);
+    add(&factory, &hub, "acct-b", "codex", &["gpt"]);
+    hub.set_roles(spec(json!({"roles": [
+        {"role": "chat", "entries": [{"instance_id": "acct-a", "model": "opus"}]}
+    ]})))
+    .unwrap();
+    hub.set_chain(spec(json!({"chain": {
+        "id": "shop-everything", "scope": {"project": "shop"},
+        "entries": [{"instance_id": "acct-b", "model": "gpt"}]
+    }})))
+    .unwrap();
+    let view = hub.roles(spec(json!({"project_id": "shop"})));
+    assert_eq!(
+        view["roles"][0]["entries"][0]["instance_id"], "acct-a",
+        "{view}"
+    );
+    let route = json!({"project_id": "shop", "role": "orchestrator"});
+    let effective = hub.effective_chain(spec(route.clone()));
+    assert_eq!(
+        effective["chain"]["entries"][0]["instance_id"], "acct-a",
+        "{effective}"
+    );
+    assert_eq!(effective["automatic"], false);
+    let ran = hub
+        .run_turn(spec(json!({
+            "workflow_id": "wf-shop", "project_id": "shop", "role": "orchestrator", "task": "t", "input": "hi"
+        })))
+        .unwrap();
+    assert_eq!(ran["selected"]["instance_id"], "acct-a", "{ran}");
+    // A pick can name only the ranking's accounts.
+    let mut pick = route.clone();
+    pick["workflow_id"] = json!("wf-pick");
+    pick["target_instance_id"] = json!("acct-b");
+    assert!(hub.select(spec(pick.clone())).is_err());
+    pick["target_instance_id"] = json!("acct-a");
+    hub.select(spec(pick)).unwrap();
+}

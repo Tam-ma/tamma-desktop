@@ -25,7 +25,7 @@ function setup(roles: () => Promise<unknown>) {
     throw new Error(`unexpected ${op.op}`);
   });
   const showSettings = vi.fn();
-  return { ops, showSettings, prompt: new RolesPrompt({ call }, { showSettings }) };
+  return { ops, showSettings, prompt: new RolesPrompt({ call }, { showSettings, notice: null }) };
 }
 
 const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → Providers → Roles.");
@@ -83,5 +83,36 @@ describe("The Roles question before work starts", () => {
     expect(prompt.handle(new Error("boom"))).toBe(false);
     expect(prompt.open).toBe(false);
     expect(ops).toEqual([]);
+  });
+});
+
+describe("The note after an upgrade set up new roles", () => {
+  const setUp = { ...view(true), setup_notice: ["developer", "reviewer", "ux_designer"] };
+
+  function announcer(raw: unknown, store = new Map<string, string>()) {
+    const ui = { showSettings: vi.fn(), notice: null as { level: "info" | "error"; message: string } | null };
+    const seen = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
+    const prompt = new RolesPrompt({ call: vi.fn().mockResolvedValue(raw) }, ui, seen);
+    return { ui, prompt, store };
+  }
+
+  it("says once that the new roles came from the person's choices, pointing to Roles", async () => {
+    const { ui, prompt, store } = announcer(setUp);
+    await prompt.announceSetup();
+    expect(ui.notice).toEqual({ level: "info", message: "We set up the new roles from your existing choices; review them in Roles." });
+    // The same setup is never announced twice on this computer.
+    const again = announcer(setUp, store);
+    await again.prompt.announceSetup();
+    expect(again.ui.notice).toBeNull();
+  });
+
+  it("says nothing when no role was set up, or when the roles cannot be read", async () => {
+    const quiet = announcer(view(true));
+    await quiet.prompt.announceSetup();
+    expect(quiet.ui.notice).toBeNull();
+    const ui = { showSettings: vi.fn(), notice: null };
+    const failing = new RolesPrompt({ call: vi.fn().mockRejectedValue(new Error("offline")) }, ui, null);
+    await failing.announceSetup();
+    expect(ui.notice).toBeNull();
   });
 });

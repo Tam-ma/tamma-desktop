@@ -67,6 +67,16 @@ describe("Settings → Roles", () => {
     expect(set.roles[0]!.entries).toEqual([claude, codex]);
   });
 
+  it("notes the roles an upgrade set up from the person's choices, until they save", async () => {
+    const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
+    serve({ ...rolesView(ranked), setup_notice: ["developer", "ux_designer"] });
+    render(RolesPanel);
+    const note = await screen.findByTestId("roles-setup-notice");
+    expect(note).toHaveTextContent("Set up from your existing choices");
+    expect(note).toHaveTextContent("UX designer");
+    expect(screen.queryByTestId("roles-needs-ranking")).toBeNull();
+  });
+
   it("reorders with the keyboard, announces the move and saves the new order", async () => {
     const ranked = Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]));
     const ops = serve(rolesView({ ...ranked, developer: [claude, opus, codex] }));

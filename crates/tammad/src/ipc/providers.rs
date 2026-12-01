@@ -56,9 +56,9 @@ fn hub_error(e: HubError) -> RpcError {
 
 /// Chat may not start a turn while the Chat ranking is missing: the caller gets
 /// [`tamma_providers::roles::NEEDS_RANKING`] (with the project and the role) and asks the
-/// person, instead of Tamma picking an account on their behalf. Work that Chat (or anything
-/// else) starts is checked for every role where every workflow starts (`Agent::ready`), and
-/// Tamma AI runs in `brain.run.start`.
+/// person, instead of Tamma picking an account on their behalf. A workflow (whatever starts
+/// it, an approval included) is checked for the roles its steps use where every workflow
+/// starts (`Agent::ready`), and Tamma AI runs in `brain.run.start`.
 pub(crate) fn require_rankings(
     state: &ServerState,
     method: &str,
@@ -67,8 +67,6 @@ pub(crate) fn require_rankings(
     // Injected workflow ports (not the accounts) do this work.
     let only: Option<&[&str]> = match method {
         "orc.chat" => Some(&["chat"]),
-        // Approving a proposed start asks before anything is read or started.
-        "orc.approve_start" => None,
         _ => return Ok(()),
     };
     if !state.workflows_use_accounts {
@@ -85,10 +83,10 @@ pub(crate) fn require_rankings(
 /// For a Tamma AI run, which calls out and can spend money: an account must exist and every
 /// kind of work must have a ranking.
 pub(crate) fn require_ready(state: &ServerState, project: Option<&str>) -> Result<(), RpcError> {
-    match &state.providers {
-        Some(hub) => hub.require_ready(project, None).map_err(hub_error),
-        None => Ok(()),
-    }
+    // Without the accounts there is nothing that could do the work: refuse, never skip.
+    hub_of(state)?
+        .require_ready(project, None)
+        .map_err(hub_error)
 }
 
 fn require_ranking(

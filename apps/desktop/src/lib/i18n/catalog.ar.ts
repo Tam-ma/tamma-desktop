@@ -1053,6 +1053,8 @@ export const ar: Record<MessageKey, string> = {
   "roles.loadFailed": "تعذّرت قراءة الأدوار. {reason}",
   "roles.retry": "حاول مرة أخرى",
   "roles.conflict": "تغيّرت هذه الأدوار في مكان آخر. تظهر أحدث الاختيارات؛ أعد إجراء تغييرك.",
+  "roles.setupNotice": "أعددنا الأدوار الجديدة من اختياراتك الحالية؛ راجعها في صفحة الأدوار.",
+  "roles.setupBanner": "أُعدّت من اختياراتك الحالية: {roles}. راجعها هنا؛ الحفظ يبقيها.",
   "roles.prompt.title": "اختر من ينجز كل نوع من العمل",
   "roles.prompt.body": "بعض أنواع العمل ليس لها حسابات مرتبة بعد. يقترح Tamma هذا الترتيب لها:",
   "roles.prompt.noSuggestion": "لا يوجد حساب مسجّل دخوله يستطيع إنجاز هذا العمل بعد.",

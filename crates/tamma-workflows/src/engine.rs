@@ -180,6 +180,43 @@ impl StageDef {
     }
 }
 
+impl WorkflowDefinition {
+    /// The routing roles this workflow's steps run as: each stage's producer, a reviewer when
+    /// a stage is reviewed, the implementer and its debugger, and Chat (the completion check
+    /// asks it). Starting the workflow needs a ranking for these, and only these.
+    pub fn routing_roles(&self) -> Vec<&str> {
+        let mut roles = vec!["orchestrator"];
+        let add = |r: &'static str, roles: &mut Vec<&str>| {
+            if !roles.contains(&r) {
+                roles.push(r);
+            }
+        };
+        for stage in &self.stages {
+            match stage {
+                StageDef::Lifecycle { spec, .. } => {
+                    if !roles.contains(&spec.role.as_str()) {
+                        roles.push(&spec.role);
+                    }
+                    if spec.reviewers > 0 {
+                        add("reviewer", &mut roles);
+                    }
+                }
+                StageDef::Implement { .. } => {
+                    add("implementer", &mut roles);
+                    add("debugger", &mut roles);
+                }
+                StageDef::VisualVerify { role, .. } => {
+                    if !roles.contains(&role.as_str()) {
+                        roles.push(role);
+                    }
+                }
+                StageDef::Cloud { .. } | StageDef::Effect { .. } => {}
+            }
+        }
+        roles
+    }
+}
+
 /// A versioned catalog entry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowDefinition {
@@ -739,10 +776,10 @@ impl Workflows {
         // Nothing starts on accounts nobody chose, whatever path started it. A dry run only
         // previews, so it never asks.
         if !p.dry_run.unwrap_or(false) {
-            self.cfg
-                .ports
-                .agent
-                .ready(p.project_id.as_deref().unwrap_or("default"))?;
+            self.cfg.ports.agent.ready(
+                p.project_id.as_deref().unwrap_or("default"),
+                &def.routing_roles(),
+            )?;
         }
         if def
             .stages

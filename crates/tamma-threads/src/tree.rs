@@ -827,6 +827,16 @@ impl Threads {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .contains_key(&p.thread_id);
+        // A message that would start a turn for a kind of work nobody ranked is refused now,
+        // not later from the turn (a message into a running turn starts nothing new).
+        if !running {
+            let row = self.read(|c| load_thread(c, &p.thread_id))?;
+            let resolved = self.resolve_for(row.repo_path.as_deref())?;
+            self.cfg.providers.ready(
+                &crate::delegation::routing_role_of(&resolved, &row.role_id),
+                &row.project_id,
+            )?;
+        }
         let mut acknowledgement = None;
         let mut out = self.delivery_tx(receipt, |tx| {
             let mut row = load_thread(tx, &p.thread_id)?;

@@ -97,7 +97,7 @@ describe("roles", () => {
 });
 
 describe("the first-run question", () => {
-  const ui = () => ({ showSettings: vi.fn() });
+  const ui = () => ({ showSettings: vi.fn(), notice: null });
 
   it("lets the run start when every role has an order", async () => {
     const call = vi.fn().mockResolvedValue(raw(Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, [claude]]))));

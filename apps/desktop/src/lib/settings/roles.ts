@@ -35,6 +35,8 @@ export interface RolesView {
   suggested: SettingsEntry[];
   /** Some role has no ranking yet: ask before the first run. */
   needsRanking: boolean;
+  /** Kinds of work Tamma set up from the person's existing choices when it was upgraded, until they save. */
+  setupNotice: WorkRoleId[];
 }
 
 const entry = (v: unknown): SettingsEntry | null => {
@@ -63,6 +65,7 @@ export function parseRolesView(raw: unknown): RolesView {
     roles,
     suggested: entries(o["suggested"]),
     needsRanking: o["needs_ranking"] === true || roles.some((r) => !r.saved),
+    setupNotice: arr(o["setup_notice"]).filter(isWorkRole),
   };
 }
 

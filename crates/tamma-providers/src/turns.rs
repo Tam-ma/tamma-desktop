@@ -807,6 +807,8 @@ impl ActiveTurnRegistry {
         let timeout = spec.approval_timeout();
         let interactive = spec.interactive;
         let spec = spec.turn_spec();
+        // Work nobody ranked never starts: the caller hears it now, not from the worker.
+        hub.require_turn_ranked(&spec)?;
         let (turn, exec) = self.register(
             hub.decisions.clone(),
             &spec,

@@ -60,6 +60,11 @@ pub trait ProviderPort: Send + Sync + std::fmt::Debug {
     fn ranking(&self, _role: &str, _project_id: &str) -> Result<Vec<(String, String)>> {
         Ok(Vec::new())
     }
+    /// `ROLES.NEEDS_RANKING` when accounts exist but nobody ranked this routing role for the
+    /// project: a delegation or message asks before any turn starts. Injected ports are ready.
+    fn ready(&self, _role: &str, _project_id: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// Fail-closed default: no providers are configured.
@@ -123,6 +128,9 @@ const SAFE_ACCOUNT_FIELDS: &[&str] = &[
 ];
 
 impl ProviderPort for HubProviders {
+    fn ready(&self, role: &str, project_id: &str) -> Result<()> {
+        Ok(self.hub.require_role_ranked(project_id, role)?)
+    }
     fn inventory(&self) -> Result<Vec<Value>> {
         let accounts = self.hub.list(false);
         let usage = self.hub.quota_snapshot(None)?;

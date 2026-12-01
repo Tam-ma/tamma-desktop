@@ -209,6 +209,13 @@ pub struct ChainConfig {
     /// for every role ranking saved later.
     #[serde(default)]
     pub default_policy: SwitchPolicy,
+    /// The one-time roles setup ([`crate::roles::inherited_rankings`]) has run.
+    #[serde(default)]
+    pub roles_set_up: bool,
+    /// Kinds of work (work role ids) that setup ranked from the person's existing choices,
+    /// until they save their roles: the app says so once and points to the Roles page.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub roles_setup_notice: Vec<String>,
 }
 
 /// The switching settings people choose under "When one runs out". They apply to every chain
@@ -426,17 +433,11 @@ impl ChainConfig {
             })
     }
 
-    /// The most specific chain matching `req` (ties broken by chain id).
+    /// The chain that routes `req`: its role's ranking ([`Self::resolve_role_ranking`]).
+    /// Turns, `chain.get`, picks, model sizing and the Roles view all resolve through this one
+    /// predicate, so a chain without a role never outranks (or stands in for) a ranking.
     pub fn resolve(&self, req: &RoutingRequest) -> Option<&ProviderChain> {
-        self.chains
-            .values()
-            .filter(|c| c.scope.matches(req))
-            .max_by(|a, b| {
-                a.scope
-                    .specificity()
-                    .cmp(&b.scope.specificity())
-                    .then_with(|| b.id.cmp(&a.id))
-            })
+        self.resolve_role_ranking(req)
     }
 }
 
@@ -866,10 +867,8 @@ mod tests {
             cfg.resolve(&req(Some("p2"), Some("coder"))).unwrap().id,
             "coder"
         );
-        assert_eq!(
-            cfg.resolve(&req(None, Some("reviewer"))).unwrap().id,
-            "default"
-        );
+        // A chain without a role never routes a kind of work: only a ranking does.
+        assert!(cfg.resolve(&req(None, Some("reviewer"))).is_none());
         // Structured configuration errors.
         let err = cfg
             .upsert(

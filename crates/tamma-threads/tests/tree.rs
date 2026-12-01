@@ -397,6 +397,12 @@ fn panels_and_turns_without_a_ranking_ask_instead_of_choosing() {
     let fx = Fx::new();
     let t = fx.threads();
     let parent = root(&fx, &t, false);
+    // Delegated while developer work was still ranked.
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API"}),
+    );
     for chain in ["review", "impl"] {
         fx.hub
             .remove_chain(serde_json::from_value(json!({"chain_id": chain})).unwrap())
@@ -411,12 +417,16 @@ fn panels_and_turns_without_a_ranking_ask_instead_of_choosing() {
         ),
         "ROLES.NEEDS_RANKING"
     );
-    // A delegated turn with no developer ranking never runs on any account.
-    let d = ok(
-        &t,
-        "thread.delegate",
-        json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API"}),
+    // A new child for unranked work is refused at once…
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": parent, "role": "implementer", "task": "Build the API"})
+        ),
+        "ROLES.NEEDS_RANKING"
     );
+    // …and one delegated before the ranking was removed never runs on any account.
     let child = d["thread"]["thread_id"].as_str().unwrap().to_owned();
     let _ = t.call("thread.drive", "test", json!({"thread_id": child}));
     for acct in [
@@ -696,7 +706,14 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
         json!({"thread_id": again["thread"]["thread_id"]}),
     );
 
-    // Live governance: floors are re-resolved at every admission.
+    // Live governance: floors are re-resolved at every admission. Governance answers before the
+    // ranking check, and a confirmed child starts only on ranked work.
+    fx.hub
+        .set_chain(
+            serde_json::from_value(json!({"chain": {"id": "test", "scope": {"role": "tester"}, "entries": [{"instance_id": "claude-work", "model": "claude-opus-5-5"}]}}))
+                .unwrap(),
+        )
+        .unwrap();
     ok(
         &t,
         "config.set_local",

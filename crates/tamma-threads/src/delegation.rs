@@ -436,6 +436,11 @@ impl Threads {
         }
         let mut admission =
             self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
+        // A child whose kind of work nobody ranked never starts: the caller hears it now, after
+        // governance has had its say.
+        self.cfg
+            .providers
+            .ready(&routing_role_of(&resolved, &role), &parent.project_id)?;
         let id = Uuid::now_v7().to_string();
         // An account or model named by an older caller no longer pins the child: the role's
         // ranking decides (and falls back down it).
@@ -1151,6 +1156,14 @@ pub(crate) fn panel_member_settled(
         params![parent, json!({"panel_id": panel_id, "result": result}).to_string(), now()],
     )?;
     Ok(())
+}
+
+/// The routing role a thread role runs as (its own name when the config names none).
+pub(crate) fn routing_role_of(resolved: &Resolved, role: &str) -> String {
+    resolved
+        .role(role)
+        .and_then(|r| r["routing_role"].as_str().map(str::to_owned))
+        .unwrap_or_else(|| role.to_owned())
 }
 
 /// No ranking is saved for this kind of work: ask, never pick accounts for the person.

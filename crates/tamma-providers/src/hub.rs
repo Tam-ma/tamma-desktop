@@ -469,6 +469,16 @@ pub struct ModelPin {
     pub model: String,
 }
 
+/// What a turn routes by. A turn without a role is Chat work: it follows the Chat ranking.
+fn turn_request(spec: &TurnSpec) -> RoutingRequest {
+    RoutingRequest {
+        project: spec.project_id.clone(),
+        role: Some(spec.role.clone().unwrap_or_else(|| "orchestrator".into())),
+        task_type: spec.task_type.clone(),
+        phase: spec.phase.clone(),
+    }
+}
+
 /// Why a pinned account could not be admitted: the first exclusion the selection reported
 /// (`quota_exhausted`, `auth_required`, `budget_denied`, …), or `cannot_run`.
 fn pin_exclusion(err: &HubError) -> String {
@@ -1894,9 +1904,56 @@ impl ProviderHub {
                     }
                 }
             }
+            let setup = Self::set_up_roles(&mut inner.state.chains);
             hub.save(&inner)?;
+            drop(inner);
+            hub.emit(setup);
         }
         Ok(hub)
+    }
+
+    /// Once, when this version first opens someone's saved state: ranks the kinds of work
+    /// added since their choices were saved ([`crate::roles::inherited_rankings`]), so an
+    /// upgrade never stops work, and keeps a notice for the app to show until they save their
+    /// roles. Returns the events to emit (metadata only).
+    fn set_up_roles(chains: &mut ChainConfig) -> Vec<ProviderEvent> {
+        if chains.roles_set_up {
+            return Vec::new();
+        }
+        chains.roles_set_up = true;
+        let added = crate::roles::inherited_rankings(chains);
+        if added.is_empty() {
+            return Vec::new();
+        }
+        let mut routing: Vec<String> = Vec::new();
+        let mut work: Vec<String> = Vec::new();
+        for chain in &added {
+            let role = chain.scope.role.clone().unwrap_or_default();
+            let id = crate::roles::work_role_id(Some(&role)).to_owned();
+            if !work.contains(&id) {
+                work.push(id);
+            }
+            if !routing.contains(&role) {
+                routing.push(role);
+            }
+            chains.chains.insert(chain.id.clone(), chain.clone());
+        }
+        chains.revision += 1;
+        chains.roles_setup_notice.clone_from(&work);
+        let mut events: Vec<ProviderEvent> = added
+            .iter()
+            .map(|c| {
+                ProviderEvent::new(
+                    ev::CHAIN_UPDATED,
+                    json!({"chainId": c.id, "revision": chains.revision, "chain": c, "tiers": chains.tiers}),
+                )
+            })
+            .collect();
+        events.push(ProviderEvent::new(
+            ev::ROLES_SET_UP,
+            json!({"workRoles": work, "routingRoles": routing, "chains": added.len(), "revision": chains.revision}),
+        ));
+        events
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -3027,6 +3084,8 @@ impl ProviderHub {
             "roles": roles,
             "suggested": suggested.iter().map(entry_view).collect::<Vec<_>>(),
             "needs_ranking": needs_ranking,
+            // Set up from the person's existing choices on upgrade: say so until they save.
+            "setup_notice": chains.roles_setup_notice,
         })
     }
 
@@ -3072,6 +3131,61 @@ impl ProviderHub {
         } else {
             Err(crate::roles::needs_ranking(project_id, &missing))
         }
+    }
+
+    /// For one workflow: fails when no account exists at all, or when a routing role its steps
+    /// use (`implementer`, `reviewer`, …) has no ranking for the project. Only those roles:
+    /// a workflow never waits on a kind of work it does not do.
+    pub fn require_ready_for(
+        &self,
+        project_id: &str,
+        routing_roles: &[&str],
+    ) -> Result<(), HubError> {
+        let inner = self.lock();
+        if inner.state.registry.list(false).is_empty() {
+            return Err(no_ready_provider());
+        }
+        let mut missing: Vec<&'static str> = Vec::new();
+        for role in routing_roles {
+            let ranked = inner.state.chains.is_ranked(&RoutingRequest {
+                project: Some(project_id.to_owned()),
+                role: Some((*role).to_owned()),
+                ..RoutingRequest::default()
+            });
+            if !ranked {
+                if let Some(work) = crate::roles::work_role_of(role) {
+                    if !missing.contains(&work.id) {
+                        missing.push(work.id);
+                    }
+                }
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(crate::roles::needs_ranking(Some(project_id), &missing))
+        }
+    }
+
+    /// [`crate::roles::NEEDS_RANKING`] for a turn whose kind of work nobody ranked, checked
+    /// before anything starts (a streamed turn fails at once instead of on its worker).
+    pub fn require_turn_ranked(&self, spec: &TurnSpec) -> Result<(), HubError> {
+        self.ranking_error(&turn_request(spec)).map_or(Ok(()), Err)
+    }
+
+    /// [`crate::roles::NEEDS_RANKING`] when this routing role has no ranking for the project
+    /// (and accounts exist): a delegated or messaged thread asks before it starts.
+    pub fn require_role_ranked(
+        &self,
+        project_id: &str,
+        routing_role: &str,
+    ) -> Result<(), HubError> {
+        let req = RoutingRequest {
+            project: Some(project_id.to_owned()),
+            role: Some(routing_role.to_owned()),
+            ..RoutingRequest::default()
+        };
+        self.ranking_error(&req).map_or(Ok(()), Err)
     }
 
     /// For work that can spend money or call out (workflows, Tamma AI runs): fails when no
@@ -3124,12 +3238,19 @@ impl ProviderHub {
             }
         }
         let first = chains.remove(0);
-        self.set_chain(ChainSetSpec {
+        let saved = self.set_chain(ChainSetSpec {
             chain: first,
             additional_chains: chains,
             tiers: None,
             expected_revision: spec.expected_revision,
-        })
+        })?;
+        // The person has now chosen their roles: the setup notice has done its job.
+        let mut inner = self.lock();
+        if !inner.state.chains.roles_setup_notice.is_empty() {
+            inner.state.chains.roles_setup_notice.clear();
+            self.save(&inner)?;
+        }
+        Ok(saved)
     }
 
     pub fn effective_chain(&self, spec: RouteSpec) -> Value {
@@ -3317,13 +3438,7 @@ impl ProviderHub {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
         let cwd = spec.cwd.as_deref().map(validated_turn_root).transpose()?;
-        // A turn without a role is Chat work: it follows the Chat ranking.
-        let req = RoutingRequest {
-            project: spec.project_id.clone(),
-            role: Some(spec.role.clone().unwrap_or_else(|| "orchestrator".into())),
-            task_type: spec.task_type.clone(),
-            phase: spec.phase.clone(),
-        };
+        let req = turn_request(&spec);
         let task = spec
             .task
             .clone()

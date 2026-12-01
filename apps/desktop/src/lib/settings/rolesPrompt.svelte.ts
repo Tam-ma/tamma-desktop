@@ -21,6 +21,23 @@ interface Caller {
 }
 interface Navigator {
   showSettings(section: "providers", page?: string): void;
+  notice: { level: "info" | "error"; message: string } | null;
+}
+
+/** Remembers, on this computer, which upgrade notice the person has already seen. */
+interface Seen {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+const SETUP_NOTICE_KEY = "tamma.roles.setupNoticeSeen";
+
+function storage(): Seen | null {
+  try {
+    return typeof localStorage === "undefined" ? null : localStorage;
+  } catch {
+    return null;
+  }
 }
 
 /** The Settings page id of Providers → Roles. */
@@ -36,7 +53,31 @@ export class RolesPrompt {
   constructor(
     private readonly daemon: Caller,
     private readonly ui: Navigator,
+    private readonly seen: Seen | null = storage(),
   ) {}
+
+  /**
+   * After an upgrade Tamma set up the new kinds of work from the person's existing choices:
+   * says so once (on this computer), pointing to Roles. The Roles page keeps a note until
+   * they save. Never throws: a notice is not worth failing anything for.
+   */
+  async announceSetup(): Promise<void> {
+    let view: RolesView;
+    try {
+      view = parseRolesView(await this.daemon.call({ op: "roles_get" }));
+    } catch {
+      return;
+    }
+    if (view.setupNotice.length === 0) return;
+    const signature = `${view.setupNotice.join(",")}`;
+    try {
+      if (this.seen?.getItem(SETUP_NOTICE_KEY) === signature) return;
+      this.seen?.setItem(SETUP_NOTICE_KEY, signature);
+    } catch {
+      // Unreadable storage: show it this time.
+    }
+    this.ui.notice = { level: "info", message: i18n.t("roles.setupNotice") };
+  }
 
   /**
    * Resolves `true` when the run may start: every role has a ranking, or the person accepted

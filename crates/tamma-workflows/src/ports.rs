@@ -220,10 +220,11 @@ pub struct AgentOutput {
 
 /// Produces or reviews typed documents.
 pub trait Agent: Send + Sync + Debug {
-    /// Whether work for this project may start: accounts exist and every kind of work has a
-    /// ranking (`ROLES.NEEDS_RANKING` otherwise). Checked once when any workflow starts,
-    /// whatever started it (Chat, an approval, a schedule, the CLI). Injected agents are ready.
-    fn ready(&self, _project_id: &str) -> crate::Result<()> {
+    /// Whether a workflow may start in this project: accounts exist and each routing role its
+    /// steps use has a ranking (`ROLES.NEEDS_RANKING` otherwise). Checked once when any
+    /// workflow starts, whatever started it (Chat, an approval, a schedule, the CLI).
+    /// Injected agents are ready.
+    fn ready(&self, _project_id: &str, _routing_roles: &[&str]) -> crate::Result<()> {
         Ok(())
     }
     /// Outstanding provider turns and human approvals for this workflow.
@@ -287,14 +288,16 @@ impl HubAgent {
 }
 
 impl Agent for HubAgent {
-    fn ready(&self, project_id: &str) -> crate::Result<()> {
-        self.hub.require_ready(Some(project_id), None).map_err(|e| {
-            let error = crate::WorkflowError::new(e.code, e.message);
-            match e.data {
-                Some(data) => error.with_data(data),
-                None => error,
-            }
-        })
+    fn ready(&self, project_id: &str, routing_roles: &[&str]) -> crate::Result<()> {
+        self.hub
+            .require_ready_for(project_id, routing_roles)
+            .map_err(|e| {
+                let error = crate::WorkflowError::new(e.code, e.message);
+                match e.data {
+                    Some(data) => error.with_data(data),
+                    None => error,
+                }
+            })
     }
     fn outstanding(&self, workflow: &str) -> (bool, bool) {
         self.turns.list()["turns"]
@@ -483,7 +486,7 @@ impl ScriptedAgent {
 }
 
 impl Agent for ScriptedAgent {
-    fn ready(&self, _project_id: &str) -> crate::Result<()> {
+    fn ready(&self, _project_id: &str, _routing_roles: &[&str]) -> crate::Result<()> {
         lock(&self.not_ready).clone().map_or(Ok(()), Err)
     }
     fn run(&self, req: &AgentRequest) -> Result<AgentOutput, PortError> {
