@@ -34,6 +34,7 @@ use crate::driver::{
     HealthReport, McpServerSpec, Protocol, ProviderDriver, ProviderError, TokenUsage, TurnEvent,
     TurnExecutionContext, TurnOutcome, TurnRequest,
 };
+use crate::drivers::antigravity_errors;
 use crate::drivers::codex::{
     absolute_config_path, add_usage, call_error, cancelled, finish_turn, pool_slot, prompt_text,
     str_at, u64_at, CallError, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch,
@@ -72,6 +73,10 @@ pub const ANTIGRAVITY_STRIPPED_ENV: &[&str] = &[
     "ANTIGRAVITY_HARNESS_PATH",
     "BROWSER",
 ];
+
+fn wall_now() -> i64 {
+    crate::clock::Clock::now_ms(&crate::clock::SystemClock)
+}
 
 /// The two user-global skill directories under a Gemini home.
 fn skill_dirs(gemini_home: &Path) -> [PathBuf; 2] {
@@ -173,11 +178,7 @@ pub fn antigravity_launch_env(
     if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
         return Ok(ctx.env.vars().clone());
     }
-    let gemini_home = ctx
-        .env
-        .get("GEMINI_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
+    let gemini_home = antigravity_errors::gemini_home(ctx)
         .unwrap_or_else(|| ctx.profile_root.join("driver-home"));
     let mut env: BTreeMap<String, String> = ctx
         .env
@@ -685,6 +686,17 @@ impl AcpDriver {
         e
     }
 
+    /// A failed `session/prompt`: Antigravity's limit errors (message and `data`) first, so the
+    /// account is known to be out until the reset time the error gives.
+    fn prompt_failure(&self, r: &crate::drivers::codex::RpcError) -> ProviderError {
+        if self.kind == DriverKind::Antigravity && r.code != AUTH_REQUIRED {
+            if let Some(e) = antigravity_errors::limit_error(&r.detail(), wall_now()) {
+                return e;
+            }
+        }
+        Self::rpc_failure(r)
+    }
+
     /// Creates or loads the native session; returns its id.
     fn open_session(
         &self,
@@ -901,6 +913,12 @@ impl AcpDriver {
             session_id: session_id.clone(),
             ..AcpTurn::default()
         };
+        // Antigravity's own session log, and its last step before this prompt.
+        let session_log = (self.kind == DriverKind::Antigravity)
+            .then(|| antigravity_errors::gemini_home(ctx))
+            .flatten()
+            .and_then(|home| antigravity_errors::SessionLog::locate(&home, &session_id))
+            .and_then(|log| log.last_index().map(|i| (log, i)));
         let prompt = |conn: &mut RpcConn, text: String| {
             conn.request(
                 "session/prompt",
@@ -952,7 +970,12 @@ impl AcpDriver {
                     if cancelled_at.is_some() {
                         return (Err(cancelled()), false);
                     }
-                    let mut e = if stderr.trim().is_empty() {
+                    let limit = (self.kind == DriverKind::Antigravity)
+                        .then(|| antigravity_errors::limit_error(&stderr, wall_now()))
+                        .flatten();
+                    let mut e = if let Some(limit) = limit {
+                        limit
+                    } else if stderr.trim().is_empty() {
                         ProviderError::new(ErrorKind::Unavailable, "the ACP agent exited mid-turn")
                     } else {
                         classify_text(&stderr)
@@ -982,7 +1005,7 @@ impl AcpDriver {
                 Frame::Response { id, result } if id == prompt_id => {
                     let v = match result {
                         Ok(v) => v,
-                        Err(r) => break Err(Self::rpc_failure(&r)),
+                        Err(r) => break Err(self.prompt_failure(&r)),
                     };
                     if let Some(meta) = v.get("_meta") {
                         for e in acp_rate_limit_events(meta) {
@@ -994,7 +1017,30 @@ impl AcpDriver {
                         st.prompt_reported = st.prompt_reported.union(acp_usage_reported(u));
                     }
                     exec.sink.on_event(TurnEvent::UsageUpdated(st.usage()));
-                    match str_at(&v, "stopReason") {
+                    let stop = str_at(&v, "stopReason");
+                    // Antigravity: `refusal` is its used-up quota; an `end_turn` whose last log
+                    // step is a limit error is one too. Either way the error step (when there is
+                    // one) says when the quota comes back.
+                    if let Some((log, before)) =
+                        session_log.as_ref().filter(|_| stop != Some("cancelled"))
+                    {
+                        let step = log.error_after(*before);
+                        if stop == Some("refusal") {
+                            break Err(antigravity_errors::refusal_error(
+                                step.as_deref().unwrap_or_default(),
+                                wall_now(),
+                            ));
+                        }
+                        if let Some(e) = step
+                            .as_deref()
+                            .and_then(|t| antigravity_errors::limit_error(t, wall_now()))
+                        {
+                            break Err(e);
+                        }
+                    } else if stop == Some("refusal") && self.kind == DriverKind::Antigravity {
+                        break Err(antigravity_errors::refusal_error("", wall_now()));
+                    }
+                    match stop {
                         Some("cancelled") => break Err(cancelled()),
                         Some("refusal") => {
                             break Err(ProviderError::new(

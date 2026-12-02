@@ -754,3 +754,60 @@ fn a_re_check_without_the_model_skips_probes_that_start_it() {
     rig.hub.recheck_stale();
     assert_eq!(rig.probes("a"), a + 1);
 }
+
+#[test]
+fn an_antigravity_account_out_of_quota_is_skipped_until_its_reset_and_then_comes_back() {
+    use tamma_providers::drivers::antigravity_errors::{limit_error, refusal_error};
+    let rig = Rig::with(&[("ag", "antigravity"), ("b", "claude")]);
+    let turns = || rig.factory.account("ag").counters().turns;
+    // What agy reports when the account's quota for the period is used up.
+    let quota = limit_error(
+        "Error 429, Message: Quota exhausted for this model., Status: RESOURCE_EXHAUSTED, \
+         Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo domain:googleapis.com \
+         metadata:map[quotaResetDelay:1h0m0s] reason:QUOTA_EXHAUSTED]]",
+        rig.now(),
+    )
+    .unwrap();
+    rig.factory.account("ag").fail_next_turn(quota);
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "b");
+    let view = rig.hub.limits_view();
+    let ag = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["accountId"] == "ag")
+        .unwrap()
+        .clone();
+    assert_eq!(ag["state"], "out");
+    assert_eq!(ag["resetsAtMs"], T0 + HOUR);
+    assert_eq!(ag["resetSource"], "exact");
+    assert_eq!(rig.notices("ag", "out"), 1);
+
+    // Until the reset, routing skips it without trying.
+    rig.clock.advance(30 * MIN);
+    assert_eq!(rig.turn("wf-2", false)["selected"]["instance_id"], "b");
+    assert_eq!(turns(), 1);
+
+    // After the reset it is tried again, works, and is said to be back.
+    rig.clock.set(T0 + HOUR + 1_000);
+    let r = rig.turn("wf-3", false);
+    assert_eq!(r["selected"]["instance_id"], "ag", "{r}");
+    assert_eq!(turns(), 2);
+    assert_eq!(rig.notices("ag", "back"), 1);
+
+    // A `refusal` with no reset time: out, with the usual unknown-reset handling (no invented
+    // time, no blind retries).
+    let rig = Rig::with(&[("ag", "antigravity")]);
+    rig.hub.probe("ag").unwrap();
+    rig.factory
+        .account("ag")
+        .fail_next_turn(refusal_error("", rig.now()));
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    let a = &rig.hub.limits_view()["accounts"][0];
+    assert_eq!(a["state"], "out");
+    assert!(a["resetsAtMs"].is_null(), "{a}");
+    assert_eq!(a["resetSource"], "unknown");
+    rig.clock.advance(3 * HOUR);
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(rig.factory.account("ag").counters().turns, 1);
+}
