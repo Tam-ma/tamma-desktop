@@ -14,8 +14,9 @@ use tamma_workflows::Workflows;
 
 const SECRET: &str = "CANARY_AGENT_QUESTION_TEXT";
 
-/// A waiting `adl.plan` run in `project`: its current stage is plan acceptance (level 80).
+/// A waiting `adl.plan` run in `project`: its current stage is plan acceptance (v2 level 45).
 fn start(wf: &Workflows, project: &str, issue: &str) -> String {
+    dial(wf, 40);
     let started = wf
         .workflow_start(
             json!({"definition_id": "adl.plan", "project_id": project, "issue_id": issue}),

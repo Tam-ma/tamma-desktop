@@ -784,7 +784,7 @@ impl Workflows {
                     &project_id,
                     "",
                     DecisionKind::ToolApproval,
-                    tool.action_id,
+                    &audit.action_id,
                     &audit.action_label,
                     decision.level,
                     decision.dial,
@@ -1050,15 +1050,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn every_tool_has_one_catalogued_provisional_action() {
+    fn every_tool_has_one_catalogued_v2_action() {
         assert_eq!(builtin_action_ids().len(), BUILTIN_TOOLS.len());
         for t in BUILTIN_TOOLS {
             let d = shipped_catalog().get(t.action_id).expect("catalogued");
-            // Reading account limits is plain metadata and runs like other reads.
-            let provisional = t.name != "providers.limits";
-            assert_eq!(
-                crate::governance::is_provisional(t.action_id),
-                provisional,
+            assert!(
+                !crate::governance::is_provisional(t.action_id),
                 "{}",
                 t.name
             );

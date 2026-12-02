@@ -169,7 +169,9 @@ fn crash_after_claim_is_unknown_not_rerun() {
 fn overlap_queue_and_event_triggers() {
     let h = Harness::new();
     let wf = h.open();
-    // adl.plan waits for a human plan acceptance at dial 75 → the first run stays active.
+    // Dial 40 < doc.accept.plan (45) so adl.plan waits for human plan acceptance and stays active.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     wf.schedule_create(json!({"schedule_id": "plan-q", "definition_id": "adl.plan", "overlap": "queue_one", "trigger": {"kind": "git", "ref": "refs/heads/main"}}), "local:test").unwrap();
     let a = wf
         .schedule_trigger(

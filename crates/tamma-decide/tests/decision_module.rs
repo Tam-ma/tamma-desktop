@@ -72,7 +72,7 @@ fn choice_sets_define_expected_fixed_choices_for_all_kinds() {
 
     assert_eq!(
         ids(ChoiceSet::for_kind(DecisionKind::ToolApproval)),
-        vec!["allow_session", "allow_once", "deny"]
+        vec!["allow_once", "deny"]
     );
     assert_eq!(
         ids(ChoiceSet::for_kind(DecisionKind::PlanAcceptance)),
@@ -299,9 +299,9 @@ fn escalate_rules_multiple_actions_use_highest_level() {
 fn tighten_only_overrides_looser_and_invalid_decider_choices() {
     let sink = Arc::new(CollectingAuditSink::new());
 
-    // 1. ToolApproval: baseline is `allow_once` (rank 1).
-    // A decider returning looser `allow_session` (rank 0) MUST be overridden to `allow_once`.
-    let looser_tool = ScriptedDecider::new(
+    // 1. ToolApproval: baseline is `allow_once` (rank 0). Decision 15 removes `allow_session`,
+    // so a decider returning `allow_session` MUST be rejected as invalid and keep `allow_once`.
+    let removed_session = ScriptedDecider::new(
         DeciderKind::LocalModel,
         DeciderOutcome::Choose {
             choice: ChoiceId::allow_session(),
@@ -312,11 +312,31 @@ fn tighten_only_overrides_looser_and_invalid_decider_choices() {
         DecisionKind::ToolApproval,
         ActionRef::single("tool:file_read", "Read project file", 75),
     );
-    let d = DecisionModule::new(90, looser_tool, sink.clone()).decide(&req);
+    let d = DecisionModule::new(90, removed_session, sink.clone()).decide(&req);
     assert!(d.is_proceed());
     assert_eq!(d.choice, Some(ChoiceId::allow_once()));
     assert_eq!(d.decider, DeciderKind::Rules);
-    assert_eq!(d.reason.code(), ReasonCode::DeciderOverrodeLooser);
+    assert_eq!(d.reason.code(), ReasonCode::DeciderOverrodeInvalid);
+
+    // 1b. ReviewAcceptance: baseline is `request_revision` (rank 1); a decider returning looser
+    // `accept` (rank 0) MUST be overridden to `request_revision`.
+    let looser_review = ScriptedDecider::new(
+        DeciderKind::LocalModel,
+        DeciderOutcome::Choose {
+            choice: ChoiceId::accept(),
+            reason: DecisionReason::within_dial(90),
+        },
+    );
+    let mut rev_req = sample_request(
+        DecisionKind::ReviewAcceptance,
+        ActionRef::single("doc.accept.review", "Accept a review verdict", 45),
+    );
+    rev_req.concrete.baseline_choice = Some(ChoiceId::request_revision());
+    let d_rev = DecisionModule::new(90, looser_review, sink.clone()).decide(&rev_req);
+    assert!(d_rev.is_proceed());
+    assert_eq!(d_rev.choice, Some(ChoiceId::request_revision()));
+    assert_eq!(d_rev.decider, DeciderKind::Rules);
+    assert_eq!(d_rev.reason.code(), ReasonCode::DeciderOverrodeLooser);
 
     // 2. ToolApproval: a decider tightening `allow_once` -> `deny` (rank 2) IS permitted (Refuse).
     let tighter_tool = ScriptedDecider::new(
@@ -721,7 +741,7 @@ fn jev_decider_toggle_off_never_acts_or_calls_typesafe() {
             "escalate",
             0.95,
             "deny",
-            json!({"allow_session": 0.02, "allow_once": 0.03, "deny": 0.95}),
+            json!({"allow_once": 0.05, "deny": 0.95}),
             0.95,
         ),
     );
@@ -768,7 +788,7 @@ fn jev_decider_acting_tightens_proceed_to_escalate_and_ignores_escalate_to_proce
             "escalate",
             0.9,
             "allow_once",
-            json!({"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}),
+            json!({"allow_once": 0.9, "deny": 0.1}),
             0.9,
         ),
     );
@@ -793,7 +813,7 @@ fn jev_decider_acting_tightens_proceed_to_escalate_and_ignores_escalate_to_proce
             "proceed",
             0.99,
             "allow_once",
-            json!({"allow_session": 0.01, "allow_once": 0.98, "deny": 0.01}),
+            json!({"allow_once": 0.98, "deny": 0.02}),
             0.98,
         ),
     );
@@ -834,7 +854,7 @@ fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
         ActionRef::single("tool:file_write", "Edit project file", 75),
     );
 
-    // 1. Jev picks tighter choice `deny` (rank 2 > baseline `allow_once` rank 1) -> honoured.
+    // 1. Jev picks tighter choice `deny` (rank 1 > baseline `allow_once` rank 0) -> honoured.
     wire.on(
         "POST",
         "/systemone",
@@ -842,7 +862,7 @@ fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
             "proceed",
             0.9,
             "deny",
-            json!({"allow_session": 0.02, "allow_once": 0.08, "deny": 0.9}),
+            json!({"allow_once": 0.1, "deny": 0.9}),
             0.9,
         ),
     );
@@ -861,7 +881,7 @@ fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
             "proceed",
             0.9,
             "allow_once",
-            json!({"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}),
+            json!({"allow_once": 0.9, "deny": 0.1}),
             0.9,
         ),
     );
@@ -871,7 +891,7 @@ fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
     assert_eq!(d_same.decider, DeciderKind::FastDecisions);
     assert_eq!(d_same.reason.code(), ReasonCode::FastDecisionsChosen);
 
-    // 3. Jev returns LOOSER choice `allow_session` (rank 0 < baseline `allow_once` rank 1) -> overridden!
+    // 3. Jev returns removed `allow_session` -> rejected (invalid response / fallback to baseline `allow_once`).
     wire.on(
         "POST",
         "/systemone",
@@ -879,13 +899,39 @@ fn jev_decider_acting_picks_from_choice_set_and_overrides_looser_choice() {
             "proceed",
             0.95,
             "allow_session",
-            json!({"allow_session": 0.95, "allow_once": 0.03, "deny": 0.02}),
+            json!({"allow_once": 0.05, "deny": 0.95}),
             0.95,
         ),
     );
-    let d_looser = DecisionModule::new(85, jev.clone(), sink.clone()).decide(&tool_req);
+    let d_invalid = DecisionModule::new(85, jev.clone(), sink.clone()).decide(&tool_req);
+    assert!(d_invalid.is_proceed());
+    assert_eq!(d_invalid.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_invalid.decider, DeciderKind::Rules);
+    assert!(matches!(
+        d_invalid.reason.code(),
+        ReasonCode::DeciderOverrodeInvalid | ReasonCode::FastDecisionsFallback
+    ));
+
+    // 3b. ReviewAcceptance: baseline `request_revision` (rank 1), Jev returns looser `accept` -> overridden!
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.95,
+            "accept",
+            json!({"accept": 0.95, "request_revision": 0.03, "reject": 0.02}),
+            0.95,
+        ),
+    );
+    let mut rev_req = sample_request(
+        DecisionKind::ReviewAcceptance,
+        ActionRef::single("doc.accept.review", "Accept review", 45),
+    );
+    rev_req.concrete.baseline_choice = Some(ChoiceId::request_revision());
+    let d_looser = DecisionModule::new(85, jev.clone(), sink.clone()).decide(&rev_req);
     assert!(d_looser.is_proceed());
-    assert_eq!(d_looser.choice, Some(ChoiceId::allow_once()));
+    assert_eq!(d_looser.choice, Some(ChoiceId::request_revision()));
     assert_eq!(d_looser.decider, DeciderKind::Rules);
     assert_eq!(d_looser.reason.code(), ReasonCode::DeciderOverrodeLooser);
 
@@ -1173,4 +1219,109 @@ fn forecast_plan_classifies_fully_automatic_pauses_and_needs_you_first() {
         wire.requests().is_empty(),
         "forecast_plan must make zero TypeSafe requests"
     );
+}
+
+#[test]
+fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts() {
+    use tamma_decide::decision::{ActionTrait, NoopAuditSink};
+    use tamma_decide::matrix::{
+        classify_call, shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo,
+        LevelSource, MatchContext, MatchedBy, ToolCall,
+    };
+
+    let m = shipped_matrix();
+    let canary_cmd = "sudo apt-get install -y CANARY_PKG_7781";
+    let canary_root = "/private/CANARY_WORKSPACE_7781";
+    let ctx = MatchContext::for_run(canary_root)
+        .with_fact("env", "qa")
+        .with_log_fallbacks(false);
+    let cls = classify_call(
+        m,
+        &ctx,
+        &ToolCall::Bash {
+            command: canary_cmd.into(),
+        },
+    );
+    assert_eq!(cls.action_id, "system.package.install");
+    assert_eq!(cls.level, 90);
+    assert!(cls.elevated);
+
+    let abs = AbstractContext::from_classification(&cls);
+    assert_eq!(abs.action_id, "system.package.install");
+    assert_eq!(abs.level, 90);
+    assert_eq!(abs.shipped_level, 90);
+    assert_eq!(abs.level_source, LevelSource::Shipped);
+    assert_eq!(abs.scope, ActionScope::Machine);
+    assert_eq!(abs.undo, ActionUndo::Easy);
+    assert_eq!(abs.affects, ActionAffects::User);
+    assert_eq!(abs.cost, ActionCost::None);
+    assert_eq!(abs.matched_by, MatchedBy::Rule);
+    assert!(abs.traits.contains(&ActionTrait::Elevated));
+
+    let wire = Arc::new(Scripted::new());
+    wire.on(
+        "POST",
+        "/systemone",
+        jev_choice_response(
+            "proceed",
+            0.9,
+            "allow_once",
+            json!({"allow_once": 0.9, "deny": 0.1}),
+            0.9,
+        ),
+    );
+    let engine = Arc::new(
+        JevEngine::gated(
+            true,
+            Some(Secret::new("ts_fake_key_9900").unwrap()),
+            wire.clone(),
+        )
+        .unwrap(),
+    );
+    let jev = Arc::new(JevDecider::with_policy(
+        engine,
+        &tamma_decide::DecisionSettings {
+            consent: true,
+            act_enabled: true,
+            ..Default::default()
+        },
+        true,
+    ));
+    let req = DecisionRequest {
+        project_id: "proj-CANARY_7781".into(),
+        run_id: "run-CANARY_7781".into(),
+        kind: DecisionKind::ToolApproval,
+        action: ActionRef::single(&cls.action_id, &cls.about, cls.level),
+        concrete: LocalContext {
+            subject_id: Some("req-CANARY_7781".into()),
+            tool_name: Some("Bash".into()),
+            payload: json!({"command": canary_cmd}),
+            workspace_root: Some(canary_root.into()),
+            baseline_choice: Some(ChoiceId::allow_once()),
+            baseline_reason: Some(DecisionReason::within_dial(95)),
+        },
+        abstract_view: abs,
+        choices: ChoiceSet::tool_approval(),
+    };
+    let d = DecisionModule::new(95, jev, Arc::new(NoopAuditSink)).decide(&req);
+    assert!(d.is_proceed());
+
+    let reqs = wire.requests();
+    assert_eq!(reqs.len(), 1);
+    let body = String::from_utf8_lossy(reqs[0].body.as_deref().unwrap_or_default());
+    assert!(body.contains("system.package.install"));
+    assert!(body.contains("\"shipped_level\":90"));
+    assert!(body.contains("\"level_source\":\"shipped\""));
+    assert!(body.contains("\"scope\":\"machine\""));
+    assert!(body.contains("\"undo\":\"easy\""));
+    assert!(body.contains("\"affects\":\"user\""));
+    assert!(body.contains("\"cost\":\"none\""));
+    assert!(body.contains("\"elevated\""));
+    assert!(body.contains("\"matched_by\":\"rule\""));
+    assert!(body.contains("\"facts_unknown\":0"));
+    assert!(!body.contains("CANARY_PKG_7781"));
+    assert!(!body.contains("CANARY_WORKSPACE_7781"));
+    assert!(!body.contains("CANARY_7781"));
+    assert!(!body.contains("apt-get"));
+    assert!(!body.contains("\"env\""));
 }

@@ -294,6 +294,9 @@ fn worktree_boundary_and_fix_budget_are_enforced() {
 fn cancel_closes_gates_and_blocks_stale_responses() {
     let h = Harness::new();
     let wf = h.open();
+    // Dial 40 < doc.accept.plan (45) so adl.plan pauses for human acceptance.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     let s = wf
         .workflow_start(
             json!({"definition_id": "adl.plan", "project_id": "proj"}),
@@ -389,7 +392,8 @@ fn rejected_and_exhausted_diff_reviews_block_publication() {
 fn reviewer_receives_only_post_approval_user_requirements_in_order() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value":70}), "local:test")
+    // Dial 20 < agent.implement (25) so the workflow pauses for implementation approval.
+    wf.governance_dial_set(json!({"value": 20}), "local:test")
         .unwrap();
     let run = adl(&wf, &repo, false);
     let id = run["workflow_id"].as_str().unwrap();

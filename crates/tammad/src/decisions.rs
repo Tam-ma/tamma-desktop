@@ -616,7 +616,7 @@ mod tests {
                             "type": "choice",
                             "choice": "allow_once",
                             "confidence": 0.9,
-                            "probabilities": {"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}
+                            "probabilities": {"allow_once": 0.9, "deny": 0.1}
                         }
                     }
                 }),

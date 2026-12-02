@@ -160,14 +160,25 @@
           {summary.auto.length ? i18n.t("dial.autoList", { list: summary.auto.join(" · ") }) : i18n.t("dial.everyGate")}
           {#if summary.escalate.length}<span class="text-muted"> — {i18n.t("dial.escalateList", { list: summary.escalate.join(" · ") })}</span>{/if}
         </p>
-        <ul class="mt-2 flex flex-col gap-1" aria-label={i18n.t("dial.ticksLabel")}>
+        <ul class="mt-2 flex max-h-48 flex-col gap-1 overflow-y-auto" aria-label={i18n.t("dial.ticksLabel")}>
           {#each ticks as tk (tk.at)}
-            <li class="flex items-center gap-2"><span class="w-7 font-mono tabular-nums text-muted">{tk.at}</span><Icon name={tk.reached ? "checkCircle" : "circleDashed"} size={12} class={tk.reached ? "text-ok" : "text-faint"} /><span>{tk.labels.join(" · ")}</span></li>
+            <li class="flex items-center gap-2">
+              <span class="w-7 shrink-0 font-mono tabular-nums text-muted">{tk.at}</span>
+              <Icon name={tk.reached ? "checkCircle" : "circleDashed"} size={12} class="shrink-0 {tk.reached ? 'text-ok' : 'text-faint'}" />
+              <span class="min-w-0 flex-1 truncate">{tk.labels.join(" · ")}</span>
+              <span class="shrink-0 font-mono text-2xs text-faint">{tk.actionClasses.join(", ")}</span>
+            </li>
           {/each}
         </ul>
         {#if next}<p class="mt-2 text-muted">{i18n.t("dial.next", { at: next.at, list: next.labels.join(" · ") })}</p>{/if}
         {#if summary.floor.length}
-          <p class="mt-2 flex items-start gap-1.5 text-muted" data-testid="dial-floor"><Icon name="lock" size={13} class="mt-px shrink-0" />{i18n.t("dial.floor", { list: summary.floor.join(" · ") })}</p>
+          <p class="mt-2 flex items-start gap-1.5 text-muted" data-testid="dial-floor">
+            <Icon name="lock" size={13} class="mt-px shrink-0" />
+            <span>
+              {i18n.t("dial.floor", { list: summary.floor.join(" · ") })}
+              <span class="block font-mono text-2xs text-faint">{summary.floorEntries.map((f) => f.actionClass).join(", ")}</span>
+            </span>
+          </p>
         {/if}
       {/if}
 

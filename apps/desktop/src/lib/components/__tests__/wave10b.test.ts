@@ -54,6 +54,9 @@ describe("Wave 10B — D6 polish, D8-6 connectors, Lawh viewer", () => {
     expect(within(pop).getAllByTestId("dial-tick").length).toBeGreaterThan(0);
     expect(within(pop).getByTestId("dial-midrun")).toHaveTextContent(/Approvals already given stay valid/);
     expect(within(pop).getByTestId("dial-floor")).toBeInTheDocument();
+    expect(pop).toHaveTextContent("fs.write");
+    expect(pop).toHaveTextContent("git.push");
+    expect(pop).toHaveTextContent("deploy.production");
     const slider = within(pop).getByRole("slider", { name: "Autonomy level" });
     expect(slider).toHaveAttribute("aria-valuemin", "0");
     expect(slider).toHaveAttribute("aria-valuemax", "100");
