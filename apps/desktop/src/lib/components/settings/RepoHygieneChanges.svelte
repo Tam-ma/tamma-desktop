@@ -16,7 +16,9 @@
   let loaded = $state(false);
   let error = $state("");
 
-  function apply(raw: unknown) {
+  function apply(raw: unknown, forId: string) {
+    // An answer for an earlier run (the view moved on) is dropped.
+    if (forId !== workflowId) return;
     const p = obj(raw);
     rules = arr(p["gitignore_added"]).map((v) => s(v)).filter(Boolean);
     untrack = arr(p["untrack"]).map((v) => s(v)).filter(Boolean);
@@ -26,15 +28,24 @@
 
   $effect(() => {
     const id = workflowId;
-    void daemon.call({ op: "repo_hygiene_proposal", workflow_id: id }).then(apply, (e: unknown) => {
-      error = e instanceof Error ? e.message : String(e);
-    });
+    rules = [];
+    untrack = [];
+    warning = false;
+    loaded = false;
+    error = "";
+    void daemon.call({ op: "repo_hygiene_proposal", workflow_id: id }).then(
+      (raw) => apply(raw, id),
+      (e: unknown) => {
+        if (id === workflowId) error = e instanceof Error ? e.message : String(e);
+      },
+    );
   });
 
   async function keep(path: string) {
     error = "";
     try {
-      apply(await daemon.call({ op: "repo_hygiene_keep", workflow_id: workflowId, path }));
+      const id = workflowId;
+      apply(await daemon.call({ op: "repo_hygiene_keep", workflow_id: id, path }), id);
     } catch (e) { error = e instanceof Error ? e.message : String(e); }
   }
 </script>

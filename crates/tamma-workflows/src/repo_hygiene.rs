@@ -525,6 +525,31 @@ impl Workflows {
         })))
     }
 
+    /// A check for the project that is still going (running, or waiting for the person).
+    pub(crate) fn hygiene_active(&self, project_id: &str) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT workflow_id FROM workflows
+                 WHERE definition_id = ?1 AND project_id = ?2 AND dry_run = 0
+                   AND status IN ('running', 'waiting', 'escalated')
+                 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                params![DEFINITION_ID, project_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?)
+        })
+    }
+
+    /// The folder of a project the person still has. With a host registry installed, a
+    /// removed project answers `None`; without one (tests, headless), past runs are used.
+    pub(crate) fn hygiene_folder(&self, project_id: &str) -> Result<Option<PathBuf>> {
+        let registered = crate::service::lock(&self.registered_project).clone();
+        match registered {
+            Some(lookup) => lookup(project_id),
+            None => self.known_project_folder(project_id),
+        }
+    }
+
     /// The latest run for a project, as `repo.hygiene.status` returns it.
     fn hygiene_latest(&self, project_id: &str) -> Result<Option<(String, String, Value, String)>> {
         self.read(|c| {
@@ -645,11 +670,11 @@ impl Workflows {
         if wf.definition_id != DEFINITION_ID {
             return Err(WorkflowError::invalid("not a repository check"));
         }
-        if !self
+        let kept = self
             .hygiene_findings(&workflow_id)?
-            .iter()
-            .any(|f| f.path == path)
-        {
+            .into_iter()
+            .find(|f| f.path == path);
+        if kept.is_none() {
             return Err(WorkflowError::not_found("That file is not in this check."));
         }
         let now = self.now();
@@ -662,8 +687,41 @@ impl Workflows {
                 "DELETE FROM repo_hygiene_findings WHERE workflow_id = ?1 AND path = ?2",
                 params![workflow_id, path],
             )?;
+            // While the run is going, its check result loses the kept file, so a run whose
+            // last finding was kept ends `clean`.
+            if let Some(f) = &kept {
+                let current = crate::engine::load_workflow(tx, &workflow_id)?;
+                if matches!(current.status.as_str(), "running" | "waiting" | "escalated") {
+                    let mut check = current.outputs["hygiene-check"].clone();
+                    if check.is_object() {
+                        let key = category_str(f.category);
+                        let n = check["counts"][key].as_u64().unwrap_or(0);
+                        check["counts"][key] = json!(n.saturating_sub(1));
+                        if f.tracked && f.category == Category::Secret {
+                            let t = check["tracked_secret"].as_u64().unwrap_or(0);
+                            check["tracked_secret"] = json!(t.saturating_sub(1));
+                        }
+                        let total: u64 = ["secret", "generated", "local"]
+                            .iter()
+                            .map(|k| check["counts"][*k].as_u64().unwrap_or(0))
+                            .sum();
+                        check["outcome"] = json!(if check["tracked_secret"].as_u64().unwrap_or(0) > 0 {
+                            "secret-tracked"
+                        } else if total > 0 {
+                            check["outcome"].as_str().filter(|o| *o != "clean").unwrap_or("gaps-found")
+                        } else {
+                            "clean"
+                        });
+                        tx.execute(
+                            "UPDATE workflows SET outputs = json_set(outputs, '$.\"hygiene-check\"', json(?2)) WHERE workflow_id = ?1",
+                            params![workflow_id, serde_json::to_string(&check)?],
+                        )?;
+                    }
+                }
+            }
+            // Every open question of the run: the approval, or its escalation.
             let mut stmt = tx.prepare(
-                "SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND subject_id = 'approve' AND closed_at IS NULL",
+                "SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND closed_at IS NULL",
             )?;
             let open = stmt
                 .query_map([&workflow_id], |r| r.get::<_, String>(0))?
@@ -735,7 +793,21 @@ impl Workflows {
             principal,
         ) {
             Ok(_) => Ok(()),
-            Err(e) if e.code == tamma_core::ErrorCode::Conflict => Ok(()),
+            // Already there: a project added again gets its weekly check back.
+            Err(e) if e.code == tamma_core::ErrorCode::Conflict => self
+                .schedule_resume(json!({"schedule_id": schedule_id}), principal)
+                .map(|_| ()),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// The project was removed: its weekly check stops. Runs for it end quietly from now on
+    /// (see [`Self::hygiene_folder`]).
+    pub fn repo_hygiene_forget(&self, project_id: &str, principal: &str) -> Result<()> {
+        let schedule_id = format!("{DEFINITION_ID}:{project_id}");
+        match self.schedule_pause(json!({"schedule_id": schedule_id}), principal) {
+            Ok(_) => Ok(()),
+            Err(e) if e.code == tamma_core::ErrorCode::NotFound => Ok(()),
             Err(e) => Err(e),
         }
     }
@@ -752,16 +824,31 @@ impl Workflows {
         if trigger == "project-added" {
             self.repo_hygiene_ensure_schedule(&project_id, principal)?;
         }
+        let skipped = |workflow_id: Option<String>| -> Result<Value> {
+            let mut out = self.repo_hygiene_status(json!({"project_id": project_id}))?;
+            out["skipped"] = json!(true);
+            if let Some(id) = workflow_id {
+                out["workflow_id"] = json!(id);
+            }
+            Ok(out)
+        };
+        if let Some(active) = self.hygiene_active(&project_id)? {
+            return skipped(Some(active));
+        }
         if let Some((workflow_id, status, _, at)) = self.hygiene_latest(&project_id)? {
-            let going = matches!(status.as_str(), "running" | "waiting" | "escalated");
             let recent = status == "completed" && self.secs_since(&at) < RECENT_SECS;
-            if going || (recent && trigger == "project-opened") {
-                let mut out = self.repo_hygiene_status(json!({"project_id": project_id}))?;
-                out["skipped"] = json!(true);
-                out["workflow_id"] = json!(workflow_id);
-                return Ok(out);
+            if recent && trigger == "project-opened" {
+                return skipped(Some(workflow_id));
             }
         }
+        // An unknown or removed project ends quietly: no run, and its folder is not read.
+        let repo_path = match raw["repo_path"].as_str() {
+            Some(path) => Some(PathBuf::from(path)),
+            None => self.hygiene_folder(&project_id)?,
+        };
+        let Some(repo_path) = repo_path else {
+            return skipped(None);
+        };
         let mut input = json!({"trigger": trigger});
         if let Some(source) = source {
             input["source"] = json!(source);
@@ -772,9 +859,7 @@ impl Workflows {
             "input": input,
             "wait": raw["wait"].as_bool().unwrap_or(false),
         });
-        if let Some(path) = raw["repo_path"].as_str() {
-            start["repo_path"] = json!(path);
-        }
+        start["repo_path"] = json!(repo_path.to_string_lossy());
         let started = self.workflow_start(start, principal)?;
         let mut out = self.repo_hygiene_status(json!({"project_id": project_id}))?;
         out["skipped"] = json!(false);

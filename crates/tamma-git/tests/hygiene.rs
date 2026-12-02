@@ -378,3 +378,46 @@ fn a_symlinked_gitignore_is_refused() {
         "x\n"
     );
 }
+
+#[test]
+fn paths_are_literal_so_a_kept_bracket_folder_is_not_untracked() {
+    use tamma_git::hygiene::scan_with;
+    let fx = Fx::new();
+    write(&fx.repo, "routes/[id]/.env", "x");
+    write(&fx.repo, "routes/i/.env", "x");
+    commit_all(&fx.repo, "oops");
+    let g = Git::system().unwrap();
+    // The person keeps `routes/i/.env`; only `routes/[id]/.env` is untracked.
+    let (_, f) = scan_with(&g, &fx.repo, Scope::Full, &|p| p == "routes/i/.env").unwrap();
+    assert_eq!(paths(&f), vec!["routes/[id]/.env"]);
+    let p = propose(&g, &fx.repo, &f.items).unwrap();
+    assert_eq!(p.untrack, vec!["routes/[id]/.env"]);
+    apply(&g, &fx.repo, &p).unwrap();
+    let tracked = git(&fx.repo, &["ls-files"]);
+    assert!(tracked.contains("routes/i/.env"), "{tracked}");
+    assert!(!tracked.contains("routes/[id]/.env"), "{tracked}");
+    // The fingerprint sees only the literal path too.
+    let only = tamma_git::hygiene::Proposal {
+        rules: vec![],
+        untrack: vec!["routes/[id]/.env".into()],
+    };
+    let before = fingerprint(&g, &fx.repo, &only, "r").unwrap();
+    write(&fx.repo, "routes/i/.env", "changed");
+    git(&fx.repo, &["add", "routes/i/.env"]);
+    assert_eq!(before, fingerprint(&g, &fx.repo, &only, "r").unwrap());
+}
+
+#[test]
+fn a_kept_build_folder_stays_kept() {
+    use tamma_git::hygiene::scan_with;
+    let fx = Fx::new();
+    write(&fx.repo, "web/node_modules/a/i.js", "x");
+    write(&fx.repo, "web/node_modules/b/j.js", "x");
+    commit_all(&fx.repo, "deps");
+    let g = Git::system().unwrap();
+    let (_, f) = fx.scan();
+    assert_eq!(paths(&f), vec!["web/node_modules/"]);
+    let (r, f) = scan_with(&g, &fx.repo, Scope::Full, &|p| p == "web/node_modules/").unwrap();
+    assert!(f.items.is_empty(), "{:?}", paths(&f));
+    assert_eq!(r.outcome, CheckOutcome::Clean);
+}

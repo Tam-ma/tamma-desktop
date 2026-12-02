@@ -334,16 +334,149 @@ fn chat_request_through_workflow_start_runs_the_same_steps() {
 }
 
 #[test]
-fn a_missing_folder_reports_failed() {
+fn an_unknown_project_ends_quietly() {
     let h = Harness::new();
     let wf = h.open();
     let out = wf
         .repo_hygiene_run(
-            json!({"project_id": "proj", "trigger": "project-added", "wait": true}),
+            json!({"project_id": "proj", "trigger": "project-opened", "wait": true}),
             "local:test",
         )
         .unwrap();
-    assert_eq!(out["outcome"], "failed");
+    assert_eq!(out["skipped"], true, "{out}");
+    assert_eq!(out["state"], "none", "{out}");
+    assert_eq!(runs(&h), 0);
+}
+
+fn runs(h: &Harness) -> i64 {
+    rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM workflows WHERE definition_id = 'repo-hygiene'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+}
+
+fn weekly(wf: &tamma_workflows::Workflows) -> serde_json::Value {
+    let list = wf.schedule_list(json!({})).unwrap();
+    list["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["schedule_id"] == "repo-hygiene:proj")
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_removed_project_stops_its_weekly_check() {
+    use std::sync::{Arc, Mutex};
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    let registered = Arc::new(Mutex::new(Some(repo.clone())));
+    let lookup = registered.clone();
+    wf.set_registered_project_folder(Arc::new(move |_| Ok(lookup.lock().unwrap().clone())));
+    let added = |wf: &tamma_workflows::Workflows| {
+        wf.repo_hygiene_run(
+            json!({"project_id": "proj", "trigger": "project-added", "repo_path": repo, "wait": true}),
+            "local:test",
+        )
+        .unwrap()
+    };
+    added(&wf);
+    assert_eq!(weekly(&wf)["enabled"], true);
+    assert_eq!(runs(&h), 1);
+
+    // project.remove
+    *registered.lock().unwrap() = None;
+    wf.repo_hygiene_forget("proj", "local:test").unwrap();
+    assert_eq!(weekly(&wf)["enabled"], false);
+    // Even a forced occurrence ends quietly, without a run or a look at the folder.
+    let fired = wf
+        .schedule_run_now(
+            json!({"schedule_id": "repo-hygiene:proj", "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(fired["state"], "skipped", "{fired}");
+    let asked = wf
+        .repo_hygiene_run(
+            json!({"project_id": "proj", "trigger": "chat-request", "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(asked["skipped"], true, "{asked}");
+    assert_eq!(runs(&h), 1);
+    assert_eq!(
+        wf.repo_hygiene_status(json!({"project_id": "proj"}))
+            .unwrap()["state"],
+        "done"
+    );
+
+    // Added again: the weekly check is back.
+    *registered.lock().unwrap() = Some(repo.clone());
+    h.clock.advance(60_000);
+    added(&wf);
+    assert_eq!(weekly(&wf)["enabled"], true);
+}
+
+#[test]
+fn a_weekly_check_waits_for_the_one_already_asking() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("fixture.log"), "x").unwrap();
+    git(&repo, &["add", "fixture.log"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "log"]);
+    let wf = h.open();
+    let first = wf
+        .repo_hygiene_run(
+            json!({"project_id": "proj", "trigger": "project-added", "repo_path": repo, "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(first["state"], "waiting", "{first}");
+    let fired = wf
+        .schedule_run_now(
+            json!({"schedule_id": "repo-hygiene:proj", "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(fired["state"], "skipped_overlap", "{fired}");
+    assert_eq!(runs(&h), 1);
+    let st = wf
+        .repo_hygiene_status(json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(st["state"], "waiting", "{st}");
+    assert_eq!(st["workflow_id"], first["workflow_id"]);
+}
+
+#[test]
+fn keeping_the_last_file_ends_clean() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join("fixture.log"), "x").unwrap();
+    git(&repo, &["add", "fixture.log"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "log"]);
+    let wf = h.open();
+    let out = wf
+        .repo_hygiene_run(
+            json!({"project_id": "proj", "repo_path": repo, "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    let id = out["workflow_id"].as_str().unwrap().to_owned();
+    assert_eq!(out["state"], "waiting", "{out}");
+    let p = wf
+        .repo_hygiene_keep(json!({"workflow_id": id, "path": "fixture.log"}))
+        .unwrap();
+    assert_eq!(p["gitignore_added"], json!([]), "{p}");
+    let st = wf
+        .repo_hygiene_status(json!({"project_id": "proj"}))
+        .unwrap();
+    assert_eq!(st["state"], "done", "{st}");
+    assert_eq!(st["outcome"], "clean", "{st}");
+    assert_eq!(st["counts"]["local"], 0, "{st}");
+    assert!(git(&repo, &["ls-files"]).contains("fixture.log"));
 }
 
 #[derive(Debug, Default)]

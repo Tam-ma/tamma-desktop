@@ -17,7 +17,13 @@ pub use tamma_sensitive_paths::Category;
 use tamma_sensitive_paths::{classify, collapse_root};
 
 use crate::error::{GitError, Result};
-use crate::runner::{split_nul, Git};
+use crate::runner::{split_nul, Git, GitCmd};
+
+/// Every hygiene `git` call. Paths are literal: `routes/[id]/.env` must not match
+/// `routes/i/.env` as a glob.
+fn cmd<'a>(git: &'a Git, repo: &Path) -> GitCmd<'a> {
+    git.cmd(repo).env("GIT_LITERAL_PATHSPECS", "1")
+}
 
 /// Most paths kept per category in [`Findings`]. Counts stay exact.
 pub const MAX_STORED_PATHS: usize = 1000;
@@ -137,6 +143,10 @@ impl Acc<'_> {
             Category::Secret => path.to_owned(),
             _ => match collapse_root(path) {
                 Some(root) => {
+                    // "Keep tracked" on a folder is stored for the folder, not its files.
+                    if self.skip.is_some_and(|skip| skip(&root)) {
+                        return;
+                    }
                     if !self.seen_roots.insert(root.clone()) {
                         return;
                     }
@@ -212,7 +222,7 @@ fn scan_full(git: &Git, repo: &Path, skip: &dyn Fn(&str) -> bool) -> Result<(Rep
     };
 
     // Tracked: `<mode> <oid> <stage>\t<path>`. Mode 160000 is a submodule.
-    let tracked = git.cmd(repo).args(["ls-files", "-z", "-s"]).run()?.stdout;
+    let tracked = cmd(git, repo).args(["ls-files", "-z", "-s"]).run()?.stdout;
     let mut seen = HashSet::new();
     for rec in split_nul(&tracked) {
         let Some(tab) = rec.iter().position(|b| *b == b'\t') else {
@@ -231,8 +241,7 @@ fn scan_full(git: &Git, repo: &Path, skip: &dyn Fn(&str) -> bool) -> Result<(Rep
     }
 
     // Untracked and not ignored, with whole untracked folders collapsed to `dir/`.
-    let others = git
-        .cmd(repo)
+    let others = cmd(git, repo)
         .args([
             "ls-files",
             "-z",
@@ -268,8 +277,7 @@ fn scan_full(git: &Git, repo: &Path, skip: &dyn Fn(&str) -> bool) -> Result<(Rep
             chunk.push(dir);
             bytes += dir.len() + 1;
             if bytes >= ARGV_CHUNK_BYTES || i + 1 == expand.len() {
-                let out = git
-                    .cmd(repo)
+                let out = cmd(git, repo)
                     .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
                     .args(&chunk)
                     .run()?;
@@ -335,9 +343,17 @@ pub fn propose(git: &Git, repo: &Path, findings: &[Finding]) -> Result<Proposal>
             input.extend_from_slice(f.path.as_bytes());
             input.push(0);
         }
-        let out = git
-            .cmd(repo)
-            .args(["check-ignore", "--no-index", "-z", "--stdin"])
+        let out = cmd(git, repo)
+            // Only the repository's own rules count: a rule in the person's global excludes
+            // file does not keep the file out of anyone else's clone.
+            .args([
+                "-c",
+                "core.excludesFile=",
+                "check-ignore",
+                "--no-index",
+                "-z",
+                "--stdin",
+            ])
             .stdin(input)
             .run_allow_fail()?;
         split_nul(&out.stdout)
@@ -378,8 +394,7 @@ pub fn fingerprint(git: &Git, repo: &Path, p: &Proposal, salt: &str) -> Result<S
     h.update([0]);
     let mut pairs: Vec<Vec<u8>> = Vec::new();
     for chunk in argv_chunks(&p.untrack) {
-        let out = git
-            .cmd(repo)
+        let out = cmd(git, repo)
             .args(["ls-files", "-z", "-s", "--"])
             .args(chunk)
             .run()?;
@@ -485,7 +500,7 @@ pub fn apply(git: &Git, repo: &Path, p: &Proposal) -> Result<()> {
         }
     }
     for chunk in argv_chunks(&p.untrack) {
-        git.cmd(repo)
+        cmd(git, repo)
             .args(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"])
             .args(chunk)
             .run()?;

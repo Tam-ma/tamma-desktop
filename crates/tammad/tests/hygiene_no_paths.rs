@@ -1,5 +1,5 @@
 //! The repository check never lets a path or file name out: canary names planted in a project
-//! are absent from store events, every workflows table but the local `repo_hygiene_*` ones
+//! are absent from store events, every workflows table but the two local file lists
 //! (the outbox, tasks with their titles, summaries and subjects, bookmarks), every other file
 //! under the state root, Brain request bodies, IPC answers and the agent-facing workflow status
 //! tool. Only the local-only `repo.hygiene.proposal` and `repo.hygiene.keep` answers name files.
@@ -93,7 +93,10 @@ fn find_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-/// Every row of every workflows table except the local `repo_hygiene_*` ones, as text.
+/// The two tables that keep file names on purpose (the others hold digests or counts).
+const FILE_LISTS: &[&str] = &["repo_hygiene_findings", "repo_hygiene_proposals"];
+
+/// Every row of every workflows table except [`FILE_LISTS`], as text.
 fn workflows_tables_text(db: &std::path::Path) -> Vec<(String, String)> {
     let conn = rusqlite::Connection::open(db).unwrap();
     let tables: Vec<String> = conn
@@ -104,9 +107,13 @@ fn workflows_tables_text(db: &std::path::Path) -> Vec<(String, String)> {
         .map(Result::unwrap)
         .collect();
     let mut out = Vec::new();
+    assert!(
+        tables.iter().any(|t| t == "repo_hygiene_keep"),
+        "{tables:?}"
+    );
     for table in tables
         .into_iter()
-        .filter(|t| !t.starts_with("repo_hygiene_"))
+        .filter(|t| !FILE_LISTS.contains(&t.as_str()))
     {
         let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
         let cols = stmt.column_count();
@@ -199,6 +206,45 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     )
     .await
     .unwrap();
+
+    // The file list and the changes are for this computer's own app only: remote devices and
+    // callers without the app's session are refused.
+    const LOCAL_ONLY: &[&str] = &[
+        "repo.hygiene.run",
+        "repo.hygiene.proposal",
+        "repo.hygiene.keep",
+        "repo.hygiene.replaced",
+    ];
+    let mut stranger = Client::connect_and_hello(d.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    for method in LOCAL_ONLY {
+        assert!(
+            tamma_saqr::allowlist::check_live(method).is_err(),
+            "{method}"
+        );
+        assert!(
+            tamma_saqr::allowlist::check_offline(method).is_err(),
+            "{method}"
+        );
+        let err = stranger
+            .call(
+                method,
+                json!({"project_id": "p", "workflow_id": "w", "path": "x"}),
+            )
+            .await
+            .unwrap_err();
+        let code = err
+            .rpc()
+            .and_then(|e| e.data.as_ref())
+            .map(|d| d["code"].clone());
+        assert_eq!(
+            code,
+            Some(json!("GOVERNANCE.USER_SESSION_REQUIRED")),
+            "{method}: {err:?}"
+        );
+    }
+    drop(stranger);
 
     // project-added: the daemon starts the check by itself and asks before changing anything.
     let added = c.call("project.add", json!({"path": repo})).await.unwrap();
@@ -349,6 +395,29 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     }
     assert!(events.contains("REPO.HYGIENE.RECORDED"), "no hygiene event");
     assert_clean("store events", &events);
+
+    // Removing the project stops its weekly check, and a later ask ends quietly.
+    c.call("project.remove", json!({"project_id": project}))
+        .await
+        .unwrap();
+    let schedules = c.call("schedule.list", json!({})).await.unwrap();
+    let weekly = schedules["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["schedule_id"] == format!("repo-hygiene:{project}"))
+        .cloned()
+        .unwrap();
+    assert_eq!(weekly["enabled"], false, "{schedules}");
+    let after = c
+        .call(
+            "repo.hygiene.run",
+            json!({"project_id": project, "trigger": "chat-request", "wait": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after["skipped"], true, "{after}");
+    assert_clean("after removal", &after.to_string());
 
     for body in mock.request_bodies() {
         assert_clean("Brain request", &body.to_string());

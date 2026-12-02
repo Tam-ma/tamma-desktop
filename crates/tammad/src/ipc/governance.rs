@@ -620,6 +620,16 @@ mod tests {
 
     #[test]
     fn required_action_covers_all_governance_and_terminal_mutations() {
+        // The repository check changes files and names them: agents and callers without the
+        // app's session are refused.
+        for method in [
+            "repo.hygiene.run",
+            "repo.hygiene.proposal",
+            "repo.hygiene.keep",
+            "repo.hygiene.replaced",
+        ] {
+            assert!(required_action(method, None).is_some(), "{method}");
+        }
         for method in [
             "governance.dial.set",
             "governance.tutorial.complete",
