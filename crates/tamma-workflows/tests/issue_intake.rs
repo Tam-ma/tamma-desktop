@@ -722,7 +722,10 @@ fn another_repository_is_refused_not_mistaken_for_the_projects_own() {
         f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "other/secret#7"}))
             .unwrap();
     assert_eq!(out["status"], "denied", "{out}");
-    assert!(out["reason"].as_str().unwrap().starts_with("outside-project"));
+    assert!(out["reason"]
+        .as_str()
+        .unwrap()
+        .starts_with("outside-project"));
     // A person may: the tracker is asked about the repository as named.
     let e =
         f.wf.builtin_tool_call(&person(), "issue.work", json!({"issue": "other/secret#7"}))
