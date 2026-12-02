@@ -187,7 +187,8 @@ fn read_updater(base: &str, file: &str, timeout: Duration) -> Option<String> {
         .connect_timeout(timeout)
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .https_only(base.starts_with("https://"))
+        // https always outside tests; only the loopback test fixtures use plain http.
+        .https_only(cfg!(not(test)) || base.starts_with("https://"))
         .user_agent(UPDATER_USER_AGENT)
         .build()
         .ok()?;
