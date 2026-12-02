@@ -44,6 +44,9 @@ pub struct DriverDetection {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub auth_email: Option<String>,
     pub auth_detail: String,
+    /// A stable reason code the app translates, for [`AuthState::CannotRun`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_command: Option<Vec<String>>,
     pub checked_at_ms: i64,
@@ -587,6 +590,21 @@ pub fn detect_driver(
     cwd: Option<&Path>,
     now_ms: i64,
 ) -> DriverDetection {
+    detect_account(driver, binary_override, env, cwd, false, now_ms)
+}
+
+/// [`detect_driver`] for one account. `own_sign_in` is set for an account that keeps a sign-in
+/// of its own (a separate account, or an existing folder). For Antigravity that is decided from
+/// `--version` alone: on an `agy` that shares one sign-in, no status command runs at all (it
+/// would answer as this computer's account), and the account cannot run.
+pub fn detect_account(
+    driver: &DriverKind,
+    binary_override: Option<&str>,
+    env: &[(String, String)],
+    cwd: Option<&Path>,
+    own_sign_in: bool,
+    now_ms: i64,
+) -> DriverDetection {
     let candidates = driver_binary_candidates(driver);
     let override_clean = binary_override.map(str::trim).filter(|s| !s.is_empty());
     let default_name = candidates.first().copied().unwrap_or("");
@@ -637,6 +655,7 @@ pub fn detect_driver(
             auth_method: None,
             auth_email: None,
             auth_detail: detail,
+            auth_reason: None,
             login_command,
             checked_at_ms: now_ms,
         };
@@ -685,7 +704,30 @@ pub fn detect_driver(
             auth_method: None,
             auth_email: None,
             auth_detail: version_err.unwrap_or_else(|| "CLI not found.".to_owned()),
+            auth_reason: None,
             login_command,
+            checked_at_ms: now_ms,
+        };
+    }
+
+    if own_sign_in
+        && *driver == DriverKind::Antigravity
+        && crate::drivers::antigravity_layout::layout_of(&resolved_str, version.as_deref())
+            == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+    {
+        let refusal = crate::drivers::antigravity_layout::shared_sign_in_error();
+        return DriverDetection {
+            driver: driver.wire(),
+            binary_name,
+            binary_path: Some(resolved_str),
+            installed,
+            version,
+            auth_state: AuthState::CannotRun,
+            auth_method: None,
+            auth_email: None,
+            auth_detail: refusal.message,
+            auth_reason: refusal.code.map(|c| c.as_str().to_owned()),
+            login_command: None,
             checked_at_ms: now_ms,
         };
     }
@@ -736,6 +778,7 @@ pub fn detect_driver(
         auth_method: auth.method,
         auth_email,
         auth_detail: auth.detail,
+        auth_reason: auth.code,
         login_command,
         checked_at_ms: now_ms,
     }

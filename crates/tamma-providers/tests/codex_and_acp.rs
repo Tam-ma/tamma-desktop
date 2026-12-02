@@ -1991,7 +1991,9 @@ fn antigravity_discovers_with_an_unconfigured_agy_installation() {
 #[cfg(unix)]
 #[test]
 fn a_separate_antigravity_account_never_runs_on_an_agy_that_shares_one_sign_in() {
-    use tamma_providers::drivers::antigravity_layout::SHARED_SIGN_IN_MESSAGE;
+    use tamma_providers::drivers::antigravity_layout::{
+        SHARED_SIGN_IN_CODE, SHARED_SIGN_IN_MESSAGE,
+    };
     for version in [Some("1.5.22"), Some("2.0.1"), None] {
         let f = fixture("antigravity", json!({}));
         fake_agy(&f, version);
@@ -2002,16 +2004,18 @@ fn a_separate_antigravity_account_never_runs_on_an_agy_that_shares_one_sign_in()
             let launcher = MockLauncher::with(Vec::new());
             let driver = acp(DriverKind::Antigravity, &launcher);
             let refused = |e: tamma_providers::driver::ProviderError| {
-                assert_eq!(e.kind, ErrorKind::AuthExpired, "{version:?}");
+                assert_eq!(e.kind, ErrorKind::CannotRun, "{version:?}");
                 assert_eq!(e.message, SHARED_SIGN_IN_MESSAGE);
+                assert_eq!(e.code.map(|c| c.as_str()), Some(SHARED_SIGN_IN_CODE));
             };
             refused(driver.run_turn(ctx, &turn("", "hi")).unwrap_err());
             refused(driver.discover_models(ctx).unwrap_err());
             refused(driver.probe_usage(ctx).unwrap_err());
             refused(driver.login(ctx, &TurnControl::new(), &|_| {}).unwrap_err());
             let status = driver.auth_status(ctx);
-            assert_eq!(status.state, tamma_providers::setup::AuthState::Required);
+            assert_eq!(status.state, tamma_providers::setup::AuthState::CannotRun);
             assert_eq!(status.detail, SHARED_SIGN_IN_MESSAGE);
+            assert_eq!(status.code.as_deref(), Some(SHARED_SIGN_IN_CODE));
             assert!(launcher.launches().is_empty(), "agy was never started");
             assert!(!f.root.join("models-ran").exists(), "nor asked for models");
             launcher.join();
@@ -2034,26 +2038,50 @@ fn a_separate_antigravity_account_runs_on_agy_1_5_21_and_reads_its_own_folder() 
     turn_usage_from_log(&f.ctx, &conversations);
 }
 
-/// On agy 1.5.22 the normal sign-in keeps working, and the session logs are read where that
-/// version writes them: `~/.gemini/antigravity-cli/conversations`.
+/// On agy 1.5.22 the normal sign-in keeps working. Tamma starts it with
+/// `--app-data-dir antigravity-acp`, so its sessions stay where they were before 1.5.22 (out of
+/// the person's own `agy` history), and reads its session logs there.
 #[cfg(unix)]
 #[test]
-fn a_normal_sign_in_account_reads_its_sessions_where_agy_1_5_22_writes_them() {
+fn a_normal_sign_in_account_keeps_its_sessions_apart_on_agy_1_5_22() {
     let f = fixture_at(
         "antigravity",
         json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let agy = fake_agy(&f, Some("1.5.22"));
+    turn_usage_from_log(
+        &f.ctx,
+        &f.root.join(".gemini/antigravity-acp/conversations"),
+    );
+    assert!(!f.root.join(".gemini/antigravity-cli").exists());
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    assert_eq!(
+        driver.discover_models(&f.ctx).unwrap(),
+        vec!["catalog-test"]
+    );
+    // The arguments: only on 1.5.22 and later, and never over the person's own `config.args`.
+    let launcher = MockLauncher::with(Vec::new());
+    let _ = acp(DriverKind::Antigravity, &launcher).probe_usage(&f.ctx);
+    let launch = launcher.launches();
+    assert_eq!(launch[0].program, agy.to_string_lossy());
+    assert_eq!(launch[0].args, ["acp", "--app-data-dir", "antigravity-acp"]);
+}
+
+/// With `config.args` of the person's own, Tamma adds nothing, and looks for the session logs
+/// in agy's default folder.
+#[cfg(unix)]
+#[test]
+fn own_agy_arguments_are_kept_and_read_from_the_default_folder() {
+    let f = fixture_at(
+        "antigravity",
+        json!({"args": ["acp"]}),
         tamma_providers::registry::AccountHome::System,
     );
     fake_agy(&f, Some("1.5.22"));
     turn_usage_from_log(
         &f.ctx,
         &f.root.join(".gemini/antigravity-cli/conversations"),
-    );
-    assert!(!f.root.join(".gemini/antigravity-acp").exists());
-    let driver = AcpDriver::new(DriverKind::Antigravity);
-    assert_eq!(
-        driver.discover_models(&f.ctx).unwrap(),
-        vec!["catalog-test"]
     );
 }
 
@@ -2067,7 +2095,7 @@ fn agy_1_5_22_limit_errors_are_read_from_its_own_session_log() {
         tamma_providers::registry::AccountHome::System,
     );
     fake_agy(&f, Some("1.5.22"));
-    let conversations = f.root.join(".gemini/antigravity-cli/conversations");
+    let conversations = f.root.join(".gemini/antigravity-acp/conversations");
     let launcher = MockLauncher::with(vec![script(move |a| {
         acp_handshake(&a, json!({}));
         let new = a.expect("session/new");

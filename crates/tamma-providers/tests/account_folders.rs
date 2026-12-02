@@ -270,23 +270,30 @@ fn normal_folders_name_the_real_folder_and_any_session_redirect() {
 }
 
 /// agy 1.5.22 and later use this computer's Antigravity sign-in for every folder. A separate
-/// account then needs attention with the reason, and its sign-in terminal never opens (it would
-/// replace this computer's sign-in). The normal sign-in is unaffected, and 1.5.21 still keeps a
-/// separate account's sign-in in its own folder.
+/// account (or one on an existing folder) then cannot run: agy is asked its version and nothing
+/// else, the account says why with a code the app translates, offers no sign-in, and is left out
+/// of routing. The normal sign-in is unaffected, and 1.5.21 still keeps a separate account's
+/// sign-in in its own folder.
 #[test]
-fn a_separate_antigravity_account_needs_attention_on_agy_1_5_22() {
-    use tamma_providers::drivers::antigravity_layout::SHARED_SIGN_IN_MESSAGE;
+fn a_separate_antigravity_account_cannot_run_on_agy_1_5_22() {
+    use tamma_providers::drivers::antigravity_layout::{
+        SHARED_SIGN_IN_CODE, SHARED_SIGN_IN_MESSAGE,
+    };
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let binary = home.join("agy");
-    // `models` succeeds for the computer's own sign-in, or when the account's folder has one.
-    let write = |version: &str, padding: &str| {
+    let runs = home.join("runs.log");
+    // Every run is logged with the folder it was given. `models` succeeds for the computer's own
+    // sign-in, or when the account's folder has one.
+    let write = |version: Option<&str>, padding: &str| {
+        let version = version.map_or_else(|| "exit 3".to_owned(), |v| format!("echo {v}; exit 0"));
         fs::write(
             &binary,
             format!(
                 r#"#!/bin/sh
 # {padding}
-if [ "$1" = --version ]; then echo {version}; exit 0; fi
+echo "${{GEMINI_HOME:--}} $*" >> '{runs}'
+if [ "$1" = --version ]; then {version}; fi
 if [ "$1" = models ]; then
     if [ -z "$GEMINI_HOME" ] || [ -f "$GEMINI_HOME/signed-in" ]; then
         printf 'gemini-test\tTest\n'; exit 0
@@ -294,13 +301,13 @@ if [ "$1" = models ]; then
     echo 'Please sign in.' >&2; exit 1
 fi
 exit 1
-"#
+"#,
+                runs = runs.display()
             ),
         )
         .unwrap();
         fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
     };
-    write("1.5.22", "");
     let mut config = HubConfig::new(home.join(".tamma/providers"));
     config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
     let hub = Arc::new(
@@ -311,6 +318,7 @@ exit 1
         )
         .unwrap(),
     );
+    write(Some("1.5.22"), "");
     for (id, mode) in [
         ("agy-normal", json!("system")),
         ("agy-separate", json!("isolated")),
@@ -329,24 +337,57 @@ exit 1
         hub.detect(serde_json::from_value(json!({"instance_id": id})).unwrap())
             .unwrap()
     };
+    // What the separate accounts ran (the normal one runs with no folder: `-`).
+    let separate_runs = || -> Vec<String> {
+        fs::read_to_string(&runs)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| !l.starts_with("- "))
+            .map(|l| l.split_once(' ').map_or("", |(_, args)| args).to_owned())
+            .collect()
+    };
 
     let normal = detect("agy-normal");
     assert_eq!(normal["auth_state"], "authenticated");
     assert!(hub.login_terminal_launch("agy-normal").is_ok());
-    for id in ["agy-separate", "agy-folder"] {
-        let status = detect(id);
-        assert_eq!(status["auth_state"], "required", "{id}");
-        assert_eq!(status["auth_detail"], SHARED_SIGN_IN_MESSAGE);
-        assert!(status.get("login_command").is_none());
-        let err = hub.login_terminal_launch(id).unwrap_err();
-        assert!(err.to_string().contains(SHARED_SIGN_IN_MESSAGE), "{err}");
+    for version in [Some("1.5.22"), None] {
+        write(version, if version.is_some() { "" } else { "unreadable" });
+        let _ = fs::remove_file(&runs);
+        for id in ["agy-separate", "agy-folder"] {
+            let status = detect(id);
+            assert_eq!(status["auth_state"], "cannot_run", "{id} {version:?}");
+            assert_eq!(status["auth_reason"], SHARED_SIGN_IN_CODE);
+            assert_eq!(status["auth_detail"], SHARED_SIGN_IN_MESSAGE);
+            assert!(status.get("login_command").is_none());
+            let err = hub.login_terminal_launch(id).unwrap_err();
+            assert!(err.to_string().contains(SHARED_SIGN_IN_MESSAGE), "{err}");
+            let setup = hub.setup_check(id).unwrap();
+            assert_eq!(setup["auth"]["state"], "cannot_run");
+            let steps = setup["steps"].as_array().unwrap();
+            assert!(steps.iter().all(|s| s["id"] != "sign_in"), "{steps:?}");
+            assert!(steps.iter().any(|s| s["id"] == "cannot_run"));
+            // Set aside for routing and the limits, with the reason.
+            let usage = &hub.quota_snapshot(Some(id)).unwrap()["accounts"][0];
+            assert_eq!(usage["status"], "cannot_run");
+            assert_eq!(usage["unavailable"]["reason"], "cannot_run");
+            assert_eq!(usage["unavailable"]["code"], SHARED_SIGN_IN_CODE);
+        }
+        let ran = separate_runs();
+        assert!(!ran.is_empty());
+        assert!(ran.iter().all(|args| args == "--version"), "{ran:?}");
     }
+    assert_eq!(
+        hub.quota_snapshot(Some("agy-normal")).unwrap()["accounts"][0]["status"],
+        "standby"
+    );
 
     // agy 1.5.21: the separate account has its own (empty) sign-in, and may sign in.
-    write("1.5.21", "an older agy");
+    write(Some("1.5.21"), "an older agy");
     let status = detect("agy-separate");
     assert_eq!(status["auth_state"], "required");
-    assert_ne!(status["auth_detail"], SHARED_SIGN_IN_MESSAGE);
+    assert!(status.get("auth_reason").is_none());
+    let usage = &hub.quota_snapshot(Some("agy-separate")).unwrap()["accounts"][0];
+    assert_ne!(usage["status"], "cannot_run");
     let launch = hub.login_terminal_launch("agy-separate").unwrap();
     assert!(launch.env.iter().any(|(k, _)| k == "GEMINI_HOME"));
     assert_eq!(&launch.argv[1..], ["acp", "--login"]);

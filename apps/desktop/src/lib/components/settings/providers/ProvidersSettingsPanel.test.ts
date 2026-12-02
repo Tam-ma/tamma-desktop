@@ -250,6 +250,30 @@ describe("ProvidersSettingsPanel", () => {
     }
   });
 
+  it("never offers sign-in for an account that can't run, even in the add wizard", async () => {
+    vi.useFakeTimers();
+    try {
+      const instance = normalizeProviderInstance({instance_id:"agy-work", driver:"antigravity", display_name:"Antigravity", account_home:"isolated"})!;
+      const detection = normalizeDetection({
+        driver:instance.driver, installed:true, binary_name:"agy", auth_state:"cannot_run",
+        auth_reason:"agy_shared_sign_in", login_command:["agy","acp","--login"],
+      })!;
+      const refresh = vi.fn();
+      render(ProviderAuthenticationSection, {instance, detection, autoOpenTerminal:true, onRefreshDetection:refresh});
+      expect(screen.getByTestId("provider-cannot-run")).toHaveTextContent("Needs attention");
+      expect(screen.getByTestId("provider-auth-section")).toHaveTextContent("Switch this account to the normal sign-in");
+      expect(screen.queryByTestId("provider-signin-btn")).toBeNull();
+      expect(screen.queryByText(/acp --login/)).toBeNull();
+      expect(screen.queryByText(/Not signed in/)).toBeNull();
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(vi.mocked(daemon.request)).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({op: expect.objectContaining({op: "provider_login_terminal"})}));
+      expect(screen.getByTestId("provider-recheck-btn")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets the operator close failed ACP authentication", async () => {
     const close = vi.fn();
     vi.mocked(daemon.request).mockResolvedValueOnce({acp_authenticate:true}).mockRejectedValueOnce(new Error("Handshake failed"));

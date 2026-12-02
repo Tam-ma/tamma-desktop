@@ -53,6 +53,8 @@ export interface LimitAccount {
   checkEnabled?: boolean;
   probeSupported?: boolean;
   reason?: string;
+  /** Stable reason code when `reason` is `cannot_run` (e.g. `agy_shared_sign_in`). */
+  code?: string;
   failure?: string;
   /** Next plan renewal, where the tool exposes it. */
   renewal?: PlanRenewal | null;
@@ -214,6 +216,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         probeSupported: o["probe_supported"] !== false,
         checkEnabled: o["check_enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
+        code: s(obj(o["unavailable"])["code"]),
         failure: s(obj(o["unavailable"])["message"]),
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),

@@ -53,6 +53,9 @@ pub enum AuthState {
     NotNeeded,
     /// The harness has no quiet status check, or it could not be read.
     Unknown,
+    /// This account's setup cannot run with the installed tool, so nothing was checked and it
+    /// must not be signed in here; [`AuthStatus::code`] says why.
+    CannotRun,
 }
 
 /// Result of a quiet sign-in status check. Never carries tokens, and never serializes the
@@ -68,6 +71,9 @@ pub struct AuthStatus {
     /// whether two account folders are signed in to the same account.
     #[serde(skip)]
     pub identity: Option<IdentityKey>,
+    /// A stable reason code the app translates, for [`AuthState::CannotRun`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 impl AuthStatus {
@@ -77,7 +83,15 @@ impl AuthStatus {
             method: None,
             detail: tamma_core::redact::sanitize(detail.as_ref(), 512),
             identity: None,
+            code: None,
         }
+    }
+
+    /// The status of an account that cannot run: `e`'s message and reason code.
+    pub fn cannot_run(e: &crate::driver::ProviderError) -> Self {
+        let mut status = AuthStatus::new(AuthState::CannotRun, &e.message);
+        status.code = e.code.map(|c| c.as_str().to_owned());
+        status
     }
 }
 
@@ -372,7 +386,7 @@ pub fn default_auth_status<D: ProviderDriver + ?Sized>(
 ) -> AuthStatus {
     let kind = &ctx.instance.driver;
     if let Some(e) = crate::drivers::antigravity_layout::shared_sign_in_refusal(ctx) {
-        return AuthStatus::new(AuthState::Required, e.message);
+        return AuthStatus::cannot_run(&e);
     }
     match kind.family() {
         DriverFamily::ApiKey => {
@@ -606,6 +620,30 @@ pub fn setup_report(ctx: &DriverContext, health: &HealthReport, auth: AuthStatus
                 ),
                 installed,
             ));
+            // An account that cannot run here must not be signed in here either (signing a
+            // separate Antigravity account in on agy 1.5.22+ replaces the computer's sign-in).
+            if auth.state == AuthState::CannotRun {
+                steps.push(step(
+                    "cannot_run",
+                    "Needs attention",
+                    auth.detail.clone(),
+                    false,
+                ));
+                return SetupReport {
+                    instance_id: inst.instance_id.to_string(),
+                    driver: kind.wire(),
+                    provider: kind.display_provider(),
+                    family,
+                    binary,
+                    endpoint,
+                    profile,
+                    auth,
+                    login: method,
+                    models,
+                    ready: false,
+                    steps,
+                };
+            }
             let mut sign_in = step(
                 "sign_in",
                 "Sign in with the official login",

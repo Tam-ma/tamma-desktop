@@ -1359,11 +1359,12 @@ export class DaemonStore {
   }
 }
 
-/** False for an account that is signed out, being removed, out of quota or cooling down. */
+/** False for an account that is signed out, being removed, out of quota, cooling down, or
+ * can't run with its tool as installed. */
 function canRunNow(account: Record<string, unknown>): boolean {
   const state = s(account["state"]);
   const status = s(account["status"]);
-  return state !== "auth_required" && state !== "sign_out_pending" && state !== "removed" && status !== "exhausted" && status !== "cooldown";
+  return state !== "auth_required" && state !== "sign_out_pending" && state !== "removed" && status !== "exhausted" && status !== "cooldown" && status !== "cannot_run";
 }
 
 /** The turn's options as the daemon takes them; undefined (not `{}`) when none is set. */

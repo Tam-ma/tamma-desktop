@@ -1,6 +1,7 @@
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import { usage } from "../../stores/usage.svelte";
+  import { cannotRunReason } from "../settings/providers/providerStatus";
   import LimitBar from "./LimitBar.svelte";
   import TryAgainButton from "./TryAgainButton.svelte";
 
@@ -29,7 +30,8 @@
       : renewal.estimated ? i18n.t("limits.renewsEstimated", {date: renewalDate}) : i18n.t("limits.renews", {date: renewalDate})}</p>
   {/if}
   {#if lapsed}<p class="text-faint" role="status" data-testid="limits-stale-lapsed">{i18n.t("limits.staleLapsed")}</p>{/if}
-  {#if error}<p class="text-warn" role="status">{error}</p>
+  {#if account?.reason === "cannot_run"}<p class="text-warn" role="status" data-testid="limits-cannot-run">{cannotRunReason(account.code)}</p>
+  {:else if error}<p class="text-warn" role="status">{error}</p>
   {:else if account?.reason === "auth_required"}<p>{i18n.t("limits.auth")}</p>
   {:else if account?.reason === "unsupported"}
     <p>{i18n.t("limits.unsupported")}</p>

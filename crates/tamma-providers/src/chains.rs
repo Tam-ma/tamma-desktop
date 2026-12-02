@@ -494,6 +494,10 @@ pub enum Exclusion {
     },
     /// The turn carries a tool allowlist / turn budget this account's driver cannot enforce.
     RestrictionsUnenforced,
+    /// The account cannot run with its tool as installed; `code` says why.
+    CannotRun {
+        code: String,
+    },
 }
 
 impl Exclusion {
@@ -594,6 +598,12 @@ pub fn evaluate(
                     }
                     if !inst.driver.is_known() {
                         ex.push(Exclusion::UnknownDriver);
+                    }
+                    if let Some(code) = oracle
+                        .usage(&e.instance_id)
+                        .and_then(|u| u.cannot_run.clone())
+                    {
+                        ex.push(Exclusion::CannotRun { code });
                     }
                     if !oracle.enforces_restrictions(inst) {
                         ex.push(Exclusion::RestrictionsUnenforced);
@@ -834,6 +844,38 @@ mod tests {
             entries,
             policy: SwitchPolicy::default(),
         }
+    }
+
+    #[test]
+    fn an_account_that_cannot_run_is_left_out_with_its_reason() {
+        let r = reg();
+        let mut cfg = ChainConfig::default();
+        let c = chain(
+            "c",
+            ChainScope::default(),
+            vec![entry("claude-work", "opus"), entry("codex-work", "gpt")],
+        );
+        cfg.upsert(c.clone(), None, None, &r).unwrap();
+        let mut blocked = UsageState::new(0);
+        blocked.cannot_run = Some("agy_shared_sign_in".into());
+        let o = O {
+            reg: &r,
+            usage: BTreeMap::from([("claude-work".to_owned(), blocked)]),
+            budget_denied: Vec::new(),
+        };
+        let d = evaluate(&cfg, &c, &RoutingRequest::default(), &o, None);
+        assert!(!d[0].eligible);
+        assert_eq!(
+            d[0].exclusions,
+            vec![Exclusion::CannotRun {
+                code: "agy_shared_sign_in".into()
+            }]
+        );
+        assert_eq!(
+            serde_json::to_value(&d[0].exclusions[0]).unwrap(),
+            serde_json::json!({"reason": "cannot_run", "code": "agy_shared_sign_in"})
+        );
+        assert!(d[1].eligible, "the next account takes the work");
     }
 
     #[test]

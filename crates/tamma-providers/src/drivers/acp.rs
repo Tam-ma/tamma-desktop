@@ -600,7 +600,7 @@ impl AcpDriver {
         // An account with its own sign-in never runs on an `agy` that would use this computer's
         // sign-in instead: turns, sign-in, checks and model lists all start here.
         if self.kind == DriverKind::Antigravity
-            && ctx.instance.account_home != crate::registry::AccountHome::System
+            && antigravity_layout::wants_own_sign_in(&ctx.instance.account_home)
             && antigravity_layout::layout(&program, ctx.env.vars()) == AgyLayout::SharedSignIn
         {
             return Err(antigravity_layout::shared_sign_in_error());
@@ -609,14 +609,13 @@ impl AcpDriver {
             DriverKind::Antigravity => antigravity_launch_env(ctx)?,
             _ => ctx.env.vars().clone(),
         };
+        let tamma_args = (self.kind == DriverKind::Antigravity)
+            .then(|| antigravity_layout::launch_args(ctx, &program))
+            .flatten();
         Ok(RpcLaunch {
-            args: if self.kind == DriverKind::Cursor
-                || (self.kind == DriverKind::Antigravity
-                    && Path::new(&program)
-                        .file_stem()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
-                    && ctx.instance.config.get("args").is_none())
-            {
+            args: if let Some(args) = tamma_args {
+                args
+            } else if self.kind == DriverKind::Cursor {
                 vec!["acp".into()]
             } else {
                 Self::args(ctx)?
