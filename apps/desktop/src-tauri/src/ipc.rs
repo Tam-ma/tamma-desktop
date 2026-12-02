@@ -112,6 +112,7 @@ pub struct BridgeState {
     dropped_folders: Mutex<HashMap<String, (Instant, PathBuf)>>,
     lifecycle: Mutex<Option<LifecycleState>>,
     close_behavior: Mutex<CloseBehavior>,
+    tray_available: std::sync::atomic::AtomicBool,
     experimental: Vec<String>,
 }
 
@@ -178,6 +179,30 @@ impl BridgeState {
         self.close_behavior.lock().map(|g| *g).unwrap_or_default()
     }
 
+    pub fn set_tray_available(&self, available: bool) {
+        self.tray_available
+            .store(available, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Whether closing the window hides Tamma instead of quitting.
+    pub fn background_on_close(&self) -> bool {
+        background_on_close(
+            cfg!(target_os = "macos"),
+            self.tray_available
+                .load(std::sync::atomic::Ordering::Acquire),
+            self.close_behavior(),
+        )
+    }
+
+    /// The setting as it applies on this computer: `Platform` resolved.
+    pub fn effective_close_behavior(&self) -> CloseBehavior {
+        if self.background_on_close() {
+            CloseBehavior::Background
+        } else {
+            CloseBehavior::Quit
+        }
+    }
+
     /// Apply a lifecycle event; on success, broadcast the new state.
     pub fn apply<R: Runtime>(&self, app: &AppHandle<R>, event: LifecycleEvent) -> Option<()> {
         let mut guard = self.lifecycle.lock().ok()?;
@@ -187,6 +212,16 @@ impl BridgeState {
         drop(guard);
         emit(app, &ShellEvent::Lifecycle { state: next });
         Some(())
+    }
+}
+
+/// The default keeps Tamma running whenever there is a way back to it: the
+/// Dock on macOS, the tray icon elsewhere. Without a tray it quits.
+pub fn background_on_close(mac: bool, tray: bool, setting: CloseBehavior) -> bool {
+    match setting {
+        CloseBehavior::Background => true,
+        CloseBehavior::Quit => false,
+        CloseBehavior::Platform => mac || tray,
     }
 }
 
@@ -269,7 +304,7 @@ pub fn shell_info(state: State<'_, BridgeState>) -> ShellInfo {
         app_version: env!("CARGO_PKG_VERSION"),
         platform: std::env::consts::OS,
         event_channel: EVENT_CHANNEL,
-        close_behavior: state.close_behavior(),
+        close_behavior: state.effective_close_behavior(),
         lifecycle: state.lifecycle(),
         experimental: state.experimental().to_vec(),
     }
@@ -514,6 +549,20 @@ pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn default_close_goes_to_background_wherever_there_is_a_way_back() {
+        for mac in [false, true] {
+            assert!(background_on_close(mac, true, CloseBehavior::default()));
+            for tray in [false, true] {
+                assert!(background_on_close(mac, tray, CloseBehavior::Background));
+                assert!(!background_on_close(mac, tray, CloseBehavior::Quit));
+            }
+        }
+        // Windows or Linux with no tray: hiding would leave no way back.
+        assert!(!background_on_close(false, false, CloseBehavior::default()));
+        assert!(background_on_close(true, false, CloseBehavior::default()));
+    }
 
     #[test]
     fn parses_experimental_flags_from_cli_and_env() {
