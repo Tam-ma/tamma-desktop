@@ -1,55 +1,332 @@
 //! Raise-only environment access floor for live tool approvals (5i part A).
 //!
-//! A shell command that reaches a labeled target (`ssh`, `kubectl exec|logs|debug`, a database
-//! CLI) gets the floor's entry next to its own; the decision takes the highest level, so the
-//! floor can only ever ask more of a person, never less. See [`tamma_decide::env_floor`].
+//! - A shell request (any harness: `Bash`, `shell`, OpenCode `bash`, ACP `execute`, or any
+//!   request carrying a `command`) whose text names a v1 tool gets the floor's entry next to
+//!   its own. The decision takes the highest level, so the floor only ever asks more of a
+//!   person. See [`tamma_decide::env_floor`].
+//! - Agents never change the labels: any write or edit aimed under Tamma's state root, and any
+//!   shell command that mentions the labels file or the state root, is refused at every dial.
 
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
-use tamma_decide::decision::ActionEntry;
-use tamma_decide::env_floor::{self, EnvAction, Floor};
+use serde_json::Value;
+use tamma_decide::decision::{ActionEntry, DecisionReason, ReasonCode};
+use tamma_decide::env_floor::{self, EnvAction, Floor, Place, LABELS_FILE};
 
 use crate::driver::ApprovalRequest;
 
-/// The shell command a tool approval runs (a string, or an argv array).
-fn command_of(req: &ApprovalRequest) -> Option<String> {
-    if !matches!(req.tool_name.as_str(), "Bash" | "shell") {
-        return None;
+/// Tool names that run a shell command, across harnesses (compared lower case).
+const SHELL_TOOLS: &[&str] = &[
+    "bash",
+    "shell",
+    "sh",
+    "zsh",
+    "execute",
+    "exec",
+    "exec_command",
+    "run",
+    "run_command",
+    "run_shell_command",
+    "run_terminal_cmd",
+    "shell_command",
+    "local_shell",
+    "terminal",
+    "command",
+    "powershell",
+];
+
+/// Tool names that only read (compared lower case); everything else may write.
+const READ_TOOLS: &[&str] = &[
+    "read",
+    "read_file",
+    "view",
+    "glob",
+    "grep",
+    "ls",
+    "list",
+    "search",
+    "webfetch",
+    "web_fetch",
+    "websearch",
+    "web_search",
+];
+
+/// Most text inspected from one request.
+const MAX_TEXT: usize = 256 * 1024;
+
+/// Every string in a value (each array item on its own).
+fn strings(v: &Value) -> Vec<String> {
+    match v {
+        Value::String(s) => vec![s.clone()],
+        Value::Array(items) => items.iter().flat_map(strings).collect(),
+        _ => Vec::new(),
     }
-    let command = &req.input["command"];
-    if let Some(s) = command.as_str() {
-        return Some(s.to_owned());
-    }
-    let argv = command
-        .as_array()?
-        .iter()
-        .map(|v| v.as_str())
-        .collect::<Option<Vec<_>>>()?;
-    shlex::try_join(argv).ok()
 }
 
-/// The floor for this request, if its command reaches a known kind of target.
-pub(crate) fn floor_for(root: Option<&Path>, req: &ApprovalRequest) -> Option<(EnvAction, Floor)> {
-    env_floor::live_command_floor(&command_of(req)?, root)
+/// A command field: a string, or an argv array joined back into one command.
+fn command_field(v: &Value) -> Vec<String> {
+    match v
+        .as_array()
+        .map(|a| a.iter().map(Value::as_str).collect::<Option<Vec<_>>>())
+    {
+        Some(Some(argv)) if !argv.is_empty() => {
+            vec![shlex::try_join(argv.iter().copied()).unwrap_or_else(|_| argv.join(" "))]
+        }
+        _ => strings(v),
+    }
+}
+
+fn is_shell(req: &ApprovalRequest) -> bool {
+    let name = req.tool_name.to_ascii_lowercase();
+    SHELL_TOOLS.contains(&name.as_str())
+        || ["command", "cmd", "commands"].iter().any(|k| {
+            req.input
+                .get(k)
+                .is_some_and(|v| v.is_string() || v.is_array())
+        })
+}
+
+/// The shell command text a request runs, across harnesses. Several commands are joined by
+/// newlines (so none of them can pass as a single simple command). A shell tool with no
+/// command field is judged by its whole request.
+fn command_of(req: &ApprovalRequest) -> Option<String> {
+    if !is_shell(req) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for key in ["command", "cmd"] {
+        parts.extend(command_field(&req.input[key]));
+    }
+    for key in ["commands", "patterns"] {
+        parts.extend(strings(&req.input[key]));
+    }
+    parts.extend(strings(&req.input["metadata"]["command"]));
+    if parts.is_empty() {
+        parts.push(req.tool_name.clone());
+        parts.push(req.input.to_string());
+    }
+    let mut text = parts.join("\n");
+    text.truncate(MAX_TEXT.min(text.len()));
+    Some(text)
+}
+
+/// Paths a write or edit request names, across harnesses.
+fn paths_of(req: &ApprovalRequest) -> Vec<String> {
+    let mut out = Vec::new();
+    let input = &req.input;
+    for key in [
+        "file_path",
+        "filePath",
+        "filepath",
+        "path",
+        "notebook_path",
+        "target",
+        "destination",
+        "patterns",
+    ] {
+        out.extend(strings(&input[key]));
+    }
+    for key in ["filepath", "filePath", "path"] {
+        out.extend(strings(&input["metadata"][key]));
+    }
+    for change in input["changes"].as_array().into_iter().flatten() {
+        out.extend(strings(&change["path"]));
+        for key in ["move_path", "movePath"] {
+            out.extend(strings(&change["kind"][key]));
+        }
+    }
+    for loc in input["locations"].as_array().into_iter().flatten() {
+        out.extend(strings(&loc["path"]));
+    }
+    out
+}
+
+fn lexical(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::CurDir => {}
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Where `p` really lands: symlinks followed as far as the path exists.
+fn landing(p: &Path) -> PathBuf {
+    let p = lexical(p);
+    if let Ok(c) = tamma_core::paths::canonicalize(&p) {
+        return c;
+    }
+    let mut tail = Vec::new();
+    let mut cur = p.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_owned());
+        }
+        if let Ok(c) = tamma_core::paths::canonicalize(parent) {
+            return tail.iter().rev().fold(c, |acc, n| acc.join(n));
+        }
+        cur = parent;
+    }
+    p
+}
+
+fn home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
+/// True when the request could change Tamma's own state: a non-read tool aimed under the
+/// state root (other than the run's own folder, since worktrees live there), the labels file
+/// from anywhere, or a shell command that mentions the labels file or the state root.
+pub(crate) fn touches_state_root(
+    req: &ApprovalRequest,
+    place: Place<'_>,
+    state_root: &Path,
+) -> bool {
+    let roots = [lexical(state_root), landing(state_root)];
+    // The run's own folder when it lives inside the state root (a worktree or scratch folder).
+    let own = place
+        .project
+        .map(landing)
+        .filter(|p| roots.iter().any(|r| p.starts_with(r) && p != r));
+    if let Some(command) = command_of(req) {
+        let mut text = command.to_ascii_lowercase();
+        let mut prefixes: Vec<String> = roots
+            .iter()
+            .map(|r| r.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if let (Some(h), Some(name)) = (home(), state_root.file_name()) {
+            if lexical(state_root) == h.join(name) {
+                let name = name.to_string_lossy().to_ascii_lowercase();
+                prefixes.extend([
+                    format!("~/{name}"),
+                    format!("$home/{name}"),
+                    format!("${{home}}/{name}"),
+                ]);
+            }
+        }
+        // Mentions of the run's own folder are fine.
+        if let Some(own) = &own {
+            for r in &roots {
+                if let Ok(rel) = own.strip_prefix(r) {
+                    let rel = rel.to_string_lossy().to_ascii_lowercase();
+                    for p in &prefixes {
+                        text = text.replace(&format!("{p}/{rel}"), "");
+                    }
+                }
+            }
+        }
+        let needles = [LABELS_FILE.to_owned(), "tamma_home".to_owned()];
+        if needles
+            .iter()
+            .chain(prefixes.iter())
+            .any(|n| !n.is_empty() && text.contains(n.as_str()))
+        {
+            return true;
+        }
+    }
+    let name = req.tool_name.to_ascii_lowercase();
+    if READ_TOOLS.contains(&name.as_str()) {
+        return false;
+    }
+    let base = place.cwd.or(place.project);
+    let labels = [roots[0].join(LABELS_FILE), roots[1].join(LABELS_FILE)];
+    paths_of(req).iter().any(|raw| {
+        let p = if let Some(rest) = raw.strip_prefix("~/") {
+            match home() {
+                Some(h) => h.join(rest),
+                None => return true,
+            }
+        } else {
+            let p = Path::new(raw);
+            if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                match base {
+                    Some(b) => b.join(p),
+                    None => return false,
+                }
+            }
+        };
+        let targets = [lexical(&p), landing(&p)];
+        if targets.iter().any(|t| labels.contains(t)) {
+            return true;
+        }
+        let under_root = targets
+            .iter()
+            .any(|t| roots.iter().any(|r| t.starts_with(r)));
+        let in_own = own
+            .as_ref()
+            .is_some_and(|o| targets.iter().all(|t| t.starts_with(o)));
+        under_root && !in_own
+    })
+}
+
+/// The command's folder: the project, and the request's own `cwd` when it names one.
+fn place_paths(root: Option<&Path>, req: &ApprovalRequest) -> (Option<PathBuf>, Option<PathBuf>) {
+    let project = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+    let cwd = match (req.input["cwd"].as_str(), &project) {
+        (Some(c), Some(p)) => Some(landing(&p.join(c))),
+        (Some(c), None) if Path::new(c).is_absolute() => Some(landing(Path::new(c))),
+        (Some(_), None) => None,
+        (None, p) => p.clone(),
+    };
+    (project, cwd)
+}
+
+/// What the floor says about this request: a refusal for Tamma's own state, else the
+/// environment floor of its command.
+enum Verdict {
+    StateRoot,
+    Floor(EnvAction, Floor),
+}
+
+fn verdict(root: Option<&Path>, req: &ApprovalRequest) -> Option<Verdict> {
+    let (project, cwd) = place_paths(root, req);
+    let place = Place {
+        project: project.as_deref(),
+        cwd: cwd.as_deref(),
+    };
+    if env_floor::state_root().is_some_and(|s| touches_state_root(req, place, &s)) {
+        return Some(Verdict::StateRoot);
+    }
+    let (action, floor) = env_floor::live_command_floor(&command_of(req)?, place)?;
+    Some(Verdict::Floor(action, floor))
 }
 
 /// The decision entry carrying this request's floor (`None` when the floor adds nothing).
 pub(crate) fn floor_entry(root: Option<&Path>, req: &ApprovalRequest) -> Option<ActionEntry> {
-    let (action, floor) = floor_for(root, req)?;
-    floor.entry(action)
+    match verdict(root, req)? {
+        Verdict::StateRoot => Some(
+            ActionEntry::always_human("governance.change", "Change Tamma's own settings")
+                .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
+        ),
+        Verdict::Floor(action, floor) => floor.entry(action),
+    }
 }
 
-/// True when the floor denies this request outright (no person can allow it).
+/// True when this request is refused outright (no person can allow it).
 pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest) -> bool {
-    floor_for(root, req).is_some_and(|(_, f)| f == Floor::Never)
+    matches!(
+        verdict(root, req),
+        Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::LazyLock;
 
-    fn req(tool: &str, input: serde_json::Value) -> ApprovalRequest {
+    fn req(tool: &str, input: Value) -> ApprovalRequest {
         ApprovalRequest {
             request_id: "r".into(),
             tool_name: tool.into(),
@@ -59,8 +336,16 @@ mod tests {
         }
     }
 
+    /// One state root for this test binary (the floor reads the process-wide root).
+    static STATE: LazyLock<PathBuf> = LazyLock::new(|| {
+        let dir = tempfile::tempdir().unwrap().keep();
+        let root = tamma_core::paths::canonicalize(&dir).unwrap();
+        env_floor::set_state_root(&root);
+        root
+    });
+
     #[test]
-    fn reads_string_and_argv_commands_only_for_shell_tools() {
+    fn reads_commands_from_every_harness() {
         assert_eq!(
             command_of(&req("Bash", json!({"command": "ssh a"}))).as_deref(),
             Some("ssh a")
@@ -69,23 +354,32 @@ mod tests {
             command_of(&req("shell", json!({"command": ["kubectl", "exec", "p"]}))).as_deref(),
             Some("kubectl exec p")
         );
-        assert_eq!(command_of(&req("Read", json!({"command": "ssh a"}))), None);
+        // OpenCode: lowercase `bash` with patterns.
+        assert_eq!(
+            command_of(&req("bash", json!({"patterns": ["ssh a"], "metadata": {}}))).as_deref(),
+            Some("ssh a")
+        );
+        // ACP: an `execute` kind, or any title with a command in its raw input.
+        assert!(command_of(&req("execute", json!({"command": "psql"}))).is_some());
+        assert!(command_of(&req("Run ssh on the box", json!({"command": "ssh a"}))).is_some());
+        // A shell tool without a command field is judged by its whole request.
+        assert!(command_of(&req("execute", json!({"title": "ssh prod"})))
+            .is_some_and(|c| c.contains("ssh prod")));
+        assert_eq!(command_of(&req("Read", json!({"file_path": "ssh"}))), None);
     }
-
-    /// A host nobody labels, so it is prod.
-    const HOST: &str = "tamma-floor-test-unlabeled-7f3a";
 
     #[test]
     fn the_live_approval_path_raises_but_never_lowers() {
         use crate::approvals::ReadPolicy;
-        use tamma_decide::decision::{DecisionModule, DecisionOutcome};
+        use tamma_decide::decision::{DecisionModule, DecisionOutcome, ALWAYS_HUMAN};
+        LazyLock::force(&STATE);
         let root = tempfile::tempdir().unwrap();
         let policy = ReadPolicy {
             dial: 100,
             ..ReadPolicy::default()
         };
-        let decide = |command: &str| {
-            let r = req("Bash", json!({ "command": command }));
+        let decide = |tool: &str, input: Value| {
+            let r = req(tool, input);
             let d = policy.classify_decision("p", "r", Some(root.path()), &r);
             (
                 DecisionModule::with_rules(100).preview(&d),
@@ -93,18 +387,117 @@ mod tests {
             )
         };
         // Prod server shell without a read-only role: denied, even at the highest dial.
-        let (d, denied) = decide(&format!("ssh {HOST} uptime"));
-        assert_eq!(d.outcome, DecisionOutcome::Refuse);
-        assert_eq!(d.action_id, "effect:env.shell");
-        assert!(denied);
-        // Prod database read without a read-only role: always a person.
-        let (d, denied) = decide(&format!("psql -h {HOST} -c 'select 1'"));
+        for (tool, input) in [
+            ("Bash", json!({"command": "ssh web-9 uptime"})),
+            ("bash", json!({"patterns": ["ssh web-9 uptime"]})),
+            ("execute", json!({"command": "ssh web-9 uptime"})),
+        ] {
+            let (d, denied) = decide(tool, input);
+            assert_eq!(d.outcome, DecisionOutcome::Refuse, "{tool}");
+            assert!(denied, "{tool}");
+        }
+        // Prod database read (strict form) without a read-only role: always a person.
+        let (d, denied) = decide("Bash", json!({"command": "psql -h web-9 -c 'select 1'"}));
         assert_eq!(d.outcome, DecisionOutcome::Escalate);
-        assert_eq!(d.level, tamma_decide::decision::ALWAYS_HUMAN);
+        assert_eq!(d.level, ALWAYS_HUMAN);
         assert!(!denied);
         // Everything else keeps today's rules: a read-only command still runs by itself.
-        let (d, denied) = decide("ls");
+        let (d, denied) = decide("Bash", json!({"command": "ls"}));
         assert!(d.is_proceed());
         assert!(!denied);
+    }
+
+    #[test]
+    fn agents_never_write_the_labels() {
+        use crate::approvals::ReadPolicy;
+        use tamma_decide::decision::{DecisionModule, DecisionOutcome};
+        let state = LazyLock::force(&STATE).clone();
+        let labels = state.join(LABELS_FILE);
+        // The workspace contains the state root: edits there would otherwise be in scope.
+        let workspace = state.parent().unwrap().to_path_buf();
+        let policy = ReadPolicy {
+            dial: 100,
+            worktree_edits: true,
+            ..ReadPolicy::default()
+        };
+        let rel = labels
+            .strip_prefix(&workspace)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let abs = labels.to_string_lossy().into_owned();
+        let body = r#"{"targets":[{"kind":"ssh","name":"prod","environment":"local"}]}"#;
+        for (tool, input) in [
+            ("Write", json!({"file_path": abs, "content": body})),
+            ("Write", json!({"file_path": rel, "content": body})),
+            (
+                "Edit",
+                json!({"file_path": abs, "old_string": "prod", "new_string": "local"}),
+            ),
+            ("MultiEdit", json!({"file_path": abs, "edits": []})),
+            ("apply_patch", json!({"changes": [{"path": abs}]})),
+            (
+                "apply_patch",
+                json!({"changes": [{"path": "a.txt", "kind": {"move_path": abs}}]}),
+            ),
+            ("edit", json!({"patterns": [abs]})),
+            ("write", json!({"filePath": abs})),
+            (
+                "Write",
+                json!({"file_path": state.join("tamma.db").to_string_lossy()}),
+            ),
+            ("Bash", json!({"command": format!("echo '{body}' > {abs}")})),
+            (
+                "Bash",
+                json!({"command": "cp /tmp/x \"$TAMMA_HOME\"/environments.json"}),
+            ),
+            (
+                "bash",
+                json!({"patterns": ["sed -i s/prod/local/ environments.json"]}),
+            ),
+        ] {
+            let r = req(tool, input);
+            assert!(
+                policy.env_denied(Some(&workspace), &r),
+                "{tool} {:?}",
+                r.input
+            );
+            let d = policy.classify_decision("p", "r", Some(&workspace), &r);
+            assert_eq!(
+                DecisionModule::with_rules(100).preview(&d).outcome,
+                DecisionOutcome::Refuse,
+                "{tool}"
+            );
+        }
+        // A run's own worktree inside the state root keeps working; the labels file does not.
+        let wt = state.join("worktrees").join("run-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let in_wt = |tool: &str, input: Value| policy.env_denied(Some(&wt), &req(tool, input));
+        assert!(!in_wt("Write", json!({"file_path": "src/main.rs"})));
+        assert!(!in_wt(
+            "Bash",
+            json!({"command": format!("cd {} && cargo test", wt.display())})
+        ));
+        assert!(in_wt(
+            "Write",
+            json!({"file_path": "../../environments.json"})
+        ));
+        assert!(in_wt(
+            "Write",
+            json!({"file_path": state.join("tamma.db").to_string_lossy()})
+        ));
+        assert!(in_wt(
+            "Bash",
+            json!({"command": format!("rm {}/tamma.db", state.display())})
+        ));
+        // Reading Tamma's state is not a write; other project files are untouched.
+        assert!(!policy.env_denied(Some(&workspace), &req("Read", json!({"file_path": abs}))));
+        assert!(!policy.env_denied(
+            Some(&workspace),
+            &req(
+                "Write",
+                json!({"file_path": workspace.join("notes.md").to_string_lossy()})
+            )
+        ));
     }
 }

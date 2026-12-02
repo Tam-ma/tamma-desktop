@@ -32,15 +32,19 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// The labels file for this process, without creating anything.
-pub fn labels_path() -> Option<PathBuf> {
-    let root = STATE_ROOT.get().cloned().or_else(|| {
+/// Tamma's state root for this process, without creating anything.
+pub fn state_root() -> Option<PathBuf> {
+    STATE_ROOT.get().cloned().or_else(|| {
         std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV)
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| home().map(|h| h.join(".tamma")))
-    })?;
-    Some(root.join(LABELS_FILE))
+    })
+}
+
+/// The labels file for this process, without creating anything.
+pub fn labels_path() -> Option<PathBuf> {
+    Some(state_root()?.join(LABELS_FILE))
 }
 
 /// Loads labels. A missing, oversized or unreadable file means no labels (everything `prod`).
@@ -85,7 +89,7 @@ pub fn save_labels(path: &Path, labels: &EnvLabels) -> Result<EnvLabels, String>
         .parent()
         .ok_or_else(|| "the labels file has no folder".to_owned())?;
     std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let tmp = dir.join(format!(".{LABELS_FILE}.{}.tmp", std::process::id()));
+    let tmp = dir.join(format!(".{LABELS_FILE}.{}.tmp", uuid::Uuid::now_v7()));
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
@@ -114,7 +118,8 @@ fn read_small(path: &Path) -> Option<String> {
 pub(crate) fn ssh_hosts_from(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
-        let line = line.trim();
+        // `#` starts a comment, also after the host names.
+        let line = line.split('#').next().unwrap_or("").trim();
         let (key, rest) = match line.split_once(|c: char| c.is_whitespace() || c == '=') {
             Some((k, r)) => (
                 k,
@@ -167,13 +172,18 @@ pub(crate) fn kube_from(text: &str) -> (Vec<String>, Option<String>) {
     let mut contexts: Vec<String> = Vec::new();
     let mut current = None;
     let mut in_contexts = false;
+    // Column of the keys of the current `contexts` item (`- context:` / `- name:`), at any
+    // indentation.
+    let mut key_col: Option<usize> = None;
     for line in text.lines() {
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        let top = !line.starts_with([' ', '\t', '-']);
-        if top {
+        let indent = line.len() - line.trim_start().len();
+        let trimmed = line.trim_start();
+        if indent == 0 && !trimmed.starts_with('-') {
             in_contexts = line.trim_end() == "contexts:";
+            key_col = None;
             if let Some(v) = line.strip_prefix("current-context:") {
                 let v = unquote(v);
                 current = valid_name(v).then(|| v.to_owned());
@@ -183,14 +193,19 @@ pub(crate) fn kube_from(text: &str) -> (Vec<String>, Option<String>) {
         if !in_contexts {
             continue;
         }
-        let indent = line.len() - line.trim_start().len();
-        let item = line.trim_start().trim_start_matches("- ");
-        if indent <= 2 {
-            if let Some(v) = item.strip_prefix("name:") {
-                let v = unquote(v);
-                if valid_name(v) && !contexts.iter().any(|c| c == v) {
-                    contexts.push(v.to_owned());
-                }
+        let key = if let Some(after) = trimmed.strip_prefix('-') {
+            let item = after.trim_start();
+            key_col = Some(indent + 1 + (after.len() - item.len()));
+            item
+        } else if Some(indent) == key_col {
+            trimmed
+        } else {
+            continue;
+        };
+        if let Some(v) = key.strip_prefix("name:") {
+            let v = unquote(v);
+            if valid_name(v) && !contexts.iter().any(|c| c == v) {
+                contexts.push(v.to_owned());
             }
         }
     }

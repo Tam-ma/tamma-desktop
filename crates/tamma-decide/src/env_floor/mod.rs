@@ -18,10 +18,10 @@
 mod command;
 mod store;
 
-pub use command::{classify_command, EnvHit, EnvTargetRef};
+pub use command::{classify_command, mentions_tool, Ambient, EnvHit, EnvTargetRef, Place};
 pub use store::{
     discover_kube_contexts, discover_ssh_hosts, kube_current_context, labels_path, load_labels,
-    save_labels, set_state_root, LABELS_FILE, MAX_TARGETS,
+    save_labels, set_state_root, state_root, LABELS_FILE, MAX_TARGETS,
 };
 
 use serde::{Deserialize, Serialize};
@@ -402,22 +402,20 @@ impl EnvLabels {
 }
 
 /// The floor for a shell command against these labels: the highest floor among the targets
-/// it reaches, with the action that set it. `None` when the command reaches no known target.
+/// it reaches, with the action that set it. `None` when the command names no v1 tool.
 pub fn command_floor(
     command: &str,
-    cwd: Option<&std::path::Path>,
+    place: Place<'_>,
+    ambient: &Ambient,
     labels: &EnvLabels,
 ) -> Option<(EnvAction, Floor)> {
-    hits_floor(classify_command(command, cwd), labels)
+    hits_floor(command::classify_with(command, place, ambient), labels)
 }
 
-/// [`command_floor`] against the person's saved labels. The labels file is read only when the
-/// command reaches a target.
-pub fn live_command_floor(
-    command: &str,
-    cwd: Option<&std::path::Path>,
-) -> Option<(EnvAction, Floor)> {
-    let hits = classify_command(command, cwd);
+/// [`command_floor`] against the person's saved labels and this process's environment. The
+/// labels file is read only when the command names a v1 tool.
+pub fn live_command_floor(command: &str, place: Place<'_>) -> Option<(EnvAction, Floor)> {
+    let hits = classify_command(command, place);
     if hits.is_empty() {
         return None;
     }
@@ -428,7 +426,11 @@ pub fn live_command_floor(
 fn hits_floor(hits: Vec<EnvHit>, labels: &EnvLabels) -> Option<(EnvAction, Floor)> {
     hits.into_iter()
         .map(|hit| {
-            let (env, ctx) = labels.resolve(hit.target.kind, hit.target.name.as_deref());
+            let (env, ctx) = if hit.target.local {
+                (Environment::Local, FloorContext::default())
+            } else {
+                labels.resolve(hit.target.kind, hit.target.name.as_deref())
+            };
             (hit.action, floor(hit.action, env, ctx))
         })
         .max_by_key(|(_, f)| *f)

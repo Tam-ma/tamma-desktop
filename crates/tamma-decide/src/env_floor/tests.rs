@@ -1,4 +1,4 @@
-use super::command::{classify_with, read_only_sql};
+use super::command::{classify_with, simple_argv, strict_read_mongo, strict_read_sql};
 use super::store::{kube_from, ssh_hosts_from};
 use super::*;
 use crate::decision::{ActionRef, DecisionModule, DecisionOutcome, DIAL_MAX};
@@ -181,13 +181,32 @@ fn assignments_match_the_cloud_shape() {
     }
 }
 
+const PROJECT: &str = "/home/dev/app";
+
+fn ambient() -> Ambient {
+    Ambient {
+        current_context: Some("kind-dev".to_owned()),
+        kube_env: false,
+        db_env: false,
+    }
+}
+
+fn place() -> Place<'static> {
+    Place {
+        project: Some(Path::new(PROJECT)),
+        cwd: Some(Path::new(PROJECT)),
+    }
+}
+
+fn hits_in(cmd: &str, amb: &Ambient) -> Vec<(EnvAction, TargetKind, Option<String>)> {
+    classify_with(cmd, place(), amb)
+        .into_iter()
+        .map(|h| (h.action, h.target.kind, h.target.name))
+        .collect()
+}
+
 fn hits(cmd: &str) -> Vec<(EnvAction, TargetKind, Option<String>)> {
-    classify_with(cmd, Some(Path::new("/home/dev/app")), &|| {
-        Some("kind-dev".to_owned())
-    })
-    .into_iter()
-    .map(|h| (h.action, h.target.kind, h.target.name))
-    .collect()
+    hits_in(cmd, &ambient())
 }
 
 fn one(
@@ -198,77 +217,54 @@ fn one(
     vec![(action, kind, name.map(str::to_owned))]
 }
 
-#[test]
-fn ssh_is_a_server_shell_on_the_named_host() {
-    use TargetKind::Ssh;
-    assert_eq!(hits("ssh web-1"), one(A::Shell, Ssh, Some("web-1")));
-    assert_eq!(
-        hits("ssh deploy@web-1 uptime"),
-        one(A::Shell, Ssh, Some("web-1"))
-    );
-    assert_eq!(
-        hits("ssh -p 2222 -i key.pem web-1"),
-        one(A::Shell, Ssh, Some("web-1"))
-    );
-    assert_eq!(
-        hits("ssh -p2222 -tt WEB-1"),
-        one(A::Shell, Ssh, Some("web-1"))
-    );
-    assert_eq!(
-        hits("ssh ssh://me@web-1:22"),
-        one(A::Shell, Ssh, Some("web-1"))
-    );
-    assert_eq!(
-        hits("cd /tmp && sudo -u ops ssh web-1 'ls'"),
-        one(A::Shell, Ssh, Some("web-1"))
-    );
-    assert_eq!(
-        hits("bash -c 'ssh web-2 ls'"),
-        one(A::Shell, Ssh, Some("web-2"))
-    );
-    assert_eq!(hits("ssh -V"), vec![]);
-    // Unparseable command naming ssh: unknown target (so prod).
-    assert_eq!(hits("ssh 'web-1"), one(A::Shell, Ssh, None));
-    assert_eq!(hits("ls -la && git status"), vec![]);
+/// Labels that would let every bypass below reach a non-prod environment if it leaked.
+fn dev_labels() -> EnvLabels {
+    let l = |kind, name: &str| EnvLabel {
+        kind,
+        name: name.into(),
+        environment: E::Local,
+        read_only_role: false,
+        redacting: false,
+    };
+    EnvLabels {
+        targets: vec![
+            l(TargetKind::Ssh, "dev-box"),
+            l(TargetKind::Kube, "kind-dev"),
+            l(TargetKind::Db, "localhost"),
+            l(TargetKind::Db, "db.dev"),
+            l(TargetKind::Db, "cache.dev"),
+        ],
+    }
+}
+
+fn floor_of(cmd: &str) -> Option<(EnvAction, Floor)> {
+    command_floor(cmd, place(), &ambient(), &dev_labels())
 }
 
 #[test]
-fn kubectl_exec_logs_and_context() {
-    use TargetKind::Kube;
+fn exact_forms_reach_the_named_target() {
+    use TargetKind::{Db, Kube, Ssh};
+    assert_eq!(hits("ssh dev-box"), one(A::Shell, Ssh, Some("dev-box")));
+    assert_eq!(
+        hits("ssh -p 2222 -l ops deploy@Dev-Box uptime"),
+        one(A::Shell, Ssh, Some("dev-box"))
+    );
     assert_eq!(
         hits("kubectl --context prod-eu exec -it api-0 -- sh"),
         one(A::Shell, Kube, Some("prod-eu"))
     );
     assert_eq!(
-        hits("kubectl exec --context=staging api-0 -- ls"),
-        one(A::Shell, Kube, Some("staging"))
-    );
-    assert_eq!(
-        hits("kubectl -n web logs api-0 --tail 10"),
-        one(A::ObserveRead, Kube, Some("kind-dev"))
+        hits("kubectl --context=staging logs api-0 --tail 10"),
+        one(A::ObserveRead, Kube, Some("staging"))
     );
     assert_eq!(
         hits("kubectl exec api-0 -- ls"),
         one(A::Shell, Kube, Some("kind-dev"))
     );
-    // Another kube config: the context can't be told, so prod.
     assert_eq!(
-        hits("kubectl --kubeconfig other.yaml exec api-0 -- ls"),
-        one(A::Shell, Kube, None)
+        hits("kubectl debug api-0"),
+        one(A::DebugAttach, Kube, Some("kind-dev"))
     );
-    assert_eq!(
-        hits("KUBECONFIG=x kubectl logs api-0"),
-        one(A::ObserveRead, Kube, None)
-    );
-    assert_eq!(hits("kubectl get pods"), vec![]);
-    // No current context at all: prod.
-    let h = classify_with("kubectl exec api-0 -- ls", None, &|| None);
-    assert_eq!(h[0].target.name, None);
-}
-
-#[test]
-fn psql_reads_only_when_clearly_reading() {
-    use TargetKind::Db;
     assert_eq!(
         hits("psql -h db.prod.internal -c 'select count(*) from users'"),
         one(A::DbRead, Db, Some("db.prod.internal"))
@@ -278,86 +274,243 @@ fn psql_reads_only_when_clearly_reading() {
         one(A::DbRead, Db, Some("db.qa"))
     );
     assert_eq!(
-        hits("psql 'host=db.dev dbname=app' -c 'delete from users'"),
-        one(A::DbWrite, Db, Some("db.dev"))
+        hits("psql -h db.dev -f migrate.sql"),
+        one(A::DbWrite, Db, None)
     );
     assert_eq!(hits("psql -h db.dev"), one(A::DbWrite, Db, Some("db.dev")));
     assert_eq!(
-        hits("psql -f migrate.sql"),
-        one(A::DbWrite, Db, Some("localhost"))
-    );
-    assert_eq!(
-        hits("psql --host=db.dev -l"),
-        one(A::DbRead, Db, Some("db.dev"))
-    );
-    assert_eq!(
-        hits("psql -h db -c 'select 1; drop table x'"),
-        one(A::DbWrite, Db, Some("db"))
-    );
-    assert_eq!(
-        hits("mysql -hdb.qa -e 'show tables'"),
+        hits("mysql -h db.qa -e 'show tables'"),
         one(A::DbRead, Db, Some("db.qa"))
     );
     assert_eq!(
-        hits("redis-cli -h cache get k"),
-        one(A::DbRead, Db, Some("cache"))
+        hits("redis-cli -h cache.dev get k"),
+        one(A::DbRead, Db, Some("cache.dev"))
     );
     assert_eq!(
-        hits("redis-cli -h cache flushall"),
-        one(A::DbWrite, Db, Some("cache"))
+        hits("redis-cli -h cache.dev flushall"),
+        one(A::DbWrite, Db, Some("cache.dev"))
     );
     assert_eq!(
-        hits("mongosh mongodb://m.prod/app --eval 'db.users.find()'"),
+        hits("mongosh mongodb://m.prod/app --eval 'db.users.find({a: 1})'"),
         one(A::DbRead, Db, Some("m.prod"))
     );
-    assert_eq!(hits("sqlite3 app.db 'select 1'"), vec![]);
     assert_eq!(
         hits("sqlite3 /srv/data/app.db 'select 1'"),
         one(A::DbRead, Db, Some("/srv/data/app.db"))
     );
+    assert_eq!(hits("ls -la && git status"), vec![]);
+}
+
+#[test]
+fn a_project_sqlite_file_is_local() {
+    let root = tempfile::tempdir().unwrap();
+    let project = tamma_core::paths::canonicalize(root.path()).unwrap();
+    let p = Place {
+        project: Some(&project),
+        cwd: Some(&project),
+    };
+    let f = |cmd: &str| command_floor(cmd, p, &ambient(), &EnvLabels::default());
     assert_eq!(
-        hits("sqlite3 /srv/data/app.db"),
-        one(A::DbWrite, Db, Some("/srv/data/app.db"))
+        f("sqlite3 app.db 'delete from t'"),
+        Some((A::DbWrite, Auto))
     );
-    assert_eq!(hits("sqlite3 /home/dev/app/local.db"), vec![]);
+    assert_eq!(f("sqlite3 -readonly data/app.db"), Some((A::DbWrite, Auto)));
+    // Leaving the project, by `..`, an absolute path or a `cd`, is prod.
+    assert_eq!(
+        f("sqlite3 ../prod.db 'delete from t'"),
+        Some((A::DbWrite, Never))
+    );
+    assert_eq!(f("sqlite3 /srv/data/prod.db"), Some((A::DbWrite, Never)));
+    assert_eq!(
+        f("cd /srv/data && sqlite3 prod.db 'DROP TABLE users'"),
+        Some((A::DbWrite, Never))
+    );
+    // A symlink inside the project pointing out of it is followed.
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("prod.db"), b"").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(outside.path().join("prod.db"), project.join("link.db")).unwrap();
+    #[cfg(unix)]
+    assert_eq!(
+        f("sqlite3 link.db 'delete from t'"),
+        Some((A::DbWrite, Never))
+    );
 }
 
 #[test]
-fn read_only_sql_is_strict() {
-    assert!(read_only_sql("select * from t"));
-    assert!(read_only_sql("\\dt"));
-    assert!(!read_only_sql("select * into x from t"));
-    assert!(!read_only_sql("explain analyze delete from t"));
-    assert!(!read_only_sql(
-        "with d as (delete from t returning *) select 1"
-    ));
-    assert!(!read_only_sql(""));
+fn unlabeled_and_unknown_targets_are_prod() {
+    assert_eq!(
+        command_floor("ssh web-9 ls", place(), &ambient(), &dev_labels()),
+        Some((A::Shell, Never))
+    );
+    assert_eq!(floor_of("ssh dev-box ls"), Some((A::Shell, Auto)));
+    // No current context (KUBECONFIG unset but nothing readable): prod.
+    let no_ctx = Ambient {
+        current_context: None,
+        ..ambient()
+    };
+    assert_eq!(
+        hits_in("kubectl exec api-0 -- ls", &no_ctx),
+        one(A::Shell, TargetKind::Kube, None)
+    );
+    // A missing database host is prod, never `localhost`.
+    assert_eq!(
+        floor_of("psql -c 'DROP TABLE users'"),
+        Some((A::DbWrite, Never))
+    );
+    assert_eq!(floor_of("redis-cli flushall"), Some((A::DbWrite, Never)));
+}
+
+/// Every bypass from the review of #173 lands at prod: `Never` for shells and writes.
+#[test]
+fn review_bypasses_land_at_prod() {
+    let never = |cmd: &str| {
+        assert_eq!(floor_of(cmd).map(|(_, f)| f), Some(Never), "{cmd}");
+    };
+    // H2: kubectl overrides next to a dev context.
+    never("kubectl --context kind-dev --server https://prod.k8s.internal exec api-0 -- sh");
+    never("KUBECONFIG=/tmp/fake.yaml kubectl --context kind-dev exec api-0 -- sh");
+    never("kubectl --context kind-dev exec --kubeconfig /tmp/x api-0 -- sh");
+    never("kubectl --context kind-dev exec -s https://prod api-0 -- sh");
+    never("kubectl --cache-dir . exec api-0 -- sh");
+    never("kubectl --as-uid 0 exec api-0 -- sh");
+    let kube_env = Ambient {
+        kube_env: true,
+        ..ambient()
+    };
+    assert_eq!(
+        command_floor(
+            "kubectl --context kind-dev exec api-0 -- sh",
+            place(),
+            &kube_env,
+            &dev_labels()
+        ),
+        Some((A::Shell, Never))
+    );
+    // H3: database host overrides, env, config files, sockets and bundled flags.
+    never("PGHOST=prod.db.internal psql -c 'DROP TABLE users'");
+    never("PGDATABASE=postgres://prod.db.internal/app psql -h localhost -c 'select 1'");
+    never("PGSERVICE=prod psql -h db.dev -c 'DROP TABLE users'");
+    never("psql 'hostaddr=10.0.0.5 dbname=prod' -c 'DROP TABLE users'");
+    never("psql 'postgres://db.dev/app?hostaddr=10.0.0.5' -c 'DROP TABLE users'");
+    never("MYSQL_HOST=prod.db.internal mysql -e 'DROP TABLE users'");
+    never("mysql --defaults-file=/tmp/prod.cnf -e 'DROP TABLE users'");
+    never("mysql --login-path=prod -e 'DROP TABLE users'");
+    never("mongosh prod.db.internal:27017/app --eval 'db.users.drop()'");
+    never("redis-cli -s /var/run/redis-prod.sock flushall");
+    never("psql -th prod.db.internal -c 'DROP TABLE users'");
+    never("mysql -Nh prod.db.internal -e 'DROP TABLE users'");
+    never("redis-cli -ch prod.cache flushall");
+    let db_env = Ambient {
+        db_env: true,
+        ..ambient()
+    };
+    assert_eq!(
+        command_floor(
+            "psql -h db.dev -c 'DROP TABLE users'",
+            place(),
+            &db_env,
+            &dev_labels()
+        ),
+        Some((A::DbWrite, Never))
+    );
+    // H4: substitutions, compound syntax, wrappers, `-c` strings, xargs and splicing.
+    for cmd in [
+        "echo \"$(ssh prod id)\"",
+        "echo \"`ssh prod id`\"",
+        "{ ssh dev-box; }",
+        "! ssh dev-box",
+        "if true; then ssh dev-box; fi",
+        "for h in prod; do ssh $h; done",
+        "</dev/null ssh dev-box",
+        "bash -ec 'ssh dev-box'",
+        "bash -xc 'ssh dev-box'",
+        "sh -ce 'ssh dev-box'",
+        "bash -c -- 'ssh dev-box'",
+        "env -S \"ssh dev-box\"",
+        "sudo -h host ssh dev-box",
+        "sudo -p prompt ssh dev-box",
+        "exec -a fake ssh dev-box",
+        "timeout -s KILL 10 ssh dev-box",
+        "timeout -k 5 10 ssh dev-box",
+        "echo prod | xargs ssh",
+        "env X=1 ssh 'prod",
+        "s''sh prod",
+        "s\\sh prod",
+        "/usr/bin/ssh dev-box",
+        "SSH dev-box",
+        "ssh -o HostName=prod.internal dev-box",
+        "ssh -F /tmp/custom.cfg dev-box",
+        "ssh -J bastion dev-box",
+        "ssh dev-box; ssh prod",
+        "ssh dev-box kubectl exec api-0",
+    ] {
+        never(cmd);
+    }
+    // H5: writes disguised as reads.
+    never("psql -h db.dev -c '\\lo_unlink 12345'");
+    never("psql -h db.dev -c 'SELECT 1' -tf migrate.sql");
+    never("mysql -h db.dev --init-command='DROP TABLE users' -e 'SELECT 1'");
+    never("mongosh --host db.dev --eval 'db.users.find()' evil.js");
+    never("sqlite3 -readonly -cmd '.read evil.sql' /srv/data/prod.db");
 }
 
 #[test]
-fn command_floor_takes_the_highest_hit() {
-    let labels = EnvLabels {
+fn prod_reads_need_a_strict_read_form() {
+    let prod = EnvLabels {
         targets: vec![EnvLabel {
-            kind: TargetKind::Ssh,
-            name: "dev-box".into(),
-            environment: E::Dev,
-            read_only_role: false,
+            kind: TargetKind::Db,
+            name: "db.prod".into(),
+            environment: E::Prod,
+            read_only_role: true,
             redacting: false,
         }],
     };
+    let f = |cmd: &str| command_floor(cmd, place(), &ambient(), &prod).map(|(_, f)| f);
     assert_eq!(
-        command_floor("ssh dev-box ls", None, &labels),
-        Some((A::Shell, Auto))
+        f("psql -h db.prod -c 'select id from users where id = 1'"),
+        Some(Auto)
     );
-    assert_eq!(
-        command_floor("ssh prod-box ls", None, &labels),
-        Some((A::Shell, Never))
-    );
-    assert_eq!(
-        command_floor("ssh dev-box ls; ssh other ls", None, &labels),
-        Some((A::Shell, Never))
-    );
-    assert_eq!(command_floor("cargo test", None, &labels), None);
+    for cmd in [
+        "psql -h db.prod -c 'select pg_terminate_backend(1)'",
+        "psql -h db.prod -c 'select 1; drop table users'",
+        "psql -h db.prod -c 'select * into x from t'",
+        "psql -h db.prod -c 'select * from t for update'",
+        "psql -h db.prod -c 'with d as (delete from t returning *) select 1'",
+        "psql -h db.prod -c 'explain analyze delete from t'",
+        "psql -h db.prod",
+        "psql -h db.prod -l",
+        "mongosh --host db.prod --eval 'db.users.find(); load(\"evil.js\")'",
+        "mongosh --host db.prod --eval 'db.users.find({$where: \"1\"})'",
+        "mongosh --host db.prod --eval 'db.users[\"dr\"+\"op\"]()'",
+    ] {
+        assert_eq!(f(cmd), Some(Never), "{cmd}");
+    }
+}
+
+#[test]
+fn strict_reads() {
+    assert!(strict_read_sql("select * from t where a = 'x'"));
+    assert!(strict_read_sql("SELECT count(*) FROM t;"));
+    assert!(strict_read_sql("show tables"));
+    assert!(!strict_read_sql("\\dt"));
+    assert!(!strict_read_sql("select now()"));
+    assert!(!strict_read_sql("select 1 -- x"));
+    assert!(!strict_read_sql(""));
+    assert!(strict_read_mongo("db.users.find({a: 1})"));
+    assert!(strict_read_mongo("db.users.countDocuments()"));
+    assert!(!strict_read_mongo("db.users.find({a: {$gt: 1}})"));
+    assert!(!strict_read_mongo("db.users.drop()"));
+}
+
+#[test]
+fn mentions_are_found_anywhere() {
+    assert!(mentions_tool("cat notes | grep kubectl"));
+    assert!(mentions_tool("python -c \"import os; os.system('psql')\""));
+    assert!(!mentions_tool("cargo test && git status"));
+    assert!(!mentions_tool("ssh-keygen -l -f key.pub"));
+    assert!(simple_argv("ssh dev-box 'ls -la'").is_some());
+    assert!(simple_argv("ssh dev-box ls > out").is_none());
 }
 
 #[test]
@@ -375,12 +528,17 @@ fn connector_floor_covers_only_environment_actions() {
 
 #[test]
 fn discovery_keeps_only_names() {
-    let ssh = "Host web-1 web-2\n  HostName 10.0.0.1\n  IdentityFile ~/.ssh/secret\nHost *\n  User x\nhost=bastion\n";
+    let ssh = "Host web-1 # prod\nHost web-2\n  HostName 10.0.0.1\n  IdentityFile ~/.ssh/secret\nHost *\n  User x\nhost=bastion\n";
     assert_eq!(ssh_hosts_from(ssh), vec!["web-1", "web-2", "bastion"]);
     let kube = "apiVersion: v1\nclusters:\n- cluster:\n    server: https://x\n  name: c1\ncontexts:\n- context:\n    cluster: c1\n    user: u1\n  name: prod-eu\n- name: \"kind-dev\"\n  context:\n    cluster: c2\ncurrent-context: kind-dev\nusers:\n- name: u1\n  user:\n    token: SECRET\n";
     let (ctx, cur) = kube_from(kube);
     assert_eq!(ctx, vec!["prod-eu", "kind-dev"]);
     assert_eq!(cur.as_deref(), Some("kind-dev"));
+    // Any indentation (eksctl, k3s, yq, PyYAML style).
+    let indented = "contexts:\n  - context:\n      cluster: c1\n      user: u1\n    name: prod-eu\n  -   name: qa\n      context:\n        namespace: x\ncurrent-context: \"qa\"\n";
+    let (ctx, cur) = kube_from(indented);
+    assert_eq!(ctx, vec!["prod-eu", "qa"]);
+    assert_eq!(cur.as_deref(), Some("qa"));
 }
 
 #[test]
