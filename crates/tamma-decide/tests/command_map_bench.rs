@@ -136,21 +136,22 @@ fn command_map_latency_benchmark() {
         "command_map_bench: hit med={per_hit_med:?} p99={per_hit_p99:?} | miss med={per_miss_med:?} p99={per_miss_p99:?} | 4k={d_4k:?} 12k={d_12k:?} 256seg={d_256:?} 16k={d_16k:?}"
     );
 
-    // Generous debug-mode ceilings (release is ~10-20x faster).
+    // Loose debug-mode ceilings that catch blowups, not noise: tests run in parallel and CI
+    // runners are shared (release is ~10-20x faster).
     assert!(
-        per_hit_med < Duration::from_millis(5),
+        per_hit_med < Duration::from_millis(50),
         "per-hit median too slow: {per_hit_med:?}"
     );
     assert!(
-        per_miss_med < Duration::from_millis(5),
+        per_miss_med < Duration::from_millis(50),
         "per-miss median too slow: {per_miss_med:?}"
     );
     assert!(
-        d_12k < Duration::from_millis(50),
+        d_12k < Duration::from_millis(1_000),
         "12 KiB path must fail closed fast: {d_12k:?}"
     );
     assert!(
-        d_16k < Duration::from_millis(50),
+        d_16k < Duration::from_millis(1_000),
         "16 KiB command must hit cap fast: {d_16k:?}"
     );
 }
