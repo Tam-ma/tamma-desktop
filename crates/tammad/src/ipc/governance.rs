@@ -201,6 +201,23 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.account.env.set" | "provider.account.env.remove" => {
             Some("change an account's credentials")
         }
+        // Also `account.credentials.change`: a credential, a sign-out, and the account's settings
+        // (its program among them: the next check or turn runs it with the account's secrets).
+        "provider.account.credential.set" | "provider.account.signout" => {
+            Some("change an account's credentials")
+        }
+        "provider.account.update" | "provider.account.remove" => {
+            Some("change or remove an account")
+        }
+        // Checking a program the request names (rather than the account's own).
+        "provider.detect"
+            if raw
+                .and_then(|v| v.get("binary"))
+                .and_then(Value::as_str)
+                .is_some_and(|b| !b.trim().is_empty()) =>
+        {
+            Some("check a different program for an account")
+        }
         // Role rankings are routing chains: every write to a chain changes who does the work,
         // so none of them may come from an agent or a client without the Desktop session.
         "provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove" => {
@@ -622,6 +639,10 @@ mod tests {
             "provider.account.login.terminal",
             "provider.account.env.set",
             "provider.account.env.remove",
+            "provider.account.credential.set",
+            "provider.account.signout",
+            "provider.account.update",
+            "provider.account.remove",
             "provider.roles.set",
             "provider.routing.chain.set",
             "provider.routing.chain.remove",
@@ -684,6 +705,22 @@ mod tests {
             Some(&json!({"events": [{"type": "WORKFLOW.START.COMPLETED"}]}))
         )
         .is_none());
+        // Detection is open unless it names its own program.
+        for (params, locked) in [
+            (json!({"instance_id": "w"}), false),
+            (json!({"driver": "claude", "binary": ""}), false),
+            (
+                json!({"instance_id": "w", "binary": "/tmp/glm-acp-agent"}),
+                true,
+            ),
+            (json!({"driver": "claude", "binary": "claude"}), true),
+        ] {
+            assert_eq!(
+                required_action("provider.detect", Some(&params)).is_some(),
+                locked,
+                "{params}"
+            );
+        }
         // A turn's own pick is Desktop-only; an ordinary message or turn is not.
         for (method, pick) in [
             (

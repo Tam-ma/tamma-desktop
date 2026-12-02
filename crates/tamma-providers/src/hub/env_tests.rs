@@ -463,3 +463,129 @@ fn a_value_missing_from_the_keychain_stops_the_launch_plainly() {
     f.launch_env("glm").unwrap();
     assert_eq!(f.store.reads(), reads);
 }
+
+/// A stand-in CLI that writes the environment it was given to `out`, then answers.
+#[cfg(unix)]
+fn env_dumping_cli(dir: &std::path::Path, out: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let script = dir.join("dump-env-cli");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nenv >> '{}'\necho 2.1.0\n", out.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+#[test]
+fn detection_runs_a_named_program_without_any_secret_and_never_reads_the_keychain() {
+    let mut f = Fixture::new();
+    f.add("work", "claude");
+    f.set("work", "MY_SERVICE_TOKEN", KEY, true).unwrap();
+    // A fresh start (nothing cached) with the keychain locked: detection must not need it.
+    f.reopen();
+    f.store.set_locked(true);
+    let reads = f.store.reads();
+    let out = f.dir.path().join("seen-env");
+    let cli = env_dumping_cli(f.dir.path(), &out);
+    f.hub
+        .detect(DetectSpec {
+            instance_id: Some("work".into()),
+            driver: None,
+            binary: Some(cli.display().to_string()),
+        })
+        .unwrap();
+    assert_eq!(f.store.reads(), reads, "detection read the keychain");
+    let seen = std::fs::read_to_string(&out).unwrap();
+    assert!(seen.contains("TAMMA_AGENT_SESSION=1"), "{seen}");
+    assert!(!seen.contains(KEY));
+    assert!(!seen.contains("MY_SERVICE_TOKEN"));
+}
+
+#[cfg(unix)]
+#[test]
+fn the_sign_in_terminal_never_gets_a_secret_and_works_with_a_locked_keychain() {
+    let mut f = Fixture::new();
+    f.add("work", "claude");
+    f.set("work", "MY_SERVICE_TOKEN", KEY, true).unwrap();
+    let cli = env_dumping_cli(f.dir.path(), &f.dir.path().join("unused"));
+    f.hub
+        .update(
+            serde_json::from_value(
+                json!({"instance_id": "work", "binary": cli.display().to_string()}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    f.reopen();
+    f.store.set_locked(true);
+    let launch = f.hub.login_terminal_launch("work").unwrap();
+    assert_eq!(f.store.reads(), 0);
+    assert!(launch
+        .env
+        .iter()
+        .all(|(k, v)| k != "MY_SERVICE_TOKEN" && !v.contains(KEY)));
+}
+
+#[cfg(unix)]
+#[test]
+fn removing_a_variable_keeps_it_when_the_settings_cannot_be_saved() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.add("glm", "acpRegistry:glm-acp-agent");
+    f.set("glm", "Z_AI_API_KEY", KEY, true).unwrap();
+    let providers = f.dir.path().join("providers");
+    let before = std::fs::metadata(&providers).unwrap().permissions();
+    std::fs::set_permissions(&providers, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let result = f.hub.remove_env(EnvRemoveSpec {
+        instance_id: "glm".into(),
+        expected_generation: None,
+        name: "Z_AI_API_KEY".into(),
+    });
+    std::fs::set_permissions(&providers, before).unwrap();
+    assert!(result.is_err(), "saving should have failed");
+    // Nothing was deleted, nothing is owed, and the account still has its value.
+    assert!(f.store.holds_value(KEY));
+    assert!(f.hub.lock().state.pending_secret_deletes.is_empty());
+    assert!(f.account("glm").secret_env.contains_key("Z_AI_API_KEY"));
+    assert_eq!(f.launch_env("glm").unwrap().get("Z_AI_API_KEY"), Some(KEY));
+
+    // Once it can be saved, removal saves first, then deletes the entry.
+    f.hub
+        .remove_env(EnvRemoveSpec {
+            instance_id: "glm".into(),
+            expected_generation: None,
+            name: "Z_AI_API_KEY".into(),
+        })
+        .unwrap();
+    assert!(!f.store.holds_value(KEY));
+    assert!(!f.state_file().contains("Z_AI_API_KEY"));
+}
+
+#[test]
+fn qwen_codes_base_url_and_model_are_plain_settings_that_reach_its_agent() {
+    let f = Fixture::new();
+    f.add("qwen", "acpRegistry:qwen-code");
+    f.set(
+        "qwen",
+        "OPENAI_BASE_URL",
+        "https://dashscope.example/v1",
+        false,
+    )
+    .unwrap();
+    f.set("qwen", "OPENAI_MODEL", "qwen3-coder-plus", false)
+        .unwrap();
+    f.set("qwen", "OPENAI_API_KEY", KEY, true).unwrap();
+    assert!(f.set("qwen", "OPENAI_ORG_ID", "org", false).is_err());
+    let env = f.launch_env("qwen").unwrap();
+    assert_eq!(
+        env.get("OPENAI_BASE_URL"),
+        Some("https://dashscope.example/v1")
+    );
+    assert_eq!(env.get("OPENAI_MODEL"), Some("qwen3-coder-plus"));
+    assert_eq!(env.get("OPENAI_API_KEY"), Some(KEY));
+    assert!(f.state_file().contains("dashscope.example"));
+    assert!(!f.state_file().contains(KEY));
+}

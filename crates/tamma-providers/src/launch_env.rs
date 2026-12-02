@@ -95,6 +95,27 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "NPM_CONFIG_USERCONFIG",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
+    // Set by the launcher for isolation.
+    "GOOSE_DISABLE_KEYRING",
+    // Windows system locations and how commands are found and run.
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    // Where npm installs and finds programs.
+    "NPM_CONFIG_PREFIX",
+    // Shell start-up files and word splitting.
+    "ZDOTDIR",
+    "IFS",
+    // Programs Git runs.
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    // Turns an Electron app into a plain Node runtime.
+    "ELECTRON_RUN_AS_NODE",
 ];
 
 /// Prefixes for loader injection and cloud/provider credential families.
@@ -114,6 +135,7 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "OPENROUTER_",
     "VERTEX_",
     "BEDROCK_",
+    "TAMMA_",
 ];
 
 /// Substrings marking credential-shaped variables.
@@ -141,6 +163,22 @@ pub fn is_forbidden_override(key: &str) -> bool {
         || FORBIDDEN_EXACT.contains(&k.as_str())
         || FORBIDDEN_PREFIXES.iter().any(|p| k.starts_with(p))
         || FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
+}
+
+/// One of the launcher's own exact names (isolation, injection, Tamma's session secrets).
+pub(crate) fn is_launcher_name(key: &str) -> bool {
+    let k = upper(key);
+    ISOLATION_VARS.contains(&k.as_str()) || FORBIDDEN_EXACT.contains(&k.as_str())
+}
+
+/// Provider settings a person may give an account as plain values in Settings, though the
+/// override rules for registration refuse their family (`OPENAI_*`): Qwen Code's
+/// OpenAI-compatible base URL and model. Never credentials.
+const PLAIN_PROVIDER_SETTINGS: &[&str] = &["OPENAI_BASE_URL", "OPENAI_MODEL"];
+
+/// Whether `key` is one of [`PLAIN_PROVIDER_SETTINGS`] (case-insensitive).
+pub fn is_plain_provider_setting(key: &str) -> bool {
+    PLAIN_PROVIDER_SETTINGS.contains(&upper(key).as_str())
 }
 
 /// Names no account variable may set, plain or secret: the launcher's own isolation variables,
@@ -206,6 +244,9 @@ pub(crate) fn allowed_ambient(key: &str) -> bool {
 pub struct LaunchEnv {
     vars: BTreeMap<String, String>,
     secret_keys: Vec<String>,
+    /// Names the launcher itself set (inherited base values, account folders, isolation
+    /// switches, Tamma's own marker), upper-cased. An account's variables never replace them.
+    owned: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for LaunchEnv {
@@ -233,7 +274,7 @@ impl LaunchEnv {
     /// skipped (they were refused when saved).
     pub fn with_account_secrets(mut self, secrets: &[(String, String)]) -> Self {
         for (k, v) in secrets {
-            if is_reserved_name(k) || v.contains('\0') {
+            if is_reserved_name(k) || self.owned.contains(&upper(k)) || v.contains('\0') {
                 continue;
             }
             self.vars
@@ -243,6 +284,16 @@ impl LaunchEnv {
                 self.secret_keys.push(k.clone());
             }
         }
+        self
+    }
+
+    /// The same environment with every secret removed: the explicit credential, the account's
+    /// secret variables, and any other name in `names` (case-insensitive).
+    pub fn without_secrets<'a>(mut self, names: impl IntoIterator<Item = &'a String>) -> Self {
+        let mut drop: Vec<String> = self.secret_keys.iter().map(|k| upper(k)).collect();
+        drop.extend(names.into_iter().map(|k| upper(k)));
+        self.vars.retain(|k, _| !drop.contains(&upper(k)));
+        self.secret_keys.clear();
         self
     }
 
@@ -304,9 +355,13 @@ impl LaunchEnv {
         {
             vars.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
         }
+        // Everything set so far is the launcher's own.
+        let mut owned: std::collections::BTreeSet<String> = vars.keys().map(|k| upper(k)).collect();
         for (k, v) in &instance.env {
-            // Defense in depth: overrides were validated at registration.
-            if !is_forbidden_override(k) {
+            // Defense in depth: overrides were validated at registration. Matched without case
+            // so a differently cased duplicate can't sit beside the original on Windows.
+            if !is_forbidden_override(k) || is_plain_provider_setting(k) {
+                vars.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
                 vars.insert(k.clone(), v.clone());
             }
         }
@@ -314,6 +369,7 @@ impl LaunchEnv {
             && matches!(&instance.driver, crate::ids::DriverKind::AcpRegistry(id) if id == "goose")
         {
             vars.insert("GOOSE_DISABLE_KEYRING".into(), "1".into());
+            owned.insert("GOOSE_DISABLE_KEYRING".into());
         }
         let mut secret_keys = Vec::new();
         if let (Some(secret), Some(var)) = (secret, instance.driver.api_key_env_var()) {
@@ -323,7 +379,12 @@ impl LaunchEnv {
         // Mark every launched provider/agent process so governance CLI commands refuse to run
         // inside an agent session regardless of TTY, and never inherit a user-session secret.
         vars.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
-        LaunchEnv { vars, secret_keys }
+        owned.insert(upper(tamma_core::AGENT_SESSION_ENV));
+        LaunchEnv {
+            vars,
+            secret_keys,
+            owned,
+        }
     }
 }
 
@@ -548,5 +609,68 @@ mod tests {
         let env = LaunchEnv::build(&existing, &profile, &ambient, None);
         assert_eq!(env.get("CLAUDE_CONFIG_DIR"), Some("/folders/claude-work"));
         assert_eq!(env.get("CODEX_HOME"), None);
+    }
+
+    #[test]
+    fn launcher_values_cant_be_replaced_by_an_accounts_variables() {
+        for name in [
+            "GOOSE_DISABLE_KEYRING",
+            "ComSpec",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "PROGRAMFILES",
+            "PROGRAMDATA",
+            "NPM_CONFIG_PREFIX",
+            "ZDOTDIR",
+            "IFS",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "ELECTRON_RUN_AS_NODE",
+        ] {
+            assert!(is_reserved_name(name), "{name}");
+            assert!(is_forbidden_override(name), "{name}");
+        }
+        assert!(is_forbidden_override("TAMMA_ANYTHING"));
+        assert!(is_forbidden_override("tamma_x"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let mut spec = InstanceSpec {
+            instance_id: "goose".into(),
+            driver: "acpRegistry:goose".into(),
+            ..InstanceSpec::default()
+        };
+        spec.account_home = crate::registry::AccountHome::Isolated;
+        spec.env.insert("lang".into(), "C".into());
+        let inst = reg.create(spec, 1).unwrap().clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
+        // A plain override replaces the inherited value whatever its case.
+        assert_eq!(env.get("lang"), Some("C"));
+        assert_eq!(env.get("LANG"), None);
+        // A secret never replaces anything the launcher set, reserved or not.
+        let env = env.with_account_secrets(&[
+            ("GOOSE_DISABLE_KEYRING".into(), "0".into()),
+            ("Home".into(), "/elsewhere".into()),
+            ("LANG".into(), "canary-lang".into()),
+            ("tamma_agent_session".into(), "0".into()),
+            ("MY_TOKEN".into(), "kept".into()),
+        ]);
+        assert_eq!(env.get("GOOSE_DISABLE_KEYRING"), Some("1"));
+        assert_eq!(env.get("HOME"), Some("/real/home"));
+        assert_eq!(env.get("TAMMA_AGENT_SESSION"), Some("1"));
+        assert!(env
+            .vars()
+            .keys()
+            .all(|k| k != "Home" && k != "tamma_agent_session"));
+        assert!(env.vars().values().all(|v| v != "canary-lang"));
+        assert_eq!(env.get("MY_TOKEN"), Some("kept"));
+        // Without secrets: every secret is gone, the rest stays.
+        let plain = env.without_secrets(&["MY_TOKEN".to_owned()]);
+        assert_eq!(plain.get("MY_TOKEN"), None);
+        assert_eq!(plain.get("TAMMA_AGENT_SESSION"), Some("1"));
     }
 }

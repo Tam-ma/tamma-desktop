@@ -2385,6 +2385,21 @@ impl ProviderHub {
 
     /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
     fn context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, true)
+    }
+
+    /// The same context without any secret: the keychain is never read, and no API key or
+    /// secret variable is in the environment. For anything that may run a program the request
+    /// names (detection) or that only signs in (the sign-in terminal).
+    fn context_without_secrets(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, false)
+    }
+
+    fn build_context(
+        &self,
+        inst: &ProviderInstance,
+        with_secrets: bool,
+    ) -> Result<DriverContext, HubError> {
         if let crate::registry::AccountHome::Custom(path) = &inst.account_home {
             crate::account_folder::check_custom_path(path)?;
             if !path.is_dir() {
@@ -2401,7 +2416,7 @@ impl ProviderHub {
         };
         folders.check_host_folder(&inst.account_home, &inst.driver)?;
         folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
-        let secret = match &inst.credential {
+        let secret = match inst.credential.as_ref().filter(|_| with_secrets) {
             Some(CredentialBinding::Vault { reference }) => {
                 Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
             }
@@ -2419,7 +2434,11 @@ impl ProviderHub {
             ),
             None => None,
         };
-        let account_secrets = self.account_secrets(inst)?;
+        let account_secrets = if with_secrets {
+            self.account_secrets(inst)?
+        } else {
+            Vec::new()
+        };
         // Resolve the installation against the host even for a separate login.
         // Pass the resolved program through the same override used by driver runs.
         let mut runtime = inst.clone();
@@ -2460,9 +2479,15 @@ impl ProviderHub {
                 runtime.config["binary"] = json!(path);
             }
         }
+        let env = LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
+            .with_account_secrets(&account_secrets);
+        let env = if with_secrets {
+            env
+        } else {
+            env.without_secrets(inst.secret_env.keys())
+        };
         Ok(DriverContext {
-            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
-                .with_account_secrets(&account_secrets),
+            env,
             instance: runtime,
             profile_root: profile.root,
             cwd: None,
@@ -3097,10 +3122,17 @@ impl ProviderHub {
             i.config_generation += 1;
             i.clone()
         };
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
         if let Err(e) = self.save(&inner) {
             // Nothing points at the new value: take it back out and keep the old settings.
             if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
                 *i = old;
+            }
+            for key in &replaced {
+                inner.state.pending_secret_deletes.remove(key);
             }
             if let Some(key) = &staged {
                 if self.env_secrets.delete(key).is_err() {
@@ -3153,7 +3185,34 @@ impl ProviderHub {
             i.config_generation += 1;
             i.clone()
         };
+        // Saved (with the entries to delete queued) before anything is deleted: if saving
+        // fails, the account keeps its value and the keychain entry is untouched.
+        self.save_or_roll_back(&mut inner, old, &replaced)?;
         self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// Saves an account's changed variables with the replaced keychain entries queued for
+    /// deletion. If saving fails, the account goes back to `old` and nothing stays queued.
+    fn save_or_roll_back(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        old: ProviderInstance,
+        replaced: &[crate::env_secrets::EnvSecretKey],
+    ) -> Result<(), HubError> {
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
+        if let Err(e) = self.save(inner) {
+            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
+                *i = old;
+            }
+            for key in replaced {
+                inner.state.pending_secret_deletes.remove(key);
+            }
+            return Err(e);
+        }
+        Ok(())
     }
 
     /// After an account's variables changed: queue and delete replaced keychain entries, stop
@@ -5742,6 +5801,17 @@ impl ProviderHub {
         Ok((inst, ctx))
     }
 
+    /// [`Self::live_context`] without any secret (see [`Self::context_without_secrets`]).
+    fn live_context_without_secrets(
+        &self,
+        id: &str,
+    ) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.context_without_secrets(&inst)?;
+        Ok((inst, ctx))
+    }
+
     fn acp_verified(&self, ctx: &DriverContext) -> bool {
         ctx.instance.state == InstanceState::Active
             && AcpLoginIdentity::from_context(ctx).is_some_and(|key| {
@@ -6315,7 +6385,8 @@ impl ProviderHub {
     pub fn detect(self: &Arc<Self>, spec: DetectSpec) -> Result<Value, HubError> {
         let now = self.now();
         if let Some(id) = spec.instance_id.as_deref() {
-            let (inst, ctx) = self.live_context(id)?;
+            // Detection may run a program the request names: it never gets a secret.
+            let (inst, ctx) = self.live_context_without_secrets(id)?;
             let override_bin = spec
                 .binary
                 .as_deref()
@@ -6397,13 +6468,12 @@ impl ProviderHub {
         &self,
         id: &str,
     ) -> Result<Option<LoginTerminalLaunch>, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
-        // A sign-in terminal never gets the account's secret variables.
+        // A sign-in terminal never gets a secret, and a locked keychain never blocks sign-in.
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
         let mut env_vars: Vec<(String, String)> = ctx
             .env
             .vars()
             .iter()
-            .filter(|(k, _)| !inst.secret_env.contains_key(*k))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
         let binary_override = ctx.instance.config.get("binary").and_then(Value::as_str);

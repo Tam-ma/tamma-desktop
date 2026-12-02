@@ -39,6 +39,10 @@
     drafts = {};
     replacing = {};
     error = null;
+    // Nothing typed for one account is ever added to another.
+    newName = "";
+    newValue = "";
+    newSecret = true;
   });
 
   function row(name: string): AccountEnvRow | undefined {
@@ -176,7 +180,8 @@
   {#each fields as field (field.name)}
     <div class="flex flex-col gap-1" data-testid="account-env-field-{field.name}">
       <span class="text-2xs font-medium text-muted">{fieldLabel(field)} <code class="font-mono text-faint">{field.name}</code></span>
-      {#if field.secret}
+      <!-- A value saved as secret is shown as one, even for a field that is usually plain. -->
+      {#if field.secret || row(field.name)?.secret}
         {@render secretRow(field.name, fieldLabel(field))}
       {:else}
         {@render plainRow(field.name, fieldLabel(field))}

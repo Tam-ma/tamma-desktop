@@ -29,13 +29,12 @@ const model = (name: string, secret = false): AgentEnvField => ({ name, label: "
 
 /**
  * Agents from the ACP catalog that read a key (or token) from one documented variable when
- * they start. Qwen Code's OpenAI-compatible base URL and model live in the keychain too:
- * `OPENAI_*` names are never kept as plain values.
+ * they start. Qwen Code's OpenAI-compatible base URL and model are plain values set here.
  */
 export const AGENT_ENV_FIELDS: Readonly<Record<string, readonly AgentEnvField[]>> = {
   "acpRegistry:glm-acp-agent": [apiKey("Z_AI_API_KEY"), baseUrl("ACP_GLM_BASE_URL")],
   "acpRegistry:mistral-vibe": [apiKey("MISTRAL_API_KEY")],
-  "acpRegistry:qwen-code": [apiKey("OPENAI_API_KEY"), baseUrl("OPENAI_BASE_URL", true), model("OPENAI_MODEL", true)],
+  "acpRegistry:qwen-code": [apiKey("OPENAI_API_KEY"), baseUrl("OPENAI_BASE_URL"), model("OPENAI_MODEL")],
   "acpRegistry:kimi-code": [
     apiKey("KIMI_MODEL_API_KEY"),
     { name: "KIMI_MODEL_NAME", label: "accountEnv.field.modelName", secret: false },

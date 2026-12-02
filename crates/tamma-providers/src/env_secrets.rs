@@ -186,7 +186,10 @@ pub fn check_name(name: &str, secret: bool) -> Result<(), HubError> {
             "{name} looks like a key or password. Turn on “Secret” so its value is kept in the system keychain."
         )));
     }
-    if !secret && launch_env::is_forbidden_override(name) {
+    if !secret
+        && launch_env::is_forbidden_override(name)
+        && !launch_env::is_plain_provider_setting(name)
+    {
         return Err(HubError::invalid(format!(
             "{name} can't be set as a plain value: it could make the agent use other credentials. Turn on “Secret” to keep it in the system keychain."
         )));
@@ -270,7 +273,15 @@ mod tests {
         }
         let err = check_name("Z_AI_API_KEY", false).unwrap_err();
         assert!(err.message.contains("Secret"));
-        assert!(check_name("OPENAI_BASE_URL", false).is_err());
+        // Qwen Code's base URL and model may be plain; the rest of the family may not.
+        check_name("OPENAI_BASE_URL", false).unwrap();
+        check_name("openai_model", false).unwrap();
+        assert!(check_name("OPENAI_ORG_ID", false).is_err());
+        assert!(check_name("OPENAI_API_KEY", false).is_err());
+        // Registration still refuses them.
+        let mut overrides = std::collections::BTreeMap::new();
+        overrides.insert("OPENAI_BASE_URL".to_owned(), "https://x".to_owned());
+        assert!(launch_env::validate_overrides(&overrides).is_err());
         assert!(check_name(&"A".repeat(MAX_NAME + 1), true).is_err());
     }
 

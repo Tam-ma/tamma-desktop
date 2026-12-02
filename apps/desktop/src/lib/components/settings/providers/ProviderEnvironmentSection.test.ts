@@ -170,6 +170,42 @@ describe("ProviderEnvironmentSection", () => {
     expect(calls).toHaveLength(0);
   });
 
+  it("shows a usually plain field saved as secret as Set, not as an empty box", () => {
+    render(ProviderEnvironmentSection, { instance: instance([{ name: "ACP_GLM_BASE_URL", secret: true }]) });
+    const base = screen.getByTestId("account-env-field-ACP_GLM_BASE_URL");
+    expect(within(base).getByTestId("account-env-set-ACP_GLM_BASE_URL")).toHaveTextContent("Set");
+    expect(within(base).queryByRole("textbox")).toBeNull();
+  });
+
+  it("forgets a half-typed variable when another account is shown", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(ProviderEnvironmentSection, { instance: instance([]) });
+    await user.type(screen.getByTestId("account-env-new-name"), "MY_TOKEN");
+    await user.type(screen.getByTestId("account-env-new-value"), KEY);
+    await user.click(screen.getByTestId("account-env-new-secret"));
+    const other = normalizeProviderInstance({ ...view([]), instance_id: "glm-2", display_name: "GLM 2" });
+    if (!other) throw new Error("fixture must normalize");
+    await rerender({ instance: other });
+    expect(screen.getByTestId("account-env-new-name")).toHaveValue("");
+    const value = screen.getByTestId("account-env-new-value") as HTMLInputElement;
+    expect(value.value).toBe("");
+    expect(value.type).toBe("password");
+    expect(screen.getByTestId("account-env-new-secret")).toBeChecked();
+  });
+
+  it("saves Qwen Code's base URL as a plain value", async () => {
+    const user = userEvent.setup();
+    const qwen = normalizeProviderInstance({ ...view([]), instance_id: "qwen", driver: "acpRegistry:qwen-code", display_name: "Qwen" });
+    if (!qwen) throw new Error("fixture must normalize");
+    render(ProviderEnvironmentSection, { instance: qwen });
+    const input = screen.getByTestId("account-env-input-OPENAI_BASE_URL") as HTMLInputElement;
+    expect(input.type).toBe("text");
+    await user.type(input, "https://dashscope.example/v1");
+    await user.click(screen.getByTestId("account-env-save-OPENAI_BASE_URL"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ instance_id: "qwen", name: "OPENAI_BASE_URL", value: "https://dashscope.example/v1", secret: false });
+  });
+
   it("shows Tamma's refusal without the value", async () => {
     vi.mocked(daemon.request).mockRejectedValueOnce(new Error("Tamma sets PATH itself, or it can change which code the agent runs, so it can't be set here."));
     const user = userEvent.setup();
@@ -213,10 +249,17 @@ describe("account environment rows", () => {
   it("never marks a credential-shaped friendly field as plain", () => {
     const credential = /API_KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_KEY|SESSION_KEY|AUTH/i;
     const providerPrefix = /^(OPENAI_|ANTHROPIC_|CLAUDE_|CODEX_|GEMINI_|GOOGLE_|OPENROUTER_|AWS_|AZURE_)/i;
+    // Tamma takes these two as plain values from Settings (Qwen Code's base URL and model).
+    const plainSettings = new Set(["OPENAI_BASE_URL", "OPENAI_MODEL"]);
     for (const driver of ["acpRegistry:glm-acp-agent", "acpRegistry:qwen-code", "acpRegistry:poolside", "acpRegistry:kimi-code", "acpRegistry:auggie"]) {
       for (const f of agentEnvFields(driver)) {
-        if (credential.test(f.name) || providerPrefix.test(f.name)) expect(f.secret, f.name).toBe(true);
+        if (credential.test(f.name) || (providerPrefix.test(f.name) && !plainSettings.has(f.name))) expect(f.secret, f.name).toBe(true);
       }
     }
+    expect(agentEnvFields("acpRegistry:qwen-code").map((f) => [f.name, f.secret])).toEqual([
+      ["OPENAI_API_KEY", true],
+      ["OPENAI_BASE_URL", false],
+      ["OPENAI_MODEL", false],
+    ]);
   });
 });
