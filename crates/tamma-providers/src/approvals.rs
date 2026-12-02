@@ -188,60 +188,79 @@ impl ReadPolicy {
             }
             "Bash" | "shell" => {
                 let command = req.input["command"].as_str().unwrap_or("");
-                if is_governance_command(command) {
-                    let cls = classify_call(
+                // Shadow-only v2 shell classification: run the v2 matcher and emit an abstract-only
+                // shadow comparison log (zero command text, paths, or arguments), while the
+                // existing `scope_kind` / `TOOL_APPROVAL_LEVEL` path still makes the live decision.
+                let shadow_v2 = if is_governance_command(command) {
+                    classify_call(
                         matrix,
                         &match_ctx,
                         &ToolCall::ActionId {
                             id: "governance.change".into(),
                         },
-                    );
-                    let mut abs = AbstractContext::from_classification(&cls);
-                    abs.traits.insert(ActionTrait::Command);
-                    abs.traits.insert(ActionTrait::OutOfScope);
-                    (
-                        ActionEntry::always_human(&cls.action_id, &cls.about)
-                            .with_out_of_scope(true),
-                        abs,
                     )
                 } else {
-                    let cls = classify_call(
+                    classify_call(
                         matrix,
                         &match_ctx,
                         &ToolCall::Bash {
                             command: command.to_owned(),
                         },
-                    );
-                    let mut abs = AbstractContext::from_classification(&cls);
+                    )
+                };
+                let legacy_allows = in_scope && self.dial >= TOOL_APPROVAL_LEVEL;
+                let v2_would_allow = shadow_v2.level < ALWAYS_HUMAN && self.dial >= shadow_v2.level;
+                tracing::debug!(
+                    target: "tamma::governance::shadow",
+                    v2_action_id = %shadow_v2.action_id,
+                    v2_level = shadow_v2.level,
+                    v2_matched_by = shadow_v2.matched_by.as_str(),
+                    v2_parts = shadow_v2.parts,
+                    legacy_in_scope = in_scope,
+                    dial = self.dial,
+                    legacy_allows,
+                    v2_would_allow,
+                    "v2 shell classification shadow evaluation"
+                );
+
+                if is_governance_command(command) {
+                    let mut abs = AbstractContext::from_classification(&shadow_v2);
                     abs.traits.insert(ActionTrait::Command);
-                    if scope == ScopeKind::ConfiguredCommand {
-                        abs.traits.insert(ActionTrait::ConfiguredCommand);
-                    }
-                    let sandbox_escalation = req
-                        .input
-                        .get("networkApprovalContext")
-                        .is_some_and(|v| !v.is_null())
-                        || req
-                            .input
-                            .get("additionalPermissions")
-                            .is_some_and(|v| !v.is_null())
-                        || req.input.get("dangerouslyDisableSandbox")
-                            == Some(&serde_json::Value::Bool(true));
-                    // Read-only turns (`!worktree_edits`) enforce strict read/configured command
-                    // bounds via `scope_kind`; writable turns rely on v2 matrix levels plus
-                    // explicit root/cwd and sandbox-escape guards.
-                    let out_of_scope = sandbox_escalation
-                        || canonical_root.is_none()
-                        || validated_cwd.is_none()
-                        || (!self.worktree_edits && !in_scope);
-                    if out_of_scope {
-                        abs.traits.insert(ActionTrait::OutOfScope);
-                    }
+                    abs.traits.insert(ActionTrait::OutOfScope);
                     (
-                        ActionEntry::known(&cls.action_id, &cls.about, cls.level)
-                            .with_out_of_scope(out_of_scope),
+                        ActionEntry::always_human(&shadow_v2.action_id, &shadow_v2.about)
+                            .with_out_of_scope(true),
                         abs,
                     )
+                } else {
+                    let mut shell_traits = BTreeSet::from([ActionTrait::Command]);
+                    match scope {
+                        ScopeKind::ReadOnly => {
+                            shell_traits.insert(ActionTrait::ReadOnly);
+                        }
+                        ScopeKind::ConfiguredCommand => {
+                            shell_traits.insert(ActionTrait::ConfiguredCommand);
+                        }
+                        ScopeKind::OutOfScope | ScopeKind::Mutating => {}
+                    }
+                    if !in_scope {
+                        shell_traits.insert(ActionTrait::OutOfScope);
+                    } else {
+                        shell_traits.insert(ActionTrait::WorktreeScoped);
+                    }
+                    let entry = ActionEntry::known(
+                        "tool:shell_execute",
+                        "Run project command",
+                        TOOL_APPROVAL_LEVEL,
+                    )
+                    .with_out_of_scope(!in_scope);
+                    let mut abs = AbstractContext::new(
+                        &entry.action_id,
+                        ActionCategory::CommandExecution,
+                        TOOL_APPROVAL_LEVEL,
+                    );
+                    abs.traits = shell_traits;
+                    (entry, abs)
                 }
             }
             "WebFetch" | "web_fetch" => {
@@ -1269,11 +1288,11 @@ mod tests {
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("a.txt"), "").unwrap();
         let policy = ReadPolicy {
-            dial: 1,
+            dial: 75,
             ..Default::default()
         };
         let manual = ReadPolicy {
-            dial: 0,
+            dial: 74,
             ..policy.clone()
         };
         for cmd in [
@@ -1412,7 +1431,7 @@ mod tests {
                     "ls && ls",
                     "ls | head -50 || ls",
                     "ls || ls",
-                    "git show --stat",
+                    "git show HEAD",
                     "cargo test",
                 ],
             ),
@@ -1482,7 +1501,6 @@ mod tests {
                     "git status\nls",
                     "env ls",
                     "git -C / status",
-                    "git show HEAD",
                 ],
             ),
         ] {
@@ -1938,7 +1956,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     assert_eq!(d_unk.level, ALWAYS_HUMAN);
     assert_eq!(d_unk.reason.code(), ReasonCode::UnknownAction);
 
-    // 4. Out-of-scope shell command in read-only policy -> escalates even at dial 100, hides command text.
+    // 4. Out-of-scope shell command -> escalates even at dial 100 (legacy path decides, v2 is shadow-only), hides command text.
     let shell_req = ApprovalRequest {
         request_id: "req-sh".into(),
         tool_name: "Bash".into(),
@@ -1946,7 +1964,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         tool_use_id: None,
         suggestions: None,
     };
-    let d_sh = policy.decide(
+    let d_sh = high_policy.decide(
         "proj-1",
         "run-1",
         Some(root.path()),
@@ -1955,7 +1973,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     );
     assert_eq!(d_sh.outcome, DecisionOutcome::Escalate);
     assert!(d_sh.escalate);
-    assert_eq!(d_sh.action_id, "web.fetch");
+    assert_eq!(d_sh.action_id, "tool:shell_execute");
     assert_eq!(d_sh.reason.code(), ReasonCode::OutOfScope);
 
     let events = sink.events();
@@ -1969,4 +1987,53 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
             "concrete tool input leaked into audit event: {raw}"
         );
     }
+}
+
+#[cfg(test)]
+#[test]
+fn v2_shell_classification_is_shadow_only() {
+    use serde_json::json;
+    use tamma_decide::decision::{DecisionOutcome, ReasonCode};
+
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("hello.txt"), "hi\n").expect("write");
+
+    // At dial 50: v2 classifies `ls -la` at level 1 (< 50), but legacy `TOOL_APPROVAL_LEVEL` is 75
+    // -> must escalate because the existing path still decides.
+    let mid_policy = ReadPolicy {
+        dial: 50,
+        worktree_edits: true,
+        commands: Vec::new(),
+    };
+    let ls_req = ApprovalRequest {
+        request_id: "req-shadow-ls".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "ls -la"}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    assert!(
+        !mid_policy.allows(Some(root.path()), &ls_req),
+        "v2 shell level 1 must not override legacy TOOL_APPROVAL_LEVEL (75)"
+    );
+
+    // At dial 100 with worktree_edits=true: v2 classifies `mkdir sub` at level 25, but legacy
+    // `classify_shell` treats `mkdir` as OutOfScope -> must still escalate.
+    let high_policy = ReadPolicy {
+        dial: 100,
+        worktree_edits: true,
+        commands: Vec::new(),
+    };
+    let mkdir_req = ApprovalRequest {
+        request_id: "req-shadow-mkdir".into(),
+        tool_name: "Bash".into(),
+        input: json!({"command": "mkdir sub"}),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let (dec, _) = high_policy.decide_with_audit("proj-1", "run-1", Some(root.path()), &mkdir_req);
+    assert_eq!(dec.outcome, DecisionOutcome::Escalate);
+    assert_eq!(dec.action_id, "tool:shell_execute");
+    assert_eq!(dec.level, TOOL_APPROVAL_LEVEL);
+    assert_eq!(dec.reason.code(), ReasonCode::OutOfScope);
 }

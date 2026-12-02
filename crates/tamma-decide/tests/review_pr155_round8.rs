@@ -371,7 +371,6 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
         "rg -uu KEY",
         "rg --hidden KEY",
         "grep -rn API_KEY --include=*.env .",
-        "rg KEY",
         "grep -rn foo --include='*.rs' .",
         "grep -rn foo --exclude='.env*' .",
     ] {
@@ -381,7 +380,9 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
             "M1/M6 expected 85 for recursive search `{cmd}` in repo with .env, got {id} ({lv})"
         );
     }
-    for cmd in ["rg KEY src", "grep -rn foo src"] {
+    // Round 15: default `rg` (no `--hidden`/`-.`/`-u`/`-g`, no `.rgignore`/`.ignore`) skips
+    // dotfiles like `.env` and stays at `fs.read` (1).
+    for cmd in ["rg KEY", "rg KEY src", "grep -rn foo src"] {
         let (id, lv) = bash_with(&c_env, cmd);
         assert_eq!(
             (id.as_str(), lv),

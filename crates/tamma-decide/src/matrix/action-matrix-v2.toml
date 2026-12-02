@@ -525,6 +525,7 @@ match    = [
             "Bash(git ls-files:*)",
             "Bash(git branch --list:*)",
             "Bash(git blame:*)",
+            "Bash(git reflog:*)",
             "tool(git_operations.read)",
         ]
 traits   = { group = "source-control-read", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }

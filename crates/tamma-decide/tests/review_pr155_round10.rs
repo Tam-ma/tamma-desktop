@@ -475,15 +475,19 @@ fn m4_m5_m7_m8_medium_fixes() {
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
         .with_log_fallbacks(false);
 
-    // Round 11 (H18): M4 cwd pruning reverted — `cd` never drops prior cwds, so `cd X && ... && cd ..`
-    // conservatively keeps the `..` candidate (90 for git status, 85 when >8 active cwds collapse).
-    floor_with(
+    // Round 15: pure `&&` chains into verified existing readable in-run dirs advance cleanly so
+    // `cd crates && cargo test && cd .. && git status` stays <= 30 (while H18 `||`/`;`/10-cd
+    // chains remain protected).
+    table_with(
         &c,
-        "R11 H18 cd chains never drop prior cwds -> >= 90",
-        90,
+        "R15 pure && cd-and-back stays low",
         &[
-            "cd crates && cargo test && cd .. && git status",
-            "cd src && ls && cd .. && git status",
+            (
+                "cd crates && cargo test && cd .. && git status",
+                "test.run",
+                30,
+            ),
+            ("cd src && ls && cd .. && git status", "fs.read", 1),
         ],
     );
     floor_with(

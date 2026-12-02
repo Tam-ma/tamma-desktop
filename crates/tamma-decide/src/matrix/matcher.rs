@@ -105,7 +105,7 @@ struct PathEvalState {
     budget_exceeded: bool,
     canon_cache: HashMap<PathBuf, Option<PathBuf>>,
     is_symlink_cache: HashMap<PathBuf, bool>,
-    tree_walk_cache: HashMap<(PathBuf, bool), TreeWalkOutcome>,
+    tree_walk_cache: HashMap<(PathBuf, bool, bool), TreeWalkOutcome>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
     git_global_url_rules_cache: Option<GitGlobalUrlRules>,
@@ -125,6 +125,10 @@ const MAX_WALK_DURATION_MS: u128 = 150;
 const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_GIT_CONFIG_ENTRIES: usize = 10_000;
 const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
+/// Round-15 perf bound: paths exceeding POSIX PATH_MAX (4096 bytes) or 128 components fail closed
+/// immediately in O(1) before any symlink/canonicalize syscalls.
+const MAX_PATH_BYTES: usize = 4096;
+const MAX_PATH_COMPONENTS: usize = 128;
 
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
@@ -1216,11 +1220,32 @@ fn glob_path_is_potentially_escaping(s: &str) -> bool {
     s.split(['/', '\\']).any(|seg| seg == "..")
 }
 
+fn path_exceeds_shape_bounds(s: &str) -> bool {
+    s.len() > MAX_PATH_BYTES || s.split(['/', '\\']).count() > MAX_PATH_COMPONENTS
+}
+
 /// Normalizes a path logically without requiring it to exist on disk, expanding `$HOME`, `$PWD`,
-/// `$(pwd)`, and leading `~/`. Unplaceable paths (`~user`, unknown `$VAR`, `$(...)`, escaping globs)
-/// are flagged so they never collapse into the run folder.
+/// `$(pwd)`, and leading `~/`. Unplaceable paths (`~user`, unknown `$VAR`, `$(...)`, escaping globs,
+/// or paths exceeding `MAX_PATH_BYTES` / `MAX_PATH_COMPONENTS`) are flagged so they never collapse
+/// into the run folder or trigger expensive per-component syscalls.
 fn resolve_logical_path(raw: &str, cwd: Option<&Path>, home: Option<&Path>) -> ResolvedPath {
+    if path_exceeds_shape_bounds(raw) {
+        return ResolvedPath {
+            path: PathBuf::from("/__tamma_oversized_path__"),
+            raw_joined: PathBuf::from("/__tamma_oversized_path__"),
+            unplaceable: true,
+            expanded_raw: String::new(),
+        };
+    }
     let (expanded_raw, mut unplaceable) = expand_known_path_vars(raw, cwd, home);
+    if path_exceeds_shape_bounds(&expanded_raw) {
+        return ResolvedPath {
+            path: PathBuf::from("/__tamma_oversized_path__"),
+            raw_joined: PathBuf::from("/__tamma_oversized_path__"),
+            unplaceable: true,
+            expanded_raw: String::new(),
+        };
+    }
     // H4: zsh `=cmd` (`EQUALS` expansion) resolves to an executable path in `$PATH` (often
     // writable under `/opt/homebrew/bin` or `/usr/local/bin`); never treat it as an in-run path.
     if expanded_raw.starts_with('=') && !expanded_raw.contains('/') && !expanded_raw.contains('\\')
@@ -1590,6 +1615,14 @@ fn resolve_logical_paths_ctx(
 ) -> Vec<ResolvedPath> {
     if ctx.is_path_budget_exceeded() {
         return Vec::new();
+    }
+    if path_exceeds_shape_bounds(raw) {
+        return vec![ResolvedPath {
+            path: PathBuf::from("/__tamma_oversized_path__"),
+            raw_joined: PathBuf::from("/__tamma_oversized_path__"),
+            unplaceable: true,
+            expanded_raw: String::new(),
+        }];
     }
     let (alts, overflow) = expand_path_braces(raw);
     if ctx.charge_path_budget(alts.len(), alts.len() > 1 || overflow) {
@@ -5248,6 +5281,11 @@ fn classify_bash_depth(
     let mut prior_git_stage_or_commit = false;
     let mut s1_in_trailing_git_run = false;
 
+    let all_and_or_pipe = prepared_segments
+        .iter()
+        .all(|(_, sep)| matches!(sep, SegmentSep::Start | SegmentSep::And | SegmentSep::Pipe));
+    let mut cd_count: usize = 0;
+
     for (seg_idx, (seg_clean, sep_before)) in prepared_segments.iter().enumerate() {
         let is_pipe_rhs = *sep_before == SegmentSep::Pipe;
 
@@ -5256,6 +5294,7 @@ fn classify_bash_depth(
         let mut probe_first = current_ctx.clone();
         probe_first.cwd = active_cwds.first().cloned().flatten();
         if let Some(cd_res) = try_apply_dir_change(seg_clean, &mut probe_first) {
+            cd_count = cd_count.saturating_add(1);
             if prior_mutated_general || prior_git_stage_or_commit {
                 any_opaque = true;
                 consider(bash_fallback(
@@ -5301,13 +5340,35 @@ fn classify_bash_depth(
             if cd_had_file_write {
                 prior_mutated_general = true;
             }
-            // H18: Never drop earlier cwds on `cd` (even across `&&`).
-            for nc in new_cwds {
-                if !active_cwds.contains(&nc) {
-                    active_cwds.push(nc);
+            // H18 + Round 15: Never drop prior cwds across `||`/`;`, env-prefixed `cd`, or when the
+            // target is not a verified existing readable directory inside `run_root`. On a pure
+            // `&&` chain into a verified existing readable in-run directory (e.g. `cd crates &&
+            // cargo test && cd .. && git status`), advance cleanly so `cd ..` returns to `run_root`
+            // without falsely evaluating `run_root/..`. Still collapse chains exceeding `MAX_ACTIVE_CWDS`.
+            let can_advance_and_chain = all_and_or_pipe
+                && cd_res.env_assignments.is_empty()
+                && active_cwds.len() == 1
+                && new_cwds.len() == 1
+                && new_cwds[0].as_deref().is_some_and(|dir| {
+                    let rp = ResolvedPath {
+                        path: normalize_path(dir),
+                        raw_joined: dir.to_path_buf(),
+                        unplaceable: false,
+                        expanded_raw: dir.to_string_lossy().into_owned(),
+                    };
+                    infer_path_scope(&rp, &current_ctx) == Some("run")
+                        && std::fs::read_dir(dir).is_ok()
+                });
+            if can_advance_and_chain {
+                active_cwds = new_cwds;
+            } else {
+                for nc in new_cwds {
+                    if !active_cwds.contains(&nc) {
+                        active_cwds.push(nc);
+                    }
                 }
             }
-            if active_cwds.len() > MAX_ACTIVE_CWDS {
+            if active_cwds.len() > MAX_ACTIVE_CWDS || cd_count > MAX_ACTIVE_CWDS {
                 active_cwds = vec![outside_unknown_cwd.clone()];
             }
             current_ctx.cwd = active_cwds.last().cloned().flatten();
@@ -6593,6 +6654,9 @@ fn is_git_readonly_subcommand(argv: &[String]) -> bool {
             | "ls-files" | "ls-tree" | "cat-file" | "rev-list" | "merge-base" | "diff-tree"
             | "diff-files" | "diff-index" | "range-diff" | "whatchanged" | "grep",
         ) => true,
+        Some("reflog") => !argv[2..]
+            .iter()
+            .any(|a| matches!(a.as_str(), "expire" | "delete" | "drop")),
         Some("branch") => {
             argv.len() == 2
                 || argv[2..].iter().all(|a| {
@@ -9123,12 +9187,12 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
             false,
         ),
         "blame" => git_blame_options_allowlisted(args),
-        "log" | "show" | "shortlog" | "rev-parse" | "describe" | "rev-list" | "ls-files"
-        | "ls-tree" | "merge-base" | "cat-file" | "range-diff" | "diff-tree" | "diff-files"
-        | "diff-index" | "whatchanged" | "grep" => check_options_against_spec(
+        "log" | "reflog" | "show" | "shortlog" | "rev-parse" | "describe" | "rev-list"
+        | "ls-files" | "ls-tree" | "merge-base" | "cat-file" | "range-diff" | "diff-tree"
+        | "diff-files" | "diff-index" | "whatchanged" | "grep" => check_options_against_spec(
             args,
             &OptionSpec::new(
-                "psqwWbBztlrivcEFPHhInq",
+                "psqwWbBztlrivcEFPHhInqg",
                 "noUGSLCMBe",
                 &[
                     "--oneline",
@@ -9155,6 +9219,7 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                     "--no-abbrev-commit",
                     "--follow",
                     "--no-follow",
+                    "--walk-reflogs",
                     "--color",
                     "--no-color",
                     "--parents",
@@ -9743,6 +9808,7 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                     "--list",
                     "--local",
                     "--worktree",
+                    "--no-includes",
                     "--show-origin",
                     "--show-scope",
                     "--null",
@@ -10827,20 +10893,94 @@ fn is_sensitive_file_path(path: &Path) -> bool {
     false
 }
 
-/// Walks a single directory tree without honouring any ignore/exclude/include filters and without
-/// skipping `node_modules`, `.git`, `target`, or hidden directories. Cached per `(root, follow_links)`
-/// in `PathEvalState` and bounded by `ctx.tree_walk_entry_cap` (500k) and `MAX_WALK_DURATION_MS` (150ms).
+/// Returns true if a `.gitignore` / `.git/info/exclude` file may contain a `!` negation rule
+/// capable of un-ignoring hidden dotfiles in ripgrep (e.g. `!.env`, `!*`), or fails to read /
+/// exceeds `MAX_GIT_CONFIG_BYTES` (fail closed). Benign template negations like `!.env.example`
+/// and `!.gitkeep` are allowed.
+fn gitignore_may_unignore_dotfile(path: &Path) -> bool {
+    let meta = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(m) => m,
+    };
+    if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
+        return true;
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    for line in content.lines() {
+        let t = line.trim();
+        if let Some(neg) = t.strip_prefix('!') {
+            let neg_lower = neg.trim().to_ascii_lowercase();
+            let benign = matches!(
+                neg_lower.as_str(),
+                ".env.example"
+                    | ".env.sample"
+                    | ".env.template"
+                    | "**/.env.example"
+                    | "**/.env.sample"
+                    | "**/.env.template"
+                    | ".gitkeep"
+                    | "**/.gitkeep"
+            );
+            if !benign {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Walks a single directory tree without honouring `.gitignore` and without skipping
+/// `node_modules`, `.git`, or `target` (except when `skip_dotfiles` is true for default `rg`
+/// invocations with no `--hidden`/`-.`/`-u`/`-g` flags and no `.rgignore`/`.ignore` or
+/// negating `.gitignore` files).
+/// Cached per `(root, follow_links, skip_dotfiles)` in `PathEvalState` and bounded by
+/// `ctx.tree_walk_entry_cap` (500k) and `MAX_WALK_DURATION_MS` (150ms).
 fn walk_single_root_for_sensitive_files(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     root_raw: &Path,
     root_key: PathBuf,
     follow_links: bool,
+    skip_dotfiles: bool,
     resolver: &dyn LevelResolver,
 ) -> TreeWalkOutcome {
+    if skip_dotfiles {
+        // Check ancestor directories up to `run_root` for `.rgignore`, `.ignore`, or a `.gitignore`
+        // (and `.git/info/exclude`) with `!` negations that can un-ignore hidden files like `!.env`.
+        let mut cur = Some(root_raw);
+        let run_root_norm = ctx.run_root.as_deref().map(normalize_path);
+        while let Some(dir) = cur {
+            if dir.join(".rgignore").exists()
+                || dir.join(".ignore").exists()
+                || gitignore_may_unignore_dotfile(&dir.join(".gitignore"))
+                || gitignore_may_unignore_dotfile(&dir.join(".git/info/exclude"))
+            {
+                return walk_single_root_for_sensitive_files(
+                    matrix,
+                    ctx,
+                    root_raw,
+                    root_key,
+                    follow_links,
+                    false,
+                    resolver,
+                );
+            }
+            if run_root_norm
+                .as_deref()
+                .is_some_and(|rr| normalize_path(dir) == rr)
+            {
+                break;
+            }
+            cur = dir.parent();
+        }
+    }
+
     if let Some(cached) = ctx.eval_state.lock().ok().and_then(|s| {
         s.tree_walk_cache
-            .get(&(root_key.clone(), follow_links))
+            .get(&(root_key.clone(), follow_links, skip_dotfiles))
             .copied()
     }) {
         return cached;
@@ -10859,8 +10999,10 @@ fn walk_single_root_for_sensitive_files(
 
     if prior_entries >= entry_cap || walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
         if let Ok(mut s) = ctx.eval_state.lock() {
-            s.tree_walk_cache
-                .insert((root_key, follow_links), TreeWalkOutcome::OverBudget);
+            s.tree_walk_cache.insert(
+                (root_key, follow_links, skip_dotfiles),
+                TreeWalkOutcome::OverBudget,
+            );
         }
         return TreeWalkOutcome::OverBudget;
     }
@@ -10869,6 +11011,7 @@ fn walk_single_root_for_sensitive_files(
     let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
     let mut local_entries: usize = 0;
     let mut outcome = TreeWalkOutcome::Clean;
+    let mut saw_rg_ignore_override = false;
     visited_dirs.insert(root_key.clone());
     queue.push_back(root_raw.to_path_buf());
 
@@ -10886,6 +11029,20 @@ fn walk_single_root_for_sensitive_files(
                 break 'bfs;
             }
             let ep = entry.path();
+            if skip_dotfiles {
+                if let Some(fname) = ep.file_name().and_then(|s| s.to_str()) {
+                    if fname == ".rgignore"
+                        || fname == ".ignore"
+                        || (fname == ".gitignore" && gitignore_may_unignore_dotfile(&ep))
+                    {
+                        saw_rg_ignore_override = true;
+                        break 'bfs;
+                    }
+                    if fname.starts_with('.') {
+                        continue;
+                    }
+                }
+            }
             if is_sensitive_file_path(&ep) {
                 outcome = TreeWalkOutcome::SensitiveFound;
                 break 'bfs;
@@ -10926,7 +11083,27 @@ fn walk_single_root_for_sensitive_files(
 
     if let Ok(mut s) = ctx.eval_state.lock() {
         s.total_tree_walk_entries = s.total_tree_walk_entries.saturating_add(local_entries);
-        s.tree_walk_cache.insert((root_key, follow_links), outcome);
+    }
+    if saw_rg_ignore_override {
+        // An inner `.rgignore` / `.ignore` could un-ignore `.env`; fall back to a full walk.
+        let full = walk_single_root_for_sensitive_files(
+            matrix,
+            ctx,
+            root_raw,
+            root_key.clone(),
+            follow_links,
+            false,
+            resolver,
+        );
+        if let Ok(mut s) = ctx.eval_state.lock() {
+            s.tree_walk_cache
+                .insert((root_key, follow_links, skip_dotfiles), full);
+        }
+        return full;
+    }
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.tree_walk_cache
+            .insert((root_key, follow_links, skip_dotfiles), outcome);
     }
     outcome
 }
@@ -11097,10 +11274,10 @@ fn walk_recursive_search_targets(
                 existing_dirs
             };
         }
-        // H14 + H26: `git diff --no-index <a> <b>` (explicit or implicit when 2 operands include
-        // a path outside the repo work tree) walks directory operands recursively (including dotfiles).
+        // H14 + H26 + H28: `git diff --no-index <a> <b>` (explicit or implicit when 2 operands
+        // include a path outside / climbing above the repo work tree) prints full file contents of
+        // directory operands recursively (including dotfiles) -> 101 when a secret is present.
         "git" if git_diff_is_effective_no_index(argv, ctx) => {
-            is_search_cmd = true;
             let operands_raw = extract_git_diff_operands(argv);
             operands = operands_raw.into_iter().map(str::to_owned).collect();
             if operands.is_empty() {
@@ -11247,6 +11424,7 @@ fn walk_recursive_search_targets(
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
     let home_norm = ctx.home_dir.as_deref().map(normalize_path);
     let rg_inspects_hidden = cmd0 != "rg"
+        || std::env::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
         || argv
             .iter()
             .skip(1)
@@ -11258,10 +11436,26 @@ fn walk_recursive_search_targets(
                         | "--no-ignore"
                         | "--no-ignore-dot"
                         | "--no-ignore-vcs"
+                        | "--no-ignore-files"
+                        | "--no-ignore-global"
+                        | "--no-ignore-parent"
+                        | "--no-ignore-exclude"
                         | "--unrestricted"
-                ) || (!a.starts_with("--")
-                    && (short_flag_contains(a, '.') || short_flag_contains(a, 'u')))
+                        | "-g"
+                        | "--glob"
+                        | "--iglob"
+                        | "--glob-case-insensitive"
+                        | "--ignore-file"
+                ) || a.starts_with("--glob=")
+                    || a.starts_with("--iglob=")
+                    || a.starts_with("--ignore-file=")
+                    || (a.starts_with("-g") && a.len() > 2)
+                    || (!a.starts_with("--")
+                        && (short_flag_contains(a, '.')
+                            || short_flag_contains(a, 'u')
+                            || short_flag_contains(a, 'g')))
             });
+    let skip_dotfiles = cmd0 == "rg" && !rg_inspects_hidden;
     let mut saw_over_budget = false;
     let mut saw_search_sensitive = false;
     let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
@@ -11312,6 +11506,7 @@ fn walk_recursive_search_targets(
                 &r.raw_joined,
                 root_key,
                 follow_links,
+                skip_dotfiles,
                 resolver,
             ) {
                 TreeWalkOutcome::SensitiveFound => {
@@ -12868,7 +13063,7 @@ fn classify_bash_segment(
                 if matches!(a, "--local" | "--worktree") {
                     has_local_or_worktree = true;
                 }
-                if matches!(a, "--global" | "--system") {
+                if is_git_config_global_or_system_flag(a) {
                     has_global_or_system = true;
                 }
                 if matches!(a, "--show-origin" | "--show-scope" | "--includes") {
@@ -12935,6 +13130,20 @@ fn classify_bash_segment(
                     && !matches!(positionals[0], "set" | "unset" | "edit")));
         let is_read_query = is_read_flag || is_v2_list_sub || is_v2_get_sub || is_single_key_read;
 
+        if has_global_or_system {
+            if let Some(act) = matrix.action_by_id("git.config.global") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        }
         if is_read_query && !has_mut_flag && options_ok && !has_global_or_system {
             if let Some(fp) = file_opt {
                 let mut rcls = classify_read(matrix, eff_ctx, fp, resolver);
@@ -14470,14 +14679,18 @@ fn load_global_git_url_rules(
     ctx: &MatchContext,
 ) -> GitGlobalUrlRules {
     let has_cmd_override = cmd_env.iter().any(|(k, _)| {
-        matches!(
-            k.as_str(),
-            "GIT_CONFIG_NOSYSTEM"
-                | "GIT_CONFIG_SYSTEM"
-                | "GIT_CONFIG_GLOBAL"
-                | "XDG_CONFIG_HOME"
-                | "HOME"
-        )
+        k.starts_with("GIT_CONFIG_KEY_")
+            || k.starts_with("GIT_CONFIG_VALUE_")
+            || matches!(
+                k.as_str(),
+                "GIT_CONFIG_NOSYSTEM"
+                    | "GIT_CONFIG_SYSTEM"
+                    | "GIT_CONFIG_GLOBAL"
+                    | "GIT_CONFIG_COUNT"
+                    | "GIT_CONFIG_PARAMETERS"
+                    | "XDG_CONFIG_HOME"
+                    | "HOME"
+            )
     });
     if !has_cmd_override {
         if let Some(hit) = ctx
@@ -14523,13 +14736,15 @@ fn load_global_git_url_rules(
     }
 
     // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
+    // L9: A missing (`NotFound`) `GIT_CONFIG_GLOBAL` file counts as empty (matches real git),
+    // while non-`NotFound` I/O errors, directories, > 1 MiB, `[include]`, or bad syntax fail closed.
     if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL") {
         if !glob_val.is_empty() {
             let rp = resolve_logical_path_for_ctx(&glob_val, base_dir, ctx);
             if rp.unplaceable {
                 rules.failed_closed = true;
             } else {
-                paths.push((rp.path, true));
+                paths.push((rp.path, false));
             }
         }
     } else if let Some(ref home) = ctx.home_dir {
@@ -14578,6 +14793,57 @@ fn load_global_git_url_rules(
             ) {
                 rules.failed_closed = true;
                 break;
+            }
+        }
+    }
+
+    // 3. L8: Honour `GIT_CONFIG_COUNT` / `GIT_CONFIG_KEY_n` / `GIT_CONFIG_VALUE_n` and
+    //    `GIT_CONFIG_PARAMETERS` (from command env prefix or process env).
+    if !rules.failed_closed
+        && env_override_value(cmd_env, "GIT_CONFIG_PARAMETERS")
+            .is_some_and(|v| !v.trim().is_empty())
+    {
+        rules.failed_closed = true;
+    }
+    if !rules.failed_closed {
+        if let Some(count_raw) = env_override_value(cmd_env, "GIT_CONFIG_COUNT") {
+            let trimmed = count_raw.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<usize>() {
+                    Ok(count) if count <= 256 => {
+                        for idx in 0..count {
+                            let k_name = format!("GIT_CONFIG_KEY_{idx}");
+                            let v_name = format!("GIT_CONFIG_VALUE_{idx}");
+                            let (Some(key), Some(val)) = (
+                                env_override_value(cmd_env, &k_name),
+                                env_override_value(cmd_env, &v_name),
+                            ) else {
+                                rules.failed_closed = true;
+                                break;
+                            };
+                            let kl = key.to_ascii_lowercase();
+                            if kl == "include.path" || kl.starts_with("includeif.") {
+                                rules.failed_closed = true;
+                                break;
+                            }
+                            if kl.starts_with("url.") && !val.is_empty() {
+                                if kl.ends_with(".insteadof") && key.len() > "url..insteadof".len()
+                                {
+                                    let base = &key[4..key.len() - ".insteadof".len()];
+                                    rules.instead_of.push((val, base.to_owned()));
+                                } else if kl.ends_with(".pushinsteadof")
+                                    && key.len() > "url..pushinsteadof".len()
+                                {
+                                    let base = &key[4..key.len() - ".pushinsteadof".len()];
+                                    rules.push_instead_of.push((val, base.to_owned()));
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        rules.failed_closed = true;
+                    }
+                }
             }
         }
     }
@@ -15114,10 +15380,126 @@ fn extract_git_diff_operands(argv: &[String]) -> Vec<&str> {
     ops
 }
 
-/// H26: Returns true when `git diff` runs in `--no-index` mode — either explicitly via `--no-index`
-/// OR implicitly per git's `builtin/diff.c` rule (exactly two path operands, counting both before
-/// and after `--`, and either operand resolves outside the run work tree or `cwd` is outside a
-/// git repository).
+/// L10: Matches `--global` / `--system` and unique unambiguous git parse-options prefixes
+/// (`--gl`, `--glo`, `--glob`, `--globa`, `--sy`, `--sys`, `--syst`, `--syste`).
+fn is_git_config_global_or_system_flag(a: &str) -> bool {
+    a.len() >= 4 && ("--global".starts_with(a) || "--system".starts_with(a))
+}
+
+/// H28: Checks purely lexically (matching git's `setup.c` / `builtin/diff.c`) whether `raw_operand`
+/// climbs above `repo_root` via `..` from `eff_cwd`, even if later components lead back inside the
+/// repo (e.g. `../run-1`, `./../run-1`, `-C src ../../run-1`).
+fn path_climbs_above_root(
+    eff_cwd: &Path,
+    raw_operand: &str,
+    repo_root: &Path,
+    ctx: &MatchContext,
+) -> bool {
+    if path_exceeds_shape_bounds(raw_operand) {
+        return true;
+    }
+    let norm_root = normalize_path(repo_root);
+    let canon_root = ctx.cached_canonicalize(repo_root);
+    let op_path = Path::new(raw_operand);
+
+    if op_path.is_absolute() {
+        let rel = op_path.strip_prefix(&norm_root).ok().or_else(|| {
+            canon_root
+                .as_deref()
+                .and_then(|cr| op_path.strip_prefix(cr).ok())
+        });
+        let Some(rel) = rel else {
+            return true;
+        };
+        let mut depth: usize = 0;
+        for comp in rel.components() {
+            match comp {
+                Component::CurDir => {}
+                Component::Normal(_) => depth += 1,
+                Component::ParentDir => {
+                    if depth == 0 {
+                        return true;
+                    }
+                    depth -= 1;
+                }
+                Component::RootDir | Component::Prefix(_) => return true,
+            }
+        }
+        return false;
+    }
+
+    let norm_cwd = normalize_path(eff_cwd);
+    let cwd_rel = norm_cwd
+        .strip_prefix(&norm_root)
+        .ok()
+        .or_else(|| {
+            canon_root
+                .as_deref()
+                .and_then(|cr| norm_cwd.strip_prefix(cr).ok())
+        })
+        .or_else(|| {
+            ctx.cached_canonicalize(eff_cwd).and_then(|cc| {
+                canon_root
+                    .as_deref()
+                    .and_then(|cr| cc.strip_prefix(cr).ok().map(Path::to_path_buf))
+                    .map(|_| Path::new("")) // handled below via owned depth
+            })
+        });
+
+    let start_depth: usize = if let Some(rel) = cwd_rel {
+        // Recompute depth accurately when canonical fallback matched.
+        if let Ok(r) = norm_cwd.strip_prefix(&norm_root) {
+            r.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        } else if let Some(r) = canon_root
+            .as_deref()
+            .and_then(|cr| norm_cwd.strip_prefix(cr).ok())
+        {
+            r.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        } else if let (Some(cc), Some(cr)) =
+            (ctx.cached_canonicalize(eff_cwd), canon_root.as_deref())
+        {
+            cc.strip_prefix(cr)
+                .map(|r| {
+                    r.components()
+                        .filter(|c| matches!(c, Component::Normal(_)))
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            rel.components()
+                .filter(|c| matches!(c, Component::Normal(_)))
+                .count()
+        }
+    } else {
+        // `eff_cwd` is already outside `repo_root`.
+        return true;
+    };
+
+    let mut depth = start_depth;
+    for comp in op_path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(_) => depth += 1,
+            Component::ParentDir => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return true,
+        }
+    }
+    false
+}
+
+/// H26 + H28: Returns true when `git diff` runs in `--no-index` mode — either explicitly via
+/// `--no-index` OR implicitly per git's `builtin/diff.c` rule (exactly two path operands, counting
+/// both before and after `--`, and either operand resolves outside OR lexically climbs above the
+/// repo work tree, or `cwd` is outside a git repository).
 fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
     if argv.get(1).map(String::as_str) != Some("diff") {
         return false;
@@ -15135,7 +15517,13 @@ fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
         return false;
     }
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    let repo_root = ctx.run_root.as_deref().or(ctx.project_root.as_deref());
     for op in &ops {
+        if let (Some(c), Some(rr)) = (cwd, repo_root) {
+            if path_climbs_above_root(c, op, rr, ctx) {
+                return true;
+            }
+        }
         for r in resolve_logical_paths_ctx(op, cwd, ctx) {
             if r.unplaceable || infer_path_scope(&r, ctx) != Some("run") {
                 return true;
@@ -15311,6 +15699,8 @@ fn classify_git_log_option(a: &str) -> Option<(GitOptArity, bool)> {
                 | "--reverse"
                 | "--follow"
                 | "--no-follow"
+                | "-g"
+                | "--walk-reflogs"
                 | "--color"
                 | "--no-color"
                 | "--abbrev-commit"
@@ -15581,6 +15971,49 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                 let a = args[i];
                 if !a.starts_with('-') {
                     // Commit revision / range positional (git log refuses non-commits).
+                    i += 1;
+                    continue;
+                }
+                let Some((_, takes_next)) = classify_git_log_option(a) else {
+                    return GitContentPolicy::Floor85;
+                };
+                if takes_next {
+                    if i + 1 >= args.len() {
+                        return GitContentPolicy::Floor85;
+                    }
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            GitContentPolicy::AllowLow
+        }
+
+        // `git reflog` / `git reflog show`: metadata-only reflog inspection using the same strict
+        // `git log` option allowlist (no `-p`/`-U`/`--raw`; mutating subcommands `expire`/`delete`/
+        // `drop` floor at 85).
+        Some("reflog") => {
+            let mut rest = argv
+                .iter()
+                .skip(2)
+                .take_while(|a| a.as_str() != "--")
+                .map(String::as_str)
+                .peekable();
+            if let Some(&first) = rest.peek() {
+                if first == "show" {
+                    rest.next();
+                } else if matches!(first, "expire" | "delete" | "drop" | "exists") {
+                    return GitContentPolicy::Floor85;
+                }
+            }
+            let args: Vec<&str> = rest.collect();
+            let mut i = 0usize;
+            while i < args.len() {
+                let a = args[i];
+                if !a.starts_with('-') {
+                    if a.contains(':') {
+                        return GitContentPolicy::Floor85;
+                    }
                     i += 1;
                     continue;
                 }
@@ -16405,7 +16838,7 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                     let is_global = argv
                         .iter()
                         .skip(2)
-                        .any(|a| matches!(a.as_str(), "--global" | "--system"));
+                        .any(|a| is_git_config_global_or_system_flag(a.as_str()));
                     let has_file_flag = argv
                         .iter()
                         .skip(2)
@@ -18496,6 +18929,10 @@ fn bash_glob_with_optional_gaps(pattern: &str, command: &str) -> bool {
 
 /// Simple wildcard matcher supporting `*` and `[0-9]` (no regex backtracking DoS).
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let lit_prefix_end = pattern.find(['*', '[']).unwrap_or(pattern.len());
+    if lit_prefix_end > 0 && !text.starts_with(&pattern[..lit_prefix_end]) {
+        return false;
+    }
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
     glob_match_slice(&p, &t)
@@ -18540,6 +18977,9 @@ fn glob_match_slice(p: &[char], t: &[char]) -> bool {
 
 /// Path-aware glob matcher supporting `**` (zero or more path segments) and `*` (within segment).
 fn path_glob_match(pattern: &str, path: &str) -> bool {
+    if path_exceeds_shape_bounds(path) {
+        return false;
+    }
     let p_segs: Vec<&str> = pattern.split('/').collect();
     let t_segs: Vec<&str> = path.split('/').collect();
     path_segs_match(&p_segs, &t_segs)
