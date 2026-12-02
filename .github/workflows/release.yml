@@ -39,6 +39,7 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -83,6 +84,7 @@ jobs:
           name: cli-${{ matrix.platform }}
           path: dist/cli/*
           if-no-files-found: error
+          retention-days: 7
 
   build-desktop:
     name: Desktop App (${{ matrix.platform }})
@@ -114,6 +116,7 @@ jobs:
             bundles: deb,appimage
             ext: tar.gz
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     defaults:
       run:
         shell: bash
@@ -240,6 +243,7 @@ jobs:
           name: desktop-${{ matrix.platform }}
           path: dist/desktop/*
           if-no-files-found: error
+          retention-days: 7
 
   publish-release:
     name: Publish GitHub Release
@@ -247,6 +251,7 @@ jobs:
     permissions:
       contents: write
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
