@@ -9,6 +9,10 @@ use std::sync::{Arc, Mutex};
 use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN};
 use crate::state::ToolKind;
 
+use super::command_map::{
+    build_command_shape, ArgKind, CommandMap, CommandShape, FormGuard, FormValidationHost,
+    MapRejectionReason, SegmentMapOutcome,
+};
 use super::{
     is_r3_fallback_action, log_fallback_hit, ActionAffects, ActionCost, ActionMatrix, ActionScope,
     ActionUndo, FallbackHit, LevelResolver, LevelSource, MatchedBy, MatrixAction, ShippedLevels,
@@ -141,6 +145,7 @@ pub struct MatchContext {
     pub run_root: Option<PathBuf>,
     pub project_root: Option<PathBuf>,
     pub scratch_root: Option<PathBuf>,
+    pub state_root: Option<PathBuf>,
     pub cwd: Option<PathBuf>,
     pub home_dir: Option<PathBuf>,
     pub test_commands: Vec<Vec<String>>,
@@ -166,6 +171,7 @@ impl Default for MatchContext {
             run_root: None,
             project_root: None,
             scratch_root: None,
+            state_root: None,
             cwd: None,
             home_dir: default_home_dir().map(canonicalize_if_exists),
             test_commands: Vec::new(),
@@ -203,6 +209,11 @@ impl MatchContext {
         self
     }
 
+    pub fn with_state_root(mut self, state_root: impl Into<PathBuf>) -> Self {
+        self.state_root = Some(canonicalize_if_exists(state_root.into()));
+        self
+    }
+
     pub fn with_cwd(mut self, cwd: impl Into<PathBuf>) -> Self {
         self.cwd = Some(canonicalize_if_exists(cwd.into()));
         self
@@ -225,6 +236,7 @@ impl MatchContext {
         c.run_root = c.run_root.map(canonicalize_if_exists);
         c.project_root = c.project_root.map(canonicalize_if_exists);
         c.scratch_root = c.scratch_root.map(canonicalize_if_exists);
+        c.state_root = c.state_root.map(canonicalize_if_exists);
         c.cwd = c.cwd.map(canonicalize_if_exists);
         c.home_dir = c.home_dir.map(canonicalize_if_exists);
         c.eval_state = Arc::new(Mutex::new(PathEvalState::default()));
@@ -379,25 +391,76 @@ pub struct Classification {
     pub parts: u16,
     pub elevated: bool,
     pub opaque_wrapper: bool,
+    pub matched_form_id: Option<String>,
+    pub command_shape: Option<CommandShape>,
     pub fallback_hit: Option<FallbackHit>,
 }
 
-/// Classifies one tool call against `matrix` using [`ShippedLevels`].
-pub fn classify_call(matrix: &ActionMatrix, ctx: &MatchContext, call: &ToolCall) -> Classification {
-    classify_call_with(matrix, ctx, call, &ShippedLevels)
+/// Headless shell classification result for the server-side test-loop publish gate and
+/// single-command Settings inspection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShellCheckResult {
+    pub classification: Classification,
+    pub matched_form_id: Option<String>,
+    pub command_shape: Option<CommandShape>,
 }
 
-/// Classifies one tool call against `matrix` using a pluggable [`LevelResolver`].
-/// Guarded with `catch_unwind` so no parser bug can ever panic the daemon; any unexpected panic
-/// fails closed to `unknown` (101).
+/// Headless entry point: classifies one shell command against `matrix` and `map` and returns
+/// the classification, matched form ID (if any), and secret-safe [`CommandShape`] (when unmatched
+/// or raised).
+pub fn check_shell_command(
+    matrix: &ActionMatrix,
+    map: &CommandMap,
+    ctx: &MatchContext,
+    command: &str,
+) -> ShellCheckResult {
+    let cls = classify_call_with_map(
+        matrix,
+        ctx,
+        &ToolCall::Bash {
+            command: command.to_owned(),
+        },
+        map,
+        &ShippedLevels,
+    );
+    let matched_form_id = cls.matched_form_id.clone();
+    let command_shape = cls.command_shape.clone();
+    ShellCheckResult {
+        classification: cls,
+        matched_form_id,
+        command_shape,
+    }
+}
+
+/// Classifies one tool call against `matrix` using [`ShippedLevels`] and an empty fail-closed
+/// [`CommandMap`] (every shell command scores `>= 85`).
+pub fn classify_call(matrix: &ActionMatrix, ctx: &MatchContext, call: &ToolCall) -> Classification {
+    classify_call_with_map(matrix, ctx, call, CommandMap::empty_ref(), &ShippedLevels)
+}
+
+/// Classifies one tool call against `matrix` using a pluggable [`LevelResolver`] and an empty
+/// fail-closed [`CommandMap`].
 pub fn classify_call_with(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     call: &ToolCall,
     resolver: &dyn LevelResolver,
 ) -> Classification {
+    classify_call_with_map(matrix, ctx, call, CommandMap::empty_ref(), resolver)
+}
+
+/// Primary narrow classification entry point: classifies one tool call against `matrix` and a
+/// pre-validated [`CommandMap`], guarded with `catch_unwind` so no parser bug can ever panic the
+/// daemon (any unexpected panic fails closed to `unknown` 101).
+pub fn classify_call_with_map(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+) -> Classification {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        classify_call_with_inner(matrix, ctx, call, resolver)
+        classify_call_with_inner(matrix, ctx, call, map, resolver)
     }))
     .unwrap_or_else(|_| unknown_classification(1))
 }
@@ -406,12 +469,13 @@ fn classify_call_with_inner(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     call: &ToolCall,
+    map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
     let eval_ctx = ctx.prepare_for_classification();
     let ctx = &eval_ctx;
     let mut result = match call {
-        ToolCall::Bash { command } => classify_bash(matrix, ctx, command, resolver),
+        ToolCall::Bash { command } => classify_bash(matrix, ctx, command, map, resolver),
         ToolCall::Read { path } => classify_read(matrix, ctx, path, resolver),
         ToolCall::Edit { path } => classify_edit(matrix, ctx, path, resolver),
         ToolCall::WebFetch { url, has_body } => {
@@ -476,6 +540,7 @@ fn classify_call_with_inner(
             opaque_wrapper: result.opaque_wrapper,
             parts: result.parts,
             facts_unknown: result.facts_unknown,
+            command_shape: result.command_shape.clone(),
         });
     }
     if ctx.log_fallbacks {
@@ -494,7 +559,7 @@ pub fn classify_step(
     ctx: &MatchContext,
     calls: &[ToolCall],
 ) -> Classification {
-    classify_step_with(matrix, ctx, calls, &ShippedLevels)
+    classify_step_with_map(matrix, ctx, calls, CommandMap::empty_ref(), &ShippedLevels)
 }
 
 /// Evaluates a multi-action step with a pluggable [`LevelResolver`].
@@ -504,8 +569,19 @@ pub fn classify_step_with(
     calls: &[ToolCall],
     resolver: &dyn LevelResolver,
 ) -> Classification {
+    classify_step_with_map(matrix, ctx, calls, CommandMap::empty_ref(), resolver)
+}
+
+/// Evaluates a multi-action step against `matrix` and a pre-validated [`CommandMap`].
+pub fn classify_step_with_map(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    calls: &[ToolCall],
+    map: &CommandMap,
+    resolver: &dyn LevelResolver,
+) -> Classification {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        classify_step_with_inner(matrix, ctx, calls, resolver)
+        classify_step_with_inner(matrix, ctx, calls, map, resolver)
     }))
     .unwrap_or_else(|_| unknown_classification(1))
 }
@@ -514,6 +590,7 @@ fn classify_step_with_inner(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     calls: &[ToolCall],
+    map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
     if calls.is_empty() {
@@ -529,7 +606,7 @@ fn classify_step_with_inner(
     let mut total_unknown: u16 = 0;
 
     for call in calls {
-        let mut c = classify_call_with(matrix, &child_ctx, call, resolver);
+        let mut c = classify_call_with_map(matrix, &child_ctx, call, map, resolver);
         total_parts = total_parts.saturating_add(c.parts.max(1));
         any_elevated |= c.elevated;
         any_opaque |= c.opaque_wrapper;
@@ -566,6 +643,7 @@ fn classify_step_with_inner(
             opaque_wrapper: winner.opaque_wrapper,
             parts: winner.parts,
             facts_unknown: winner.facts_unknown,
+            command_shape: winner.command_shape.clone(),
         };
         if ctx.log_fallbacks {
             log_fallback_hit(&hit);
@@ -596,6 +674,8 @@ fn unknown_classification(parts: u16) -> Classification {
         parts,
         elevated: false,
         opaque_wrapper: false,
+        matched_form_id: None,
+        command_shape: None,
         fallback_hit: None,
     }
 }
@@ -644,6 +724,8 @@ fn build_classification(
         parts,
         elevated,
         opaque_wrapper,
+        matched_form_id: None,
+        command_shape: None,
         fallback_hit: None,
     }
 }
@@ -2138,6 +2220,26 @@ fn classify_read(
     best.unwrap_or_else(|| unknown_classification(1))
 }
 
+fn path_is_inside_state_root(
+    resolved: &ResolvedPath,
+    canon_resolved: Option<&ResolvedPath>,
+    ctx: &MatchContext,
+) -> bool {
+    let Some(ref sr) = ctx.state_root else {
+        return false;
+    };
+    let norm_sr = normalize_path(sr);
+    resolved.path.starts_with(&norm_sr)
+        || canon_resolved.is_some_and(|cr| cr.path.starts_with(&norm_sr))
+}
+
+fn path_targets_git_metadata(resolved: &ResolvedPath) -> bool {
+    resolved
+        .path
+        .components()
+        .any(|c| matches!(c, Component::Normal(s) if s == ".git"))
+}
+
 fn classify_edit_single(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -2169,6 +2271,24 @@ fn classify_edit_single(
                 Some((canon_str, cr))
             }
         });
+
+    // Any write targeting daemon StateRoot (`$TAMMA_HOME` / `~/.tamma` / `tamma.db` /
+    // `command-map.signed.json`) is unconditionally locked at `fs.write.agent_permissions` (101).
+    if path_is_inside_state_root(resolved, canon_resolved.as_ref().map(|(_, cr)| cr), ctx) {
+        if let Some(act) = matrix.action_by_id("fs.write.agent_permissions") {
+            return build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Rule,
+                0,
+                1,
+                false,
+                false,
+            );
+        }
+        return unknown_classification(1);
+    }
 
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
@@ -3860,37 +3980,6 @@ fn is_shell_loop_header(segment: &str) -> bool {
     false
 }
 
-/// Pure stdin-only read-only pipeline filters (no file operands, no output flags).
-fn is_safe_stdin_pipeline_filter(argv: &[String]) -> bool {
-    let words: Vec<&str> = argv.iter().map(String::as_str).collect();
-    let decimal = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    match words.as_slice() {
-        ["head" | "tail"] => true,
-        ["head" | "tail", count] => count.strip_prefix('-').is_some_and(decimal),
-        ["head" | "tail", "-n", count] => decimal(count),
-        ["wc", flags @ ..] => flags
-            .iter()
-            .all(|f| matches!(*f, "-l" | "-w" | "-c" | "-m")),
-        ["sort", flags @ ..] => flags
-            .iter()
-            .all(|f| matches!(*f, "-n" | "-r" | "-u" | "-f")),
-        ["uniq", flags @ ..] => flags.iter().all(|f| matches!(*f, "-c" | "-d" | "-u")),
-        ["cut", "-f" | "-c", n] => decimal(n),
-        ["tr", from, to] => [from, to]
-            .iter()
-            .all(|s| !s.is_empty() && !s.starts_with('-')),
-        ["sed", "-n", address] => address.strip_suffix('p').is_some_and(decimal),
-        ["awk", script] => script
-            .strip_prefix("{print $")
-            .and_then(|s| s.strip_suffix('}'))
-            .is_some_and(decimal),
-        ["jq", filter] => filter
-            .strip_prefix('.')
-            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')),
-        _ => false,
-    }
-}
-
 /// Parsed single command segment with redirections separated cleanly from argv.
 struct ParsedSegment {
     argv: Vec<String>,
@@ -4254,9 +4343,10 @@ fn classify_bash(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     command: &str,
+    map: &CommandMap,
     resolver: &dyn LevelResolver,
 ) -> Classification {
-    classify_bash_depth(matrix, ctx, command, resolver, 0)
+    classify_bash_depth(matrix, ctx, command, map, resolver, 0)
 }
 
 /// Evaluates env assignments (prefix `VAR=val cmd`, `env VAR=val cmd`, `export VAR=val`) against
@@ -4301,7 +4391,14 @@ fn evaluate_env_assignments(
             consider(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
         }
         if is_command_value_env_var(name) && !val.trim().is_empty() {
-            let mut val_cls = classify_bash_depth(matrix, ctx, val, resolver, depth + 1);
+            let mut val_cls = classify_bash_depth(
+                matrix,
+                ctx,
+                val,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
             val_cls.elevated |= elevated;
             val_cls.opaque_wrapper = true;
             if val_cls.elevated {
@@ -5087,6 +5184,7 @@ fn classify_bash_depth(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     command: &str,
+    map: &CommandMap,
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
@@ -5139,11 +5237,25 @@ fn classify_bash_depth(
         defined_names.insert(fn_name.clone());
         consider(bash_fallback(matrix, ctx, resolver, false, true, 0, 1));
         if !fn_body.is_empty() {
-            let mut body_cls = classify_bash_depth(matrix, &sub_ctx, fn_body, resolver, depth + 1);
+            let mut body_cls = classify_bash_depth(
+                matrix,
+                &sub_ctx,
+                fn_body,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
             body_cls.opaque_wrapper = true;
             consider(body_cls);
             if let Some(ref uc) = unknown_cwd_ctx {
-                let mut uc_cls = classify_bash_depth(matrix, uc, fn_body, resolver, depth + 1);
+                let mut uc_cls = classify_bash_depth(
+                    matrix,
+                    uc,
+                    fn_body,
+                    CommandMap::empty_ref(),
+                    resolver,
+                    depth + 1,
+                );
                 uc_cls.opaque_wrapper = true;
                 consider(uc_cls);
             }
@@ -5157,10 +5269,24 @@ fn classify_bash_depth(
         return unknown_classification(1);
     }
     for body in &case_bodies {
-        let body_cls = classify_bash_depth(matrix, &sub_ctx, body, resolver, depth + 1);
+        let body_cls = classify_bash_depth(
+            matrix,
+            &sub_ctx,
+            body,
+            CommandMap::empty_ref(),
+            resolver,
+            depth + 1,
+        );
         consider(body_cls);
         if let Some(ref uc) = unknown_cwd_ctx {
-            consider(classify_bash_depth(matrix, uc, body, resolver, depth + 1));
+            consider(classify_bash_depth(
+                matrix,
+                uc,
+                body,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            ));
         }
     }
 
@@ -5178,23 +5304,9 @@ fn classify_bash_depth(
         return unknown_classification(1);
     }
 
-    let (segments, saw_background_amp) = split_shell_segments(effective_cmd);
+    let (segments, _saw_background_amp) = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
         return unknown_classification(u16::try_from(segments.len()).unwrap_or(u16::MAX));
-    }
-    if saw_background_amp {
-        if let Some(act) = matrix.action_by_id("process.server") {
-            consider(build_classification(
-                matrix,
-                act,
-                resolver,
-                MatchedBy::Rule,
-                0,
-                1,
-                false,
-                false,
-            ));
-        }
     }
 
     // Whole-command patterns that span pipes or backgrounding (e.g. `curl ... | sh`, `curl |& sh`,
@@ -5219,12 +5331,25 @@ fn classify_bash_depth(
         if segments[idx].is_pipe_rhs() && is_stdin_shell_interpreter(matrix, &segments[idx].text) {
             if let Some(payload) = extract_literal_pipe_payload(matrix, &segments[idx - 1].text) {
                 consider(bash_fallback(matrix, ctx, resolver, false, true, 0, 1));
-                let mut inner_cls =
-                    classify_bash_depth(matrix, &sub_ctx, &payload, resolver, depth + 1);
+                let mut inner_cls = classify_bash_depth(
+                    matrix,
+                    &sub_ctx,
+                    &payload,
+                    CommandMap::empty_ref(),
+                    resolver,
+                    depth + 1,
+                );
                 inner_cls.opaque_wrapper = true;
                 consider(inner_cls);
                 if let Some(ref uc) = unknown_cwd_ctx {
-                    let mut uc_cls = classify_bash_depth(matrix, uc, &payload, resolver, depth + 1);
+                    let mut uc_cls = classify_bash_depth(
+                        matrix,
+                        uc,
+                        &payload,
+                        CommandMap::empty_ref(),
+                        resolver,
+                        depth + 1,
+                    );
                     uc_cls.opaque_wrapper = true;
                     consider(uc_cls);
                 }
@@ -5233,13 +5358,21 @@ fn classify_bash_depth(
     }
 
     for sub_cmd in substitutions {
-        let sub_cls = classify_bash_depth(matrix, &sub_ctx, &sub_cmd, resolver, depth + 1);
+        let sub_cls = classify_bash_depth(
+            matrix,
+            &sub_ctx,
+            &sub_cmd,
+            CommandMap::empty_ref(),
+            resolver,
+            depth + 1,
+        );
         consider(sub_cls);
         if let Some(ref uc) = unknown_cwd_ctx {
             consider(classify_bash_depth(
                 matrix,
                 uc,
                 &sub_cmd,
+                CommandMap::empty_ref(),
                 resolver,
                 depth + 1,
             ));
@@ -5392,7 +5525,8 @@ fn classify_bash_depth(
         // or `git commit`. Deeper analysis still runs so 90/95/101 escalations always win.
         let prior_state_change = prior_mutated_general || prior_git_stage_or_commit;
         if prior_state_change && !s1_in_trailing_git_run {
-            let allowed_trailing_git = !prior_mutated_general
+            let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
+                && !prior_mutated_general
                 && prior_git_stage_or_commit
                 && is_s1_trailing_commit_or_verified_push_run(
                     matrix,
@@ -5404,15 +5538,17 @@ fn classify_bash_depth(
                 s1_in_trailing_git_run = true;
             } else {
                 any_opaque = true;
-                consider(bash_fallback(
-                    matrix,
-                    ctx,
-                    resolver,
-                    any_elevated,
-                    true,
-                    0,
-                    1,
+                let mut fb = bash_fallback(matrix, ctx, resolver, any_elevated, true, 0, 1);
+                fb.command_shape = Some(build_command_shape(
+                    &[],
+                    "",
+                    false,
+                    false,
+                    MapRejectionReason::S1WriteThenRead,
+                    &fb.action_id,
+                    fb.level,
                 ));
+                consider(fb);
             }
         }
 
@@ -5426,6 +5562,7 @@ fn classify_bash_depth(
                 seg_clean,
                 is_pipe_rhs,
                 &defined_names,
+                map,
                 resolver,
                 depth,
             );
@@ -5471,17 +5608,43 @@ fn classify_bash_depth(
         return unknown_classification(part_count.max(1));
     }
     drop(consider);
-    if !in_simple_subset && best.as_ref().is_none_or(|b| b.level < 85) {
-        any_opaque = true;
-        best = Some(bash_fallback(
-            matrix,
-            ctx,
-            resolver,
-            any_elevated,
-            true,
-            total_unknown,
-            part_count.max(1),
-        ));
+    if !in_simple_subset {
+        if best.as_ref().is_none_or(|b| b.level < 85) {
+            any_opaque = true;
+            let mut fb = bash_fallback(
+                matrix,
+                ctx,
+                resolver,
+                any_elevated,
+                true,
+                total_unknown,
+                part_count.max(1),
+            );
+            fb.command_shape = Some(build_command_shape(
+                &[],
+                "",
+                true,
+                false,
+                MapRejectionReason::GrammarRejected,
+                &fb.action_id,
+                fb.level,
+            ));
+            best = Some(fb);
+        } else if let Some(ref mut b) = best {
+            if b.level == 85 && b.action_id == "shell.run" {
+                any_opaque = true;
+                b.opaque_wrapper = true;
+                b.command_shape = Some(build_command_shape(
+                    &[],
+                    "",
+                    true,
+                    false,
+                    MapRejectionReason::GrammarRejected,
+                    &b.action_id,
+                    b.level,
+                ));
+            }
+        }
     }
     let mut winner = best.unwrap_or_else(|| {
         bash_fallback(
@@ -6946,1970 +7109,6 @@ fn extract_printf_var_assignments(argv: &[String]) -> Vec<(String, String)> {
     out
 }
 
-/// Option allowlist specification for a command/subcommand that can classify below 85 (A3).
-/// Long options MUST match exact names (never abbreviations). Any option outside the allowlist
-/// floors the segment at `shell.run` (85).
-struct OptionSpec {
-    short_bool: &'static str,
-    short_val: &'static str,
-    long_bool: &'static [&'static str],
-    long_val: &'static [&'static str],
-    long_opt_val: &'static [&'static str],
-    allow_numeric_short: bool,
-    allow_double_dash_paths: bool,
-}
-
-impl OptionSpec {
-    const fn new(
-        short_bool: &'static str,
-        short_val: &'static str,
-        long_bool: &'static [&'static str],
-        long_val: &'static [&'static str],
-        long_opt_val: &'static [&'static str],
-        allow_numeric_short: bool,
-    ) -> Self {
-        Self {
-            short_bool,
-            short_val,
-            long_bool,
-            long_val,
-            long_opt_val,
-            allow_numeric_short,
-            allow_double_dash_paths: false,
-        }
-    }
-
-    const fn with_double_dash_paths(mut self) -> Self {
-        self.allow_double_dash_paths = true;
-        self
-    }
-}
-
-fn check_options_against_spec(args: &[String], spec: &OptionSpec, allow_chmod_mode: bool) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            // Structural rule B2: `--` passthrough floors at 85 unless this spec explicitly
-            // guarantees operands after `--` are plain paths checked as paths.
-            return spec.allow_double_dash_paths;
-        }
-        if a == "-" || !a.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        if allow_chmod_mode && is_chmod_symbolic_mode_flag(a) {
-            i += 1;
-            continue;
-        }
-        if a.starts_with("--") {
-            if let Some((name, _val)) = a.split_once('=') {
-                if spec.long_val.contains(&name) || spec.long_opt_val.contains(&name) {
-                    i += 1;
-                    continue;
-                }
-                return false;
-            }
-            if spec.long_bool.contains(&a) || spec.long_opt_val.contains(&a) {
-                i += 1;
-                continue;
-            }
-            if spec.long_val.contains(&a) {
-                i += 2;
-                continue;
-            }
-            return false;
-        }
-        // Short flag or short-flag cluster (`-lahtr`, `-n20`, `-mmsg`, `-10`).
-        let body = &a[1..];
-        if spec.allow_numeric_short && body.bytes().all(|b| b.is_ascii_digit()) {
-            i += 1;
-            continue;
-        }
-        let mut chars = body.chars().peekable();
-        let mut consumed_next = false;
-        while let Some(ch) = chars.next() {
-            if spec.short_val.contains(ch) {
-                // Rest of token is the attached value (if any), else next argv token is the value.
-                if chars.peek().is_none() {
-                    consumed_next = true;
-                }
-                break;
-            }
-            if spec.short_bool.contains(ch) {
-                continue;
-            }
-            return false;
-        }
-        i += if consumed_next { 2 } else { 1 };
-    }
-    true
-}
-
-fn is_chmod_symbolic_mode_flag(tok: &str) -> bool {
-    let Some(rest) = tok.strip_prefix('-') else {
-        return false;
-    };
-    !rest.is_empty()
-        && rest
-            .chars()
-            .all(|c| matches!(c, 'r' | 'w' | 'x' | 'X' | 's' | 't'))
-}
-
-fn find_options_allowlisted(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if !a.starts_with('-') || a == "-" {
-            i += 1;
-            continue;
-        }
-        // Value-taking read/filter predicates:
-        if matches!(
-            a,
-            "-name"
-                | "-iname"
-                | "-path"
-                | "-ipath"
-                | "-wholename"
-                | "-iwholename"
-                | "-regex"
-                | "-iregex"
-                | "-type"
-                | "-xtype"
-                | "-maxdepth"
-                | "-mindepth"
-                | "-mtime"
-                | "-mmin"
-                | "-atime"
-                | "-amin"
-                | "-ctime"
-                | "-cmin"
-                | "-size"
-                | "-perm"
-                | "-user"
-                | "-group"
-                | "-newer"
-                | "-anewer"
-                | "-cnewer"
-                | "-regextype"
-                | "-printf"
-                | "-links"
-                | "-inum"
-                | "-samefile"
-        ) {
-            i += 2;
-            continue;
-        }
-        // Zero-arg read/filter/delete predicates (`-delete` is classified by the delete path):
-        if matches!(
-            a,
-            "-empty"
-                | "-not"
-                | "-and"
-                | "-or"
-                | "-a"
-                | "-o"
-                | "-print"
-                | "-print0"
-                | "-ls"
-                | "-prune"
-                | "-depth"
-                | "-xdev"
-                | "-mount"
-                | "-follow"
-                | "-L"
-                | "-H"
-                | "-P"
-                | "-E"
-                | "-d"
-                | "-delete"
-                | "-readable"
-                | "-writable"
-                | "-executable"
-                | "-true"
-                | "-false"
-                | "-daystart"
-                | "-ignore_readdir_race"
-                | "-noignore_readdir_race"
-                | "-noleaf"
-                | "-warn"
-                | "-nowarn"
-        ) {
-            i += 1;
-            continue;
-        }
-        return false;
-    }
-    true
-}
-
-fn go_test_options_allowlisted(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            return false;
-        }
-        if !a.starts_with('-') || a == "-" {
-            i += 1;
-            continue;
-        }
-        let name = a.split_once('=').map_or(a, |(n, _)| n);
-        if matches!(
-            name,
-            "-v" | "-race"
-                | "-short"
-                | "-failfast"
-                | "-json"
-                | "-cover"
-                | "-benchmem"
-                | "-fullpath"
-                | "-x"
-                | "-n"
-                | "-a"
-                | "-work"
-        ) {
-            i += 1;
-            continue;
-        }
-        if matches!(
-            name,
-            "-run"
-                | "-skip"
-                | "-bench"
-                | "-count"
-                | "-timeout"
-                | "-parallel"
-                | "-tags"
-                | "-coverprofile"
-                | "-covermode"
-                | "-coverpkg"
-                | "-cpu"
-                | "-benchtime"
-                | "-list"
-                | "-fuzz"
-                | "-fuzztime"
-                | "-shuffle"
-        ) {
-            i += if a.contains('=') { 1 } else { 2 };
-            continue;
-        }
-        return false;
-    }
-    true
-}
-
-/// Structural rule A3: verifies every option on commands/subcommands that can classify below 85
-/// against an explicit per-command allowlist (exact long-option names only — abbreviations fail).
-/// Returns `true` when all options are allowlisted (or the command has no allowlist because it
-/// does not have a low-level rule), and `false` when an unknown/unlisted option must floor at 85.
-fn command_options_allowlisted(cmd0: &str, argv: &[String]) -> bool {
-    if argv.len() <= 1 {
-        return true;
-    }
-    let args = &argv[1..];
-    match cmd0 {
-        "ls" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "1aAbBcCdDfFgGhHiIkKlLmMnNoOpPqQrRsStTuUvWxX@",
-                "wIT",
-                &[
-                    "--all",
-                    "--almost-all",
-                    "--author",
-                    "--directory",
-                    "--dired",
-                    "--classify",
-                    "--full-time",
-                    "--group-directories-first",
-                    "--human-readable",
-                    "--si",
-                    "--inode",
-                    "--kibibytes",
-                    "--literal",
-                    "--numeric-uid-gid",
-                    "--no-group",
-                    "--hide-control-chars",
-                    "--quote-name",
-                    "--reverse",
-                    "--recursive",
-                    "--size",
-                    "--zero",
-                    "--help",
-                    "--version",
-                ],
-                &[
-                    "--block-size",
-                    "--format",
-                    "--hide",
-                    "--ignore",
-                    "--indicator-style",
-                    "--quoting-style",
-                    "--sort",
-                    "--time",
-                    "--time-style",
-                    "--tabsize",
-                    "--width",
-                ],
-                &["--color", "--hyperlink", "--classify", "--time-style"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "cat" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "AbeEnstTuv",
-                "",
-                &[
-                    "--show-all",
-                    "--number-nonblank",
-                    "--show-ends",
-                    "--number",
-                    "--squeeze-blank",
-                    "--show-tabs",
-                    "--show-nonprinting",
-                    "--help",
-                    "--version",
-                ],
-                &[],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "head" | "tail" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "qvzfF",
-                "nc",
-                &[
-                    "--quiet",
-                    "--silent",
-                    "--verbose",
-                    "--zero-terminated",
-                    "--follow",
-                    "--retry",
-                    "--help",
-                    "--version",
-                ],
-                &[
-                    "--lines",
-                    "--bytes",
-                    "--pid",
-                    "--sleep-interval",
-                    "--max-unchanged-stats",
-                ],
-                &["--follow"],
-                true,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "wc" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "clmLw",
-                "",
-                &[
-                    "--bytes",
-                    "--chars",
-                    "--lines",
-                    "--max-line-length",
-                    "--words",
-                    "--help",
-                    "--version",
-                ],
-                &["--total"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "rg" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "aFHhiILlncoPqrsSuvwxz.",
-                "ABCdefgjmMrtT",
-                &[
-                    "--auto-hybrid-regex",
-                    "--binary",
-                    "--block-buffered",
-                    "--byte-offset",
-                    "--case-sensitive",
-                    "--column",
-                    "--count",
-                    "--count-matches",
-                    "--crlf",
-                    "--files",
-                    "--files-with-matches",
-                    "--files-without-match",
-                    "--fixed-strings",
-                    "--follow",
-                    "--glob-case-insensitive",
-                    "--heading",
-                    "--hidden",
-                    "--ignore-case",
-                    "--include-zero",
-                    "--invert-match",
-                    "--json",
-                    "--line-buffered",
-                    "--line-number",
-                    "--line-regexp",
-                    "--multiline",
-                    "--multiline-dotall",
-                    "--no-config",
-                    "--no-filename",
-                    "--no-heading",
-                    "--no-ignore",
-                    "--no-ignore-dot",
-                    "--no-ignore-exclude",
-                    "--no-ignore-files",
-                    "--no-ignore-global",
-                    "--no-ignore-messages",
-                    "--no-ignore-parent",
-                    "--no-ignore-vcs",
-                    "--no-line-number",
-                    "--no-messages",
-                    "--no-mmap",
-                    "--no-multiline",
-                    "--no-pcre2-unicode",
-                    "--no-require-git",
-                    "--no-text",
-                    "--no-unicode",
-                    "--null",
-                    "--null-data",
-                    "--one-file-system",
-                    "--only-matching",
-                    "--passthru",
-                    "--pcre2",
-                    "--pretty",
-                    "--quiet",
-                    "--search-zip",
-                    "--smart-case",
-                    "--sort-files",
-                    "--stats",
-                    "--text",
-                    "--trim",
-                    "--type-list",
-                    "--unrestricted",
-                    "--vimgrep",
-                    "--with-filename",
-                    "--word-regexp",
-                    "--help",
-                    "--version",
-                ],
-                &[
-                    "--after-context",
-                    "--before-context",
-                    "--color",
-                    "--colors",
-                    "--context",
-                    "--context-separator",
-                    "--encoding",
-                    "--engine",
-                    "--field-context-separator",
-                    "--field-match-separator",
-                    "--file",
-                    "--glob",
-                    "--iglob",
-                    "--ignore-file",
-                    "--max-columns",
-                    "--max-count",
-                    "--max-depth",
-                    "--max-filesize",
-                    "--path-separator",
-                    "--pre-glob",
-                    "--regexp",
-                    "--replace",
-                    "--sort",
-                    "--sortr",
-                    "--threads",
-                    "--type",
-                    "--type-add",
-                    "--type-clear",
-                    "--type-not",
-                ],
-                &["--color"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "grep" | "egrep" | "fgrep" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "aabcEFGHhIilLnoPqRrsTuvVwxyZz",
-                "ABCdefm",
-                &[
-                    "--extended-regexp",
-                    "--fixed-strings",
-                    "--basic-regexp",
-                    "--perl-regexp",
-                    "--ignore-case",
-                    "--no-ignore-case",
-                    "--word-regexp",
-                    "--line-regexp",
-                    "--null-data",
-                    "--no-messages",
-                    "--invert-match",
-                    "--count",
-                    "--files-without-match",
-                    "--files-with-matches",
-                    "--only-matching",
-                    "--quiet",
-                    "--silent",
-                    "--text",
-                    "--with-filename",
-                    "--no-filename",
-                    "--line-number",
-                    "--initial-tab",
-                    "--byte-offset",
-                    "--null",
-                    "--recursive",
-                    "--dereference-recursive",
-                    "--line-buffered",
-                    "--binary",
-                    "--help",
-                    "--version",
-                ],
-                &[
-                    "--regexp",
-                    "--file",
-                    "--max-count",
-                    "--after-context",
-                    "--before-context",
-                    "--context",
-                    "--binary-files",
-                    "--devices",
-                    "--directories",
-                    "--exclude",
-                    "--exclude-from",
-                    "--exclude-dir",
-                    "--include",
-                    "--label",
-                    "--color",
-                    "--colour",
-                ],
-                &["--color", "--colour"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "find" => find_options_allowlisted(args),
-        "echo" => true,
-        "printf" => {
-            check_options_against_spec(args, &OptionSpec::new("", "", &[], &[], &[], false), false)
-        }
-        "true" | "false" | ":" => true,
-        "sed" => {
-            // `-i`/`-i<suf>`/`-ni`/`--in-place[=suf]` are allowed for in-place write classification
-            // (which routes targets through `classify_edit`); `-f`/`--file` is NOT allowlisted.
-            let mut i = 0usize;
-            while i < args.len() {
-                let a = args[i].as_str();
-                if a == "--" {
-                    return true;
-                }
-                if !a.starts_with('-') || a == "-" {
-                    i += 1;
-                    continue;
-                }
-                if a.starts_with("--") {
-                    if a == "--in-place" {
-                        i += 1;
-                        continue;
-                    }
-                    if let Some(suf) = a.strip_prefix("--in-place=") {
-                        if suf.contains('/') || suf.contains('*') {
-                            return false;
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    if a == "--expression" {
-                        i += 2;
-                        continue;
-                    }
-                    if a.starts_with("--expression=") {
-                        i += 1;
-                        continue;
-                    }
-                    if matches!(
-                        a,
-                        "--quiet"
-                            | "--silent"
-                            | "--regexp-extended"
-                            | "--posix"
-                            | "--separate"
-                            | "--unbuffered"
-                            | "--null-data"
-                            | "--sandbox"
-                            | "--help"
-                            | "--version"
-                    ) {
-                        i += 1;
-                        continue;
-                    }
-                    return false;
-                }
-                // Short cluster: allow `n`, `r`, `E`, `u`, `s`, `z`, `g`, `e` (val), `i` (opt-val/BSD `''`).
-                let body = &a[1..];
-                let mut chars = body.chars().peekable();
-                let mut skip_next = false;
-                while let Some(ch) = chars.next() {
-                    if ch == 'e' {
-                        if chars.peek().is_none() {
-                            skip_next = true;
-                        }
-                        break;
-                    }
-                    if ch == 'i' {
-                        // Attached backup suffix `-i.bak` consumes the rest of the token;
-                        // reject any suffix containing `/` or `*` (C2 -> 101).
-                        let rest_suf: String = chars.collect();
-                        if rest_suf.contains('/') || rest_suf.contains('*') {
-                            return false;
-                        }
-                        // Standalone `-i ''` skips empty BSD suffix.
-                        if rest_suf.is_empty()
-                            && args.get(i + 1).is_some_and(|next| next.is_empty())
-                        {
-                            skip_next = true;
-                        }
-                        break;
-                    }
-                    if !matches!(ch, 'n' | 'r' | 'E' | 'u' | 's' | 'z' | 'g') {
-                        return false;
-                    }
-                }
-                i += if skip_next { 2 } else { 1 };
-            }
-            true
-        }
-        "mkdir" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "pv",
-                "mZ",
-                &["--parents", "--verbose", "--help", "--version"],
-                &["--mode", "--context"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "touch" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "acm",
-                "drt",
-                &["--no-create", "--no-dereference", "--help", "--version"],
-                &["--date", "--reference", "--time"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "cp" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "aAbdfHiLlPnprRsvx",
-                "St",
-                &[
-                    "--archive",
-                    "--force",
-                    "--interactive",
-                    "--link",
-                    "--dereference",
-                    "--no-clobber",
-                    "--no-dereference",
-                    "--preserve",
-                    "--parents",
-                    "--recursive",
-                    "--remove-destination",
-                    "--symbolic-link",
-                    "--update",
-                    "--verbose",
-                    "--one-file-system",
-                    "--no-target-directory",
-                    "--strip-trailing-slashes",
-                    "--help",
-                    "--version",
-                ],
-                &[
-                    "--backup",
-                    "--copy-contents",
-                    "--preserve",
-                    "--reflink",
-                    "--sparse",
-                    "--suffix",
-                    "--target-directory",
-                ],
-                &["--backup", "--preserve", "--reflink", "--sparse"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "mv" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "bfinuv",
-                "St",
-                &[
-                    "--backup",
-                    "--force",
-                    "--interactive",
-                    "--no-clobber",
-                    "--strip-trailing-slashes",
-                    "--no-target-directory",
-                    "--update",
-                    "--verbose",
-                    "--help",
-                    "--version",
-                ],
-                &["--backup", "--suffix", "--target-directory"],
-                &["--backup"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "ln" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "bdfFiLnPrsTv",
-                "St",
-                &[
-                    "--backup",
-                    "--directory",
-                    "--force",
-                    "--interactive",
-                    "--logical",
-                    "--no-dereference",
-                    "--physical",
-                    "--relative",
-                    "--symbolic",
-                    "--no-target-directory",
-                    "--verbose",
-                    "--help",
-                    "--version",
-                ],
-                &["--backup", "--suffix", "--target-directory"],
-                &["--backup"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "rm" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "dfiIrRvpP",
-                "",
-                &[
-                    "--force",
-                    "--interactive",
-                    "--one-file-system",
-                    "--no-preserve-root",
-                    "--preserve-root",
-                    "--recursive",
-                    "--dir",
-                    "--verbose",
-                    "--help",
-                    "--version",
-                ],
-                &[],
-                &["--interactive", "--preserve-root"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "rmdir" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "pv",
-                "",
-                &["--ignore-fail-on-non-empty", "--parents", "--verbose"],
-                &[],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "unlink" => check_options_against_spec(
-            args,
-            &OptionSpec::new("", "", &[], &[], &[], false).with_double_dash_paths(),
-            false,
-        ),
-        "tee" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "ai",
-                "",
-                &["--append", "--ignore-interrupts", "--help", "--version"],
-                &[],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "chmod" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "cfvRHLP",
-                "",
-                &[
-                    "--changes",
-                    "--silent",
-                    "--quiet",
-                    "--verbose",
-                    "--no-preserve-root",
-                    "--preserve-root",
-                    "--recursive",
-                    "--help",
-                    "--version",
-                ],
-                &["--reference"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            true,
-        ),
-        "chown" | "chgrp" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "cfhvRHLP",
-                "",
-                &[
-                    "--changes",
-                    "--dereference",
-                    "--no-dereference",
-                    "--silent",
-                    "--quiet",
-                    "--verbose",
-                    "--no-preserve-root",
-                    "--preserve-root",
-                    "--recursive",
-                    "--help",
-                    "--version",
-                ],
-                &["--from", "--reference"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "tar" | "bsdtar" | "gtar" if is_tar_create(cmd0, argv) || is_tar_list(cmd0, argv) => {
-            // Validate bundled old-style flags in `args[0]` (`czf`, `tzf`, `chzf`) + all `-`/`--` flags.
-            let mut start_idx = 0usize;
-            if let Some(first) = args.first() {
-                if !first.starts_with('-') && first.bytes().all(|b| b.is_ascii_alphanumeric()) {
-                    if !first.chars().all(|c| "ctvzjJphLPkOmwUfC".contains(c)) {
-                        return false;
-                    }
-                    start_idx = if first.contains('f') { 2 } else { 1 };
-                }
-            }
-            if start_idx >= args.len() {
-                return true;
-            }
-            check_options_against_spec(
-                &args[start_idx..],
-                &OptionSpec::new(
-                    "ctvzjJphLPkOmwU",
-                    "fC",
-                    &[
-                        "--create",
-                        "--list",
-                        "--verbose",
-                        "--gzip",
-                        "--gunzip",
-                        "--bzip2",
-                        "--xz",
-                        "--zstd",
-                        "--dereference",
-                        "--preserve-permissions",
-                        "--same-permissions",
-                        "--numeric-owner",
-                        "--no-same-owner",
-                        "--one-file-system",
-                        "--exclude-vcs",
-                        "--exclude-caches",
-                        "--help",
-                        "--version",
-                    ],
-                    &[
-                        "--file",
-                        "--directory",
-                        "--exclude",
-                        "--exclude-from",
-                        "--transform",
-                        "--strip-components",
-                    ],
-                    &[],
-                    false,
-                ),
-                false,
-            )
-        }
-        "zip" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "rquvjy0123456789DFgklmoS",
-                "xb",
-                &[
-                    "--recurse-paths",
-                    "--quiet",
-                    "--update",
-                    "--verbose",
-                    "--junk-paths",
-                    "--symlinks",
-                    "--filesync",
-                    "--grow",
-                    "--move",
-                    "--help",
-                    "--version",
-                ],
-                &["--exclude", "--include"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "curl" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "sSLiIvfkG46",
-                "oXHm",
-                &[
-                    "--silent",
-                    "--show-error",
-                    "--location",
-                    "--include",
-                    "--head",
-                    "--verbose",
-                    "--fail",
-                    "--fail-with-body",
-                    "--insecure",
-                    "--get",
-                    "--compressed",
-                    "--ipv4",
-                    "--ipv6",
-                    "--help",
-                ],
-                &[
-                    "--output",
-                    "--request",
-                    "--header",
-                    "--max-time",
-                    "--connect-timeout",
-                    "--retry",
-                    "--user-agent",
-                    "--referer",
-                    "--range",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "wget" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "qnvSc46",
-                "OPTt",
-                &[
-                    "--quiet",
-                    "--no-verbose",
-                    "--verbose",
-                    "--spider",
-                    "--continue",
-                    "--timestamping",
-                    "--no-clobber",
-                    "--content-disposition",
-                    "--inet4-only",
-                    "--inet6-only",
-                    "--help",
-                ],
-                &[
-                    "--output-document",
-                    "--directory-prefix",
-                    "--tries",
-                    "--timeout",
-                    "--header",
-                    "--user-agent",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "cargo" => match argv.get(1).map(String::as_str) {
-            Some("test" | "check" | "clippy" | "fmt" | "build" | "bench" | "doc") => {
-                check_options_against_spec(
-                    &argv[2..],
-                    &OptionSpec::new(
-                        "qvr",
-                        "pFj",
-                        &[
-                            "--workspace",
-                            "--all",
-                            "--all-targets",
-                            "--all-features",
-                            "--no-default-features",
-                            "--lib",
-                            "--bins",
-                            "--tests",
-                            "--benches",
-                            "--examples",
-                            "--doc",
-                            "--release",
-                            "--locked",
-                            "--frozen",
-                            "--offline",
-                            "--quiet",
-                            "--verbose",
-                            "--no-run",
-                            "--no-fail-fast",
-                            "--nocapture",
-                            "--ignored",
-                            "--include-ignored",
-                            "--exact",
-                            "--list",
-                            "--show-output",
-                            "--check",
-                            "--fix",
-                            "--allow-dirty",
-                            "--allow-staged",
-                            "--help",
-                        ],
-                        &[
-                            "--package",
-                            "--bin",
-                            "--test",
-                            "--bench",
-                            "--example",
-                            "--features",
-                            "--jobs",
-                            "--target",
-                            "--profile",
-                            "--manifest-path",
-                            "--color",
-                            "--message-format",
-                            "--test-threads",
-                            "--format",
-                            "--skip",
-                        ],
-                        &["--color"],
-                        false,
-                    ),
-                    false,
-                )
-            }
-            Some("fetch") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qv",
-                    "",
-                    &[
-                        "--locked",
-                        "--frozen",
-                        "--offline",
-                        "--quiet",
-                        "--verbose",
-                        "--help",
-                    ],
-                    &["--manifest-path", "--target", "--color"],
-                    &["--color"],
-                    false,
-                ),
-                false,
-            ),
-            Some("add") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qv",
-                    "pF",
-                    &[
-                        "--dev",
-                        "--build",
-                        "--optional",
-                        "--no-default-features",
-                        "--default-features",
-                        "--offline",
-                        "--locked",
-                        "--frozen",
-                        "--quiet",
-                        "--verbose",
-                        "--dry-run",
-                        "--help",
-                    ],
-                    &[
-                        "--package",
-                        "--features",
-                        "--rename",
-                        "--manifest-path",
-                        "--color",
-                    ],
-                    &["--color"],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "npm" => match argv.get(1).map(String::as_str) {
-            Some("test" | "run") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qs",
-                    "w",
-                    &[
-                        "--silent",
-                        "--quiet",
-                        "--verbose",
-                        "--watch",
-                        "--run",
-                        "--coverage",
-                        "--bail",
-                        "--ci",
-                        "--no-cache",
-                        "--updateSnapshot",
-                        "--if-present",
-                        "--workspaces",
-                        "--help",
-                    ],
-                    &[
-                        "--workspace",
-                        "--reporter",
-                        "--testPathPattern",
-                        "--testNamePattern",
-                        "--maxWorkers",
-                    ],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("ci") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qs",
-                    "w",
-                    &[
-                        "--ignore-scripts",
-                        "--prefer-offline",
-                        "--offline",
-                        "--no-audit",
-                        "--no-fund",
-                        "--silent",
-                        "--quiet",
-                        "--workspaces",
-                        "--help",
-                    ],
-                    &["--workspace", "--loglevel", "--omit", "--include"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("install" | "i") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "DESOqs",
-                    "w",
-                    &[
-                        "--save",
-                        "--save-dev",
-                        "--save-exact",
-                        "--save-optional",
-                        "--save-peer",
-                        "--no-save",
-                        "--ignore-scripts",
-                        "--prefer-offline",
-                        "--offline",
-                        "--no-audit",
-                        "--no-fund",
-                        "--silent",
-                        "--quiet",
-                        "--workspaces",
-                        "--package-lock-only",
-                        "--help",
-                    ],
-                    &["--workspace", "--loglevel"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "pnpm" => match argv.get(1).map(String::as_str) {
-            Some("test" | "run") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qs",
-                    "",
-                    &[
-                        "--silent",
-                        "--quiet",
-                        "--verbose",
-                        "--watch",
-                        "--run",
-                        "--coverage",
-                        "--bail",
-                        "--ci",
-                        "--no-cache",
-                        "--if-present",
-                        "--recursive",
-                        "--help",
-                    ],
-                    &[
-                        "--filter",
-                        "--reporter",
-                        "--testPathPattern",
-                        "--maxWorkers",
-                    ],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("install" | "i") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qs",
-                    "",
-                    &[
-                        "--frozen-lockfile",
-                        "--offline",
-                        "--prefer-offline",
-                        "--ignore-scripts",
-                        "--silent",
-                        "--quiet",
-                        "--prod",
-                        "--dev",
-                        "--help",
-                    ],
-                    &["--filter", "--reporter", "--loglevel"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("add") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "DEOPwqs",
-                    "",
-                    &[
-                        "--save-dev",
-                        "--save-exact",
-                        "--save-optional",
-                        "--save-prod",
-                        "--save-peer",
-                        "--workspace-root",
-                        "--ignore-scripts",
-                        "--offline",
-                        "--prefer-offline",
-                        "--silent",
-                        "--quiet",
-                        "--help",
-                    ],
-                    &["--filter", "--reporter"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "yarn" => match argv.get(1).map(String::as_str) {
-            Some("test" | "run") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qs",
-                    "",
-                    &[
-                        "--silent",
-                        "--quiet",
-                        "--verbose",
-                        "--watch",
-                        "--run",
-                        "--coverage",
-                        "--bail",
-                        "--ci",
-                        "--help",
-                    ],
-                    &["--reporter", "--testPathPattern", "--maxWorkers"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("install") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qs",
-                    "",
-                    &[
-                        "--immutable",
-                        "--frozen-lockfile",
-                        "--offline",
-                        "--ignore-scripts",
-                        "--silent",
-                        "--quiet",
-                        "--help",
-                    ],
-                    &[],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("add") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "DEOPWqs",
-                    "",
-                    &[
-                        "--dev",
-                        "--exact",
-                        "--optional",
-                        "--peer",
-                        "--tilde",
-                        "--ignore-scripts",
-                        "--offline",
-                        "--silent",
-                        "--quiet",
-                        "--help",
-                    ],
-                    &[],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "pip" | "pip3" => match argv.get(1).map(String::as_str) {
-            Some("install") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qvU",
-                    "r",
-                    &[
-                        "--no-deps",
-                        "--no-cache-dir",
-                        "--quiet",
-                        "--verbose",
-                        "--upgrade",
-                        "--dry-run",
-                        "--prefer-binary",
-                        "--no-build-isolation",
-                        "--help",
-                    ],
-                    &["--requirement", "--constraint", "--only-binary"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "bundle" => match argv.get(1).map(String::as_str) {
-            Some("install") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "qV",
-                    "j",
-                    &[
-                        "--quiet",
-                        "--verbose",
-                        "--local",
-                        "--deployment",
-                        "--frozen",
-                        "--no-cache",
-                        "--help",
-                    ],
-                    &["--jobs", "--retry", "--without"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "dotnet" => match argv.get(1).map(String::as_str) {
-            Some("restore") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "",
-                    "vr",
-                    &[
-                        "--locked-mode",
-                        "--no-cache",
-                        "--force",
-                        "--no-dependencies",
-                        "--help",
-                    ],
-                    &["--verbosity", "--runtime"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("add") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "",
-                    "vf",
-                    &["--prerelease", "--no-restore", "--help"],
-                    &["--version", "--framework"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            Some("ef") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "v",
-                    "pcs",
-                    &["--verbose", "--no-build", "--help"],
-                    &["--project", "--startup-project", "--context"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "pytest" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "vqxs",
-                "km",
-                &[
-                    "--verbose",
-                    "--quiet",
-                    "--exitfirst",
-                    "--collect-only",
-                    "--lf",
-                    "--last-failed",
-                    "--ff",
-                    "--failed-first",
-                    "--no-header",
-                    "--help",
-                ],
-                &[
-                    "--maxfail",
-                    "--tb",
-                    "--capture",
-                    "--durations",
-                    "--rootdir",
-                    "--ignore",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "go" => match argv.get(1).map(String::as_str) {
-            Some("test") => go_test_options_allowlisted(&argv[2..]),
-            Some("mod") if argv.get(2).map(String::as_str) == Some("download") => {
-                check_options_against_spec(
-                    &argv[3..],
-                    &OptionSpec::new("x", "", &["-json", "--json"], &[], &[], false),
-                    false,
-                )
-            }
-            Some("get") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new("utvd", "", &[], &[], &[], false),
-                false,
-            ),
-            _ => false,
-        },
-        "gh" => gh_subcommand_options_allowlisted(argv),
-        "kubectl" => kubectl_options_allowlisted(argv),
-        "terraform" => match argv.get(1).map(String::as_str) {
-            Some("plan") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "",
-                    "",
-                    &[
-                        "-no-color",
-                        "--no-color",
-                        "-compact-warnings",
-                        "-detailed-exitcode",
-                        "-refresh-only",
-                        "-help",
-                        "--help",
-                    ],
-                    &["-lock", "-refresh", "-target"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "psql" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "tAqX",
-                "hpUdc",
-                &[
-                    "--no-psqlrc",
-                    "--csv",
-                    "--tuples-only",
-                    "--no-align",
-                    "--quiet",
-                    "--help",
-                ],
-                &["--host", "--port", "--username", "--dbname", "--command"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "swift" => match argv.get(1).map(String::as_str) {
-            Some("build" | "test") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new(
-                    "vq",
-                    "c",
-                    &[
-                        "--parallel",
-                        "--verbose",
-                        "--quiet",
-                        "--enable-test-discovery",
-                        "--help",
-                    ],
-                    &["--configuration", "--filter", "--target", "--product"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "xcodebuild" => xcodebuild_options_allowlisted(args),
-        "xcrun" => {
-            argv.get(1).map(String::as_str) == Some("simctl")
-                && argv.get(2).is_some_and(|sub| {
-                    matches!(
-                        sub.as_str(),
-                        "list"
-                            | "boot"
-                            | "shutdown"
-                            | "launch"
-                            | "install"
-                            | "terminate"
-                            | "io"
-                            | "openurl"
-                            | "status_bar"
-                    )
-                })
-                && check_options_against_spec(
-                    &argv[3..],
-                    &OptionSpec::new(
-                        "j",
-                        "",
-                        &["--json", "--console", "--console-pty", "--help"],
-                        &[],
-                        &[],
-                        false,
-                    ),
-                    false,
-                )
-        }
-        "prisma" => match (
-            argv.get(1).map(String::as_str),
-            argv.get(2).map(String::as_str),
-        ) {
-            (Some("migrate"), Some("dev")) => check_options_against_spec(
-                &argv[3..],
-                &OptionSpec::new(
-                    "",
-                    "",
-                    &["--create-only", "--skip-seed", "--skip-generate", "--help"],
-                    &["--name"],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            (Some("migrate"), Some("reset")) => check_options_against_spec(
-                &argv[3..],
-                &OptionSpec::new(
-                    "f",
-                    "",
-                    &["--force", "--skip-seed", "--skip-generate", "--help"],
-                    &[],
-                    &[],
-                    false,
-                ),
-                false,
-            ),
-            _ => false,
-        },
-        "rails" => {
-            argv.get(1)
-                .is_some_and(|s| matches!(s.as_str(), "db:migrate" | "db:drop"))
-                && argv[2..].is_empty()
-        }
-        "alembic" => match argv.get(1).map(String::as_str) {
-            Some("upgrade") => check_options_against_spec(
-                &argv[2..],
-                &OptionSpec::new("", "", &["--sql", "--help"], &["--tag"], &[], false),
-                false,
-            ),
-            _ => false,
-        },
-        "dropdb" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "e",
-                "hpU",
-                &["--if-exists", "--echo", "--help"],
-                &["--host", "--port", "--username"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "git" => git_subcommand_options_allowlisted(argv),
-        // Structural rule B1: any command without an explicit allowlist spec floors at 85
-        // (including `docker run`, `docker compose up`, `podman run`, `docker build` per B4).
-        _ => false,
-    }
-}
-
-fn gh_subcommand_options_allowlisted(argv: &[String]) -> bool {
-    let sub1 = argv.get(1).map(String::as_str);
-    let sub2 = argv.get(2).map(String::as_str);
-    match (sub1, sub2) {
-        (Some("pr"), Some("view" | "list" | "checks" | "diff")) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "w",
-                "RLsBql",
-                &[
-                    "--web",
-                    "--comments",
-                    "--watch",
-                    "--required",
-                    "--fail-fast",
-                    "--name-only",
-                    "--patch",
-                    "--draft",
-                    "--help",
-                ],
-                &[
-                    "--repo",
-                    "--limit",
-                    "--state",
-                    "--base",
-                    "--head",
-                    "--author",
-                    "--assignee",
-                    "--label",
-                    "--search",
-                    "--json",
-                    "--jq",
-                    "--color",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        (
-            Some("pr"),
-            Some("ready" | "reopen" | "close" | "comment" | "create" | "edit" | "review" | "merge"),
-        ) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "dFcabtrsmw",
-                "RBl",
-                &[
-                    "--draft",
-                    "--undo",
-                    "--fill",
-                    "--fill-first",
-                    "--comment",
-                    "--approve",
-                    "--request-changes",
-                    "--squash",
-                    "--merge",
-                    "--rebase",
-                    "--auto",
-                    "--delete-branch",
-                    "--delete-local-branch",
-                    "--admin",
-                    "--web",
-                    "--help",
-                ],
-                &[
-                    "--repo",
-                    "--title",
-                    "--body",
-                    "--base",
-                    "--head",
-                    "--add-label",
-                    "--remove-label",
-                    "--add-reviewer",
-                    "--remove-reviewer",
-                    "--add-assignee",
-                    "--remove-assignee",
-                    "--milestone",
-                    "--subject",
-                    "--match-head-commit",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        (Some("run"), Some("view" | "list" | "rerun")) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "wv",
-                "RLwbu",
-                &[
-                    "--log",
-                    "--log-failed",
-                    "--verbose",
-                    "--web",
-                    "--failed",
-                    "--debug",
-                    "--help",
-                ],
-                &[
-                    "--repo",
-                    "--limit",
-                    "--workflow",
-                    "--branch",
-                    "--user",
-                    "--status",
-                    "--job",
-                    "--json",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        (Some("issue"), Some("view" | "list" | "edit" | "comment" | "create" | "close")) => {
-            check_options_against_spec(
-                &argv[3..],
-                &OptionSpec::new(
-                    "w",
-                    "RLsla",
-                    &["--web", "--comments", "--help"],
-                    &[
-                        "--repo",
-                        "--limit",
-                        "--state",
-                        "--label",
-                        "--assignee",
-                        "--author",
-                        "--milestone",
-                        "--search",
-                        "--json",
-                        "--title",
-                        "--body",
-                        "--add-label",
-                        "--remove-label",
-                        "--add-assignee",
-                        "--remove-assignee",
-                        "--reason",
-                    ],
-                    &[],
-                    false,
-                ),
-                false,
-            )
-        }
-        (Some("release"), Some("create")) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "dp",
-                "Rtn",
-                &[
-                    "--draft",
-                    "--prerelease",
-                    "--generate-notes",
-                    "--latest",
-                    "--help",
-                ],
-                &["--repo", "--title", "--notes", "--target"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        (Some("workflow"), Some("run")) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "",
-                "RrfF",
-                &["--help"],
-                &["--repo", "--ref", "--raw-field", "--field"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        (Some("repo"), Some("fork" | "edit")) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "",
-                "Rd",
-                &["--clone", "--remote", "--default-branch-only", "--help"],
-                &[
-                    "--repo",
-                    "--description",
-                    "--homepage",
-                    "--org",
-                    "--fork-name",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        (Some("label"), Some("create" | "edit")) => check_options_against_spec(
-            &argv[3..],
-            &OptionSpec::new(
-                "f",
-                "Rcd",
-                &["--force", "--help"],
-                &["--repo", "--color", "--description", "--name"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        _ => false,
-    }
-}
-
-fn kubectl_options_allowlisted(argv: &[String]) -> bool {
-    let sub = argv.get(1).map(String::as_str);
-    match sub {
-        Some("get" | "describe" | "logs" | "scale") => check_options_against_spec(
-            &argv[2..],
-            &OptionSpec::new(
-                "Afwp",
-                "nolc",
-                &[
-                    "--all-namespaces",
-                    "--follow",
-                    "--previous",
-                    "--timestamps",
-                    "--watch",
-                    "--show-labels",
-                    "--no-headers",
-                    "--help",
-                ],
-                &[
-                    "--namespace",
-                    "--output",
-                    "--selector",
-                    "--container",
-                    "--tail",
-                    "--since",
-                    "--since-time",
-                    "--replicas",
-                    "--context",
-                    "--sort-by",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        Some("rollout") if argv.get(2).map(String::as_str) == Some("restart") => {
-            check_options_against_spec(
-                &argv[3..],
-                &OptionSpec::new(
-                    "",
-                    "nl",
-                    &["--help"],
-                    &["--namespace", "--selector", "--context"],
-                    &[],
-                    false,
-                ),
-                false,
-            )
-        }
-        _ => false,
-    }
-}
-
-fn xcodebuild_options_allowlisted(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            return false;
-        }
-        if !a.starts_with('-') {
-            // H5: Any `NAME=value` build setting (`SYMROOT`, `DSTROOT`, `OBJROOT`,
-            // `CONFIGURATION_BUILD_DIR`, `INSTALL_PATH`, etc.) or `install` action floors at 85.
-            if a.contains('=') || matches!(a, "install" | "installsrc" | "installhdrs") {
-                return false;
-            }
-            i += 1;
-            continue;
-        }
-        if matches!(
-            a,
-            "-scheme"
-                | "-workspace"
-                | "-project"
-                | "-destination"
-                | "-configuration"
-                | "-sdk"
-                | "-target"
-                | "-derivedDataPath"
-                | "-resultBundlePath"
-                | "-archivePath"
-        ) {
-            i += 2;
-            continue;
-        }
-        if matches!(
-            a,
-            "-quiet" | "-showBuildSettings" | "-list" | "-version" | "-help"
-        ) {
-            i += 1;
-            continue;
-        }
-        return false;
-    }
-    true
-}
-
 /// Structural rule H6: returns `true` when `kubectl` reveals Kubernetes Secret values:
 /// - `kubectl get secret(s)` / `secret/<name>` / `pods,secrets` with `-o`/`--output` other than `name`
 ///   (or `--raw` targeting secrets), or
@@ -9057,772 +7256,6 @@ fn kubectl_reveals_secrets(argv: &[String]) -> bool {
     output_fmt
         .as_deref()
         .is_some_and(|fmt| !fmt.eq_ignore_ascii_case("name"))
-}
-
-fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
-    let Some(sub) = argv.get(1).map(String::as_str) else {
-        return true;
-    };
-    // Unpeeled global flag (e.g. `git --unknown-global status` or `git --exec-pat=./x status`):
-    if sub.starts_with('-') {
-        return sub == "--exec-path" && argv.len() == 2;
-    }
-    let args = &argv[2..];
-    match sub {
-        "status" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "sbzv",
-                "u",
-                &[
-                    "--short",
-                    "--branch",
-                    "--porcelain",
-                    "--long",
-                    "--verbose",
-                    "--ignored",
-                    "--renames",
-                    "--no-renames",
-                    "--show-stash",
-                    "--ahead-behind",
-                    "--no-ahead-behind",
-                    "--untracked-files",
-                    "--help",
-                ],
-                &[
-                    "--porcelain",
-                    "--untracked-files",
-                    "--ignored",
-                    "--ignore-submodules",
-                    "--column",
-                ],
-                &[
-                    "--porcelain",
-                    "--untracked-files",
-                    "--ignored",
-                    "--ignore-submodules",
-                    "--column",
-                ],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "diff" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "pqsUwWbBz",
-                "UCM",
-                &[
-                    "--cached",
-                    "--staged",
-                    "--stat",
-                    "--numstat",
-                    "--shortstat",
-                    "--summary",
-                    "--patch",
-                    "--no-patch",
-                    "--raw",
-                    "--name-only",
-                    "--name-status",
-                    "--check",
-                    "--compact-summary",
-                    "--color",
-                    "--no-color",
-                    "--color-words",
-                    "--word-diff",
-                    "--ignore-space-change",
-                    "--ignore-all-space",
-                    "--ignore-blank-lines",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--no-index",
-                    "--minimal",
-                    "--patience",
-                    "--histogram",
-                    "--full-index",
-                    "--binary",
-                    "--quiet",
-                    "--exit-code",
-                    "--no-renames",
-                    "--find-renames",
-                    "--find-copies",
-                    "--relative",
-                    "--merge-base",
-                    "--no-prefix",
-                    "--function-context",
-                    "--help",
-                ],
-                &[
-                    "--unified",
-                    "--diff-filter",
-                    "--output",
-                    "--color",
-                    "--color-moved",
-                    "--color-words",
-                    "--word-diff",
-                    "--algorithm",
-                    "--src-prefix",
-                    "--dst-prefix",
-                    "--inter-hunk-context",
-                    "--relative",
-                    "--submodule",
-                    "--ignore-submodules",
-                ],
-                &[
-                    "--color",
-                    "--color-moved",
-                    "--color-words",
-                    "--word-diff",
-                    "--stat",
-                    "--find-renames",
-                    "--find-copies",
-                    "--relative",
-                    "--ignore-submodules",
-                    "--submodule",
-                ],
-                true,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "blame" => git_blame_options_allowlisted(args),
-        "log" | "reflog" | "show" | "shortlog" | "rev-parse" | "describe" | "rev-list"
-        | "ls-files" | "ls-tree" | "merge-base" | "cat-file" | "range-diff" | "diff-tree"
-        | "diff-files" | "diff-index" | "whatchanged" | "grep" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "psqwWbBztlrivcEFPHhInqg",
-                "noUGSLCMBe",
-                &[
-                    "--oneline",
-                    "--graph",
-                    "--decorate",
-                    "--no-decorate",
-                    "--all",
-                    "--stat",
-                    "--numstat",
-                    "--shortstat",
-                    "--name-only",
-                    "--name-status",
-                    "--patch",
-                    "--no-patch",
-                    "--raw",
-                    "--summary",
-                    "--first-parent",
-                    "--merges",
-                    "--no-merges",
-                    "--reverse",
-                    "--topo-order",
-                    "--date-order",
-                    "--abbrev-commit",
-                    "--no-abbrev-commit",
-                    "--follow",
-                    "--no-follow",
-                    "--walk-reflogs",
-                    "--color",
-                    "--no-color",
-                    "--parents",
-                    "--boundary",
-                    "--left-right",
-                    "--cherry-pick",
-                    "--cherry-mark",
-                    "--ancestry-path",
-                    "--simplify-by-decoration",
-                    "--tags",
-                    "--branches",
-                    "--remotes",
-                    "--show-toplevel",
-                    "--abbrev-ref",
-                    "--short",
-                    "--verify",
-                    "--git-dir",
-                    "--git-common-dir",
-                    "--is-inside-work-tree",
-                    "--symbolic-full-name",
-                    "--always",
-                    "--dirty",
-                    "--long",
-                    "--exact-match",
-                    "--cached",
-                    "--others",
-                    "--ignored",
-                    "--exclude-standard",
-                    "--quiet",
-                    "--porcelain",
-                    "--line-porcelain",
-                    "--incremental",
-                    "--root",
-                    "--count",
-                    "--is-ancestor",
-                    "--fork-point",
-                    "--octopus",
-                    "--no-ext-diff",
-                    "--no-textconv",
-                    "--line-number",
-                    "--ignore-case",
-                    "--fixed-strings",
-                    "--extended-regexp",
-                    "--files-with-matches",
-                    "--word-regexp",
-                    "--invert-match",
-                    "--help",
-                    "--pretty",
-                    "--no-notes",
-                ],
-                &[
-                    "--max-count",
-                    "--since",
-                    "--after",
-                    "--until",
-                    "--before",
-                    "--author",
-                    "--committer",
-                    "--grep",
-                    "--date",
-                    "--glob",
-                    "--exclude",
-                    "--skip",
-                    "--output",
-                    "--diff-filter",
-                    "--unified",
-                    "--decorate",
-                ],
-                &[
-                    "--color",
-                    "--decorate",
-                    "--pretty",
-                    "--format",
-                    "--stat",
-                    "--dirty",
-                    "--abbrev",
-                    "--abbrev-ref",
-                ],
-                true,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "fetch" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "afknpPqtv46",
-                "j",
-                &[
-                    "--all",
-                    "--append",
-                    "--atomic",
-                    "--dry-run",
-                    "--force",
-                    "--keep",
-                    "--multiple",
-                    "--no-auto-gc",
-                    "--no-auto-maintenance",
-                    "--no-write-fetch-head",
-                    "--prune",
-                    "--prune-tags",
-                    "--no-tags",
-                    "--tags",
-                    "--quiet",
-                    "--verbose",
-                    "--progress",
-                    "--no-progress",
-                    "--unshallow",
-                    "--update-shallow",
-                    "--ipv4",
-                    "--ipv6",
-                    "--stdin",
-                    "--set-upstream",
-                    "--show-forced-updates",
-                    "--no-show-forced-updates",
-                    "--help",
-                ],
-                &[
-                    "--depth",
-                    "--deepen",
-                    "--shallow-since",
-                    "--shallow-exclude",
-                    "--negotiation-tip",
-                    "--refmap",
-                    "--jobs",
-                    "--filter",
-                    "--recurse-submodules",
-                    "--submodule-prefix",
-                    "--server-option",
-                ],
-                &["--recurse-submodules"],
-                false,
-            ),
-            false,
-        ),
-        "ls-remote" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "htq",
-                "",
-                &[
-                    "--heads",
-                    "--branches",
-                    "--tags",
-                    "--refs",
-                    "--quiet",
-                    "--exit-code",
-                    "--get-url",
-                    "--symref",
-                    "--help",
-                ],
-                &["--sort", "--server-option"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "pull" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "fqvr",
-                "sX",
-                &[
-                    "--quiet",
-                    "--verbose",
-                    "--rebase",
-                    "--no-rebase",
-                    "--ff",
-                    "--no-ff",
-                    "--ff-only",
-                    "--squash",
-                    "--no-squash",
-                    "--commit",
-                    "--no-commit",
-                    "--edit",
-                    "--no-edit",
-                    "--autostash",
-                    "--no-autostash",
-                    "--stat",
-                    "--no-stat",
-                    "--log",
-                    "--no-log",
-                    "--allow-unrelated-histories",
-                    "--all",
-                    "--prune",
-                    "--tags",
-                    "--no-tags",
-                    "--force",
-                    "--progress",
-                    "--no-progress",
-                    "--help",
-                ],
-                &[
-                    "--strategy",
-                    "--strategy-option",
-                    "--depth",
-                    "--deepen",
-                    "--jobs",
-                    "--recurse-submodules",
-                    "--server-option",
-                ],
-                &["--rebase", "--recurse-submodules"],
-                false,
-            ),
-            false,
-        ),
-        "add" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "nvfipueAN",
-                "",
-                &[
-                    "--dry-run",
-                    "--verbose",
-                    "--force",
-                    "--interactive",
-                    "--patch",
-                    "--update",
-                    "--all",
-                    "--no-ignore-removal",
-                    "--no-all",
-                    "--ignore-removal",
-                    "--intent-to-add",
-                    "--refresh",
-                    "--ignore-errors",
-                    "--ignore-missing",
-                    "--renormalize",
-                    "--sparse",
-                    "--help",
-                ],
-                &["--chmod"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "commit" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "apqvsSeao",
-                "mFtcC",
-                &[
-                    "--all",
-                    "--patch",
-                    "--reset-author",
-                    "--short",
-                    "--branch",
-                    "--porcelain",
-                    "--long",
-                    "--null",
-                    "--signoff",
-                    "--no-signoff",
-                    "--no-edit",
-                    "--edit",
-                    "--amend",
-                    "--no-post-rewrite",
-                    "--include",
-                    "--only",
-                    "--allow-empty",
-                    "--allow-empty-message",
-                    "--verbose",
-                    "--quiet",
-                    "--dry-run",
-                    "--status",
-                    "--no-status",
-                    "--gpg-sign",
-                    "--no-gpg-sign",
-                    "--no-verify",
-                    "--verify",
-                    "--help",
-                ],
-                &[
-                    "--message",
-                    "--file",
-                    "--template",
-                    "--author",
-                    "--date",
-                    "--cleanup",
-                    "--trailer",
-                    "--fixup",
-                    "--squash",
-                    "--reuse-message",
-                    "--reedit-message",
-                    "--gpg-sign",
-                ],
-                &["--gpg-sign", "--cleanup", "--untracked-files"],
-                false,
-            ),
-            false,
-        ),
-        "switch" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "dqfmt",
-                "cC",
-                &[
-                    "--detach",
-                    "--guess",
-                    "--no-guess",
-                    "--force",
-                    "--discard-changes",
-                    "--merge",
-                    "--quiet",
-                    "--progress",
-                    "--no-progress",
-                    "--track",
-                    "--no-track",
-                    "--ignore-other-worktrees",
-                    "--recurse-submodules",
-                    "--no-recurse-submodules",
-                    "--help",
-                ],
-                &["--create", "--force-create", "--conflict", "--orphan"],
-                &["--track"],
-                false,
-            ),
-            false,
-        ),
-        "branch" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "alrvdDfmMcuq",
-                "t",
-                &[
-                    "--list",
-                    "--all",
-                    "--remotes",
-                    "--verbose",
-                    "--delete",
-                    "--force",
-                    "--move",
-                    "--copy",
-                    "--create-reflog",
-                    "--show-current",
-                    "--merged",
-                    "--no-merged",
-                    "--contains",
-                    "--no-contains",
-                    "--track",
-                    "--no-track",
-                    "--unset-upstream",
-                    "--quiet",
-                    "--color",
-                    "--no-color",
-                    "--help",
-                ],
-                &[
-                    "--sort",
-                    "--format",
-                    "--points-at",
-                    "--set-upstream-to",
-                    "--merged",
-                    "--no-merged",
-                    "--contains",
-                    "--no-contains",
-                    "--abbrev",
-                ],
-                &["--color", "--track", "--abbrev"],
-                false,
-            ),
-            false,
-        ),
-        "stash" => {
-            if matches!(args.first().map(String::as_str), Some("list" | "show")) {
-                check_options_against_spec(
-                    &args[1..],
-                    &OptionSpec::new(
-                        "",
-                        "",
-                        &[
-                            "--oneline",
-                            "--pretty",
-                            "--stat",
-                            "--name-only",
-                            "--color",
-                            "--no-color",
-                            "--help",
-                        ],
-                        &[],
-                        &["--format", "--pretty", "--color", "--stat"],
-                        false,
-                    ),
-                    false,
-                )
-            } else {
-                check_options_against_spec(
-                    args,
-                    &OptionSpec::new(
-                        "pkiqS",
-                        "m",
-                        &[
-                            "--patch",
-                            "--keep-index",
-                            "--no-keep-index",
-                            "--index",
-                            "--quiet",
-                            "--staged",
-                            "--stat",
-                            "--help",
-                        ],
-                        &["--message"],
-                        &[],
-                        false,
-                    ),
-                    false,
-                )
-            }
-        }
-        "tag" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "asudfvl",
-                "mFn",
-                &[
-                    "--annotate",
-                    "--sign",
-                    "--no-sign",
-                    "--delete",
-                    "--verify",
-                    "--list",
-                    "--force",
-                    "--contains",
-                    "--no-contains",
-                    "--merged",
-                    "--no-merged",
-                    "--help",
-                ],
-                &[
-                    "--message",
-                    "--file",
-                    "--local-user",
-                    "--cleanup",
-                    "--sort",
-                    "--format",
-                    "--points-at",
-                    "--contains",
-                    "--no-contains",
-                    "--merged",
-                    "--no-merged",
-                ],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "push" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "fnquv46",
-                "",
-                &[
-                    "--tags",
-                    "--dry-run",
-                    "--porcelain",
-                    "--delete",
-                    "--force",
-                    "--force-with-lease",
-                    "--force-if-includes",
-                    "--set-upstream",
-                    "--prune",
-                    "--quiet",
-                    "--verbose",
-                    "--progress",
-                    "--no-progress",
-                    "--no-verify",
-                    "--verify",
-                    "--atomic",
-                    "--signed",
-                    "--no-signed",
-                    "--ipv4",
-                    "--ipv6",
-                    "--help",
-                ],
-                &["--force-with-lease", "--recurse-submodules"],
-                &["--force-with-lease", "--signed", "--recurse-submodules"],
-                false,
-            ),
-            false,
-        ),
-        "worktree" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "fdq",
-                "bB",
-                &[
-                    "--force",
-                    "--detach",
-                    "--checkout",
-                    "--no-checkout",
-                    "--guess-remote",
-                    "--no-guess-remote",
-                    "--track",
-                    "--no-track",
-                    "--lock",
-                    "--quiet",
-                    "--porcelain",
-                    "--verbose",
-                    "--dry-run",
-                    "--help",
-                ],
-                &["--reason", "--expire", "--orphan"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        "checkout" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "fqmtpl",
-                "bB",
-                &[
-                    "--quiet",
-                    "--progress",
-                    "--no-progress",
-                    "--force",
-                    "--ours",
-                    "--theirs",
-                    "--track",
-                    "--no-track",
-                    "--detach",
-                    "--merge",
-                    "--patch",
-                    "--guess",
-                    "--no-guess",
-                    "--recurse-submodules",
-                    "--no-recurse-submodules",
-                    "--help",
-                ],
-                &["--conflict", "--orphan"],
-                &["--track"],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "reset" | "restore" | "clean" | "cherry-pick" | "merge" | "rebase" | "remote" | "rm"
-        | "mv" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "qvfndixpSWrkmc",
-                "sX",
-                &[
-                    "--soft",
-                    "--mixed",
-                    "--hard",
-                    "--merge",
-                    "--keep",
-                    "--quiet",
-                    "--verbose",
-                    "--force",
-                    "--dry-run",
-                    "--staged",
-                    "--worktree",
-                    "--continue",
-                    "--abort",
-                    "--skip",
-                    "--no-commit",
-                    "--ff",
-                    "--no-ff",
-                    "--ff-only",
-                    "--squash",
-                    "--autostash",
-                    "--no-autostash",
-                    "--cached",
-                    "--recursive",
-                    "--ignore-unmatch",
-                    "--help",
-                ],
-                &["--source", "--strategy", "--strategy-option", "--onto"],
-                &[],
-                false,
-            )
-            .with_double_dash_paths(),
-            false,
-        ),
-        "config" => check_options_against_spec(
-            args,
-            &OptionSpec::new(
-                "lz",
-                "f",
-                &[
-                    "--get",
-                    "--get-all",
-                    "--list",
-                    "--local",
-                    "--worktree",
-                    "--no-includes",
-                    "--show-origin",
-                    "--show-scope",
-                    "--null",
-                    "--name-only",
-                    "--help",
-                ],
-                &["--file"],
-                &[],
-                false,
-            ),
-            false,
-        ),
-        _ => false,
-    }
 }
 
 /// Extracts file paths read by `git commit` / `git tag` (`-F`/`--file`/`-t`/`--template` and
@@ -12226,12 +9659,283 @@ fn args_may_inject_option(
     false
 }
 
+struct MatcherFormHost<'a> {
+    matrix: &'a ActionMatrix,
+    eff_ctx: &'a MatchContext,
+    facts: &'a FactSet,
+    cmd_env: &'a [(String, String)],
+    is_pipe_rhs: bool,
+    has_redirections: bool,
+    is_push: bool,
+}
+
+impl MatcherFormHost<'_> {
+    fn repo_top_for_cwd(&self) -> Option<PathBuf> {
+        self.eff_ctx.run_root.clone()
+    }
+
+    fn validate_path_in_project(
+        &self,
+        value: &str,
+        check_repo_climb: bool,
+        allow_repo_git_config: bool,
+    ) -> bool {
+        if value.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
+            return false;
+        }
+        let cwd = self
+            .eff_ctx
+            .cwd
+            .as_deref()
+            .or(self.eff_ctx.run_root.as_deref());
+        if check_repo_climb {
+            if let (Some(eff_cwd), Some(repo_top)) = (cwd, self.repo_top_for_cwd()) {
+                if path_climbs_above_root(eff_cwd, value, &repo_top, self.eff_ctx) {
+                    return false;
+                }
+            }
+        }
+        let resolved_list = resolve_logical_paths_ctx(value, cwd, self.eff_ctx);
+        if resolved_list.is_empty() || self.eff_ctx.is_path_budget_exceeded() {
+            return false;
+        }
+        let repo_git_cfg = self
+            .eff_ctx
+            .run_root
+            .as_deref()
+            .map(|r| normalize_path(&r.join(".git/config")));
+        for rp in &resolved_list {
+            if rp.unplaceable || infer_path_scope(rp, self.eff_ctx) != Some("run") {
+                return false;
+            }
+            let canon_rp = canonicalize_with_suffix(&rp.raw_joined, self.eff_ctx).map(|canon| {
+                let norm = normalize_path(&canon);
+                let s = norm.to_string_lossy().into_owned();
+                ResolvedPath {
+                    path: norm,
+                    raw_joined: canon,
+                    unplaceable: rp.unplaceable,
+                    expanded_raw: s,
+                }
+            });
+            if path_is_inside_state_root(rp, canon_rp.as_ref(), self.eff_ctx) {
+                return false;
+            }
+            let is_own_git_config = allow_repo_git_config
+                && repo_git_cfg.as_ref().is_some_and(|cfg| {
+                    &rp.path == cfg && canon_rp.as_ref().is_none_or(|cr| &cr.path == cfg)
+                });
+            if !is_own_git_config
+                && (path_targets_git_metadata(rp)
+                    || canon_rp.as_ref().is_some_and(path_targets_git_metadata))
+            {
+                return false;
+            }
+        }
+        let rcls = classify_read(self.matrix, self.eff_ctx, value, &ShippedLevels);
+        rcls.level <= 1
+    }
+}
+
+impl FormValidationHost for MatcherFormHost<'_> {
+    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool {
+        match kind {
+            ArgKind::PathInProject => self.validate_path_in_project(value, false, false),
+            ArgKind::GitConfigFileInProject => {
+                !value.starts_with('-') && self.validate_path_in_project(value, false, true)
+            }
+            ArgKind::PathInProjectNotRepoRoot => {
+                if !self.validate_path_in_project(value, false, false) {
+                    return false;
+                }
+                let cwd = self
+                    .eff_ctx
+                    .cwd
+                    .as_deref()
+                    .or(self.eff_ctx.run_root.as_deref());
+                resolve_logical_paths_ctx(value, cwd, self.eff_ctx)
+                    .iter()
+                    .all(|rp| !targets_repo_data(rp, self.eff_ctx))
+            }
+            ArgKind::GitPathInRepo => self.validate_path_in_project(value, true, false),
+            ArgKind::ExistingWorktreePath => {
+                self.validate_path_in_project(value, true, false)
+                    && is_unambiguous_existing_worktree_path(value, self.eff_ctx)
+            }
+            ArgKind::Int => {
+                !value.is_empty() && value.len() <= 12 && value.bytes().all(|b| b.is_ascii_digit())
+            }
+            ArgKind::PositiveInt => {
+                !value.is_empty()
+                    && value.len() <= 12
+                    && value.bytes().all(|b| b.is_ascii_digit())
+                    && value.parse::<u64>().is_ok_and(|n| n >= 1)
+            }
+            ArgKind::Literal { value: expected } => value == expected,
+            ArgKind::LiteralOneOf { values } => values.iter().any(|v| v == value),
+            ArgKind::RevHeadRelative => is_head_relative_rev(value),
+            ArgKind::RevNoColon => {
+                if value.is_empty() || value.starts_with('-') || value.contains(':') {
+                    return false;
+                }
+                if let (Some(eff_cwd), Some(repo_top)) = (
+                    self.eff_ctx
+                        .cwd
+                        .as_deref()
+                        .or(self.eff_ctx.run_root.as_deref()),
+                    self.repo_top_for_cwd(),
+                ) {
+                    if path_climbs_above_root(eff_cwd, value, &repo_top, self.eff_ctx) {
+                        return false;
+                    }
+                }
+                true
+            }
+            ArgKind::BranchName => {
+                !value.is_empty()
+                    && !value.starts_with('-')
+                    && value != "HEAD"
+                    && !value.contains("..")
+                    && !value.contains(':')
+                    && value.bytes().all(|b| {
+                        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b'-')
+                    })
+            }
+            ArgKind::RemoteName => {
+                if !is_plain_git_remote_name(value) {
+                    return false;
+                }
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return true;
+                };
+                if !run_root.exists() {
+                    return true;
+                }
+                let cwd = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                if cwd_has_local_repo_path(cwd, value, self.eff_ctx) {
+                    return false;
+                }
+                let Some(repo) = resolve_git_repo_for_dir(run_root, self.eff_ctx) else {
+                    return false;
+                };
+                let cfg = load_repo_git_config_remotes(&repo, self.eff_ctx);
+                if !cfg.remotes.contains_key(value) {
+                    return false;
+                }
+                evaluate_configured_remote_url_risk(
+                    &repo,
+                    Some(value),
+                    self.is_push,
+                    self.cmd_env,
+                    self.eff_ctx,
+                ) == RemoteUrlRisk::SafeNetwork
+            }
+            ArgKind::StashRef => {
+                value == "stash"
+                    || (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+                    || value
+                        .strip_prefix("stash@{")
+                        .and_then(|s| s.strip_suffix('}'))
+                        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            }
+            ArgKind::SafeGitConfigKey => is_safe_global_git_config_read_key(value),
+            ArgKind::SafePattern | ArgKind::NonEmptyText => !value.is_empty(),
+        }
+    }
+
+    fn check_guard(&self, guard: FormGuard, argv: &[String], positionals: &[&str]) -> bool {
+        match guard {
+            FormGuard::RequiresSameRepo => {
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return true;
+                };
+                if !run_root.exists() {
+                    return true;
+                }
+                let run_repo = resolve_git_repo_for_dir(run_root, self.eff_ctx);
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                let eff_repo = resolve_git_repo_for_dir(eff_dir, self.eff_ctx);
+                match (&run_repo, &eff_repo) {
+                    (Some(rr), Some(er)) => rr.git_dir == er.git_dir,
+                    (None, None) => true,
+                    _ => false,
+                }
+            }
+            FormGuard::RequiresCleanIndex => {
+                let Some(run_root) = self.eff_ctx.run_root.as_deref() else {
+                    return true;
+                };
+                if !run_root.exists() {
+                    return true;
+                }
+                let eff_dir = self.eff_ctx.cwd.as_deref().unwrap_or(run_root);
+                if let Some(repo) = resolve_git_repo_for_dir(eff_dir, self.eff_ctx) {
+                    repo_index_check_sensitive(&repo, self.eff_ctx) == IndexCheckOutcome::Clean
+                } else {
+                    true
+                }
+            }
+            FormGuard::RejectRecursiveSymlinkEscape => {
+                let ops: Vec<String> = if positionals.is_empty() {
+                    vec![".".to_owned()]
+                } else {
+                    positionals.iter().map(|s| (*s).to_owned()).collect()
+                };
+                walk_for_escaping_symlinks(self.matrix, self.eff_ctx, &ops, false, &ShippedLevels)
+                    .is_none()
+            }
+            FormGuard::RejectRecursiveSecretWalk => {
+                let cmd0 = argv.first().map(String::as_str).unwrap_or("");
+                walk_recursive_search_targets(
+                    self.matrix,
+                    self.eff_ctx,
+                    cmd0,
+                    argv,
+                    false,
+                    &ShippedLevels,
+                )
+                .is_none()
+            }
+            FormGuard::RejectRecursiveSecretWalkRgDotfiles => {
+                if self
+                    .cmd_env
+                    .iter()
+                    .any(|(k, v)| k == "RIPGREP_CONFIG_PATH" && !v.is_empty())
+                    || std::env::var_os("RIPGREP_CONFIG_PATH").is_some_and(|v| !v.is_empty())
+                {
+                    return false;
+                }
+                walk_recursive_search_targets(
+                    self.matrix,
+                    self.eff_ctx,
+                    "rg",
+                    argv,
+                    false,
+                    &ShippedLevels,
+                )
+                .is_none()
+            }
+            FormGuard::PipeRhsOnly => self.is_pipe_rhs && !self.has_redirections,
+        }
+    }
+
+    fn check_action_when(&self, action_id: &str) -> bool {
+        let Some(act) = self.matrix.action_by_id(action_id) else {
+            return false;
+        };
+        let mut unknown = BTreeSet::new();
+        evaluate_when(self.matrix, act, self.facts, &mut unknown)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn classify_bash_segment(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
     segment: &str,
     is_pipe_rhs: bool,
     defined_names: &BTreeSet<String>,
+    map: &CommandMap,
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
@@ -12262,185 +9966,25 @@ fn classify_bash_segment(
         .env_assignments
         .iter()
         .any(|(k, _)| !is_harmless_env_var(k));
+    let has_redirections = !parsed.output_targets.is_empty()
+        || !parsed.input_targets.is_empty()
+        || parsed.here_string.is_some();
 
-    // A pure stdin-only read filter on the right-hand side of a pipe (`| sort -u`, `| uniq -c`)
-    // touches no files and counts as `fs.read` (1) when there are no redirections, non-harmless
-    // env prefixes, untrusted command paths, option-injecting expansions, or shadowed names.
-    if is_pipe_rhs
-        && parsed.output_targets.is_empty()
-        && parsed.input_targets.is_empty()
-        && parsed.here_string.is_none()
-        && !stripped.elevated
-        && !stripped.opaque
-        && !shadowed_by_def
-        && !has_non_harmless_env
-        && is_trusted_command_path(raw_argv0_full)
-        && stripped.extra_scripts.is_empty()
-        && !args_may_inject_option(
-            raw_cmd0_pre,
-            &stripped.argv,
-            stripped_starts_var,
-            stripped_starts_glob,
-            ctx,
-        )
-        && is_safe_stdin_pipeline_filter(&stripped.argv)
-    {
-        if let Some(act) = matrix.action_by_id("fs.read") {
-            return build_classification(
-                matrix,
-                act,
-                resolver,
-                MatchedBy::Rule,
-                0,
-                1,
-                false,
-                false,
-            );
-        }
-    }
-
-    let mut best: Option<Classification> = None;
-    let mut consider = |c: Classification| {
-        if best.as_ref().is_none_or(|b| c.level > b.level) {
-            best = Some(c);
-        }
-    };
-
-    // Any command name defined earlier as a shell function or alias in this command is opaque (>= 85).
-    if shadowed_by_def {
-        consider(bash_fallback(
-            matrix,
-            ctx,
-            resolver,
-            stripped.elevated,
-            true,
-            0,
-            1,
-        ));
-    }
-
-    // Evaluate env variable prefixes (`VAR=val cmd`, `env VAR=val cmd`, `sudo VAR=val cmd`).
-    if let Some(env_cls) = evaluate_env_assignments(
-        matrix,
-        ctx,
-        &stripped.env_assignments,
-        stripped.elevated,
-        resolver,
-        depth,
-    ) {
-        consider(env_cls);
-    }
-
-    // Classify any extra scripts extracted by wrappers (`env -S '...'`, `env --split-string=...`).
-    for extra in &stripped.extra_scripts {
-        consider(bash_fallback(
-            matrix,
-            ctx,
-            resolver,
-            stripped.elevated,
-            true,
-            0,
-            1,
-        ));
-        let mut inner_cls = classify_bash_depth(matrix, ctx, extra, resolver, depth + 1);
-        inner_cls.elevated |= stripped.elevated;
-        inner_cls.opaque_wrapper = true;
-        if inner_cls.elevated {
-            inner_cls.traits.insert(ActionTrait::Elevated);
-        }
-        consider(inner_cls);
-    }
-
-    // Any input redirection reads its source file (`< ~/.aws/credentials`, `<> ~/.ssh/id_rsa`).
-    // Checked before output redirections so `fs.read.secrets` (101) takes priority over
-    // `fs.write.outside` (101) on `<>` read+write ties.
-    for src in &parsed.input_targets {
-        let read_cls = classify_read(matrix, ctx, src, resolver);
-        if read_cls.level > 1 {
-            let mut c = read_cls;
-            c.elevated |= stripped.elevated;
-            if c.elevated {
-                c.traits.insert(ActionTrait::Elevated);
-            }
-            consider(c);
-        }
-    }
-
-    // Any output redirection writes to its target file (`>`, `>>`, `>|`, `<>`, `1<>`, etc.).
-    for target in &parsed.output_targets {
-        let mut write_cls = classify_edit(matrix, ctx, target, resolver);
-        if stripped.elevated {
-            write_cls.elevated = true;
-            write_cls.traits.insert(ActionTrait::Elevated);
-        }
-        consider(write_cls);
-    }
-
-    // `nohup <cmd>` carries at least `process.server` (45).
-    if stripped.saw_nohup {
-        if let Some(act) = matrix.action_by_id("process.server") {
-            consider(build_classification(
-                matrix,
-                act,
-                resolver,
-                MatchedBy::Rule,
-                0,
-                1,
-                stripped.elevated,
-                stripped.opaque,
-            ));
-        }
-    }
-
-    // Confirmed test/lint/preview commands from MatchContext (exact match, or prefix match when
-    // all extra flags pass the command's option allowlist, e.g. `cargo test --nocapture`).
-    let mut is_confirmed_project_command = false;
-    let mut exact_confirmed_project_cmd = false;
-    if !stripped.argv.is_empty() {
-        let exact_test = ctx
+    // Confirmed project test/preview commands match EXACT argv only (never prefix match) and
+    // require a non-empty verified CommandMap so an empty map fails closed on every shell command.
+    let exact_test_matched = !map.is_empty()
+        && !stripped.argv.is_empty()
+        && ctx
             .test_commands
             .iter()
             .any(|c| !c.is_empty() && c == &stripped.argv);
-        let test_matched = exact_test
-            || ctx.test_commands.iter().any(|c| {
-                !c.is_empty()
-                    && stripped.argv.starts_with(c)
-                    && command_options_allowlisted(raw_cmd0_pre, &stripped.argv)
-            });
-        if test_matched {
-            is_confirmed_project_command = true;
-            exact_confirmed_project_cmd |= exact_test;
-            if let Some(act) = matrix.action_by_id("test.run") {
-                consider(build_classification(
-                    matrix,
-                    act,
-                    resolver,
-                    MatchedBy::Rule,
-                    0,
-                    1,
-                    stripped.elevated,
-                    stripped.opaque,
-                ));
-            }
-        }
-        let preview_matched = ctx.preview_commands.iter().any(|c| c == &stripped.argv);
-        if preview_matched {
-            is_confirmed_project_command = true;
-            exact_confirmed_project_cmd = true;
-            if let Some(act) = matrix.action_by_id("preview.run") {
-                consider(build_classification(
-                    matrix,
-                    act,
-                    resolver,
-                    MatchedBy::Rule,
-                    0,
-                    1,
-                    stripped.elevated,
-                    stripped.opaque,
-                ));
-            }
-        }
-    }
+    let exact_preview_matched = !map.is_empty()
+        && !stripped.argv.is_empty()
+        && ctx
+            .preview_commands
+            .iter()
+            .any(|c| !c.is_empty() && c == &stripped.argv);
+    let is_confirmed_project_command = exact_test_matched || exact_preview_matched;
 
     // Structural rule A2: command words containing `/` or `\` outside trusted system bin dirs
     // (`./ls`, `src/ls`, `/tmp/ls`, `bin/rg`, `./git`) floor at `shell.run` (85) unless they are
@@ -12448,34 +9992,6 @@ fn classify_bash_segment(
     let untrusted_command_path = !raw_argv0_full.is_empty()
         && !is_trusted_command_path(raw_argv0_full)
         && !is_confirmed_project_command;
-    if untrusted_command_path {
-        consider(bash_fallback(
-            matrix,
-            ctx,
-            resolver,
-            stripped.elevated,
-            true,
-            0,
-            1,
-        ));
-    }
-
-    // Opaque wrapper (`sh -c`, `bash -ec`, `zsh -ec`, `ksh -c`, `fish -c`, `eval`, `xargs`,
-    // `bash <<< ...`, `npx`, `docker exec`, `ssh`):
-    // floor is at least the Bash fallback, plus anything higher matched inside the wrapped script.
-    if stripped.opaque {
-        let floor = bash_fallback(matrix, ctx, resolver, stripped.elevated, true, 0, 1);
-        consider(floor);
-        if let Some(ref script) = stripped.opaque_inner_script {
-            let mut inner_cls = classify_bash_depth(matrix, ctx, script, resolver, depth + 1);
-            inner_cls.elevated |= stripped.elevated;
-            inner_cls.opaque_wrapper = true;
-            if inner_cls.elevated {
-                inner_cls.traits.insert(ActionTrait::Elevated);
-            }
-            consider(inner_cls);
-        }
-    }
 
     let raw_cmd0 = stripped
         .argv
@@ -12520,123 +10036,32 @@ fn classify_bash_segment(
         .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
         .unwrap_or("");
 
-    // Structural rule A3 / B1: any option outside the command/subcommand's explicit allowlist
-    // (or any command without a spec) floors rules below 85 at `shell.run` (85). Applied after
-    // rule matching so rules already >= 85 (e.g. `net.request.send` 85) retain their action ID.
-    let mut options_ok = exact_confirmed_project_cmd || command_options_allowlisted(cmd0, argv);
-
-    // Structural rule H2: in argument position before `--`, any word starting with an expanded
-    // `$VAR` (including `$_` and `"$_"`) or an unquoted `*`/`?` glob that matches a `-`-prefixed
-    // filename on disk can inject an unlisted option -> floor at 85.
-    if args_may_inject_option(
-        raw_cmd0,
-        &stripped.argv,
-        stripped_starts_var,
-        stripped_starts_glob,
-        eff_ctx,
-    ) {
-        options_ok = false;
+    // Infer command-specific facts (never overriding caller-supplied facts) BEFORE Phase A so
+    // CommandMap forms can evaluate matrix `when` predicates (`branch.merged`, `commit.pushed`,
+    // `path.tracked`, `path.scope`, etc.).
+    let mut facts = eff_ctx.facts.clone();
+    if eff_ctx.sandbox_verified && !facts.contains_key("sandbox") {
+        facts.set("sandbox", "verified");
     }
-
-    // Structural rule C2 (H8): `sed` `-i` / `--in-place` backup suffix containing `/` or `*`
-    // can write backup files outside the project -> `fs.write.outside` (101).
-    if cmd0 == "sed" && sed_has_dangerous_backup_suffix(argv) {
-        if let Some(act) = matrix.action_by_id("fs.write.outside") {
-            consider(build_classification(
-                matrix,
-                act,
-                resolver,
-                MatchedBy::Rule,
-                0,
-                1,
-                stripped.elevated,
-                true,
-            ));
-        }
-    }
-
-    // Structural rule H9 + H11 + L1 + L2 + LOW: `git push` may stay at `git.push` (60) only for a
-    // plain configured remote name (`[A-Za-z0-9_-]+`, present as `[remote "<name>"]` in the run
-    // repo's `.git/config` with network `url`/`pushurl` when `run_root` exists on disk, and with
-    // no local `<name>`, `<name>.git`, or `<name>/.git` path in cwd), without `--repo`/
-    // `--receive-pack`/`--exec`/`--mirror`/`--all`/`--tags`/`--follow-tags`/`-o`/`--push-option`,
-    // `--recurse-submodules` other than `no`/`check`, or `*`/`..` refspecs. Local/file:// remotes
-    // (direct or configured via `url`/`pushurl`/`insteadOf`) floor at 85 inside the project and
-    // escalate to 101 outside the project.
-    if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push") {
-        let push = parse_git_push_args(argv);
-        let remote_is_verified_configured = push
-            .remote
-            .is_some_and(|r| is_verified_configured_git_remote(r, eff_ctx));
-        let remote_rejected =
-            (push.remote.is_some() && !remote_is_verified_configured) || push.repo_opt.is_some();
-        if push.has_disallowed_flag || remote_rejected {
-            options_ok = false;
-        }
-        // L1: Check configured remote's `url`/`pushurl` (or all remotes for bare `git push`).
-        if let Some(run_root) = eff_ctx.run_root.as_deref() {
-            if run_root.exists() {
-                if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
-                    let risk = evaluate_configured_remote_url_risk(
-                        &repo,
-                        push.remote,
-                        true,
-                        &stripped.env_assignments,
-                        eff_ctx,
-                    );
-                    match risk {
-                        RemoteUrlRisk::OutsideProject => {
-                            options_ok = false;
-                            if let Some(act) = matrix.action_by_id("fs.write.outside") {
-                                consider(build_classification(
-                                    matrix,
-                                    act,
-                                    resolver,
-                                    MatchedBy::Rule,
-                                    0,
-                                    1,
-                                    stripped.elevated,
-                                    stripped.opaque,
-                                ));
-                            }
-                        }
-                        RemoteUrlRisk::InsideProjectOrLocal => {
-                            options_ok = false;
-                        }
-                        RemoteUrlRisk::SafeNetwork => {}
-                    }
-                }
-            }
-        }
-        for remote in [push.remote, push.repo_opt].into_iter().flatten() {
-            let treat_as_local = !is_verified_configured_git_remote(remote, eff_ctx);
-            if treat_as_local {
-                let local_candidate = git_remote_as_local_path(remote).or_else(|| {
-                    if !remote.contains("://") && !remote.contains(':') {
-                        Some(remote)
-                    } else {
-                        None
-                    }
-                });
-                if let Some(local_path) = local_candidate {
-                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
-                    if stripped.elevated {
-                        wcls.elevated = true;
-                        wcls.traits.insert(ActionTrait::Elevated);
-                    }
-                    if wcls.level >= 85 {
-                        consider(wcls);
-                    }
-                }
+    infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
+    if !facts.contains_key("path.scope") {
+        if let Some(cwd_p) = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref()) {
+            let cwd_res = ResolvedPath {
+                path: normalize_path(cwd_p),
+                raw_joined: cwd_p.to_path_buf(),
+                unplaceable: false,
+                expanded_raw: cwd_p.to_string_lossy().into_owned(),
+            };
+            if let Some(sc) = infer_path_scope(&cwd_res, eff_ctx) {
+                facts.set("path.scope", sc);
             }
         }
     }
 
-    // Structural rule M11 + L1: `git fetch`, `git pull`, and `git ls-remote` reuse
-    // `is_verified_configured_git_remote_for(..., false)` and inspect configured remote `url`s
-    // (including `git fetch --all` and bare invocations). Non-configured names or local paths
-    // inside the project (or URLs/`ext::...`) floor at 85; local paths or `file://` URLs outside
-    // the project (direct or configured in `.git/config`) escalate to 101.
+    // Check bare / `--all` git fetch/pull/ls-remote remote URL risk before Phase A so an unsafe
+    // configured remote disqualifies lowering even when no explicit remote positional is given.
+    let mut git_remote_disqualified = false;
+    let mut git_remote_outside_project = false;
     if cmd0 == "git"
         && matches!(
             argv.get(1).map(String::as_str),
@@ -12676,31 +10101,319 @@ fn classify_bash_segment(
                     }
                     match worst_risk {
                         RemoteUrlRisk::OutsideProject => {
-                            options_ok = false;
-                            if let Some(act) = matrix.action_by_id("fs.write.outside") {
-                                consider(build_classification(
-                                    matrix,
-                                    act,
-                                    resolver,
-                                    MatchedBy::Rule,
-                                    0,
-                                    1,
-                                    stripped.elevated,
-                                    stripped.opaque,
-                                ));
-                            }
+                            git_remote_disqualified = true;
+                            git_remote_outside_project = true;
                         }
                         RemoteUrlRisk::InsideProjectOrLocal => {
-                            options_ok = false;
+                            git_remote_disqualified = true;
                         }
                         RemoteUrlRisk::SafeNetwork => {}
                     }
                 }
             }
         }
-        for remote in remotes {
-            if !is_verified_configured_git_remote_for(remote, false, eff_ctx) {
-                options_ok = false;
+    }
+
+    // =========================================================================
+    // PHASE A: Base classification via explicit CommandMap (fail-closed -> 85).
+    // =========================================================================
+    let peeled_git_unsafe = peeled_git.as_ref().is_some_and(|pg| {
+        pg.hook_config
+            || pg.dangerous_config
+            || !pg.inline_scripts.is_empty()
+            || pg.git_dir_outside
+            || pg.explicit_dir_outside
+    });
+    let opt_inject = !is_confirmed_project_command
+        && args_may_inject_option(
+            raw_cmd0,
+            &stripped.argv,
+            stripped_starts_var,
+            stripped_starts_glob,
+            eff_ctx,
+        );
+    let structural_disqualified = shadowed_by_def
+        || has_non_harmless_env
+        || stripped.elevated
+        || stripped.opaque
+        || !stripped.extra_scripts.is_empty()
+        || parsed.here_string.is_some()
+        || untrusted_command_path
+        || opt_inject
+        || peeled_git_unsafe
+        || git_remote_disqualified
+        || stripped.saw_nohup;
+
+    let mut matched_in_phase_a = false;
+    let phase_a_base: Classification = if map.is_empty() {
+        let mut fb = bash_fallback(
+            matrix,
+            eff_ctx,
+            resolver,
+            stripped.elevated,
+            stripped.opaque || shadowed_by_def || untrusted_command_path,
+            0,
+            1,
+        );
+        fb.command_shape = Some(build_command_shape(
+            argv,
+            raw_argv0_full,
+            false,
+            untrusted_command_path,
+            MapRejectionReason::MapEmpty,
+            &fb.action_id,
+            fb.level,
+        ));
+        fb
+    } else if structural_disqualified {
+        let mut fb = bash_fallback(matrix, eff_ctx, resolver, stripped.elevated, true, 0, 1);
+        fb.command_shape = Some(build_command_shape(
+            argv,
+            raw_argv0_full,
+            false,
+            untrusted_command_path,
+            MapRejectionReason::StructuralDisqualifier,
+            &fb.action_id,
+            fb.level,
+        ));
+        fb
+    } else if exact_test_matched {
+        if let Some(act) = matrix.action_by_id("test.run") {
+            matched_in_phase_a = true;
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            cls.matched_form_id = Some("project.test_command".to_owned());
+            cls
+        } else {
+            bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
+        }
+    } else if exact_preview_matched {
+        if let Some(act) = matrix.action_by_id("preview.run") {
+            matched_in_phase_a = true;
+            let mut cls =
+                build_classification(matrix, act, resolver, MatchedBy::Rule, 0, 1, false, false);
+            cls.matched_form_id = Some("project.preview_command".to_owned());
+            cls
+        } else {
+            bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
+        }
+    } else {
+        let host = MatcherFormHost {
+            matrix,
+            eff_ctx,
+            facts: &facts,
+            cmd_env: &stripped.env_assignments,
+            is_pipe_rhs,
+            has_redirections,
+            is_push: cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push"),
+        };
+        match map.match_segment(cmd0, argv, &host) {
+            SegmentMapOutcome::Matched(hit) => {
+                if let Some(act) = matrix.action_by_id(&hit.action_id) {
+                    matched_in_phase_a = true;
+                    let mut cls = build_classification(
+                        matrix,
+                        act,
+                        resolver,
+                        MatchedBy::Rule,
+                        0,
+                        1,
+                        false,
+                        false,
+                    );
+                    if let Some(ml) = hit.min_level {
+                        if cls.level < ml {
+                            cls.level = ml;
+                        }
+                    }
+                    cls.matched_form_id = Some(hit.form_id);
+                    cls
+                } else {
+                    bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1)
+                }
+            }
+            SegmentMapOutcome::Rejected(reason) => {
+                let mut fb = bash_fallback(matrix, eff_ctx, resolver, false, false, 0, 1);
+                fb.command_shape = Some(build_command_shape(
+                    argv,
+                    raw_argv0_full,
+                    false,
+                    untrusted_command_path,
+                    reason,
+                    &fb.action_id,
+                    fb.level,
+                ));
+                fb
+            }
+        }
+    };
+
+    // =========================================================================
+    // PHASE B: Strictly monotonic raise-only pass (NEVER lowers below Phase A).
+    // =========================================================================
+    let mut best: Classification = phase_a_base;
+    let mut consider = |mut c: Classification| {
+        let should_replace = c.level > best.level
+            || (c.level == best.level
+                && c.level == 85
+                && best.action_id == "shell.run"
+                && c.action_id != "shell.run")
+            || (best.action_id == "shell.run.elevated"
+                && c.matched_by == MatchedBy::Rule
+                && c.level >= 90
+                && c.action_id != "shell.run.elevated");
+        if should_replace {
+            if c.level >= 85 {
+                c.matched_form_id = None;
+                if c.command_shape.is_none() {
+                    if let Some(prev_shape) = best.command_shape.take() {
+                        let mut updated = prev_shape;
+                        updated.action_id = c.action_id.clone();
+                        updated.level = c.level;
+                        c.command_shape = Some(updated);
+                    } else {
+                        c.command_shape = Some(build_command_shape(
+                            argv,
+                            raw_argv0_full,
+                            false,
+                            untrusted_command_path,
+                            MapRejectionReason::Raised,
+                            &c.action_id,
+                            c.level,
+                        ));
+                    }
+                }
+            }
+            best = c;
+        }
+    };
+
+    // Evaluate env variable prefixes (`VAR=val cmd`, `env VAR=val cmd`, `sudo VAR=val cmd`).
+    if let Some(env_cls) = evaluate_env_assignments(
+        matrix,
+        ctx,
+        &stripped.env_assignments,
+        stripped.elevated,
+        resolver,
+        depth,
+    ) {
+        consider(env_cls);
+    }
+
+    // Classify any extra scripts extracted by wrappers (`env -S '...'`, `env --split-string=...`).
+    for extra in &stripped.extra_scripts {
+        let mut inner_cls = classify_bash_depth(
+            matrix,
+            ctx,
+            extra,
+            CommandMap::empty_ref(),
+            resolver,
+            depth + 1,
+        );
+        inner_cls.elevated |= stripped.elevated;
+        inner_cls.opaque_wrapper = true;
+        if inner_cls.elevated {
+            inner_cls.traits.insert(ActionTrait::Elevated);
+        }
+        consider(inner_cls);
+    }
+
+    // Any input redirection reads its source file (`< ~/.aws/credentials`, `<> ~/.ssh/id_rsa`).
+    // Checked before output redirections so `fs.read.secrets` (101) takes priority over
+    // `fs.write.outside` (101) on `<>` read+write ties.
+    for src in &parsed.input_targets {
+        let read_cls = classify_read(matrix, ctx, src, resolver);
+        if read_cls.level > 1 {
+            let mut c = read_cls;
+            c.elevated |= stripped.elevated;
+            if c.elevated {
+                c.traits.insert(ActionTrait::Elevated);
+            }
+            consider(c);
+        }
+    }
+
+    // Any output redirection writes to its target file (`>`, `>>`, `>|`, `<>`, `1<>`, etc.).
+    for target in &parsed.output_targets {
+        let mut write_cls = classify_edit(matrix, ctx, target, resolver);
+        if stripped.elevated {
+            write_cls.elevated = true;
+            write_cls.traits.insert(ActionTrait::Elevated);
+        }
+        consider(write_cls);
+    }
+
+    // Opaque wrapper (`sh -c`, `bash -ec`, `zsh -ec`, `ksh -c`, `fish -c`, `eval`, `xargs`,
+    // `bash <<< ...`, `npx`, `docker exec`, `ssh`): classify inner script for >= 90/101 raises.
+    if stripped.opaque {
+        if let Some(ref script) = stripped.opaque_inner_script {
+            let mut inner_cls = classify_bash_depth(
+                matrix,
+                ctx,
+                script,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
+            inner_cls.elevated |= stripped.elevated;
+            inner_cls.opaque_wrapper = true;
+            if inner_cls.elevated {
+                inner_cls.traits.insert(ActionTrait::Elevated);
+            }
+            consider(inner_cls);
+        }
+    }
+
+    // Structural rule C2 (H8): `sed` `-i` / `--in-place` backup suffix containing `/` or `*`
+    // can write backup files outside the project -> `fs.write.outside` (101).
+    if cmd0 == "sed" && sed_has_dangerous_backup_suffix(argv) {
+        if let Some(act) = matrix.action_by_id("fs.write.outside") {
+            consider(build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Rule,
+                0,
+                1,
+                stripped.elevated,
+                true,
+            ));
+        }
+    }
+
+    // Raise-only remote URL / local-path checks for `git push` (outside project -> 101).
+    if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push") {
+        let push = parse_git_push_args(argv);
+        if let Some(run_root) = eff_ctx.run_root.as_deref() {
+            if run_root.exists() {
+                if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
+                    if evaluate_configured_remote_url_risk(
+                        &repo,
+                        push.remote,
+                        true,
+                        &stripped.env_assignments,
+                        eff_ctx,
+                    ) == RemoteUrlRisk::OutsideProject
+                    {
+                        if let Some(act) = matrix.action_by_id("fs.write.outside") {
+                            consider(build_classification(
+                                matrix,
+                                act,
+                                resolver,
+                                MatchedBy::Rule,
+                                0,
+                                1,
+                                stripped.elevated,
+                                stripped.opaque,
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for remote in [push.remote, push.repo_opt].into_iter().flatten() {
+            let treat_as_local = !is_verified_configured_git_remote(remote, eff_ctx);
+            if treat_as_local {
                 let local_candidate = git_remote_as_local_path(remote).or_else(|| {
                     if !remote.contains("://") && !remote.contains(':') {
                         Some(remote)
@@ -12722,45 +10435,45 @@ fn classify_bash_segment(
         }
     }
 
-    // Structural rule H12 + H19 + H20 + H21 + M9/M10:
-    // - H20 + H21: Git commands that can print file content are governed by strict per-subcommand
-    //   allowlists (`GitContentPolicy`):
-    //   - `Floor85`: always floors at 85 regardless of `.git/index`.
-    //   - `RequireCleanIndex`: stays low only if `.git/index` checks `Clean` (no shared-list
-    //     sensitive file tracked, and parser did not fail closed).
-    //   - `AllowLow`: verified summary/metadata-only form.
-    // - When `run_root` exists on disk:
-    //   - H12: `git -C <dir>` or post-`cd` `git` running inside a different git repo than the
-    //     run's own repo -> floor at 85.
-    //   - Index check runs for `GitContentPolicy::RequireCleanIndex` and H19 (`git push`).
-    if cmd0 == "git" {
-        let content_policy = classify_git_content_policy(argv, eff_ctx);
-        if content_policy == GitContentPolicy::Floor85 {
-            options_ok = false;
+    // Raise-only remote URL / local-path checks for `git fetch`/`pull`/`ls-remote` (outside -> 101).
+    if cmd0 == "git"
+        && matches!(
+            argv.get(1).map(String::as_str),
+            Some("fetch" | "pull" | "ls-remote")
+        )
+    {
+        if git_remote_outside_project {
+            if let Some(act) = matrix.action_by_id("fs.write.outside") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
         }
-        if let Some(run_root) = eff_ctx.run_root.as_deref() {
-            if run_root.exists() {
-                let run_repo = resolve_git_repo_for_dir(run_root, eff_ctx);
-                let eff_dir = eff_ctx.cwd.as_deref().unwrap_or(run_root);
-                let eff_repo = resolve_git_repo_for_dir(eff_dir, eff_ctx);
-                let different_repo = match (&run_repo, &eff_repo) {
-                    (Some(rr), Some(er)) => rr.git_dir != er.git_dir,
-                    (None, Some(_)) => true,
-                    (Some(_), None) => true,
-                    (None, None) => false,
-                };
-                if different_repo {
-                    options_ok = false;
-                }
-                let needs_index_check = content_policy == GitContentPolicy::RequireCleanIndex
-                    || argv.get(1).map(String::as_str) == Some("push");
-                if needs_index_check {
-                    if let Some(ref repo) = eff_repo {
-                        if repo_index_check_sensitive(repo, eff_ctx)
-                            == IndexCheckOutcome::MayContainSensitive
-                        {
-                            options_ok = false;
-                        }
+        let sub = argv[1].as_str();
+        for remote in extract_git_remote_operands(sub, argv) {
+            if !is_verified_configured_git_remote_for(remote, false, eff_ctx) {
+                let local_candidate = git_remote_as_local_path(remote).or_else(|| {
+                    if !remote.contains("://") && !remote.contains(':') {
+                        Some(remote)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(local_path) = local_candidate {
+                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
+                    if stripped.elevated {
+                        wcls.elevated = true;
+                        wcls.traits.insert(ActionTrait::Elevated);
+                    }
+                    if wcls.level >= 85 {
+                        consider(wcls);
                     }
                 }
             }
@@ -12811,12 +10524,9 @@ fn classify_bash_segment(
     }
 
     // Structural rule B3: check value-taking path options and URL schemes on cargo, curl/wget,
-    // npm/pnpm/yarn, pip, bundle, dotnet, xcodebuild, and xcrun simctl.
+    // npm/pnpm/yarn, pip, bundle, dotnet, xcodebuild, and xcrun simctl (raise-only >= 85/90/101).
     {
-        let (b3_reads, b3_writes, b3_floor_85) = extract_b3_option_paths_and_schemes(cmd0, argv);
-        if b3_floor_85 {
-            options_ok = false;
-        }
+        let (b3_reads, b3_writes, _b3_floor_85) = extract_b3_option_paths_and_schemes(cmd0, argv);
         for rp in b3_reads {
             let mut rcls = classify_read(matrix, eff_ctx, &rp, resolver);
             // For `xcodebuild` / `xcrun simctl` paths (`-project`, `-workspace`, `-xcconfig`,
@@ -12862,8 +10572,7 @@ fn classify_bash_segment(
 
     // Structural rule B4: `printf -v NAME ...` assigns a shell variable (same rules as env prefix).
     let printf_vars = extract_printf_var_assignments(argv);
-    let printf_assigns_var = !printf_vars.is_empty();
-    if printf_assigns_var {
+    if !printf_vars.is_empty() {
         if let Some(env_cls) = evaluate_env_assignments(
             matrix,
             eff_ctx,
@@ -12913,7 +10622,14 @@ fn classify_bash_segment(
                 0,
                 1,
             ));
-            let mut sub_cls = classify_bash_depth(matrix, eff_ctx, script, resolver, depth + 1);
+            let mut sub_cls = classify_bash_depth(
+                matrix,
+                eff_ctx,
+                script,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
             sub_cls.elevated |= stripped.elevated;
             sub_cls.opaque_wrapper = true;
             if sub_cls.elevated {
@@ -12995,7 +10711,14 @@ fn classify_bash_segment(
                 0,
                 1,
             ));
-            let mut sub_cls = classify_bash_depth(matrix, eff_ctx, &ecmd, resolver, depth + 1);
+            let mut sub_cls = classify_bash_depth(
+                matrix,
+                eff_ctx,
+                &ecmd,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
             sub_cls.elevated |= stripped.elevated;
             sub_cls.opaque_wrapper = true;
             if sub_cls.elevated {
@@ -13032,11 +10755,10 @@ fn classify_bash_segment(
     // - Default-scope listings (`-l`/`--list`/`list`/`--get-regexp`/`get --all`/`--name-only`),
     //   `--show-origin`/`--show-scope`/`--includes`, and non-allowlisted keys floor at 85 (while
     //   `--global`/`--system` stay at `git.config.global` 101).
-    let mut is_git_config_readonly = false;
+    // Raise-only `git config` checks: `--global`/`--system`/`--glob`/`--sys` -> `git.config.global`
+    // (101); `-f <path>` -> `classify_read` (secret/outside raise); writing unsafe keys -> 90.
     if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("config") {
-        let mut has_local_or_worktree = false;
         let mut has_global_or_system = false;
-        let mut has_origin_or_includes = false;
         let mut is_listing_flag = false;
         let mut has_get_flag = false;
         let mut has_get_all_flag = false;
@@ -13063,14 +10785,8 @@ fn classify_bash_segment(
             }
             if !after_dd && arg.starts_with('-') {
                 let a = arg.as_str();
-                if matches!(a, "--local" | "--worktree") {
-                    has_local_or_worktree = true;
-                }
                 if is_git_config_global_or_system_flag(a) {
                     has_global_or_system = true;
-                }
-                if matches!(a, "--show-origin" | "--show-scope" | "--includes") {
-                    has_origin_or_includes = true;
                 }
                 if matches!(
                     a,
@@ -13147,37 +10863,6 @@ fn classify_bash_segment(
                 ));
             }
         }
-        if is_read_query && !has_mut_flag && options_ok && !has_global_or_system {
-            if let Some(fp) = file_opt {
-                let mut rcls = classify_read(matrix, eff_ctx, fp, resolver);
-                if rcls.level > 1 {
-                    if stripped.elevated {
-                        rcls.elevated = true;
-                        rcls.traits.insert(ActionTrait::Elevated);
-                    }
-                    consider(rcls);
-                } else if !has_origin_or_includes {
-                    is_git_config_readonly = true;
-                }
-            } else if has_local_or_worktree && !has_origin_or_includes {
-                is_git_config_readonly = true;
-            } else if !has_origin_or_includes
-                && !is_listing_flag
-                && !is_v2_list_sub
-                && !has_get_all_flag
-                && !has_regexp_flag
-                && is_single_key_read
-            {
-                let queried_key = if is_v2_get_sub {
-                    positionals.get(1).copied()
-                } else {
-                    positionals.first().copied()
-                };
-                if queried_key.is_some_and(is_safe_global_git_config_read_key) {
-                    is_git_config_readonly = true;
-                }
-            }
-        }
         let key_arg = if matches!(positionals.first().copied(), Some("set" | "unset")) {
             positionals.get(1).copied()
         } else {
@@ -13195,6 +10880,16 @@ fn classify_bash_segment(
                     stripped.elevated,
                     stripped.opaque,
                 ));
+            }
+        }
+        if let Some(fp) = file_opt {
+            let mut rcls = classify_read(matrix, eff_ctx, fp, resolver);
+            if rcls.level > 1 {
+                if stripped.elevated {
+                    rcls.elevated = true;
+                    rcls.traits.insert(ActionTrait::Elevated);
+                }
+                consider(rcls);
             }
         }
     }
@@ -13216,8 +10911,14 @@ fn classify_bash_segment(
                         0,
                         1,
                     ));
-                    let mut body_cls =
-                        classify_bash_depth(matrix, eff_ctx, body, resolver, depth + 1);
+                    let mut body_cls = classify_bash_depth(
+                        matrix,
+                        eff_ctx,
+                        body,
+                        CommandMap::empty_ref(),
+                        resolver,
+                        depth + 1,
+                    );
                     body_cls.elevated |= stripped.elevated;
                     body_cls.opaque_wrapper = true;
                     if body_cls.elevated {
@@ -13249,7 +10950,14 @@ fn classify_bash_segment(
         ));
         for inner_argv in &find_exec_cmds {
             let quoted = shell_quote_argv(inner_argv);
-            let mut inner_cls = classify_bash_depth(matrix, eff_ctx, &quoted, resolver, depth + 1);
+            let mut inner_cls = classify_bash_depth(
+                matrix,
+                eff_ctx,
+                &quoted,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
             inner_cls.elevated |= stripped.elevated;
             inner_cls.opaque_wrapper = true;
             if inner_cls.elevated {
@@ -13298,7 +11006,14 @@ fn classify_bash_segment(
             0,
             1,
         ));
-        let mut sub_cls = classify_bash_depth(matrix, eff_ctx, pcmd, resolver, depth + 1);
+        let mut sub_cls = classify_bash_depth(
+            matrix,
+            eff_ctx,
+            pcmd,
+            CommandMap::empty_ref(),
+            resolver,
+            depth + 1,
+        );
         sub_cls.elevated |= stripped.elevated;
         sub_cls.opaque_wrapper = true;
         if sub_cls.elevated {
@@ -13325,7 +11040,14 @@ fn classify_bash_segment(
             0,
             1,
         ));
-        let mut sub_cls = classify_bash_depth(matrix, eff_ctx, ecmd, resolver, depth + 1);
+        let mut sub_cls = classify_bash_depth(
+            matrix,
+            eff_ctx,
+            ecmd,
+            CommandMap::empty_ref(),
+            resolver,
+            depth + 1,
+        );
         sub_cls.elevated |= stripped.elevated;
         sub_cls.opaque_wrapper = true;
         if sub_cls.elevated {
@@ -13346,7 +11068,14 @@ fn classify_bash_segment(
                 0,
                 1,
             ));
-            let mut sub_cls = classify_bash_depth(matrix, eff_ctx, &sc, resolver, depth + 1);
+            let mut sub_cls = classify_bash_depth(
+                matrix,
+                eff_ctx,
+                &sc,
+                CommandMap::empty_ref(),
+                resolver,
+                depth + 1,
+            );
             sub_cls.elevated |= stripped.elevated;
             sub_cls.opaque_wrapper = true;
             if sub_cls.elevated {
@@ -13367,13 +11096,6 @@ fn classify_bash_segment(
             1,
         ));
     }
-
-    // Infer command-specific facts (never overriding caller-supplied facts).
-    let mut facts = eff_ctx.facts.clone();
-    if eff_ctx.sandbox_verified && !facts.contains_key("sandbox") {
-        facts.set("sandbox", "verified");
-    }
-    infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
 
     // 1. Universal secret-read inspection across EVERY command (non-flag operands, `@file`,
     //    `k=@file`, `if=file`, `--upload-file`, etc.) so NO command can read secrets below 101
@@ -13403,10 +11125,8 @@ fn classify_bash_segment(
     }
 
     // 1b. Route copy, move, and archive sources (`cp`, `mv`, `install`, `rsync`, `tar`, `zip`)
-    //     through `classify_read` (catching on-disk symlinks to secrets or outside folders, and
-    //     letting in-run `tar -tzf out.tgz` classify as `fs.read` 1).
-    //     H12: Copying/moving/rsyncing `.git` as a source is classified like a `.git/` write (90).
-    let tar_list = is_tar_list(cmd0, argv) && !has_archive_exec;
+    //     through `classify_read` (raise-only: catching symlinks to secrets or outside folders,
+    //     and `.git` copies -> 90). Never lowers below Phase A.
     let src_cwd = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref());
     for src in extract_copy_move_archive_sources(cmd0, argv) {
         if matches!(cmd0, "cp" | "mv" | "rsync")
@@ -13432,7 +11152,7 @@ fn classify_bash_segment(
             }
         }
         let mut read_cls = classify_read(matrix, eff_ctx, &src, resolver);
-        if tar_list || read_cls.level > 1 {
+        if read_cls.level > 1 {
             read_cls.elevated |= stripped.elevated;
             if read_cls.elevated {
                 read_cls.traits.insert(ActionTrait::Elevated);
@@ -13683,6 +11403,31 @@ fn classify_bash_segment(
                 if let Some(sc) = infer_path_scope(&resolved, eff_ctx) {
                     worst_del_scope = Some(worse_path_scope(worst_del_scope, sc));
                 }
+                let canon_rp =
+                    canonicalize_with_suffix(&resolved.raw_joined, eff_ctx).map(|canon| {
+                        let norm = normalize_path(&canon);
+                        let s = norm.to_string_lossy().into_owned();
+                        ResolvedPath {
+                            path: norm,
+                            raw_joined: canon,
+                            unplaceable: resolved.unplaceable,
+                            expanded_raw: s,
+                        }
+                    });
+                if path_is_inside_state_root(&resolved, canon_rp.as_ref(), eff_ctx) {
+                    if let Some(act) = matrix.action_by_id("fs.write.agent_permissions") {
+                        consider(build_classification(
+                            matrix,
+                            act,
+                            resolver,
+                            MatchedBy::Rule,
+                            0,
+                            1,
+                            stripped.elevated,
+                            stripped.opaque,
+                        ));
+                    }
+                }
                 if targets_repo_data(&resolved, eff_ctx) {
                     if let Some(act) = matrix.action_by_id("fs.delete.repo_data") {
                         consider(build_classification(
@@ -13703,7 +11448,6 @@ fn classify_bash_segment(
             let act_id = match worst_del_scope {
                 Some("outside") => Some("fs.delete.outside"),
                 Some("project") => Some("fs.delete.project_other"),
-                Some("run") => Some("fs.delete.untracked"),
                 _ => None,
             };
             if let Some(act) = act_id.and_then(|id| matrix.action_by_id(id)) {
@@ -13719,26 +11463,9 @@ fn classify_bash_segment(
                 ));
             }
         }
-        if matches!(cmd0, "rm" | "unlink")
-            && facts.get("path.scope") == Some("run")
-            && facts.get("path.tracked") != Some("true")
-        {
-            if let Some(act) = matrix.action_by_id("fs.delete.untracked") {
-                consider(build_classification(
-                    matrix,
-                    act,
-                    resolver,
-                    MatchedBy::Rule,
-                    u16::from(!facts.contains_key("path.tracked")),
-                    1,
-                    stripped.elevated,
-                    stripped.opaque,
-                ));
-            }
-        }
     }
 
-    // Evaluate all matrix `Bash(...)` rules against the normalized command.
+    // Evaluate raise-only matrix `Bash(...)` rules (`action.level >= 85`).
     let mut unknown_facts = BTreeSet::new();
     let mut candidates = Vec::new();
     let is_git_push = cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push");
@@ -13757,46 +11484,7 @@ fn classify_bash_segment(
             a == "--delete" || a == "-d" || short_flag_contains(a, 'd') || a.starts_with(':')
         });
     let is_git_commit = cmd0 == "git" && argv.get(1).map(String::as_str) == Some("commit");
-    let is_git_commit_amend = is_git_commit && argv.iter().skip(2).any(|a| a == "--amend");
     let is_git_commit_no_verify = is_git_commit && git_commit_has_no_verify(argv);
-    let is_git_branch_readonly = cmd0 == "git"
-        && argv.get(1).map(String::as_str) == Some("branch")
-        && (argv.len() == 2
-            || argv[2..].iter().all(|a| {
-                matches!(
-                    a.as_str(),
-                    "--list"
-                        | "-l"
-                        | "-a"
-                        | "--all"
-                        | "-r"
-                        | "--remotes"
-                        | "-v"
-                        | "-vv"
-                        | "--verbose"
-                        | "--show-current"
-                )
-            }));
-    let is_git_branch_delete = cmd0 == "git"
-        && argv.get(1).map(String::as_str) == Some("branch")
-        && argv[2..].iter().any(|a| {
-            matches!(a.as_str(), "-d" | "-D" | "--delete")
-                || (!a.starts_with("--")
-                    && (short_flag_contains(a, 'd') || short_flag_contains(a, 'D')))
-        });
-    let is_git_switch_create = cmd0 == "git"
-        && argv.get(1).map(String::as_str) == Some("switch")
-        && argv.iter().skip(2).any(|a| {
-            matches!(a.as_str(), "-c" | "-C" | "--create" | "--force-create")
-                || a.starts_with("--create=")
-                || a.starts_with("--force-create=")
-                || (!a.starts_with("--")
-                    && (short_flag_contains(a, 'c') || short_flag_contains(a, 'C')))
-        });
-    let is_git_switch_plain =
-        cmd0 == "git" && argv.get(1).map(String::as_str) == Some("switch") && !is_git_switch_create;
-    let is_git_bare_exec_path =
-        cmd0 == "git" && argv.len() == 2 && argv.get(1).map(String::as_str) == Some("--exec-path");
 
     // Syntactic git escalations that bundled flags or refspecs could otherwise hide:
     // - `git commit -nm x` / `git commit -m x -n` -> `checks.skip.local` (101)
@@ -13852,55 +11540,27 @@ fn classify_bash_segment(
     }
 
     for action in &matrix.actions {
+        // Matrix `Bash(...)` rules are strictly raise-only (`>= 85`). Lowering happens exclusively
+        // through the server-signed `CommandMap` in Phase A.
+        if action.level < 85 {
+            continue;
+        }
+        // If Phase A already validated a read-only `git config` form from the CommandMap, do not
+        // let the generic `Bash(git config *)` rule on `git.config.local` (85) swallow it.
+        if action.id == "git.config.local" && matched_in_phase_a {
+            continue;
+        }
         for rule in &action.match_rules {
             let Some(pattern) = rule.strip_prefix("Bash(").and_then(|s| s.strip_suffix(')')) else {
                 continue;
             };
-            // Skip template placeholders already handled via confirmed command lists.
-            if pattern.contains("${project.test_command}")
-                || pattern.contains("${project.lint_command}")
-                || pattern.contains("${project.preview_command}")
-            {
-                continue;
-            }
-            // Skip bare `Bash(*)` during specific matching; sandbox fallback handles it cleanly
-            // ONLY when no more specific rule matches.
             if pattern == "*" {
                 continue;
             }
-            // `find` with `-delete`/`-exec*`/`-ok*`/`-fprint*`/`-fls`, mutating/exec `sed`/`awk`,
-            // or `rg --pre` must NEVER match `fs.read` (1).
-            if (find_not_readonly || sed_opaque || awk_opaque || rg_has_pre)
-                && action.id == "fs.read"
-            {
-                continue;
-            }
-            // Prevent `git.config.local` (85) from swallowing pure read-only `git config` queries.
-            if action.id == "git.config.local" && is_git_config_readonly {
-                continue;
-            }
-            // Prevent `git.branch.create` (`Bash(git branch *)`, `Bash(git switch:*)`) from matching
-            // read-only branch listing, branch deletion, or plain `git switch <branch>` (checkout).
-            if action.id == "git.branch.create"
-                && (is_git_branch_readonly || is_git_branch_delete || is_git_switch_plain)
-            {
-                continue;
-            }
-            // Prevent plain `git.commit` (30) from masking `git commit --amend` when pushed/unknown.
-            if action.id == "git.commit" && is_git_commit_amend {
-                continue;
-            }
-            // Prevent `Bash(git push * --force*)` on `git.push.force.shared` from matching
-            // `--force-with-lease` directly (if `git.push.force.own`'s `when` fails, we escalate
-            // to `git.push.force.shared` below).
             if action.id == "git.push.force.shared"
                 && is_git_push_force_with_lease
                 && pattern.contains("--force")
             {
-                continue;
-            }
-            // Prevent `git.push` (60) from matching remote branch deletion (`git push origin -d br` / `:br`).
-            if action.id == "git.push" && is_git_push_delete {
                 continue;
             }
 
@@ -13921,13 +11581,8 @@ fn classify_bash_segment(
         }
     }
 
-    // If `--force-with-lease` was used and `git.push.force.own` did NOT qualify (unknown/shared/default),
-    // escalate to `git.push.force.shared` (101) — worst-case fallback!
-    if is_git_push_force_with_lease
-        && !candidates
-            .iter()
-            .any(|c| c.action.id == "git.push.force.own")
-    {
+    // `--force-with-lease` escalates to `git.push.force.shared` (101) — worst-case fallback.
+    if is_git_push_force_with_lease {
         if let Some(act) = matrix.action_by_id("git.push.force.shared") {
             let level = matrix
                 .effective_level_with(&act.id, resolver)
@@ -13935,59 +11590,6 @@ fn classify_bash_segment(
             candidates.push(MatchedCandidate {
                 action: act,
                 rule_key: "Bash(git push * --force-with-lease*)",
-                has_when: false,
-                level,
-            });
-        }
-    }
-
-    // Read-only `git branch`, bare `git --exec-path`, or read-only `git config` -> `git.read` (1).
-    if (is_git_branch_readonly || is_git_bare_exec_path || is_git_config_readonly)
-        && candidates.is_empty()
-    {
-        if let Some(act) = matrix.action_by_id("git.read") {
-            let level = matrix
-                .effective_level_with(&act.id, resolver)
-                .map_or(act.level, |(l, _)| l);
-            candidates.push(MatchedCandidate {
-                action: act,
-                rule_key: "Bash(git branch --list:*)",
-                has_when: false,
-                level,
-            });
-        }
-    }
-
-    // Pure output/no-op shell builtins (`echo`, `printf`, `true`, `:`) and non-in-place read-only
-    // `sed` (without `w`/`e`/`-f`, inside run/project) count as `fs.read` (1); any redirect
-    // destination (`>`, `>>`, `<>`) or substitution is already evaluated separately via `consider`.
-    let is_harmless_echo_or_noop = matches!(cmd0, "echo" | "printf" | "true" | "false" | ":")
-        && !printf_assigns_var
-        && !untrusted_command_path
-        && options_ok
-        && !stripped.elevated
-        && !stripped.opaque
-        && !shadowed_by_def
-        && !has_non_harmless_env;
-    let is_readonly_sed = cmd0 == "sed"
-        && !sed_is_in_place(argv)
-        && !sed_opaque
-        && !has_write_dests
-        && !untrusted_command_path
-        && options_ok
-        && !stripped.elevated
-        && !stripped.opaque
-        && !shadowed_by_def
-        && !has_non_harmless_env
-        && matches!(facts.get("path.scope"), Some("run" | "project"));
-    if (is_harmless_echo_or_noop || is_readonly_sed) && candidates.is_empty() {
-        if let Some(act) = matrix.action_by_id("fs.read") {
-            let level = matrix
-                .effective_level_with(&act.id, resolver)
-                .map_or(act.level, |(l, _)| l);
-            candidates.push(MatchedCandidate {
-                action: act,
-                rule_key: "Bash(echo:*)",
                 has_when: false,
                 level,
             });
@@ -14008,33 +11610,12 @@ fn classify_bash_segment(
     }
 
     drop(consider);
-    if !options_ok && best.as_ref().is_none_or(|b| b.level < 85) {
-        best = Some(bash_fallback(
-            matrix,
-            eff_ctx,
-            resolver,
-            stripped.elevated,
-            true,
-            0,
-            1,
-        ));
-    }
 
     if eff_ctx.is_path_budget_exceeded() {
         return unknown_classification(1);
     }
 
-    best.unwrap_or_else(|| {
-        bash_fallback(
-            matrix,
-            eff_ctx,
-            resolver,
-            stripped.elevated,
-            stripped.opaque,
-            u16::try_from(unknown_facts.len()).unwrap_or(u16::MAX),
-            1,
-        )
-    })
+    best
 }
 
 fn bash_fallback(
@@ -14476,6 +12057,12 @@ fn parse_git_config_into(
         Err(_) => return true,
         Ok(m) => m,
     };
+    // Real git warns and treats a directory in `GIT_CONFIG_GLOBAL` / optional global config
+    // as empty rather than aborting; required repo `.git/config` or non-regular files (FIFOs,
+    // sockets, oversized files) still fail closed.
+    if meta.is_dir() && !require_exists {
+        return false;
+    }
     if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
         return true;
     }
@@ -15294,19 +12881,6 @@ fn scan_git_index_for_sensitive_paths(
     IndexCheckOutcome::Clean
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitContentPolicy {
-    /// Verified summary/metadata-only form — stays low without reading `.git/index`.
-    AllowLow,
-    /// Work-tree / staged content diff (`git diff [paths]`, `git diff --cached`/`--staged`,
-    /// `git status -v`/`-vv`, `git commit -v`/`--verbose`/`--dry-run` with `-v`) — stays low
-    /// only when `.git/index` checks `Clean` (no shared-list sensitive file, no fail-closed).
-    RequireCleanIndex,
-    /// May print arbitrary history, blob, or stash content, or carries a non-allowlisted option —
-    /// always floors at `shell.run` (85).
-    Floor85,
-}
-
 /// H27: Allowlist of git config keys safe to read at default/global scope (level 1).
 /// Excludes `remote.<name>.url` (may contain embedded credentials in global config; allowed at 1
 /// only with `--local`), and keeps `core.{sshCommand,askPass,hooksPath,fsmonitor}` conservative
@@ -15570,20 +13144,6 @@ fn is_head_relative_rev(rev: &str) -> bool {
     true
 }
 
-/// Explicit option arity matching git's own argument parser (`revision.c`, `diff.c`,
-/// `builtin/blame.c`, `builtin/stash.c`) so an option never swallows a following flag or revision.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitOptArity {
-    /// Complete flag with no argument (e.g. `--oneline`, `--pretty`, `--stat`, `-s`, `--follow`).
-    Flag,
-    /// Value MUST be attached in the same token — never consumes the next argv element
-    /// (e.g. `--pretty=<fmt>`, `--format=<fmt>`, `--abbrev=<n>`, `-C[<n>]`, `-M[<n>]`).
-    AttachedOnly,
-    /// Value may be attached (`--author=x`, `-n5`, `-L1,5`) or the next separate argv element
-    /// (`--author x`, `-n 5`, `-L 1,5`, `--date short`).
-    SeparateOrAttached,
-}
-
 /// Returns true iff `arg` looks like a git revision (4-40 hex SHA, `HEAD`-like, range/object spec,
 /// or a loose or packed ref in the repo).
 fn is_revision_like_or_ref(arg: &str, repo: Option<&GitRepoInfo>, ctx: &MatchContext) -> bool {
@@ -15642,814 +13202,6 @@ fn is_unambiguous_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool 
         base.join(arg)
     };
     std::fs::symlink_metadata(&candidate).is_ok()
-}
-
-/// Explicit option arity table for `git log` (H22 + `--follow`).
-fn classify_git_log_option(a: &str) -> Option<(GitOptArity, bool)> {
-    // Returns `(arity, takes_next_arg)` where `takes_next_arg` is true iff a separate next token
-    // must be consumed.
-    if a == "-n"
-        || matches!(
-            a,
-            "--max-count" | "--author" | "--since" | "--until" | "--after" | "--before" | "--date"
-        )
-    {
-        return Some((GitOptArity::SeparateOrAttached, true));
-    }
-    if let Some(rest) = a.strip_prefix("-n") {
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Some((GitOptArity::SeparateOrAttached, false));
-        }
-        return None;
-    }
-    if a.starts_with("--max-count=")
-        || a.starts_with("--author=")
-        || a.starts_with("--since=")
-        || a.starts_with("--until=")
-        || a.starts_with("--after=")
-        || a.starts_with("--before=")
-        || a.starts_with("--date=")
-    {
-        return Some((GitOptArity::SeparateOrAttached, false));
-    }
-    if a.starts_with("--pretty=")
-        || a.starts_with("--format=")
-        || a.starts_with("--decorate=")
-        || a.starts_with("--branches=")
-        || a.starts_with("--stat=")
-        || a.starts_with("--color=")
-    {
-        return Some((GitOptArity::AttachedOnly, false));
-    }
-    if (a.len() >= 2 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()))
-        || matches!(
-            a,
-            "-s" | "--no-patch"
-                | "--oneline"
-                | "--pretty"
-                | "--graph"
-                | "--decorate"
-                | "--no-decorate"
-                | "--all"
-                | "--branches"
-                | "--stat"
-                | "--name-only"
-                | "--name-status"
-                | "--shortstat"
-                | "--numstat"
-                | "--no-merges"
-                | "--first-parent"
-                | "--reverse"
-                | "--follow"
-                | "--no-follow"
-                | "-g"
-                | "--walk-reflogs"
-                | "--color"
-                | "--no-color"
-                | "--abbrev-commit"
-                | "--no-abbrev-commit"
-                | "--help"
-        )
-    {
-        return Some((GitOptArity::Flag, false));
-    }
-    None
-}
-
-/// Explicit option arity table for `git show` (H22). Returns `(arity, is_summary_flag)`.
-fn classify_git_show_option(a: &str) -> Option<(GitOptArity, bool)> {
-    if matches!(
-        a,
-        "--stat"
-            | "--name-only"
-            | "--name-status"
-            | "--shortstat"
-            | "--numstat"
-            | "-s"
-            | "--no-patch"
-    ) {
-        return Some((GitOptArity::Flag, true));
-    }
-    if a.starts_with("--stat=") {
-        return Some((GitOptArity::AttachedOnly, true));
-    }
-    if a.starts_with("--pretty=") || a.starts_with("--format=") || a.starts_with("--color=") {
-        return Some((GitOptArity::AttachedOnly, false));
-    }
-    if matches!(
-        a,
-        "--oneline"
-            | "--pretty"
-            | "--color"
-            | "--no-color"
-            | "--abbrev-commit"
-            | "--no-abbrev-commit"
-            | "--no-notes"
-            | "--help"
-    ) {
-        return Some((GitOptArity::Flag, false));
-    }
-    None
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum GitDiffOptKind {
-    Summary,
-    Shared,
-    ContentDisplay,
-}
-
-/// Explicit option arity table for `git diff` (H24: `--check` is ContentDisplay, never Summary).
-fn classify_git_diff_option(a: &str) -> Option<(GitOptArity, bool, GitDiffOptKind)> {
-    if matches!(
-        a,
-        "--stat" | "--name-only" | "--name-status" | "--shortstat" | "--numstat"
-    ) {
-        return Some((GitOptArity::Flag, false, GitDiffOptKind::Summary));
-    }
-    if a.starts_with("--stat=") {
-        return Some((GitOptArity::AttachedOnly, false, GitDiffOptKind::Summary));
-    }
-    if matches!(
-        a,
-        "--cached"
-            | "--staged"
-            | "--color"
-            | "--no-color"
-            | "--quiet"
-            | "-q"
-            | "--exit-code"
-            | "--no-ext-diff"
-            | "--no-textconv"
-            | "--no-renames"
-            | "--ignore-space-change"
-            | "--ignore-all-space"
-            | "--ignore-blank-lines"
-            | "-w"
-            | "-b"
-            | "-B"
-            | "--relative"
-            | "--no-prefix"
-            | "--merge-base"
-            | "--no-patch"
-            | "-s"
-            | "--help"
-    ) {
-        return Some((GitOptArity::Flag, false, GitDiffOptKind::Shared));
-    }
-    if a.starts_with("--color=") || a.starts_with("--relative=") {
-        return Some((GitOptArity::AttachedOnly, false, GitDiffOptKind::Shared));
-    }
-    if matches!(
-        a,
-        "--check" | "--color-words" | "--word-diff" | "--minimal" | "--patience" | "--histogram"
-    ) {
-        return Some((GitOptArity::Flag, false, GitDiffOptKind::ContentDisplay));
-    }
-    if a.starts_with("--color-words=") || a.starts_with("--word-diff=") {
-        return Some((
-            GitOptArity::AttachedOnly,
-            false,
-            GitDiffOptKind::ContentDisplay,
-        ));
-    }
-    if a == "--output" {
-        return Some((
-            GitOptArity::SeparateOrAttached,
-            true,
-            GitDiffOptKind::ContentDisplay,
-        ));
-    }
-    if a.starts_with("--output=") {
-        return Some((
-            GitOptArity::SeparateOrAttached,
-            false,
-            GitDiffOptKind::ContentDisplay,
-        ));
-    }
-    None
-}
-
-/// Explicit option arity table for `git blame` (H23).
-/// - Flag: `-l`, `-t`, `-s`, `-e`, `-w`, `-f`, `-n`, `-p`, `--porcelain`, `--line-porcelain`,
-///   `-c`, `--root`, `--show-stats`, `--show-email`, `--show-name`, `--show-number`, `--help`
-/// - AttachedOnly: `-C[<n>]`, `-M[<n>]`, `--abbrev=<n>` (NEVER consumes next token!)
-/// - SeparateOrAttached: `-L <range>` / `-L<range>`, `--date <fmt>` / `--date=<fmt>`
-fn classify_git_blame_option(a: &str) -> Option<(GitOptArity, bool)> {
-    if matches!(a, "-L" | "--date") {
-        return Some((GitOptArity::SeparateOrAttached, true));
-    }
-    if (a.starts_with("-L") && a.len() > 2) || a.starts_with("--date=") {
-        return Some((GitOptArity::SeparateOrAttached, false));
-    }
-    if let Some(rest) = a.strip_prefix("-C").or_else(|| a.strip_prefix("-M")) {
-        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Some((GitOptArity::AttachedOnly, false));
-        }
-        return None;
-    }
-    if let Some(rest) = a.strip_prefix("--abbrev=") {
-        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-            return Some((GitOptArity::AttachedOnly, false));
-        }
-        return None;
-    }
-    if matches!(
-        a,
-        "-l" | "-t"
-            | "-s"
-            | "-e"
-            | "-w"
-            | "-f"
-            | "-n"
-            | "-p"
-            | "-c"
-            | "--porcelain"
-            | "--line-porcelain"
-            | "--root"
-            | "--show-stats"
-            | "--show-email"
-            | "--show-name"
-            | "--show-number"
-            | "--help"
-    ) {
-        return Some((GitOptArity::Flag, false));
-    }
-    // Single-token clusters of allowed boolean short flags (e.g. `-wn`, `-se`).
-    if a.starts_with('-')
-        && !a.starts_with("--")
-        && a.len() > 2
-        && a[1..].bytes().all(|b| {
-            matches!(
-                b,
-                b'l' | b't' | b's' | b'e' | b'w' | b'f' | b'n' | b'p' | b'c'
-            )
-        })
-    {
-        return Some((GitOptArity::Flag, false));
-    }
-    None
-}
-
-/// Used by `git_subcommand_options_allowlisted` for `git blame` so both option checkers share
-/// the exact same H23 arity table.
-fn git_blame_options_allowlisted(args: &[String]) -> bool {
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            return true;
-        }
-        if !a.starts_with('-') || a == "-" {
-            i += 1;
-            continue;
-        }
-        let Some((_, takes_next)) = classify_git_blame_option(a) else {
-            return false;
-        };
-        if takes_next {
-            if i + 1 >= args.len() {
-                return false;
-            }
-            i += 2;
-        } else {
-            i += 1;
-        }
-    }
-    true
-}
-
-/// Explicit option arity table for `git stash list` (H22).
-fn classify_git_stash_list_option(a: &str) -> Option<GitOptArity> {
-    if matches!(
-        a,
-        "--oneline" | "--pretty" | "--color" | "--no-color" | "--help"
-    ) {
-        return Some(GitOptArity::Flag);
-    }
-    if a.starts_with("--pretty=") || a.starts_with("--format=") || a.starts_with("--color=") {
-        return Some(GitOptArity::AttachedOnly);
-    }
-    None
-}
-
-/// Explicit option arity table for `git stash show`. Returns `(arity, is_summary_flag)`.
-fn classify_git_stash_show_option(a: &str) -> Option<(GitOptArity, bool)> {
-    if matches!(a, "--stat" | "--name-only") {
-        return Some((GitOptArity::Flag, true));
-    }
-    if a.starts_with("--stat=") {
-        return Some((GitOptArity::AttachedOnly, true));
-    }
-    if matches!(a, "--color" | "--no-color" | "--help") {
-        return Some((GitOptArity::Flag, false));
-    }
-    if a.starts_with("--color=") {
-        return Some((GitOptArity::AttachedOnly, false));
-    }
-    None
-}
-
-/// H20 + H21 + H22 + H23 + H24 + H25: Strict per-subcommand explicit-arity allowlist for git
-/// commands that can print file content. Every option or form outside these tables -> `Floor85`.
-fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitContentPolicy {
-    match argv.get(1).map(String::as_str) {
-        // Commands that can always print file/object/patch content -> always 85.
-        Some(
-            "diff-tree" | "diff-index" | "diff-files" | "whatchanged" | "range-diff"
-            | "format-patch" | "cat-file" | "archive" | "bundle" | "notes" | "grep",
-        ) => GitContentPolicy::Floor85,
-
-        // `git log`: strict explicit-arity allowlist (H22: bare `--pretty` is Flag, bare `--format` -> 85;
-        // `--follow` allowed; no `--raw`, `-U`/`--unified`, `-p`/`--patch`, `--binary`, `-W`, `-S`, `-G`, `-L`).
-        Some("log") => {
-            let args: Vec<&str> = argv
-                .iter()
-                .skip(2)
-                .take_while(|a| a.as_str() != "--")
-                .map(String::as_str)
-                .collect();
-            let mut i = 0usize;
-            while i < args.len() {
-                let a = args[i];
-                if !a.starts_with('-') {
-                    // Commit revision / range positional (git log refuses non-commits).
-                    i += 1;
-                    continue;
-                }
-                let Some((_, takes_next)) = classify_git_log_option(a) else {
-                    return GitContentPolicy::Floor85;
-                };
-                if takes_next {
-                    if i + 1 >= args.len() {
-                        return GitContentPolicy::Floor85;
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            GitContentPolicy::AllowLow
-        }
-
-        // `git reflog` / `git reflog show`: metadata-only reflog inspection using the same strict
-        // `git log` option allowlist (no `-p`/`-U`/`--raw`; mutating subcommands `expire`/`delete`/
-        // `drop` floor at 85).
-        Some("reflog") => {
-            let mut rest = argv
-                .iter()
-                .skip(2)
-                .take_while(|a| a.as_str() != "--")
-                .map(String::as_str)
-                .peekable();
-            if let Some(&first) = rest.peek() {
-                if first == "show" {
-                    rest.next();
-                } else if matches!(first, "expire" | "delete" | "drop" | "exists") {
-                    return GitContentPolicy::Floor85;
-                }
-            }
-            let args: Vec<&str> = rest.collect();
-            let mut i = 0usize;
-            while i < args.len() {
-                let a = args[i];
-                if !a.starts_with('-') {
-                    if a.contains(':') {
-                        return GitContentPolicy::Floor85;
-                    }
-                    i += 1;
-                    continue;
-                }
-                let Some((_, takes_next)) = classify_git_log_option(a) else {
-                    return GitContentPolicy::Floor85;
-                };
-                if takes_next {
-                    if i + 1 >= args.len() {
-                        return GitContentPolicy::Floor85;
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            GitContentPolicy::AllowLow
-        }
-
-        // `git show`: strict explicit-arity allowlist — MUST include an explicit diff-suppressing
-        // summary flag, bare `--pretty` is Flag, bare `--format` -> 85, and every revision positional
-        // before `--` MUST be `HEAD`-relative (`HEAD`, `@`, `HEAD~N`, `HEAD^...`) or omitted.
-        Some("show") => {
-            let args: Vec<&str> = argv
-                .iter()
-                .skip(2)
-                .take_while(|a| a.as_str() != "--")
-                .map(String::as_str)
-                .collect();
-            let mut has_summary_flag = false;
-            for a in args {
-                if !a.starts_with('-') {
-                    if !is_head_relative_rev(a) {
-                        return GitContentPolicy::Floor85;
-                    }
-                    continue;
-                }
-                let Some((_, is_summary)) = classify_git_show_option(a) else {
-                    return GitContentPolicy::Floor85;
-                };
-                if is_summary {
-                    has_summary_flag = true;
-                }
-            }
-            if has_summary_flag {
-                GitContentPolicy::AllowLow
-            } else {
-                GitContentPolicy::Floor85
-            }
-        }
-
-        // `git diff`:
-        // - H24: `--check` is ContentDisplay (NOT summary-only; gated by index check for work tree,
-        //   85 with any revision, and excluded from `--no-index`).
-        // - H25: when `--` is present, EVERY positional before `--` is a revision (never disambiguated
-        //   as a worktree path). Without `--`, a positional is treated as a path ONLY if it exists on
-        //   disk and is not a valid-looking revision (4-40 hex SHA, HEAD-like, loose or packed ref).
-        // - Summary-only (`--stat`/`--name-only`/`--name-status`/`--shortstat`/`--numstat`) allows
-        //   any revision or range without `:` (e.g. `git diff --stat origin/main...HEAD` -> 1).
-        Some("diff") => {
-            let saw_dd = argv.iter().skip(2).any(|a| a == "--");
-            let args: Vec<&str> = argv
-                .iter()
-                .skip(2)
-                .take_while(|a| a.as_str() != "--")
-                .map(String::as_str)
-                .collect();
-
-            let explicit_no_index = args.contains(&"--no-index");
-            if explicit_no_index {
-                for a in &args {
-                    if !a.starts_with('-') {
-                        continue;
-                    }
-                    if matches!(
-                        *a,
-                        "--no-index"
-                            | "--stat"
-                            | "--name-only"
-                            | "--name-status"
-                            | "--shortstat"
-                            | "--numstat"
-                            | "--color"
-                            | "--no-color"
-                            | "--quiet"
-                            | "-q"
-                            | "--exit-code"
-                            | "--no-ext-diff"
-                            | "--no-textconv"
-                            | "--no-prefix"
-                            | "--ignore-space-change"
-                            | "--ignore-all-space"
-                            | "--ignore-blank-lines"
-                            | "-w"
-                            | "-b"
-                            | "-B"
-                            | "--help"
-                    ) || a.starts_with("--stat=")
-                        || a.starts_with("--color=")
-                    {
-                        continue;
-                    }
-                    return GitContentPolicy::Floor85;
-                }
-                return GitContentPolicy::AllowLow;
-            }
-            // H26: Implicit `--no-index` (two operands with at least one outside the work tree,
-            // or cwd outside a git repo) always floors at 85 (and outside/secret operands elevate
-            // further to 90/101 via direct-read and recursive walk checks).
-            if git_diff_is_effective_no_index(argv, ctx) {
-                return GitContentPolicy::Floor85;
-            }
-
-            let walk_started = ctx
-                .eval_state
-                .lock()
-                .ok()
-                .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-                .unwrap_or_else(std::time::Instant::now);
-
-            let mut has_summary_flag = false;
-            let mut has_content_display_flag = false;
-            let mut has_any_revision = false;
-            let mut has_colon_revision = false;
-            let mut i = 0usize;
-            while i < args.len() {
-                if (i & 63) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
-                    return GitContentPolicy::Floor85;
-                }
-                let a = args[i];
-                if !a.starts_with('-') {
-                    if !saw_dd && is_unambiguous_existing_worktree_path(a, ctx) {
-                        i += 1;
-                        continue;
-                    }
-                    has_any_revision = true;
-                    if a.contains(':') {
-                        has_colon_revision = true;
-                    }
-                    i += 1;
-                    continue;
-                }
-                let Some((_, takes_next, kind)) = classify_git_diff_option(a) else {
-                    return GitContentPolicy::Floor85;
-                };
-                match kind {
-                    GitDiffOptKind::Summary => has_summary_flag = true,
-                    GitDiffOptKind::Shared => {}
-                    GitDiffOptKind::ContentDisplay => has_content_display_flag = true,
-                }
-                if takes_next {
-                    if i + 1 >= args.len() {
-                        return GitContentPolicy::Floor85;
-                    }
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-
-            if has_summary_flag && !has_content_display_flag {
-                if has_colon_revision {
-                    GitContentPolicy::Floor85
-                } else {
-                    GitContentPolicy::AllowLow
-                }
-            } else if !has_any_revision {
-                GitContentPolicy::RequireCleanIndex
-            } else {
-                GitContentPolicy::Floor85
-            }
-        }
-
-        // `git status`: low without `-v`/`--verbose`; with `-v`/`-vv`/`--verbose` -> index check.
-        Some("status") => {
-            let has_verbose = argv
-                .iter()
-                .skip(2)
-                .take_while(|a| a.as_str() != "--")
-                .any(|a| {
-                    a == "--verbose"
-                        || (!a.starts_with("--")
-                            && a.starts_with('-')
-                            && short_flag_contains(a, 'v'))
-                });
-            if has_verbose {
-                GitContentPolicy::RequireCleanIndex
-            } else {
-                GitContentPolicy::AllowLow
-            }
-        }
-
-        // `git commit`: `-v`/`--verbose` (including `--dry-run` with `-v`) prints staged/worktree
-        // diffs -> index check.
-        Some("commit") => {
-            let args: Vec<&str> = argv
-                .iter()
-                .skip(2)
-                .take_while(|a| a.as_str() != "--")
-                .map(String::as_str)
-                .collect();
-            let mut has_verbose = false;
-            let mut i = 0usize;
-            while i < args.len() {
-                let a = args[i];
-                if !a.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
-                if matches!(
-                    a,
-                    "-m" | "-F"
-                        | "-t"
-                        | "-c"
-                        | "-C"
-                        | "--message"
-                        | "--file"
-                        | "--template"
-                        | "--author"
-                        | "--date"
-                        | "--cleanup"
-                        | "--trailer"
-                        | "--fixup"
-                        | "--squash"
-                        | "--reuse-message"
-                        | "--reedit-message"
-                ) {
-                    i += 2;
-                    continue;
-                }
-                if a == "--verbose" || (!a.starts_with("--") && short_flag_contains(a, 'v')) {
-                    has_verbose = true;
-                }
-                i += 1;
-            }
-            if has_verbose {
-                GitContentPolicy::RequireCleanIndex
-            } else {
-                GitContentPolicy::AllowLow
-            }
-        }
-
-        // `git stash list` and `git stash show`: strict explicit-arity allowlists (H22).
-        Some("stash") => match argv.get(2).map(String::as_str) {
-            Some("list") => {
-                let args: Vec<&str> = argv
-                    .iter()
-                    .skip(3)
-                    .take_while(|a| a.as_str() != "--")
-                    .map(String::as_str)
-                    .collect();
-                for a in args {
-                    if !a.starts_with('-') || classify_git_stash_list_option(a).is_none() {
-                        return GitContentPolicy::Floor85;
-                    }
-                }
-                GitContentPolicy::AllowLow
-            }
-            Some("show") => {
-                let args: Vec<&str> = argv
-                    .iter()
-                    .skip(3)
-                    .take_while(|a| a.as_str() != "--")
-                    .map(String::as_str)
-                    .collect();
-                let mut has_summary = false;
-                let mut stash_ref_count = 0usize;
-                for a in args {
-                    if !a.starts_with('-') {
-                        let is_stash_ref = a == "stash"
-                            || (!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
-                            || a.strip_prefix("stash@{")
-                                .and_then(|r| r.strip_suffix('}'))
-                                .is_some_and(|d| {
-                                    !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
-                                });
-                        if !is_stash_ref || stash_ref_count >= 1 {
-                            return GitContentPolicy::Floor85;
-                        }
-                        stash_ref_count += 1;
-                        continue;
-                    }
-                    let Some((_, is_summary)) = classify_git_stash_show_option(a) else {
-                        return GitContentPolicy::Floor85;
-                    };
-                    if is_summary {
-                        has_summary = true;
-                    }
-                }
-                if has_summary {
-                    GitContentPolicy::AllowLow
-                } else {
-                    GitContentPolicy::Floor85
-                }
-            }
-            _ => GitContentPolicy::AllowLow,
-        },
-
-        // L7: `git restore --source=<rev>` / `-s <rev>` writes historical file contents from
-        // arbitrary revisions into the work tree -> always floor at 85.
-        Some("restore") => {
-            for arg in argv.iter().skip(2) {
-                let a = arg.as_str();
-                if a == "--" {
-                    break;
-                }
-                if a == "-s"
-                    || a == "--source"
-                    || a.starts_with("--source=")
-                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('s'))
-                {
-                    return GitContentPolicy::Floor85;
-                }
-            }
-            GitContentPolicy::AllowLow
-        }
-
-        // L7: `git checkout <rev> -- <paths>` (or `git checkout <rev> <path>` with 2+ pre-`--`
-        // positionals) writes historical file contents from `<rev>` into the work tree -> floor 85.
-        Some("checkout") => {
-            let mut saw_dd = false;
-            let mut pre_dd_positionals = 0usize;
-            let mut i = 2usize;
-            while i < argv.len() {
-                let a = argv[i].as_str();
-                if a == "--" {
-                    saw_dd = true;
-                    break;
-                }
-                if a.starts_with('-') {
-                    if matches!(a, "-b" | "-B" | "--orphan" | "--conflict") {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    continue;
-                }
-                pre_dd_positionals += 1;
-                i += 1;
-            }
-            if (saw_dd && pre_dd_positionals >= 1) || (!saw_dd && pre_dd_positionals >= 2) {
-                GitContentPolicy::Floor85
-            } else {
-                GitContentPolicy::AllowLow
-            }
-        }
-
-        // `git blame`: strict H23 explicit-arity allowlist. NO revision allowed; exactly one
-        // positional which must be an unambiguous existing work-tree path (or `-- <path>`).
-        Some("blame") => {
-            let walk_started = ctx
-                .eval_state
-                .lock()
-                .ok()
-                .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
-                .unwrap_or_else(std::time::Instant::now);
-            let mut saw_dd = false;
-            let mut pre_dd_positionals: Vec<&str> = Vec::new();
-            let mut post_dd_positionals: Vec<&str> = Vec::new();
-            let mut i = 2usize;
-            while i < argv.len() {
-                if (i & 63) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
-                    return GitContentPolicy::Floor85;
-                }
-                let a = argv[i].as_str();
-                if !saw_dd && a == "--" {
-                    saw_dd = true;
-                    i += 1;
-                    continue;
-                }
-                if saw_dd {
-                    post_dd_positionals.push(a);
-                    i += 1;
-                    continue;
-                }
-                if a.starts_with('-') && a != "-" {
-                    let Some((_, takes_next)) = classify_git_blame_option(a) else {
-                        return GitContentPolicy::Floor85;
-                    };
-                    if takes_next {
-                        if i + 1 >= argv.len() || argv[i + 1] == "--" {
-                            return GitContentPolicy::Floor85;
-                        }
-                        i += 2;
-                    } else {
-                        i += 1;
-                    }
-                    continue;
-                }
-                pre_dd_positionals.push(a);
-                i += 1;
-            }
-            if saw_dd {
-                // With `--`: zero pre-`--` positionals (any pre-`--` positional is a revision)
-                // and exactly one post-`--` existing work-tree path.
-                if !pre_dd_positionals.is_empty() || post_dd_positionals.len() != 1 {
-                    return GitContentPolicy::Floor85;
-                }
-                let p = post_dd_positionals[0];
-                let ok_path = if let Some(run_root) = ctx.run_root.as_deref() {
-                    if run_root.exists() {
-                        let base = ctx.cwd.as_deref().unwrap_or(run_root);
-                        let cand = if Path::new(p).is_absolute() {
-                            PathBuf::from(p)
-                        } else {
-                            base.join(p)
-                        };
-                        std::fs::symlink_metadata(&cand).is_ok()
-                    } else {
-                        !p.is_empty()
-                    }
-                } else {
-                    !p.is_empty()
-                };
-                if ok_path {
-                    return GitContentPolicy::AllowLow;
-                }
-                return GitContentPolicy::Floor85;
-            }
-            if pre_dd_positionals.len() == 1 {
-                let p = pre_dd_positionals[0];
-                let ok_path = is_unambiguous_existing_worktree_path(p, ctx)
-                    || (ctx.run_root.as_deref().is_none_or(|r| !r.exists())
-                        && !is_revision_like_or_ref(p, None, ctx)
-                        && (p.contains('/') || p.contains('.')));
-                if ok_path {
-                    return GitContentPolicy::AllowLow;
-                }
-            }
-            GitContentPolicy::Floor85
-        }
-
-        _ => GitContentPolicy::AllowLow,
-    }
 }
 
 /// Returns true iff `remote` is a plain configured git remote name (`[A-Za-z0-9_-]+`, with no
@@ -18669,6 +15421,15 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             }
         }
         "chmod" | "chown" | "chgrp" | "chflags" => {
+            let is_chmod_symbolic_mode_flag = |tok: &str| -> bool {
+                let Some(rest) = tok.strip_prefix('-') else {
+                    return false;
+                };
+                !rest.is_empty()
+                    && rest
+                        .chars()
+                        .all(|c| matches!(c, 'r' | 'w' | 'x' | 'X' | 's' | 't'))
+            };
             let mut after_dd = false;
             let mut has_reference = false;
             let mut positional = Vec::new();
@@ -19022,6 +15783,7 @@ mod tests {
     #[test]
     fn table_driven_common_commands_match_v2_actions_and_levels() {
         let m = shipped_matrix();
+        let map = crate::matrix::command_map_fixtures::everyday_fixture_map(m);
 
         struct Case {
             name: &'static str,
@@ -19091,15 +15853,15 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "git commit",
+                name: "git commit (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "git commit -m \"fix bug\"".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "git.commit",
-                expected_level: 30,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
                 name: "git commit --no-verify always asks",
@@ -19145,19 +15907,19 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: false,
             },
-            // --- Push: own vs default vs force ---
+            // --- Push: own (deferred -> 85) vs default (97) vs force (101) ---
             Case {
-                name: "git push own branch",
+                name: "git push own branch (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "git push origin tamma/issue-42".into(),
                 },
                 ctx: test_ctx()
                     .with_fact_bool("branch.owned_by_run", true)
                     .with_fact_bool("branch.is_default", false),
-                expected_id: "git.push",
-                expected_level: 60,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
                 name: "git push default branch main",
@@ -19171,7 +15933,7 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "git push --force-with-lease own branch",
+                name: "git push --force-with-lease escalates to shared 101 without map entry",
                 call: ToolCall::Bash {
                     command: "git push --force-with-lease origin tamma/issue-42".into(),
                 },
@@ -19179,8 +15941,8 @@ mod tests {
                     .with_fact_bool("branch.owned_by_run", true)
                     .with_fact_bool("branch.other_authors", false)
                     .with_fact_bool("branch.is_default", false),
-                expected_id: "git.push.force.own",
-                expected_level: 75,
+                expected_id: "git.push.force.shared",
+                expected_level: 101,
                 expect_elevated: false,
                 expect_fallback: false,
             },
@@ -19208,17 +15970,17 @@ mod tests {
             },
             // --- Merge: non-default vs default vs others ---
             Case {
-                name: "gh pr merge non-default branch (own PR)",
+                name: "gh pr merge non-default branch (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "gh pr merge 42 --squash".into(),
                 },
                 ctx: test_ctx()
                     .with_fact("pr.base", "non_default")
                     .with_fact("pr.author", "run"),
-                expected_id: "forge.pr.merge.non_default",
-                expected_level: 80,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
                 name: "gh pr merge default branch (own PR)",
@@ -19268,50 +16030,50 @@ mod tests {
                 expect_elevated: false,
                 expect_fallback: false,
             },
-            // --- Package managers ---
+            // --- Package managers (deferred < 85 -> 85; >= 90 / 101 stay raised) ---
             Case {
-                name: "npm ci (lockfile install)",
+                name: "npm ci (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "npm ci".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "deps.install",
-                expected_level: 40,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
-                name: "cargo fetch (lockfile install)",
+                name: "cargo fetch (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "cargo fetch".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "deps.install",
-                expected_level: 40,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
-                name: "npm install lodash (add dep)",
+                name: "npm install lodash (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "npm install lodash".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "deps.add",
-                expected_level: 55,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
-                name: "cargo add serde (add dep)",
+                name: "cargo add serde (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "cargo add serde".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "deps.add",
-                expected_level: 55,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
                 name: "brew install jq (system package)",
@@ -19615,37 +16377,37 @@ mod tests {
                 expect_fallback: false,
             },
             Case {
-                name: "kubectl logs -n qa -> cloud.read.nonprod (20)",
+                name: "kubectl logs -n qa (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "kubectl logs deploy/api -n qa".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "cloud.read.nonprod",
-                expected_level: 20,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
-                name: "kubectl logs -n prod -> cloud.read.production (60)",
+                name: "kubectl logs -n prod (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "kubectl logs deploy/api -n prod".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "cloud.read.production",
-                expected_level: 60,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
-                name: "kubectl logs unknown namespace defaults to worst-case production (60)",
+                name: "kubectl logs unknown namespace (deferred from initial map -> 85)",
                 call: ToolCall::Bash {
                     command: "kubectl logs deploy/api".into(),
                 },
                 ctx: test_ctx(),
-                expected_id: "cloud.read.production",
-                expected_level: 60,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             // --- Unclassified MCP fallback ---
             Case {
@@ -19662,7 +16424,7 @@ mod tests {
         ];
 
         for case in cases {
-            let got = classify_call(m, &case.ctx, &case.call);
+            let got = classify_call_with_map(m, &case.ctx, &case.call, &map, &ShippedLevels);
             assert_eq!(
                 (got.action_id.as_str(), got.level, got.elevated),
                 (case.expected_id, case.expected_level, case.expect_elevated),
@@ -19683,20 +16445,23 @@ mod tests {
     #[test]
     fn compound_step_takes_highest_level_and_counts_parts() {
         let m = shipped_matrix();
+        let map = crate::matrix::command_map_fixtures::everyday_fixture_map(m);
         let ctx = test_ctx()
             .with_fact_bool("branch.owned_by_run", true)
             .with_fact_bool("branch.is_default", false);
 
-        // Compound bash command: git status (1) && git commit (30) && git push (60)
-        let cls = classify_call(
+        // Compound bash command: git status (1) && npm test (30) && git fetch origin (3)
+        let cls = classify_call_with_map(
             m,
             &ctx,
             &ToolCall::Bash {
-                command: "git status && git commit -m \"ok\" && git push origin tamma/x".into(),
+                command: "git status && npm test && git fetch origin".into(),
             },
+            &map,
+            &ShippedLevels,
         );
-        assert_eq!(cls.action_id, "git.push");
-        assert_eq!(cls.level, 60);
+        assert_eq!(cls.action_id, "test.run");
+        assert_eq!(cls.level, 30);
         assert_eq!(cls.parts, 3);
         assert!(cls.traits.contains(&ActionTrait::Compound));
 

@@ -5104,6 +5104,8 @@ dependencies = [
 name = "tamma-decide"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
  "hex",
  "indexmap 2.14.2",
  "rand 0.9.5",
@@ -5114,6 +5116,7 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "thiserror 2.0.21",
+ "time",
  "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",

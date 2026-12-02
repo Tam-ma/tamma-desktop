@@ -81,12 +81,30 @@ fn spawn_shadow_v2_shell(command: String, match_ctx: MatchContext, in_scope: boo
         if let Ok(shadow_v2) = result {
             let legacy_allows = in_scope && dial >= TOOL_APPROVAL_LEVEL;
             let v2_would_allow = shadow_v2.level < ALWAYS_HUMAN && dial >= shadow_v2.level;
+            let shape_cmd = shadow_v2
+                .command_shape
+                .as_ref()
+                .map_or("", |s| s.command.as_str());
+            let shape_sub = shadow_v2
+                .command_shape
+                .as_ref()
+                .and_then(|s| s.subcommand.as_deref())
+                .unwrap_or("");
+            let shape_reason = shadow_v2.command_shape.as_ref().map(|s| s.rejection_reason);
+            let shape_pos = shadow_v2
+                .command_shape
+                .as_ref()
+                .map_or(0, |s| s.positional_count);
             tracing::debug!(
                 target: "tamma::governance::shadow",
                 v2_action_id = %shadow_v2.action_id,
                 v2_level = shadow_v2.level,
                 v2_matched_by = shadow_v2.matched_by.as_str(),
                 v2_parts = shadow_v2.parts,
+                v2_shape_command = shape_cmd,
+                v2_shape_subcommand = shape_sub,
+                v2_shape_rejection = ?shape_reason,
+                v2_shape_positionals = shape_pos,
                 legacy_in_scope = in_scope,
                 dial,
                 legacy_allows,

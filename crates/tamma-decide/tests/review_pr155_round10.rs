@@ -24,7 +24,24 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -54,7 +71,7 @@ impl Drop for Tmp {
 }
 
 fn bash_with(c: &MatchContext, command: &str) -> (String, u8) {
-    let cls = classify_call(
+    let cls = classify_fixture(
         shipped_matrix(),
         c,
         &ToolCall::Bash {
@@ -186,11 +203,11 @@ fn s1_write_then_read_or_run_and_exceptions() {
     // S1 allowed exceptions stay at their own levels!
     table_with(
         &c,
-        "S1 allowed exceptions stay at own levels",
+        "S1 allowed exceptions (git add/commit deferred with S1 flag off -> 85)",
         &[
-            // Sole S1 post-mutation exception: `git add`/`git commit` followed by trailing `git commit` / verified `git push`
-            ("git add src/a.rs && git commit -m msg", "git.commit", 30),
-            ("git add -A && git commit -m msg", "git.commit", 30),
+            // Initial map omits git add / commit and keeps S1 chain exception off -> 85
+            ("git add src/a.rs && git commit -m msg", "shell.run", 85),
+            ("git add -A && git commit -m msg", "shell.run", 85),
             // `cd` before any state change
             ("cd crates && cargo test", "test.run", 30),
             ("cd clean && ls", "fs.read", 1),
@@ -240,8 +257,8 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
     // H11: plain configured remote `origin` (in `.git/config`, no `./origin` path) -> 60.
     table_with(
         &c,
-        "H11 configured origin stays git.push (60)",
-        &[("git push origin HEAD:tamma/x", "git.push", 60)],
+        "H11 git push deferred from initial map -> 85",
+        &[("git push origin HEAD:tamma/x", "shell.run", 85)],
     );
 
     // H11: unconfigured plain name or local path (`evil` -> `./evil.git`, `e`, `src`, unconfigured `nope`) -> >= 85;
@@ -339,7 +356,7 @@ fn h11_h12_h14_h15_and_low_targeted_fixes() {
                 "fs.read.secrets",
                 101,
             ),
-            ("git diff --no-index clean clean", "git.read", 1),
+            ("git diff --no-index clean clean", "shell.run", 85),
         ],
     );
 

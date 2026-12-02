@@ -213,6 +213,7 @@ mod jev;
 pub use jev::{Candidate, JevEngine, KeyCheckOutcome};
 pub mod decision;
 pub mod matrix;
+pub mod signed_envelope;
 
 /// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.
 pub type ActionMapping = fn(&DecisionPoint, &BTreeMap<String, Answer>) -> Option<Candidate>;

@@ -16,14 +16,32 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, ActionMatrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, ActionMatrix, CommandMap, MatchContext, ShippedLevels,
+    ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn matrix() -> &'static ActionMatrix {
     shipped_matrix()
 }
 
 fn bash_with(c: &MatchContext, cmd: &str) -> (String, u8) {
-    let r = classify_call(
+    let r = classify_fixture(
         matrix(),
         c,
         &ToolCall::Bash {

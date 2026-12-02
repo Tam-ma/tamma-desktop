@@ -1,6 +1,23 @@
 //! Round-3 security regression tests, hypothesis probes, and safe-command baselines for the
 //! action levels v2 matcher.
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
@@ -13,7 +30,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash(cmd: &str) -> (String, u8) {
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {

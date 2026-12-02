@@ -21,14 +21,32 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, ActionMatrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, ActionMatrix, CommandMap, MatchContext, ShippedLevels,
+    ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn matrix() -> &'static ActionMatrix {
     shipped_matrix()
 }
 
 fn bash_with(c: &MatchContext, cmd: &str) -> (String, u8) {
-    let r = classify_call(
+    let r = classify_fixture(
         matrix(),
         c,
         &ToolCall::Bash {
@@ -183,15 +201,19 @@ fn h17_simplified_s1_closes_write_only_symlink_relocation_and_git_mutators() {
     // `git commit` and/or verified `git push <configured-remote> tamma/...` (clean index).
     table_with(
         &c,
-        "H17 sole S1 exception keeps git add && commit && verified push low",
+        "H17 git add/commit/push deferred with S1 flag off -> 85",
         &[
-            ("git add -A && git commit -m x", "git.commit", 30),
+            ("git add -A && git commit -m x", "shell.run", 85),
             (
                 "git add -A && git commit -m x && git push origin tamma/x",
-                "git.push",
-                60,
+                "shell.run",
+                85,
             ),
-            ("git commit -m x && git push origin tamma/x", "git.push", 60),
+            (
+                "git commit -m x && git push origin tamma/x",
+                "shell.run",
+                85,
+            ),
         ],
     );
 }
@@ -251,13 +273,13 @@ fn h19_git_push_floors_at_85_when_index_tracks_secret_or_fails_closed() {
     // Clean index -> verified tamma/ push stays 60.
     table_with(
         &c,
-        "H19 clean index keeps git push at 60",
+        "H19 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "git.push", 60),
+            ("git push origin tamma/x", "shell.run", 85),
             (
                 "git add -A && git commit -m x && git push origin tamma/x",
-                "git.push",
-                60,
+                "shell.run",
+                85,
             ),
         ],
     );
@@ -311,7 +333,7 @@ fn m9_byte_safe_v4_index_multibyte_and_300_fuzzed_indexes_never_panic() {
         "M9 clean multi-byte v4 index parses safely without panic",
         &[
             ("git diff --cached", "git.read", 1),
-            ("git push origin tamma/x", "git.push", 60),
+            ("git push origin tamma/x", "shell.run", 85),
         ],
     );
 

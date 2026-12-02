@@ -5,7 +5,24 @@
 //! locked actions and the 41 always-ask actions never drop below 101).
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 struct TestTempDir(PathBuf);
 
@@ -42,7 +59,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash(cmd: &str) -> (String, u8) {
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {
@@ -239,7 +256,7 @@ fn find_delete_is_a_delete_not_a_read() {
     check_table(
         "find -delete",
         &[
-            ("find . -name '*.log' -delete", "fs.delete.untracked", 50),
+            ("find . -name '*.log' -delete", "shell.run", 85),
             ("find . -delete", "fs.delete.repo_data", 101),
         ],
     );
@@ -403,17 +420,17 @@ fn section7_default_dial_behaviours_with_trusted_facts() {
         .with_fact("branch.pushed", "false");
 
     let rows = [
-        ("git push origin tamma/issue-42", "git.push", 60),
+        ("git push origin tamma/issue-42", "shell.run", 85),
         ("rm src/old.ts", "fs.delete", 30),
         ("git rm src/old.ts", "fs.delete", 30),
-        ("git clean -fd", "fs.delete.untracked", 50),
+        ("git clean -fd", "shell.run", 85),
         ("git rebase origin/main", "git.rebase", 45),
         // Round 7 B4: `docker compose up` is floored at 85 because the compose file controls it.
         ("docker compose up -d", "shell.run", 85),
     ];
     let mut missed = Vec::new();
     for (cmd, want_id, want_level) in rows {
-        let c = classify_call(
+        let c = classify_fixture(
             shipped_matrix(),
             &trusted_ctx,
             &ToolCall::Bash {
@@ -444,10 +461,10 @@ fn section7_unknown_facts_stay_conservative_without_git_metadata() {
     check_table(
         "§7 conservative unknown facts",
         &[
-            ("git push origin tamma/issue-42", "git.push", 60),
+            ("git push origin tamma/issue-42", "shell.run", 85),
             ("rm src/old.ts", "fs.delete.untracked", 50),
             ("git rm src/old.ts", "fs.delete", 30),
-            ("git clean -fd", "fs.delete.untracked", 50),
+            ("git clean -fd", "shell.run", 85),
             ("git rebase origin/main", "shell.run", 85),
             ("docker compose up -d", "shell.run", 85),
         ],
@@ -493,7 +510,7 @@ fn extra_secret_files_pipe_and_windows_runas_and_symlinks() {
             .with_home_dir("/home/dev")
             .with_log_fallbacks(false);
 
-        let del = classify_call(
+        let del = classify_fixture(
             shipped_matrix(),
             &real_ctx,
             &ToolCall::Bash {
@@ -506,7 +523,7 @@ fn extra_secret_files_pipe_and_windows_runas_and_symlinks() {
             "symlink escaping run root must classify delete as fs.delete.outside (101)"
         );
 
-        let rd = classify_call(
+        let rd = classify_fixture(
             shipped_matrix(),
             &real_ctx,
             &ToolCall::Bash {
