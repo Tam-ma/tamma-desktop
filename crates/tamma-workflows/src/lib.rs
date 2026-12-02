@@ -27,6 +27,7 @@ pub mod engine;
 pub mod error;
 pub mod events;
 pub mod governance;
+pub mod handoff;
 pub mod intake;
 pub mod issue_sources;
 pub mod issues;

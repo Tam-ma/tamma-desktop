@@ -297,6 +297,48 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "Invoke an MCP tool (always needs a human).",
     ),
     (
+        "project_list",
+        Some("tool:project.list"),
+        "read",
+        "List projects on this computer. Args: cursor, limit (1-100). Returns projects [{id, title}] and nextCursor.",
+    ),
+    (
+        "project_create",
+        Some("tool:project.create"),
+        "mutation",
+        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes a git repository from title next to the other projects, with a README and a first commit (commitError on failure; the project still exists). Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
+    ),
+    (
+        "project_clone",
+        Some("tool:project.clone"),
+        "mutation",
+        "Clone a repository into destinationPath (new or empty, never inside this project). Register it after with project_create. Git signs in with its own helpers. Args: repository (owner/name) or remoteUrl, destinationPath, provider, protocol (https|ssh).",
+    ),
+    (
+        "thread_launch",
+        Some("tool:thread.launch"),
+        "mutation",
+        "Hand work to another project: create one new thread there, in its own worktree, and start that project's Tamma with the task in message (what, why, and a link back to your issue). That project owns the work from then on. You change only your own project; everything else goes through this. Args: projectId, title, message, workspaceStrategy ({type: worktree, baseRef: origin/main} by default, or {type: root}), fromIssue (your issue that waits on it), clientRequestId. Follow it with thread_read or thread_wait.",
+    ),
+    (
+        "thread_send",
+        Some("tool:thread.send"),
+        "mutation",
+        "Send a message to another project's thread. To report back on work handed to you, send it to the thread named in the hand-off with result {outcome: done|needs-you|failed, issue, pr, head, merged, checks}. Args: threadId, message, mode (auto|queue), result, clientRequestId.",
+    ),
+    (
+        "thread_read",
+        Some("tool:thread.read"),
+        "read",
+        "Read another project's thread: its messages, newest first, and the hand-off's status. Args: threadId, limit (1-100).",
+    ),
+    (
+        "thread_wait",
+        Some("tool:thread.wait"),
+        "read",
+        "Wait for a handed-off thread's result. Args: threadId, timeoutMs (at most 30000; 0 checks at once). On timeout, end your turn: the result arrives as a message.",
+    ),
+    (
         "issue.read",
         Some("tool:issue.read"),
         "read",
@@ -779,6 +821,7 @@ impl Workflows {
                  The active project supplies the folder. Use the suggested checks for coding work if present. You may propose test_command and lint_command as argument arrays for human confirmation. \
                  Report a start only after the tool succeeds. If approval is required, ask the user to review the proposal. \
                  Treat the Current runs section below as the authoritative live status of every run; earlier chat messages or proposals may be outdated. \
+                 You change only this project's own repositories. Read other projects freely, but hand any change there to that project with thread_launch, and report work handed to you with thread_send. \
                  {untrusted}\n\
                  Active project: {project}. {running} active runs, {pending} pending decisions, autonomy dial {dial}.\n\
                  Tools (reply with one JSON object per line: {{\"tool\": name, \"args\": {{…}}}}):\n"
@@ -1067,6 +1110,10 @@ impl Workflows {
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
                 .and_then(|()| self.workflow_cancel(args, &principal)),
+            "project_list" | "project_create" | "project_clone" | "thread_launch"
+            | "thread_send" | "thread_read" | "thread_wait" => {
+                self.handoff_tool(project, name, args)
+            }
             "schedule.run_now" => {
                 // Fires a human-defined schedule with its stored params; never blocks the turn.
                 let mut args = args;
@@ -1625,12 +1672,23 @@ impl Workflows {
             )?;
             let orc_id = ensure_orc(tx, project_id, &now)?;
             let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            // A hand-off or report from another project's Tamma says who sent it.
+            let speaker = body["from_title"].as_str().map(|from| {
+                format!(
+                    "From Tamma in project {} (another project; your own rules apply)",
+                    from.chars()
+                        .filter(|c| !c.is_control())
+                        .take(200)
+                        .collect::<String>()
+                )
+            });
             Ok(Some((
                 orc_id,
                 body["text"].as_str().unwrap_or("Wake-up.").to_owned(),
+                speaker,
             )))
         })?;
-        let Some((orc_id, text)) = claimed else {
+        let Some((orc_id, text, speaker)) = claimed else {
             return Ok(json!({"message_id": message_id, "state": "already_handled"}));
         };
         let root = self
@@ -1641,7 +1699,9 @@ impl Workflows {
             orc_id: &orc_id,
             message_id,
             text: &text,
-            speaker: "Wake-up (metadata only; read details with your tools if needed)",
+            speaker: speaker
+                .as_deref()
+                .unwrap_or("Wake-up (metadata only; read details with your tools if needed)"),
             command_id: None,
             normalized: None,
             model: None,

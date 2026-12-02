@@ -499,6 +499,11 @@ struct CreateParams {
     autonomy: Option<u8>,
     #[serde(default)]
     command_id: Option<String>,
+    /// `worktree`: the thread works in its own new checkout from `base_ref`.
+    #[serde(default)]
+    workspace_mode: Option<String>,
+    #[serde(default)]
+    base_ref: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -665,7 +670,33 @@ impl Threads {
         }
         let id = Uuid::now_v7().to_string();
         let task = p.task.clone().unwrap_or_else(|| title.clone());
-        let ws_mode = if repo.is_some() { "shared" } else { "scratch" };
+        let ws_mode = match (p.workspace_mode.as_deref(), &repo) {
+            (Some("worktree"), Some(_)) if self.cfg.workspace.is_some() => "worktree",
+            (Some("worktree"), _) => {
+                return Err(ThreadsError::invalid(
+                    "a worktree needs a project folder and the workspace service",
+                ))
+            }
+            (None | Some("shared"), Some(_)) => "shared",
+            (None, None) => "scratch",
+            _ => {
+                return Err(ThreadsError::invalid(
+                    "workspace_mode must be worktree or shared",
+                ))
+            }
+        };
+        let ws_state = if ws_mode == "worktree" {
+            "pending"
+        } else {
+            "ready"
+        };
+        let base_ref = match p.base_ref.as_deref().map(str::trim) {
+            Some(b) if b.is_empty() || b.starts_with('-') || b.chars().any(char::is_whitespace) => {
+                return Err(ThreadsError::invalid("base_ref is not a git ref"))
+            }
+            Some(b) if ws_mode == "worktree" => Some(b.to_owned()),
+            _ => None,
+        };
         let out = self.tx(|tx| {
             let receipt = match &p.command_id {
                 Some(cid) => Some((cid.clone(), receipt_lookup(tx, "thread.create", cid, &normalized)?)),
@@ -676,8 +707,8 @@ impl Threads {
             }
             let ts = now();
             tx.execute(
-                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, 'ready', ?8, NULL, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10)"),
-                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts],
+                &format!("INSERT INTO threads ({THREAD_COLS}) VALUES (?1, NULL, ?1, NULL, ?2, ?3, ?4, ?5, ?6, NULL, NULL, NULL, '{{}}', ?7, ?11, ?8, ?12, NULL, NULL, NULL, 'idle', ?9, 0, 1, 0, 0, 0, NULL, NULL, NULL, NULL, 0, 0, NULL, NULL, ?10, ?10)"),
+                params![id, project, kind, role, title, task, ws_mode, repo, i64::from(autonomy), ts, ws_state, base_ref],
             )?;
             ev(
                 "THREAD.CREATE.COMMITTED",
@@ -703,7 +734,40 @@ impl Threads {
             }
             Ok(response)
         })?;
+        // The checkout is a side effect after the row committed (a restart retries it).
+        if let (Some("worktree"), Some(created)) =
+            (out["workspace_mode"].as_str(), out["thread_id"].as_str())
+        {
+            self.checkout(created);
+            return self.read(|c| load_thread(c, created)).map(|r| r.view());
+        }
         Ok(out)
+    }
+
+    /// One thread's view, or `None` when there is no such thread.
+    pub fn thread_view(&self, id: &str) -> Result<Option<Value>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                &format!("SELECT {THREAD_COLS} FROM threads WHERE thread_id = ?1"),
+                [id],
+                ThreadRow::from_row,
+            )
+            .optional()?
+            .map(|r| r.view()))
+        })
+    }
+
+    /// The project's own thread: its oldest top-level thread (the project chat).
+    pub fn project_thread(&self, project: &str) -> Result<Option<String>> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT thread_id FROM threads WHERE project_id = ?1 AND parent_thread_id IS NULL
+                 ORDER BY created_at, thread_id LIMIT 1",
+                [project],
+                |r| r.get(0),
+            )
+            .optional()?)
+        })
     }
 
     /// The most recently registered root with a repository for this project.

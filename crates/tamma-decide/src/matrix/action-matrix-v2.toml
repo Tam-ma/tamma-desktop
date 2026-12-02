@@ -556,6 +556,15 @@ traits   = { group = "source-control-read", scope = "project", undo = "easy", af
 carved_from = ["tool:git_operations.read"]
 
 [[action]]
+id       = "project.read"
+level    = 3
+about    = "List the projects on this computer, or read another project's thread."
+examples = ["project_list", "thread_read", "thread_wait"]
+match    = ["mcp__tamma__tamma_project_list", "mcp__tamma__tamma_thread_read", "mcp__tamma__tamma_thread_wait"]
+traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only"] }
+aliases  = ["tool:project.list", "tool:thread.read", "tool:thread.wait"]
+
+[[action]]
 id       = "tracker.read"
 level    = 3
 about    = "Read issues, boards and comments."
@@ -2366,7 +2375,7 @@ examples = ["message the API project's Tamma"]
 match    = ["mcp__tamma__tamma_thread_send", "rpc(peer.message.send)"]
 when     = { "target.project" = "other", "target.computer" = "same" }
 traits   = { group = "external-comms", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
-aliases  = ["agent-action:thread.agent_message.cross_project", "agent-action:peer.message"]
+aliases  = ["agent-action:thread.agent_message.cross_project", "agent-action:peer.message", "tool:thread.launch", "tool:thread.send"]
 
 [[action]]
 id       = "worktree.remove.dirty"
@@ -2448,6 +2457,15 @@ match    = []
 judged   = true                 # picked by the environment floor from the command and its labels
 traits   = { group = "command-execution", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["command", "network"] }
 aliases  = ["effect:env.shell"]
+
+[[action]]
+id       = "project.create"
+level    = 85
+about    = "Make a new project on this computer: a new git repository, or a clone of one."
+examples = ["project_create", "project_clone"]
+match    = ["mcp__tamma__tamma_project_create", "mcp__tamma__tamma_project_clone"]
+traits   = { group = "source-control-write", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }
+aliases  = ["tool:project.create", "tool:project.clone"]
 
 [[action]]
 id       = "forge.repo.create"

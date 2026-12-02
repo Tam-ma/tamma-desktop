@@ -12,6 +12,7 @@ use common::{pending_task, respond, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::documents::DocumentTypeKey as K;
 use tamma_workflows::events::store_request;
+use tamma_workflows::handoff::{HostProject, HostThread, ProjectHost, Workspace};
 use tamma_workflows::ports::{
     ChatReply, ImplementPhase, ImplementReport, ImplementRequest, Implementer, PortError, Scripted,
     ToolCall,
@@ -30,6 +31,58 @@ impl Implementer for Escaping {
             changed_files: vec!["/etc/passwd".into()],
             summary: String::new(),
         })
+    }
+}
+
+/// Two projects, `proj` and `other`, for the cross-project hand-off.
+#[derive(Debug)]
+struct Host(std::path::PathBuf, std::sync::Mutex<Vec<HostProject>>);
+
+impl ProjectHost for Host {
+    fn projects(&self) -> tamma_workflows::Result<Vec<HostProject>> {
+        Ok(self.1.lock().unwrap().clone())
+    }
+    fn register(&self, folder: &std::path::Path) -> tamma_workflows::Result<HostProject> {
+        let p = HostProject {
+            id: format!("new-{}", self.1.lock().unwrap().len()),
+            title: "New".into(),
+            workspace_root: folder.to_path_buf(),
+        };
+        self.1.lock().unwrap().push(p.clone());
+        Ok(p)
+    }
+    fn default_folder(&self, title: &str) -> tamma_workflows::Result<std::path::PathBuf> {
+        Ok(self.0.join(title))
+    }
+    fn create_thread(
+        &self,
+        project_id: &str,
+        title: &str,
+        _task: &str,
+        _workspace: &Workspace,
+    ) -> tamma_workflows::Result<HostThread> {
+        Ok(HostThread {
+            thread_id: "handed-1".into(),
+            project_id: project_id.into(),
+            title: title.into(),
+            work_state: "idle".into(),
+        })
+    }
+    fn thread(&self, thread_id: &str) -> tamma_workflows::Result<Option<HostThread>> {
+        let project_id = if thread_id == "handed-1" {
+            "other"
+        } else {
+            "proj"
+        };
+        Ok(Some(HostThread {
+            thread_id: thread_id.into(),
+            project_id: project_id.into(),
+            title: "t".into(),
+            work_state: "idle".into(),
+        }))
+    }
+    fn project_thread(&self, project_id: &str) -> tamma_workflows::Result<Option<String>> {
+        Ok(Some(format!("chat-{project_id}")))
     }
 }
 
@@ -336,6 +389,72 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap();
     wf.intake_tick().unwrap();
+
+    // Cross-project hand-off: ids and outcomes only, never the brief, note or a path.
+    let elsewhere = h.base.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    wf.set_project_host(Arc::new(Host(
+        h.base.join("made"),
+        std::sync::Mutex::new(vec![
+            HostProject {
+                id: "proj".into(),
+                title: "App".into(),
+                workspace_root: repo.to_path_buf(),
+            },
+            HostProject {
+                id: "other".into(),
+                title: "Api".into(),
+                workspace_root: elsewhere,
+            },
+        ]),
+    )));
+    let handoff = |project: &str, tool: &str, args: Value| {
+        h.chat.push(ChatReply {
+            text: "ok".into(),
+            tool_calls: vec![ToolCall {
+                tool: tool.into(),
+                args,
+            }],
+            provider_instance_id: None,
+            output_tokens: 1,
+        });
+        let out = wf
+            .orc_chat(json!({"text": "go", "project_id": project}), "local:test")
+            .unwrap();
+        assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
+    };
+    handoff(
+        "proj",
+        "thread_launch",
+        json!({"projectId": "other", "title": "Endpoint", "message": "CANARY_HYG_7Q brief",
+               "fromIssue": "acme/app#2"}),
+    );
+    handoff(
+        "other",
+        "thread_send",
+        json!({"threadId": "handed-1", "message": "CANARY_HYG_7Q note",
+               "result": {"outcome": "done", "pr": "acme/api#4"}}),
+    );
+    handoff("proj", "project_create", json!({"title": "Fresh"}));
+    // Only network addresses are cloned; point this one at the local repository.
+    let gitconfig = h.base.join("gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!("[url \"{repo_s}\"]\n\tinsteadOf = https://github.com/acme/mirror.git\n"),
+    )
+    .unwrap();
+    let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
+    std::env::set_var("GIT_CONFIG_GLOBAL", &gitconfig);
+    handoff(
+        "proj",
+        "project_clone",
+        json!({"remoteUrl": "https://github.com/acme/mirror.git",
+               "destinationPath": h.base.join("made/copy")}),
+    );
+    match previous {
+        Some(v) => std::env::set_var("GIT_CONFIG_GLOBAL", v),
+        None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+    }
 
     // Repository check: a planted secret and folder never reach an event, only counts.
     std::fs::write(repo.join("CANARY_HYG_7Q.env"), "x").unwrap();

@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 9;
+pub const SCHEMA_VERSION: i64 = 10;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -589,6 +589,30 @@ fn migrate_9(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 10: cross-project hand-offs: an issue of `project_id` waits on a thread of another project
+/// (`blocked_by_project_id`) until that thread reports `done`.
+fn migrate_10(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS issue_links (
+            thread_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            issue_ref TEXT,
+            from_thread_id TEXT,
+            blocked_by_project_id TEXT NOT NULL,
+            blocked_by_issue_ref TEXT,
+            pr TEXT,
+            state TEXT NOT NULL CHECK (state IN ('open', 'done', 'needs_you', 'failed')),
+            client_request_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS issue_links_by_project ON issue_links (project_id, state);
+        CREATE UNIQUE INDEX IF NOT EXISTS issue_links_by_request
+            ON issue_links (project_id, client_request_id) WHERE client_request_id IS NOT NULL;",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -599,6 +623,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (7, migrate_7),
     (8, migrate_8),
     (9, migrate_9),
+    (10, migrate_10),
 ];
 
 /// Opens (creating if needed) and migrates the database.

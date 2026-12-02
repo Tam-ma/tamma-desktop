@@ -244,6 +244,7 @@ impl IssueSources {
         ctx: &IssueContext,
         query: &FindQuery,
         alert_state: &dyn Fn(&AlertRef) -> Option<AlertTriageState>,
+        blocked: &dyn Fn(&str) -> bool,
     ) -> FindResult {
         let query = FindQuery {
             kind: query.kind,
@@ -262,11 +263,13 @@ impl IssueSources {
             let mut failed = false;
             match backend.find(ctx, tracker, &query) {
                 Ok(found) => {
-                    for summary in found {
+                    for mut summary in found {
                         // A backend answers for its own tracker only.
                         if summary.tracker != tracker {
                             continue;
                         }
+                        // Work handed to another project holds the issue back.
+                        summary.blocked |= blocked(&summary.reference);
                         let facts = summary.facts();
                         let keep = match query.kind {
                             FindKind::Ready => facts.is_ready(),
@@ -380,9 +383,14 @@ impl Workflows {
     /// `find` across the project's sources, with alerts' triage state from its records.
     pub fn issue_find(&self, ctx: &IssueContext, query: &FindQuery) -> Result<FindResult> {
         let states = self.alert_triage_states(&ctx.project_id)?;
-        Ok(self
-            .issue_sources()
-            .find(ctx, query, &|a| states.get(&a.key()).copied()))
+        let waiting = self.read(|c| crate::handoff::blocked_issues(c, &ctx.project_id))?;
+        let sources = self.issue_sources();
+        let blocked = |reference: &str| {
+            waiting
+                .iter()
+                .any(|w| crate::handoff::same_issue(&sources, ctx, w, reference))
+        };
+        Ok(sources.find(ctx, query, &|a| states.get(&a.key()).copied(), &blocked))
     }
 }
 
@@ -626,6 +634,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         assert_eq!(
             refs(&untriaged),
@@ -639,6 +648,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         // Linear being bound hides no GitHub item.
         assert_eq!(refs(&ready), ["ENG-2", "acme/app#2"]);
@@ -659,6 +669,7 @@ mod tests {
                 limit: 2,
             },
             &|a| (a.number == 5).then_some(AlertTriageState::Converted),
+            &|_| false,
         );
         assert_eq!(refs(&again), ["ENG-1", "acme/app#1"]);
     }
@@ -675,6 +686,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         assert_eq!(refs(&out), ["ENG-1"]);
         // Issues and alerts both failed: one note for the source, not two.
@@ -720,6 +732,7 @@ mod tests {
                 limit: 3,
             },
             &handled,
+            &|_| false,
         );
         assert_eq!(refs(&out), ["dependabot:acme/app#4"]);
     }
@@ -787,6 +800,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         assert!(out.items.is_empty(), "the triaging marker skips it");
         assert!(out.notes.is_empty());
@@ -816,6 +830,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         assert!(out.items.is_empty());
     }
