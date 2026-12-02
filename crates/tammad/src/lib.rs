@@ -17,6 +17,8 @@ pub mod ipc;
 pub mod lock;
 pub mod logging;
 pub mod telemetry;
+#[cfg(windows)]
+pub mod win_short_path;
 mod workflow_forge;
 mod workflow_issues;
 
@@ -32,3 +34,4 @@ pub use ipc::{
 pub use tamma_providers::limits::capture_local_offset;
 
 mod decisions;
+mod provider_keychain;

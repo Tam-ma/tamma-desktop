@@ -38,6 +38,8 @@ fn pinned_hub_with(
                 clock: Arc::new(SystemClock),
                 ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                 default_mcp_servers: Vec::new(),
+                env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+                sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
             },
             sink,
             tamma_core::agent_pids::AgentPidRegistry::new(),

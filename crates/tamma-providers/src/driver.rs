@@ -40,12 +40,36 @@ pub enum ErrorKind {
     Unsupported,
     /// The operation was cancelled by the operator.
     Cancelled,
+    /// This account's setup cannot run with the installed tool, so nothing was started (e.g. a
+    /// separate Antigravity account on an `agy` that shares one sign-in). Not a sign-in
+    /// problem: the account is set aside, with [`ProviderError::code`] saying why.
+    CannotRun,
     Unknown,
 }
 
 impl ErrorKind {
     pub fn is_transient(self) -> bool {
         matches!(self, ErrorKind::RateLimited | ErrorKind::Unavailable)
+    }
+}
+
+/// A stable reason the app translates for an error, as its wire code (e.g. `agy_sign_in_unconfirmed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReasonCode {
+    /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
+    AgySignInUnconfirmed,
+    /// A code from a newer build.
+    #[serde(other)]
+    Other,
+}
+
+impl ReasonCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
+            ReasonCode::Other => "other",
+        }
     }
 }
 
@@ -71,6 +95,9 @@ pub struct ProviderError {
     /// The native effect may or may not have happened (e.g. reply lost after send).
     #[serde(default)]
     pub outcome_uncertain: bool,
+    /// A stable reason code the app translates, when there is one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<ReasonCode>,
 }
 
 impl ProviderError {
@@ -85,7 +112,14 @@ impl ProviderError {
             retry_after_ms: None,
             reset_source: None,
             outcome_uncertain: false,
+            code: None,
         }
+    }
+
+    /// Adds a stable reason code the app translates.
+    pub fn with_code(mut self, code: ReasonCode) -> Self {
+        self.code = Some(code);
+        self
     }
 
     /// Fills the reset time of a limit error from its raw text and response headers (headers
@@ -750,6 +784,12 @@ pub trait ProviderDriver: Send + Sync + Debug {
         Err(ProviderError::unsupported(
             "usage probing is not supported by this driver",
         ))
+    }
+
+    /// The read the person asked for (Try again): like [`Self::probe_usage`], but never
+    /// answered from a cached reading.
+    fn probe_usage_fresh(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        self.probe_usage(ctx)
     }
 
     /// True when [`Self::probe_usage`] starts the provider's model (it may spend quota), not

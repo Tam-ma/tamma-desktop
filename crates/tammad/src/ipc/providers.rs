@@ -11,6 +11,7 @@
 //! |---|---|
 //! | `provider.account.register` / `list` / `remove` / `status` | Isolated multi-account registry (D3-1/2) |
 //! | `provider.account.credential.set` / `signout` | Staged credential replacement and per-account sign-out |
+//! | `provider.account.env.set` / `env.remove` | An account's agent variables; secret values go to the OS keychain and are never returned (Desktop session only) |
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
@@ -18,6 +19,8 @@
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
+//! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
+//! | `provider.account.agy.version` / `agy.hint` / `agy.update` | The installed `agy` version at once (with the newest one listed, when a recent reading is kept); the newest one listed, read when needed; `agy update` on the person's request (update: Desktop session only) |
 //! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
 //! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
 //! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
@@ -32,8 +35,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
-    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
-    RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec, TurnSpec,
+    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, EnvRemoveSpec,
+    EnvSetSpec, RedeemSpec, RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec,
+    TurnSpec,
 };
 use tamma_providers::registry::InstanceUpdateSpec;
 use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
@@ -120,6 +124,14 @@ struct ListParams {
     include_removed: bool,
 }
 
+/// `provider.signins.detect`: the tool folder variables Tamma Desktop was started with.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignInsParams {
+    #[serde(default)]
+    inherited: Vec<(String, String)>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstanceParams {
@@ -181,6 +193,22 @@ struct LoginTerminalParams {
 #[serde(deny_unknown_fields)]
 struct LoginIdParams {
     login_id: String,
+}
+
+/// A pasted sign-in code. `Debug` never prints it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitCodeParams {
+    login_id: String,
+    code: String,
+}
+
+impl std::fmt::Debug for SubmitCodeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmitCodeParams")
+            .field("login_id", &self.login_id)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -249,6 +277,17 @@ fn call(
         }
         "provider.account.login.cancel" => {
             hub.login_cancel(&params::<LoginIdParams>(raw)?.login_id)
+        }
+        "provider.account.login.submit_code" => {
+            let p: SubmitCodeParams = params(raw)?;
+            hub.login_submit_code(&p.login_id, &p.code)
+        }
+        "provider.account.agy.version" => {
+            hub.agy_version(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.account.agy.hint" => hub.agy_hint(&params::<InstanceParams>(raw)?.instance_id),
+        "provider.account.agy.update" => {
+            hub.agy_update(&params::<InstanceParams>(raw)?.instance_id)
         }
         "provider.account.models.refresh" => {
             hub.models_refresh(&params::<InstanceParams>(raw)?.instance_id)
@@ -356,6 +395,9 @@ fn call(
             let p: CredentialParams = params(raw)?;
             hub.set_credential(&p.instance_id, p.expected_generation, p.credential)
         }
+        "provider.account.env.set" => hub.set_env(params::<EnvSetSpec>(raw)?),
+        "provider.account.env.remove" => hub.remove_env(params::<EnvRemoveSpec>(raw)?),
+        "provider.signins.detect" => hub.detect_sign_ins(&params::<SignInsParams>(raw)?.inherited),
         "provider.account.signout" => hub.sign_out(&params::<InstanceParams>(raw)?.instance_id),
         "provider.quota.snapshot" => {
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())

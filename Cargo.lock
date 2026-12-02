@@ -3374,6 +3374,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tamma-core",
+ "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
@@ -3423,6 +3424,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "junction",
+ "nix 0.28.0",
  "regex",
  "reqwest",
  "rusqlite",
@@ -3497,6 +3499,10 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
 ]
+
+[[package]]
+name = "tamma-sensitive-paths"
+version = "0.1.0"
 
 [[package]]
 name = "tamma-store"

@@ -651,7 +651,7 @@ about    = "Audit how secrets are handled. Reading a secret's value is `fs.read.
 examples = ["audit secret handling in this repo"]
 match    = ["agent(audit-secrets)"]
 traits   = { group = "secrets", scope = "project", undo = "easy", affects = "nobody", cost = "low", flags = ["read_only", "secret"] }
-aliases  = ["agent-action:audit-secrets"]
+aliases  = ["agent-action:audit-secrets", "platform-task:repo.hygiene.check"]
 
 [[action]]
 id       = "agent.design"

@@ -45,6 +45,20 @@ pub const REPLAY_WINDOW: usize = 128;
 /// Default per-request timeout.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long a request may take. Most answer at once; a few run a tool or read the web.
+pub fn call_timeout(method: &str) -> Duration {
+    match method {
+        // A quota read may start a CLI and wait for its handshake and quota reply.
+        "provider.quota.probe" | "provider.limits.try_again" => Duration::from_secs(75),
+        // `agy update` may run for 5 minutes, then agy is asked its version.
+        "provider.account.agy.update" => Duration::from_secs(6 * 60),
+        // agy is asked its version (8 s at most), then the updater service and, when it doesn't
+        // answer, the public changelog are read (10 s at most each).
+        "provider.account.agy.hint" => Duration::from_secs(45),
+        _ => CALL_TIMEOUT,
+    }
+}
+
 /// Notifications buffered before the reader applies backpressure to the socket.
 const NOTIFICATION_QUEUE: usize = 256;
 /// Encoded frames queued for the writer task.
@@ -613,13 +627,8 @@ impl DaemonClient {
 
     /// Send a request and await its response.
     pub async fn call(&self, method: &str, params: Value) -> Result<Value, ClientError> {
-        // A quota read may start a CLI and wait for its handshake and quota reply.
-        let timeout = if method == "provider.quota.probe" || method == "provider.limits.try_again" {
-            Duration::from_secs(75)
-        } else {
-            CALL_TIMEOUT
-        };
-        self.call_with_timeout(method, params, timeout).await
+        self.call_with_timeout(method, params, call_timeout(method))
+            .await
     }
 
     pub async fn call_with_timeout(
@@ -773,6 +782,23 @@ fn route_response(pending: &Pending, value: Value) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn slow_requests_get_time_to_finish() {
+        use tamma_providers::drivers::agy_updates::{HINT_TIMEOUT, UPDATE_TIMEOUT};
+        // Longer than tammad's own limit, so its answer (or its own timeout) arrives.
+        assert!(call_timeout("provider.account.agy.update") > UPDATE_TIMEOUT);
+        assert!(
+            call_timeout("provider.account.agy.hint")
+                > tamma_providers::detect::VERSION_PROBE_TIMEOUT + HINT_TIMEOUT * 2
+        );
+        assert_eq!(call_timeout("provider.account.agy.version"), CALL_TIMEOUT);
+        assert_eq!(
+            call_timeout("provider.quota.probe"),
+            Duration::from_secs(75)
+        );
+        assert_eq!(call_timeout("provider.list"), CALL_TIMEOUT);
+    }
 
     #[test]
     fn frames_have_a_five_byte_header() {

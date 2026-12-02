@@ -58,6 +58,8 @@ pub struct Counters {
     pub turns: u32,
     pub sessions_started: u32,
     pub probes: u32,
+    /// Probes the person asked for (Try again), which skip any cached reading.
+    pub fresh_probes: u32,
     pub health_checks: u32,
     pub redeem_dispatches: u32,
     pub credits_spent: u32,
@@ -450,6 +452,11 @@ impl ProviderDriver for ScriptedDriver {
 
     fn probe_runs_model(&self) -> bool {
         self.account.lock().probe_runs_model
+    }
+
+    fn probe_usage_fresh(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        self.account.lock().counters.fresh_probes += 1;
+        self.probe_usage(ctx)
     }
 
     fn probe_usage(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {

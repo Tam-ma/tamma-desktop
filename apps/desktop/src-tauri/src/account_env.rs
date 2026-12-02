@@ -113,6 +113,27 @@ pub fn inherited_folders(env: &[(OsString, OsString)]) -> Vec<InheritedFolder> {
     found
 }
 
+/// Tool account-folder variables set in `env`, as `(variable, value)`, unchanged: the folder a
+/// person signed in with must reach a tool spelled exactly the same.
+pub fn inherited_tool_folders(env: &[(OsString, OsString)]) -> Vec<(String, String)> {
+    let mut found: Vec<(String, String)> = Vec::new();
+    for (key, value) in env {
+        let (Some(key), Some(value)) = (key.to_str(), value.to_str()) else {
+            continue;
+        };
+        let Some((variable, _)) = TOOL_FOLDER_VARS
+            .iter()
+            .find(|(v, _)| v.eq_ignore_ascii_case(key))
+        else {
+            continue;
+        };
+        if !value.is_empty() && !found.iter().any(|(v, _)| v == variable) {
+            found.push(((*variable).to_owned(), value.to_owned()));
+        }
+    }
+    found
+}
+
 /// Tool account-folder variables Tamma was launched with, which it now ignores.
 #[tauri::command]
 pub fn inherited_account_folders() -> Vec<InheritedFolder> {
@@ -234,6 +255,22 @@ mod tests {
             ("CLAUDE_CONFIG_DIR", &upper.to_string_lossy()),
         ]));
         assert_eq!(found.is_empty(), cfg!(any(windows, target_os = "macos")));
+    }
+
+    #[test]
+    fn inherited_tool_folders_are_passed_unchanged() {
+        let found = inherited_tool_folders(&env(&[
+            ("PATH", "/usr/bin"),
+            ("CLAUDE_CONFIG_DIR", "/home/Dev/.claude-MSD"),
+            ("CODEX_HOME", ""),
+        ]));
+        assert_eq!(
+            found,
+            vec![(
+                "CLAUDE_CONFIG_DIR".to_owned(),
+                "/home/Dev/.claude-MSD".to_owned()
+            )]
+        );
     }
 
     #[cfg(unix)]

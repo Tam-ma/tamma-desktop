@@ -4,7 +4,9 @@
   Product rules:
   - Tamma Desktop runs agents locally through the user's own CLI subscriptions
     (Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, and similar).
-  - Never asks for API keys, never stores credentials or "connections".
+  - Sign-in is each tool's own. An agent that needs an API key gets it from the account's
+    Environment section: the key is kept in the system keychain, never in a file, and never
+    shown again.
   - Works 100% locally with no Tamma AI account required.
   - Reports real CLI install/version/auth detection from PATH / tammad / Tauri
     — never fabricates fake or demo provider entries.
@@ -16,6 +18,7 @@
   import Icon from "../primitives/Icon.svelte";
   import AddProviderInstanceDialog from "./providers/AddProviderInstanceDialog.svelte";
   import ProviderInstanceCard from "./providers/ProviderInstanceCard.svelte";
+  import { existingSignIns } from "./providers/existingSignIns.svelte";
   import { t } from "../../i18n/i18n.svelte";
   import type { AccountHome } from "../../ipc/daemon-ops";
   import { getDriverMeta, type ProviderDriverKind, FEATURED_DRIVERS } from "./providers/providerDriverMeta";
@@ -145,6 +148,8 @@
           .filter((x): x is ProviderInstance => x !== null);
         providerSettingsStore.replaceInstancesFromDaemon(normalized);
         providerSettingsStore.normalFolders = parseNormalFolders(obj(raw)["normal_folders"]);
+        // Sign-ins already on this computer, for the Sign-in choice (kept in memory only).
+        void existingSignIns.refresh();
         for (const instance of normalized) {
           const legacy = providerSettingsStore.prefsFor(instance.instanceId).customModels;
           if (instance.customModels && legacy.length) {
@@ -204,6 +209,7 @@
     const updated = normalizeProviderInstance(raw);
     if (updated) {
       providerSettingsStore.upsertInstance(updated);
+      if (patch.account_home !== undefined) void existingSignIns.refresh();
       if (patch.binary !== undefined || patch.account_home !== undefined) {
         await detectForInstance(updated);
       }
@@ -221,6 +227,7 @@
       },
     });
     providerSettingsStore.removeInstanceLocal(inst.instanceId);
+    void existingSignIns.refresh();
     if (selectedId === inst.instanceId) {
       selectedId = null;
     }
@@ -265,6 +272,8 @@
       lastCheckedAtMs = Math.max(lastCheckedAtMs ?? 0, detection.checkedAtMs);
     }
     selectedId = instance.instanceId;
+    // The new account now uses its sign-in: the next "Add" must not offer it as free.
+    void existingSignIns.refresh();
   }
 
   async function handleModelPrefsChange(instanceId: string, patch: Partial<InstanceModelPrefs>): Promise<void> {

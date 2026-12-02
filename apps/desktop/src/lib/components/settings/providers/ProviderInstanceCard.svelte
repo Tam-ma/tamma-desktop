@@ -1,17 +1,20 @@
 <!--
   Provider instance card supporting master-list row (`mode="list"`) and detail
   editor (`mode="editor"`), modeled on T3 Code's ProviderInstanceCard.
-  CLI subscriptions only — no API-key fields or credential-vault controls.
+  Sign-in uses each tool's own login; the Environment section can give the account's agent its
+  own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
+  import { chosenHome, existingSignIns, sameHome, signInsFor } from "./existingSignIns.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { t, i18n } from "../../../i18n/i18n.svelte";
   import AccountLimits from "../../usage/AccountLimits.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
+  import ProviderEnvironmentSection from "./ProviderEnvironmentSection.svelte";
   import ProviderModelsSection from "./ProviderModelsSection.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
@@ -94,6 +97,8 @@
   const folderVariable = $derived(instance.profileEnvVar ?? meta?.profileEnvVar);
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, instance.driver, instance.instanceId));
   const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, instance.driver, providerSettingsStore.normalFolders));
+  const signIns = $derived(signInsFor(existingSignIns.list, instance.driver, folderVariable));
+  const folderToSave = $derived(chosenHome(folderDraft, normalFolder?.folder));
   const statusKey = $derived(getProviderStatusKey(instance, detection));
   const summary = $derived(getProviderSummary(instance, detection));
   const versionLabel = $derived(getProviderVersionLabel(detection?.version));
@@ -115,7 +120,7 @@
     busy = "folder";
     sectionError = null;
     try {
-      await onUpdateFolder?.(typeof folderDraft === "object" ? {custom: folderDraft.custom.trim()} : folderDraft);
+      await onUpdateFolder?.(folderToSave);
     } catch (e) {
       sectionError = accountFolderErrorMessage(toTransportError(e), meta?.shortLabel ?? instance.displayName,
         providerSettingsStore.instances, "Something went wrong changing this account’s folder. Try again, or choose a different folder.");
@@ -327,7 +332,7 @@
     </div>
 
     <div class="px-4 pb-3">
-      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
+      <AccountLimits id={instance.instanceId} disabled={daemonOffline || (detection?.authState === "required" && !detection.usesApiKey)} />
     </div>
 
     {#if sectionError}
@@ -430,9 +435,14 @@
         <p class="mb-3 text-xs text-muted">{t("providers.unknownAccountFolder")}</p>
       {:else if onUpdateFolder && meta}
         <div class="mb-3">
-          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} {normalFolder} normalInUse={normalOwner} />
-          {#if JSON.stringify(folderDraft) !== JSON.stringify(instance.accountHome ?? "system")}
-            <button type="button" class="btn btn-sm mt-2" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{t("provider.saveFolder")}</button>
+          <!-- Started fresh whenever the saved sign-in changes (a typed path may turn out to be a detected one). -->
+          {#key JSON.stringify(instance.accountHome ?? "system")}
+            <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} {normalFolder} normalInUse={normalOwner}
+              {signIns} instanceId={instance.instanceId} />
+          {/key}
+          {#if !sameHome(folderToSave, instance.accountHome)}
+            {#if signIns.length > 0}<p class="mt-2 text-xs text-muted" data-testid="sign-in-switch-hint">{t("signIn.switchHint")}</p>{/if}
+            <button type="button" class="btn btn-sm mt-2" data-testid="save-sign-in" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{signIns.length > 0 ? t("signIn.save") : t("provider.saveFolder")}</button>
           {/if}
         </div>
       {/if}
@@ -511,6 +521,8 @@
 
 
     </div>
+
+    <ProviderEnvironmentSection {instance} {daemonOffline} />
 
     {:else}
     <!-- Models -->

@@ -28,6 +28,34 @@ function makeDetection(patch: Partial<ProviderDetection> = {}): ProviderDetectio
 }
 
 describe("providerStatus", () => {
+  it("shows an account that can't run as needing attention, with its reason and no sign-in", () => {
+    const detection = normalizeDetection({
+      driver: "antigravity", installed: true, binary_name: "agy", auth_state: "cannot_run",
+      auth_reason: "agy_sign_in_unconfirmed", auth_detail: "raw English", login_command: ["agy", "acp", "--login"],
+    })!;
+    expect(detection.authState).toBe("cannot_run");
+    expect(detection.authReason).toBe("agy_sign_in_unconfirmed");
+    expect(detection.loginCommand).toBeNull();
+    const instance = { enabled: true, driver: "antigravity" };
+    expect(getProviderStatusKey(instance, detection)).toBe("warning");
+    const summary = getProviderSummary(instance, detection);
+    expect(summary.headline).toBe("Needs attention");
+    expect(summary.detail).toMatch(/^Tamma couldn't confirm that this separate Antigravity account is using its own sign-in/);
+    // An unknown code still says something true.
+    expect(getProviderSummary(instance, { ...detection, authReason: "other" }).detail)
+      .toBe("This account can't run with the installed version of its tool.");
+  });
+
+  it("marks a separate Antigravity account on agy 1.5.22+ as signing in with a code", () => {
+    const signedOut = normalizeDetection({
+      driver: "antigravity", installed: true, binary_name: "agy", auth_state: "required", login_flow: "code",
+    })!;
+    expect(signedOut.loginFlow).toBe("code");
+    expect(signedOut.loginCommand).toBeNull();
+    expect(normalizeDetection({ driver: "antigravity", auth_state: "required", login_flow: "terminal" })!.loginFlow).toBeNull();
+    expect(normalizeDetection({ driver: "antigravity", auth_state: "cannot_run", login_flow: "code" })!.loginFlow).toBeNull();
+  });
+
   it("normalizes accent colors and rejects invalid strings", () => {
     expect(normalizeAccentColor("#2563EB")).toBe("#2563eb");
     expect(normalizeAccentColor("  #d97757  ")).toBe("#d97757");
@@ -122,6 +150,22 @@ describe("providerStatus", () => {
     expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, ready).headline).toBe(
       "Signed in as dev@example.com",
     );
+  });
+
+  it("says an account not signed in uses its saved API key, and only when it isn't signed in", () => {
+    const raw = { driver: "claudeAgent", installed: true, auth_state: "required", uses_api_key: true, checked_at_ms: 1 };
+    const det = normalizeDetection(raw)!;
+    expect(det.usesApiKey).toBe(true);
+    expect(getProviderStatusKey({ enabled: true, driver: "claudeAgent" }, det)).toBe("ready");
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, det)).toEqual({
+      headline: "Uses an API key",
+      detail: "Not signed in. Turns use the API key saved in Environment.",
+    });
+    // Signed in wins; a missing or non-true flag means nothing.
+    expect(normalizeDetection({ ...raw, auth_state: "authenticated" })!.usesApiKey).toBe(false);
+    expect(normalizeDetection({ ...raw, uses_api_key: "yes" })!.usesApiKey).toBe(false);
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, normalizeDetection({ ...raw, uses_api_key: undefined })!).headline)
+      .toBe("Not signed in");
   });
 
   it("formats version labels and relative check timestamps", () => {

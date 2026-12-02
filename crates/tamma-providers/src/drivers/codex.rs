@@ -69,10 +69,17 @@ pub trait RpcProcess: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// The operating system's process id, when the peer is a real process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
 /// and an optional bounded stderr capture.
+/// The sandbox Codex uses on a person's own Codex folder (normal sign-in or a chosen folder).
+pub(crate) const SHARED_FOLDER_SANDBOX: &str = "workspace-write";
+
 pub struct RpcChannel {
     writer: Option<Box<dyn Write + Send>>,
     lines: mpsc::Receiver<String>,
@@ -176,6 +183,10 @@ impl RpcProcess for ChildProcess {
     fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
@@ -398,6 +409,9 @@ pub(crate) struct RpcConn {
     pub agent: Value,
     /// Native sessions this live process already holds (ACP).
     pub sessions: HashSet<String>,
+    /// A separate Antigravity account's folder, while this process has not yet shown (in its
+    /// own log) that it signed in from that account's file. No prompt is sent until then.
+    pub sign_in_proof: Option<crate::drivers::antigravity_layout::LogBaseline>,
     dead: bool,
 }
 
@@ -427,6 +441,7 @@ impl RpcConn {
             envelope,
             agent: Value::Null,
             sessions: HashSet::new(),
+            sign_in_proof: None,
             dead: false,
         }
     }
@@ -555,6 +570,11 @@ impl RpcConn {
     /// Whether the connection can serve another turn.
     pub fn alive(&mut self) -> bool {
         !self.dead && self.chan.writer.is_some() && !self.chan.process.wait_for(Duration::ZERO)
+    }
+
+    /// The peer's process id, when it is a real process.
+    pub fn pid(&self) -> Option<u32> {
+        self.chan.process.pid()
     }
 
     pub fn kill(&mut self) {
@@ -1403,13 +1423,18 @@ impl CodexDriver {
         self.pool.put(slot, conn);
     }
 
-    fn thread_params(
+    pub(crate) fn thread_params(
         ctx: &DriverContext,
         model: &str,
         servers: &[McpServerSpec],
         options: Option<&TurnOptions>,
     ) -> Value {
         let mut p = json!({ "model": (!model.is_empty()).then_some(model), "approvalPolicy": Self::approval_policy(&ctx.instance) });
+        // On the person's own Codex folder, its `config.toml` must not loosen the sandbox (for
+        // example to `danger-full-access`): Tamma says which one applies.
+        if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
+            p["sandbox"] = json!(SHARED_FOLDER_SANDBOX);
+        }
         if let Some(cwd) = &ctx.cwd {
             p["cwd"] = json!(cwd.to_string_lossy());
         }
@@ -2189,5 +2214,60 @@ impl ProviderDriver for CodexDriver {
             self.release(ctx, conn);
         }
         result
+    }
+}
+
+#[cfg(test)]
+mod shared_folder_tests {
+    use super::*;
+    use crate::launch_env::LaunchEnv;
+    use crate::profiles::ProfileLayout;
+    use crate::registry::{AccountHome, InstanceSpec, Registry};
+
+    fn ctx(home: AccountHome) -> (tempfile::TempDir, DriverContext) {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().join("providers")).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    account_home: home,
+                    instance_id: "codex".into(),
+                    driver: "codex".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &[], None);
+        let ctx = DriverContext {
+            instance: inst,
+            env,
+            profile_root: profile.root,
+            cwd: None,
+            mcp_servers: Vec::new(),
+            agent_pids: tamma_core::agent_pids::AgentPidRegistry::new(),
+        };
+        (tmp, ctx)
+    }
+
+    #[test]
+    fn a_persons_own_codex_folder_cant_loosen_the_sandbox() {
+        for home in [
+            AccountHome::System,
+            AccountHome::Custom("/home/dev/.codex-work".into()),
+        ] {
+            let (_tmp, ctx) = ctx(home.clone());
+            let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None);
+            assert_eq!(p["sandbox"], SHARED_FOLDER_SANDBOX, "{home:?}");
+            assert_eq!(p["approvalPolicy"], "on-request");
+        }
+        // A separate sign-in keeps the settings Tamma gave it.
+        let (_tmp, ctx) = ctx(AccountHome::Isolated);
+        assert!(CodexDriver::thread_params(&ctx, "gpt-5", &[], None)
+            .get("sandbox")
+            .is_none());
     }
 }

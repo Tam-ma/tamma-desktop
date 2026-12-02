@@ -481,6 +481,24 @@ pub enum DaemonOp {
         expected_generation: Option<u64>,
         credential: ProviderCredentialInput,
     },
+    /// One of an account's agent variables. A secret value goes to the system keychain.
+    ProviderAccountEnvSet {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        name: String,
+        value: AccountEnvValue,
+        #[serde(default)]
+        secret: bool,
+    },
+    ProviderAccountEnvRemove {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        name: String,
+    },
+    /// Sign-ins already on this computer that an account can use (Settings only).
+    ProviderSigninsDetect,
     ProviderAccountSignout {
         instance_id: String,
         #[serde(default)]
@@ -500,6 +518,23 @@ pub enum DaemonOp {
     },
     ProviderLoginCancel {
         login_id: String,
+    },
+    /// The code from the Google page, for a pending sign-in that waits for one.
+    ProviderLoginSubmitCode {
+        login_id: String,
+        code: SignInCode,
+    },
+    /// The installed `agy` version and the newest one listed.
+    ProviderAgyVersion {
+        instance_id: String,
+    },
+    /// The installed `agy` version and the newest one listed, read when needed.
+    ProviderAgyHint {
+        instance_id: String,
+    },
+    /// Runs `agy update`, because the person pressed **Update agy**.
+    ProviderAgyUpdate {
+        instance_id: String,
     },
     ProviderModelsRefresh {
         instance_id: String,
@@ -654,6 +689,15 @@ pub enum DaemonOp {
     },
     ProjectRemove {
         project_id: String,
+    },
+    /// The latest repository check for a project (enums and counts only).
+    RepoHygieneStatus {
+        project_id: String,
+    },
+    /// Runs the repository check (`project-opened` is skipped after a recent run).
+    RepoHygieneRun {
+        project_id: String,
+        trigger: String,
     },
     ThreadList {
         #[serde(default)]
@@ -1045,6 +1089,46 @@ impl std::fmt::Debug for ConnectorSecretInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConnectorSecret([REDACTED])")
     }
+}
+
+/// An account variable's value from Settings. `Debug` never prints it (it may be an API key).
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AccountEnvValue(pub(crate) String);
+
+impl std::fmt::Debug for AccountEnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountEnvValue([REDACTED])")
+    }
+}
+
+/// A sign-in code pasted in Settings. `Debug` never prints it, and no error repeats it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SignInCode(pub(crate) String);
+
+impl std::fmt::Debug for SignInCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignInCode([REDACTED])")
+    }
+}
+
+/// The longest sign-in code (or code page address) Settings sends.
+const MAX_SIGN_IN_CODE: usize = 16 * 1024;
+
+/// An environment variable name: letters, digits and underscores, not starting with a digit.
+fn env_name(v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    let valid = !t.is_empty()
+        && t.len() <= 128
+        && !t.as_bytes()[0].is_ascii_digit()
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(bad(
+            "Use letters, digits and underscores for the variable name, starting with a letter or underscore.",
+        ));
+    }
+    Ok(t.to_owned())
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -2056,6 +2140,47 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("credential".into(), validate_credential(credential)?);
             "provider.account.credential.set"
         }
+        DaemonOp::ProviderAccountEnvSet {
+            instance_id,
+            expected_generation,
+            name,
+            value,
+            secret,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("name".into(), json!(env_name(name)?));
+            let max = if *secret { 16 * 1024 } else { 4096 };
+            if value.0.len() > max || value.0.contains('\0') {
+                return Err(bad(format!(
+                    "The value must be at most {max} bytes without NUL characters."
+                )));
+            }
+            m.insert("value".into(), json!(value.0));
+            m.insert("secret".into(), json!(secret));
+            "provider.account.env.set"
+        }
+        DaemonOp::ProviderAccountEnvRemove {
+            instance_id,
+            expected_generation,
+            name,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("name".into(), json!(env_name(name)?));
+            "provider.account.env.remove"
+        }
+        DaemonOp::ProviderSigninsDetect => {
+            // The tool folder variables this app was started with: Tamma never passes them on,
+            // but a folder set there is one of the person's sign-ins.
+            m.insert(
+                "inherited".into(),
+                json!(crate::account_env::inherited_tool_folders(
+                    &std::env::vars_os().collect::<Vec<_>>()
+                )),
+            );
+            "provider.signins.detect"
+        }
         DaemonOp::ProviderAccountSignout {
             instance_id,
             expected_generation,
@@ -2086,6 +2211,30 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProviderLoginCancel { login_id } => {
             m.insert("login_id".into(), json!(id("login_id", login_id)?));
             "provider.account.login.cancel"
+        }
+        DaemonOp::ProviderLoginSubmitCode { login_id, code } => {
+            let code = code.0.trim();
+            if code.is_empty()
+                || code.len() > MAX_SIGN_IN_CODE
+                || code.chars().any(char::is_control)
+            {
+                return Err(bad("Paste the code from the Google page."));
+            }
+            m.insert("login_id".into(), json!(id("login_id", login_id)?));
+            m.insert("code".into(), json!(code));
+            "provider.account.login.submit_code"
+        }
+        DaemonOp::ProviderAgyVersion { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.version"
+        }
+        DaemonOp::ProviderAgyHint { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.hint"
+        }
+        DaemonOp::ProviderAgyUpdate { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.update"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -2368,6 +2517,21 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProjectRemove { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.remove"
+        }
+        DaemonOp::RepoHygieneStatus { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "repo.hygiene.status"
+        }
+        DaemonOp::RepoHygieneRun {
+            project_id,
+            trigger,
+        } => {
+            if !matches!(trigger.as_str(), "project-opened" | "chat-request") {
+                return Err(bad("trigger must be project-opened or chat-request"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("trigger".into(), json!(trigger));
+            "repo.hygiene.run"
         }
         DaemonOp::ThreadList { project_id, limit } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
@@ -3262,11 +3426,18 @@ fn client_error(e: ClientError) -> CommandError {
 }
 
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
-    if let DaemonOp::ConnectorAccountBind { secret, .. } = op {
-        let raw = secret.0.trim();
-        if !raw.is_empty() && err.message.contains(raw) {
-            err.message = err.message.replace(raw, "[redacted]");
-        }
+    let raw = match op {
+        DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
+        DaemonOp::ProviderLoginSubmitCode { code, .. } => code.0.trim(),
+        DaemonOp::ProviderAccountEnvSet {
+            value,
+            secret: true,
+            ..
+        } => value.0.trim(),
+        _ => "",
+    };
+    if !raw.is_empty() && err.message.contains(raw) {
+        err.message = err.message.replace(raw, "[redacted]");
     }
     err
 }
@@ -3430,9 +3601,25 @@ mod tests {
     }
 
     #[test]
+    fn repo_hygiene_run_accepts_only_desktop_triggers() {
+        for trigger in ["project-added", "schedule", "bogus"] {
+            let bad = op(json!({"op":"repo_hygiene_run","project_id":"p1","trigger":trigger}));
+            assert!(plan(&bad.unwrap()).is_err(), "{trigger}");
+        }
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
+            (
+                json!({"op":"repo_hygiene_status","project_id":"p1"}),
+                "repo.hygiene.status",
+            ),
+            (
+                json!({"op":"repo_hygiene_run","project_id":"p1","trigger":"project-opened"}),
+                "repo.hygiene.run",
+            ),
             (
                 json!({"op":"governance_tutorial_status"}),
                 "governance.tutorial.status",
@@ -3606,6 +3793,14 @@ mod tests {
                 "provider.account.signout",
             ),
             (
+                json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "Z_AI_API_KEY", "value": "k", "secret": true}),
+                "provider.account.env.set",
+            ),
+            (
+                json!({"op": "provider_account_env_remove", "instance_id": "glm", "name": "Z_AI_API_KEY"}),
+                "provider.account.env.remove",
+            ),
+            (
                 json!({"op": "provider_setup_check", "instance_id": "a"}),
                 "provider.account.setup.check",
             ),
@@ -3620,6 +3815,22 @@ mod tests {
             (
                 json!({"op": "provider_login_cancel", "login_id": "l1"}),
                 "provider.account.login.cancel",
+            ),
+            (
+                json!({"op": "provider_login_submit_code", "login_id": "l1", "code": "4/abc"}),
+                "provider.account.login.submit_code",
+            ),
+            (
+                json!({"op": "provider_agy_version", "instance_id": "a"}),
+                "provider.account.agy.version",
+            ),
+            (
+                json!({"op": "provider_agy_hint", "instance_id": "a"}),
+                "provider.account.agy.hint",
+            ),
+            (
+                json!({"op": "provider_agy_update", "instance_id": "a"}),
+                "provider.account.agy.update",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),
@@ -3722,6 +3933,10 @@ mod tests {
             (
                 json!({"op": "linear_doc_reconcile", "publication_id": "pub-1"}),
                 "tracker.linear.doc.reconcile",
+            ),
+            (
+                json!({"op": "provider_signins_detect"}),
+                "provider.signins.detect",
             ),
         ];
         for (raw, method) in cases {
@@ -4768,6 +4983,89 @@ mod tests {
             "task": "x", "target_instance_id": "codex-1"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn account_env_ops_map_and_never_echo_a_secret_value() {
+        let secret = "fixture-zai-not-a-real-key";
+        let set = op(
+            json!({"op": "provider_account_env_set", "instance_id": "glm", "expected_generation": 3,
+            "name": " Z_AI_API_KEY ", "value": secret, "secret": true}),
+        )
+        .unwrap();
+        assert!(!format!("{set:?}").contains(secret));
+        let (method, params) = plan(&set).unwrap();
+        assert_eq!(method, "provider.account.env.set");
+        assert_eq!(
+            params,
+            json!({"instance_id": "glm", "expected_generation": 3, "name": "Z_AI_API_KEY", "value": secret, "secret": true})
+        );
+        // A plain value defaults to not secret.
+        let (_, plain) = plan(
+            &op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "ACP_GLM_BASE_URL", "value": "https://api.z.ai"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plain["secret"], false);
+        for name in ["", "1ABC", "A-B", "A B", "PATH=x"] {
+            let bad = op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": name, "value": secret, "secret": true}))
+                .unwrap();
+            let err = plan(&bad).unwrap_err();
+            assert!(!err.message.contains(secret));
+        }
+        let long = op(
+            json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K",
+            "value": format!("{secret}{}", "x".repeat(17_000)), "secret": true}),
+        )
+        .unwrap();
+        assert!(!plan(&long).unwrap_err().message.contains(secret));
+        // An error that somehow repeats the value is scrubbed before the WebView sees it.
+        let scrubbed = scrub_op_error(
+            &set,
+            CommandError {
+                code: "X".into(),
+                message: format!("refused {secret}"),
+            },
+        );
+        assert!(!scrubbed.message.contains(secret));
+        assert!(
+            op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K", "value": "v", "extra": 1}))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_pasted_sign_in_code_is_never_echoed() {
+        let code = "4/sign-in-canary-code";
+        let submit = op(json!({"op": "provider_login_submit_code", "login_id": "l1", "code": format!("  {code}  ")}))
+            .expect("provider_login_submit_code must parse");
+        let debug_repr = format!("{submit:?}");
+        assert!(!debug_repr.contains(code), "{debug_repr}");
+        assert!(debug_repr.contains("[REDACTED]"));
+        let (method, params) = plan(&submit).expect("a code plans");
+        assert_eq!(method, "provider.account.login.submit_code");
+        assert_eq!(params["code"], code);
+
+        for invalid in ["   ", "4/canary\nmore", &"y".repeat(16 * 1024 + 1)] {
+            let parsed =
+                op(json!({"op": "provider_login_submit_code", "login_id": "l1", "code": invalid}))
+                    .unwrap();
+            let err = plan(&parsed).expect_err("an invalid code is refused");
+            assert!(
+                !err.message.contains("canary") && !err.message.contains("yyyy"),
+                "{}",
+                err.message
+            );
+        }
+        // A daemon error that repeats the code has it removed.
+        let err = scrub_op_error(
+            &submit,
+            CommandError {
+                code: "invalid".into(),
+                message: format!("bad code {code}"),
+            },
+        );
+        assert!(!err.message.contains(code), "{}", err.message);
     }
 
     #[test]

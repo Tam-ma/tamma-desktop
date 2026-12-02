@@ -101,6 +101,36 @@ describe("Wave 13D Account Connection and Approval Card", () => {
     for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);
   });
 
+  it("never offers sign-in for an account that can't run, and says why in the person's language", async () => {
+    const report = {
+      instance_id: "agy-work", provider: "Google", ready: false, login: "acp_authenticate", models: 0,
+      auth: { state: "cannot_run", detail: "English from Rust", code: "some_new_reason" },
+      steps: [
+        { id: "install", title: "Install the official CLI", detail: "", done: true },
+        { id: "cannot_run", title: "Needs attention", detail: "English from Rust", done: false },
+        { id: "refresh_models", title: "Refresh the model catalog", detail: "", done: false },
+      ],
+    };
+    expect(normalizeSetup(report).auth).toEqual({ state: "cannot_run", detail: "English from Rust", method: null, code: "some_new_reason" });
+    const spy = vi.spyOn(daemon, "request").mockImplementation(async () => report);
+    i18n.setExperimental(["arabic"]);
+    for (const [locale, attention] of [["en", "Needs attention"], ["ar", "يحتاج إلى انتباه"]] as const) {
+      i18n.setLocale(locale);
+      render(ProviderSetup, { props: { instanceId: "agy-work", pollMs: 5, onClose: () => {} } });
+      await userEvent.click(screen.getByRole("button", { name: i18n.t("providerSetup.check") }));
+      await waitFor(() => expect(screen.getByTestId("setup-cannot-run")).toHaveTextContent(attention));
+      expect(screen.getByTestId("setup-ready")).toHaveTextContent(attention);
+      expect(screen.getByTestId("provider-setup")).toHaveTextContent(i18n.t("provider.cannotRun.other"));
+      expect(screen.queryByText("English from Rust")).toBeNull();
+      expect(screen.queryByRole("button", { name: i18n.t("providerSetup.signIn") })).toBeNull();
+      expect(screen.queryByText(i18n.t("providerSetup.signInNote"))).toBeNull();
+      cleanup();
+    }
+    i18n.setLocale("en");
+    i18n.setExperimental([]);
+    expect(opsSent(spy).map((o) => o["op"])).not.toContain("provider_login_start");
+  });
+
   it("answers a pending tool approval and the turn completes", async () => {
     const started = (await daemon.request("daemon_call", { op: { op: "provider_turn_start", workflow_id: "wf-13d", input: "run the tests" } })) as { turn_id: string };
     const page = normalizeTurnPage(await daemon.request("daemon_call", { op: { op: "provider_turn_events", turn_id: started.turn_id } }));

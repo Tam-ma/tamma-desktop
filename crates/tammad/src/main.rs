@@ -104,6 +104,27 @@ fn print_json(value: serde_json::Value) {
 }
 
 fn main() -> ExitCode {
+    // First, before anything else starts: `agy` runs this program as its `BROWSER` while a
+    // separate Antigravity account signs in (`TAMMA_AGY_SIGN_IN_LINK` set, the link as its one
+    // argument). Then it only reports a sign-in link, or exits with a usage error and prints
+    // nothing; it never starts, stops or reaches anything else.
+    {
+        use tamma_providers::drivers::antigravity_login::{helper_run, HelperRun, HELPER_ENV};
+        let argv: Vec<OsString> = std::env::args_os().collect();
+        match helper_run(&argv, std::env::var_os(HELPER_ENV).as_deref()) {
+            HelperRun::NotHelper => {}
+            HelperRun::Report(line) => {
+                eprintln!("{line}");
+                return ExitCode::SUCCESS;
+            }
+            HelperRun::Refuse => return ExitCode::from(EXIT_USAGE),
+        }
+    }
+    // Lets that `BROWSER` name this program without a space (`C:\PROGRA~1\…`) on Windows.
+    #[cfg(windows)]
+    tamma_providers::drivers::antigravity_login::set_short_path_lookup(
+        tammad::win_short_path::short_path,
+    );
     // Read the local time zone while the process is still single-threaded: limit messages
     // print reset times in local time with no zone.
     tamma_providers::limits::capture_local_offset();

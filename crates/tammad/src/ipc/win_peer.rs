@@ -1,7 +1,7 @@
 //! Audited Win32 peer-PID and process-ancestry shim for Named Pipe connections.
 //!
-//! This is the only module in `tammad` that uses `unsafe`: every other module inherits
-//! `#![deny(unsafe_code)]` from the crate root.
+//! One of the two modules in `tammad` that use `unsafe` (with `win_short_path`): every other
+//! module inherits `#![deny(unsafe_code)]` from the crate root.
 
 #![allow(unsafe_code)]
 

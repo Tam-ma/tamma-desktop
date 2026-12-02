@@ -25,6 +25,8 @@ async fn start(home: &Home, factory: &Arc<ScriptedFactory>) -> RunningDaemon {
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: Vec::new(),
+        env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };
     tammad::start(config).await.unwrap()
 }
@@ -45,6 +47,7 @@ fn window(id: &str, kind: WindowKind, pct: f64) -> UsageWindow {
         resets_at_ms: None,
         window_duration_mins: None,
         model_scope: None,
+        group: None,
         provenance: Provenance::UpstreamProbe,
     }
 }
@@ -84,6 +87,7 @@ async fn accounts_setup_login_models_and_probe() {
             verification_uri: Some("https://example.com/device".into()),
             user_code: Some("WXYZ-1234".into()),
             message: None,
+            awaiting_code: None,
         },
         Ok(LoginOutcome {
             verified: true,

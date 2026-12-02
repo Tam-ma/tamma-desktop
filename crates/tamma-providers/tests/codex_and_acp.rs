@@ -30,6 +30,7 @@ use tamma_providers::handoff::{ContextHandoff, HandoffStatus, HandoffStrategy};
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::usage::WindowKind;
 use tamma_providers::DriverKind;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -226,6 +227,18 @@ struct Fixture {
 }
 
 fn fixture(driver: &str, config: Value) -> Fixture {
+    fixture_at(
+        driver,
+        config,
+        tamma_providers::registry::AccountHome::Isolated,
+    )
+}
+
+fn fixture_at(
+    driver: &str,
+    config: Value,
+    account_home: tamma_providers::registry::AccountHome,
+) -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().to_path_buf();
     let layout = ProfileLayout::new(root.join("providers")).unwrap();
@@ -233,7 +246,7 @@ fn fixture(driver: &str, config: Value) -> Fixture {
     let inst = reg
         .create(
             InstanceSpec {
-                account_home: tamma_providers::registry::AccountHome::Isolated,
+                account_home,
                 instance_id: "acct-work".into(),
                 driver: driver.into(),
                 config: Some(config),
@@ -1182,9 +1195,13 @@ fn antigravity_session_new_streaming_mcp_and_isolated_env() {
     #[cfg(unix)]
     {
         let link = gemini_home.join("config/skills");
+        // Linked to the resolved path, not through any link of the person's.
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
-            user_home.join(".gemini/config/skills")
+            user_home
+                .canonicalize()
+                .unwrap()
+                .join(".gemini/config/skills")
         );
         assert!(link.join("review").is_dir());
     }
@@ -1215,6 +1232,45 @@ fn antigravity_launch_env_keeps_overrides_and_pins_private_profile() {
         if *k != "GEMINI_HOME" && *k != "AGY_ACP_FORCE_FILE_STORAGE" {
             assert!(env.keys().all(|e| !e.eq_ignore_ascii_case(k)), "{k}");
         }
+    }
+}
+
+/// The normal sign-in and an account with its own folder lose the same variables as a separate
+/// account, in any case, and Tamma's own values win over any case variant.
+#[test]
+fn every_antigravity_account_loses_what_would_change_its_sign_in() {
+    use tamma_providers::registry::AccountHome;
+    for home in [
+        AccountHome::System,
+        AccountHome::Custom("/work/.gemini-work".into()),
+        AccountHome::Isolated,
+    ] {
+        let mut f = fixture_at("antigravity", json!({}), home.clone());
+        f.ctx.env = f.ctx.env.clone().with_account_secrets(&[
+            ("Ssh_Connection".into(), "canary-ssh".into()),
+            ("Browser".into(), "canary-browser".into()),
+            ("MY_FEATURE_FLAG".into(), "on".into()),
+        ]);
+        assert!(
+            f.ctx.env.vars().keys().any(|k| k == "Ssh_Connection"),
+            "the test puts a mixed-case name in"
+        );
+        let env = antigravity_launch_env(&f.ctx).unwrap();
+        assert_eq!(env.get("MY_FEATURE_FLAG").map(String::as_str), Some("on"));
+        for k in tamma_providers::drivers::acp::ANTIGRAVITY_STRIPPED_ENV {
+            let kept: Vec<_> = env.keys().filter(|e| e.eq_ignore_ascii_case(k)).collect();
+            match (*k, &home) {
+                ("GEMINI_HOME" | "AGY_ACP_FORCE_FILE_STORAGE", AccountHome::Isolated) => {
+                    assert_eq!(kept, [k], "{home:?} {k}");
+                }
+                ("GEMINI_HOME", AccountHome::Custom(_)) => {
+                    assert_eq!(kept, [k], "{home:?} {k}");
+                    assert_eq!(env[*k], "/work/.gemini-work");
+                }
+                _ => assert!(kept.is_empty(), "{home:?} {k}"),
+            }
+        }
+        assert!(!env.values().any(|v| v.contains("canary")), "{home:?}");
     }
 }
 
@@ -1604,12 +1660,18 @@ fn antigravity_limit_errors_say_when_the_account_comes_back() {
 
 #[test]
 fn antigravity_turn_usage_comes_from_its_session_log() {
-    use tamma_agy_usage::fixture::{step, usage, SCHEMA};
     use tamma_providers::drivers::antigravity_errors::gemini_home;
     let f = fixture("antigravity", json!({}));
     let conversations = gemini_home(&f.ctx)
         .unwrap()
         .join("antigravity-acp/conversations");
+    turn_usage_from_log(&f.ctx, &conversations);
+}
+
+/// Runs one Antigravity turn whose usage `agy` records in `conversations/s-u.db`, next to an
+/// earlier call the turn must not count.
+fn turn_usage_from_log(ctx: &DriverContext, conversations: &std::path::Path) {
+    use tamma_agy_usage::fixture::{step, usage, SCHEMA};
     // agy stamps whole seconds: this second may well be before the turn's start.
     let second_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1617,7 +1679,7 @@ fn antigravity_turn_usage_comes_from_its_session_log() {
         .as_secs() as i64
         * 1000;
     // The session already holds an earlier call, which this turn must not count.
-    std::fs::create_dir_all(&conversations).unwrap();
+    std::fs::create_dir_all(conversations).unwrap();
     let db_path = conversations.join("s-u.db");
     let db = rusqlite::Connection::open(&db_path).unwrap();
     db.execute_batch(SCHEMA).unwrap();
@@ -1661,7 +1723,7 @@ fn antigravity_turn_usage_comes_from_its_session_log() {
         a.wait_eof();
     })]);
     let driver = acp(DriverKind::Antigravity, &launcher);
-    let out = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap();
+    let out = driver.run_turn(ctx, &turn("", "hi")).unwrap();
     assert_eq!(out.output, "done");
     assert!(out.usage_from_session_log);
     assert_eq!(out.usage.input_tokens, 120);
@@ -1933,23 +1995,737 @@ fn null_codex_limits_require_sign_in_and_release_the_server() {
     launcher.join();
 }
 
+/// A fake `agy` in the account's `~/.local/bin`: `--version` prints `version` (or fails when
+/// `None`), `models` lists one model and leaves `models-ran` in the home folder.
 #[cfg(unix)]
-#[test]
-fn antigravity_discovers_with_an_unconfigured_agy_installation() {
+fn fake_agy(f: &Fixture, version: Option<&str>) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
-    let f = fixture("antigravity", json!({}));
-    let bin = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).join(".local/bin");
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    let bin = home.join(".local/bin");
     std::fs::create_dir_all(&bin).unwrap();
     let agy = bin.join("agy");
+    let version = version.map_or_else(|| "exit 1".to_owned(), |v| format!("echo '{v}'; exit 0"));
     std::fs::write(
         &agy,
-        "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf 'catalog-test\\tTest model\\n'\n",
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then {version}; fi\n\
+             [ \"$1\" = models ] || exit 1\n: > '{}'\nprintf 'catalog-test\\tTest model\\n'\n",
+            home.join("models-ran").display()
+        ),
     )
     .unwrap();
     std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agy
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_discovers_with_an_unconfigured_agy_installation() {
+    let f = fixture("antigravity", json!({}));
+    fake_agy(&f, Some("1.5.21"));
     let driver = AcpDriver::new(DriverKind::Antigravity);
     assert_eq!(
         driver.discover_models(&f.ctx).unwrap(),
         vec!["catalog-test"]
     );
+}
+
+/// agy 1.5.22 and later keep the sign-in in the keyring unless told otherwise. A separate account
+/// (or one on an existing folder) runs `agy acp --gemini-dir <its folder> --app-data-dir
+/// antigravity-acp` with the own-sign-in-file switch and updates off, `HOME` unchanged. Its
+/// models come from `initialize` (never `agy models`), its limits are never read from `agy
+/// usage`, it never signs in through the agent, and with no proof of its own sign-in (here a
+/// scripted peer has no process id, so no log) nothing is sent: the process is stopped.
+#[cfg(unix)]
+#[test]
+fn a_separate_antigravity_account_on_agy_1_5_22_runs_only_on_its_own_sign_in() {
+    use tamma_providers::drivers::antigravity_layout::{
+        DISABLE_AUTO_UPDATE_ENV, FORCE_FILE_TOKEN_ENV, SIGN_IN_UNCONFIRMED_CODE,
+    };
+    for version in [Some("1.5.22"), Some("2.0.1"), None] {
+        let f = fixture("antigravity", json!({}));
+        fake_agy(&f, version);
+        let mut folder = f.ctx.clone();
+        folder.instance.account_home =
+            tamma_providers::registry::AccountHome::Custom(f.root.join(".gemini-work"));
+        for ctx in [&f.ctx, &folder] {
+            let launcher = MockLauncher::with(vec![
+                script(|a| {
+                    let init = a.expect("initialize");
+                    a.reply(
+                        &init,
+                        json!({"protocolVersion": 1, "agentCapabilities": {}}),
+                    );
+                    let new = a.expect("session/new");
+                    a.reply(&new, json!({"sessionId": "s-1"}));
+                    // Stopped before any prompt.
+                    a.wait_eof();
+                }),
+                script(|a| {
+                    let init = a.expect("initialize");
+                    a.reply(
+                        &init,
+                        json!({"protocolVersion": 1, "agentCapabilities": {"_meta": {"models": [{"modelId": "init-model"}]}}}),
+                    );
+                }),
+            ]);
+            let driver = acp(DriverKind::Antigravity, &launcher);
+            let err = driver.run_turn(ctx, &turn("", "hi")).unwrap_err();
+            assert_eq!(err.kind, ErrorKind::CannotRun, "{version:?}");
+            assert_eq!(err.code.map(|c| c.as_str()), Some(SIGN_IN_UNCONFIRMED_CODE));
+            assert_eq!(
+                driver.discover_models(ctx).unwrap(),
+                vec!["init-model".to_owned()]
+            );
+            assert_eq!(
+                driver.probe_usage(ctx).unwrap_err().kind,
+                ErrorKind::Unsupported
+            );
+            assert_eq!(
+                driver
+                    .login(ctx, &TurnControl::new(), &|_| {})
+                    .unwrap_err()
+                    .kind,
+                ErrorKind::Unsupported
+            );
+            let status = driver.auth_status(ctx);
+            assert_eq!(status.state, tamma_providers::setup::AuthState::Required);
+            assert!(
+                !f.root.join("models-ran").exists(),
+                "never asked for models"
+            );
+
+            let launches = launcher.launches();
+            assert_eq!(launches.len(), 2, "the turn and the model list");
+            let folder_path = launches[0].env["GEMINI_HOME"].clone();
+            assert_eq!(
+                launches[0].args,
+                [
+                    "acp",
+                    "--gemini-dir",
+                    &folder_path,
+                    "--app-data-dir",
+                    "antigravity-acp"
+                ]
+            );
+            for launch in &launches {
+                assert_eq!(launch.env[FORCE_FILE_TOKEN_ENV], "1");
+                assert_eq!(launch.env[DISABLE_AUTO_UPDATE_ENV], "true");
+                assert_eq!(launch.env["AGY_ACP_FORCE_FILE_STORAGE"], "1");
+                assert_eq!(launch.env["HOME"], f.root.to_str().unwrap());
+                assert!(!launch.env.contains_key("SSH_CONNECTION"));
+            }
+            launcher.join();
+        }
+    }
+}
+
+/// A fake `agy` 1.5.22 that speaks just enough ACP for one turn, as a real process. On
+/// `session/new` it writes its own log (`acp-server-<time>-<pid>.log`) under `--gemini-dir`,
+/// saying where its sign-in came from (`storage`), and on `session/prompt` it leaves a
+/// `prompted` file in the home folder.
+#[cfg(unix)]
+fn fake_acp_agy(f: &Fixture, storage: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agy = bin.join("agy");
+    std::fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+[ "$1" = --version ] && {{ echo 1.5.22; exit 0; }}
+G=
+while [ $# -gt 0 ]; do
+  case "$1" in --gemini-dir) G="$2"; shift;; esac
+  shift
+done
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*[{{,]"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{}}}}}}\n' "$id";;
+    *'"session/new"'*)
+      mkdir -p "$G/antigravity-acp/log"
+      printf 'I1202 start\n%s\n' '{storage}' > "$G/antigravity-acp/log/acp-server-20261202_000000-$$.log"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"s-1"}}}}\n' "$id";;
+    *'"session/prompt"'*)
+      : > '{prompted}'
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id";;
+    *'"id":'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id";;
+  esac
+done
+"#,
+            prompted = home.join("prompted").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agy
+}
+
+/// The check before the first prompt reads the log of the very `agy` process Tamma started: a
+/// log saying the sign-in came from the account's own file lets the turn run; one saying it came
+/// from the keyring (this computer's account) stops it before the prompt is sent.
+#[cfg(unix)]
+#[test]
+fn the_first_prompt_waits_for_the_process_s_own_log() {
+    use tamma_providers::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE;
+    let own =
+        "I1202 Using file-based token storage because AGY_CLI_FORCE_FILE_TOKEN_STORAGE is set";
+    let keyring = "I1202 authenticated via keyring";
+    for (storage, runs) in [(own, true), (keyring, false)] {
+        let f = fixture("antigravity", json!({}));
+        fake_acp_agy(&f, storage);
+        let driver = AcpDriver::new(DriverKind::Antigravity).with_limits(limits());
+        let result = driver.run_turn(&f.ctx, &turn("", "hi"));
+        let prompted = f.root.join("prompted").exists();
+        if runs {
+            result.expect("its own sign-in: the turn runs");
+            assert!(prompted);
+        } else {
+            let err = result.unwrap_err();
+            assert_eq!(err.kind, ErrorKind::CannotRun);
+            assert_eq!(err.code.map(|c| c.as_str()), Some(SIGN_IN_UNCONFIRMED_CODE));
+            assert!(!prompted, "nothing was sent");
+        }
+    }
+}
+
+/// A fake `agy` for limits: `--version` prints `version`, `usage` runs `usage` (shell), and
+/// `models` lists three models. Every call is logged to `<HOME>/agy-calls`.
+#[cfg(unix)]
+fn fake_agy_limits(f: &Fixture, version: &str, usage: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agy = bin.join("agy");
+    std::fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+             --version) echo '{version}'; exit 0;;\n\
+             usage) {usage};;\n\
+             models) printf 'Fetching available models...\\n\
+             gemini-4-neon-high\\tGemini 4 Neon (High)\\n\
+             gemini-4-flash\\tGemini 4 Flash\\n\
+             claude-opus-5-5-low\\tClaude Opus 5.5 (Low)\\n'; exit 0;;\n\
+             esac\nexit 1\n",
+            log = home.join("agy-calls").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agy
+}
+
+#[cfg(unix)]
+fn agy_calls(f: &Fixture, what: &str) -> usize {
+    std::fs::read_to_string(f.root.join("agy-calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with(what))
+        .count()
+}
+
+/// The recorded `agy usage --json` answer (account details replaced), with reset times moved
+/// to just after now so the windows are current.
+#[cfg(unix)]
+fn recorded_usage(f: &Fixture) -> String {
+    recorded_usage_resetting_in(f, 2 * 3_600_000)
+}
+
+/// [`recorded_usage`] with the Gemini 5-hour window resetting `in_ms` from now.
+#[cfg(unix)]
+fn recorded_usage_resetting_in(f: &Fixture, in_ms: i64) -> String {
+    let now = tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock);
+    let text = include_str!("fixtures/agy-usage.json")
+        .replace(
+            "2026-12-02T15:30:00Z",
+            &tamma_providers::clock::rfc3339(now + in_ms),
+        )
+        .replace(
+            "2026-12-08T00:00:00Z",
+            &tamma_providers::clock::rfc3339(now + 100 * 3_600_000),
+        );
+    let path = f.root.join("usage.json");
+    std::fs::write(&path, text).unwrap();
+    format!("cat '{}'; exit 0", path.display())
+}
+
+/// The normal sign-in on agy 1.5.22: limits come from `agy usage --json`, per model group, with
+/// the group's models matched to the account's model ids. One read serves every caller for a
+/// while, and callers at the same moment wait for that one read.
+#[cfg(unix)]
+#[test]
+fn antigravity_limits_come_from_agy_usage_one_read_at_a_time() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &format!("sleep 0.3; {usage}"));
+    let driver = Arc::new(AcpDriver::new(DriverKind::Antigravity));
+    let ctx = Arc::new(f.ctx.clone());
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (driver, ctx) = (driver.clone(), ctx.clone());
+            std::thread::spawn(move || driver.probe_usage(&ctx).unwrap())
+        })
+        .collect();
+    let snaps: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+    assert!(snaps.windows(2).all(|p| p[0] == p[1]));
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        1,
+        "one read for every caller"
+    );
+    assert_eq!(agy_calls(&f, "models"), 1);
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 1, "answered from the cache");
+
+    let snap = &snaps[0];
+    assert_eq!(snap.windows.len(), 4);
+    let five = snap
+        .windows
+        .iter()
+        .find(|w| w.id == "agy:gemini-5h")
+        .unwrap();
+    assert_eq!(five.kind, WindowKind::Session);
+    assert_eq!(five.used_percent, 100.0);
+    assert!(five.resets_at_ms.is_some());
+    let gemini = five.group.as_ref().unwrap();
+    assert_eq!(gemini.name, "Gemini Models");
+    assert_eq!(gemini.models, ["gemini-4-neon-high", "gemini-4-flash"]);
+    let weekly = snap
+        .windows
+        .iter()
+        .find(|w| w.id == "agy:3p-weekly")
+        .unwrap();
+    assert_eq!(weekly.kind, WindowKind::Weekly);
+    assert_eq!(weekly.used_percent, 0.0);
+    assert_eq!(weekly.resets_at_ms, None, "the epoch: no reset pending");
+    assert_eq!(
+        weekly.group.as_ref().unwrap().models,
+        ["claude-opus-5-5-low"]
+    );
+}
+
+/// A cached reading is never served past a reset it reports, and Try again always asks agy.
+#[cfg(unix)]
+#[test]
+fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage_resetting_in(&f, 1_500);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    driver.probe_usage(&f.ctx).unwrap();
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 1, "cached");
+    driver.probe_usage_fresh(&f.ctx).unwrap();
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        2,
+        "Try again skips the cache"
+    );
+    // The Gemini 5-hour window resets: the cached reading is read again, not served.
+    std::thread::sleep(Duration::from_millis(1_700));
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        3,
+        "never served past a reset"
+    );
+}
+
+/// A model the account gained since `agy models` was read has the list read once more, so it
+/// can join its group; until it does, it is held to every group's limits.
+#[cfg(unix)]
+#[test]
+fn a_new_account_model_has_the_model_list_read_once_more() {
+    let mut f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    f.ctx.instance.models = vec!["gemini-4-flash".into()];
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 1);
+    f.ctx.instance.models = vec!["gemini-4-flash".into(), "gemini-5-preview".into()];
+    let snap = driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 2, "read again for the new model");
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        1,
+        "the limits themselves stay cached"
+    );
+    assert!(snap.windows.iter().all(|w| !w
+        .group
+        .as_ref()
+        .unwrap()
+        .models
+        .contains(&"gemini-5-preview".into())));
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 2, "only once for that model");
+}
+
+/// `agy usage` (and `agy models`) never run for a separate account on agy 1.5.22: they have no
+/// way to name its folder, so they would report this computer's account. Its limits fall back
+/// to what its turns report.
+#[cfg(unix)]
+#[test]
+fn a_separate_antigravity_account_never_runs_agy_usage() {
+    let f = fixture("antigravity", json!({}));
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let e = AcpDriver::new(DriverKind::Antigravity)
+        .probe_usage(&f.ctx)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unsupported);
+    assert_eq!(agy_calls(&f, "usage"), 0);
+    assert_eq!(agy_calls(&f, "models"), 0);
+}
+
+/// An agy without `usage` leaves limits to what turns report (#157's "out until"); a signed-out
+/// or failing one is a failed read, not an answer.
+#[cfg(unix)]
+#[test]
+fn agy_usage_that_is_missing_or_fails_falls_back() {
+    let cases = [
+        (
+            "echo 'Error: unknown command \"usage\" for \"agy\"' >&2; exit 1",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "echo 'Please sign in to view account usage.' >&2; exit 1",
+            ErrorKind::Unavailable,
+        ),
+        ("echo 'boom' >&2; exit 2", ErrorKind::Unavailable),
+        (
+            "echo '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\"}}'; exit 0",
+            ErrorKind::Unsupported,
+        ),
+    ];
+    for (usage, kind) in cases {
+        // A separate account on agy 1.5.21 still runs, with its own folder and sign-in.
+        let f = fixture("antigravity", json!({}));
+        fake_agy_limits(&f, "1.5.21", usage);
+        let e = AcpDriver::new(DriverKind::Antigravity)
+            .probe_usage(&f.ctx)
+            .unwrap_err();
+        assert_eq!(e.kind, kind, "{usage}");
+        assert_eq!(agy_calls(&f, "usage --json"), 1, "{usage}");
+        assert_eq!(agy_calls(&f, "models"), 0, "{usage}");
+        assert!(!e.message.contains("boom"), "{}", e.message);
+    }
+}
+
+/// agy 1.5.21 still keeps a separate account's sign-in and sessions under its own
+/// `GEMINI_HOME`: it runs, and its usage comes from `<GEMINI_HOME>/antigravity-acp`.
+#[cfg(unix)]
+#[test]
+fn a_separate_antigravity_account_runs_on_agy_1_5_21_and_reads_its_own_folder() {
+    use tamma_providers::drivers::antigravity_errors::gemini_home;
+    let f = fixture("antigravity", json!({}));
+    fake_agy(&f, Some("1.5.21"));
+    let conversations = gemini_home(&f.ctx)
+        .unwrap()
+        .join("antigravity-acp/conversations");
+    assert!(conversations.starts_with(&f.ctx.profile_root));
+    turn_usage_from_log(&f.ctx, &conversations);
+}
+
+/// On agy 1.5.22 the normal sign-in keeps working. Tamma starts it with
+/// `--app-data-dir antigravity-acp`, so its sessions stay where they were before 1.5.22 (out of
+/// the person's own `agy` history), and reads its session logs there.
+#[cfg(unix)]
+#[test]
+fn a_normal_sign_in_account_keeps_its_sessions_apart_on_agy_1_5_22() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let agy = fake_agy(&f, Some("1.5.22"));
+    turn_usage_from_log(
+        &f.ctx,
+        &f.root.join(".gemini/antigravity-acp/conversations"),
+    );
+    assert!(!f.root.join(".gemini/antigravity-cli").exists());
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    assert_eq!(
+        driver.discover_models(&f.ctx).unwrap(),
+        vec!["catalog-test"]
+    );
+    // The arguments: only on 1.5.22 and later, and never over the person's own `config.args`.
+    let launcher = MockLauncher::with(Vec::new());
+    let _ = acp(DriverKind::Antigravity, &launcher).run_turn(&f.ctx, &turn("", "hi"));
+    let launch = launcher.launches();
+    assert_eq!(launch[0].program, agy.to_string_lossy());
+    assert_eq!(launch[0].args, ["acp", "--app-data-dir", "antigravity-acp"]);
+}
+
+/// With `config.args` of the person's own, Tamma adds nothing, and looks for the session logs
+/// in agy's default folder.
+#[cfg(unix)]
+#[test]
+fn own_agy_arguments_are_kept_and_read_from_the_default_folder() {
+    let f = fixture_at(
+        "antigravity",
+        json!({"args": ["acp"]}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    fake_agy(&f, Some("1.5.22"));
+    turn_usage_from_log(
+        &f.ctx,
+        &f.root.join(".gemini/antigravity-cli/conversations"),
+    );
+}
+
+/// #157's check of the session log's last error step finds the log where agy 1.5.22 writes it.
+#[cfg(unix)]
+#[test]
+fn agy_1_5_22_limit_errors_are_read_from_its_own_session_log() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    fake_agy(&f, Some("1.5.22"));
+    let conversations = f.root.join(".gemini/antigravity-acp/conversations");
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        std::fs::create_dir_all(&conversations).unwrap();
+        let db = rusqlite::Connection::open(conversations.join("s-9.db")).unwrap();
+        db.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (0, 14, x'00');",
+        )
+        .unwrap();
+        a.reply(&new, json!({"sessionId": "s-9"}));
+        let p = a.expect("session/prompt");
+        db.execute(
+            "INSERT INTO steps VALUES (1, 17, CAST(?1 AS BLOB))",
+            ["RESOURCE_EXHAUSTED (code 429): reason: QUOTA_EXHAUSTED \
+              quotaResetTimeStamp:2099-01-01T00:00:00Z"],
+        )
+        .unwrap();
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let e = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.resets_at_ms, Some(4_070_908_800_000));
+    drop(driver);
+    launcher.join();
+}
+
+/// A fake `agy` 1.5.22 sign-in: it prints a Google link that returns to Antigravity's code page,
+/// reads one line (the code), records it in `<HOME>/got-code`, and on the expected code writes
+/// the account's own sign-in file. Each run records the environment it saw in `<HOME>/login-env`.
+#[cfg(unix)]
+fn fake_login_agy(f: &Fixture, link: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agy = bin.join("agy");
+    std::fs::write(
+        &agy,
+        format!(
+            r#"#!/bin/sh
+[ "$1" = --version ] && {{ echo 1.5.22; exit 0; }}
+echo "$* | force=$AGY_CLI_FORCE_FILE_TOKEN_STORAGE update=$AGY_CLI_DISABLE_AUTO_UPDATE ssh=${{SSH_CONNECTION:+set}} browser=${{BROWSER:+set}} home=$HOME" > '{home}/login-env'
+G=
+while [ $# -gt 0 ]; do
+  case "$1" in --gemini-dir) G="$2"; shift;; esac
+  shift
+done
+# Opened the way Go's browser helpers do: BROWSER is the program, the link its argument.
+"$BROWSER" '{link}' || exit 9
+echo "Or, paste the authorization code here and press Enter:"
+IFS= read -r code
+printf '%s' "$code" > '{home}/got-code'
+[ "$code" = "4/canary-code" ] || exit 1
+mkdir -p "$G/antigravity-acp"
+umask 077
+: > "$G/antigravity-acp/acp_token.json"
+"#,
+            home = home.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+/// A `BROWSER` that only reports the link, like `tammad <url>` with `TAMMA_AGY_SIGN_IN_LINK=1`.
+#[cfg(unix)]
+fn fake_link_helper(f: &Fixture) -> tamma_providers::drivers::antigravity_login::BrowserHelper {
+    use std::os::unix::fs::PermissionsExt;
+    use tamma_providers::drivers::antigravity_login::{HELPER_ENV, LINK_MARKER};
+    let path = f.root.join("link-helper");
+    std::fs::write(
+        &path,
+        format!("#!/bin/sh\n[ \"${HELPER_ENV}\" = 1 ] && [ $# = 1 ] || exit 2\nprintf '%s\"%s\"\\n' '{LINK_MARKER}' \"$1\" >&2\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    tamma_providers::drivers::antigravity_login::BrowserHelper::new(path)
+}
+
+const GOOGLE_LINK: &str = "https://accounts.google.com/o/oauth2/auth?client_id=app&response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=st-1";
+
+/// The separate-account sign-in on agy 1.5.22: Tamma shows the Google link, waits for the code,
+/// hands it to `agy` alone (never in progress, the result or an error), and finishes only when the
+/// account's own sign-in file is in place.
+#[cfg(unix)]
+#[test]
+fn a_separate_antigravity_account_signs_in_with_a_pasted_code() {
+    use tamma_providers::drivers::antigravity_login::{run, CodeInbox};
+    let f = fixture("antigravity", json!({}));
+    fake_login_agy(&f, GOOGLE_LINK);
+    let helper = fake_link_helper(&f);
+    let inbox = CodeInbox::default();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let result = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            let seen = seen.clone();
+            run(
+                &f.ctx,
+                &TurnControl::new(),
+                &inbox,
+                Some(&helper),
+                Duration::from_secs(20),
+                &move |p| {
+                    seen.lock()
+                        .unwrap()
+                        .push(serde_json::to_string(&p).unwrap())
+                },
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !inbox.awaiting() {
+            assert!(Instant::now() < deadline, "agy never asked for a code");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        inbox.submit("  4/canary-code \n").unwrap();
+        worker.join().unwrap()
+    });
+    let outcome = result.expect("signed in");
+    assert!(outcome.verified);
+    assert!(!format!("{outcome:?}").contains("canary"));
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    assert_eq!(
+        std::fs::read_to_string(home.join("got-code")).unwrap(),
+        "4/canary-code"
+    );
+    let seen = seen.lock().unwrap().join("\n");
+    assert!(seen.contains("accounts.google.com"), "{seen}");
+    assert!(seen.contains("\"awaiting_code\":true"), "{seen}");
+    assert!(
+        !seen.contains("canary"),
+        "the code is never in progress: {seen}"
+    );
+    let env = std::fs::read_to_string(home.join("login-env")).unwrap();
+    assert!(env.starts_with("acp --login --gemini-dir "), "{env}");
+    assert!(env.contains("--app-data-dir antigravity-acp"), "{env}");
+    assert!(
+        env.contains("force=1 update=true ssh=set browser=set"),
+        "{env}"
+    );
+    assert!(env.contains(&format!("home={}", f.root.display())), "{env}");
+}
+
+/// A wrong code, a link that doesn't go back to Antigravity's code page, or a `BROWSER` helper
+/// that fails its check: no sign-in, and no error repeats the code.
+#[cfg(unix)]
+#[test]
+fn a_separate_antigravity_sign_in_fails_closed() {
+    use tamma_providers::drivers::antigravity_login::{run, BrowserHelper, CodeInbox};
+    // A wrong code: agy refuses it, and no sign-in file appears.
+    let f = fixture("antigravity", json!({}));
+    fake_login_agy(&f, GOOGLE_LINK);
+    let helper = fake_link_helper(&f);
+    let inbox = CodeInbox::default();
+    let err = std::thread::scope(|scope| {
+        let worker = scope.spawn(|| {
+            run(
+                &f.ctx,
+                &TurnControl::new(),
+                &inbox,
+                Some(&helper),
+                Duration::from_secs(20),
+                &|_| {},
+            )
+        });
+        while !inbox.awaiting() {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        inbox.submit("4/wrong-canary").unwrap();
+        worker.join().unwrap()
+    })
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::AuthExpired);
+    assert!(!err.message.contains("canary"), "{}", err.message);
+
+    // A link elsewhere is never shown, and agy is stopped when it ends.
+    let f = fixture("antigravity", json!({}));
+    fake_login_agy(
+        &f,
+        &GOOGLE_LINK.replace("antigravity.google", "evil.example"),
+    );
+    let helper = fake_link_helper(&f);
+    let inbox = CodeInbox::default();
+    let err = run(
+        &f.ctx,
+        &TurnControl::new(),
+        &inbox,
+        Some(&helper),
+        Duration::from_secs(2),
+        &|p| {
+            assert!(
+                p.verification_uri.is_none(),
+                "an unsafe link is never shown"
+            );
+        },
+    )
+    .unwrap_err();
+    assert!(!inbox.awaiting());
+    assert_ne!(err.kind, ErrorKind::Cancelled);
+
+    // A helper that doesn't just report the link: agy is never started.
+    let f = fixture("antigravity", json!({}));
+    fake_login_agy(&f, GOOGLE_LINK);
+    let noisy = f.root.join("noisy");
+    std::fs::write(&noisy, "#!/bin/sh\necho opened\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let err = run(
+        &f.ctx,
+        &TurnControl::new(),
+        &CodeInbox::default(),
+        Some(&BrowserHelper::new(noisy)),
+        Duration::from_secs(5),
+        &|_| {},
+    )
+    .unwrap_err();
+    assert_eq!(err.kind, ErrorKind::Unavailable);
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    assert!(!home.join("login-env").exists(), "agy was never started");
 }

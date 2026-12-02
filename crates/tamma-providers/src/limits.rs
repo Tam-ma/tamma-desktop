@@ -565,7 +565,7 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
     }
     // A window whose reset has passed no longer says anything about now.
     let mut expired = false;
-    let binding = u
+    let live: Vec<UsageWindow> = u
         .all_windows(limits, now_ms)
         .into_iter()
         .filter(|w| w.model_scope.is_none())
@@ -575,7 +575,8 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
             expired |= !live;
             live
         })
-        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent));
+        .collect();
+    let binding = binding_window(live);
     let Some(w) = binding else {
         return LimitStatus {
             state: LimitState::Unknown,
@@ -610,6 +611,51 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
         stale,
         recheck_due: expired || (state != LimitState::Ok && stale),
         can_auto_check: true,
+    }
+}
+
+/// The window that decides how much of the account is left: the fullest window that counts
+/// for every model, or the fullest window of the model group with the most room, whichever is
+/// fuller. So one group running out leaves the account running on its other models.
+fn binding_window(live: Vec<UsageWindow>) -> Option<UsageWindow> {
+    let fuller = |a: &UsageWindow, b: &UsageWindow| a.used_percent.total_cmp(&b.used_percent);
+    // On equal shares, the window that resets last binds: it holds the account back longest.
+    let binds = |a: &UsageWindow, b: &UsageWindow| {
+        fuller(a, b).then_with(|| {
+            a.resets_at_ms
+                .unwrap_or(i64::MAX)
+                .cmp(&b.resets_at_ms.unwrap_or(i64::MAX))
+        })
+    };
+    let mut every: Option<UsageWindow> = None;
+    let mut groups: std::collections::BTreeMap<String, UsageWindow> = Default::default();
+    for w in live {
+        let slot = match &w.group {
+            Some(g) if !w.counts_for_every_model() => groups.get_mut(&g.name),
+            _ => every.as_mut(),
+        };
+        match slot {
+            Some(s) if binds(&w, s).is_le() => {}
+            Some(s) => *s = w,
+            None => match &w.group {
+                Some(g) if !w.counts_for_every_model() => {
+                    groups.insert(g.name.clone(), w);
+                }
+                _ => every = Some(w),
+            },
+        }
+    }
+    // The group with the most room; on a tie, the one that resets first.
+    let best_group = groups.into_values().min_by(|a, b| {
+        fuller(a, b).then_with(|| {
+            a.resets_at_ms
+                .unwrap_or(i64::MAX)
+                .cmp(&b.resets_at_ms.unwrap_or(i64::MAX))
+        })
+    });
+    match (every, best_group) {
+        (Some(e), Some(g)) => Some(if binds(&g, &e).is_gt() { g } else { e }),
+        (e, g) => e.or(g),
     }
 }
 
@@ -828,6 +874,7 @@ mod tests {
             resets_at_ms: resets,
             window_duration_mins: None,
             model_scope: None,
+            group: None,
             provenance: Provenance::UpstreamProbe,
         }
     }

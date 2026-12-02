@@ -139,11 +139,18 @@ export type DaemonOp =
   | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }
   | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }
   | { op: "provider_account_credential_set"; instance_id: string; expected_generation?: number; credential: ProviderCredentialWire }
+  | { op: "provider_account_env_set"; instance_id: string; expected_generation?: number; name: string; value: string; secret: boolean }
+  | { op: "provider_account_env_remove"; instance_id: string; expected_generation?: number; name: string }
+  | { op: "provider_signins_detect" }
   | { op: "provider_account_signout"; instance_id: string; expected_generation?: number }
   | { op: "provider_setup_check"; instance_id: string }
   | { op: "provider_login_start"; instance_id: string }
   | { op: "provider_login_status"; login_id?: string; instance_id?: string }
   | { op: "provider_login_cancel"; login_id: string }
+  | { op: "provider_login_submit_code"; login_id: string; code: string }
+  | { op: "provider_agy_version"; instance_id: string }
+  | { op: "provider_agy_hint"; instance_id: string }
+  | { op: "provider_agy_update"; instance_id: string }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }
   | { op: "provider_turn_steer"; turn_id: string; input: string }
@@ -160,6 +167,8 @@ export type DaemonOp =
   | { op: "project_add"; drop_token?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
+  | { op: "repo_hygiene_status"; project_id: string }
+  | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
   | { op: "thread_fork"; parent_thread_id: string; role: string; task: string }
   | { op: "thread_cancel"; thread_id: string; reason?: string }
   | { op: "thread_merge_back"; thread_id: string }

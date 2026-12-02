@@ -35,6 +35,8 @@ async fn start_with(
         clock: Arc::new(tamma_providers::clock::SystemClock),
         ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
         default_mcp_servers: mcp,
+        env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems),
     };
     tammad::start(config).await.unwrap()
 }
@@ -391,6 +393,7 @@ async fn setup_check_login_and_models_refresh() {
             verification_uri: Some("https://example.com/device".into()),
             user_code: Some("ABCD-EFGH".into()),
             message: None,
+            awaiting_code: None,
         },
         Ok(LoginOutcome {
             verified: true,

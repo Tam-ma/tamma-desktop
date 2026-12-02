@@ -7,6 +7,8 @@
 //! fence, so a stale callback can never mutate a workflow that has moved on. Every state change
 //! emits `PROVIDER.*` events through the [`EventSink`] in commit order.
 
+#[cfg(test)]
+mod env_tests;
 mod model_size;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +68,11 @@ pub struct HubConfig {
     /// per-session config (e.g. the `tamma mcp` control-plane bridge resolved by `tammad`).
     /// A per-turn server with the same name wins.
     pub default_mcp_servers: Vec<McpServerSpec>,
+    /// Where accounts' secret variables are kept (the OS keychain in `tammad`).
+    pub env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
+    /// Checks that a saved sign-in exists in the system keychain, without reading it (the
+    /// real keychain in `tammad`; never in tests).
+    pub sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
 }
 
 impl HubConfig {
@@ -76,6 +83,8 @@ impl HubConfig {
             clock: Arc::new(SystemClock),
             ambient: AmbientEnv::Process,
             default_mcp_servers: Vec::new(),
+            env_secrets: Arc::new(crate::env_secrets::NoKeychain),
+            sign_in_keychain: Arc::new(crate::sign_ins::NoKeychainItems),
         }
     }
 
@@ -232,6 +241,10 @@ struct HubState {
     /// Ids of removed accounts whose profile folder still has to be deleted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_purges: std::collections::BTreeSet<String>,
+    /// Keychain entries (addresses only) of removed or replaced secret variables that could
+    /// not be deleted yet; retried on start and on every account change.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
 }
 
 #[derive(Debug)]
@@ -279,6 +292,41 @@ impl std::fmt::Debug for CredentialSpec {
             CredentialSpec::Env { var } => write!(f, "Env({var})"),
         }
     }
+}
+
+/// `provider.account.env.set`: one of an account's agent variables, plain or secret.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvSetSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub name: String,
+    pub value: String,
+    /// Kept in the system keychain and never shown again.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for EnvSetSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSetSpec")
+            .field("instance_id", &self.instance_id)
+            .field("name", &self.name)
+            .field("secret", &self.secret)
+            .field("value", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// `provider.account.env.remove`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvRemoveSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub name: String,
 }
 
 /// Prepared PTY launch spec for running an instance's official CLI login in a terminal.
@@ -506,25 +554,36 @@ fn turn_request(spec: &TurnSpec) -> RoutingRequest {
 /// Why a pinned account could not be admitted: the first exclusion the selection reported
 /// (`quota_exhausted`, `auth_required`, `budget_denied`, …), or `cannot_run`.
 fn pin_exclusion(err: &HubError) -> String {
-    err.data
+    let first = err
+        .data
         .as_ref()
         .and_then(|d| d["exclusions"].as_array())
-        .and_then(|xs| xs.first())
-        .and_then(|x| x["reason"].as_str())
+        .and_then(|xs| xs.first());
+    // An account that cannot run says why with its own code.
+    first
+        .and_then(|x| x["code"].as_str())
+        .or_else(|| first.and_then(|x| x["reason"].as_str()))
         .unwrap_or("cannot_run")
         .to_owned()
 }
 
-fn pin_error_reason(kind: ErrorKind) -> &'static str {
-    match kind {
+fn pin_error_reason(err: &ProviderError) -> String {
+    if err.kind == ErrorKind::CannotRun {
+        return err
+            .code
+            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+            .to_owned();
+    }
+    match err.kind {
         ErrorKind::QuotaExhausted => "quota_exhausted",
         ErrorKind::AuthExpired => "auth_required",
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
         ErrorKind::Unsupported => "unsupported",
-        ErrorKind::Cancelled | ErrorKind::Unknown => "error",
+        ErrorKind::Cancelled | ErrorKind::CannotRun | ErrorKind::Unknown => "error",
     }
+    .to_owned()
 }
 
 /// Why a pinned account could not run, in the words the chat shows.
@@ -533,6 +592,9 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "quota_exhausted" => "is out of quota",
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
+        crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
+            "couldn't confirm it was using its own sign-in"
+        }
         _ => "cannot run right now",
     }
 }
@@ -1220,7 +1282,9 @@ impl HubState {
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
-        if u.is_some_and(|u| u.hard_block.is_some()) {
+        if u.is_some_and(|u| u.cannot_run.is_some()) {
+            "cannot_run"
+        } else if u.is_some_and(|u| u.hard_block.is_some()) {
             "exhausted"
         } else if u.is_some_and(|u| u.circuit_open_until(now).is_some()) {
             "cooldown"
@@ -2050,6 +2114,12 @@ pub struct ProviderHub {
     identity_salt: [u8; 32],
     /// API list prices for per-turn equivalent cost (shipped table + this install's overrides).
     pricing: crate::pricing::Pricing,
+    /// Accounts' secret variables (the OS keychain in `tammad`).
+    env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
+    /// Secret values already read this run, by keychain entry name (each name includes the
+    /// generation, so a replaced value is never served from here). Never persisted.
+    env_secret_cache: Mutex<BTreeMap<String, String>>,
+    sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -2167,6 +2237,9 @@ impl ProviderHub {
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,
+            env_secrets: config.env_secrets,
+            env_secret_cache: Mutex::new(BTreeMap::new()),
+            sign_in_keychain: config.sign_in_keychain,
         };
         {
             let mut inner = hub.lock();
@@ -2188,6 +2261,7 @@ impl ProviderHub {
             }
             // ...and by earlier removals.
             hub.retry_purges(&mut inner);
+            hub.retry_secret_deletes(&mut inner);
             let mut setup = migrated;
             setup.extend(Self::set_up_roles(&mut inner.state.chains));
             hub.save(&inner)?;
@@ -2303,6 +2377,7 @@ impl ProviderHub {
             "discovery_error": inst.discovery_error,
             "config": inst.config,
             "env_keys": inst.env.keys().collect::<Vec<_>>(),
+            "environment": Self::environment_view(inst),
             "credential": credential,
             "account_home": inst.account_home,
             "profile_env": inst.driver.profile_env_var(),
@@ -2322,16 +2397,116 @@ impl ProviderHub {
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
             // "Normal sign-in" is the tool's default folder however Tamma was launched.
-            AmbientEnv::Process => tamma_core::tool_folders::without_tool_folder_vars(
-                std::env::vars_os()
-                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+            // Started by launchd or Finder, `USER` or `HOME` can be missing.
+            AmbientEnv::Process => crate::launch_env::with_user_and_home(
+                tamma_core::tool_folders::without_tool_folder_vars(
+                    std::env::vars_os()
+                        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+                ),
             ),
             AmbientEnv::Fixed(v) => tamma_core::tool_folders::without_tool_folder_vars(v.clone()),
         }
     }
 
+    /// `provider.signins.detect`: sign-ins already on this computer that a new account can use
+    /// instead of signing in again, each with the account already using it, if any. Read-only:
+    /// nothing is saved, logged or put in an event, and no secret is read (see
+    /// [`crate::sign_ins`]). `inherited` holds the tool folder variables Tamma Desktop was
+    /// started with.
+    pub fn detect_sign_ins(&self, inherited: &[(String, String)]) -> Result<Value, HubError> {
+        let ambient = self.ambient_vars();
+        let env = |key: &str| {
+            ambient
+                .iter()
+                .rev()
+                .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        let Some(home) = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+            return Ok(json!({ "sign_ins": [] }));
+        };
+        let xdg = env("XDG_CONFIG_HOME").filter(|p| p.is_absolute());
+        let inherited: Vec<(String, String)> = inherited
+            .iter()
+            .filter(|(k, _)| tamma_core::tool_folders::is_tool_folder_var(k))
+            .take(16)
+            .cloned()
+            .collect();
+        let found = crate::sign_ins::detect(&crate::sign_ins::Probe {
+            home: &home,
+            xdg_config_home: xdg.as_deref(),
+            inherited: &inherited,
+            keychain: self.sign_in_keychain.as_ref(),
+        });
+        let inner = self.lock();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
+        let same = |a: &std::path::Path, b: &std::path::Path| match (
+            crate::account_folder::resolved(a),
+            crate::account_folder::resolved(b),
+        ) {
+            (Ok(a), Ok(b)) => {
+                crate::account_folder::identity(&a) == crate::account_folder::identity(&b)
+            }
+            _ => false,
+        };
+        let rows: Vec<Value> = found
+            .iter()
+            .map(|f| {
+                // The same rule as `AccountFolders::validate`: one account per tool on the
+                // normal sign-in (a catalog adapter counts as its tool), and one account per
+                // folder whatever its tool.
+                let tool = f
+                    .driver
+                    .and_then(|d| crate::ids::DriverKind::parse(d).ok())
+                    .map(|d| d.system_tool())
+                    .or_else(|| crate::sign_ins::system_tool_of(f.variable).map(str::to_owned));
+                let used_by = inner.state.registry.list(false).into_iter().find(|other| {
+                    let same_normal = f.home == crate::registry::AccountHome::System
+                        && other.account_home == crate::registry::AccountHome::System
+                        && tool.as_deref() == Some(other.driver.system_tool().as_str());
+                    same_normal
+                        || folders
+                            .folder(&other.account_home, &other.driver, &other.instance_id)
+                            .filter(|p| p.is_absolute())
+                            .is_some_and(|folder| same(&folder, &f.folder))
+                });
+                json!({
+                    "variable": f.variable,
+                    "driver": f.driver,
+                    "account_home": f.home,
+                    "folder": crate::sign_ins::shown_folder(&f.folder, &home),
+                    "email": f.email,
+                    "saved_key": f.saved_key,
+                    "used_by": used_by.map(|o| json!({
+                        "instance_id": o.instance_id,
+                        "display_name": o.display_name,
+                    })),
+                })
+            })
+            .collect();
+        Ok(json!({ "sign_ins": rows }))
+    }
+
     /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
     fn context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, true)
+    }
+
+    /// The same context without any secret: the keychain is never read, and no API key or
+    /// secret variable is in the environment. For anything that may run a program the request
+    /// names (detection) or that only signs in (the sign-in terminal).
+    fn context_without_secrets(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, false)
+    }
+
+    fn build_context(
+        &self,
+        inst: &ProviderInstance,
+        with_secrets: bool,
+    ) -> Result<DriverContext, HubError> {
         if let crate::registry::AccountHome::Custom(path) = &inst.account_home {
             crate::account_folder::check_custom_path(path)?;
             if !path.is_dir() {
@@ -2348,7 +2523,7 @@ impl ProviderHub {
         };
         folders.check_host_folder(&inst.account_home, &inst.driver)?;
         folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
-        let secret = match &inst.credential {
+        let secret = match inst.credential.as_ref().filter(|_| with_secrets) {
             Some(CredentialBinding::Vault { reference }) => {
                 Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
             }
@@ -2366,6 +2541,11 @@ impl ProviderHub {
             ),
             None => None,
         };
+        let account_secrets = if with_secrets {
+            self.account_secrets(inst)?
+        } else {
+            Vec::new()
+        };
         // Resolve the installation against the host even for a separate login.
         // Pass the resolved program through the same override used by driver runs.
         let mut runtime = inst.clone();
@@ -2381,7 +2561,13 @@ impl ProviderHub {
             let program = agent.program(configured)?;
             // Reconstruct at launch, including accounts persisted by older builds.
             runtime.config = json!({"binary":program,"args":agent.args});
-            runtime.env.clone_from(&agent.env);
+            // The reviewed recipe's variables, then the account's own plain ones from Settings.
+            let mut env = agent.env.clone();
+            for (k, v) in &inst.env {
+                env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+                env.insert(k.clone(), v.clone());
+            }
+            runtime.env = env;
             Some(program)
         } else {
             configured
@@ -2400,8 +2586,15 @@ impl ProviderHub {
                 runtime.config["binary"] = json!(path);
             }
         }
+        let env = LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
+            .with_account_secrets(&account_secrets);
+        let env = if with_secrets {
+            env
+        } else {
+            env.without_secrets(inst.secret_env.keys())
+        };
         Ok(DriverContext {
-            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref()),
+            env,
             instance: runtime,
             profile_root: profile.root,
             cwd: None,
@@ -2463,6 +2656,7 @@ impl ProviderHub {
         }
         let mut inner = self.lock();
         let (mut instance_spec, credential) = spec.split();
+        self.retry_secret_deletes(&mut inner);
         // A removed account's folder must be gone before its id is used again.
         let parsed_id = ProviderInstanceId::parse(&instance_spec.instance_id)?;
         if inner.state.registry.live(parsed_id.as_str()).is_err() {
@@ -2724,6 +2918,11 @@ impl ProviderHub {
         inner.probing.remove(&fold);
         inner.catalog_locks.remove(&fold);
         inner.state.history.record_removed(&inst, now);
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(inst.secret_keys());
+        self.retry_secret_deletes(&mut inner);
         let purged = self.layout.purge(&inst.instance_id).is_ok();
         if !purged {
             inner
@@ -2888,6 +3087,300 @@ impl ProviderHub {
         Ok(self.instance_view(&updated))
     }
 
+    /// The account's variables for Settings: plain ones with their values, secret ones only as
+    /// "set". Never a secret value.
+    fn environment_view(inst: &ProviderInstance) -> Value {
+        let mut rows: Vec<Value> = inst
+            .env
+            .iter()
+            .map(|(name, value)| json!({"name": name, "secret": false, "value": value}))
+            .chain(
+                inst.secret_env
+                    .keys()
+                    .map(|name| json!({"name": name, "secret": true, "set": true})),
+            )
+            .collect();
+        rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Value::Array(rows)
+    }
+
+    /// Reads the account's secret variables for one launch. A value missing from the keychain
+    /// stops the launch with a plain message (the account never silently runs without it).
+    fn account_secrets(&self, inst: &ProviderInstance) -> Result<Vec<(String, String)>, HubError> {
+        let mut out = Vec::with_capacity(inst.secret_env.len());
+        for (name, reference) in &inst.secret_env {
+            let key = inst.secret_key(name, reference.generation);
+            let entry = key.entry_name();
+            let cached = self
+                .env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&entry)
+                .cloned();
+            let value = match cached {
+                Some(v) => v,
+                None => {
+                    let v = self.env_secrets.get(&key)?.ok_or_else(|| {
+                        HubError::not_found(format!(
+                            "The saved value of {name} for {} is missing from the system keychain. Set it again in Settings.",
+                            inst.display_name
+                        ))
+                    })?;
+                    self.env_secret_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(entry, v.clone());
+                    v
+                }
+            };
+            out.push((name.clone(), value));
+        }
+        Ok(out)
+    }
+
+    /// Deletes keychain entries owed by removed accounts and replaced values. Failures stay
+    /// queued for the next try.
+    fn retry_secret_deletes(&self, inner: &mut Inner) {
+        let pending: Vec<_> = inner.state.pending_secret_deletes.iter().cloned().collect();
+        for key in pending {
+            self.env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key.entry_name());
+            if self.env_secrets.delete(&key).is_ok() {
+                inner.state.pending_secret_deletes.remove(&key);
+            }
+        }
+    }
+
+    /// `provider.account.env.set`: sets one of an account's agent variables. A secret value is
+    /// saved in the system keychain first (under a new credential generation); only then does
+    /// the account point at it, and the value it replaces is deleted. Plain values are kept in
+    /// the account settings. Answers with the account view, which never includes a secret.
+    pub fn set_env(&self, spec: EnvSetSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?.clone();
+        let name = spec.name.trim().to_owned();
+        crate::env_secrets::check_name(&name, spec.secret)?;
+        let value = if spec.secret {
+            spec.value.trim().to_owned()
+        } else {
+            spec.value.clone()
+        };
+        crate::env_secrets::check_value(&name, &value, spec.secret)?;
+        let same = |k: &String| k.eq_ignore_ascii_case(&name);
+        let count = old
+            .env
+            .keys()
+            .chain(old.secret_env.keys())
+            .filter(|k| !same(k))
+            .count();
+        if count >= crate::env_secrets::MAX_ACCOUNT_VARS {
+            return Err(HubError::invalid(format!(
+                "An account can have at most {} variables.",
+                crate::env_secrets::MAX_ACCOUNT_VARS
+            )));
+        }
+        self.retry_secret_deletes(&mut inner);
+        let replaced: Vec<_> = old
+            .secret_env
+            .iter()
+            .filter(|(k, _)| same(k))
+            .map(|(k, r)| old.secret_key(k, r.generation))
+            .collect();
+        let credentials_change = spec.secret || !replaced.is_empty();
+        let next_gen = old.credential_generation + 1;
+        let staged = if spec.secret {
+            let key = old.secret_key(&name, next_gen);
+            self.env_secrets.set(&key, &value)?;
+            Some(key)
+        } else {
+            None
+        };
+        let updated = {
+            let i = inner.state.registry.live_mut(&spec.instance_id)?;
+            i.env.retain(|k, _| !same(k));
+            i.secret_env.retain(|k, _| !same(k));
+            match &staged {
+                Some(_) => {
+                    i.secret_env.insert(
+                        name.clone(),
+                        crate::env_secrets::SecretEnvRef {
+                            backend: self.env_secrets.backend().into(),
+                            generation: next_gen,
+                        },
+                    );
+                }
+                None => {
+                    i.env.insert(name.clone(), value.clone());
+                }
+            }
+            if credentials_change {
+                i.credential_generation = next_gen;
+                if i.state == InstanceState::AuthRequired {
+                    i.state = InstanceState::Active;
+                }
+            }
+            i.config_generation += 1;
+            i.clone()
+        };
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
+        if let Err(e) = self.save(&inner) {
+            // Nothing points at the new value: take it back out and keep the old settings.
+            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
+                *i = old;
+            }
+            for key in &replaced {
+                inner.state.pending_secret_deletes.remove(key);
+            }
+            if let Some(key) = &staged {
+                if self.env_secrets.delete(key).is_err() {
+                    inner.state.pending_secret_deletes.insert(key.clone());
+                }
+            }
+            return Err(e);
+        }
+        if let Some(key) = &staged {
+            self.env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.entry_name(), value);
+        }
+        self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// `provider.account.env.remove`: removes one of an account's agent variables (a secret
+    /// one's keychain entry too).
+    pub fn remove_env(&self, spec: EnvRemoveSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?.clone();
+        let name = spec.name.trim();
+        let same = |k: &String| k.eq_ignore_ascii_case(name);
+        let replaced: Vec<_> = old
+            .secret_env
+            .iter()
+            .filter(|(k, _)| same(k))
+            .map(|(k, r)| old.secret_key(k, r.generation))
+            .collect();
+        if replaced.is_empty() && !old.env.keys().any(same) {
+            return Err(HubError::not_found(format!(
+                "{} has no variable with that name.",
+                old.display_name
+            )));
+        }
+        let credentials_change = !replaced.is_empty();
+        let updated = {
+            let i = inner.state.registry.live_mut(&spec.instance_id)?;
+            i.env.retain(|k, _| !same(k));
+            i.secret_env.retain(|k, _| !same(k));
+            if credentials_change {
+                i.credential_generation += 1;
+            }
+            i.config_generation += 1;
+            i.clone()
+        };
+        // Saved (with the entries to delete queued) before anything is deleted: if saving
+        // fails, the account keeps its value and the keychain entry is untouched.
+        self.save_or_roll_back(&mut inner, old, &replaced)?;
+        self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// Saves an account's changed variables with the replaced keychain entries queued for
+    /// deletion. If saving fails, the account goes back to `old` and nothing stays queued.
+    fn save_or_roll_back(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        old: ProviderInstance,
+        replaced: &[crate::env_secrets::EnvSecretKey],
+    ) -> Result<(), HubError> {
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
+        if let Err(e) = self.save(inner) {
+            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
+                *i = old;
+            }
+            for key in replaced {
+                inner.state.pending_secret_deletes.remove(key);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After an account's variables changed: queue and delete replaced keychain entries, stop
+    /// work still running with the old credentials, save and tell listeners (names only).
+    fn finish_env_change(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        updated: &ProviderInstance,
+        replaced: Vec<crate::env_secrets::EnvSecretKey>,
+        credentials_change: bool,
+        now: i64,
+    ) -> Result<Value, HubError> {
+        inner.state.pending_secret_deletes.extend(replaced);
+        self.retry_secret_deletes(inner);
+        let mut fenced = Vec::new();
+        if credentials_change {
+            fenced = Self::fence_instance(inner, updated.instance_id.as_str());
+            inner
+                .state
+                .usage_mut(updated)
+                .reauth(updated.credential_generation);
+        } else {
+            inner.state.usage_mut(updated).probe_supported = None;
+        }
+        self.save(inner)?;
+        let status = inner.state.account_status(updated, now);
+        let mut events = vec![ProviderEvent::new(
+            ev::ACCOUNT_UPDATED,
+            json!({
+                "provider_instance_id": updated.instance_id,
+                "status": status,
+                "accountId": updated.instance_id,
+                "displayName": updated.display_name,
+                "accentColor": updated.accent_color,
+                "enabled": updated.enabled,
+                "configGeneration": updated.config_generation,
+            }),
+        )
+        .tag(ev::TAG_INSTANCE, updated.instance_id.as_str())];
+        if credentials_change {
+            events.push(
+                ProviderEvent::new(
+                    ev::CREDENTIAL_REPLACED,
+                    json!({"provider_instance_id": updated.instance_id, "status": status, "accountId": updated.instance_id, "credentialGeneration": updated.credential_generation, "fencedWorkflows": fenced}),
+                )
+                .tag(ev::TAG_INSTANCE, updated.instance_id.as_str()),
+            );
+        }
+        events.push(
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, updated, now, json!({})),
+        );
+        self.emit(events);
+        let mut view = self.instance_view(updated);
+        if let Some(o) = view.as_object_mut() {
+            o.insert("status".into(), json!(status));
+        }
+        Ok(view)
+    }
+
     /// Signs one account out: close admission, fence its attempts, clear credentials and the
     /// private profile. Other accounts are untouched. Faulted cleanup is retryable.
     pub fn sign_out(&self, id: &str) -> Result<Value, HubError> {
@@ -2992,7 +3485,11 @@ impl ProviderHub {
             "stale": u.stale,
             "stale_reason": u.stale_reason,
             "renewal": u.renewal,
-            "unavailable": u.unavailable,
+            // An account that cannot run says so (and why) instead of any older reason.
+            "unavailable": u.cannot_run.as_ref().map_or_else(
+                || json!(u.unavailable),
+                |code| json!({"reason": "cannot_run", "code": code}),
+            ),
             "probe_supported": u.probe_supported,
             "windows": windows,
             "hard_block": u.hard_block,
@@ -3074,7 +3571,9 @@ impl ProviderHub {
                     "accountId": inst.instance_id,
                     "account": label,
                     "provider": inst.driver.display_provider(),
-                    "canRun": inst.enabled && inst.state == InstanceState::Active,
+                    "canRun": inst.enabled
+                        && inst.state == InstanceState::Active
+                        && u.cannot_run.is_none(),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
@@ -3124,7 +3623,7 @@ impl ProviderHub {
         };
         let account = inst.instance_id.to_string();
         if quiet {
-            let v = self.probe(&account)?;
+            let v = self.probe_with(&account, true)?;
             // The read turned out to be unsupported: fall through to the next way to check.
             if v["usage"]["probe_supported"] != false {
                 // A read that could not be made (network, sign-in, another check in flight)
@@ -3132,7 +3631,7 @@ impl ProviderHub {
                 let unreadable = v["applied"].is_null()
                     || matches!(
                         v["usage"]["unavailable"]["reason"].as_str(),
-                        Some("probe_failed" | "auth_required")
+                        Some("probe_failed" | "auth_required" | "cannot_run")
                     );
                 let out = v["usage"]["limits"]["state"] == "out";
                 return Ok(json!({
@@ -3349,6 +3848,11 @@ impl ProviderHub {
     /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
     /// recovery switches idle fallback workflows back at this safe boundary.
     pub fn probe(&self, id: &str) -> Result<Value, HubError> {
+        self.probe_with(id, false)
+    }
+
+    /// [`Self::probe`]; `fresh` (Try again) skips any reading the tool cached.
+    fn probe_with(&self, id: &str, fresh: bool) -> Result<Value, HubError> {
         let (inst, ctx) = {
             let mut inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
@@ -3366,17 +3870,19 @@ impl ProviderHub {
         // quota error seen meanwhile. Date it no later than the probe's start, so a reading
         // older than that error can never clear the block it caused.
         let probe_started_at = self.now();
-        let result = self
-            .factory
-            .driver(&inst)
-            .probe_usage(&ctx)
-            .map(|mut snap| {
-                snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
-                if snap.renewal.is_none() {
-                    snap.renewal = self.plan_renewal(&inst, self.now());
-                }
-                snap
-            });
+        let driver = self.factory.driver(&inst);
+        let result = if fresh {
+            driver.probe_usage_fresh(&ctx)
+        } else {
+            driver.probe_usage(&ctx)
+        }
+        .map(|mut snap| {
+            snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
+            if snap.renewal.is_none() {
+                snap.renewal = self.plan_renewal(&inst, self.now());
+            }
+            snap
+        });
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;
@@ -3398,6 +3904,13 @@ impl ProviderHub {
         let mut apply = None;
         let mut recovered = false;
         let mut reset = None;
+        // The probe got as far as the tool (whatever it answered): the account can run again,
+        // e.g. after agy was downgraded. A refusal records its reason below.
+        // An unsupported check never ran the tool, so it says nothing either way.
+        if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+        {
+            inner.state.usage_mut(&current).cannot_run = None;
+        }
         match result {
             Ok(snap) => {
                 let full = snap.full;
@@ -3429,6 +3942,15 @@ impl ProviderHub {
                     let usage = inner.state.usage_mut(&current);
                     usage.last_checked_ms = Some(now);
                     usage.probe_unsupported();
+                }
+                ErrorKind::CannotRun => {
+                    let usage = inner.state.usage_mut(&current);
+                    usage.last_checked_ms = Some(now);
+                    usage.cannot_run = Some(
+                        e.code
+                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                            .to_owned(),
+                    );
                 }
                 ErrorKind::AuthExpired => {
                     inner.state.usage_mut(&current).last_checked_ms = Some(now);
@@ -4736,7 +5258,7 @@ impl ProviderHub {
                         pin_fallback = Some(json!({
                             "instance_id": instance_id,
                             "model": model,
-                            "reason": pin_error_reason(err.kind),
+                            "reason": pin_error_reason(&err),
                         }));
                     }
                 }
@@ -5281,6 +5803,15 @@ impl ProviderHub {
                     }
                     true
                 }
+                // Set aside (not signed out): the next account takes the work.
+                ErrorKind::CannotRun => {
+                    inner.state.usage_mut(&inst).cannot_run = Some(
+                        err.code
+                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                            .to_owned(),
+                    );
+                    true
+                }
                 ErrorKind::BudgetExceeded => {
                     budget_excluded.insert(inst.instance_id.fold_key());
                     true
@@ -5415,6 +5946,17 @@ impl ProviderHub {
         Ok((inst, ctx))
     }
 
+    /// [`Self::live_context`] without any secret (see [`Self::context_without_secrets`]).
+    fn live_context_without_secrets(
+        &self,
+        id: &str,
+    ) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.context_without_secrets(&inst)?;
+        Ok((inst, ctx))
+    }
+
     fn acp_verified(&self, ctx: &DriverContext) -> bool {
         ctx.instance.state == InstanceState::Active
             && AcpLoginIdentity::from_context(ctx).is_some_and(|key| {
@@ -5470,7 +6012,18 @@ impl ProviderHub {
         let (inst, ctx) = self.live_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
-        let auth = if self.acp_verified(&ctx) {
+        let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
+            // The file being there is not enough after a stop or a refused sign-in.
+            if self.own_sign_in_blocked(&inst) {
+                status = crate::setup::AuthStatus::new(
+                    crate::setup::AuthState::Required,
+                    "Sign in to this account again.",
+                );
+                status.code =
+                    Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
+            }
+            status
+        } else if self.acp_verified(&ctx) {
             crate::setup::AuthStatus::new(
                 crate::setup::AuthState::Authenticated,
                 "Verified through the agent.",
@@ -5480,7 +6033,29 @@ impl ProviderHub {
             self.record_identity(&inst, &auth);
             auth
         };
-        let report = crate::setup::setup_report(&ctx, &health, auth);
+        let mut report = crate::setup::setup_report(&ctx, &health, auth);
+        // What a separate Antigravity account leaves out of the person's own instructions and
+        // skills, and why: said here, never left silent.
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && inst.account_home == crate::registry::AccountHome::Isolated
+        {
+            if let Some(home) = crate::drivers::acp::user_home(&ctx) {
+                let refused = crate::drivers::antigravity_skills::refused_entries(&home);
+                if !refused.is_empty() {
+                    report.steps.push(crate::setup::SetupStep {
+                        id: "shared_files".into(),
+                        title: "Some of your instructions or skills aren't shared".into(),
+                        detail: refused
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(". "),
+                        command: None,
+                        done: false,
+                    });
+                }
+            }
+        }
         let mut v = serde_json::to_value(&report)?;
         if let Some(o) = v.as_object_mut() {
             o.insert("instance_state".into(), json!(inst.state));
@@ -5512,6 +6087,11 @@ impl ProviderHub {
             let generation = inst.credential_generation;
             let nonce = inst.instance_nonce.clone();
             let identity = AcpLoginIdentity::from_context(&ctx);
+            // A separate Antigravity account on agy 1.5.22+ signs in with a pasted code.
+            let code_inbox = (inst.driver == crate::ids::DriverKind::Antigravity
+                && crate::drivers::antigravity_layout::account_needs_file_sign_in(&ctx))
+            .then(|| self.logins.inbox(&view.login_id))
+            .flatten();
             let spawned = std::thread::Builder::new()
                 .name("tamma-provider-login".into())
                 .spawn(move || {
@@ -5522,7 +6102,18 @@ impl ProviderHub {
                             hub.logins.progress(&progress_id, &p);
                         }
                     };
-                    let result = driver.login(&ctx, &control, &progress);
+                    let result = match &code_inbox {
+                        Some(inbox) => crate::drivers::antigravity_login::run(
+                            &ctx,
+                            &control,
+                            inbox,
+                            crate::drivers::antigravity_login::BrowserHelper::this_program()
+                                .as_ref(),
+                            crate::drivers::antigravity_login::SIGN_IN_TIMEOUT,
+                            &progress,
+                        ),
+                        None => driver.login(&ctx, &control, &progress),
+                    };
                     if let Some(hub) = weak.upgrade() {
                         let instance_id = ctx.instance.instance_id.to_string();
                         // Only a sign-in that was applied to this very account: a stale one
@@ -5609,6 +6200,8 @@ impl ProviderHub {
         {
             let u = inner.state.usage_mut(&inst);
             u.probe_supported = None;
+            // Signed in again: an account set aside for its sign-in is tried again.
+            u.cannot_run = None;
             if u.unavailable == Some(Unavailability::AuthRequired) {
                 u.unavailable = None;
             }
@@ -5668,6 +6261,91 @@ impl ProviderHub {
     /// `provider.account.login.cancel`.
     pub fn login_cancel(&self, login_id: &str) -> Result<Value, HubError> {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
+    }
+
+    /// The `agy` an Antigravity account runs, and the environment to ask it with (no secrets).
+    fn agy_program(&self, id: &str) -> Result<(String, Vec<(String, String)>), HubError> {
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
+        if inst.driver != crate::ids::DriverKind::Antigravity {
+            return Err(HubError::invalid("this account doesn't use agy"));
+        }
+        let program = crate::drivers::antigravity_layout::program(&ctx);
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let resolved = crate::detect::resolve_executable_in_env(&program, &env, cfg!(windows))
+            .filter(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")))
+            .ok_or_else(|| HubError::not_found("agy was not found for this account"))?;
+        Ok((resolved.to_string_lossy().into_owned(), env))
+    }
+
+    fn agy_installed_version(program: &str, env: &[(String, String)]) -> Option<String> {
+        let mut env = env.to_vec();
+        crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
+        let out = crate::detect::run_probe_command(
+            program,
+            &["--version".to_owned()],
+            &env,
+            None,
+            crate::detect::VERSION_PROBE_TIMEOUT,
+        )
+        .ok()?;
+        crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+    }
+
+    /// `provider.account.agy.version`: the installed `agy` version, at once, and the newest one
+    /// listed only when a recent reading is kept (never fetched here: `provider.account.agy.hint`
+    /// does that). Nothing is updated.
+    pub fn agy_version(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env);
+        let listed = crate::drivers::agy_updates::cached_hint();
+        Ok(Self::agy_hint_json(installed, listed))
+    }
+
+    /// `provider.account.agy.hint`: like `provider.account.agy.version`, reading the newest
+    /// listed version when no recent reading is kept: from the updater service `agy` reads,
+    /// else the public changelog ([`crate::drivers::agy_updates::latest_hint`]).
+    pub fn agy_hint(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env);
+        let listed = crate::drivers::agy_updates::latest_hint();
+        Ok(Self::agy_hint_json(installed, Some(listed)))
+    }
+
+    /// `listed`: `None` when the newest listed version hasn't been read yet. `listed_source`
+    /// says where it was read: `updater` (the service `agy` reads) or `changelog`.
+    fn agy_hint_json(
+        installed: Option<String>,
+        listed: Option<Option<crate::drivers::agy_updates::Listed>>,
+    ) -> Value {
+        let found = listed.clone().flatten();
+        let newer = matches!((&installed, &found), (Some(i), Some(l))
+            if crate::drivers::agy_updates::is_newer(i, &l.version));
+        json!({
+            "installed": installed,
+            "latest_listed": found.as_ref().map(|l| l.version.clone()),
+            "listed_source": found.as_ref().map(|l| l.source),
+            "hint_read": listed.is_some(),
+            "newer_listed": newer,
+        })
+    }
+
+    /// `provider.account.agy.update`: runs `agy update` once, because the person pressed
+    /// **Update agy**. Tamma never updates `agy` on its own.
+    pub fn agy_update(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        crate::drivers::agy_updates::run_update(
+            &program,
+            &env,
+            crate::drivers::agy_updates::UPDATE_TIMEOUT,
+        )
+        .map_err(|e| HubError::internal(e.message))?;
+        Ok(json!({"updated": true, "installed": Self::agy_installed_version(&program, &env)}))
+    }
+
+    /// `provider.account.login.submit_code`: the code from the Google page, for a pending
+    /// sign-in that waits for one. It goes only to `agy`: never to an event, a log or an error.
+    pub fn login_submit_code(&self, login_id: &str, code: &str) -> Result<Value, HubError> {
+        Ok(json!({"login": self.logins.submit_code(login_id, code)?}))
     }
 
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
@@ -5763,6 +6441,9 @@ impl ProviderHub {
                 let reason = match result {
                     Ok(_) => "the provider returned no models",
                     Err(ErrorKind::AuthExpired) => "not signed in",
+                    Err(ErrorKind::CannotRun) => {
+                        "this account can't run with the installed version"
+                    }
                     Err(ErrorKind::Unsupported) => "the tool does not provide a model list",
                     Err(ErrorKind::RateLimited) => "too many requests",
                     Err(_) => "the provider is unavailable",
@@ -5887,6 +6568,8 @@ impl ProviderHub {
         } else if previous_binary.as_ref() != inst.config.get("binary") {
             inner.state.usage_mut(&inst).probe_supported = None;
         }
+        // A changed account is tried again; one that still cannot run is set aside again.
+        inner.state.usage_mut(&inst).cannot_run = None;
         self.save(&inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -5912,6 +6595,48 @@ impl ProviderHub {
             o.insert("status".into(), json!(status));
         }
         Ok(view)
+    }
+
+    /// Records why an account cannot run (`None` when it can), for routing, the limits and the
+    /// account list, and tells the app when that changed. Kept in memory only.
+    /// Whether a separate Antigravity account must sign in again before it runs: its last
+    /// launch could not confirm its own sign-in, or its sign-in was refused. Only a completed
+    /// sign-in ([`Self::apply_login`]) or a changed account lifts this.
+    fn own_sign_in_blocked(&self, observed: &ProviderInstance) -> bool {
+        let inner = self.lock();
+        let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
+            return false;
+        };
+        current.state == InstanceState::AuthRequired
+            || inner
+                .state
+                .usage
+                .get(&current.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.as_deref())
+                == Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE)
+    }
+
+    fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>) {
+        let now = self.now();
+        let mut inner = self.lock();
+        let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
+            return;
+        };
+        if current.config_generation != observed.config_generation {
+            return;
+        }
+        let current = current.clone();
+        let usage = inner.state.usage_mut(&current);
+        let code = code.map(str::to_owned);
+        if usage.cannot_run == code {
+            return;
+        }
+        usage.cannot_run = code;
+        let event = inner
+            .state
+            .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));
+        drop(inner);
+        self.emit(vec![event]);
     }
 
     fn observe_cli_auth(
@@ -5988,7 +6713,8 @@ impl ProviderHub {
     pub fn detect(self: &Arc<Self>, spec: DetectSpec) -> Result<Value, HubError> {
         let now = self.now();
         if let Some(id) = spec.instance_id.as_deref() {
-            let (inst, ctx) = self.live_context(id)?;
+            // Detection may run a program the request names: it never gets a secret.
+            let (inst, ctx) = self.live_context_without_secrets(id)?;
             let override_bin = spec
                 .binary
                 .as_deref()
@@ -6009,11 +6735,13 @@ impl ProviderHub {
                     crate::acp_catalog::Agent::validate_target(&path)?;
                 }
             }
-            let mut result = crate::detect::detect_driver(
+            let mut result = crate::detect::detect_account(
                 &inst.driver,
                 override_bin,
                 &env_vars,
                 Some(&ctx.profile_root),
+                crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home),
+                crate::drivers::antigravity_layout::own_folder(&ctx).as_deref(),
                 now,
             );
             let same_binary = spec
@@ -6025,15 +6753,46 @@ impl ProviderHub {
                     Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
                         || Some(bin) == inst.config.get("binary").and_then(Value::as_str)
                 });
-            if result.installed && same_binary && self.acp_verified(&ctx) {
-                result.auth_state = crate::setup::AuthState::Authenticated;
-            }
-            if same_binary {
-                self.observe_cli_auth(&inst, result.auth_state)?;
+            let cannot_run = result.auth_state == crate::setup::AuthState::CannotRun;
+            // A separate Antigravity account on agy 1.5.22+: its sign-in file decides only
+            // whether it may be signed in. Detection never lifts a stop from its last launch
+            // or a refused sign-in: only a completed sign-in does.
+            let code_flow = result.login_flow.as_deref() == Some("code");
+            if code_flow && self.own_sign_in_blocked(&inst) {
+                result.auth_state = crate::setup::AuthState::Required;
+                result.auth_reason =
+                    Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
+                result.auth_detail = "Sign in to this account again.".to_owned();
+            } else {
+                if result.installed
+                    && same_binary
+                    && !cannot_run
+                    && !code_flow
+                    && self.acp_verified(&ctx)
+                {
+                    result.auth_state = crate::setup::AuthState::Authenticated;
+                }
+                if same_binary {
+                    self.note_cannot_run(
+                        &inst,
+                        result.auth_reason.as_deref().filter(|_| cannot_run),
+                    );
+                    self.observe_cli_auth(&inst, result.auth_state)?;
+                }
             }
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
                 o.insert("instance_id".into(), json!(inst.instance_id));
+                // Not signed in, but turns get a key from the account's Environment. Only the
+                // saved names are looked at: no value is read.
+                if result.auth_state == crate::setup::AuthState::Required
+                    && inst
+                        .secret_env
+                        .keys()
+                        .any(|k| crate::launch_env::looks_like_credential(k))
+                {
+                    o.insert("uses_api_key".into(), json!(true));
+                }
             }
             return Ok(val);
         }
@@ -6070,7 +6829,8 @@ impl ProviderHub {
         &self,
         id: &str,
     ) -> Result<Option<LoginTerminalLaunch>, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        // A sign-in terminal never gets a secret, and a locked keychain never blocks sign-in.
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
         let mut env_vars: Vec<(String, String)> = ctx
             .env
             .vars()
@@ -6094,6 +6854,20 @@ impl ProviderHub {
                     HubError::not_found(format!("`{name}` was not found on PATH"))
                 })?
         };
+        // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this
+        // computer's sign-in): it pastes the code from the Google page (`login_start`).
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && crate::drivers::antigravity_layout::needs_file_sign_in(
+                &ctx,
+                &resolved.to_string_lossy(),
+            )
+        {
+            return Ok(None);
+        }
+        if inst.driver == crate::ids::DriverKind::Antigravity {
+            // Updates happen only when the person asks, from Settings.
+            crate::drivers::antigravity_layout::agy_env_pairs(&mut env_vars);
+        }
         let path = resolved.to_string_lossy();
         let login_args: Vec<String> =
             if let Some(args) = crate::detect::driver_login_args(&inst.driver) {
@@ -6333,6 +7107,24 @@ mod account_reuse_tests {
         .unwrap();
     }
 
+    #[test]
+    fn an_account_that_cannot_run_says_why_in_the_chat_note() {
+        let code = crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE;
+        let err = HubError::invalid("x")
+            .with_data(json!({"exclusions": [{"reason": "cannot_run", "code": code}]}));
+        assert_eq!(pin_exclusion(&err), code);
+        let failed = crate::drivers::antigravity_layout::sign_in_unconfirmed();
+        assert_eq!(pin_error_reason(&failed), code);
+        assert_eq!(
+            pin_fallback_phrase(code),
+            "couldn't confirm it was using its own sign-in"
+        );
+        assert_eq!(
+            pin_error_reason(&ProviderError::new(ErrorKind::AuthExpired, "x")),
+            "auth_required"
+        );
+    }
+
     fn signed_in(email: &str) -> AuthStatus {
         let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
         status.identity = crate::setup::identity_key(Some(email), None);
@@ -6551,5 +7343,204 @@ mod account_reuse_tests {
             .usage
             .get("claude")
             .is_none_or(|u| u.last_manual_try_ms.is_none() && u.hard_block.is_none()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod own_sign_in_tests {
+    use super::*;
+    use crate::drivers::antigravity_layout::{
+        SIGN_IN_UNCONFIRMED_CODE, TAMMA_APP_DATA_DIR, TOKEN_FILE_NAME,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A separate Antigravity account on agy 1.5.22 whose own sign-in file is in place, but
+    /// whose last launch could not confirm it, or whose sign-in was refused. Opening Settings
+    /// never lifts either: the account keeps asking to sign in again and stays out of turns.
+    #[test]
+    fn detection_never_lifts_a_sign_in_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let agy = home.join("agy");
+        std::fs::write(
+            &agy,
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-work", "driver": "antigravity",
+                "account_home": {"custom": "~/.gemini-work"}, "config": {"binary": agy}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let folder = home.join(".gemini-work").join(TAMMA_APP_DATA_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(TOKEN_FILE_NAME), "not looked at").unwrap();
+        std::fs::set_permissions(
+            folder.join(TOKEN_FILE_NAME),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let detect = || {
+            hub.detect(serde_json::from_value(json!({"instance_id": "agy-work"})).unwrap())
+                .unwrap()
+        };
+        let cannot_run = || {
+            let inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner
+                .state
+                .usage
+                .get(&inst.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.clone())
+        };
+        let state = || hub.lock().state.registry.live("agy-work").unwrap().state;
+        assert_eq!(detect()["auth_state"], "authenticated");
+
+        // 1. Stopped before its prompt: the file is there, but it must sign in again.
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner.state.usage_mut(&inst).cannot_run = Some(SIGN_IN_UNCONFIRMED_CODE.to_owned());
+        }
+        for _ in 0..2 {
+            let status = detect();
+            assert_eq!(status["auth_state"], "required");
+            assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(status["login_flow"], "code");
+            let setup = hub.setup_check("agy-work").unwrap();
+            assert_eq!(setup["auth"]["state"], "required");
+            assert_eq!(setup["auth"]["code"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(cannot_run().as_deref(), Some(SIGN_IN_UNCONFIRMED_CODE));
+        }
+
+        // 2. Its sign-in was refused (the agent answered "sign in"): it stays that way.
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner.state.usage_mut(&inst).cannot_run = None;
+            inner.state.registry.live_mut("agy-work").unwrap().state = InstanceState::AuthRequired;
+        }
+        for _ in 0..2 {
+            let status = detect();
+            assert_eq!(status["auth_state"], "required");
+            assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(state(), InstanceState::AuthRequired);
+        }
+    }
+
+    /// Instructions or skills that lead to sign-ins are left out, and the setup check says so.
+    #[test]
+    fn the_setup_check_says_what_isnt_shared() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join(".gemini/config/skills")).unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-work", "driver": "antigravity", "account_home": "isolated",
+                "config": {"binary": home.join("agy"), "user_home": home}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let setup = hub.setup_check("agy-work").unwrap();
+        let steps = setup["steps"].as_array().unwrap();
+        let step = steps.iter().find(|s| s["id"] == "shared_files").unwrap();
+        assert_eq!(step["done"], false);
+        assert_eq!(
+            step["detail"],
+            "~/.gemini/config/skills isn't shared: it leads into, or holds, a folder with \
+             sign-ins or keys"
+        );
+    }
+
+    /// Every agy run from Settings has automatic updates off: the status check, the version,
+    /// the hint and the sign-in terminal. Only **Update agy** runs `agy update`.
+    #[test]
+    fn every_agy_run_has_automatic_updates_off() {
+        use crate::drivers::antigravity_layout::DISABLE_AUTO_UPDATE_ENV;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let agy = home.join("agy");
+        let runs = home.join("runs.log");
+        std::fs::write(
+            &agy,
+            format!(
+                "#!/bin/sh\necho \"${{{DISABLE_AUTO_UPDATE_ENV}:-unset}} $*\" >> '{}'\n\
+                 [ \"$1\" = --version ] && {{ echo 1.5.21; exit 0; }}\n\
+                 [ \"$1\" = models ] && {{ printf 'gemini-test\\tTest\\n'; exit 0; }}\nexit 0\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-normal", "driver": "antigravity", "account_home": "system",
+                "config": {"binary": agy}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        hub.detect(serde_json::from_value(json!({"instance_id": "agy-normal"})).unwrap())
+            .unwrap();
+        hub.agy_version("agy-normal").unwrap();
+        // The setup check asks agy too (`--version` and `models`).
+        let _ = std::fs::remove_file(&runs);
+        hub.setup_check("agy-normal").unwrap();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(ran.lines().any(|l| l == "true --version"), "{ran}");
+        assert!(ran.lines().any(|l| l == "true models"), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
+        let terminal = hub.prepare_login_terminal("agy-normal").unwrap().unwrap();
+        assert!(terminal
+            .env
+            .iter()
+            .any(|(k, v)| k == DISABLE_AUTO_UPDATE_ENV && v == "true"));
+        let ran = std::fs::read_to_string(&runs).unwrap();
+        assert!(!ran.is_empty(), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
+
+        // The update itself runs as agy would on its own.
+        hub.agy_update("agy-normal").unwrap();
+        assert!(std::fs::read_to_string(&runs)
+            .unwrap()
+            .lines()
+            .any(|l| l == "unset update"));
     }
 }

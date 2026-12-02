@@ -171,7 +171,15 @@ impl DaemonConfig {
             workspace: tamma_git::WorkspaceConfig::for_state_root(&state_root),
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
-            providers: tamma_providers::HubConfig::for_state_root(&state_root),
+            providers: tamma_providers::HubConfig {
+                // Accounts' secret variables live in the OS keychain, never in a file.
+                env_secrets: Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
+                    state_root.path(),
+                )),
+                // Detecting existing sign-ins only checks that a keychain item exists.
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::SystemKeychainItems),
+                ..tamma_providers::HubConfig::for_state_root(&state_root)
+            },
             // Placeholder registry on the config template; `tammad::start` always binds
             // `ServerState`'s fresh per-daemon `AgentPidRegistry` in `open_workflows`.
             workflows: tamma_workflows::WorkflowsConfig::for_state_root(

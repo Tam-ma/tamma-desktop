@@ -5121,7 +5121,7 @@ dependencies = [
 
 [[package]]
 name = "tamma-desktop"
-version = "0.1.17"
+version = "0.1.19"
 dependencies = [
  "command-group",
  "libc",
@@ -5163,6 +5163,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tamma-core",
+ "tamma-sensitive-paths",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -5195,6 +5196,7 @@ dependencies = [
  "getrandom 0.2.17",
  "hex",
  "junction",
+ "nix 0.28.0",
  "regex",
  "reqwest 0.12.28",
  "rusqlite",
@@ -5250,6 +5252,10 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
 ]
+
+[[package]]
+name = "tamma-sensitive-paths"
+version = "0.1.0"
 
 [[package]]
 name = "tamma-store"

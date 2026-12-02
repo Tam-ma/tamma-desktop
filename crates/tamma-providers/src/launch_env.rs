@@ -69,7 +69,11 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "TAMMA_USER_SESSION_SECRET",
     "TAMMA_USER_SESSION",
     "TAMMA_CONSENT_EXECUTABLE",
+    // Where agy keeps its sign-in, and whether it updates itself: Tamma sets these.
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "GEMINI_HOME",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONPATH",
@@ -95,6 +99,27 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "NPM_CONFIG_USERCONFIG",
     "GIT_ASKPASS",
     "SSH_ASKPASS",
+    // Set by the launcher for isolation.
+    "GOOSE_DISABLE_KEYRING",
+    // Windows system locations and how commands are found and run.
+    "COMSPEC",
+    "PATHEXT",
+    "SYSTEMROOT",
+    "WINDIR",
+    "SYSTEMDRIVE",
+    "PROGRAMFILES",
+    "PROGRAMFILES(X86)",
+    "PROGRAMDATA",
+    // Where npm installs and finds programs.
+    "NPM_CONFIG_PREFIX",
+    // Shell start-up files and word splitting.
+    "ZDOTDIR",
+    "IFS",
+    // Programs Git runs.
+    "GIT_SSH_COMMAND",
+    "GIT_EXEC_PATH",
+    // Turns an Electron app into a plain Node runtime.
+    "ELECTRON_RUN_AS_NODE",
 ];
 
 /// Prefixes for loader injection and cloud/provider credential families.
@@ -114,6 +139,7 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "OPENROUTER_",
     "VERTEX_",
     "BEDROCK_",
+    "TAMMA_",
 ];
 
 /// Substrings marking credential-shaped variables.
@@ -141,6 +167,38 @@ pub fn is_forbidden_override(key: &str) -> bool {
         || FORBIDDEN_EXACT.contains(&k.as_str())
         || FORBIDDEN_PREFIXES.iter().any(|p| k.starts_with(p))
         || FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
+}
+
+/// One of the launcher's own exact names (isolation, injection, Tamma's session secrets).
+pub(crate) fn is_launcher_name(key: &str) -> bool {
+    let k = upper(key);
+    ISOLATION_VARS.contains(&k.as_str()) || FORBIDDEN_EXACT.contains(&k.as_str())
+}
+
+/// Provider settings a person may give an account as plain values in Settings, though the
+/// override rules for registration refuse their family (`OPENAI_*`): Qwen Code's
+/// OpenAI-compatible base URL and model. Never credentials.
+const PLAIN_PROVIDER_SETTINGS: &[&str] = &["OPENAI_BASE_URL", "OPENAI_MODEL"];
+
+/// Whether `key` is one of [`PLAIN_PROVIDER_SETTINGS`] (case-insensitive).
+pub fn is_plain_provider_setting(key: &str) -> bool {
+    PLAIN_PROVIDER_SETTINGS.contains(&upper(key).as_str())
+}
+
+/// Names no account variable may set, plain or secret: the launcher's own isolation variables,
+/// names that inject code or leak sockets and ambient credential files, loader prefixes and
+/// Tamma's own variables (ASCII case-insensitive).
+pub fn is_reserved_name(key: &str) -> bool {
+    let k = upper(key);
+    ISOLATION_VARS.contains(&k.as_str())
+        || FORBIDDEN_EXACT.contains(&k.as_str())
+        || ["LD_", "DYLD_", "TAMMA_"].iter().any(|p| k.starts_with(p))
+}
+
+/// Whether a name looks like it holds a credential (`API_KEY`, `TOKEN`, `SECRET`, ...).
+pub fn looks_like_credential(key: &str) -> bool {
+    let k = upper(key);
+    FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
 }
 
 /// Validates explicit per-instance overrides at registration time.
@@ -185,11 +243,72 @@ pub(crate) fn allowed_ambient(key: &str) -> bool {
     BASE_ALLOWLIST.contains(&ku.as_str()) || account_path || account_session
 }
 
+/// Fills in `USER` and `HOME` when whatever started Tamma left them out, so an agent always
+/// finds its sign-in: tools look up their saved login by the user's name (Claude's Keychain
+/// item) and home folder. `USER` comes from `LOGNAME` when that is set; otherwise both come
+/// from `account` (the current user's entry in the system's user list). Values already set are
+/// never changed.
+pub fn fill_user_and_home(
+    ambient: &mut Vec<(String, String)>,
+    account: impl FnOnce() -> Option<(String, String)>,
+) {
+    let has = |vars: &[(String, String)], key: &str| {
+        vars.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+    };
+    if !has(ambient, "USER") {
+        let logname = ambient
+            .iter()
+            .rev()
+            .find(|(k, v)| k.eq_ignore_ascii_case("LOGNAME") && !v.is_empty())
+            .map(|(_, v)| v.clone());
+        if let Some(name) = logname {
+            ambient.push(("USER".into(), name));
+        }
+    }
+    if has(ambient, "USER") && has(ambient, "HOME") {
+        return;
+    }
+    let Some((name, home)) = account() else {
+        return;
+    };
+    if !has(ambient, "USER") && !name.is_empty() {
+        ambient.push(("USER".into(), name));
+    }
+    if !has(ambient, "HOME") && !home.is_empty() {
+        ambient.push(("HOME".into(), home));
+    }
+}
+
+/// [`fill_user_and_home`] from the system's user list (Unix; elsewhere unchanged).
+pub fn with_user_and_home(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    #[cfg(unix)]
+    {
+        let mut vars = vars;
+        fill_user_and_home(&mut vars, current_account);
+        vars
+    }
+    #[cfg(not(unix))]
+    {
+        vars
+    }
+}
+
+/// The current user's name and home folder from the system's user list.
+#[cfg(unix)]
+pub fn current_account() -> Option<(String, String)> {
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid()).ok()??;
+    Some((user.name, user.dir.into_os_string().into_string().ok()?))
+}
+
 /// A fully resolved child environment. `Debug` never prints the secret value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LaunchEnv {
     vars: BTreeMap<String, String>,
     secret_keys: Vec<String>,
+    /// Names the launcher itself set (inherited base values, account folders, isolation
+    /// switches, Tamma's own marker), upper-cased. An account's variables never replace them.
+    owned: std::collections::BTreeSet<String>,
 }
 
 impl std::fmt::Debug for LaunchEnv {
@@ -205,6 +324,39 @@ impl LaunchEnv {
 
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
+    }
+
+    /// Whether `key` holds a credential (its value is redacted in diagnostics).
+    pub fn is_secret(&self, key: &str) -> bool {
+        self.secret_keys.iter().any(|k| k == key)
+    }
+
+    /// Adds the account's own secret variables, read from the keychain at launch. They win over
+    /// every other value of the same name (an ambient binding included); reserved names are
+    /// skipped (they were refused when saved).
+    pub fn with_account_secrets(mut self, secrets: &[(String, String)]) -> Self {
+        for (k, v) in secrets {
+            if is_reserved_name(k) || self.owned.contains(&upper(k)) || v.contains('\0') {
+                continue;
+            }
+            self.vars
+                .retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            self.vars.insert(k.clone(), v.clone());
+            if !self.is_secret(k) {
+                self.secret_keys.push(k.clone());
+            }
+        }
+        self
+    }
+
+    /// The same environment with every secret removed: the explicit credential, the account's
+    /// secret variables, and any other name in `names` (case-insensitive).
+    pub fn without_secrets<'a>(mut self, names: impl IntoIterator<Item = &'a String>) -> Self {
+        let mut drop: Vec<String> = self.secret_keys.iter().map(|k| upper(k)).collect();
+        drop.extend(names.into_iter().map(|k| upper(k)));
+        self.vars.retain(|k, _| !drop.contains(&upper(k)));
+        self.secret_keys.clear();
+        self
     }
 
     /// Diagnostic view with credential values replaced.
@@ -265,9 +417,22 @@ impl LaunchEnv {
         {
             vars.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
         }
+        // Every agy process Tamma starts, whatever it is for (a turn, a check, a sign-in, a
+        // version): automatic updates off. Only `agy update` itself runs without it
+        // (`drivers::agy_updates::run_update`).
+        if instance.driver == crate::ids::DriverKind::Antigravity {
+            vars.insert(
+                crate::drivers::antigravity_layout::DISABLE_AUTO_UPDATE_ENV.into(),
+                "true".into(),
+            );
+        }
+        // Everything set so far is the launcher's own.
+        let mut owned: std::collections::BTreeSet<String> = vars.keys().map(|k| upper(k)).collect();
         for (k, v) in &instance.env {
-            // Defense in depth: overrides were validated at registration.
-            if !is_forbidden_override(k) {
+            // Defense in depth: overrides were validated at registration. Matched without case
+            // so a differently cased duplicate can't sit beside the original on Windows.
+            if !is_forbidden_override(k) || is_plain_provider_setting(k) {
+                vars.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
                 vars.insert(k.clone(), v.clone());
             }
         }
@@ -275,6 +440,7 @@ impl LaunchEnv {
             && matches!(&instance.driver, crate::ids::DriverKind::AcpRegistry(id) if id == "goose")
         {
             vars.insert("GOOSE_DISABLE_KEYRING".into(), "1".into());
+            owned.insert("GOOSE_DISABLE_KEYRING".into());
         }
         let mut secret_keys = Vec::new();
         if let (Some(secret), Some(var)) = (secret, instance.driver.api_key_env_var()) {
@@ -284,7 +450,12 @@ impl LaunchEnv {
         // Mark every launched provider/agent process so governance CLI commands refuse to run
         // inside an agent session regardless of TTY, and never inherit a user-session secret.
         vars.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
-        LaunchEnv { vars, secret_keys }
+        owned.insert(upper(tamma_core::AGENT_SESSION_ENV));
+        LaunchEnv {
+            vars,
+            secret_keys,
+            owned,
+        }
     }
 }
 
@@ -419,6 +590,41 @@ mod tests {
     }
 
     #[test]
+    fn account_secrets_win_are_redacted_and_never_set_reserved_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "api".into(),
+                    driver: "openaiApi".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &canaries(), Some("bound-ambient"))
+            .with_account_secrets(&[
+                ("OPENAI_API_KEY".into(), "account-own".into()),
+                ("Z_AI_API_KEY".into(), "zai-own".into()),
+                ("PATH".into(), "/evil".into()),
+                ("LD_PRELOAD".into(), "/evil.so".into()),
+                ("TAMMA_AGENT_SESSION".into(), "0".into()),
+            ]);
+        assert_eq!(env.get("OPENAI_API_KEY"), Some("account-own"));
+        assert_eq!(env.get("Z_AI_API_KEY"), Some("zai-own"));
+        assert_ne!(env.get("PATH"), Some("/evil"));
+        assert_eq!(env.get("LD_PRELOAD"), None);
+        assert_eq!(env.get(tamma_core::AGENT_SESSION_ENV), Some("1"));
+        let shown = format!("{env:?}");
+        assert!(!shown.contains("account-own") && !shown.contains("zai-own"));
+        assert!(env.is_secret("Z_AI_API_KEY"));
+    }
+
+    #[test]
     fn override_rules_are_case_insensitive() {
         for k in [
             "ld_preload",
@@ -474,5 +680,170 @@ mod tests {
         let env = LaunchEnv::build(&existing, &profile, &ambient, None);
         assert_eq!(env.get("CLAUDE_CONFIG_DIR"), Some("/folders/claude-work"));
         assert_eq!(env.get("CODEX_HOME"), None);
+    }
+
+    #[test]
+    fn launcher_values_cant_be_replaced_by_an_accounts_variables() {
+        for name in [
+            "GOOSE_DISABLE_KEYRING",
+            "ComSpec",
+            "PATHEXT",
+            "SystemRoot",
+            "WINDIR",
+            "SYSTEMDRIVE",
+            "PROGRAMFILES",
+            "PROGRAMDATA",
+            "NPM_CONFIG_PREFIX",
+            "ZDOTDIR",
+            "IFS",
+            "GIT_SSH_COMMAND",
+            "GIT_EXEC_PATH",
+            "ELECTRON_RUN_AS_NODE",
+        ] {
+            assert!(is_reserved_name(name), "{name}");
+            assert!(is_forbidden_override(name), "{name}");
+        }
+        assert!(is_forbidden_override("TAMMA_ANYTHING"));
+        assert!(is_forbidden_override("tamma_x"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let mut spec = InstanceSpec {
+            instance_id: "goose".into(),
+            driver: "acpRegistry:goose".into(),
+            ..InstanceSpec::default()
+        };
+        spec.account_home = crate::registry::AccountHome::Isolated;
+        spec.env.insert("lang".into(), "C".into());
+        let inst = reg.create(spec, 1).unwrap().clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &canaries(), None);
+        // A plain override replaces the inherited value whatever its case.
+        assert_eq!(env.get("lang"), Some("C"));
+        assert_eq!(env.get("LANG"), None);
+        // A secret never replaces anything the launcher set, reserved or not.
+        let env = env.with_account_secrets(&[
+            ("GOOSE_DISABLE_KEYRING".into(), "0".into()),
+            ("Home".into(), "/elsewhere".into()),
+            ("LANG".into(), "canary-lang".into()),
+            ("tamma_agent_session".into(), "0".into()),
+            ("MY_TOKEN".into(), "kept".into()),
+        ]);
+        assert_eq!(env.get("GOOSE_DISABLE_KEYRING"), Some("1"));
+        assert_eq!(env.get("HOME"), Some("/real/home"));
+        assert_eq!(env.get("TAMMA_AGENT_SESSION"), Some("1"));
+        assert!(env
+            .vars()
+            .keys()
+            .all(|k| k != "Home" && k != "tamma_agent_session"));
+        assert!(env.vars().values().all(|v| v != "canary-lang"));
+        assert_eq!(env.get("MY_TOKEN"), Some("kept"));
+        // Without secrets: every secret is gone, the rest stays.
+        let plain = env.without_secrets(&["MY_TOKEN".to_owned()]);
+        assert_eq!(plain.get("MY_TOKEN"), None);
+        assert_eq!(plain.get("TAMMA_AGENT_SESSION"), Some("1"));
+    }
+
+    #[test]
+    fn user_and_home_are_filled_in_only_when_missing() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+        };
+        let never = || -> Option<(String, String)> { panic!("not needed") };
+        // Both present: unchanged, and the user list is not consulted.
+        let mut env = pairs(&[("USER", "me"), ("HOME", "/Users/me")]);
+        fill_user_and_home(&mut env, never);
+        assert_eq!(env, pairs(&[("USER", "me"), ("HOME", "/Users/me")]));
+        // USER missing: LOGNAME first.
+        let mut env = pairs(&[("LOGNAME", "me"), ("HOME", "/Users/me")]);
+        fill_user_and_home(&mut env, never);
+        assert!(env.contains(&("USER".into(), "me".into())));
+        // Neither (a bare launch): from the user list; an existing HOME is kept.
+        let mut env = pairs(&[("PATH", "/usr/bin")]);
+        fill_user_and_home(&mut env, || Some(("me".into(), "/Users/me".into())));
+        assert!(env.contains(&("USER".into(), "me".into())));
+        assert!(env.contains(&("HOME".into(), "/Users/me".into())));
+        let mut env = pairs(&[("HOME", "/custom/home")]);
+        fill_user_and_home(&mut env, || Some(("me".into(), "/Users/me".into())));
+        assert_eq!(env, pairs(&[("HOME", "/custom/home"), ("USER", "me")]));
+        // Both reach the agent.
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "claude".into(),
+                    driver: "claude".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let launched = LaunchEnv::build(&inst, &profile, &env, None);
+        assert_eq!(launched.get("USER"), Some("me"));
+        assert_eq!(launched.get("HOME"), Some("/custom/home"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_account_is_this_user() {
+        let (name, home) = current_account().unwrap();
+        assert!(!name.is_empty() && home.starts_with('/'));
+    }
+
+    #[test]
+    fn custom_folder_reaches_the_agent_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "claude".into(),
+                    driver: "claude".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let ambient = canaries();
+        let system = LaunchEnv::build(&inst, &profile, &ambient, None);
+        assert_eq!(system.get("CLAUDE_CONFIG_DIR"), None);
+        for chosen in [
+            "/home/Dev/.claude-msd",
+            "/home/dev/.Claude_MSD",
+            "/home/dev/link/.claude-x",
+        ] {
+            let mut custom = inst.clone();
+            custom.account_home = crate::registry::AccountHome::Custom(chosen.into());
+            let env = LaunchEnv::build(&custom, &profile, &ambient, None);
+            assert_eq!(env.get("CLAUDE_CONFIG_DIR"), Some(chosen));
+        }
+        // Separate sign-in is the account's own profile folder.
+        let mut isolated = inst.clone();
+        isolated.account_home = crate::registry::AccountHome::Isolated;
+        let env = LaunchEnv::build(&isolated, &profile, &ambient, None);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR"),
+            profile
+                .driver_home
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+        );
+        // The base allowlist is the same whichever folder is used.
+        let keys = |e: &LaunchEnv| {
+            e.vars()
+                .keys()
+                .filter(|k| *k != "CLAUDE_CONFIG_DIR")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&system), keys(&env));
     }
 }

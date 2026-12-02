@@ -45,6 +45,11 @@ describe("account limits from the hub", () => {
     expect(workResumesAt([acct("a", "out", 50), acct("b", "out", 20)])).toBe(20);
     expect(workResumesAt([acct("a", "out", null)])).toBeNull();
     expect(workResumesAt([])).toBeUndefined();
+    // An account that can't run with its tool as installed takes no work: it never hides the banner.
+    const blocked = normalizeQuotaSnapshot({ accounts: [{ instance_id: "agy", status: "cannot_run", limits: { state: "ok" } }] })[0]!;
+    expect(blocked.status).toBe("cannot_run");
+    expect(workResumesAt([acct("a", "out", 50), blocked])).toBe(50);
+    expect(workResumesAt([blocked])).toBeUndefined();
     const silent = normalizeQuotaSnapshot({ accounts: [{ instance_id: "x", limits: { state: "out", can_auto_check: false } }, { instance_id: "y", limits: { state: "out", resets_at_ms: 3, can_auto_check: false } }] });
     expect(onlyTryAgain(silent).map((a) => a.id)).toEqual(["x"]);
     const off = normalizeQuotaSnapshot({ accounts: [{ instance_id: "z", check_enabled: false, limits: { state: "out", can_auto_check: false } }] });

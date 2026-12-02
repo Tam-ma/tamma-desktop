@@ -884,6 +884,97 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
 }
 
 #[test]
+fn an_existing_sign_in_never_loads_the_persons_settings_on_restricted_turns() {
+    for (home, sources) in [
+        (crate::registry::AccountHome::System, "--setting-sources="),
+        (
+            crate::registry::AccountHome::Custom("/home/dev/.claude-work".into()),
+            "--setting-sources=",
+        ),
+        (
+            crate::registry::AccountHome::Isolated,
+            "--setting-sources=user",
+        ),
+    ] {
+        let (tmp, mut ctx) = context(json!({}));
+        ctx.cwd = Some(tmp.path().to_path_buf());
+        ctx.instance.account_home = home.clone();
+        let launch = ClaudeDriver::new()
+            .prepare(&ctx, &restricted(Some(&["Read"]), Some(2)))
+            .unwrap();
+        let found: Vec<_> = launch
+            .args
+            .iter()
+            .filter(|a| a.starts_with("--setting-sources"))
+            .collect();
+        assert_eq!(found, vec![sources], "{home:?}");
+    }
+}
+
+#[test]
+fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
+    let settings_of = |args: &[String]| -> Vec<Value> {
+        args.iter()
+            .enumerate()
+            .filter(|(_, a)| *a == "--settings")
+            .map(|(i, _)| serde_json::from_str(&args[i + 1]).unwrap())
+            .collect()
+    };
+    let modes = |args: &[String]| {
+        args.iter()
+            .filter(|a| a.starts_with("--permission-mode"))
+            .count()
+    };
+    for home in [
+        crate::registry::AccountHome::System,
+        crate::registry::AccountHome::Custom("/home/dev/.claude-work".into()),
+    ] {
+        let (tmp, mut ctx) = context(json!({}));
+        ctx.instance.account_home = home.clone();
+        // An unrestricted turn: hooks off, Tamma's approval kept.
+        let mut req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
+        let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+        assert_eq!(
+            settings_of(&launch.args),
+            vec![json!({"disableAllHooks": true})],
+            "{home:?}"
+        );
+        assert!(
+            launch.args.iter().any(|a| a == "--permission-mode=default"),
+            "{home:?}"
+        );
+        assert_eq!(modes(&launch.args), 1);
+        // Fast mode joins the same settings, still one `--settings`.
+        req.options = Some(TurnOptions {
+            reasoning_effort: None,
+            fast_mode: Some(true),
+        });
+        let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+        assert_eq!(
+            settings_of(&launch.args),
+            vec![json!({"disableAllHooks": true, "fastMode": true})],
+            "{home:?}"
+        );
+        // A restricted turn: the same, and the permission mode said once.
+        ctx.cwd = Some(tmp.path().to_path_buf());
+        let launch = ClaudeDriver::new()
+            .prepare(&ctx, &restricted(Some(&["Read"]), Some(2)))
+            .unwrap();
+        assert_eq!(
+            settings_of(&launch.args),
+            vec![json!({"disableAllHooks": true})]
+        );
+        assert_eq!(modes(&launch.args), 1);
+    }
+    // A separate sign-in is Tamma's own folder: unchanged.
+    let (_tmp, ctx) = context(json!({}));
+    let req = TurnRequest::new("wf", "a", "claude-opus-5-5", "hi");
+    let launch = ClaudeDriver::new().prepare(&ctx, &req).unwrap();
+    assert!(settings_of(&launch.args).is_empty());
+    assert_eq!(modes(&launch.args), 0);
+}
+
+#[test]
 fn restricted_turn_without_cwd_never_preapproves_tools() {
     let (_tmp, mut ctx) = context(json!({}));
     assert!(ctx.cwd.is_none());

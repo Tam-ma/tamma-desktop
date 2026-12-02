@@ -1,12 +1,15 @@
 import type { AccountHome } from "../../../ipc/daemon-ops";
+import { i18n } from "../../../i18n/i18n.svelte";
 /**
  * Pure status normalization and presentation helpers for CLI provider instances,
  * modeled on T3 Code's `providerStatus.ts`.
  */
 import { arr, b, n, obj, s, sOrNull } from "../../../ipc/daemon-ops";
 import { canonicalDriverKind, registryLabel, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
+import { normalizeEnvironment, type AccountEnvRow } from "./accountEnvironment";
 
-export type ProviderAuthState = "authenticated" | "required" | "not_needed" | "unknown";
+/** `cannot_run`: the account's setup can't run with the installed tool (see `authReason`). */
+export type ProviderAuthState = "authenticated" | "required" | "not_needed" | "unknown" | "cannot_run";
 
 export type ProviderStatusKey = "ready" | "warning" | "error" | "disabled" | "neutral";
 
@@ -20,6 +23,12 @@ export interface ProviderDetection {
   readonly authMethod: string | null;
   readonly authEmail: string | null;
   readonly authDetail: string;
+  /** Stable reason code for `cannot_run` (e.g. `agy_sign_in_unconfirmed`). */
+  readonly authReason?: string | null;
+  /** `code`: signs in with the code from the Google page (separate Antigravity accounts). */
+  readonly loginFlow?: "code" | null;
+  /** Not signed in, but the account's Environment has a saved API key its turns use. */
+  readonly usesApiKey?: boolean;
   readonly loginCommand: readonly string[] | null;
   readonly checkedAtMs: number;
 }
@@ -46,6 +55,8 @@ export interface ProviderInstance {
   readonly customModels?: readonly string[];
   readonly state: string;
   readonly generation: number | null;
+  /** The agent's variables: plain values, and secret ones only as names (never a value). */
+  readonly environment?: readonly AccountEnvRow[];
 }
 
 export const PROVIDER_STATUS_DOT_CLASS: Record<ProviderStatusKey, string> = {
@@ -56,7 +67,22 @@ export const PROVIDER_STATUS_DOT_CLASS: Record<ProviderStatusKey, string> = {
   neutral: "bg-muted",
 };
 
-const VALID_AUTH_STATES: readonly ProviderAuthState[] = ["authenticated", "required", "not_needed", "unknown"];
+const VALID_AUTH_STATES: readonly ProviderAuthState[] = ["authenticated", "required", "not_needed", "unknown", "cannot_run"];
+
+/** Why an account can't run, in the person's language: a known code, else a general sentence. */
+export function cannotRunReason(code: string | null | undefined): string {
+  return code === "agy_sign_in_unconfirmed"
+    ? i18n.t("provider.cannotRun.agy_sign_in_unconfirmed")
+    : i18n.t("provider.cannotRun.other");
+}
+
+/** The reason code for an account that must sign in again (it can, here, unlike other stops). */
+export const SIGN_IN_AGAIN = "agy_sign_in_unconfirmed";
+
+/** Whether signing in here is off: the account can't run, and signing in wouldn't help. */
+export function signInBlocked(state: string | null | undefined, code: string | null | undefined): boolean {
+  return state === "cannot_run" && code !== SIGN_IN_AGAIN;
+}
 
 export function normalizeAccentColor(value: string | null | undefined): string | null {
   if (!value) return null;
@@ -84,7 +110,11 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     authMethod: sOrNull(o["auth_method"]),
     authEmail: sOrNull(o["auth_email"]),
     authDetail: s(o["auth_detail"]),
-    loginCommand: loginRaw.length > 0 ? loginRaw : null,
+    authReason: sOrNull(o["auth_reason"]),
+    loginFlow: o["login_flow"] === "code" && authState !== "cannot_run" ? "code" : null,
+    usesApiKey: authState === "required" && o["uses_api_key"] === true,
+    // An account that can't run must never be offered a sign-in command.
+    loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
     checkedAtMs: n(o["checked_at_ms"], Date.now()),
   };
 }
@@ -130,6 +160,7 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
     ...(Array.isArray(o["custom_models"]) ? { customModels: o["custom_models"].filter((m): m is string => typeof m === "string" && models.includes(m)) } : {}),
     state: s(o["state"], "active"),
     generation,
+    ...(Array.isArray(o["environment"]) ? { environment: normalizeEnvironment(o["environment"]) } : {}),
   };
 }
 
@@ -146,7 +177,8 @@ export function getProviderStatusKey(
   if (!instance.enabled) return "disabled";
   if (!detection) return "neutral";
   if (!detection.installed) return "error";
-  if (detection.authState === "required") return "warning";
+  if (detection.authState === "required" && detection.usesApiKey) return "ready";
+  if (detection.authState === "required" || detection.authState === "cannot_run") return "warning";
   if (detection.authState === "authenticated" || detection.authState === "not_needed") return "ready";
   return "neutral";
 }
@@ -172,6 +204,15 @@ export function getProviderSummary(
       headline: "Not found",
       detail: detection.authDetail || `CLI (${detection.binaryName}) was not found on PATH.`,
     };
+  }
+  if (detection.authState === "cannot_run" || detection.authReason === SIGN_IN_AGAIN) {
+    return {
+      headline: i18n.t("provider.cannotRun"),
+      detail: cannotRunReason(detection.authReason),
+    };
+  }
+  if (detection.authState === "required" && detection.usesApiKey) {
+    return { headline: i18n.t("provider.usesApiKey"), detail: i18n.t("provider.usesApiKeyDetail") };
   }
   if (detection.authState === "required") {
     return {

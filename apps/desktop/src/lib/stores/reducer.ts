@@ -27,6 +27,7 @@ import {
   type Project,
   type ProviderAccount,
   type QuotaState,
+  type RepoHygieneState,
   type RunCompletionItem,
   type SenderKind,
   type SimulatorState,
@@ -97,6 +98,8 @@ export interface DaemonState {
   subThreads: SubThread[];
   /** Projected local workflow runs keyed by `workflow_id`. */
   workflowRuns: Record<string, WorkflowRunState>;
+  /** Latest repository check per project (`REPO.HYGIENE.RECORDED`, `repo_hygiene_status`). */
+  repoHygiene: Record<string, RepoHygieneState>;
   quota: QuotaState;
   autonomy: number;
   decisions: LawhDecision[];
@@ -163,6 +166,7 @@ export function initialDaemonState(): DaemonState {
     threads: {},
     subThreads: [],
     workflowRuns: {},
+    repoHygiene: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
     decisions: [],
@@ -230,6 +234,25 @@ export function recordPolicyChange(state: DaemonState, change: PolicyChange, eff
   capTail(state.policyHistory, MAX_POLICY_HISTORY);
   state.autonomy = change.new;
   effects.push({ type: "policy", change });
+}
+
+/**
+ * Records a repository check from a `REPO.HYGIENE.RECORDED` payload or a `repo_hygiene_status`
+ * answer. Both carry an outcome and counts only.
+ */
+export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Record<string, unknown>): void {
+  const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
+  const counts = (typeof raw["counts"] === "object" && raw["counts"] !== null ? raw["counts"] : raw) as Record<string, unknown>;
+  const st = raw["state"];
+  const outcome = st === "running" ? "running" : st === "failed" ? "failed" : raw["outcome"];
+  if (typeof outcome !== "string" || !outcome) return;
+  state.repoHygiene[projectId] = {
+    outcome,
+    secret: num(counts["secret"]),
+    generated: num(counts["generated"]),
+    local: num(counts["local"]),
+    trackedSecret: num(raw["trackedSecret"] ?? raw["tracked_secret"]),
+  };
 }
 
 export function rememberThreadTitle(state: DaemonState, threadId: string | null | undefined, title: string | null | undefined): void {

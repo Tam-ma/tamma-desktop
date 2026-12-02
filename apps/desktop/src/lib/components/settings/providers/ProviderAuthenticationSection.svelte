@@ -1,8 +1,8 @@
 <!--
   CLI subscription authentication row inside ProviderInstanceCard and the
   AddProviderInstanceDialog wizard (modeled on T3 Code's ProviderAuthenticationSection).
-  Launches each CLI's own login command inside ProviderAuthTerminal — never asks
-  for API keys or manages credentials.
+  Launches each CLI's own login command inside ProviderAuthTerminal. API keys for an agent are
+  set in the account's Environment section instead.
 -->
 <script lang="ts">
   import { usage } from "../../../stores/usage.svelte";
@@ -10,8 +10,9 @@
   import { t } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
+  import AgyUpdates from "./AgyUpdates.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
-  import type { ProviderDetection, ProviderInstance } from "./providerStatus";
+  import { cannotRunReason, SIGN_IN_AGAIN, signInBlocked, type ProviderDetection, type ProviderInstance } from "./providerStatus";
 
   let {
     instance,
@@ -42,16 +43,24 @@
   );
   const installed = $derived(detection?.installed ?? false);
   const signedIn = $derived(detection?.authState === "authenticated");
+  // Signing in here would replace someone else's sign-in: no sign-in at all, only the reason.
+  // An account that must sign in again (its own sign-in couldn't be confirmed) still can.
+  const cannotRun = $derived(signInBlocked(detection?.authState, detection?.authReason));
+  const signInAgain = $derived(!signedIn && detection?.authReason === SIGN_IN_AGAIN);
 
   $effect(() => {
-    if (!openedAutomatically && autoOpenTerminal && installed && !signedIn && !daemonOffline) {
+    if (cannotRun) terminalOpen = false;
+  });
+
+  $effect(() => {
+    if (!openedAutomatically && autoOpenTerminal && installed && !signedIn && !cannotRun && !daemonOffline) {
       openedAutomatically = true;
       terminalOpen = true;
     }
   });
 
   $effect(() => {
-    if (!terminalOpen || daemonOffline || signedIn || error) return;
+    if (!terminalOpen || daemonOffline || signedIn || cannotRun || error) return;
     let pending = false;
     const timer = setInterval(async () => {
       if (pending) return;
@@ -130,6 +139,10 @@
           Checking {driverLabel} installation and sign-in status…
         {:else if !installed}
           Install <code class="font-mono text-fg">{detection.binaryName}</code> on your machine or set a custom binary path below, then sign in with the CLI.
+        {:else if cannotRun}
+          <span class="font-medium text-warn" data-testid="provider-cannot-run">{t("provider.cannotRun")}</span> · {cannotRunReason(detection.authReason)}
+        {:else if signInAgain}
+          <span class="font-medium text-warn" data-testid="provider-sign-in-again">{cannotRunReason(detection.authReason)}</span>
         {:else if signedIn}
           {#if detection.authEmail}
             Signed in as <span class="font-medium text-fg">{detection.authEmail}</span>
@@ -137,6 +150,11 @@
           {:else}
             Signed in via {driverLabel} CLI{detection.authMethod ? ` (${detection.authMethod})` : ""}.
           {/if}
+        {:else if detection.loginFlow === "code"}
+          <span data-testid="provider-code-sign-in">{t("provider.codeSignIn.hint")}</span>
+        {:else if detection.usesApiKey}
+          <span data-testid="provider-uses-api-key">{t("provider.usesApiKeyDetail")}</span>
+          To use your subscription instead, run <code class="font-mono text-fg">{loginCmd}</code> in the terminal.
         {:else if detection.authState === "required"}
           Not signed in. Run <code class="font-mono text-fg">{loginCmd}</code> in the terminal to sign in with your own subscription.
         {:else}
@@ -146,7 +164,7 @@
     </div>
 
     <div class="flex flex-wrap items-center gap-1.5">
-      {#if !terminalOpen}
+      {#if !terminalOpen && !cannotRun}
         <button
           type="button"
           class="btn btn-sm {signedIn ? '' : 'btn-primary'}"
@@ -182,6 +200,10 @@
       {/if}
     </div>
   </div>
+
+  {#if instance.driver === "antigravity" && installed}
+    <AgyUpdates instanceId={instance.instanceId} {daemonOffline} onUpdated={onRefreshDetection} />
+  {/if}
 
   {#if terminalOpen}
     <ProviderAuthTerminal

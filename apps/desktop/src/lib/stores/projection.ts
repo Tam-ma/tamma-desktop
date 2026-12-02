@@ -67,6 +67,7 @@ import {
   recordDevicePairingRequested,
   recordDeviceSessionStarted,
   recordPolicyChange,
+  recordRepoHygiene,
   recordRemoteRouteSelected,
   type DaemonState,
   type Effect,
@@ -79,6 +80,7 @@ export const PROJECTED_TYPES = [
   "PROJECT.REGISTRATION.RECORDED",
   "PROJECT.REGISTRATION.REMOVED",
   "PROJECT.COMPLETION.FLAGGED",
+  "REPO.HYGIENE.RECORDED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
   "ORC.PEER.APPROVAL_REQUIRED",
@@ -723,6 +725,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       proj.branch = str(p, "branch") ?? proj.branch;
       proj.currentTask = str(p, "currentTask") ?? proj.currentTask;
       proj.scratch = bool(p, "scratch") ?? proj.scratch;
+      return;
+    }
+    case "REPO.HYGIENE.RECORDED": {
+      const id = str(p, "projectId");
+      if (id) recordRepoHygiene(state, id, p);
       return;
     }
     case "PROJECT.COMPLETION.FLAGGED": {

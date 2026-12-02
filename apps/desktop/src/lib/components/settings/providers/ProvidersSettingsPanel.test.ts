@@ -8,6 +8,7 @@ import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
 import ProvidersSettingsPanel from "../ProvidersSettingsPanel.svelte";
 import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.svelte";
 import { loadInheritedFolders, markInheritedFolderSeen } from "./inheritedFolders";
+import { existingSignIns } from "./existingSignIns.svelte";
 
 vi.mock("./inheritedFolders", () => ({
   loadInheritedFolders: vi.fn(async () => []),
@@ -33,6 +34,7 @@ describe("ProvidersSettingsPanel", () => {
   let daemonInstances: FakeDaemonInstance[];
   let daemonCalls: Array<Record<string, unknown>>;
   let registerFailure: unknown;
+  let signIns: unknown[];
 
   beforeEach(() => {
     localStorage.clear();
@@ -43,6 +45,7 @@ describe("ProvidersSettingsPanel", () => {
     daemonInstances = [];
     daemonCalls = [];
     registerFailure = null;
+    signIns = [];
 
     daemon.connection = { ...daemon.connection, source: "tammad", phase: "connected" };
     daemon.state = {
@@ -65,6 +68,9 @@ describe("ProvidersSettingsPanel", () => {
             id: name.toLowerCase().replaceAll(" ", "-"), name, binary: "fixture", install: "fixture",
             profile_env: name === "Kimi Code" ? "KIMI_CODE_HOME" : null,
           }));
+        case "provider_signins_detect":
+          return { sign_ins: signIns };
+
         case "provider_account_list":
           return {
             accounts: daemonInstances,
@@ -224,7 +230,7 @@ describe("ProvidersSettingsPanel", () => {
     expect(within(detected).getByText("v2.1.14")).toBeInTheDocument();
     expect(within(detected).getByText("Codex")).toBeInTheDocument();
 
-    // Product rule: zero API key fields or credential-vault controls anywhere in Providers.
+    // No key prompts before an account exists: keys are set per account, in its Environment section.
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(screen.queryByText(/Paste API key/i)).toBeNull();
     expect(screen.queryByText(/API key \(BYOK\)/i)).toBeNull();
@@ -250,6 +256,31 @@ describe("ProvidersSettingsPanel", () => {
     }
   });
 
+  it("never offers sign-in for an account that can't run, even in the add wizard", async () => {
+    vi.useFakeTimers();
+    try {
+      const instance = normalizeProviderInstance({instance_id:"agy-work", driver:"antigravity", display_name:"Antigravity", account_home:"isolated"})!;
+      const detection = normalizeDetection({
+        driver:instance.driver, installed:true, binary_name:"agy", auth_state:"cannot_run",
+        // Another stop than `agy_sign_in_unconfirmed`, which signs in again (agy-code-sign-in.test.ts).
+        auth_reason:"some_new_reason", login_command:["agy","acp","--login"],
+      })!;
+      const refresh = vi.fn();
+      render(ProviderAuthenticationSection, {instance, detection, autoOpenTerminal:true, onRefreshDetection:refresh});
+      expect(screen.getByTestId("provider-cannot-run")).toHaveTextContent("Needs attention");
+      expect(screen.getByTestId("provider-auth-section")).toHaveTextContent("This account can't run with the installed version of its tool.");
+      expect(screen.queryByTestId("provider-signin-btn")).toBeNull();
+      expect(screen.queryByText(/acp --login/)).toBeNull();
+      expect(screen.queryByText(/Not signed in/)).toBeNull();
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(refresh).not.toHaveBeenCalled();
+      expect(vi.mocked(daemon.request)).not.toHaveBeenCalledWith(expect.anything(), expect.objectContaining({op: expect.objectContaining({op: "provider_login_terminal"})}));
+      expect(screen.getByTestId("provider-recheck-btn")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("lets the operator close failed ACP authentication", async () => {
     const close = vi.fn();
     vi.mocked(daemon.request).mockResolvedValueOnce({acp_authenticate:true}).mockRejectedValueOnce(new Error("Handshake failed"));
@@ -267,6 +298,145 @@ describe("ProvidersSettingsPanel", () => {
       expect(within(picker).getByRole("option", { name })).toBeInTheDocument();
     }
     expect(picker).not.toHaveTextContent("acpRegistry:");
+  });
+
+  describe("existing sign-ins", () => {
+    const work = {
+      instance_id: "claude", driver: "claudeAgent", display_name: "Work", account_home: "system",
+      account_folder: "~/.claude", enabled: true, accent_color: null, config: {}, models: [],
+      state: "active", config_generation: 1,
+    };
+
+    it("starts a new account on the first unused sign-in, and shows a used one as unavailable", async () => {
+      const log = vi.spyOn(console, "log");
+      const warn = vi.spyOn(console, "warn");
+      daemonInstances = [work];
+      signIns = [
+        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: "system", folder: "~/.claude", email: "me@example.com", saved_key: false, used_by: { instance_id: "claude", display_name: "Work" } },
+        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: { custom: "/home/dev/.claude-msd" }, folder: "~/.claude-msd", email: "msd@example.com", saved_key: false, used_by: null },
+        { variable: "CODEX_HOME", driver: null, account_home: "system", folder: "~/.codex", email: null, saved_key: false, used_by: null },
+      ];
+      render(ProvidersSettingsPanel);
+      await screen.findByTestId("provider-list-item-claude");
+      await userEvent.click(screen.getByTestId("add-provider-btn"));
+      const wizard = within(await screen.findByTestId("add-provider-dialog"));
+      await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+
+      const choice = within(await wizard.findByTestId("sign-in-choice"));
+      const used = choice.getByRole("radio", { name: /me@example\.com/ });
+      expect(used).toBeDisabled();
+      expect(used).toHaveAccessibleDescription("Already used by your Work account");
+      const msd = choice.getByRole("radio", { name: "Use my existing Claude sign-in (msd@example.com, ~/.claude-msd)" });
+      await waitFor(() => expect(msd).toBeChecked());
+      // Codex's sign-in isn't offered for Claude.
+      expect(choice.getAllByRole("radio")).toHaveLength(4);
+      expect(wizard.getByTestId("sign-in-hint")).toHaveTextContent("doesn’t copy it");
+      expect(wizard.queryByRole("combobox", { name: "Account folder" })).toBeNull();
+
+      await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+      await wizard.findByTestId("wizard-panel-signin");
+      expect(daemonCalls).toContainEqual(expect.objectContaining({
+        op: "provider_account_register", driver: "claudeAgent", account_home: { custom: "/home/dev/.claude-msd" },
+      }));
+      // Emails stay on screen only: never saved in the browser or logged.
+      expect(JSON.stringify({ ...localStorage })).not.toMatch(/example\.com/);
+      for (const spy of [log, warn]) {
+        expect(JSON.stringify(spy.mock.calls)).not.toMatch(/example\.com/);
+      }
+    });
+
+    it("never keeps a sign-in another account took, after adding one or when the list changes", async () => {
+      const msdHome = { custom: "/home/dev/.claude-msd" };
+      const msd = (usedBy: unknown) => ({
+        variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: msdHome, folder: "~/.claude-msd",
+        email: "msd@example.com", saved_key: false, used_by: usedBy,
+      });
+      signIns = [msd(null)];
+      render(ProvidersSettingsPanel);
+      await userEvent.click(await screen.findByTestId("add-provider-btn"));
+      let wizard = within(await screen.findByTestId("add-provider-dialog"));
+      await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+      await waitFor(() => expect(wizard.getByRole("radio", { name: /msd@example\.com/ })).toBeChecked());
+
+      // Another window takes it while this dialog is open: the choice moves off it.
+      signIns = [msd({ instance_id: "other", display_name: "Other" })];
+      await existingSignIns.refresh();
+      await waitFor(() => expect(wizard.getByRole("radio", { name: "Separate Tamma sign-in" })).toBeChecked());
+      expect(wizard.getByRole("radio", { name: /msd@example\.com/ })).toBeDisabled();
+      expect(wizard.getByTestId("wizard-create-btn")).toBeEnabled();
+
+      // Free again; this dialog adds the account on it.
+      signIns = [msd(null)];
+      await existingSignIns.refresh();
+      await userEvent.click(wizard.getByRole("radio", { name: /msd@example\.com/ }));
+      const before = daemonCalls.filter((c) => c["op"] === "provider_signins_detect").length;
+      signIns = [msd({ instance_id: "claude", display_name: "Claude" })];
+      await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+      await wizard.findByTestId("wizard-panel-signin");
+      expect(daemonCalls).toContainEqual(expect.objectContaining({ op: "provider_account_register", account_home: msdHome }));
+      // Adding an account reloads the list, so the next account doesn't start on it.
+      await waitFor(() => expect(daemonCalls.filter((c) => c["op"] === "provider_signins_detect").length).toBeGreaterThan(before));
+      await userEvent.click(wizard.getByTestId("wizard-done-btn"));
+      await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+
+      await userEvent.click(screen.getByTestId("add-provider-btn"));
+      wizard = within(await screen.findByTestId("add-provider-dialog"));
+      await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+      const taken = await wizard.findByRole("radio", { name: /msd@example\.com/ });
+      expect(taken).toBeDisabled();
+      expect(taken).toHaveAccessibleDescription("Already used by your Claude account");
+      expect(taken).not.toBeChecked();
+      expect(wizard.getByRole("radio", { name: "Separate Tamma sign-in" })).toBeChecked();
+    });
+
+    it("can choose a separate Tamma sign-in or another folder instead", async () => {
+      signIns = [
+        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: "system", folder: "~/.claude", email: "me@example.com", saved_key: false, used_by: null },
+      ];
+      render(ProvidersSettingsPanel);
+      await userEvent.click(await screen.findByTestId("add-provider-btn"));
+      const wizard = within(await screen.findByTestId("add-provider-dialog"));
+      await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+      await waitFor(() => expect(wizard.getByRole("radio", { name: "Use my existing Claude sign-in (me@example.com)" })).toBeChecked());
+
+      await userEvent.click(wizard.getByRole("radio", { name: "Another folder…" }));
+      await userEvent.type(wizard.getByRole("textbox", { name: "Folder path" }), "~/.claude/");
+      await userEvent.click(wizard.getByRole("radio", { name: "Separate Tamma sign-in" }));
+      expect(wizard.getByTestId("sign-in-hint")).toHaveTextContent("You sign in once");
+      await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+      await wizard.findByTestId("wizard-panel-signin");
+      expect(daemonCalls).toContainEqual(expect.objectContaining({ op: "provider_account_register", account_home: "isolated" }));
+    });
+
+    it("switches an account to an existing sign-in from its card", async () => {
+      daemonInstances = [{ ...work, account_home: "isolated", account_folder: "Tamma's own folder" }];
+      signIns = [
+        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: { custom: "/home/dev/.claude-msd" }, folder: "~/.claude-msd", email: "msd@example.com", saved_key: false, used_by: null },
+      ];
+      render(ProvidersSettingsPanel);
+      const editor = within(await screen.findByTestId("provider-editor-claude"));
+      const separate = await editor.findByRole("radio", { name: "Separate Tamma sign-in" });
+      expect(separate).toBeChecked();
+      expect(editor.queryByTestId("save-sign-in")).toBeNull();
+      await userEvent.click(editor.getByRole("radio", { name: /msd@example\.com/ }));
+      expect(editor.getByTestId("sign-in-switch-hint")).toHaveTextContent("keeps the separate sign-in");
+      await userEvent.click(editor.getByRole("button", { name: "Use this sign-in" }));
+      await waitFor(() => expect(daemonCalls).toContainEqual(expect.objectContaining({
+        op: "provider_account_update", instance_id: "claude", account_home: { custom: "/home/dev/.claude-msd" },
+      })));
+    });
+
+    it("saves the tool's normal folder typed as a path as the normal sign-in", async () => {
+      daemonInstances = [{ ...work, account_home: "isolated", account_folder: "Tamma's own folder" }];
+      render(ProvidersSettingsPanel);
+      const editor = within(await screen.findByTestId("provider-editor-claude"));
+      await userEvent.selectOptions(await editor.findByRole("combobox", { name: "Account folder" }), "custom");
+      await userEvent.type(editor.getByRole("textbox", { name: "Folder path" }), "~/.claude/");
+      await userEvent.click(editor.getByRole("button", { name: "Save folder" }));
+      await waitFor(() => expect(daemonCalls).toContainEqual(expect.objectContaining({
+        op: "provider_account_update", instance_id: "claude", account_home: "system",
+      })));
+    });
   });
 
   it("adds a Kimi Code account with a custom folder", async () => {
