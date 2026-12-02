@@ -9,10 +9,55 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  # Decides which heavy jobs run. Gated jobs are skipped (reported as passing),
+  # never removed, so the check names stay stable.
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      code: ${{ steps.code.outputs.code }}
+      rust: ${{ steps.rust.outputs.rust }}
+    steps:
+      - uses: actions/checkout@v4
+      # code: anything except docs, Markdown and the mobile apps (they have their own workflows).
+      - uses: dorny/paths-filter@v3
+        id: code
+        with:
+          predicate-quantifier: every
+          filters: |
+            code:
+              - '**'
+              - '!docs/**'
+              - '!**/*.md'
+              - '!apps/android/**'
+              - '!apps/ios/**'
+      # rust: platform code. cfg(windows)/cfg(unix) code is spread across nearly every
+      # crate and the Tauri host, so any Rust change runs the Windows jobs on PRs.
+      - uses: dorny/paths-filter@v3
+        id: rust
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'apps/desktop/src-tauri/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain*'
+              - '.github/workflows/ci-and-security.yml'
+
   secret-and-instance-guard:
     name: No-Secret & No-Instance Guard
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
         with:
@@ -37,6 +82,7 @@ jobs:
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - name: Verify Intra-Repo Relative Markdown Links
@@ -76,7 +122,10 @@ jobs:
 
   ts-contracts:
     name: TypeScript & Contracts Gate
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Check pnpm Workspace
@@ -104,7 +153,10 @@ jobs:
 
   rust-workspace:
     name: Rust Build, Clippy & Tests
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - name: Check Cargo Workspace
@@ -141,7 +193,11 @@ jobs:
 
   connectors-windows:
     name: Connector HTTPS (Windows)
+    needs: changes
+    # Windows on PRs only when Rust (platform) code changed; always on main.
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
     runs-on: windows-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -152,7 +208,11 @@ jobs:
 
   daemon-windows:
     name: Daemon & Core (Windows)
+    needs: changes
+    # Windows on PRs only when Rust (platform) code changed; always on main.
+    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
     runs-on: windows-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -166,12 +226,16 @@ jobs:
   desktop-tauri:
     name: Desktop Host (${{ matrix.os }})
     # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
-    # Windows runs too so the named-pipe client (cfg(windows)) is compiled and linted.
+    # Windows runs too so the named-pipe client (cfg(windows)) is compiled and linted:
+    # always on main, and on PRs when Rust (platform) code changed.
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON((github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     defaults:
       run:
         shell: bash
