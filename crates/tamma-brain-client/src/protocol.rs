@@ -376,11 +376,17 @@ fn omit_notes(notes: &Option<String>) -> bool {
     })
 }
 
+pub use crate::triage::TriageReceipt;
+
+fn omit_triage(triage: &Option<TriageReceipt>) -> bool {
+    triage.as_ref().and_then(TriageReceipt::sanitize).is_none()
+}
+
 /// Compact outcome report for the step that was just executed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepReceipt {
     pub status: ReceiptStatus,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub documents: Vec<DocumentSummary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests_passed: Option<bool>,
@@ -392,6 +398,8 @@ pub struct StepReceipt {
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_summaries: Vec<ChildRunSummary>,
+    #[serde(default, skip_serializing_if = "omit_triage")]
+    pub triage: Option<TriageReceipt>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

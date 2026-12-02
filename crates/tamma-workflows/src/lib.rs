@@ -40,6 +40,7 @@ pub mod schedule;
 pub mod service;
 pub mod tasks;
 pub mod tools;
+pub mod triage_markers;
 pub mod tutorial;
 pub(crate) mod ux_design;
 pub mod visual_verify;
