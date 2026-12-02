@@ -1520,6 +1520,111 @@ fn acp_errors_are_classified() {
 }
 
 #[test]
+fn antigravity_limit_errors_say_when_the_account_comes_back() {
+    use tamma_providers::drivers::antigravity_errors::gemini_home;
+    let f = fixture("antigravity", json!({}));
+    let conversations = gemini_home(&f.ctx)
+        .unwrap()
+        .join("antigravity-acp/conversations");
+    let launcher =
+        MockLauncher::with(vec![script(move |a| {
+            acp_handshake(&a, json!({}));
+            // 1. The prompt fails with the Google API error in the RPC error's data.
+            let new = a.expect("session/new");
+            a.reply(&new, json!({"sessionId": "s-1"}));
+            let p = a.expect("session/prompt");
+            a.emit(
+                json!({"id": p["id"], "error": {"code": -32603, "message": "Internal error",
+            "data": {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "details": [
+                {"@type": "type.googleapis.com/google.rpc.ErrorInfo", "reason": "QUOTA_EXHAUSTED",
+                 "metadata": {"quotaResetDelay": "1h"}}]}}}}),
+            );
+            // 2. A `refusal` with nothing else to go on.
+            let new = a.expect("session/new");
+            a.reply(&new, json!({"sessionId": "s-2"}));
+            let p = a.expect("session/prompt");
+            a.reply(&p, json!({"stopReason": "refusal"}));
+            // 3. `end_turn` shown as a chat message; the session log's last step is the error.
+            let new = a.expect("session/new");
+            std::fs::create_dir_all(&conversations).unwrap();
+            let db = rusqlite::Connection::open(conversations.join("s-3.db")).unwrap();
+            db.execute_batch(
+            "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB);
+             INSERT INTO steps VALUES (0, 14, x'00');",
+        )
+        .unwrap();
+            a.reply(&new, json!({"sessionId": "s-3"}));
+            let p = a.expect("session/prompt");
+            db.execute(
+            "INSERT INTO steps VALUES (1, 17, CAST(?1 AS BLOB))",
+            ["Error 429, Message: Resource has been exhausted., Status: RESOURCE_EXHAUSTED, \
+              Details: [map[@type:type.googleapis.com/google.rpc.ErrorInfo reason:QUOTA_EXHAUSTED \
+              metadata:map[quotaResetTimeStamp:2099-01-01T00:00:00Z]]]"],
+        )
+        .unwrap();
+            a.notify(
+                "session/update",
+                update(
+                    "s-3",
+                    json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "Something went wrong."}}),
+                ),
+            );
+            a.reply(&p, json!({"stopReason": "end_turn"}));
+            a.wait_eof();
+        })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let before = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+
+    let e = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    let resets = e.resets_at_ms.unwrap();
+    assert!(
+        resets >= before + 3_600_000 && resets < before + 3_660_000,
+        "{resets}"
+    );
+    assert_eq!(
+        e.reset_source,
+        Some(tamma_providers::limits::ResetSource::Exact)
+    );
+
+    let e = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.resets_at_ms, None, "no reset time is invented");
+
+    let e = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.resets_at_ms, Some(4_070_908_800_000));
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
+fn a_refusal_from_another_acp_agent_is_not_a_used_up_quota() {
+    let f = fixture("acpRegistry:kimi", json!({}));
+    let bin = f.root.join("kimi-bin");
+    std::fs::write(&bin, "").unwrap();
+    let mut ctx = f.ctx.clone();
+    ctx.instance.config = json!({"binary": bin.to_string_lossy()});
+    let launcher = MockLauncher::with(vec![script(|a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-1"}));
+        let p = a.expect("session/prompt");
+        a.reply(&p, json!({"stopReason": "refusal"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::AcpRegistry("kimi".into()), &launcher);
+    let e = driver.run_turn(&ctx, &turn("", "hi")).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::Unknown);
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
 fn acp_capabilities_refuse_rollback_and_fork() {
     let f = fixture("antigravity", json!({}));
     let launcher = MockLauncher::with(Vec::new());
