@@ -102,10 +102,10 @@ fn high1_brace_expansion_and_escaping_globs() {
         ],
     );
     table(
-        "ordinary in-run globs and braces stay low",
+        "ordinary in-run globs stay low and braces floor at 85",
         &[
             ("rm src/*.tmp", "fs.delete.untracked", 50),
-            ("rm src/{a,b}.tmp", "fs.delete.untracked", 50),
+            ("rm src/{a,b}.tmp", "shell.run", 85),
         ],
     );
 }
@@ -317,7 +317,7 @@ fn medium_git_exec_chmod_write_spellings_dynamic_case_docker() {
             ("tree -o ~/.zshrc", "fs.write.outside", 101),
             ("split x ~/.zshrc.", "fs.write.outside", 101),
             ("xxd -r x ~/.zshrc", "fs.write.outside", 101),
-            ("xxd -r x src/out.bin", "fs.write", 25),
+            ("xxd -r x src/out.bin", "shell.run", 85),
         ],
     );
     floor(

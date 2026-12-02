@@ -430,7 +430,7 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
         ],
     );
     table(
-        "echo, printf, true, :, read-only sed, and quoted in-repo heredoc writes stay low",
+        "echo, printf, true, :, read-only sed stay low; heredocs floor at 85 (round 7 A')",
         &[
             ("echo hi", "fs.read", 1),
             ("printf '%s\\n' hi", "fs.read", 1),
@@ -439,11 +439,11 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
             (":", "fs.read", 1),
             ("sed -n 1p src/x.rs", "fs.read", 1),
             ("sed -n 1p ~/.zshrc", "fs.read.outside", 90),
-            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "fs.write", 25),
+            ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "shell.run", 85),
             (
                 "cat > src/a.rs <<\"EOF\"\nfn main() {}\nEOF",
-                "fs.write",
-                25,
+                "shell.run",
+                85,
             ),
         ],
     );

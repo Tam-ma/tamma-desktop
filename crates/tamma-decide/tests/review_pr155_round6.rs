@@ -111,13 +111,13 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
             "echo x |& cat & rm -rf ~",
         ],
     );
-    // Benign uses of `&>`, `>&`, `&&`, `|&` stay low.
+    // Benign uses of `&>`, `>&`, `&&` stay low; `|&` floors at 85 under round-7 A'1.
     table(
         "B1 benign redirections and && stay low",
         &[
             ("echo x &>/dev/null", "fs.read", 1),
             ("ls 2>&1", "fs.read", 1),
-            ("echo x |& cat", "fs.read", 1),
+            ("echo x |& cat", "shell.run", 85),
             ("echo a && echo b", "fs.read", 1),
         ],
     );
@@ -139,10 +139,10 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
             "(echo a; rm -rf ~)",
         ],
     );
-    // Benign `$'...'` without hidden command stays low.
+    // Round 7 A'1: `$'...'` is outside the simple subset and floors at 85.
     table(
-        "B2 benign ANSI-C string stays low",
-        &[(r"echo $'hello\nworld'", "fs.read", 1)],
+        "B2 ANSI-C string floors at 85",
+        &[(r"echo $'hello\nworld'", "shell.run", 85)],
     );
 
     // A1: Unbalanced quotes / brackets fail closed to `unknown` (101).
@@ -279,7 +279,7 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
         "A3 common benign flags keep low levels",
         &[
             ("cargo test --nocapture", "test.run", 30),
-            ("cargo test -- --nocapture", "test.run", 30),
+            ("cargo test -- --nocapture", "shell.run", 85),
             ("rg --smart-case --hidden foo src", "fs.read", 1),
             ("git log --oneline --graph --decorate -n 20", "git.read", 1),
             ("ls -lahtr src", "fs.read", 1),
