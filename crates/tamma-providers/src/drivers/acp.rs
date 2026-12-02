@@ -102,7 +102,7 @@ fn private_dir(path: &Path) -> Result<(), ProviderError> {
 
 /// The real user home whose `.gemini` skills are linked: `config.user_home` (absolute) or the
 /// daemon's own home.
-fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
+pub(crate) fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
     absolute_config_path(&ctx.instance, "user_home")
         .map(PathBuf::from)
         .or_else(|| {
@@ -113,29 +113,54 @@ fn user_home(ctx: &DriverContext) -> Option<PathBuf> {
         })
 }
 
-/// Builds the isolated Antigravity launch environment and prepares its private profile.
+/// Whether `key` is one Tamma removes from every Antigravity launch ([`ANTIGRAVITY_STRIPPED_ENV`]),
+/// in any case.
+fn antigravity_stripped(key: &str) -> bool {
+    ANTIGRAVITY_STRIPPED_ENV
+        .iter()
+        .any(|s| s.eq_ignore_ascii_case(key))
+}
+
+/// Builds the Antigravity launch environment, and for a separate account prepares its private
+/// profile.
 ///
-/// Starts from the instance's [`crate::launch_env::LaunchEnv`], removes
-/// [`ANTIGRAVITY_STRIPPED_ENV`], pins `GEMINI_HOME` to the instance's private directory, forces
-/// file-backed credential storage (`AGY_ACP_FORCE_FILE_STORAGE=1`) and links user skills.
+/// Every account starts from the instance's [`crate::launch_env::LaunchEnv`] without
+/// [`ANTIGRAVITY_STRIPPED_ENV`] (in any case). The normal sign-in keeps its own `GEMINI_HOME`
+/// when one is set; an account with its own folder gets that folder. A separate account also
+/// gets file-backed credential storage (`AGY_ACP_FORCE_FILE_STORAGE=1`) and the shared
+/// instructions and skills. Tamma's own values are set last, replacing any case variant.
 pub fn antigravity_launch_env(
     ctx: &DriverContext,
 ) -> Result<BTreeMap<String, String>, ProviderError> {
-    if ctx.instance.account_home != crate::registry::AccountHome::Isolated {
-        return Ok(ctx.env.vars().clone());
-    }
-    let gemini_home = antigravity_errors::gemini_home(ctx)
-        .unwrap_or_else(|| ctx.profile_root.join("driver-home"));
     let mut env: BTreeMap<String, String> = ctx
         .env
         .vars()
         .iter()
-        .filter(|(k, _)| {
-            let upper = k.to_ascii_uppercase();
-            !ANTIGRAVITY_STRIPPED_ENV.contains(&upper.as_str())
-        })
+        .filter(|(k, _)| !antigravity_stripped(k))
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    match &ctx.instance.account_home {
+        crate::registry::AccountHome::System => {
+            if let Some((_, home)) = ctx
+                .env
+                .vars()
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("GEMINI_HOME"))
+            {
+                antigravity_layout::set_env(&mut env, "GEMINI_HOME", home);
+            }
+            return Ok(env);
+        }
+        crate::registry::AccountHome::Custom(_) => {
+            if let Some(folder) = antigravity_layout::own_folder(ctx) {
+                antigravity_layout::set_env(&mut env, "GEMINI_HOME", &folder.to_string_lossy());
+            }
+            return Ok(env);
+        }
+        crate::registry::AccountHome::Isolated => {}
+    }
+    let gemini_home = antigravity_errors::gemini_home(ctx)
+        .unwrap_or_else(|| ctx.profile_root.join("driver-home"));
     let acp_dir = gemini_home.join("antigravity-acp");
     private_dir(&gemini_home)?;
     private_dir(&acp_dir)?;
@@ -145,14 +170,12 @@ pub fn antigravity_launch_env(
         let _ = std::fs::write(&settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
     }
     if let Some(home) = user_home(ctx) {
-        super::antigravity_skills::share_user_entries(&gemini_home, &home);
+        // Refusals are logged there, and shown in Settings by the setup check.
+        let _ = super::antigravity_skills::share_user_entries(&gemini_home, &home);
     }
-    env.insert(
-        "GEMINI_HOME".into(),
-        gemini_home.to_string_lossy().into_owned(),
-    );
-    env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
-    env.insert("PYTHONUNBUFFERED".into(), "1".into());
+    antigravity_layout::set_env(&mut env, "GEMINI_HOME", &gemini_home.to_string_lossy());
+    antigravity_layout::set_env(&mut env, "AGY_ACP_FORCE_FILE_STORAGE", "1");
+    antigravity_layout::set_env(&mut env, "PYTHONUNBUFFERED", "1");
     Ok(env)
 }
 
@@ -641,10 +664,7 @@ impl AcpDriver {
             .flatten();
         if self.kind == DriverKind::Antigravity {
             // Updates happen only when the person asks, from Settings.
-            env.insert(
-                antigravity_layout::DISABLE_AUTO_UPDATE_ENV.into(),
-                "true".into(),
-            );
+            antigravity_layout::agy_env(&mut env);
             // A separate account on 1.5.22+: its own folder, its own sign-in file, never the
             // keyring. Turns, checks and model lists all start here.
             if antigravity_layout::needs_file_sign_in(ctx, &program) {
@@ -685,12 +705,15 @@ impl AcpDriver {
         if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
             return Ok((conn, slot));
         }
+        // A separate account's logs as they are just before its process starts: only what that
+        // process writes afterwards can confirm its sign-in.
+        let proof = (self.kind == DriverKind::Antigravity
+            && antigravity_layout::needs_file_sign_in(ctx, &launch.program))
+        .then(|| antigravity_layout::own_folder(ctx))
+        .flatten()
+        .map(antigravity_layout::LogBaseline::before_launch);
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, true);
-        if self.kind == DriverKind::Antigravity
-            && antigravity_layout::needs_file_sign_in(ctx, &launch.program)
-        {
-            conn.sign_in_proof = antigravity_layout::own_folder(ctx);
-        }
+        conn.sign_in_proof = proof;
         let init = json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -730,11 +753,11 @@ impl AcpDriver {
     /// For a process that still owes proof of its own sign-in ([`RpcConn::sign_in_proof`]):
     /// reads that process's own `agy` log. On failure the process is stopped.
     fn confirm_sign_in(conn: &mut RpcConn) -> Result<(), ProviderError> {
-        let Some(folder) = conn.sign_in_proof.clone() else {
+        let Some(baseline) = conn.sign_in_proof.clone() else {
             return Ok(());
         };
         match antigravity_layout::confirm_own_sign_in(
-            &folder,
+            &baseline,
             conn.pid(),
             antigravity_layout::LOG_CHECK_TIMEOUT,
         ) {

@@ -25,15 +25,30 @@
   let updatedTo = $state<string | null>(null);
   let error = $state<string | null>(null);
 
+  function apply(v: Record<string, unknown>): void {
+    installed = sOrNull(v["installed"]);
+    listed = sOrNull(v["latest_listed"]);
+    newer = v["newer_listed"] === true;
+  }
+
+  // The installed version comes at once; the newest listed one may need reading the web, so it
+  // loads on its own afterwards and never holds up the version.
   async function load(): Promise<void> {
+    let hintRead = false;
     try {
       const v = obj(await daemon.request("daemon_call", { op: { op: "provider_agy_version", instance_id: instanceId } }));
-      installed = sOrNull(v["installed"]);
-      listed = sOrNull(v["latest_listed"]);
-      newer = v["newer_listed"] === true;
+      apply(v);
+      hintRead = v["hint_read"] === true;
       available = true;
     } catch {
       // Without agy there is nothing to show; the sign-in row already says why.
+      return;
+    }
+    if (hintRead) return;
+    try {
+      apply(obj(await daemon.request("daemon_call", { op: { op: "provider_agy_hint", instance_id: instanceId } })));
+    } catch {
+      // Only a hint: without it, the version and the button still show.
     }
   }
 

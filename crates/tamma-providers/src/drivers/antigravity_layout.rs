@@ -164,7 +164,8 @@ pub fn layout(program: &str, env: &BTreeMap<String, String>) -> AgyLayout {
     if is_legacy_binary(program) {
         return AgyLayout::GeminiHome;
     }
-    let pairs: Vec<(String, String)> = env.clone().into_iter().collect();
+    let mut pairs: Vec<(String, String)> = env.clone().into_iter().collect();
+    agy_env_pairs(&mut pairs);
     let Some(resolved) = crate::detect::resolve_executable_in_env(program, &pairs, cfg!(windows))
     else {
         return AgyLayout::KeyringSignIn;
@@ -289,12 +290,32 @@ pub fn login_args(folder: &Path) -> Vec<String> {
     ]
 }
 
+/// Sets `key` to `value`, after removing the name in any spelling (`gemini_home` counts on
+/// Windows, where names are not case-sensitive): Tamma's own values always win.
+pub fn set_env(env: &mut BTreeMap<String, String>, key: &str, value: &str) {
+    env.retain(|k, _| !k.eq_ignore_ascii_case(key));
+    env.insert(key.to_owned(), value.to_owned());
+}
+
+/// What every `agy` process Tamma starts gets, whatever it is for (`--version`, `models`,
+/// `usage`, a turn, a sign-in): automatic updates off. Updates happen only from Settings.
+pub fn agy_env(env: &mut BTreeMap<String, String>) {
+    set_env(env, DISABLE_AUTO_UPDATE_ENV, "true");
+}
+
+/// [`agy_env`] for an environment kept as pairs.
+pub fn agy_env_pairs(env: &mut Vec<(String, String)>) {
+    env.retain(|(k, _)| !k.eq_ignore_ascii_case(DISABLE_AUTO_UPDATE_ENV));
+    env.push((DISABLE_AUTO_UPDATE_ENV.to_owned(), "true".to_owned()));
+}
+
 /// Sets what keeps a separate account on its own sign-in file on 1.5.22 and later. The older
 /// variables are set too, so an older `agy` found later on the same path behaves the same.
 pub fn own_sign_in_env(env: &mut BTreeMap<String, String>, folder: &Path) {
-    env.insert(FORCE_FILE_TOKEN_ENV.into(), "1".into());
-    env.insert("GEMINI_HOME".into(), folder.to_string_lossy().into_owned());
-    env.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
+    set_env(env, FORCE_FILE_TOKEN_ENV, "1");
+    set_env(env, "GEMINI_HOME", &folder.to_string_lossy());
+    set_env(env, "AGY_ACP_FORCE_FILE_STORAGE", "1");
+    agy_env(env);
 }
 
 /// The folder holding this account's `agy` session databases (`<session id>.db`):
@@ -336,37 +357,72 @@ pub fn conversations_dir(ctx: &DriverContext, layout: AgyLayout) -> Option<PathB
     }
 }
 
-/// Whether a separate account's sign-in file is in place: it exists in
-/// `<folder>/antigravity-acp`, is a plain file and not a link, and (on Unix) only its owner can
-/// read it. A file others could read is made private first. Its contents are never read.
+/// `<folder>/antigravity-acp`, or a folder inside it, when every step from the account's
+/// folder down is a real folder (never a link) that stays inside it.
+fn app_dir(folder: &Path, child: Option<&str>) -> Option<PathBuf> {
+    let root = folder.canonicalize().ok()?;
+    let mut path = root.clone();
+    for part in [Some(TAMMA_APP_DATA_DIR), child].into_iter().flatten() {
+        path.push(part);
+        if !std::fs::symlink_metadata(&path).ok()?.file_type().is_dir() {
+            return None;
+        }
+    }
+    let real = path.canonicalize().ok()?;
+    (real == path && real.starts_with(&root)).then_some(real)
+}
+
+/// Whether a separate account's sign-in file is in place: `<folder>/antigravity-acp/<file>`,
+/// where neither the folder nor the file is a link and both stay inside the account's folder,
+/// and (on Unix) only the folder's owner can read the file. A file others could read is made
+/// private first, through the file itself. Its contents are never read.
 pub fn sign_in_file_ok(folder: &Path) -> bool {
-    let path = folder.join(TAMMA_APP_DATA_DIR).join(TOKEN_FILE_NAME);
+    let Some(dir) = app_dir(folder, None) else {
+        return false;
+    };
+    let path = dir.join(TOKEN_FILE_NAME);
     let Ok(meta) = std::fs::symlink_metadata(&path) else {
         return false;
     };
-    if !meta.file_type().is_file() {
-        return false;
-    }
-    private_to_owner(folder, &path, &meta)
+    meta.file_type().is_file() && private_to_owner(&dir, &path, &meta)
 }
 
 #[cfg(unix)]
-fn private_to_owner(folder: &Path, path: &Path, meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
-    // Owned by whoever owns the account's folder.
-    if std::fs::metadata(folder).map(|m| m.uid()).ok() != Some(meta.uid()) {
+fn private_to_owner(dir: &Path, path: &Path, seen: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    // Opened only to look at and fix its permissions: never followed through a link, never
+    // waiting on something that isn't a file, and not one byte read.
+    let Ok(file) = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(path)
+    else {
         return false;
-    }
-    if meta.mode() & 0o077 != 0
-        && std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).is_err()
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    // The very file that was looked at, owned by whoever owns the account's folder.
+    let owner = std::fs::metadata(dir).map(|m| m.uid()).ok();
+    if !meta.is_file()
+        || (meta.dev(), meta.ino()) != (seen.dev(), seen.ino())
+        || owner != Some(meta.uid())
     {
         return false;
     }
-    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && m.mode() & 0o077 == 0)
+    if meta.mode() & 0o077 != 0
+        && file
+            .set_permissions(std::fs::Permissions::from_mode(0o600))
+            .is_err()
+    {
+        return false;
+    }
+    file.metadata().is_ok_and(|m| m.mode() & 0o077 == 0)
 }
 
+/// Windows keeps the file's access in its folder's ACL, which Tamma made private.
 #[cfg(not(unix))]
-fn private_to_owner(_folder: &Path, _path: &Path, _meta: &std::fs::Metadata) -> bool {
+fn private_to_owner(_dir: &Path, _path: &Path, _seen: &std::fs::Metadata) -> bool {
     true
 }
 
@@ -381,34 +437,83 @@ pub enum LogVerdict {
     Unknown,
 }
 
-/// Reads the log `agy` wrote for process `pid` in `<folder>/antigravity-acp/log`
-/// (`acp-server-<time>-<pid>.log`), looking only for two fixed phrases. No line is kept,
-/// returned or logged. Only that one folder is ever looked in.
-pub fn read_log_verdict(folder: &Path, pid: u32) -> LogVerdict {
-    let dir = folder.join(TAMMA_APP_DATA_DIR).join("log");
+/// How much clock difference between Tamma and the file system is allowed.
+const CLOCK_SKEW: Duration = Duration::from_secs(2);
+
+/// The account's `agy` logs as they were just before Tamma started a process: when, and how
+/// long each log already was. Only what that process writes afterwards can confirm its sign-in,
+/// so a log left by an earlier process with the same id never counts.
+#[derive(Debug, Clone)]
+pub struct LogBaseline {
+    folder: PathBuf,
+    started: SystemTime,
+    lengths: HashMap<std::ffi::OsString, u64>,
+}
+
+impl LogBaseline {
+    /// Taken right before the process is started.
+    pub fn before_launch(folder: PathBuf) -> LogBaseline {
+        let started = SystemTime::now();
+        let mut lengths = HashMap::new();
+        if let Some(dir) = app_dir(&folder, Some("log")) {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten().take(4096) {
+                    // `DirEntry::metadata` never follows a link.
+                    if let Ok(meta) = entry.metadata() {
+                        lengths.insert(entry.file_name(), meta.len());
+                    }
+                }
+            }
+        }
+        LogBaseline {
+            folder,
+            started,
+            lengths,
+        }
+    }
+
+    /// The account folder the logs are in.
+    pub fn folder(&self) -> &Path {
+        &self.folder
+    }
+}
+
+/// Reads only what was written after `baseline` to the log `agy` keeps for process `pid` in
+/// `<folder>/antigravity-acp/log` (`acp-server-<time>-<pid>.log`), looking only for two fixed
+/// phrases. No line is kept, returned or logged. Only that one folder is ever looked in.
+pub fn read_log_verdict(baseline: &LogBaseline, pid: u32) -> LogVerdict {
+    let Some(dir) = app_dir(&baseline.folder, Some("log")) else {
+        return LogVerdict::Unknown;
+    };
     let suffix = format!("-{pid}.log");
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return LogVerdict::Unknown;
     };
+    let not_before = baseline
+        .started
+        .checked_sub(CLOCK_SKEW)
+        .unwrap_or(baseline.started);
     let mut verdict = LogVerdict::Unknown;
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with("acp-server-") || !name.ends_with(&suffix) {
-            continue;
-        }
-        // A plain file only: never a link to somewhere else.
-        if !entry.file_type().is_ok_and(|t| t.is_file()) {
-            continue;
-        }
-        let Ok(file) = std::fs::File::open(entry.path()) else {
+        let Some(text_name) = name.to_str() else {
             continue;
         };
-        let mut bytes = Vec::new();
-        if file.take(MAX_LOG_BYTES).read_to_end(&mut bytes).is_err() {
+        if !text_name.starts_with("acp-server-") || !text_name.ends_with(&suffix) {
             continue;
         }
-        let text = String::from_utf8_lossy(&bytes);
+        // A plain file only (never a link), written to since the process started.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.modified().map_or(true, |m| m < not_before) {
+            continue;
+        }
+        let before = baseline.lengths.get(&name).copied().unwrap_or(0);
+        let from = if meta.len() >= before { before } else { 0 };
+        let Some(text) = read_from(&entry.path(), from) else {
+            continue;
+        };
         if text.contains(KEYRING_PHRASE) {
             return LogVerdict::Keyring;
         }
@@ -419,11 +524,31 @@ pub fn read_log_verdict(folder: &Path, pid: u32) -> LogVerdict {
     verdict
 }
 
-/// Confirms that the `agy` process `pid` signed in from the account's own file, waiting up to
-/// `timeout` for its log. Anything else, including no log or no process id, is an error: the
-/// caller stops before the prompt.
+/// A log's text from byte `from` on, bounded, opened without following a link.
+fn read_from(path: &Path, from: u64) -> Option<String> {
+    use std::io::{Seek, SeekFrom};
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let mut file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.seek(SeekFrom::Start(from)).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LOG_BYTES).read_to_end(&mut bytes).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Confirms that the `agy` process `pid`, started after `baseline`, signed in from the
+/// account's own file, waiting up to `timeout` for its log. Anything else, including no log or
+/// no process id, is an error: the caller stops before the prompt.
 pub fn confirm_own_sign_in(
-    folder: &Path,
+    baseline: &LogBaseline,
     pid: Option<u32>,
     timeout: Duration,
 ) -> Result<(), ProviderError> {
@@ -432,7 +557,7 @@ pub fn confirm_own_sign_in(
     };
     let deadline = Instant::now() + timeout;
     loop {
-        match read_log_verdict(folder, pid) {
+        match read_log_verdict(baseline, pid) {
             LogVerdict::OwnFile => return Ok(()),
             LogVerdict::Keyring => return Err(sign_in_unconfirmed()),
             LogVerdict::Unknown if Instant::now() >= deadline => return Err(sign_in_unconfirmed()),
@@ -462,14 +587,25 @@ mod tests {
         }
     }
 
-    fn write_log(folder: &Path, pid: u32, text: &str) {
+    fn log_path(folder: &Path, pid: u32) -> PathBuf {
         let dir = folder.join(TAMMA_APP_DATA_DIR).join("log");
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(
-            dir.join(format!("acp-server-20261202_063215-{pid}.log")),
-            text,
-        )
-        .unwrap();
+        dir.join(format!("acp-server-20261202_063215-{pid}.log"))
+    }
+
+    fn write_log(folder: &Path, pid: u32, text: &str) {
+        std::fs::write(log_path(folder, pid), text).unwrap();
+    }
+
+    fn append_log(folder: &Path, pid: u32, text: &str) {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(log_path(folder, pid))
+            .unwrap()
+            .write_all(text.as_bytes())
+            .unwrap();
     }
 
     const FILE_LINE: &str = "I1202 storage.go:1] Using file-based token storage because \
@@ -479,54 +615,106 @@ mod tests {
     fn the_log_of_this_very_process_decides() {
         let dir = tempfile::tempdir().unwrap();
         let g = dir.path();
-        assert_eq!(read_log_verdict(g, 4242), LogVerdict::Unknown);
+        let baseline = LogBaseline::before_launch(g.to_path_buf());
+        assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::Unknown);
         // Another process's log never counts, even one that says the right thing.
         write_log(g, 42420, FILE_LINE);
         write_log(g, 424, FILE_LINE);
-        assert_eq!(read_log_verdict(g, 4242), LogVerdict::Unknown);
+        assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::Unknown);
         write_log(g, 4242, "I1202 started\n");
-        assert_eq!(read_log_verdict(g, 4242), LogVerdict::Unknown);
+        assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::Unknown);
         write_log(g, 4242, FILE_LINE);
-        assert_eq!(read_log_verdict(g, 4242), LogVerdict::OwnFile);
-        assert!(confirm_own_sign_in(g, Some(4242), Duration::ZERO).is_ok());
+        assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::OwnFile);
+        assert!(confirm_own_sign_in(&baseline, Some(4242), Duration::ZERO).is_ok());
         // The keyring wins over anything else in the same log.
-        write_log(
-            g,
-            4242,
-            &format!("{FILE_LINE}I1202 auth.go:9] authenticated via keyring\n"),
-        );
-        assert_eq!(read_log_verdict(g, 4242), LogVerdict::Keyring);
-        let err = confirm_own_sign_in(g, Some(4242), Duration::from_secs(5)).unwrap_err();
+        append_log(g, 4242, "I1202 auth.go:9] authenticated via keyring\n");
+        assert_eq!(read_log_verdict(&baseline, 4242), LogVerdict::Keyring);
+        let err = confirm_own_sign_in(&baseline, Some(4242), Duration::from_secs(5)).unwrap_err();
         assert_eq!(err.kind, ErrorKind::CannotRun);
         assert_eq!(err.code, Some(ReasonCode::AgySignInUnconfirmed));
         assert_eq!(err.message, SIGN_IN_UNCONFIRMED_MESSAGE);
     }
 
+    /// A log an earlier process left under the same process id says nothing about this one:
+    /// only what is written after Tamma starts the process counts.
+    #[test]
+    fn a_stale_log_for_the_same_process_id_never_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path();
+        write_log(g, 77, FILE_LINE);
+        let baseline = LogBaseline::before_launch(g.to_path_buf());
+        assert_eq!(read_log_verdict(&baseline, 77), LogVerdict::Unknown);
+        // The new process writes to the same file, but not the phrase.
+        append_log(g, 77, "I1202 started again\n");
+        assert_eq!(read_log_verdict(&baseline, 77), LogVerdict::Unknown);
+        assert!(confirm_own_sign_in(&baseline, Some(77), Duration::from_millis(100)).is_err());
+        // Only once this process says so.
+        append_log(g, 77, FILE_LINE);
+        assert_eq!(read_log_verdict(&baseline, 77), LogVerdict::OwnFile);
+    }
+
+    /// A log not written since the process started is skipped, whatever it says.
+    #[test]
+    fn an_old_log_is_skipped_by_its_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let g = dir.path();
+        let mut baseline = LogBaseline::before_launch(g.to_path_buf());
+        write_log(g, 78, FILE_LINE);
+        assert_eq!(read_log_verdict(&baseline, 78), LogVerdict::OwnFile);
+        baseline.started = SystemTime::now() + Duration::from_secs(60);
+        assert_eq!(read_log_verdict(&baseline, 78), LogVerdict::Unknown);
+    }
+
     #[test]
     fn no_log_or_no_process_id_stops_before_the_prompt() {
         let dir = tempfile::tempdir().unwrap();
+        let baseline = LogBaseline::before_launch(dir.path().to_path_buf());
         let started = Instant::now();
-        let err = confirm_own_sign_in(dir.path(), Some(7), Duration::from_millis(150)).unwrap_err();
+        let err = confirm_own_sign_in(&baseline, Some(7), Duration::from_millis(150)).unwrap_err();
         assert!(started.elapsed() >= Duration::from_millis(150));
         assert_eq!(err.code, Some(ReasonCode::AgySignInUnconfirmed));
         write_log(dir.path(), 7, FILE_LINE);
-        assert!(confirm_own_sign_in(dir.path(), None, Duration::ZERO).is_err());
+        assert!(confirm_own_sign_in(&baseline, None, Duration::ZERO).is_err());
     }
 
     #[cfg(unix)]
     #[test]
-    fn a_linked_log_or_sign_in_file_never_counts() {
+    fn a_linked_log_folder_or_sign_in_file_never_counts() {
         let dir = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let real = elsewhere.path().join("x.log");
         std::fs::write(&real, FILE_LINE).unwrap();
+        let baseline = LogBaseline::before_launch(dir.path().to_path_buf());
         let logs = dir.path().join(TAMMA_APP_DATA_DIR).join("log");
         std::fs::create_dir_all(&logs).unwrap();
         std::os::unix::fs::symlink(&real, logs.join("acp-server-1-9.log")).unwrap();
-        assert_eq!(read_log_verdict(dir.path(), 9), LogVerdict::Unknown);
+        assert_eq!(read_log_verdict(&baseline, 9), LogVerdict::Unknown);
 
         let token = dir.path().join(TAMMA_APP_DATA_DIR).join(TOKEN_FILE_NAME);
         std::os::unix::fs::symlink(&real, &token).unwrap();
+        assert!(!sign_in_file_ok(dir.path()));
+
+        // A `log` folder that is a link to somewhere else.
+        std::fs::remove_dir_all(&logs).unwrap();
+        let other_logs = elsewhere.path().join("log");
+        std::fs::create_dir_all(&other_logs).unwrap();
+        std::fs::write(other_logs.join("acp-server-1-9.log"), FILE_LINE).unwrap();
+        std::os::unix::fs::symlink(&other_logs, &logs).unwrap();
+        assert_eq!(read_log_verdict(&baseline, 9), LogVerdict::Unknown);
+    }
+
+    /// The sign-in file counts only inside the account's own `antigravity-acp` folder: a linked
+    /// `antigravity-acp` pointing elsewhere is refused, even with a private file there.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_app_folder_never_counts() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let file = elsewhere.path().join(TOKEN_FILE_NAME);
+        std::fs::write(&file, "x").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(elsewhere.path(), dir.path().join(TAMMA_APP_DATA_DIR)).unwrap();
         assert!(!sign_in_file_ok(dir.path()));
     }
 

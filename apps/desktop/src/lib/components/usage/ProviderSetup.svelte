@@ -14,7 +14,7 @@
   import { normalizeLogin, normalizeSetup, type LoginView, type SetupReport } from "../../usage/provider-setup";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
-  import { cannotRunReason } from "../settings/providers/providerStatus";
+  import { cannotRunReason, signInBlocked } from "../settings/providers/providerStatus";
 
   let { instanceId, pollMs = 1_500, initialLogin = false, onClose }: { instanceId: string; pollMs?: number; initialLogin?: boolean; onClose?: (() => void) | undefined } = $props();
 
@@ -77,6 +77,9 @@
   async function signIn(): Promise<void> {
     busy = "login";
     error = null;
+    // A new sign-in opens its own Google page and takes a new code.
+    codeSent = false;
+    openedFor = null;
     try {
       const raw = await daemon.request("daemon_call", { op: { op: "provider_login_start", instance_id: instanceId } });
       track(normalizeLogin((raw as Record<string, unknown>)["login"]));
@@ -143,7 +146,8 @@
 
   const authKey = $derived(report ? (`providerSetup.auth.${report.auth.state}` as const) : null);
   // An account that can't run is never signed in here: it would replace someone else's sign-in.
-  const cannotRun = $derived(report?.auth.state === "cannot_run");
+  // An account that must sign in again (`agy_sign_in_unconfirmed`) can, here.
+  const cannotRun = $derived(signInBlocked(report?.auth.state, report?.auth.code));
   const canSignIn = $derived(report !== null && !cannotRun && (report.auth.state === "required" || report.loginMethod === "acp_authenticate") && login?.status !== "pending");
 </script>
 

@@ -76,6 +76,14 @@ export function cannotRunReason(code: string | null | undefined): string {
     : i18n.t("provider.cannotRun.other");
 }
 
+/** The reason code for an account that must sign in again (it can, here, unlike other stops). */
+export const SIGN_IN_AGAIN = "agy_sign_in_unconfirmed";
+
+/** Whether signing in here is off: the account can't run, and signing in wouldn't help. */
+export function signInBlocked(state: string | null | undefined, code: string | null | undefined): boolean {
+  return state === "cannot_run" && code !== SIGN_IN_AGAIN;
+}
+
 export function normalizeAccentColor(value: string | null | undefined): string | null {
   if (!value) return null;
   const trimmed = value.trim();
@@ -197,7 +205,7 @@ export function getProviderSummary(
       detail: detection.authDetail || `CLI (${detection.binaryName}) was not found on PATH.`,
     };
   }
-  if (detection.authState === "cannot_run") {
+  if (detection.authState === "cannot_run" || detection.authReason === SIGN_IN_AGAIN) {
     return {
       headline: i18n.t("provider.cannotRun"),
       detail: cannotRunReason(detection.authReason),

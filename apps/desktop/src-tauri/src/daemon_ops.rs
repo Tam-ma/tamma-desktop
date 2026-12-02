@@ -530,6 +530,10 @@ pub enum DaemonOp {
     ProviderAgyVersion {
         instance_id: String,
     },
+    /// The installed `agy` version and the newest one listed, read when needed.
+    ProviderAgyHint {
+        instance_id: String,
+    },
     /// Runs `agy update`, because the person pressed **Update agy**.
     ProviderAgyUpdate {
         instance_id: String,
@@ -2217,6 +2221,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.account.agy.version"
         }
+        DaemonOp::ProviderAgyHint { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.hint"
+        }
         DaemonOp::ProviderAgyUpdate { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
             "provider.account.agy.update"
@@ -3777,6 +3785,10 @@ mod tests {
             (
                 json!({"op": "provider_agy_version", "instance_id": "a"}),
                 "provider.account.agy.version",
+            ),
+            (
+                json!({"op": "provider_agy_hint", "instance_id": "a"}),
+                "provider.account.agy.hint",
             ),
             (
                 json!({"op": "provider_agy_update", "instance_id": "a"}),

@@ -3,8 +3,9 @@
 //! Tamma runs `agy acp --login --gemini-dir <account folder> --app-data-dir antigravity-acp`
 //! with the account's own-sign-in-file environment ([`super::antigravity_layout`]), as if over
 //! SSH (`SSH_CONNECTION`), so `agy` prints a Google link instead of waiting on a local browser.
-//! `BROWSER` names Tamma's own program ([`BrowserHelper`]), which only reports a link `agy` tries
-//! to open; it is checked before every sign-in.
+//! `BROWSER` is the plain path of Tamma's own program ([`BrowserHelper`]): no shell, no
+//! arguments, no `%s`. Run with the link as its one argument and [`HELPER_ENV`] set, it only
+//! reports the link. It is checked before every sign-in.
 //!
 //! Tamma accepts only a Google sign-in link that sends the person back to Antigravity's own
 //! code page ([`parse_authorization_url`]). Settings opens it and shows a code field. The code
@@ -39,8 +40,9 @@ pub const CODE_PROMPTS: &[&str] = &[
 /// Where the Google page sends the person: Antigravity's page that shows the code.
 pub const CODE_REDIRECT_URI: &str = "https://antigravity.google/oauth-callback";
 
-/// The argument that makes Tamma's own program report a link instead of opening it.
-pub const HELPER_FLAG: &str = "--agy-sign-in-link";
+/// The variable that makes Tamma's own program report a link instead of opening it, when it is
+/// run with the link as its one argument (`<program> <url>`), the way a `BROWSER` is run.
+pub const HELPER_ENV: &str = "TAMMA_AGY_SIGN_IN_LINK";
 
 /// What the helper writes before the link, on standard error.
 pub const LINK_MARKER: &str = "__TAMMA_AGY_SIGN_IN_LINK__";
@@ -54,11 +56,31 @@ const MAX_LINK: usize = 16 * 1024;
 /// How long the whole sign-in may take.
 pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
-/// The sign-in a link belongs to: where it returns, and its one-time `state`.
+/// The sign-in a link belongs to: the link as Tamma parsed it, where it returns, and its
+/// one-time `state`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PendingAuth {
+    link: String,
     redirect_uri: String,
     state: String,
+}
+
+impl PendingAuth {
+    /// The link, normalized: what Settings opens. Never the raw text `agy` printed.
+    pub fn link(&self) -> &str {
+        &self.link
+    }
+}
+
+/// Whether `text` has whitespace or a control character anywhere.
+fn has_space_or_control(text: &str) -> bool {
+    text.chars().any(|c| c.is_whitespace() || c.is_control())
+}
+
+/// The characters a pasted code may have: ASCII letters and digits, and `-_./~`.
+fn code_chars(text: &str) -> bool {
+    text.chars()
+        .all(|c| c.is_ascii_alphanumeric() || "-_./~".contains(c))
 }
 
 impl std::fmt::Debug for PendingAuth {
@@ -77,7 +99,7 @@ fn single<'a>(url: &'a reqwest::Url, key: &str) -> Option<std::borrow::Cow<'a, s
 /// `https://accounts.google.com/o/oauth2/auth`, `response_type=code`, one `state` and
 /// `redirect_uri=https://antigravity.google/oauth-callback`. No user, password or fragment.
 pub fn parse_authorization_url(raw: &str) -> Option<PendingAuth> {
-    if raw.len() > MAX_LINK || raw.chars().any(char::is_whitespace) {
+    if raw.len() > MAX_LINK || has_space_or_control(raw) {
         return None;
     }
     let url = reqwest::Url::parse(raw).ok()?;
@@ -97,44 +119,39 @@ pub fn parse_authorization_url(raw: &str) -> Option<PendingAuth> {
         return None;
     }
     let state = single(&url, "state")?;
-    if state.is_empty() || state.len() > 512 || state.chars().any(char::is_whitespace) {
+    if state.is_empty() || state.len() > 512 || has_space_or_control(&state) {
         return None;
     }
     Some(PendingAuth {
+        link: url.as_str().to_owned(),
         redirect_uri: CODE_REDIRECT_URI.to_owned(),
         state: state.into_owned(),
     })
 }
 
-/// What may go to `agy` as the code: the code itself (`^[\w./~-]{1,2048}$`), or the address of
-/// Antigravity's code page for this very sign-in (same `state`, one `code`). `None` otherwise,
-/// including anything with a line break.
+/// What may go to `agy` as the code: the code itself (ASCII letters and digits and `-_./~`, at
+/// most 2048), or the address of Antigravity's code page for this very sign-in (same `state`,
+/// one such `code`, no fragment), normalized. `None` otherwise, including anything with a line
+/// break or another control character.
 pub fn login_response(pending: &PendingAuth, response: &str) -> Option<String> {
     let value = response.trim();
-    let plain = (1..=2048).contains(&value.len())
-        && value
-            .chars()
-            .all(|c| c.is_alphanumeric() || c == '_' || ".~/-".contains(c));
-    if plain {
-        return Some(value.to_owned());
-    }
-    if value.len() > MAX_LINK || value.chars().any(char::is_whitespace) {
+    if value.is_empty() || value.len() > MAX_LINK || has_space_or_control(value) {
         return None;
     }
+    if value.len() <= 2048 && code_chars(value) {
+        return Some(value.to_owned());
+    }
     let url = reqwest::Url::parse(value).ok()?;
-    let base = format!(
-        "{}://{}{}",
-        url.scheme(),
-        url.host_str().unwrap_or_default(),
-        url.path()
-    );
-    let ok = base == pending.redirect_uri
+    let ok = url.scheme() == "https"
+        && url.host_str() == Some("antigravity.google")
         && url.port().is_none()
+        && format!("https://antigravity.google{}", url.path()) == pending.redirect_uri
         && url.username().is_empty()
         && url.password().is_none()
+        && url.fragment().is_none()
         && single(&url, "state").is_some_and(|s| s == pending.state.as_str())
-        && single(&url, "code").is_some_and(|c| !c.is_empty());
-    ok.then(|| value.to_owned())
+        && single(&url, "code").is_some_and(|c| (1..=2048).contains(&c.len()) && code_chars(&c));
+    ok.then(|| url.as_str().to_owned())
 }
 
 #[derive(Default)]
@@ -215,13 +232,17 @@ fn wipe(code: String) {
 }
 
 /// What Tamma's own program prints when `agy` asks it to open `url`: the line for standard
-/// error, or `None` when these are not the helper's arguments (`<program> --agy-sign-in-link
-/// <url>`).
-pub fn helper_line(args: &[OsString]) -> Option<String> {
+/// error, or `None` when this isn't the helper's run (`<program> <url>` with [`HELPER_ENV`] set
+/// to `1`, passed here as `flag`).
+pub fn helper_line(args: &[OsString], flag: Option<&std::ffi::OsStr>) -> Option<String> {
+    if flag.is_none_or(|f| f != "1") {
+        return None;
+    }
     match args {
-        [_, flag, url] if flag == HELPER_FLAG => {
+        [_, url] => {
             let url = url.to_str()?;
-            (url.len() <= MAX_LINK).then(|| format!("{LINK_MARKER}{}", serde_json::json!(url)))
+            (url.len() <= MAX_LINK && !has_space_or_control(url))
+                .then(|| format!("{LINK_MARKER}{}", serde_json::json!(url)))
         }
         _ => None,
     }
@@ -234,7 +255,7 @@ pub struct BrowserHelper {
 }
 
 impl BrowserHelper {
-    /// `program` must answer [`HELPER_FLAG`] the way [`helper_line`] says.
+    /// `program` must answer the way [`helper_line`] says.
     pub fn new(program: PathBuf) -> BrowserHelper {
         BrowserHelper { program }
     }
@@ -244,26 +265,36 @@ impl BrowserHelper {
         std::env::current_exe().ok().map(BrowserHelper::new)
     }
 
-    /// The `BROWSER` value: the program, the flag and `%s`, quoted. `None` when the path cannot
-    /// be quoted safely (a list separator, a quote, `%` or a line break in it).
+    /// The `BROWSER` value: the program's plain path, which `agy` runs with the link as its
+    /// argument. However `agy` reads it (one program, a list, a command split on spaces), it
+    /// names only this program. `None` when the path has anything that could be read another
+    /// way: a space, a quote, `%`, `$`, a list separator or a control character.
     fn browser_value(&self) -> Option<String> {
         let path = self.program.to_str()?;
-        let bad = if cfg!(windows) { ";\"%" } else { ":'%" };
-        if path.chars().any(|c| bad.contains(c) || c.is_control()) {
-            return None;
-        }
-        Some(if cfg!(windows) {
-            format!("\"{path}\" {HELPER_FLAG} %s")
+        let safe = |c: char| {
+            c.is_ascii_alphanumeric()
+                || "-_./+@".contains(c)
+                || (cfg!(windows) && c == '\\')
+                || (!c.is_ascii() && !c.is_whitespace() && !c.is_control())
+        };
+        let (drive, rest) = if cfg!(windows) {
+            match path.as_bytes() {
+                [d, b':', ..] if d.is_ascii_alphabetic() => path.split_at(2),
+                _ => ("", path),
+            }
         } else {
-            format!("'{path}' {HELPER_FLAG} %s")
-        })
+            ("", path)
+        };
+        (self.program.is_absolute() && !rest.is_empty() && rest.chars().all(safe))
+            .then(|| format!("{drive}{rest}"))
     }
 
-    /// Runs the helper with a link that never resolves and checks it only reports it.
-    fn preflight(&self, env: &std::collections::BTreeMap<String, String>) -> bool {
+    /// Runs the helper the way `agy` would, with a link that never resolves, and checks it
+    /// only reports it.
+    fn preflight(&self, browser: &str, env: &std::collections::BTreeMap<String, String>) -> bool {
         let Ok(out) = crate::detect::run_probe_command(
-            &self.program.to_string_lossy(),
-            &[HELPER_FLAG.to_owned(), PREFLIGHT_URL.to_owned()],
+            browser,
+            &[PREFLIGHT_URL.to_owned()],
             &env.clone().into_iter().collect::<Vec<_>>(),
             None,
             Duration::from_secs(10),
@@ -360,26 +391,26 @@ fn sign_in(
     })?;
     let mut env = super::acp::antigravity_launch_env(ctx)?;
     antigravity_layout::own_sign_in_env(&mut env, &folder);
-    env.insert(
-        antigravity_layout::DISABLE_AUTO_UPDATE_ENV.into(),
-        "true".into(),
-    );
+    antigravity_layout::agy_env(&mut env);
     let ssh = std::env::var("SSH_CONNECTION")
         .ok()
         .filter(|v| !v.trim().is_empty() && !v.contains(['\n', '\r', '\0']))
         .unwrap_or_else(|| "127.0.0.1 0 127.0.0.1 0".to_owned());
-    env.insert("SSH_CONNECTION".into(), ssh);
-    env.insert("PYTHONUNBUFFERED".into(), "1".into());
+    antigravity_layout::set_env(&mut env, "SSH_CONNECTION", &ssh);
+    antigravity_layout::set_env(&mut env, "PYTHONUNBUFFERED", "1");
+    antigravity_layout::set_env(&mut env, HELPER_ENV, "1");
     let browser = helper
-        .and_then(BrowserHelper::browser_value)
-        .filter(|_| helper.is_some_and(|h| h.preflight(&env)))
+        .and_then(|h| {
+            h.browser_value()
+                .filter(|browser| h.preflight(browser, &env))
+        })
         .ok_or_else(|| {
             failed(
                 ErrorKind::Unavailable,
                 "Tamma couldn't prepare the sign-in page safely",
             )
         })?;
-    env.insert("BROWSER".into(), browser);
+    antigravity_layout::set_env(&mut env, "BROWSER", &browser);
     std::fs::create_dir_all(folder.join(antigravity_layout::TAMMA_APP_DATA_DIR)).map_err(|e| {
         failed(
             ErrorKind::Unavailable,
@@ -428,9 +459,10 @@ fn sign_in(
             if let Some(url) = link_in(&line) {
                 if let Some(pending) = parse_authorization_url(&url) {
                     linked = true;
+                    let link = pending.link().to_owned();
                     inbox.expect(pending);
                     progress(LoginProgress {
-                        verification_uri: Some(url),
+                        verification_uri: Some(link),
                         awaiting_code: Some(true),
                         message: Some(
                             "Sign in on the Google page, then paste the code it shows".into(),
@@ -524,7 +556,7 @@ mod tests {
         std::fs::write(
             &path,
             format!(
-                "#!/bin/sh\n[ \"$1\" = \"{HELPER_FLAG}\" ] || exit 2\nprintf '%s\"%s\"\\n' '{LINK_MARKER}' \"$2\" >&2\n"
+                "#!/bin/sh\n[ \"${HELPER_ENV}\" = 1 ] && [ $# = 1 ] || exit 2\nprintf '%s\"%s\"\\n' '{LINK_MARKER}' \"$1\" >&2\n"
             ),
         )
         .unwrap();
@@ -539,6 +571,13 @@ mod tests {
     fn only_google_links_back_to_the_code_page_are_taken() {
         let pending = parse_authorization_url(LINK).expect("the link agy prints");
         assert_eq!(pending.state, "s-123");
+        // What Settings opens is the parsed link, never the raw text.
+        assert_eq!(pending.link(), reqwest::Url::parse(LINK).unwrap().as_str());
+        let odd = LINK.replace("accounts.google.com", "ACCOUNTS.google.com");
+        assert_eq!(
+            parse_authorization_url(&odd).unwrap().link(),
+            pending.link()
+        );
         for bad in [
             // Another host, path, scheme or port.
             LINK.replace("accounts.google.com", "accounts.google.com.evil.example"),
@@ -554,6 +593,8 @@ mod tests {
             LINK.replace("https://", "https://me@"),
             format!("{LINK}#x"),
             format!("{LINK} trailing"),
+            format!("{LINK}\u{7}"),
+            LINK.replace("s-123", "s-1%0A23"),
         ] {
             assert!(parse_authorization_url(&bad).is_none(), "{bad}");
         }
@@ -568,15 +609,30 @@ mod tests {
         );
         let page = "https://antigravity.google/oauth-callback?state=s-123&code=4/0Ab";
         assert_eq!(login_response(&pending, page).as_deref(), Some(page));
+        // Sent normalized.
+        assert_eq!(
+            login_response(
+                &pending,
+                "https://ANTIGRAVITY.google/oauth-callback?state=s-123&code=4/0Ab"
+            )
+            .as_deref(),
+            Some(page)
+        );
         for bad in [
             "",
             "two words",
             "code\nmore",
+            "code\u{7}",
             "rm -rf /",
+            "c\u{f3}digo",
+            "4/0Ab$(x)",
             "https://antigravity.google/oauth-callback?state=other&code=4/0Ab",
             "https://evil.example/oauth-callback?state=s-123&code=4/0Ab",
             "https://antigravity.google/oauth-callback?state=s-123",
             "https://antigravity.google/oauth-callback?state=s-123&code=a&code=b",
+            "https://antigravity.google/oauth-callback?state=s-123&code=4/0Ab#more",
+            "https://antigravity.google/oauth-callback?state=s-123&code=4%0A0Ab",
+            "http://antigravity.google/oauth-callback?state=s-123&code=4/0Ab",
         ] {
             assert!(login_response(&pending, bad).is_none(), "{bad:?}");
         }
@@ -616,33 +672,78 @@ mod tests {
     #[test]
     fn the_helper_reports_a_link_and_nothing_else() {
         let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
+        let on = Some(std::ffi::OsStr::new("1"));
         assert_eq!(
-            helper_line(&args(&["tammad", HELPER_FLAG, "https://x.example/a"])).as_deref(),
+            helper_line(&args(&["tammad", "https://x.example/a"]), on).as_deref(),
             Some(format!("{LINK_MARKER}\"https://x.example/a\"").as_str())
         );
-        assert_eq!(helper_line(&args(&["tammad"])), None);
-        assert_eq!(helper_line(&args(&["tammad", "run"])), None);
-        assert_eq!(helper_line(&args(&["tammad", HELPER_FLAG, "a", "b"])), None);
+        // Only when asked to, with the link alone.
+        assert_eq!(
+            helper_line(&args(&["tammad", "https://x.example/a"]), None),
+            None
+        );
+        assert_eq!(
+            helper_line(
+                &args(&["tammad", "https://x.example/a"]),
+                Some("0".as_ref())
+            ),
+            None
+        );
+        assert_eq!(helper_line(&args(&["tammad"]), on), None);
+        assert_eq!(helper_line(&args(&["tammad", "a", "b"]), on), None);
+        assert_eq!(helper_line(&args(&["tammad", "a\nb"]), on), None);
     }
 
     #[cfg(unix)]
     #[test]
     fn a_helper_that_does_more_than_report_fails_the_check() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(test_helper(dir.path()).preflight(&Default::default()));
+        let env: std::collections::BTreeMap<String, String> =
+            [(HELPER_ENV.to_owned(), "1".to_owned())].into();
+        let helper = test_helper(dir.path());
+        let browser = helper.browser_value().unwrap();
+        assert!(helper.preflight(&browser, &env));
         let noisy = dir.path().join("noisy");
         std::fs::write(&noisy, "#!/bin/sh\necho opened\n").unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(!BrowserHelper::new(noisy).preflight(&Default::default()));
-        assert!(BrowserHelper::new(PathBuf::from("/a:b/tammad"))
-            .browser_value()
-            .is_none());
-        assert_eq!(
-            BrowserHelper::new(PathBuf::from("/opt/tamma/tammad"))
-                .browser_value()
-                .as_deref(),
-            Some("'/opt/tamma/tammad' --agy-sign-in-link %s")
-        );
+        let noisy = BrowserHelper::new(noisy);
+        assert!(!noisy.preflight(&noisy.browser_value().unwrap(), &env));
+    }
+
+    #[test]
+    fn browser_is_a_plain_path_or_nothing() {
+        let value = |p: &str| BrowserHelper::new(PathBuf::from(p)).browser_value();
+        if cfg!(windows) {
+            assert_eq!(
+                value(r"C:\Tamma\tammad.exe").as_deref(),
+                Some(r"C:\Tamma\tammad.exe")
+            );
+            for bad in [
+                r"C:\Program Files\Tamma\tammad.exe",
+                r"C:\a;b\tammad.exe",
+                r"C:\%x%\tammad.exe",
+            ] {
+                assert_eq!(value(bad), None, "{bad}");
+            }
+        } else {
+            assert_eq!(
+                value("/opt/tamma/tammad").as_deref(),
+                Some("/opt/tamma/tammad")
+            );
+            for bad in [
+                "/a:b/tammad",
+                "/My Apps/tammad",
+                "/a'b/tammad",
+                "/a\"b/tammad",
+                "/a%s/tammad",
+                "/a$HOME/tammad",
+                "/a`x`/tammad",
+                "/a\nb/tammad",
+                "relative/tammad",
+            ] {
+                assert_eq!(value(bad), None, "{bad:?}");
+            }
+        }
     }
 }

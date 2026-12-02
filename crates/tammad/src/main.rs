@@ -104,10 +104,14 @@ fn print_json(value: serde_json::Value) {
 }
 
 fn main() -> ExitCode {
-    // `agy` runs this program as its `BROWSER` while a separate Antigravity account signs in:
-    // it only reports the link back, and never opens anything.
+    // `agy` runs this program as its `BROWSER` while a separate Antigravity account signs in
+    // (the link as its one argument, `TAMMA_AGY_SIGN_IN_LINK=1`): it only reports the link
+    // back, and never opens anything.
     let argv: Vec<OsString> = std::env::args_os().collect();
-    if let Some(line) = tamma_providers::drivers::antigravity_login::helper_line(&argv) {
+    let flag = std::env::var_os(tamma_providers::drivers::antigravity_login::HELPER_ENV);
+    if let Some(line) =
+        tamma_providers::drivers::antigravity_login::helper_line(&argv, flag.as_deref())
+    {
         eprintln!("{line}");
         return ExitCode::SUCCESS;
     }

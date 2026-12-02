@@ -108,39 +108,108 @@ describe("signing in with the code from the Google page", () => {
   }
 });
 
+describe("an account that must sign in again", () => {
+  const detection = (state: string) =>
+    normalizeDetection({ driver: "antigravity", installed: true, binary_name: "agy", auth_state: state, auth_reason: "agy_sign_in_unconfirmed", login_flow: "code" })!;
+  const instance = () => normalizeProviderInstance({ instance_id: "agy-work", driver: "antigravity", display_name: "Antigravity", account_home: "isolated" })!;
+
+  for (const locale of ["en", "ar"] as const) {
+    it(`says why and offers Sign in (${locale})`, () => {
+      locales();
+      i18n.setLocale(locale);
+      vi.spyOn(daemon, "request").mockResolvedValue({});
+      for (const state of ["required", "cannot_run"]) {
+        render(ProviderAuthenticationSection, { props: { instance: instance(), detection: detection(state), onRefreshDetection: async () => {} } });
+        expect(screen.getByTestId("provider-auth-section")).toHaveTextContent(i18n.t("provider.cannotRun.agy_sign_in_unconfirmed"));
+        expect(screen.getByTestId("provider-signin-btn")).toBeInTheDocument();
+        cleanup();
+      }
+    });
+  }
+
+  it("offers Sign in from the setup check, and a new sign-in asks for a new code", async () => {
+    const report = {
+      instance_id: "agy-work", provider: "Google", ready: false, login: "acp_authenticate", models: 0,
+      auth: { state: "required", detail: "Sign in to this account again.", code: "agy_sign_in_unconfirmed" },
+      steps: [{ id: "auth", title: "Sign in", detail: "", done: false }],
+    };
+    let n = 0;
+    let submitted = false;
+    const view = (id: string, extra: Record<string, unknown>) => ({ login_id: id, instance_id: "agy-work", status: "pending", verification_uri: GOOGLE, awaiting_code: false, detail: "x", ...extra });
+    vi.spyOn(daemon, "request").mockImplementation(async (_m, params) => {
+      const op = (params as { op: Op }).op;
+      if (op["op"] === "provider_setup_check") return report;
+      if (op["op"] === "provider_login_start") {
+        n += 1;
+        // The second sign-in hasn't asked for its code yet.
+        return { login: view(`l${n}`, { awaiting_code: n === 1 }), started: true };
+      }
+      if (op["op"] === "provider_login_submit_code") {
+        submitted = true;
+        return { login: view("l1", {}) };
+      }
+      // The first sign-in fails after its code; the second one is still starting.
+      if (op["login_id"] === "l1") return { login: view("l1", submitted ? { status: "failed" } : { awaiting_code: true }) };
+      return { login: view("l2", {}) };
+    });
+    render(ProviderSetup, { props: { instanceId: "agy-work", pollMs: 5 } });
+    await userEvent.click(screen.getByRole("button", { name: i18n.t("providerSetup.check") }));
+    await userEvent.click(await screen.findByRole("button", { name: i18n.t("providerSetup.signIn") }));
+    await userEvent.type(await screen.findByTestId("login-code-input"), "4/first");
+    await userEvent.click(screen.getByTestId("login-code-submit"));
+    await waitFor(() => expect(screen.getByTestId("login-status")).toHaveAttribute("data-status", "failed"));
+    expect(openExternal).toHaveBeenCalledTimes(1);
+
+    await userEvent.click(await screen.findByRole("button", { name: i18n.t("providerSetup.signIn") }));
+    await waitFor(() => expect(screen.getByTestId("login-status")).toHaveAttribute("data-status", "pending"));
+    // Not "checking the code": this sign-in has no code yet.
+    expect(screen.queryByTestId("login-code-checking")).toBeNull();
+  });
+});
+
 describe("keeping agy up to date", () => {
   for (const locale of ["en", "ar"] as const) {
     it(`shows the version and a newer listed one, and updates only when pressed (${locale})`, async () => {
       locales();
       i18n.setLocale(locale);
       let installed = "1.5.16";
+      let hintRead = false;
       const spy = vi.spyOn(daemon, "request").mockImplementation(async (_m, params) => {
         const op = (params as { op: Op }).op;
         if (op["op"] === "provider_agy_update") {
           installed = "1.5.22";
           return { updated: true, installed };
         }
-        return { installed, latest_listed: "1.5.22", newer_listed: installed !== "1.5.22" };
+        if (op["op"] === "provider_agy_version" && !hintRead) return { installed, latest_listed: null, hint_read: false, newer_listed: false };
+        hintRead = true;
+        return { installed, latest_listed: "1.5.22", hint_read: true, newer_listed: installed !== "1.5.22" };
       });
       const onUpdated = vi.fn(async () => {});
       render(AgyUpdates, { props: { instanceId: "agy-work", onUpdated } });
       await waitFor(() => expect(screen.getByTestId("agy-version")).toHaveTextContent("agy 1.5.16"));
-      expect(screen.getByTestId("agy-newer")).toHaveTextContent(i18n.t("agy.newer", { version: "1.5.22" }));
+      await waitFor(() => expect(screen.getByTestId("agy-newer")).toHaveTextContent(i18n.t("agy.newer", { version: "1.5.22" })));
       expect(screen.getByTestId("agy-updates")).toHaveTextContent(i18n.t("agy.updateNote"));
-      expect(ops(spy).map((o) => o["op"])).toEqual(["provider_agy_version"]);
+      expect(ops(spy).map((o) => o["op"])).toEqual(["provider_agy_version", "provider_agy_hint"]);
 
       await userEvent.click(screen.getByRole("button", { name: i18n.t("agy.update") }));
       await waitFor(() => expect(screen.getByTestId("agy-updated")).toHaveTextContent(i18n.t("agy.updated", { version: "1.5.22" })));
       expect(ops(spy).filter((o) => o["op"] === "provider_agy_update")).toEqual([{ op: "provider_agy_update", instance_id: "agy-work" }]);
+      // The kept reading comes with the version: the web isn't read again.
+      expect(ops(spy).filter((o) => o["op"] === "provider_agy_hint")).toHaveLength(1);
       expect(screen.queryByTestId("agy-newer")).toBeNull();
       expect(onUpdated).toHaveBeenCalledTimes(1);
     });
   }
 
-  it("shows no hint when nothing newer is listed", async () => {
-    vi.spyOn(daemon, "request").mockResolvedValue({ installed: "1.5.22", latest_listed: "1.5.16", newer_listed: false });
+  it("shows the version even when the hint can't be read", async () => {
+    vi.spyOn(daemon, "request").mockImplementation(async (_m, params) => {
+      const op = (params as { op: Op }).op;
+      if (op["op"] === "provider_agy_hint") throw new Error("timed out");
+      return { installed: "1.5.22", latest_listed: null, hint_read: false, newer_listed: false };
+    });
     render(AgyUpdates, { props: { instanceId: "agy-work" } });
     await waitFor(() => expect(screen.getByTestId("agy-version")).toHaveTextContent("agy 1.5.22"));
     expect(screen.queryByTestId("agy-newer")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 });

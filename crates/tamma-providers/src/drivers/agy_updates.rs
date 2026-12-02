@@ -20,6 +20,18 @@ pub const CHANGELOG_URL: &str = "https://antigravity.google/docs/changelog.md";
 /// How long one reading of the hint is kept.
 const HINT_TTL: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// How long a failed reading is kept, so the next try isn't hours away.
+const FAILED_HINT_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// How long one reading may take.
+pub const HINT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The most redirects one reading follows.
+const MAX_REDIRECTS: usize = 3;
+
+/// The only other host a redirect may lead to.
+const CHANGELOG_HOST: &str = "antigravity.google";
+
 /// The most of the changelog Tamma reads.
 const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
 
@@ -27,19 +39,36 @@ const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 /// The newest `agy` version listed, as `X.Y.Z`. The one place the hint comes from: changing
-/// where it comes from changes only this function.
+/// where it comes from changes only this function. It may fetch, so it never runs while the
+/// person waits for the installed version ([`cached_listed`] does).
 pub fn latest_listed() -> Option<String> {
     cached(|| fetch_text(CHANGELOG_URL).and_then(|text| parse_changelog(&text)))
 }
 
+/// The hint from the last reading, when it is still fresh. Never fetches. `None` when there is
+/// no fresh reading; `Some(None)` when the last reading found nothing.
+pub fn cached_listed() -> Option<Option<String>> {
+    CACHE
+        .lock()
+        .ok()?
+        .as_ref()
+        .filter(|(at, value)| at.elapsed() < ttl(value))
+        .map(|(_, value)| value.clone())
+}
+
+static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+
+fn ttl(value: &Option<String>) -> Duration {
+    if value.is_some() {
+        HINT_TTL
+    } else {
+        FAILED_HINT_TTL
+    }
+}
+
 fn cached(read: impl FnOnce() -> Option<String>) -> Option<String> {
-    static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
-    if let Ok(g) = CACHE.lock() {
-        if let Some((at, value)) = g.as_ref() {
-            if at.elapsed() < HINT_TTL {
-                return value.clone();
-            }
-        }
+    if let Some(value) = cached_listed() {
+        return value;
     }
     let value = read();
     if let Ok(mut g) = CACHE.lock() {
@@ -48,10 +77,32 @@ fn cached(read: impl FnOnce() -> Option<String>) -> Option<String> {
     value
 }
 
+/// Whether a redirect from `from` may be followed to `to`: https only, to the same host or
+/// [`CHANGELOG_HOST`].
+fn redirect_allowed(from: &reqwest::Url, to: &reqwest::Url) -> bool {
+    to.scheme() == "https"
+        && to
+            .host_str()
+            .is_some_and(|h| Some(h) == from.host_str() || h.eq_ignore_ascii_case(CHANGELOG_HOST))
+}
+
 fn fetch_text(url: &str) -> Option<String> {
+    let policy = reqwest::redirect::Policy::custom(|attempt| {
+        let allowed = attempt.previous().len() <= MAX_REDIRECTS
+            && attempt
+                .previous()
+                .last()
+                .is_some_and(|from| redirect_allowed(from, attempt.url()));
+        if allowed {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    });
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none())
+        .timeout(HINT_TIMEOUT)
+        .redirect(policy)
+        .https_only(true)
         .build()
         .ok()?;
     let resp = client.get(url).send().ok()?;
@@ -151,7 +202,14 @@ mod tests {
     }
 
     #[test]
-    fn a_hint_is_read_once_and_kept() {
+    fn a_hint_is_read_once_and_kept_and_a_failure_only_briefly() {
+        // One test owns the shared cache, so nothing else races it.
+        *CACHE.lock().unwrap() = None;
+        assert_eq!(
+            cached_listed(),
+            None,
+            "nothing read yet: never fetched here"
+        );
         let mut calls = 0;
         let first = cached(|| {
             calls += 1;
@@ -163,6 +221,33 @@ mod tests {
         });
         assert_eq!(first, second);
         assert_eq!(calls, 1);
+        assert_eq!(cached_listed(), Some(Some("1.5.30".to_owned())));
+
+        // A failed reading is kept for minutes, not hours.
+        let old = Instant::now()
+            .checked_sub(Duration::from_secs(10 * 60))
+            .unwrap();
+        *CACHE.lock().unwrap() = Some((old, None));
+        assert_eq!(cached_listed(), None);
+        *CACHE.lock().unwrap() = Some((old, Some("1.5.30".to_owned())));
+        assert_eq!(cached_listed(), Some(Some("1.5.30".to_owned())));
+        *CACHE.lock().unwrap() = None;
+    }
+
+    #[test]
+    fn redirects_stay_on_https_and_the_changelog_host() {
+        let from = reqwest::Url::parse(CHANGELOG_URL).unwrap();
+        let ok = |to: &str| redirect_allowed(&from, &reqwest::Url::parse(to).unwrap());
+        assert!(ok("https://antigravity.google/docs/changelog"));
+        assert!(ok("https://ANTIGRAVITY.google/x"));
+        assert!(!ok("http://antigravity.google/docs/changelog.md"));
+        assert!(!ok("https://antigravity.google.example.com/x"));
+        assert!(!ok("https://example.com/changelog.md"));
+        let cdn = reqwest::Url::parse("https://cdn.example.com/a").unwrap();
+        assert!(redirect_allowed(
+            &cdn,
+            &reqwest::Url::parse("https://cdn.example.com/b").unwrap()
+        ));
     }
 
     #[cfg(unix)]

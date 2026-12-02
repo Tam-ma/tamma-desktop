@@ -20,7 +20,7 @@
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
 //! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
-//! | `provider.account.agy.version` / `agy.update` | The installed `agy` version and the newest one listed; `agy update` on the person's request (update: Desktop session only) |
+//! | `provider.account.agy.version` / `agy.hint` / `agy.update` | The installed `agy` version at once (with the newest one listed, when a recent reading is kept); the newest one listed, read when needed; `agy update` on the person's request (update: Desktop session only) |
 //! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
 //! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
 //! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
@@ -285,6 +285,7 @@ fn call(
         "provider.account.agy.version" => {
             hub.agy_version(&params::<InstanceParams>(raw)?.instance_id)
         }
+        "provider.account.agy.hint" => hub.agy_hint(&params::<InstanceParams>(raw)?.instance_id),
         "provider.account.agy.update" => {
             hub.agy_update(&params::<InstanceParams>(raw)?.instance_id)
         }

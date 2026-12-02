@@ -69,7 +69,11 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "TAMMA_USER_SESSION_SECRET",
     "TAMMA_USER_SESSION",
     "TAMMA_CONSENT_EXECUTABLE",
+    // Where agy keeps its sign-in, and whether it updates itself: Tamma sets these.
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "GEMINI_HOME",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONPATH",

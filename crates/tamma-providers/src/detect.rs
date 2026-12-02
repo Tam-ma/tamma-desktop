@@ -610,6 +610,16 @@ pub fn detect_account(
     own_folder: Option<&Path>,
     now_ms: i64,
 ) -> DriverDetection {
+    // Every agy run Tamma makes has automatic updates off: updates happen only from Settings.
+    let agy_env;
+    let env = if *driver == DriverKind::Antigravity {
+        let mut pairs = env.to_vec();
+        crate::drivers::antigravity_layout::agy_env_pairs(&mut pairs);
+        agy_env = pairs;
+        agy_env.as_slice()
+    } else {
+        env
+    };
     let candidates = driver_binary_candidates(driver);
     let override_clean = binary_override.map(str::trim).filter(|s| !s.is_empty());
     let default_name = candidates.first().copied().unwrap_or("");

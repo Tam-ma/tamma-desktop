@@ -1195,9 +1195,13 @@ fn antigravity_session_new_streaming_mcp_and_isolated_env() {
     #[cfg(unix)]
     {
         let link = gemini_home.join("config/skills");
+        // Linked to the resolved path, not through any link of the person's.
         assert_eq!(
             std::fs::read_link(&link).unwrap(),
-            user_home.join(".gemini/config/skills")
+            user_home
+                .canonicalize()
+                .unwrap()
+                .join(".gemini/config/skills")
         );
         assert!(link.join("review").is_dir());
     }
@@ -1228,6 +1232,45 @@ fn antigravity_launch_env_keeps_overrides_and_pins_private_profile() {
         if *k != "GEMINI_HOME" && *k != "AGY_ACP_FORCE_FILE_STORAGE" {
             assert!(env.keys().all(|e| !e.eq_ignore_ascii_case(k)), "{k}");
         }
+    }
+}
+
+/// The normal sign-in and an account with its own folder lose the same variables as a separate
+/// account, in any case, and Tamma's own values win over any case variant.
+#[test]
+fn every_antigravity_account_loses_what_would_change_its_sign_in() {
+    use tamma_providers::registry::AccountHome;
+    for home in [
+        AccountHome::System,
+        AccountHome::Custom("/work/.gemini-work".into()),
+        AccountHome::Isolated,
+    ] {
+        let mut f = fixture_at("antigravity", json!({}), home.clone());
+        f.ctx.env = f.ctx.env.clone().with_account_secrets(&[
+            ("Ssh_Connection".into(), "canary-ssh".into()),
+            ("Browser".into(), "canary-browser".into()),
+            ("MY_FEATURE_FLAG".into(), "on".into()),
+        ]);
+        assert!(
+            f.ctx.env.vars().keys().any(|k| k == "Ssh_Connection"),
+            "the test puts a mixed-case name in"
+        );
+        let env = antigravity_launch_env(&f.ctx).unwrap();
+        assert_eq!(env.get("MY_FEATURE_FLAG").map(String::as_str), Some("on"));
+        for k in tamma_providers::drivers::acp::ANTIGRAVITY_STRIPPED_ENV {
+            let kept: Vec<_> = env.keys().filter(|e| e.eq_ignore_ascii_case(k)).collect();
+            match (*k, &home) {
+                ("GEMINI_HOME" | "AGY_ACP_FORCE_FILE_STORAGE", AccountHome::Isolated) => {
+                    assert_eq!(kept, [k], "{home:?} {k}");
+                }
+                ("GEMINI_HOME", AccountHome::Custom(_)) => {
+                    assert_eq!(kept, [k], "{home:?} {k}");
+                    assert_eq!(env[*k], "/work/.gemini-work");
+                }
+                _ => assert!(kept.is_empty(), "{home:?} {k}"),
+            }
+        }
+        assert!(!env.values().any(|v| v.contains("canary")), "{home:?}");
     }
 }
 
@@ -2512,7 +2555,8 @@ while [ $# -gt 0 ]; do
   case "$1" in --gemini-dir) G="$2"; shift;; esac
   shift
 done
-echo "Open the following link to authenticate the ACP server: {link}"
+# Opened the way Go's browser helpers do: BROWSER is the program, the link its argument.
+"$BROWSER" '{link}' || exit 9
 echo "Or, paste the authorization code here and press Enter:"
 IFS= read -r code
 printf '%s' "$code" > '{home}/got-code'
@@ -2528,15 +2572,15 @@ umask 077
     std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
 }
 
-/// A `BROWSER` that only reports the link, like `tammad --agy-sign-in-link`.
+/// A `BROWSER` that only reports the link, like `tammad <url>` with `TAMMA_AGY_SIGN_IN_LINK=1`.
 #[cfg(unix)]
 fn fake_link_helper(f: &Fixture) -> tamma_providers::drivers::antigravity_login::BrowserHelper {
     use std::os::unix::fs::PermissionsExt;
-    use tamma_providers::drivers::antigravity_login::{HELPER_FLAG, LINK_MARKER};
+    use tamma_providers::drivers::antigravity_login::{HELPER_ENV, LINK_MARKER};
     let path = f.root.join("link-helper");
     std::fs::write(
         &path,
-        format!("#!/bin/sh\n[ \"$1\" = \"{HELPER_FLAG}\" ] || exit 2\nprintf '%s\"%s\"\\n' '{LINK_MARKER}' \"$2\" >&2\n"),
+        format!("#!/bin/sh\n[ \"${HELPER_ENV}\" = 1 ] && [ $# = 1 ] || exit 2\nprintf '%s\"%s\"\\n' '{LINK_MARKER}' \"$1\" >&2\n"),
     )
     .unwrap();
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();

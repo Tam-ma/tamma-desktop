@@ -149,6 +149,7 @@ export type DaemonOp =
   | { op: "provider_login_cancel"; login_id: string }
   | { op: "provider_login_submit_code"; login_id: string; code: string }
   | { op: "provider_agy_version"; instance_id: string }
+  | { op: "provider_agy_hint"; instance_id: string }
   | { op: "provider_agy_update"; instance_id: string }
   | { op: "provider_models_refresh"; instance_id: string }
   | { op: "provider_turn_start"; workflow_id: string; input: string; project_id?: string; role?: string; task?: string; max_output_tokens?: number; interactive?: boolean; approval_timeout_ms?: number }

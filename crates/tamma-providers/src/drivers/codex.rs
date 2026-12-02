@@ -411,7 +411,7 @@ pub(crate) struct RpcConn {
     pub sessions: HashSet<String>,
     /// A separate Antigravity account's folder, while this process has not yet shown (in its
     /// own log) that it signed in from that account's file. No prompt is sent until then.
-    pub sign_in_proof: Option<std::path::PathBuf>,
+    pub sign_in_proof: Option<crate::drivers::antigravity_layout::LogBaseline>,
     dead: bool,
 }
 
