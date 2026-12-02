@@ -257,6 +257,8 @@ pub struct Workflows {
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
     pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
+    /// Projects and threads for the hand-off tools (installed by the host).
+    pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
@@ -296,6 +298,7 @@ impl Workflows {
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
+            project_host: Mutex::new(None),
             kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),

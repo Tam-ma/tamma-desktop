@@ -688,6 +688,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         assert!(untriaged.notes.is_empty(), "{:?}", untriaged.notes);
         let names: Vec<String> = untriaged
@@ -717,6 +718,7 @@ mod tests {
                 limit: 10,
             },
             &|_| None,
+            &|_| false,
         );
         let tamma_workflows::issues::WorkItem::Issue(item) = &ready.items[0] else {
             panic!("{ready:?}")

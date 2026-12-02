@@ -901,7 +901,14 @@ impl Workflows {
         );
         match planned {
             Planned::IssueRead(issue) => {
-                let found = self.issue_sources().read(&ctx()?, &issue).map_err(port)?;
+                let ctx = ctx()?;
+                let sources = self.issue_sources();
+                let mut found = sources.read(&ctx, &issue).map_err(port)?;
+                // Work handed to another project holds the issue back.
+                let waiting = self.read(|c| crate::handoff::blocked_issues(c, project_id))?;
+                found.blocked |= waiting
+                    .iter()
+                    .any(|w| crate::handoff::same_issue(&sources, &ctx, w, &found.reference));
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }

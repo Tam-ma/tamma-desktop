@@ -868,7 +868,7 @@ impl Workflows {
 
     /// Hands the trigger to the host, which runs it in the background ([`Self::orc_wake`]):
     /// the ticker never waits for a model turn or for intake's tracker calls.
-    fn dispatch_wake(&self, project_id: &str, message_id: &str) {
+    pub(crate) fn dispatch_wake(&self, project_id: &str, message_id: &str) {
         let waker = crate::service::lock(&self.waker).clone();
         if let Some(waker) = waker {
             waker(project_id.to_owned(), message_id.to_owned());

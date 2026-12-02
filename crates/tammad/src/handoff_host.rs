@@ -1,0 +1,160 @@
+//! The host side of the cross-project hand-off tools: projects and threads live in the
+//! threads store, so the workflow runtime reaches them through [`ProjectHost`].
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{json, Value};
+use tamma_threads::Threads;
+use tamma_workflows::handoff::{HostProject, HostThread, ProjectHost, Workspace};
+use tamma_workflows::WorkflowError;
+
+/// Who the threads store records for changes made by a project's Tamma.
+const PRINCIPAL: &str = "tamma:handoff";
+
+#[derive(Debug)]
+pub(crate) struct ThreadsHost {
+    pub(crate) threads: Arc<Threads>,
+}
+
+fn err(e: tamma_threads::ThreadsError) -> WorkflowError {
+    WorkflowError::invalid(e.message)
+}
+
+/// A folder name for a project title: letters, digits, `-` and `_`.
+fn folder_name(title: &str) -> String {
+    let mut out = String::new();
+    for c in title.trim().chars() {
+        if c.is_alphanumeric() || c == '-' || c == '_' {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out = out.trim_matches('-').to_owned();
+    if out.is_empty() {
+        "project".into()
+    } else {
+        out
+    }
+}
+
+/// `base` when the repository has it, else `HEAD` (a new project has no `origin` yet).
+fn base_or_head(repo: &Path, base: &str) -> String {
+    let known = std::process::Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--verify", "--quiet", "--end-of-options"])
+        .arg(format!("{base}^{{commit}}"))
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if known {
+        base.to_owned()
+    } else {
+        "HEAD".to_owned()
+    }
+}
+
+fn host_thread(v: &Value) -> Option<HostThread> {
+    Some(HostThread {
+        thread_id: v["thread_id"].as_str()?.to_owned(),
+        project_id: v["project_id"].as_str()?.to_owned(),
+        title: v["title"].as_str().unwrap_or_default().to_owned(),
+        work_state: v["work_state"].as_str().unwrap_or_default().to_owned(),
+    })
+}
+
+impl ProjectHost for ThreadsHost {
+    fn projects(&self) -> tamma_workflows::Result<Vec<HostProject>> {
+        Ok(self
+            .threads
+            .project_folders()
+            .map_err(err)?
+            .into_iter()
+            .map(|(id, title, path)| HostProject {
+                id,
+                title,
+                workspace_root: PathBuf::from(path),
+            })
+            .collect())
+    }
+
+    fn register(&self, folder: &Path) -> tamma_workflows::Result<HostProject> {
+        let v = self
+            .threads
+            .call("project.add", PRINCIPAL, json!({"path": folder}))
+            .map_err(err)?;
+        Ok(HostProject {
+            id: v["project_id"].as_str().unwrap_or_default().to_owned(),
+            title: v["name"].as_str().unwrap_or_default().to_owned(),
+            workspace_root: PathBuf::from(v["path"].as_str().unwrap_or_default()),
+        })
+    }
+
+    fn default_folder(&self, title: &str) -> tamma_workflows::Result<PathBuf> {
+        // Next to the existing projects, else in a Projects folder in the home folder.
+        let beside = self
+            .threads
+            .project_folders()
+            .map_err(err)?
+            .into_iter()
+            .find_map(|(_, _, path)| Path::new(&path).parent().map(Path::to_path_buf));
+        let parent = match beside {
+            Some(p) => p,
+            None => std::env::var_os("HOME")
+                .map(|h| PathBuf::from(h).join("Projects"))
+                .ok_or_else(|| WorkflowError::invalid("Name the folder for the new project."))?,
+        };
+        Ok(parent.join(folder_name(title)))
+    }
+
+    fn create_thread(
+        &self,
+        project_id: &str,
+        title: &str,
+        task: &str,
+        workspace: &Workspace,
+    ) -> tamma_workflows::Result<HostThread> {
+        let mut raw = json!({"project_id": project_id, "title": title, "task": task,
+                             "kind": "interactive"});
+        if let Workspace::Worktree { base_ref } = workspace {
+            let folder = self
+                .threads
+                .project_path(project_id)
+                .map_err(err)?
+                .ok_or_else(|| WorkflowError::invalid("That project has no folder."))?;
+            raw["workspace_mode"] = json!("worktree");
+            raw["base_ref"] = json!(base_or_head(Path::new(&folder), base_ref));
+        }
+        let v = self
+            .threads
+            .call("thread.create", PRINCIPAL, raw)
+            .map_err(err)?;
+        host_thread(&v).ok_or_else(|| WorkflowError::internal("thread.create answered no thread"))
+    }
+
+    fn thread(&self, thread_id: &str) -> tamma_workflows::Result<Option<HostThread>> {
+        Ok(self
+            .threads
+            .thread_view(thread_id)
+            .map_err(err)?
+            .as_ref()
+            .and_then(host_thread))
+    }
+
+    fn project_thread(&self, project_id: &str) -> tamma_workflows::Result<Option<String>> {
+        self.threads.project_thread(project_id).map_err(err)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folder_names_are_plain() {
+        assert_eq!(folder_name("Billing API"), "Billing-API");
+        assert_eq!(folder_name("  ../x  "), "x");
+        assert_eq!(folder_name("///"), "project");
+    }
+}

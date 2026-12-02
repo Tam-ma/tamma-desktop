@@ -49,6 +49,12 @@
       "locked": false
     },
     {
+      "about": "List the projects on this computer, or read another project's thread.",
+      "id": "project.read",
+      "level": 3,
+      "locked": false
+    },
+    {
       "about": "Read issues, boards and comments.",
       "id": "tracker.read",
       "level": 3,
@@ -1089,6 +1095,12 @@
     {
       "about": "Open a shell on a server.",
       "id": "env.shell",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Make a new project on this computer: a new git repository, or a clone of one.",
+      "id": "project.create",
       "level": 85,
       "locked": false
     },

@@ -13,6 +13,7 @@ mod brain_exec;
 pub mod client;
 pub mod daemon;
 mod github_host;
+mod handoff_host;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
