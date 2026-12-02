@@ -3,6 +3,7 @@ use crate::driver::ApprovalRequest;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tamma_decide::{
     decision::{
@@ -24,6 +25,76 @@ enum ScopeKind {
     ReadOnly,
     ConfiguredCommand,
     Mutating,
+}
+
+/// Maximum concurrent fire-and-forget v2 shadow classification tasks on the blocking pool.
+/// Excess bursts drop shadow telemetry immediately so approvals are never slowed or starved.
+const MAX_INFLIGHT_SHADOW_SHELL: usize = 4;
+static INFLIGHT_SHADOW_SHELL: AtomicUsize = AtomicUsize::new(0);
+
+/// Fires a bounded, fire-and-forget v2 shadow shell classification on Tokio's blocking pool so the
+/// synchronous approval decision path never waits on directory walks or git config parsing.
+/// Any saturation, missing runtime, or panic silently drops the shadow event.
+fn spawn_shadow_v2_shell(command: String, match_ctx: MatchContext, in_scope: bool, dial: u8) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let mut cur = INFLIGHT_SHADOW_SHELL.load(Ordering::Acquire);
+    loop {
+        if cur >= MAX_INFLIGHT_SHADOW_SHELL {
+            return;
+        }
+        match INFLIGHT_SHADOW_SHELL.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+
+    struct InflightGuard;
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            INFLIGHT_SHADOW_SHELL.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    drop(handle.spawn_blocking(move || {
+        let _guard = InflightGuard;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let matrix = shipped_matrix();
+            if is_governance_command(&command) {
+                classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::ActionId {
+                        id: "governance.change".into(),
+                    },
+                )
+            } else {
+                classify_call(matrix, &match_ctx, &ToolCall::Bash { command })
+            }
+        }));
+        if let Ok(shadow_v2) = result {
+            let legacy_allows = in_scope && dial >= TOOL_APPROVAL_LEVEL;
+            let v2_would_allow = shadow_v2.level < ALWAYS_HUMAN && dial >= shadow_v2.level;
+            tracing::debug!(
+                target: "tamma::governance::shadow",
+                v2_action_id = %shadow_v2.action_id,
+                v2_level = shadow_v2.level,
+                v2_matched_by = shadow_v2.matched_by.as_str(),
+                v2_parts = shadow_v2.parts,
+                legacy_in_scope = in_scope,
+                dial,
+                legacy_allows,
+                v2_would_allow,
+                "v2 shell classification shadow evaluation"
+            );
+        }
+    }));
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,12 +141,26 @@ impl ReadPolicy {
     /// Classifies a provider tool approval request against the shipped v2 action matrix into a
     /// [`DecisionRequest`] without cloning concrete tool inputs or leaking arguments, paths,
     /// `when` facts, or dynamic MCP tool names into [`AbstractContext`] or the plain action label.
+    ///
+    /// For `"Bash" | "shell"`, live decisions use the exact pre-v2 `scope_kind` /
+    /// `TOOL_APPROVAL_LEVEL` path, while v2 classification runs off-path in shadow mode.
     pub fn classify_decision(
         &self,
         project_id: &str,
         run_id: &str,
         root: Option<&Path>,
         req: &ApprovalRequest,
+    ) -> DecisionRequest {
+        self.classify_decision_inner(project_id, run_id, root, req, true)
+    }
+
+    fn classify_decision_inner(
+        &self,
+        project_id: &str,
+        run_id: &str,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+        emit_shell_shadow: bool,
     ) -> DecisionRequest {
         let matrix = shipped_matrix();
         let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
@@ -187,81 +272,45 @@ impl ReadPolicy {
                 )
             }
             "Bash" | "shell" => {
-                let command = req.input["command"].as_str().unwrap_or("");
-                // Shadow-only v2 shell classification: run the v2 matcher and emit an abstract-only
-                // shadow comparison log (zero command text, paths, or arguments), while the
-                // existing `scope_kind` / `TOOL_APPROVAL_LEVEL` path still makes the live decision.
-                let shadow_v2 = if is_governance_command(command) {
-                    classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::ActionId {
-                            id: "governance.change".into(),
-                        },
-                    )
-                } else {
-                    classify_call(
-                        matrix,
-                        &match_ctx,
-                        &ToolCall::Bash {
-                            command: command.to_owned(),
-                        },
-                    )
-                };
-                let legacy_allows = in_scope && self.dial >= TOOL_APPROVAL_LEVEL;
-                let v2_would_allow = shadow_v2.level < ALWAYS_HUMAN && self.dial >= shadow_v2.level;
-                tracing::debug!(
-                    target: "tamma::governance::shadow",
-                    v2_action_id = %shadow_v2.action_id,
-                    v2_level = shadow_v2.level,
-                    v2_matched_by = shadow_v2.matched_by.as_str(),
-                    v2_parts = shadow_v2.parts,
-                    legacy_in_scope = in_scope,
-                    dial = self.dial,
-                    legacy_allows,
-                    v2_would_allow,
-                    "v2 shell classification shadow evaluation"
-                );
-
-                if is_governance_command(command) {
-                    let mut abs = AbstractContext::from_classification(&shadow_v2);
-                    abs.traits.insert(ActionTrait::Command);
-                    abs.traits.insert(ActionTrait::OutOfScope);
-                    (
-                        ActionEntry::always_human(&shadow_v2.action_id, &shadow_v2.about)
-                            .with_out_of_scope(true),
-                        abs,
-                    )
-                } else {
-                    let mut shell_traits = BTreeSet::from([ActionTrait::Command]);
-                    match scope {
-                        ScopeKind::ReadOnly => {
-                            shell_traits.insert(ActionTrait::ReadOnly);
-                        }
-                        ScopeKind::ConfiguredCommand => {
-                            shell_traits.insert(ActionTrait::ConfiguredCommand);
-                        }
-                        ScopeKind::OutOfScope | ScopeKind::Mutating => {}
+                // Live shell decision is byte-for-byte identical to the pre-v2 `scope_kind` /
+                // `TOOL_APPROVAL_LEVEL` path (`is_governance_command` already yields `OutOfScope`).
+                let mut shell_traits = BTreeSet::from([ActionTrait::Command]);
+                match scope {
+                    ScopeKind::ReadOnly => {
+                        shell_traits.insert(ActionTrait::ReadOnly);
                     }
-                    if !in_scope {
-                        shell_traits.insert(ActionTrait::OutOfScope);
-                    } else {
-                        shell_traits.insert(ActionTrait::WorktreeScoped);
+                    ScopeKind::ConfiguredCommand => {
+                        shell_traits.insert(ActionTrait::ConfiguredCommand);
                     }
-                    let entry = ActionEntry::known(
-                        "tool:shell_execute",
-                        "Run project command",
-                        TOOL_APPROVAL_LEVEL,
-                    )
-                    .with_out_of_scope(!in_scope);
-                    let mut abs = AbstractContext::new(
-                        &entry.action_id,
-                        ActionCategory::CommandExecution,
-                        TOOL_APPROVAL_LEVEL,
-                    );
-                    abs.traits = shell_traits;
-                    (entry, abs)
+                    ScopeKind::OutOfScope | ScopeKind::Mutating => {}
                 }
+                if !in_scope {
+                    shell_traits.insert(ActionTrait::OutOfScope);
+                } else {
+                    shell_traits.insert(ActionTrait::WorktreeScoped);
+                }
+                let entry = ActionEntry::known(
+                    "tool:shell_execute",
+                    "Run project command",
+                    TOOL_APPROVAL_LEVEL,
+                )
+                .with_out_of_scope(!in_scope);
+                let mut abs = AbstractContext::new(
+                    &entry.action_id,
+                    ActionCategory::CommandExecution,
+                    TOOL_APPROVAL_LEVEL,
+                );
+                abs.traits = shell_traits;
+                if emit_shell_shadow {
+                    let command = req.input["command"].as_str().unwrap_or("");
+                    spawn_shadow_v2_shell(
+                        command.to_owned(),
+                        match_ctx.clone(),
+                        in_scope,
+                        self.dial,
+                    );
+                }
+                (entry, abs)
             }
             "WebFetch" | "web_fetch" => {
                 let url = req.input["url"].as_str().unwrap_or("");
@@ -2036,4 +2085,72 @@ fn v2_shell_classification_is_shadow_only() {
     assert_eq!(dec.action_id, "tool:shell_execute");
     assert_eq!(dec.level, TOOL_APPROVAL_LEVEL);
     assert_eq!(dec.reason.code(), ReasonCode::OutOfScope);
+}
+
+#[cfg(test)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_shell_decision_is_identical_with_and_without_shadow() {
+    use serde_json::json;
+
+    let root = tempfile::tempdir().expect("tempdir");
+    std::fs::write(root.path().join("hello.txt"), "hi\n").expect("write");
+
+    let cases = [
+        "ls -la",
+        "cargo test",
+        "mkdir sub",
+        "curl https://example.com",
+        "tamma dial set 100",
+        "cat /etc/hosts",
+    ];
+    for dial in [0u8, 44, 74, 75, 100] {
+        let policy = ReadPolicy {
+            dial,
+            worktree_edits: true,
+            commands: vec![vec!["cargo".into(), "test".into()]],
+        };
+        for cmd in cases {
+            let req = ApprovalRequest {
+                request_id: "req-parity".into(),
+                tool_name: "Bash".into(),
+                input: json!({"command": cmd}),
+                tool_use_id: None,
+                suggestions: None,
+            };
+            let with_shadow =
+                policy.classify_decision_inner("proj-1", "run-1", Some(root.path()), &req, true);
+            let without_shadow =
+                policy.classify_decision_inner("proj-1", "run-1", Some(root.path()), &req, false);
+            assert_eq!(
+                format!("{with_shadow:?}"),
+                format!("{without_shadow:?}"),
+                "live DecisionRequest differed with vs without shadow for dial={dial}, cmd={cmd:?}"
+            );
+            let d_with = DecisionModule::with_rules(dial).decide(&with_shadow);
+            let d_without = DecisionModule::with_rules(dial).decide(&without_shadow);
+            assert_eq!(
+                (
+                    d_with.outcome,
+                    d_with.escalate,
+                    d_with.choice,
+                    d_with.reason,
+                    d_with.decider,
+                    d_with.action_id,
+                    d_with.level,
+                    d_with.dial,
+                ),
+                (
+                    d_without.outcome,
+                    d_without.escalate,
+                    d_without.choice,
+                    d_without.reason,
+                    d_without.decider,
+                    d_without.action_id,
+                    d_without.level,
+                    d_without.dial,
+                ),
+                "live Decision differed with vs without shadow for dial={dial}, cmd={cmd:?}"
+            );
+        }
+    }
 }
