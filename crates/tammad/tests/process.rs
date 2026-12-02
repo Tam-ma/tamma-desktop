@@ -152,3 +152,61 @@ fn status_and_stop_subcommands() {
         .unwrap();
     assert!(!out.status.success(), "not running anymore");
 }
+
+/// As the `BROWSER` of a separate Antigravity account's sign-in (`TAMMA_AGY_SIGN_IN_LINK` set,
+/// whatever its value), `tammad` only reports one sign-in link. Anything else exits with a usage
+/// error, prints nothing, and never starts, stops or asks the running daemon anything.
+#[test]
+fn the_sign_in_link_helper_never_reaches_the_rest_of_tammad() {
+    let home = Home::new();
+    let mut daemon = spawn(home.dir.path());
+    assert_eq!(first_line(&mut daemon)["status"], "ready");
+    let link = "https://accounts.google.com/o/oauth2/auth?client_id=app&response_type=code\
+                &redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=st-1";
+    let helper = |args: &[&str], flag: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_tammad"))
+            .args(args)
+            .env("TAMMA_AGY_SIGN_IN_LINK", flag)
+            .env("TAMMA_HOME", home.dir.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A run that reached the rest of tammad (e.g. `run` with no arguments) would not exit.
+        let status = wait_exit(&mut child, WAIT);
+        let out = child.wait_with_output().unwrap();
+        (status, out.stdout, out.stderr)
+    };
+    let home_arg = home.dir.path().to_str().unwrap();
+    for (args, flag) in [
+        (&[][..], "1"),
+        (&["stop", "--home", home_arg][..], "1"),
+        (&["stop", "--home", home_arg][..], "0"),
+        (&["status"][..], "1"),
+        (&["run"][..], ""),
+        (&["--new-tab", link][..], "1"),
+        (&["http://accounts.google.com/o/oauth2/auth"][..], "1"),
+        (&["https://example.com/"][..], "1"),
+    ] {
+        let (status, stdout, stderr) = helper(args, flag);
+        assert_eq!(status.code(), Some(64), "{args:?}");
+        assert!(stdout.is_empty() && stderr.is_empty(), "{args:?}");
+    }
+    let (status, stdout, stderr) = helper(&[link], "1");
+    assert!(status.success());
+    assert!(stdout.is_empty());
+    assert_eq!(
+        String::from_utf8(stderr).unwrap(),
+        format!("__TAMMA_AGY_SIGN_IN_LINK__\"{link}\"\n")
+    );
+    // The daemon was never stopped.
+    let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
+        .args(["status", "--home"])
+        .arg(home.dir.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "still running");
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+}

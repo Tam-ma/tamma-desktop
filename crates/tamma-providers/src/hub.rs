@@ -7514,13 +7514,20 @@ mod own_sign_in_tests {
         hub.detect(serde_json::from_value(json!({"instance_id": "agy-normal"})).unwrap())
             .unwrap();
         hub.agy_version("agy-normal").unwrap();
+        // The setup check asks agy too (`--version` and `models`).
+        let _ = std::fs::remove_file(&runs);
+        hub.setup_check("agy-normal").unwrap();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(ran.lines().any(|l| l == "true --version"), "{ran}");
+        assert!(ran.lines().any(|l| l == "true models"), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
         let terminal = hub.prepare_login_terminal("agy-normal").unwrap().unwrap();
         assert!(terminal
             .env
             .iter()
             .any(|(k, v)| k == DISABLE_AUTO_UPDATE_ENV && v == "true"));
         let ran = std::fs::read_to_string(&runs).unwrap();
-        assert!(ran.lines().count() >= 2, "{ran}");
+        assert!(!ran.is_empty(), "{ran}");
         assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
 
         // The update itself runs as agy would on its own.

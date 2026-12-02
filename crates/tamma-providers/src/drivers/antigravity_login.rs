@@ -47,8 +47,11 @@ pub const HELPER_ENV: &str = "TAMMA_AGY_SIGN_IN_LINK";
 /// What the helper writes before the link, on standard error.
 pub const LINK_MARKER: &str = "__TAMMA_AGY_SIGN_IN_LINK__";
 
-/// The link the helper is checked with before each sign-in. It never resolves.
-const PREFLIGHT_URL: &str = "https://example.invalid/tamma-agy-sign-in-check";
+/// The link the helper is checked with before each sign-in. It has the shape of a real sign-in
+/// link (the helper reports nothing else), and is never opened: the helper only reports it.
+const PREFLIGHT_URL: &str = "https://accounts.google.com/o/oauth2/auth?client_id=tamma-check\
+    &response_type=code&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback\
+    &state=tamma-check";
 
 /// The longest link, code or output line Tamma looks at.
 const MAX_LINK: usize = 16 * 1024;
@@ -231,20 +234,36 @@ fn wipe(code: String) {
     std::hint::black_box(&bytes);
 }
 
-/// What Tamma's own program prints when `agy` asks it to open `url`: the line for standard
-/// error, or `None` when this isn't the helper's run (`<program> <url>` with [`HELPER_ENV`] set
-/// to `1`, passed here as `flag`).
-pub fn helper_line(args: &[OsString], flag: Option<&std::ffi::OsStr>) -> Option<String> {
-    if flag.is_none_or(|f| f != "1") {
-        return None;
+/// What Tamma's own program does when [`HELPER_ENV`] is set, whatever its value: it is the
+/// `BROWSER` `agy` runs during sign-in, and never anything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HelperRun {
+    /// [`HELPER_ENV`] isn't set: start normally.
+    NotHelper,
+    /// Print this line on standard error and exit successfully.
+    Report(String),
+    /// Not a run Tamma asked for: print nothing and exit with a usage error. Never start.
+    Refuse,
+}
+
+/// How Tamma's own program runs, given its arguments and [`HELPER_ENV`] (`flag`). With the
+/// variable set (any value), the only run that reports is `<program> <url>`, `<url>` being a
+/// sign-in link [`parse_authorization_url`] accepts; it reports that link, normalized. Every
+/// other run is refused, so `BROWSER` can never start, stop or reach the rest of the program.
+pub fn helper_run(args: &[OsString], flag: Option<&std::ffi::OsStr>) -> HelperRun {
+    if flag.is_none() {
+        return HelperRun::NotHelper;
     }
-    match args {
-        [_, url] => {
-            let url = url.to_str()?;
-            (url.len() <= MAX_LINK && !has_space_or_control(url))
-                .then(|| format!("{LINK_MARKER}{}", serde_json::json!(url)))
-        }
+    let pending = match args {
+        [_, url] => url.to_str().and_then(parse_authorization_url),
         _ => None,
+    };
+    match pending {
+        Some(pending) => HelperRun::Report(format!(
+            "{LINK_MARKER}{}",
+            serde_json::json!(pending.link())
+        )),
+        None => HelperRun::Refuse,
     }
 }
 
@@ -255,7 +274,7 @@ pub struct BrowserHelper {
 }
 
 impl BrowserHelper {
-    /// `program` must answer the way [`helper_line`] says.
+    /// `program` must answer the way [`helper_run`] says.
     pub fn new(program: PathBuf) -> BrowserHelper {
         BrowserHelper { program }
     }
@@ -303,7 +322,7 @@ impl BrowserHelper {
         out.success
             && !out.timed_out
             && out.stdout.is_empty()
-            && out.stderr == format!("{LINK_MARKER}\"{PREFLIGHT_URL}\"\n")
+            && out.stderr == format!("{LINK_MARKER}{}\n", serde_json::json!(PREFLIGHT_URL))
     }
 }
 
@@ -367,39 +386,101 @@ fn short_path(path: &std::path::Path) -> Option<String> {
     short.into_os_string().into_string().ok()
 }
 
-/// The helper's copy in `%LOCALAPPDATA%\Tamma\bin`, for a program in a folder with a space:
-/// a hard link when it can be, else a copy moved into place. Refreshed when the program
-/// changes. Its 8.3 short form when that folder has a space too.
+/// Whether `a` and `b` hold the same bytes.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn same_bytes(a: &std::path::Path, b: &std::path::Path) -> bool {
+    let (Ok(fa), Ok(fb)) = (std::fs::File::open(a), std::fs::File::open(b)) else {
+        return false;
+    };
+    if !matches!((fa.metadata(), fb.metadata()), (Ok(ma), Ok(mb)) if ma.len() == mb.len()) {
+        return false;
+    }
+    let (mut ra, mut rb) = (BufReader::new(fa), BufReader::new(fb));
+    let (mut ba, mut bb) = (vec![0u8; 64 * 1024], vec![0u8; 64 * 1024]);
+    loop {
+        let Ok(n) = ra.read(&mut ba) else {
+            return false;
+        };
+        if n == 0 {
+            // Same length, and every byte so far matched.
+            return true;
+        }
+        if rb.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
+            return false;
+        }
+    }
+}
+
+/// A real folder (not a link, junction or other reparse point) at `path` directly inside
+/// `parent` (canonical), made when missing. Its canonical path.
+#[cfg(windows)]
+fn owned_dir(parent: &std::path::Path, name: &str) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    let path = parent.join(name);
+    let real_dir = |p: &std::path::Path| {
+        std::fs::symlink_metadata(p).is_ok_and(|m| {
+            m.is_dir()
+                && !m.file_type().is_symlink()
+                && m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+        })
+    };
+    if !real_dir(&path) {
+        if std::fs::symlink_metadata(&path).is_ok() {
+            return None;
+        }
+        let _ = std::fs::create_dir(&path);
+        if !real_dir(&path) {
+            return None;
+        }
+    }
+    let real = path.canonicalize().ok()?;
+    (real.parent() == Some(parent)).then_some(real)
+}
+
+/// The helper's copy in `%LOCALAPPDATA%\Tamma\bin`, for a program in a folder with a space.
+/// Both folders must be real folders inside `%LOCALAPPDATA%`. The copy is used only while its
+/// bytes match the program; otherwise a new copy is made under a name of its own and moved
+/// over it, so two sign-ins at once each end with a whole, matching copy. Its 8.3 short form
+/// when that folder has a space too.
 #[cfg(windows)]
 fn windows_copy(program: &std::path::Path) -> Option<String> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
-        .filter(|p| p.is_absolute())?;
-    let dir = base.join("Tamma").join("bin");
-    std::fs::create_dir_all(&dir).ok()?;
+        .filter(|p| p.is_absolute())?
+        .canonicalize()
+        .ok()?;
+    let dir = owned_dir(&owned_dir(&base, "Tamma")?, "bin")?;
     let dest = dir.join("tamma-agy-sign-in-link.exe");
-    let source = std::fs::metadata(program).ok()?;
-    let fresh = std::fs::symlink_metadata(&dest).ok().is_some_and(|d| {
-        d.is_file()
-            && d.len() == source.len()
-            && matches!((d.modified(), source.modified()), (Ok(a), Ok(b)) if a >= b)
-    });
-    if !fresh {
-        let _ = std::fs::remove_file(&dest);
-        if std::fs::hard_link(program, &dest).is_err() {
-            let tmp = dir.join(".tamma-agy-sign-in-link.tmp");
+    let usable = |dest: &std::path::Path| {
+        std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_file()) && same_bytes(program, dest)
+    };
+    if !usable(&dest) {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let tmp = dir.join(format!(
+            ".tamma-agy-sign-in-link-{}-{nanos}.tmp",
+            std::process::id()
+        ));
+        let staged = std::fs::copy(program, &tmp).is_ok() && same_bytes(program, &tmp);
+        // Replaces `dest` in one step; it is never deleted first.
+        let moved = staged && std::fs::rename(&tmp, &dest).is_ok();
+        if !moved {
             let _ = std::fs::remove_file(&tmp);
-            if std::fs::copy(program, &tmp).is_err() || std::fs::rename(&tmp, &dest).is_err() {
-                let _ = std::fs::remove_file(&tmp);
+            // Another sign-in may have put a matching copy in place meanwhile.
+            if !usable(&dest) {
                 return None;
             }
         }
     }
-    let path = dest.to_str()?.to_owned();
+    // Strip the `\\?\` form `canonicalize` gives; the drive form names the same file.
+    let path = dest.to_str()?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path).to_owned();
     if browser_path_ok(&path, true) {
         Some(path)
     } else {
-        short_path(&dest)
+        short_path(std::path::Path::new(&path))
     }
 }
 
@@ -643,7 +724,7 @@ fn sign_in(
 mod tests {
     use super::*;
 
-    /// The program used as `BROWSER` in tests: a script that behaves like [`helper_line`].
+    /// The program used as `BROWSER` in tests: a script that behaves like [`helper_run`].
     #[cfg(unix)]
     fn test_helper(dir: &std::path::Path) -> BrowserHelper {
         use std::os::unix::fs::PermissionsExt;
@@ -768,25 +849,43 @@ mod tests {
     fn the_helper_reports_a_link_and_nothing_else() {
         let args = |a: &[&str]| a.iter().map(OsString::from).collect::<Vec<_>>();
         let on = Some(std::ffi::OsStr::new("1"));
+        let report = format!("{LINK_MARKER}{}", serde_json::json!(LINK));
         assert_eq!(
-            helper_line(&args(&["tammad", "https://x.example/a"]), on).as_deref(),
-            Some(format!("{LINK_MARKER}\"https://x.example/a\"").as_str())
+            helper_run(&args(&["tammad", LINK]), on),
+            HelperRun::Report(report.clone())
         );
-        // Only when asked to, with the link alone.
+        // Any value of the variable means the helper: never the rest of the program.
         assert_eq!(
-            helper_line(&args(&["tammad", "https://x.example/a"]), None),
-            None
+            helper_run(&args(&["tammad", LINK]), Some("0".as_ref())),
+            HelperRun::Report(report)
         );
+        for bad in [
+            &["tammad"][..],
+            &["tammad", "stop", "--home", "x"],
+            &["tammad", "status"],
+            &["tammad", "run"],
+            &["tammad", "--new-tab", LINK],
+            &["tammad", "http://accounts.google.com/o/oauth2/auth?x=1"],
+            &["tammad", "https://example.com/"],
+            &["tammad", "file:///etc/passwd"],
+            &["tammad", LINK, "extra"],
+        ] {
+            assert_eq!(helper_run(&args(bad), on), HelperRun::Refuse, "{bad:?}");
+            assert_eq!(helper_run(&args(bad), Some("".as_ref())), HelperRun::Refuse);
+        }
+        // Without the variable, the program starts normally.
         assert_eq!(
-            helper_line(
-                &args(&["tammad", "https://x.example/a"]),
-                Some("0".as_ref())
-            ),
-            None
+            helper_run(&args(&["tammad", LINK]), None),
+            HelperRun::NotHelper
         );
-        assert_eq!(helper_line(&args(&["tammad"]), on), None);
-        assert_eq!(helper_line(&args(&["tammad", "a", "b"]), on), None);
-        assert_eq!(helper_line(&args(&["tammad", "a\nb"]), on), None);
+        assert_eq!(helper_run(&args(&["tammad"]), None), HelperRun::NotHelper);
+        // The check link is one the helper reports, as it is.
+        assert_eq!(
+            parse_authorization_url(PREFLIGHT_URL)
+                .map(|p| p.link().to_owned())
+                .as_deref(),
+            Some(PREFLIGHT_URL)
+        );
     }
 
     #[cfg(unix)]
@@ -804,6 +903,28 @@ mod tests {
         std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
         let noisy = BrowserHelper::new(noisy);
         assert!(!noisy.preflight(&noisy.browser_value().unwrap(), &env));
+    }
+
+    #[test]
+    fn a_copy_counts_only_with_the_same_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b, c) = (
+            dir.path().join("a"),
+            dir.path().join("b"),
+            dir.path().join("c"),
+        );
+        let big: Vec<u8> = (0..200_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&a, &big).unwrap();
+        std::fs::write(&b, &big).unwrap();
+        let mut other = big.clone();
+        other[150_000] ^= 1;
+        std::fs::write(&c, &other).unwrap();
+        assert!(same_bytes(&a, &b));
+        // Same size and time, different bytes.
+        assert!(!same_bytes(&a, &c));
+        assert!(!same_bytes(&a, &dir.path().join("missing")));
+        std::fs::write(&c, &big[..10]).unwrap();
+        assert!(!same_bytes(&a, &c));
     }
 
     /// The same rules on every platform: checked here for both.

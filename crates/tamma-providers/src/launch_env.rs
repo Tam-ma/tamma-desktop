@@ -417,6 +417,15 @@ impl LaunchEnv {
         {
             vars.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
         }
+        // Every agy process Tamma starts, whatever it is for (a turn, a check, a sign-in, a
+        // version): automatic updates off. Only `agy update` itself runs without it
+        // (`drivers::agy_updates::run_update`).
+        if instance.driver == crate::ids::DriverKind::Antigravity {
+            vars.insert(
+                crate::drivers::antigravity_layout::DISABLE_AUTO_UPDATE_ENV.into(),
+                "true".into(),
+            );
+        }
         // Everything set so far is the launcher's own.
         let mut owned: std::collections::BTreeSet<String> = vars.keys().map(|k| upper(k)).collect();
         for (k, v) in &instance.env {

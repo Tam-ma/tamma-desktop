@@ -155,13 +155,22 @@ pub fn run_update(
     env: &[(String, String)],
     timeout: Duration,
 ) -> Result<(), ProviderError> {
-    let out = crate::detect::run_probe_command(program, &["update".to_owned()], env, None, timeout)
-        .map_err(|e| {
-            ProviderError::new(
-                ErrorKind::Unavailable,
-                format!("could not start agy: {}", e.kind()),
-            )
-        })?;
+    // The one agy run without Tamma's "no automatic updates": this is the update.
+    let env: Vec<(String, String)> = env
+        .iter()
+        .filter(|(k, _)| {
+            !k.eq_ignore_ascii_case(super::antigravity_layout::DISABLE_AUTO_UPDATE_ENV)
+        })
+        .cloned()
+        .collect();
+    let out =
+        crate::detect::run_probe_command(program, &["update".to_owned()], &env, None, timeout)
+            .map_err(|e| {
+                ProviderError::new(
+                    ErrorKind::Unavailable,
+                    format!("could not start agy: {}", e.kind()),
+                )
+            })?;
     if out.timed_out {
         return Err(ProviderError::new(
             ErrorKind::Unavailable,
@@ -260,13 +269,25 @@ mod tests {
         std::fs::write(
             &agy,
             format!(
-                "#!/bin/sh\necho \"$@\" > '{}'\n[ \"$1\" = update ] && exit 0\nexit 3\n",
+                "#!/bin/sh\necho \"$@ auto-update-off=${{AGY_CLI_DISABLE_AUTO_UPDATE:-unset}}\" > '{}'\n\
+                 [ \"$1\" = update ] && exit 0\nexit 3\n",
                 seen.display()
             ),
         )
         .unwrap();
         std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        run_update(&agy.to_string_lossy(), &[], Duration::from_secs(10)).unwrap();
-        assert_eq!(std::fs::read_to_string(&seen).unwrap().trim(), "update");
+        run_update(
+            &agy.to_string_lossy(),
+            &[(
+                super::super::antigravity_layout::DISABLE_AUTO_UPDATE_ENV.to_owned(),
+                "true".to_owned(),
+            )],
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&seen).unwrap().trim(),
+            "update auto-update-off=unset"
+        );
     }
 }
