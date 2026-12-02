@@ -563,7 +563,7 @@ fn d_over_raise_fixes_and_benign_baselines() {
         ("git checkout main", "shell.run", 85),
         ("git switch main", "shell.run", 85),
         ("git reset --soft HEAD~1", "shell.run", 85),
-        ("git config user.name", "git.config.local", 85),
+        ("git config user.name", "git.read", 1),
     ] {
         let (gid, glv) = bash_with(&git_ctx, cmd);
         assert_eq!(
