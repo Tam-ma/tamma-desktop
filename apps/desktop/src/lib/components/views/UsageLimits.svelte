@@ -27,7 +27,11 @@
       void usage.loadOutside();
     });
     const t = setInterval(() => (now = Date.now()), 30_000);
-    return () => clearInterval(t);
+    return () => {
+      clearInterval(t);
+      // Closing the view stops asking for Antigravity history; opening it again carries on.
+      usage.cancelOutside();
+    };
   });
   const envs = $derived(environmentsOf([...daemon.state.usage, ...usage.outside]));
 

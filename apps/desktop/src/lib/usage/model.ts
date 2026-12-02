@@ -181,13 +181,15 @@ export interface OutsideUsage {
   rows: UsageRecord[];
   /** False when some files were left for later (too many, or out of time). */
   complete: boolean;
+  /** True when there were more calls than the answer carries (only the newest are in it). */
+  trimmed: boolean;
 }
 
-/** The host's `{ rows, complete }` answer. A missing `complete` counts as complete. */
+/** The host's `{ rows, complete, trimmed }` answer. A missing flag counts as complete and not trimmed. */
 export function normalizeOutside(raw: unknown): OutsideUsage {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { rows: normalizeOutsideRows(raw), complete: true };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { rows: normalizeOutsideRows(raw), complete: true, trimmed: false };
   const o = raw as Record<string, unknown>;
-  return { rows: normalizeOutsideRows(o["rows"]), complete: o["complete"] !== false };
+  return { rows: normalizeOutsideRows(o["rows"]), complete: o["complete"] !== false, trimmed: o["trimmed"] === true };
 }
 
 export function normalizeOutsideRows(raw: unknown): UsageRecord[] {

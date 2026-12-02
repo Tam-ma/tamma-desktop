@@ -35,10 +35,10 @@ it("turns host rows into usage records and drops malformed ones", () => {
   expect(out).toHaveLength(2);
   expect(out[0]).toEqual({ ...row, speed: "standard" });
   expect(out[1]!.input).toBe(0);
-  expect(normalizeOutside({ rows: [row], complete: false })).toEqual({ rows: [{ ...row }], complete: false });
-  expect(normalizeOutside({ rows: [row], complete: true }).complete).toBe(true);
-  expect(normalizeOutside({ rows: "x" })).toEqual({ rows: [], complete: true });
-  expect(normalizeOutside([row])).toEqual({ rows: [{ ...row }], complete: true });
+  expect(normalizeOutside({ rows: [row], complete: false })).toEqual({ rows: [{ ...row }], complete: false, trimmed: false });
+  expect(normalizeOutside({ rows: [row], complete: true, trimmed: true })).toEqual({ rows: [{ ...row }], complete: true, trimmed: true });
+  expect(normalizeOutside({ rows: "x" })).toEqual({ rows: [], complete: true, trimmed: false });
+  expect(normalizeOutside([row])).toEqual({ rows: [{ ...row }], complete: true, trimmed: false });
 });
 
 it("reads nothing until turned on, remembers the choice, and forgets the rows when off", async () => {
@@ -101,6 +101,92 @@ it("says what it is doing while it reads on, and when it only has part", async (
     await loading;
     await vi.waitFor(() => expect(screen.getByTestId("outside-antigravity-partial")).toBeTruthy());
     expect(screen.queryByTestId("outside-antigravity-continuing")).toBeNull();
+  } finally {
+    await usage.setIncludeOutside(false);
+    cleanup();
+    vi.restoreAllMocks();
+  }
+});
+
+/** A request whose answers the test hands out one at a time. */
+function deferredRequests() {
+  const pending: Array<(v: unknown) => void> = [];
+  const request = vi.fn(() => new Promise((resolve) => pending.push(resolve)));
+  const answer = async (v: unknown) => {
+    await vi.waitFor(() => expect(pending.length).toBeGreaterThan(0));
+    pending.shift()!(v);
+  };
+  return { request, answer, pending };
+}
+
+it("a second load while one is reading joins it instead of reading again", async () => {
+  const { request, answer } = deferredRequests();
+  const store = new UsageStore({ request, state: { accounts: [] } } as unknown as DaemonStore, null, () => NOW);
+  const first = store.setIncludeOutside(true);
+  // Reopening the view, or Refresh, during a cold read.
+  const second = store.loadOutside();
+  const third = store.loadOutside();
+  expect(request).toHaveBeenCalledTimes(1);
+  await answer({ rows: [row], complete: true });
+  await Promise.all([first, second, third]);
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(store.outsideState).toBe("ready");
+  // Once finished, a new load reads again.
+  const again = store.loadOutside();
+  expect(request).toHaveBeenCalledTimes(2);
+  await answer({ rows: [row], complete: true });
+  await again;
+});
+
+it("cancelling stops the remaining rounds and ignores the answer in flight", async () => {
+  const { request, answer, pending } = deferredRequests();
+  const store = new UsageStore({ request, state: { accounts: [] } } as unknown as DaemonStore, null, () => NOW);
+  const loading = store.setIncludeOutside(true);
+  await answer({ rows: [row], complete: false });
+  await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+  store.cancelOutside();
+  pending.shift()!({ rows: [row, { ...row, id: "late" }], complete: false });
+  await loading;
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(store.outside).toHaveLength(1);
+  // A load after cancelling starts afresh.
+  const next = store.loadOutside();
+  expect(request).toHaveBeenCalledTimes(3);
+  await answer({ rows: [row], complete: true });
+  await next;
+  expect(store.outsideState).toBe("ready");
+});
+
+it("closing Usage & Limits stops asking for Antigravity history", { timeout: 30_000 }, async () => {
+  vi.spyOn(usage, "refresh").mockResolvedValue();
+  const answers: Array<(v: unknown) => void> = [];
+  const request = vi.spyOn(daemon, "request").mockImplementation(() => new Promise((resolve) => answers.push(resolve)) as never);
+  const reads = () => request.mock.calls.filter(([cmd]) => cmd === "antigravity_usage_outside").length;
+  usage.includeOutside = true;
+  try {
+    const view = render(UsageLimits);
+    await vi.waitFor(() => expect(reads()).toBe(1));
+    view.unmount();
+    answers.shift()!({ rows: [], complete: false });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(reads()).toBe(1);
+  } finally {
+    await usage.setIncludeOutside(false);
+    cleanup();
+    vi.restoreAllMocks();
+  }
+});
+
+it("says when only the newest calls are shown", async () => {
+  vi.spyOn(daemon, "request").mockResolvedValue({ rows: [row], complete: true, trimmed: true } as never);
+  try {
+    render(UsageTab, { props: { now: NOW } });
+    await usage.setIncludeOutside(true);
+    expect(usage.outsideTrimmed).toBe(true);
+    await vi.waitFor(() => expect(screen.getByTestId("outside-antigravity-trimmed")).toBeTruthy());
+    await usage.setIncludeOutside(false);
+    expect(usage.outsideTrimmed).toBe(false);
+    await vi.waitFor(() => expect(screen.queryByTestId("outside-antigravity-trimmed")).toBeNull());
   } finally {
     await usage.setIncludeOutside(false);
     cleanup();

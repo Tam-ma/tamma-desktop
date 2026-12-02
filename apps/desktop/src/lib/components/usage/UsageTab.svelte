@@ -51,6 +51,9 @@
       {:else if usage.outsideState === "partial"}
         <span class="text-2xs text-warn" data-testid="outside-antigravity-partial">{i18n.t("usage.outsideAntigravityPartial")}</span>
       {/if}
+      {#if usage.outsideTrimmed && usage.outsideState !== "unavailable"}
+        <span class="text-2xs text-warn" data-testid="outside-antigravity-trimmed">{i18n.t("usage.outsideAntigravityTrimmed")}</span>
+      {/if}
     </span>
   </label>
   {#if records.length === 0}

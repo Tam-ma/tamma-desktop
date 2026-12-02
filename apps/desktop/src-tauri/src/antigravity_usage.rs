@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use serde::Serialize;
-use tamma_agy_usage::{history_roots, AntigravityUsageReader, AntigravityUsageRecord};
+use tamma_agy_usage::{history_roots, AntigravityUsageReader, AntigravityUsageRecord, Scan};
 
 use crate::ipc::CommandError;
 
@@ -49,6 +49,8 @@ pub struct OutsideUsage {
     /// `false` when some files were left for later (too many, or out of time): asking again
     /// carries on from what is already read.
     pub complete: bool,
+    /// `true` when there were more calls than this answer carries: only the newest are here.
+    pub trimmed: bool,
 }
 
 /// Shared by every call; it locks its cache only briefly, never while a database is read.
@@ -89,6 +91,7 @@ pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> Outsi
         return OutsideUsage {
             rows: Vec::new(),
             complete: true,
+            trimmed: false,
         };
     };
     let roots = history_roots(home);
@@ -99,10 +102,16 @@ pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> Outsi
         .unwrap_or_else(|| home.join(".tamma"));
     let since = since_ms.max(now_ms.saturating_sub(MAX_LOOKBACK_MS));
     let scan = reader().scan(&roots, &[state], since);
-    let skip = scan.records.len().saturating_sub(MAX_ROWS);
+    answer(scan, MAX_ROWS)
+}
+
+/// The newest `max_rows` calls of `scan`, saying whether any were left out.
+fn answer(scan: Scan, max_rows: usize) -> OutsideUsage {
+    let skip = scan.records.len().saturating_sub(max_rows);
     OutsideUsage {
         rows: scan.records.into_iter().skip(skip).map(row).collect(),
         complete: scan.complete,
+        trimmed: skip > 0,
     }
 }
 
@@ -136,12 +145,48 @@ mod tests {
         let empty = OutsideUsage {
             rows: Vec::new(),
             complete: true,
+            trimmed: false,
         };
         assert_eq!(rows_since(&env, 0, 1_800_000_000_000), empty);
         assert_eq!(rows_since(&[], 0, 1_800_000_000_000), empty);
         assert_eq!(
             serde_json::to_value(&empty).unwrap(),
-            serde_json::json!({ "rows": [], "complete": true })
+            serde_json::json!({ "rows": [], "complete": true, "trimmed": false })
+        );
+    }
+
+    fn record(id: &str, at_ms: i64) -> AntigravityUsageRecord {
+        AntigravityUsageRecord {
+            id: id.into(),
+            session: "conv".into(),
+            at_ms,
+            model: "gemini-3.1-pro".into(),
+            input: 1,
+            output: 1,
+            reasoning: 0,
+            cache_read: 0,
+            cache_write: 0,
+        }
+    }
+
+    #[test]
+    fn too_many_calls_keeps_the_newest_and_says_so() {
+        let scan = |complete| Scan {
+            records: vec![record("a", 1), record("b", 2), record("c", 3)],
+            complete,
+        };
+        let got = answer(scan(true), 2);
+        let ids: Vec<&str> = got.rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["antigravity-outside:b", "antigravity-outside:c"]);
+        assert!(got.trimmed);
+        assert!(
+            got.complete,
+            "every file was read; only the answer is shorter"
+        );
+        let all = answer(scan(false), 3);
+        assert_eq!(
+            (all.rows.len(), all.trimmed, all.complete),
+            (3, false, false)
         );
     }
 

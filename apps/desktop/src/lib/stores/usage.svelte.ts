@@ -81,7 +81,11 @@ export class UsageStore {
   includeOutside = $state(false);
   outside = $state<UsageRecord[]>([]);
   outsideState = $state<OutsideState>("off");
+  /** More calls were found than the host sends: only the newest are shown. */
+  outsideTrimmed = $state(false);
   private outsideSequence = 0;
+  /** The load in progress, which a second `loadOutside()` joins instead of reading again. */
+  private outsideLoad: Promise<void> | null = null;
 
   /** Snapshot accounts, or the projected accounts until the first reading lands. */
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
@@ -124,26 +128,47 @@ export class UsageStore {
       // Remembered for this session only.
     }
     if (on) return this.loadOutside();
-    this.outsideSequence++;
+    this.cancelOutside();
     this.outside = [];
+    this.outsideTrimmed = false;
     this.outsideState = "off";
+  }
+
+  /**
+   * Stops the rounds of the load in progress (e.g. when Usage & Limits closes). A host read
+   * already asked for still finishes there, but its answer is not used and nothing more is asked.
+   */
+  cancelOutside(): void {
+    this.outsideSequence++;
+    this.outsideLoad = null;
   }
 
   /**
    * Reads Antigravity use outside Tamma for the longest range, when it is turned on. An answer
    * that left files for later is shown and asked again (the host keeps what it already read),
-   * up to `OUTSIDE_ROUNDS` times; after that the part read so far stays, with a note.
+   * up to `OUTSIDE_ROUNDS` times; after that the part read so far stays, with a note. While a
+   * load is in progress, calling this again joins it rather than starting a second read.
    */
-  async loadOutside(): Promise<void> {
-    if (!this.includeOutside) return;
+  loadOutside(): Promise<void> {
+    if (!this.includeOutside) return Promise.resolve();
+    if (this.outsideLoad) return this.outsideLoad;
     const sequence = ++this.outsideSequence;
+    const load = this.readOutside(sequence).finally(() => {
+      if (this.outsideLoad === load) this.outsideLoad = null;
+    });
+    this.outsideLoad = load;
+    return load;
+  }
+
+  private async readOutside(sequence: number): Promise<void> {
     this.outsideState = "reading";
     try {
       for (let round = 1; ; round++) {
         const raw = await this.daemon.request("antigravity_usage_outside", { sinceMs: this.now() - RANGE_MS["90d"] });
         if (sequence !== this.outsideSequence) return;
-        const { rows, complete } = normalizeOutside(raw);
+        const { rows, complete, trimmed } = normalizeOutside(raw);
         this.outside = rows;
+        this.outsideTrimmed = trimmed;
         if (complete || round >= OUTSIDE_ROUNDS) {
           this.outsideState = complete ? "ready" : "partial";
           return;
@@ -153,6 +178,7 @@ export class UsageStore {
     } catch {
       if (sequence !== this.outsideSequence) return;
       this.outside = [];
+      this.outsideTrimmed = false;
       this.outsideState = "unavailable";
     }
   }
