@@ -657,7 +657,6 @@ export const ar: Record<MessageKey, string> = {
   "chat.model.picked": "النموذج: {label}",
   "approval.title": "يطلب {tool} التشغيل",
   "approval.allowOnce": "السماح مرة واحدة",
-  "approval.allowSession": "السماح لهذه الجلسة",
   "approval.deny": "رفض",
   "approval.expires": "سيُرفض تلقائيًا خلال {time}",
   "approval.failClosed": "الطلبات التي لا يُردّ عليها تُرفض.",

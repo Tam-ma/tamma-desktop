@@ -10,11 +10,12 @@ use tamma_decide::{
         AuditSink, ChoiceId, ChoiceSet, Decision as GovernedDecision, DecisionCounts, DecisionKind,
         DecisionModule, DecisionReason, DecisionRequest, LocalContext, RulesDecider, ALWAYS_HUMAN,
     },
+    matrix::{classify_call, classify_step, shipped_matrix, MatchContext, ToolCall},
     Answer, ApprovalState, Candidate, DecisionEngine, DecisionMode, DecisionPoint, DecisionState,
     Evaluation, PolicyDisposition, Question, ToolKind, ToolOperation,
 };
 
-/// Current autonomy threshold for in-scope local tool approvals (matches today's `dial >= 75`).
+/// Default dial threshold reference (v2 default dial is 75; individual actions use matrix levels).
 pub const TOOL_APPROVAL_LEVEL: u8 = 75;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,9 +67,9 @@ impl ReadPolicy {
         DecisionModule::with_rules(self.dial).decide_with_audit(&decision_req)
     }
 
-    /// Classifies a provider tool approval request into a [`DecisionRequest`] without
-    /// cloning concrete tool inputs or leaking arguments, paths, or dynamic MCP tool names
-    /// into [`AbstractContext`] or the plain action label.
+    /// Classifies a provider tool approval request against the shipped v2 action matrix into a
+    /// [`DecisionRequest`] without cloning concrete tool inputs or leaking arguments, paths,
+    /// `when` facts, or dynamic MCP tool names into [`AbstractContext`] or the plain action label.
     pub fn classify_decision(
         &self,
         project_id: &str,
@@ -76,74 +77,235 @@ impl ReadPolicy {
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> DecisionRequest {
+        let matrix = shipped_matrix();
+        let canonical_root = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
+        let validated_cwd = canonical_root
+            .as_ref()
+            .and_then(|r| match req.input.get("cwd") {
+                None => Some(r.clone()),
+                Some(v) => v
+                    .as_str()
+                    .and_then(|s| scoped_path(r, r, s))
+                    .filter(|dir| dir.is_dir()),
+            });
         let scope = self.scope_kind(root, req);
         let in_scope = scope != ScopeKind::OutOfScope;
         let tool_kind = ToolKind::classify(&req.tool_name);
         let operation = classify_tool_operation(tool_kind, req);
 
-        let (entry, category, mut traits) = match req.tool_name.as_str() {
-            "Read" => (
-                ActionEntry::known("tool:file_read", "Read project file", TOOL_APPROVAL_LEVEL)
-                    .with_out_of_scope(!in_scope),
-                ActionCategory::CodeRead,
-                BTreeSet::from([ActionTrait::ReadOnly]),
-            ),
-            "Edit" | "Write" | "MultiEdit" | "apply_patch" => (
-                ActionEntry::known("tool:file_write", "Edit project file", TOOL_APPROVAL_LEVEL)
-                    .with_out_of_scope(!in_scope),
-                ActionCategory::CodeWrite,
-                BTreeSet::from([ActionTrait::Mutating, ActionTrait::WorktreeScoped]),
-            ),
-            "Bash" | "shell" => {
-                let mut shell_traits = BTreeSet::from([ActionTrait::Command]);
-                match scope {
-                    ScopeKind::ReadOnly => {
-                        shell_traits.insert(ActionTrait::ReadOnly);
+        let mut match_ctx = match (&canonical_root, &validated_cwd) {
+            (Some(r), Some(cwd)) => MatchContext::for_run(r).with_cwd(cwd),
+            (Some(r), None) => MatchContext::for_run(r),
+            _ => MatchContext::default(),
+        }
+        .with_test_commands(self.commands.clone());
+
+        let (entry, mut abstract_view) = match req.tool_name.as_str() {
+            "Read" => {
+                let raw_path = req.input["file_path"].as_str().unwrap_or("");
+                // Resolve symlinks on existing paths so symlink escapes outside the project
+                // or into secret files are caught accurately by the v2 matcher.
+                let resolved_arg = match (&canonical_root, &validated_cwd) {
+                    (Some(_), Some(cwd)) if !raw_path.is_empty() => {
+                        tamma_core::paths::canonicalize(cwd.join(raw_path))
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_else(|_| raw_path.to_owned())
                     }
-                    ScopeKind::ConfiguredCommand => {
-                        shell_traits.insert(ActionTrait::ConfiguredCommand);
-                    }
-                    ScopeKind::OutOfScope | ScopeKind::Mutating => {}
+                    _ => raw_path.to_owned(),
+                };
+                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg });
+                let mut abs = AbstractContext::from_classification(&cls);
+                // Outside-project reads (90) and toolchain reads (20) are governed by their
+                // own v2 levels (Decision 13 & v2-3), while missing root still fails closed.
+                let out_of_scope = canonical_root.is_none() || validated_cwd.is_none();
+                if out_of_scope {
+                    abs.traits.insert(ActionTrait::OutOfScope);
                 }
                 (
-                    ActionEntry::known(
-                        "tool:shell_execute",
-                        "Run project command",
-                        TOOL_APPROVAL_LEVEL,
-                    )
-                    .with_out_of_scope(!in_scope),
-                    ActionCategory::CommandExecution,
-                    shell_traits,
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                        .with_out_of_scope(out_of_scope),
+                    abs,
                 )
             }
-            _ if tool_kind == ToolKind::ExternalTool => (
-                ActionEntry::always_human("effect:mcp.tool.invoke", "Run external tool"),
-                ActionCategory::ModelInvocation,
-                BTreeSet::from([ActionTrait::External, ActionTrait::AlwaysHuman]),
-            ),
-            _ => (
-                ActionEntry::unknown("tool:unknown", "Run tool"),
-                ActionCategory::Other,
-                BTreeSet::from([ActionTrait::UnknownAction]),
-            ),
+            "Edit" | "Write" | "MultiEdit" => {
+                let raw_path = req.input["file_path"].as_str().unwrap_or("");
+                let cls = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::Edit {
+                        path: raw_path.to_owned(),
+                    },
+                );
+                let mut abs = AbstractContext::from_classification(&cls);
+                // Read-only turns (`!worktree_edits`) and symlink/path-escape writes stay out-of-scope.
+                let out_of_scope = !in_scope;
+                if out_of_scope {
+                    abs.traits.insert(ActionTrait::OutOfScope);
+                }
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                        .with_out_of_scope(out_of_scope),
+                    abs,
+                )
+            }
+            "apply_patch" => {
+                let mut calls = Vec::new();
+                if let Some(changes) = req.input["changes"].as_array() {
+                    for change in changes {
+                        if let Some(p) = change["path"].as_str() {
+                            calls.push(ToolCall::Edit { path: p.to_owned() });
+                        }
+                        for key in ["move_path", "movePath"] {
+                            if let Some(target) = change["kind"][key].as_str() {
+                                calls.push(ToolCall::Edit {
+                                    path: target.to_owned(),
+                                });
+                            }
+                        }
+                    }
+                }
+                let cls = if calls.is_empty() {
+                    classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::Edit {
+                            path: String::new(),
+                        },
+                    )
+                } else {
+                    classify_step(matrix, &match_ctx, &calls)
+                };
+                let mut abs = AbstractContext::from_classification(&cls);
+                let out_of_scope = !in_scope;
+                if out_of_scope {
+                    abs.traits.insert(ActionTrait::OutOfScope);
+                }
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                        .with_out_of_scope(out_of_scope),
+                    abs,
+                )
+            }
+            "Bash" | "shell" => {
+                let command = req.input["command"].as_str().unwrap_or("");
+                if is_governance_command(command) {
+                    let cls = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::ActionId {
+                            id: "governance.change".into(),
+                        },
+                    );
+                    let mut abs = AbstractContext::from_classification(&cls);
+                    abs.traits.insert(ActionTrait::Command);
+                    abs.traits.insert(ActionTrait::OutOfScope);
+                    (
+                        ActionEntry::always_human(&cls.action_id, &cls.about)
+                            .with_out_of_scope(true),
+                        abs,
+                    )
+                } else {
+                    let cls = classify_call(
+                        matrix,
+                        &match_ctx,
+                        &ToolCall::Bash {
+                            command: command.to_owned(),
+                        },
+                    );
+                    let mut abs = AbstractContext::from_classification(&cls);
+                    abs.traits.insert(ActionTrait::Command);
+                    if scope == ScopeKind::ConfiguredCommand {
+                        abs.traits.insert(ActionTrait::ConfiguredCommand);
+                    }
+                    let sandbox_escalation = req
+                        .input
+                        .get("networkApprovalContext")
+                        .is_some_and(|v| !v.is_null())
+                        || req
+                            .input
+                            .get("additionalPermissions")
+                            .is_some_and(|v| !v.is_null())
+                        || req.input.get("dangerouslyDisableSandbox")
+                            == Some(&serde_json::Value::Bool(true));
+                    // Read-only turns (`!worktree_edits`) enforce strict read/configured command
+                    // bounds via `scope_kind`; writable turns rely on v2 matrix levels plus
+                    // explicit root/cwd and sandbox-escape guards.
+                    let out_of_scope = sandbox_escalation
+                        || canonical_root.is_none()
+                        || validated_cwd.is_none()
+                        || (!self.worktree_edits && !in_scope);
+                    if out_of_scope {
+                        abs.traits.insert(ActionTrait::OutOfScope);
+                    }
+                    (
+                        ActionEntry::known(&cls.action_id, &cls.about, cls.level)
+                            .with_out_of_scope(out_of_scope),
+                        abs,
+                    )
+                }
+            }
+            "WebFetch" | "web_fetch" => {
+                let url = req.input["url"].as_str().unwrap_or("");
+                let has_body = req.input.get("body").is_some_and(|v| !v.is_null());
+                let cls = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::WebFetch {
+                        url: url.to_owned(),
+                        has_body,
+                    },
+                );
+                let abs = AbstractContext::from_classification(&cls);
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                    abs,
+                )
+            }
+            "WebSearch" | "web_search" => {
+                let cls = classify_call(matrix, &match_ctx, &ToolCall::WebSearch);
+                let abs = AbstractContext::from_classification(&cls);
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                    abs,
+                )
+            }
+            _ if tool_kind == ToolKind::ExternalTool => {
+                let cls = classify_call(
+                    matrix,
+                    &match_ctx,
+                    &ToolCall::Mcp {
+                        tool_name: req.tool_name.clone(),
+                    },
+                );
+                let mut abs = AbstractContext::from_classification(&cls);
+                abs.traits.insert(ActionTrait::External);
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                    abs,
+                )
+            }
+            _ => {
+                let mut abs =
+                    AbstractContext::new("tool:unknown", ActionCategory::Other, ALWAYS_HUMAN);
+                abs.traits.insert(ActionTrait::UnknownAction);
+                abs.traits.insert(ActionTrait::AlwaysHuman);
+                (ActionEntry::unknown("tool:unknown", "Run tool"), abs)
+            }
         };
 
-        if !in_scope {
-            traits.insert(ActionTrait::OutOfScope);
-        } else {
-            traits.insert(ActionTrait::WorktreeScoped);
-        }
-
         let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
-        let baseline_disposition = if in_scope && self.dial >= TOOL_APPROVAL_LEVEL {
+        let baseline_disposition = if !entry.is_unknown()
+            && !entry.is_always_human()
+            && !entry.out_of_scope
+            && !entry.force_human
+            && self.dial >= effective_level
+        {
             PolicyDisposition::Run
         } else {
             PolicyDisposition::Ask
         };
-        let mut abstract_view = AbstractContext::new(&entry.action_id, category, effective_level);
-        abstract_view.traits = traits;
         abstract_view.counts = DecisionCounts {
-            actions: 1,
+            actions: abstract_view.counts.actions.max(1),
             ..Default::default()
         };
         abstract_view.decision_state = Some(DecisionState::Approval(ApprovalState {
@@ -152,6 +314,9 @@ impl ReadPolicy {
             baseline: baseline_disposition,
             autonomy_level: self.dial.min(100),
         }));
+
+        // Avoid unused mut warning when match_ctx isn't mutated further.
+        let _ = &mut match_ctx;
 
         DecisionRequest {
             project_id: project_id.to_owned(),
@@ -1104,11 +1269,11 @@ mod tests {
         std::fs::create_dir(root.path().join("src")).unwrap();
         std::fs::write(root.path().join("a.txt"), "").unwrap();
         let policy = ReadPolicy {
-            dial: 75,
+            dial: 1,
             ..Default::default()
         };
         let manual = ReadPolicy {
-            dial: 74,
+            dial: 0,
             ..policy.clone()
         };
         for cmd in [
@@ -1339,19 +1504,27 @@ mod tests {
         req.tool_name = "Read".into();
         req.input = json!({"file_path":root.join("sample file")});
         assert!(policy.allows(Some(&root), &req));
-        for dial in [70, 74] {
-            policy.dial = dial;
-            assert!(!policy.allows(Some(&root), &req));
-        }
+        // v2 Decision 16: fs.read is level 1 (runs at dial >= 1, asks at dial 0).
+        policy.dial = 0;
+        assert!(!policy.allows(Some(&root), &req));
+        policy.dial = 1;
+        assert!(policy.allows(Some(&root), &req));
+        // v2 Decision 13: fs.read.outside is level 90 (asks at dial 75/89, runs at dial 90).
         policy.dial = 75;
         req.input = json!({"file_path":tmp.path().join("outside")});
         assert!(!policy.allows(Some(&root), &req));
+        policy.dial = 89;
+        assert!(!policy.allows(Some(&root), &req));
+        policy.dial = 90;
+        assert!(policy.allows(Some(&root), &req));
+        policy.dial = 75;
         req.tool_name = "Write".into();
         req.input = json!({"file_path":root.join("sample file")});
         assert!(!policy.allows(Some(&root), &req));
         policy.worktree_edits = true;
         let canonical = tamma_core::paths::canonicalize(&root).unwrap();
-        for dial in [74, 75, 90, 100] {
+        // v2: fs.write in run folder is level 25 (asks at dial < 25, runs at dial >= 25).
+        for dial in [0, 24, 25, 75, 100] {
             policy.dial = dial;
             for tool in ["Write", "Edit", "MultiEdit", "apply_patch"] {
                 req.tool_name = tool.into();
@@ -1371,7 +1544,7 @@ mod tests {
                     };
                     assert_eq!(
                         policy.allows(Some(&root), &req),
-                        valid && dial >= 75,
+                        valid && dial >= 25,
                         "{dial} {tool} {path}"
                     );
                 }
@@ -1686,8 +1859,8 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     assert_eq!(d_read.outcome, DecisionOutcome::Proceed);
     assert!(!d_read.escalate);
     assert_eq!(d_read.choice, Some(ChoiceId::allow_once()));
-    assert_eq!(d_read.action_id, "tool:file_read");
-    assert_eq!(d_read.level, TOOL_APPROVAL_LEVEL);
+    assert_eq!(d_read.action_id, "fs.read");
+    assert_eq!(d_read.level, 1);
     assert_eq!(d_read.dial, 75);
     assert_eq!(d_read.decider, DeciderKind::Rules);
 
@@ -1739,7 +1912,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     assert_eq!(d_mcp.outcome, DecisionOutcome::Escalate);
     assert!(d_mcp.escalate);
     assert_eq!(d_mcp.choice, None);
-    assert_eq!(d_mcp.action_id, "effect:mcp.tool.invoke");
+    assert_eq!(d_mcp.action_id, "mcp.unclassified");
     assert_eq!(d_mcp.level, ALWAYS_HUMAN);
     assert_eq!(d_mcp.reason.code(), ReasonCode::AlwaysHuman);
 
@@ -1764,7 +1937,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     assert_eq!(d_unk.level, ALWAYS_HUMAN);
     assert_eq!(d_unk.reason.code(), ReasonCode::UnknownAction);
 
-    // 4. Out-of-scope shell command -> escalates even at dial 100, hides command text.
+    // 4. Out-of-scope shell command in read-only policy -> escalates even at dial 100, hides command text.
     let shell_req = ApprovalRequest {
         request_id: "req-sh".into(),
         tool_name: "Bash".into(),
@@ -1772,7 +1945,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
         tool_use_id: None,
         suggestions: None,
     };
-    let d_sh = high_policy.decide(
+    let d_sh = policy.decide(
         "proj-1",
         "run-1",
         Some(root.path()),
@@ -1781,7 +1954,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     );
     assert_eq!(d_sh.outcome, DecisionOutcome::Escalate);
     assert!(d_sh.escalate);
-    assert_eq!(d_sh.action_id, "tool:shell_execute");
+    assert_eq!(d_sh.action_id, "web.fetch");
     assert_eq!(d_sh.reason.code(), ReasonCode::OutOfScope);
 
     let events = sink.events();

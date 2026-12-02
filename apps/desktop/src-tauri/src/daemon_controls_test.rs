@@ -284,7 +284,11 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     .await
     .unwrap();
 
-    // Start `adl.plan` at default dial (75 < Plan threshold 85) so it pauses at "Accept Plan r1".
+    // Start `adl.plan` at dial 40 (< v2 doc.accept.plan 45) so it pauses at "Accept Plan r1".
+    client
+        .call("governance.dial.set", json!({"value": 40}))
+        .await
+        .unwrap();
     let started = client
         .call(
             "workflow.start",

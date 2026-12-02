@@ -169,9 +169,11 @@ describe("Wave 13D Account Connection and Approval Card", () => {
     }
   });
 
-  it("states the fail-closed rule and surfaces a stale answer", async () => {
+  it("states the fail-closed rule, omits session-wide allow, and surfaces a stale answer", async () => {
     render(ApprovalCard, { props: { approval: { turnId: "nope", requestId: "r", toolName: "Write", summary: "", detail: "", expiresAt: null }, now: 0 } });
     expect(screen.getByTestId("approval-expiry")).toHaveTextContent("Unanswered requests are denied.");
+    expect(screen.getByRole("button", { name: "Allow once" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /session/i })).toBeNull();
     await userEvent.click(screen.getByRole("button", { name: "Deny" }));
     await waitFor(() => expect(screen.getByRole("alert")).toHaveTextContent(/Could not confirm your answer/));
   });

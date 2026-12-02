@@ -614,7 +614,6 @@ export const en = {
   "chat.model.picked": "Model: {label}",
   "approval.title": "{tool} wants to run",
   "approval.allowOnce": "Allow once",
-  "approval.allowSession": "Allow for this session",
   "approval.deny": "Deny",
   "approval.expires": "Denied automatically in {time}",
   "approval.failClosed": "Unanswered requests are denied.",

@@ -260,7 +260,7 @@ export type DaemonOp =
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
-export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
+export type ApprovalDecisionWire = "allow_once" | "deny";
 
 export type ComputerUseAction = "inspect" | "capture" | "press" | "set_value" | "pointer" | "key" | "scroll";
 

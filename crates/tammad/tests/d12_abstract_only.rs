@@ -444,7 +444,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
                         "type": "choice",
                         "choice": "allow_once",
                         "confidence": 0.9,
-                        "probabilities": {"allow_session": 0.05, "allow_once": 0.9, "deny": 0.05}
+                        "probabilities": {"allow_once": 0.9, "deny": 0.1}
                     }
                 }
             }),

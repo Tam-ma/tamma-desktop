@@ -1,9 +1,9 @@
 <!--
   Wave 13D Interactive Approval Card: one pending tool request of a live
   provider turn (`provider.turn.events` → `pending_approvals`). The operator
-  answers Allow once / Allow for this session / Deny through
-  `provider.turn.approval.respond`; an unanswered request is denied by tammad
-  when its bound passes (fail closed), which the card states plainly.
+  answers Allow once / Deny through `provider.turn.approval.respond` (decision 15:
+  no "Allow for this session"); an unanswered request is denied when its bound
+  passes (fail closed), which the card states plainly.
 
   Edit / MultiEdit / Write / apply_patch requests render a project-relative
   file path and a truncated unified diff preview, keeping raw JSON behind
@@ -177,9 +177,6 @@
   <div class="mt-2 flex flex-wrap items-center gap-2">
     <button type="button" class="btn btn-sm btn-primary" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_once")}>
       {sending === "allow_once" ? i18n.t("approval.sending") : i18n.t("approval.allowOnce")}
-    </button>
-    <button type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("allow_session")}>
-      {sending === "allow_session" ? i18n.t("approval.sending") : i18n.t("approval.allowSession")}
     </button>
     <button type="button" class="btn btn-sm" disabled={sending !== null || (remaining !== null && remaining <= 0)} onclick={() => void respond("deny")}>
       {sending === "deny" ? i18n.t("approval.sending") : i18n.t("approval.deny")}

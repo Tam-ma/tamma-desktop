@@ -71,13 +71,40 @@ fn assert_design_order(run: &Value) {
     assert_eq!((design, tests, implement), (plan + 1, plan + 2, plan + 3));
 }
 
+/// Sets dial to 99 while gating `agent.design` at 100 so workflows run automatically up to
+/// `ux_design`, pause for design approval, and then complete automatically once approved.
+fn pause_at_design(h: &Harness, wf: &Workflows) {
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
+        .unwrap();
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let body: String = conn
+        .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
+        .unwrap();
+    let mut policy: tamma_workflows::governance::AutonomyPolicy =
+        serde_json::from_str(&body).unwrap();
+    policy
+        .action_assignments
+        .retain(|a| a.action_key != "agent.design" && a.action_key != "agent-action:design-ux");
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: "agent.design".into(),
+            min_autonomy: Some(100),
+            enabled: None,
+        });
+    conn.execute(
+        "UPDATE policy SET body = ?1 WHERE id = 1",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+}
+
 #[test]
 fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let brief = design_brief();
     h.agent.push_body(K::UxSpec, brief.clone());
 
@@ -221,8 +248,7 @@ fn non_ui_work_does_not_get_a_design_step() {
 fn frontend_files_in_the_accepted_plan_insert_the_step() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     h.agent.push_body(
         K::Plan,
         json!({
@@ -251,8 +277,7 @@ fn a_ui_only_project_gets_the_step_without_ui_wording() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let run = start(&wf, &repo, "Remember my preferences");
     assert_eq!(run["status"], "waiting", "{run}");
     assert_design_order(&run);
@@ -263,8 +288,7 @@ fn incomplete_brief_retries_once_then_fails_clearly() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let incomplete = examples::valid_example(K::UxSpec);
     h.agent.push_body(K::UxSpec, incomplete.clone());
     h.agent.push_body(K::UxSpec, incomplete);
@@ -300,8 +324,7 @@ fn one_valid_repair_can_complete_the_design_step() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     h.agent
         .push_body(K::UxSpec, examples::valid_example(K::UxSpec));
     let mut repaired = design_brief();
@@ -414,8 +437,7 @@ fn schema_and_design_violations_are_combined_on_the_first_attempt() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let mut invalid = design_brief();
     invalid.as_object_mut().unwrap().remove("flows");
     invalid.as_object_mut().unwrap().remove("avoid");
@@ -452,8 +474,7 @@ fn placeholder_checks_components_states_and_avoid_items_are_rejected() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let mut invalid = design_brief();
     invalid["screens"][0]["components"] = json!([]);
     invalid["screens"][0]["states"]["empty"] =
@@ -500,8 +521,7 @@ fn non_json_replies_fail_plainly_and_keep_the_final_annotation() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     for _ in 0..2 {
         h.agent
             .push(K::UxSpec, Scripted::Raw("The design is not JSON.".into()));
@@ -528,8 +548,7 @@ fn declining_design_approval_stops_before_a_design_turn() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let declined = respond(&wf, &approval, "reject", json!({}));
@@ -582,11 +601,17 @@ fn default_dial_asks_for_design_and_design_brief_with_plain_copy() {
     let (h, repo) = Harness::new().with_git();
     fixture_project(&repo);
     let wf = h.open();
+    // Dial 40 lets findings/ambiguity (35) auto-accept and pauses at plan (45);
+    // lowering to 9 before accepting plan pauses at design (10) and design brief (55).
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     h.agent.push_body(K::UxSpec, design_brief());
     let run = start(&wf, &repo, "Design a settings page");
     let id = run["workflow_id"].as_str().unwrap();
     let plan = pending_task(&wf, id);
     assert_eq!(plan["action_key"], "document-type:plan");
+    wf.governance_dial_set(json!({"value": 9}), "local:test")
+        .unwrap();
     respond(&wf, &plan, "accept", json!({}));
     let design = pending_task(&wf, id);
     assert_eq!(design["action_key"], "agent-action:design-ux");
@@ -701,8 +726,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
         }),
     )
     .unwrap();
-    wf.governance_dial_set(json!({"value": 99}), "local:test")
-        .unwrap();
+    pause_at_design(&h, &wf);
     let run = start(&wf, &repo, "Design a settings page");
     let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
     let finished = respond(&wf, &approval, "accept", json!({}));

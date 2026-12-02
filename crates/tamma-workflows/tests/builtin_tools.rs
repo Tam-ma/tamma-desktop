@@ -118,7 +118,9 @@ fn trigger_rows(project: &str, h: &Harness) -> Vec<(String, Value)> {
 fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
-    // Reading account limits is metadata and runs like other reads (see its own test).
+    // At dial 0, every built-in tool's v2 level (1..=60) is above the dial and asks.
+    dial(&wf, 0);
+    let matrix = tamma_workflows::governance::shipped_matrix();
     let asking = || {
         BUILTIN_TOOLS
             .iter()
@@ -156,15 +158,18 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
     );
     let audits = h.events_of(DECISION_MADE_EVENT);
     for t in asking() {
+        let v2 = matrix
+            .resolve_action(t.action_id)
+            .unwrap_or_else(|| panic!("v2 action for {}", t.action_id));
         let a = audits
             .iter()
-            .find(|a| a["actionId"] == t.action_id)
-            .unwrap_or_else(|| panic!("audit for {}", t.action_id));
+            .find(|a| a["actionId"] == v2.id)
+            .unwrap_or_else(|| panic!("audit for {} ({})", t.action_id, v2.id));
         assert_eq!(a["outcome"], "escalate");
         assert_eq!(a["decisionKind"], "tool_approval");
         assert_eq!(a["projectId"], "proj-a");
-        assert_eq!(a["level"], 100);
-        assert_eq!(a["dial"], 75);
+        assert_eq!(a["level"], v2.level);
+        assert_eq!(a["dial"], 0);
     }
     let raw = serde_json::to_string(&audits).unwrap();
     assert!(
@@ -177,6 +182,8 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
 fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
+    // Dial 0 < tracker.read (level 3) so confirming below the dial records a human resolution.
+    dial(&wf, 0);
     let person = ToolCaller::Person {
         project_id: "proj-a".into(),
         principal: "local-uid:501".into(),
@@ -191,7 +198,7 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
         .into_iter()
         .find(|a| a["decider"] == "user")
         .expect("human resolution recorded");
-    assert_eq!(human["actionId"], "tool:issue.read");
+    assert_eq!(human["actionId"], "tracker.read");
     assert_eq!(human["choice"], "allow_once");
 
     // An agent cannot confirm for itself: only the person's verified session can.
@@ -894,6 +901,8 @@ fn file_and_alert_watchers_fire_on_change_after_a_quiet_baseline() {
 fn tamma_calls_its_tools_from_chat_through_the_same_gateway() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
+    // Dial 0 < tracker.read (level 3) so the first call asks for approval.
+    dial(&wf, 0);
     h.chat.push(ChatReply {
         text: String::new(),
         tool_calls: vec![ToolCall {

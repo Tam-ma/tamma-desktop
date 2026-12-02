@@ -50,11 +50,19 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());
 
-  it("shows the dial returned by policy readback, including a concurrent update", async () => {
+  it("shows the dial returned by policy readback, including a concurrent update and v2 dial summary", async () => {
     const store = new DaemonStore();
-    const rpc = vi.spyOn(store, "call").mockResolvedValueOnce({value: 84}).mockResolvedValueOnce({value: 86});
+    const dialSummary = [
+      { actionClass: "fs.write", label: "Edit project files", at: 25 },
+      { actionClass: "deploy.production", label: "Deploy to production", at: null },
+    ];
+    const rpc = vi
+      .spyOn(store, "call")
+      .mockResolvedValueOnce({ value: 84 })
+      .mockResolvedValueOnce({ value: 86, dial_summary: dialSummary });
     expect(await store.setAutonomy(84, "welcome")).toBe(86);
     expect(store.state.autonomy).toBe(86);
+    expect(store.state.actionCatalog).toEqual(dialSummary);
     expect(rpc.mock.calls).toEqual([[{op:"governance_dial_set", value:84, surface:"welcome"}], [{op:"governance_dial_get"}]]);
   });
 

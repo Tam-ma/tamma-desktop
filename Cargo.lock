@@ -3356,8 +3356,12 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "tamma-connectors",
  "tamma-core",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
  "uuid",
 ]
 
