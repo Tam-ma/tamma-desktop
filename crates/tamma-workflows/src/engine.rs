@@ -119,10 +119,16 @@ fn set_escalation_field(tx: &Connection, wf: &WorkflowRow, key: &str, value: Val
     Ok(())
 }
 
+/// No base was chosen, so the work is independent and starts from the fetched remote default.
+fn base_unchosen(wf: &WorkflowRow) -> bool {
+    matches!(wf.params["base_ref"].as_str(), None | Some("HEAD"))
+}
+
 fn workflow_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
     repo: &std::path::Path,
+    start_from_origin: bool,
 ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
     if let Some(record) = ws
         .list(None)?
@@ -136,6 +142,7 @@ fn workflow_checkout(
         workflow_id: wf.workflow_id.clone(),
         base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
         mode: tamma_git::CheckoutMode::Branch,
+        start_from_origin,
     })
 }
 
@@ -3116,7 +3123,8 @@ impl Workflows {
         let repo = std::path::Path::new(repo);
         self.require_git_identity(repo)?;
         let mut pinned = wf.clone();
-        if pinned.params["base_ref"].as_str().unwrap_or("HEAD") == "HEAD" {
+        let from_origin = base_unchosen(wf);
+        if from_origin {
             let base = ws
                 .git()
                 .cmd(repo)
@@ -3126,7 +3134,7 @@ impl Workflows {
                 .text();
             pinned.params["base_ref"] = json!(base);
         }
-        let record = workflow_checkout(ws, &pinned, repo).map_err(git_error)?;
+        let record = workflow_checkout(ws, &pinned, repo, from_origin).map_err(git_error)?;
         ws.active_path(&record.worktree_id).map_err(git_error)
     }
 
@@ -3144,7 +3152,7 @@ impl Workflows {
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
-        let rec = workflow_checkout(ws, wf, repo).map_err(git_err)?;
+        let rec = workflow_checkout(ws, wf, repo, base_unchosen(wf)).map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
         let cp = ws
             .checkpoint_for_turn(&rec.worktree_id, turn)
@@ -3235,7 +3243,7 @@ impl Workflows {
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
-        let rec = workflow_checkout(ws, wf, repo).map_err(git_err)?;
+        let rec = workflow_checkout(ws, wf, repo, base_unchosen(wf)).map_err(git_err)?;
         if let Some(ch) = change {
             if let (Some(head), Some(tree)) = (ch["head"].as_str(), ch["tree"].as_str()) {
                 ws.materialize_commit(&rec.worktree_id, head, tree)
@@ -3688,20 +3696,22 @@ impl Workflows {
         let worktree_id = match state["worktree_id"].as_str() {
             Some(id) => id.to_owned(),
             None => {
-                let rec = workflow_checkout(&ws, wf, &repo_path).map_err(git_err)?;
+                let rec =
+                    workflow_checkout(&ws, wf, &repo_path, base_unchosen(wf)).map_err(git_err)?;
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
-                state["base_branch"] = if rec.requested_base_ref == "HEAD" {
-                    let branch = ws
-                        .git()
-                        .cmd(&repo_path)
-                        .args(["symbolic-ref", "--quiet", "HEAD"])
-                        .run_allow_fail()
-                        .map_err(git_err)?;
-                    json!(branch.success().then(|| branch.text()))
-                } else {
-                    json!(rec.resolved_base_ref)
-                };
+                state["base_branch"] =
+                    if rec.requested_base_ref == "HEAD" && !rec.started_from_origin {
+                        let branch = ws
+                            .git()
+                            .cmd(&repo_path)
+                            .args(["symbolic-ref", "--quiet", "HEAD"])
+                            .run_allow_fail()
+                            .map_err(git_err)?;
+                        json!(branch.success().then(|| branch.text()))
+                    } else {
+                        json!(rec.resolved_base_ref)
+                    };
                 state["base_oid"] = json!(rec.resolved_base_oid);
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
                 let now = self.now();

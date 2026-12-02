@@ -92,6 +92,7 @@ impl Fx {
             workflow_id: wf.into(),
             base_ref: base.into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap()
     }
@@ -103,6 +104,7 @@ fn req(repo: &Path, wf: &str, base: &str) -> CreateRequest {
         workflow_id: wf.into(),
         base_ref: base.into(),
         mode: CheckoutMode::Branch,
+        start_from_origin: false,
     }
 }
 
@@ -150,7 +152,7 @@ fn base_ref_and_registry() {
     // Distinct paths and refs.
     assert_ne!(a.worktree_path, b.worktree_path);
     assert_ne!(a.branch, b.branch);
-    assert_eq!(a.branch.as_deref(), Some("refs/heads/tamma/wf/wf-a"));
+    assert_eq!(a.branch.as_deref(), Some("refs/heads/tamma/wf-a"));
 
     // Invalid and ambiguous refs fail clearly without creating anything.
     for bad in ["nope", "main~1", "-x", "a..b", "HEAD@{1}"] {
@@ -199,7 +201,7 @@ fn base_ref_and_registry() {
     let listed = ws.list(Some(&a.worktree_path)).unwrap();
     assert_eq!(listed.len(), 7);
     let porcelain = git(&fx.repo, &["worktree", "list", "--porcelain"]);
-    assert!(porcelain.contains("tamma/wf/wf-a"));
+    assert!(porcelain.contains("tamma/wf-a"));
     assert!(porcelain.contains("locked"));
 }
 
@@ -365,7 +367,7 @@ fn coordination_and_orphan_reconcile() {
         .unwrap();
     assert!(out.branch_retained.is_none());
     assert!(!crash.worktree_path.exists());
-    assert!(git(&fx_a.repo, &["branch", "--list", "tamma/wf/wf-crash"]).is_empty());
+    assert!(git(&fx_a.repo, &["branch", "--list", "tamma/wf-crash"]).is_empty());
 
     // Reconciling again is idempotent.
     let again = restarted.reconcile().unwrap();
@@ -880,7 +882,7 @@ fn prune_preserves_unmerged_and_dirty_runs() {
     write(&rec.worktree_path, "reviewed.txt", "reviewed");
     ws.prune_merged(&fx.repo).unwrap();
     assert!(!rec.worktree_path.exists());
-    assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert!(git(&fx.repo, &["branch", "--list", "tamma/*"]).is_empty());
 }
 
 #[test]
@@ -967,4 +969,141 @@ fn worktree_status_reports_dirty_ahead_behind_and_size() {
     assert_eq!(missing.behind, None);
     assert_eq!(missing.size_bytes, None);
     assert_eq!(missing.size_approximate, None);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Start from origin
+// ---------------------------------------------------------------------------------------------
+
+fn origin_req(repo: &Path, wf: &str) -> CreateRequest {
+    CreateRequest {
+        start_from_origin: true,
+        ..req(repo, wf, "HEAD")
+    }
+}
+
+/// A local bare `origin` one commit ahead of local `main`, with no remote-tracking ref yet.
+fn with_origin_ahead(fx: &Fx) -> String {
+    let origin = fx.base.join("origin.git");
+    git(
+        &fx.base,
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    write(&fx.repo, "ahead.txt", "ahead\n");
+    let ahead = commit_all(&fx.repo, "ahead");
+    git(&fx.repo, &["push", "-q", "origin", "main"]);
+    git(&fx.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&fx.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    ahead
+}
+
+#[test]
+fn start_from_origin_fetches_and_starts_from_the_remote_default() {
+    let fx = Fx::new();
+    let ahead = with_origin_ahead(&fx);
+    let ws = fx.workspace();
+    let rec = ws.create(&origin_req(&fx.repo, "fresh")).unwrap();
+    assert!(rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, ahead);
+    assert_eq!(rec.resolved_base_ref.as_deref(), Some("refs/heads/main"));
+    assert_eq!(rec.branch.as_deref(), Some("refs/heads/tamma/fresh"));
+    assert_eq!(git(&rec.worktree_path, &["rev-parse", "HEAD"]), ahead);
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "refs/remotes/origin/main"]),
+        ahead
+    );
+}
+
+#[test]
+fn a_requested_base_is_honoured_over_origin() {
+    let fx = Fx::new();
+    let ahead = with_origin_ahead(&fx);
+    let local = git(&fx.repo, &["rev-parse", "HEAD"]);
+    assert_ne!(local, ahead);
+    let ws = fx.workspace();
+    let rec = ws.create(&req(&fx.repo, "chosen", "main")).unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, local);
+}
+
+#[test]
+fn start_from_origin_falls_back_to_the_local_base() {
+    // No remote at all.
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let local = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let rec = ws.create(&origin_req(&fx.repo, "no-remote")).unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, local);
+
+    // A remote whose fetch fails.
+    let missing = fx.base.join("missing.git");
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", missing.to_str().unwrap()],
+    );
+    let rec = ws.create(&origin_req(&fx.repo, "bad-remote")).unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, local);
+}
+
+#[test]
+fn stacked_work_keeps_its_parents_local_base() {
+    let fx = Fx::new();
+    with_origin_ahead(&fx);
+    let ws = fx.workspace();
+    let parent = ws.create(&req(&fx.repo, "parent", "HEAD")).unwrap();
+    write(&parent.worktree_path, "parent.txt", "parent\n");
+    let parent_tip = commit_all(&parent.worktree_path, "parent work");
+    let child = ws
+        .create(&origin_req(&parent.worktree_path, "child"))
+        .unwrap();
+    assert!(!child.started_from_origin);
+    assert_eq!(child.resolved_base_oid, parent_tip);
+}
+
+#[test]
+fn prune_still_removes_branches_with_the_old_prefix() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "old", "HEAD");
+    let cp = ws
+        .checkpoint_begin(&rec.worktree_id, "old", "implement-g1")
+        .unwrap();
+    write(&rec.worktree_path, "reviewed.txt", "reviewed");
+    let head = ws
+        .checkpoint_end(&cp.checkpoint_id)
+        .unwrap()
+        .after
+        .unwrap()
+        .commit;
+    git(&rec.worktree_path, &["reset", "--mixed", &head]);
+    git(&fx.repo, &["merge", "--ff-only", &head]);
+    drop(ws);
+
+    // Recast the record as one an older version made under `tamma/wf/`.
+    git(
+        &rec.worktree_path,
+        &["branch", "-m", "tamma/old", "tamma/wf/old"],
+    );
+    let registry = fx.base.join("home/worktrees/registry.json");
+    let raw = std::fs::read_to_string(&registry).unwrap();
+    std::fs::write(
+        &registry,
+        raw.replace("refs/heads/tamma/old", "refs/heads/tamma/wf/old"),
+    )
+    .unwrap();
+
+    let ws = fx.workspace();
+    assert_eq!(
+        ws.get(&rec.worktree_id).unwrap().branch.as_deref(),
+        Some("refs/heads/tamma/wf/old")
+    );
+    ws.prune_merged(&fx.repo).unwrap();
+    assert!(!rec.worktree_path.exists());
+    assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
 }

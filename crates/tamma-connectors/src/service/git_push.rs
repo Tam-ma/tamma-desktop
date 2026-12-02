@@ -124,7 +124,7 @@ impl Connectors {
                         .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
             })
             || !is_full_oid(head)
-            || !branch.starts_with("refs/heads/tamma/wf/")
+            || !branch.starts_with("refs/heads/tamma/")
         {
             return Err(ConnectorError::invalid("invalid workflow push target"));
         }
@@ -264,7 +264,7 @@ mod tests {
             budgets: &Budgets::new(),
             budget_key: "fixture".into(),
         };
-        let branch = "refs/heads/tamma/wf/example";
+        let branch = "refs/heads/tamma/example";
         for _ in 0..2 {
             publish(&api, &git, repo, branch, &head, "main").unwrap();
         }

@@ -11,7 +11,16 @@ use crate::runner::split_nul;
 use crate::{FailPoint, Workspace};
 
 /// Prefix of managed branches.
-pub const MANAGED_BRANCH_PREFIX: &str = "tamma/wf/";
+pub const MANAGED_BRANCH_PREFIX: &str = "tamma/";
+
+/// Prefix older versions gave managed branches; still recognised so their worktrees get cleaned up.
+pub const LEGACY_BRANCH_PREFIX: &str = "tamma/wf/";
+
+/// True for a managed branch name (short or `refs/heads/…`), old prefix included.
+pub fn is_managed_branch(name: &str) -> bool {
+    let short = name.strip_prefix("refs/heads/").unwrap_or(name);
+    short.starts_with(MANAGED_BRANCH_PREFIX) || short.starts_with(LEGACY_BRANCH_PREFIX)
+}
 
 /// Entry cap when walking a worktree to measure its size on disk (excluding `.git`).
 pub const MAX_SIZE_WALK_ENTRIES: usize = 50_000;
@@ -44,6 +53,11 @@ pub struct CreateRequest {
     pub base_ref: String,
     #[serde(default)]
     pub mode: CheckoutMode,
+    /// Fetch the remote's default branch first and start from the fetched commit. Falls back to
+    /// `base_ref` when there is no remote or the fetch fails; the record says which happened.
+    /// Ignored when `repo_path` is itself a managed worktree: stacked work keeps its local base.
+    #[serde(default)]
+    pub start_from_origin: bool,
 }
 
 /// `worktree.remove` options.
@@ -89,6 +103,17 @@ impl Workspace {
     fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
+        let stacked = self.read(|m| {
+            m.worktrees
+                .iter()
+                .any(|w| same_path(&w.worktree_path, &repo.toplevel))
+        });
+        // Network I/O happens before the repository lock is taken.
+        let origin = if req.start_from_origin && !stacked {
+            self.fetch_origin_default(&repo.toplevel)
+        } else {
+            None
+        };
         let _guard = self.locks.lock(&repo);
 
         if let Some(existing) = self.read(|m| {
@@ -105,7 +130,25 @@ impl Workspace {
             )));
         }
 
-        let resolved = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
+        let fetched = origin.and_then(|(remote, branch)| {
+            let remote_ref = format!("refs/remotes/{remote}/{branch}");
+            let oid = self
+                .git
+                .resolve_commit(&repo.toplevel, &remote_ref)
+                .ok()?
+                .oid;
+            Some((format!("refs/heads/{branch}"), oid))
+        });
+        let started_from_origin = fetched.is_some();
+        // From origin, the base ref names the local default branch (the integration target)
+        // while the OID is the fetched remote commit.
+        let (resolved_ref, resolved_oid) = match fetched {
+            Some((branch, oid)) => (Some(branch), oid),
+            None => {
+                let r = self.git.resolve_commit(&repo.toplevel, &req.base_ref)?;
+                (r.full_ref, r.oid)
+            }
+        };
         let path = self.layout.worktree_path(&repo.repo_id, &req.workflow_id);
         if std::fs::symlink_metadata(&path).is_ok() {
             return Err(GitError::Conflict(format!(
@@ -141,8 +184,9 @@ impl Workspace {
             mode: req.mode,
             branch: (req.mode == CheckoutMode::Branch).then(|| branch_full.clone()),
             requested_base_ref: req.base_ref.clone(),
-            resolved_base_ref: resolved.full_ref.clone(),
-            resolved_base_oid: resolved.oid.clone(),
+            resolved_base_ref: resolved_ref,
+            resolved_base_oid: resolved_oid.clone(),
+            started_from_origin,
             head: None,
             ownership_state: Ownership::Pending,
             operation_id: uuid::Uuid::now_v7().to_string(),
@@ -173,7 +217,7 @@ impl Workspace {
         let added = cmd
             .arg("--end-of-options")
             .arg(&path)
-            .arg(&resolved.oid)
+            .arg(&resolved_oid)
             .run();
         if let Err(e) = added {
             // Git did not register a checkout; drop the intent. A partially created directory
@@ -192,7 +236,7 @@ impl Workspace {
         let head = self.git.head(&path)?;
         let entries = self.git_worktrees(&repo.toplevel)?;
         let registered = entries.iter().find(|e| same_path(&e.path, &path));
-        let verified = head.as_deref() == Some(resolved.oid.as_str())
+        let verified = head.as_deref() == Some(resolved_oid.as_str())
             && registered.is_some_and(|e| match req.mode {
                 CheckoutMode::Branch => e.branch.as_deref() == Some(branch_full.as_str()),
                 CheckoutMode::Detached => e.detached,
@@ -216,10 +260,44 @@ impl Workspace {
             return Err(GitError::Conflict(format!(
                 "worktree at {} did not verify at {}; preserved as orphaned",
                 path.display(),
-                resolved.oid
+                resolved_oid
             )));
         }
         Ok((self.get(&record.worktree_id)?, repo.toplevel))
+    }
+
+    /// Fetches the remote's default branch: `origin`, else the only remote; the default comes
+    /// from `refs/remotes/<remote>/HEAD`, else `main`, else `master`. `None` when there is no
+    /// remote or every fetch failed.
+    fn fetch_origin_default(&self, repo: &Path) -> Option<(String, String)> {
+        let remotes = self.git.cmd(repo).arg("remote").run().ok()?.text();
+        let remotes: Vec<&str> = remotes.lines().filter(|l| !l.is_empty()).collect();
+        let remote = match remotes.as_slice() {
+            [only] => *only,
+            many => *many.iter().find(|r| **r == "origin")?,
+        }
+        .to_owned();
+        let head = self
+            .git
+            .cmd(repo)
+            .args(["symbolic-ref", "--quiet"])
+            .arg(format!("refs/remotes/{remote}/HEAD"))
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())
+            .and_then(|o| {
+                o.text()
+                    .strip_prefix(&format!("refs/remotes/{remote}/"))
+                    .map(str::to_owned)
+            });
+        let candidates = match head {
+            Some(branch) => vec![branch],
+            None => vec!["main".to_owned(), "master".to_owned()],
+        };
+        candidates
+            .into_iter()
+            .find(|branch| self.fetch_remote_branch(repo, &remote, branch).is_ok())
+            .map(|branch| (remote, branch))
     }
 
     /// One record by id.
@@ -256,7 +334,7 @@ impl Workspace {
             .cmd(repo)
             .args(["symbolic-ref", "--quiet", "HEAD"])
             .run_allow_fail()?;
-        if !target.success() || target.text().starts_with("refs/heads/tamma/wf/") {
+        if !target.success() || is_managed_branch(&target.text()) {
             return Ok(());
         }
         let base = target.text();

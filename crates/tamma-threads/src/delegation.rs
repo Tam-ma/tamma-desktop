@@ -588,19 +588,23 @@ impl Threads {
             .list(Some(std::path::Path::new(&repo)))
             .ok()
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
-        let target_branch = ws
+        let local_branch = ws
             .git()
             .cmd(std::path::Path::new(&repo))
             .args(["symbolic-ref", "-q", "HEAD"])
             .run()
             .ok()
             .map(|o| o.text());
+        let base_ref = row.base_ref.clone().unwrap_or_else(|| "HEAD".into());
         let result = match existing {
             Some(rec) => Ok(rec),
+            // No chosen base: independent work starts from the fetched remote default (a child
+            // of a worktree thread keeps its parent's local base; tamma-git checks that).
             None => ws.create(&tamma_git::CreateRequest {
                 repo_path: repo.into(),
                 workflow_id: row.thread_id.clone(),
-                base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
+                start_from_origin: base_ref == "HEAD",
+                base_ref,
                 mode: tamma_git::CheckoutMode::Branch,
             }),
         };
@@ -608,6 +612,11 @@ impl Threads {
             let mut row = load_thread(tx, thread_id)?;
             match &result {
                 Ok(rec) => {
+                    let target_branch = if rec.started_from_origin {
+                        rec.resolved_base_ref.clone()
+                    } else {
+                        local_branch.clone()
+                    };
                     let path = rec.worktree_path.to_string_lossy().into_owned();
                     tx.execute(
                         "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, options=json_set(options,'$.target_branch',?6), updated_at = ?5 WHERE thread_id = ?1",

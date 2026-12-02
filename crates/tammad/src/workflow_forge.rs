@@ -443,6 +443,7 @@ mod tests {
                 workflow_id: "wf-pr-1".into(),
                 base_ref: "refs/heads/main".into(),
                 mode: CheckoutMode::default(),
+                start_from_origin: false,
             })
             .unwrap();
         let wt = ws.active_path(&rec.worktree_id).unwrap();
@@ -669,7 +670,7 @@ mod tests {
         assert!(ws
             .git()
             .cmd(&repo)
-            .args(["branch", "--list", "tamma/wf/*"])
+            .args(["branch", "--list", "tamma/*"])
             .run()
             .unwrap()
             .text()

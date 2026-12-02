@@ -75,6 +75,7 @@ fn sync_branch_fetches_remote_and_reports_changed_true_then_false() {
             workflow_id: "wf-sync-moved".into(),
             base_ref: "refs/heads/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
 
@@ -142,6 +143,7 @@ fn sync_branch_already_up_to_date_reports_changed_false() {
             workflow_id: "wf-sync-uptodate".into(),
             base_ref: "refs/heads/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
 
@@ -178,6 +180,7 @@ fn sync_branch_conflict_aborts_merge_and_leaves_worktree_clean() {
             workflow_id: "wf-sync-conflict".into(),
             base_ref: "refs/heads/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
 
@@ -241,6 +244,7 @@ fn sync_branch_works_in_local_only_repo_without_remote() {
             workflow_id: "wf-local-sync".into(),
             base_ref: "refs/heads/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
 
@@ -284,6 +288,7 @@ fn sync_branch_falls_back_when_base_exists_only_locally() {
             workflow_id: "wf-local-only-base".into(),
             base_ref: "refs/heads/local-base".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
 
@@ -325,6 +330,7 @@ fn sync_branch_falls_back_when_remote_is_unreachable() {
             workflow_id: "wf-offline-sync".into(),
             base_ref: "refs/heads/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
 
@@ -363,6 +369,7 @@ fn sync_branch_falls_back_when_remote_is_unreachable() {
             workflow_id: "wf-offline-remote-ref".into(),
             base_ref: "refs/remotes/origin/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
     let remote_fallback = ws.sync_branch(&remote_rec.worktree_id).unwrap();
@@ -384,6 +391,7 @@ fn remove_deletes_managed_branch_after_sync_moves_head() {
             workflow_id: "wf-sync-cleanup".into(),
             base_ref: "refs/heads/main".into(),
             mode: CheckoutMode::Branch,
+            start_from_origin: false,
         })
         .unwrap();
     let branch = rec.branch.clone().unwrap();

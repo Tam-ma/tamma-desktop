@@ -399,7 +399,7 @@ fn foreign_worktrees(listing: &str, managed: Option<&str>) -> String {
 ///
 /// Git control plane (any change counts):
 /// * `HEAD` (commit and symbolic ref);
-/// * every ref except Tamma's own workflow branches and checkpoints (`refs/heads/tamma/wf/…`,
+/// * every ref except Tamma's own workflow branches and checkpoints (`refs/heads/tamma/…`,
 ///   the same under `refs/remotes/<remote>/`, and `refs/tamma/…`), so other workflows on the
 ///   same project can keep working;
 /// * linked worktrees, except Tamma's own;
@@ -1830,6 +1830,7 @@ mod tests {
     #[test]
     fn tamma_refs_and_worktrees_are_left_out_of_the_live_fingerprint() {
         assert!(tamma_managed_ref("refs/heads/tamma/wf/wf-1"));
+        assert!(tamma_managed_ref("refs/heads/tamma/wf-1"));
         assert!(tamma_managed_ref("refs/remotes/origin/tamma/wf/wf-1"));
         assert!(tamma_managed_ref("refs/tamma/cp/1/before"));
         assert!(!tamma_managed_ref("refs/heads/main"));

@@ -278,7 +278,12 @@ impl Workspace {
         Ok(None)
     }
 
-    fn fetch_remote_branch(&self, wt: &Path, remote: &str, remote_branch: &str) -> Result<()> {
+    pub(crate) fn fetch_remote_branch(
+        &self,
+        wt: &Path,
+        remote: &str,
+        remote_branch: &str,
+    ) -> Result<()> {
         if remote.is_empty()
             || remote_branch.is_empty()
             || remote.starts_with('-')

@@ -121,6 +121,8 @@ struct CreateParams {
     base_ref: String,
     #[serde(default)]
     mode: CheckoutMode,
+    #[serde(default)]
+    start_from_origin: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -380,6 +382,7 @@ async fn create(state: &Arc<ServerState>, p: CreateParams) -> Result<Value, RpcE
         workflow_id: p.workflow_id,
         base_ref: p.base_ref,
         mode: p.mode,
+        start_from_origin: p.start_from_origin,
     };
     record_async(
         state,

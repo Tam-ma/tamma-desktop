@@ -46,7 +46,7 @@ impl Ownership {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckoutMode {
-    /// A reserved managed branch `tamma/wf/<workflow-id>` created at the resolved OID.
+    /// A reserved managed branch `tamma/<workflow-id>` created at the resolved OID.
     #[default]
     Branch,
     /// Detached HEAD at the resolved OID.
@@ -62,11 +62,14 @@ pub struct WorktreeRecord {
     pub workflow_id: String,
     pub worktree_path: PathBuf,
     pub mode: CheckoutMode,
-    /// Full managed branch ref (`refs/heads/tamma/wf/<id>`) in branch mode.
+    /// Full managed branch ref (`refs/heads/tamma/<id>`) in branch mode.
     pub branch: Option<String>,
     pub requested_base_ref: String,
     pub resolved_base_ref: Option<String>,
     pub resolved_base_oid: String,
+    /// The checkout started from the freshly fetched remote default branch.
+    #[serde(default)]
+    pub started_from_origin: bool,
     pub head: Option<String>,
     pub ownership_state: Ownership,
     /// Crash-cleanup handle recorded with the intent and as the Git worktree lock reason.
