@@ -312,7 +312,7 @@ describe("ProvidersSettingsPanel", () => {
       daemonInstances = [work];
       signIns = [
         { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: "system", folder: "~/.claude", email: "me@example.com", saved_key: false, used_by: { instance_id: "claude", display_name: "Work" } },
-        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: { custom: "/Users/me/.claude-msd" }, folder: "~/.claude-msd", email: "msd@example.com", saved_key: false, used_by: null },
+        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: { custom: "/home/dev/.claude-msd" }, folder: "~/.claude-msd", email: "msd@example.com", saved_key: false, used_by: null },
         { variable: "CODEX_HOME", driver: null, account_home: "system", folder: "~/.codex", email: null, saved_key: false, used_by: null },
       ];
       render(ProvidersSettingsPanel);
@@ -335,7 +335,7 @@ describe("ProvidersSettingsPanel", () => {
       await userEvent.click(wizard.getByTestId("wizard-create-btn"));
       await wizard.findByTestId("wizard-panel-signin");
       expect(daemonCalls).toContainEqual(expect.objectContaining({
-        op: "provider_account_register", driver: "claudeAgent", account_home: { custom: "/Users/me/.claude-msd" },
+        op: "provider_account_register", driver: "claudeAgent", account_home: { custom: "/home/dev/.claude-msd" },
       }));
       // Emails stay on screen only: never saved in the browser or logged.
       expect(JSON.stringify({ ...localStorage })).not.toMatch(/example\.com/);
@@ -345,7 +345,7 @@ describe("ProvidersSettingsPanel", () => {
     });
 
     it("never keeps a sign-in another account took, after adding one or when the list changes", async () => {
-      const msdHome = { custom: "/Users/me/.claude-msd" };
+      const msdHome = { custom: "/home/dev/.claude-msd" };
       const msd = (usedBy: unknown) => ({
         variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: msdHome, folder: "~/.claude-msd",
         email: "msd@example.com", saved_key: false, used_by: usedBy,
@@ -410,7 +410,7 @@ describe("ProvidersSettingsPanel", () => {
     it("switches an account to an existing sign-in from its card", async () => {
       daemonInstances = [{ ...work, account_home: "isolated", account_folder: "Tamma's own folder" }];
       signIns = [
-        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: { custom: "/Users/me/.claude-msd" }, folder: "~/.claude-msd", email: "msd@example.com", saved_key: false, used_by: null },
+        { variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: { custom: "/home/dev/.claude-msd" }, folder: "~/.claude-msd", email: "msd@example.com", saved_key: false, used_by: null },
       ];
       render(ProvidersSettingsPanel);
       const editor = within(await screen.findByTestId("provider-editor-claude"));
@@ -421,7 +421,7 @@ describe("ProvidersSettingsPanel", () => {
       expect(editor.getByTestId("sign-in-switch-hint")).toHaveTextContent("keeps the separate sign-in");
       await userEvent.click(editor.getByRole("button", { name: "Use this sign-in" }));
       await waitFor(() => expect(daemonCalls).toContainEqual(expect.objectContaining({
-        op: "provider_account_update", instance_id: "claude", account_home: { custom: "/Users/me/.claude-msd" },
+        op: "provider_account_update", instance_id: "claude", account_home: { custom: "/home/dev/.claude-msd" },
       })));
     });
 

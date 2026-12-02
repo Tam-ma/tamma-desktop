@@ -2240,7 +2240,7 @@ mod shared_folder_tests {
     fn a_persons_own_codex_folder_cant_loosen_the_sandbox() {
         for home in [
             AccountHome::System,
-            AccountHome::Custom("/Users/me/.codex-work".into()),
+            AccountHome::Custom("/home/dev/.codex-work".into()),
         ] {
             let (_tmp, ctx) = ctx(home.clone());
             let p = CodexDriver::thread_params(&ctx, "gpt-5", &[], None);

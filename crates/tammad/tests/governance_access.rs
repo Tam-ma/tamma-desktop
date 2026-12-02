@@ -150,7 +150,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         ),
         (
             "provider.account.update",
-            json!({"instance_id": "work", "account_home": {"custom": "/Users/someone/.claude-work"}}),
+            json!({"instance_id": "work", "account_home": {"custom": "/home/someone/.claude-work"}}),
         ),
         // The sign-ins on this computer, with their emails.
         ("provider.signins.detect", json!({})),

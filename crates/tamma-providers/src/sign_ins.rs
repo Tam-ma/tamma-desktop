@@ -488,12 +488,13 @@ mod tests {
     #[test]
     fn keychain_names_follow_claudes_own_scheme() {
         assert_eq!(claude_keychain_service(None), "Claude Code-credentials");
-        // Values checked against items Claude Code created on a Mac.
+        // The scheme was checked against items Claude Code created on a Mac: the first 8 hex
+        // digits of sha256 over the exact text of the folder.
         for (dir, suffix) in [
-            ("/Users/mahmouddarwish/.claude-msd", "fe0c6033"),
-            ("/Users/mahmouddarwish/.claude-hamza", "ac3049af"),
-            ("/Users/mahmouddarwish/.claude_msd", "035842c4"),
-            ("/Users/mahmouddarwish/.claude", "841a5be5"),
+            ("/home/dev/.claude-msd", "5323c01a"),
+            ("/home/dev/.claude-work", "685abfe8"),
+            ("/home/dev/.claude_msd", "18c05cf4"),
+            ("/home/dev/.claude", "cad15b95"),
         ] {
             assert_eq!(
                 claude_keychain_service(Some(dir)),
@@ -502,8 +503,8 @@ mod tests {
         }
         // A trailing slash or a case change is a different item.
         assert_ne!(
-            claude_keychain_service(Some("/Users/mahmouddarwish/.claude-msd/")),
-            claude_keychain_service(Some("/Users/mahmouddarwish/.claude-msd"))
+            claude_keychain_service(Some("/home/dev/.claude-msd/")),
+            claude_keychain_service(Some("/home/dev/.claude-msd"))
         );
     }
 

@@ -803,9 +803,9 @@ mod tests {
         let system = LaunchEnv::build(&inst, &profile, &ambient, None);
         assert_eq!(system.get("CLAUDE_CONFIG_DIR"), None);
         for chosen in [
-            "/Users/Me/.claude-msd",
-            "/Users/me/.Claude_MSD",
-            "/Users/me/link/.claude-x",
+            "/home/Dev/.claude-msd",
+            "/home/dev/.Claude_MSD",
+            "/home/dev/link/.claude-x",
         ] {
             let mut custom = inst.clone();
             custom.account_home = crate::registry::AccountHome::Custom(chosen.into());

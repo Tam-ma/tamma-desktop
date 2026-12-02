@@ -888,7 +888,7 @@ fn an_existing_sign_in_never_loads_the_persons_settings_on_restricted_turns() {
     for (home, sources) in [
         (crate::registry::AccountHome::System, "--setting-sources="),
         (
-            crate::registry::AccountHome::Custom("/Users/me/.claude-work".into()),
+            crate::registry::AccountHome::Custom("/home/dev/.claude-work".into()),
             "--setting-sources=",
         ),
         (
@@ -927,7 +927,7 @@ fn the_persons_own_folder_never_runs_their_hooks_or_skips_approval() {
     };
     for home in [
         crate::registry::AccountHome::System,
-        crate::registry::AccountHome::Custom("/Users/me/.claude-work".into()),
+        crate::registry::AccountHome::Custom("/home/dev/.claude-work".into()),
     ] {
         let (tmp, mut ctx) = context(json!({}));
         ctx.instance.account_home = home.clone();

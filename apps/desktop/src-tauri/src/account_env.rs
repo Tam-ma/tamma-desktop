@@ -261,14 +261,14 @@ mod tests {
     fn inherited_tool_folders_are_passed_unchanged() {
         let found = inherited_tool_folders(&env(&[
             ("PATH", "/usr/bin"),
-            ("CLAUDE_CONFIG_DIR", "/Users/Me/.claude-MSD"),
+            ("CLAUDE_CONFIG_DIR", "/home/Dev/.claude-MSD"),
             ("CODEX_HOME", ""),
         ]));
         assert_eq!(
             found,
             vec![(
                 "CLAUDE_CONFIG_DIR".to_owned(),
-                "/Users/Me/.claude-MSD".to_owned()
+                "/home/Dev/.claude-MSD".to_owned()
             )]
         );
     }
