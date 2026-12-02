@@ -14,7 +14,7 @@ use crate::{FailPoint, Workspace};
 pub const MANAGED_BRANCH_PREFIX: &str = "tamma/wf/";
 
 /// Entry cap when walking a worktree to measure its size on disk (excluding `.git`).
-pub const MAX_SIZE_WALK_ENTRIES: usize = 200_000;
+pub const MAX_SIZE_WALK_ENTRIES: usize = 50_000;
 
 /// Result of walking a worktree directory to measure its size on disk (excluding `.git`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

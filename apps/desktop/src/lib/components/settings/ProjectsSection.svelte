@@ -34,7 +34,7 @@
   }
 
   const worktrees = $derived(show !== "projects" && daemon.connection.phase === "connected"
-    ? daemon.request("daemon_call", { op: { op: "worktree_list" } }).then(normalizeWorktrees)
+    ? daemon.request("daemon_call", { op: { op: "worktree_list", include_status: true } }).then(normalizeWorktrees)
     : Promise.resolve([]));
   const projects = $derived(daemon.state.projects.filter((project) => !project.scratch));
 

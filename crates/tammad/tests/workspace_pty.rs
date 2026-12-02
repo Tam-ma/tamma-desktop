@@ -598,7 +598,19 @@ async fn worktree_list_reports_status_and_project_links() {
     git(&ahead_path, &["commit", "-q", "-m", "add feature"]);
     std::fs::write(ahead_path.join("untracked.txt"), "dirty").unwrap();
 
-    let list = c.call("worktree.list", json!({})).await.unwrap();
+    // Without include_status the list stays cheap: links only, no status fields.
+    let cheap = c.call("worktree.list", json!({})).await.unwrap();
+    let cheap_items = cheap["worktrees"].as_array().unwrap();
+    assert_eq!(cheap_items.len(), 2);
+    for w in cheap_items {
+        assert!(w["dirty"].is_null() && w["size_bytes"].is_null() && w["ahead"].is_null());
+        assert_eq!(w["project_id"], project_id);
+    }
+
+    let list = c
+        .call("worktree.list", json!({"include_status": true}))
+        .await
+        .unwrap();
     let items = list["worktrees"].as_array().unwrap();
     assert_eq!(items.len(), 2);
 
@@ -624,7 +636,10 @@ async fn worktree_list_reports_status_and_project_links() {
 
     // If one worktree folder disappears, its status fields degrade to null without failing the list.
     std::fs::remove_dir_all(&clean_path).unwrap();
-    let degraded = c.call("worktree.list", json!({})).await.unwrap();
+    let degraded = c
+        .call("worktree.list", json!({"include_status": true}))
+        .await
+        .unwrap();
     let degraded_items = degraded["worktrees"].as_array().unwrap();
     assert_eq!(degraded_items.len(), 2);
     let missing = degraded_items

@@ -128,6 +128,10 @@ struct CreateParams {
 struct ListParams {
     #[serde(default)]
     repo_path: Option<PathBuf>,
+    /// Also report dirty, ahead/behind and disk size. These cost a `git status`, a `rev-list`
+    /// and a folder walk per worktree, so only the Settings list asks for them.
+    #[serde(default)]
+    include_status: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -298,7 +302,11 @@ async fn list(state: &Arc<ServerState>, p: ListParams) -> Result<Value, RpcError
         }
         let mut out = Vec::with_capacity(records.len());
         for record in records {
-            let status = ws.status(&record);
+            let status = if p.include_status {
+                ws.status(&record)
+            } else {
+                tamma_git::WorktreeStatus::default()
+            };
             let thread_link = threads.as_ref().and_then(|t| {
                 t.worktree_link(&record.worktree_id, &record.workflow_id)
                     .ok()
