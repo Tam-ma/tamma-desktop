@@ -16,8 +16,9 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::{
     action_levels_list, dial_summary, resolve_document_acceptance, resolve_threshold,
-    shipped_catalog, shipped_matrix, validate_dial, validate_policy, AutonomyPolicy, Decision,
-    DocumentOverride, ResolvedThreshold, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
+    resolve_threshold_with, shipped_catalog, shipped_matrix, validate_dial, validate_policy,
+    AutonomyPolicy, Decision, DocumentOverride, LevelResolver, ResolvedThreshold, ShippedLevels,
+    ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
 };
 use crate::service::{receipt_lookup, receipt_store, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
@@ -50,6 +51,20 @@ pub fn tutorial_gated(mut policy: AutonomyPolicy) -> AutonomyPolicy {
         g.min_autonomy = None;
     }
     policy
+}
+
+/// Returns `resolver` once the tutorial is finished, or [`ShippedLevels`] while the tutorial
+/// gate is closed so any v2 [`LevelResolver`] overrides (PR 2) fall back to shipped levels
+/// alongside [`tutorial_gated`].
+pub fn tutorial_gated_resolver(
+    automation_allowed: bool,
+    resolver: &dyn LevelResolver,
+) -> &dyn LevelResolver {
+    if automation_allowed {
+        resolver
+    } else {
+        &ShippedLevels
+    }
 }
 
 /// The stored policy as the person set it (the shipped default until the first write). Only
@@ -103,15 +118,33 @@ fn document_type_from_action_key(action_key: &str) -> Option<DocumentTypeKey> {
 /// Routing decision for `action_key` under the current policy (accepts both v2 IDs and
 /// legacy v1 aliases; `document-type:*` / `doc.accept.*` honor any saved document override).
 pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThreshold> {
-    let policy = load_policy(conn)?;
+    decide_with_resolver(conn, action_key, &ShippedLevels)
+}
+
+/// Like [`decide`], routing through a pluggable v2 [`LevelResolver`] while enforcing the
+/// tutorial gate on both the policy dial and the level resolver.
+pub fn decide_with_resolver(
+    conn: &Connection,
+    action_key: &str,
+    resolver: &dyn LevelResolver,
+) -> Result<ResolvedThreshold> {
+    let allowed = crate::tutorial::automation_allowed(conn)?;
+    let stored = load_stored_policy(conn)?;
+    let policy = if allowed {
+        stored
+    } else {
+        tutorial_gated(stored)
+    };
+    let effective_resolver = tutorial_gated_resolver(allowed, resolver);
     if let Some(key) = document_type_from_action_key(action_key) {
         return Ok(resolve_document_acceptance(shipped_catalog(), &policy, key).0);
     }
-    Ok(resolve_threshold(
+    Ok(resolve_threshold_with(
         shipped_catalog(),
         &policy,
         action_key,
         policy.global_dial,
+        effective_resolver,
     ))
 }
 
