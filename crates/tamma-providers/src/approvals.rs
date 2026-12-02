@@ -1412,7 +1412,7 @@ mod tests {
                     "ls && ls",
                     "ls | head -50 || ls",
                     "ls || ls",
-                    "git show HEAD",
+                    "git show --stat",
                     "cargo test",
                 ],
             ),
@@ -1482,6 +1482,7 @@ mod tests {
                     "git status\nls",
                     "env ls",
                     "git -C / status",
+                    "git show HEAD",
                 ],
             ),
         ] {

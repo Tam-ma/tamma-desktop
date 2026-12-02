@@ -175,18 +175,23 @@ fn s1_write_then_read_or_run_and_exceptions() {
         ],
     );
 
+    // Round 11 (H17): write-only chains after a state change now floor at 85 (exception removed).
+    floor_with(
+        &c,
+        "R11 H17 write-only chains after state change -> >= 85",
+        85,
+        &["mkdir -p a && touch a/b", "echo x > a && echo y > b"],
+    );
+
     // S1 allowed exceptions stay at their own levels!
     table_with(
         &c,
         "S1 allowed exceptions stay at own levels",
         &[
-            // Exception 1: write-only chain
-            ("mkdir -p a && touch a/b", "fs.write", 25),
-            ("echo x > a && echo y > b", "fs.write", 25),
-            // Exception 2: `git add <paths> && git commit ...` as last segment
+            // Sole S1 post-mutation exception: `git add`/`git commit` followed by trailing `git commit` / verified `git push`
             ("git add src/a.rs && git commit -m msg", "git.commit", 30),
             ("git add -A && git commit -m msg", "git.commit", 30),
-            // Exception 3: `cd X && <cmd>`
+            // `cd` before any state change
             ("cd crates && cargo test", "test.run", 30),
             ("cd clean && ls", "fs.read", 1),
         ],
@@ -470,19 +475,22 @@ fn m4_m5_m7_m8_medium_fixes() {
         .with_test_commands(vec![vec!["cargo".into(), "test".into()]])
         .with_log_fallbacks(false);
 
-    // M4: `cd X && ... && cd .. && git status` stays low across `&&`, while `;` keeps old cwd.
-    table_with(
+    // Round 11 (H18): M4 cwd pruning reverted — `cd` never drops prior cwds, so `cd X && ... && cd ..`
+    // conservatively keeps the `..` candidate (90 for git status, 85 when >8 active cwds collapse).
+    floor_with(
         &c,
-        "M4 &&-only cd chains do not carry failed-cd cwd forward",
+        "R11 H18 cd chains never drop prior cwds -> >= 90",
+        90,
         &[
-            ("cd crates && cargo test && cd .. && git status", "test.run", 30),
-            ("cd src && ls && cd .. && git status", "fs.read", 1),
-            (
-                "cd src && cd .. && cd src && cd .. && cd src && cd .. && cd src && cd .. && cd src && cd .. && ls",
-                "fs.read",
-                1,
-            ),
+            "cd crates && cargo test && cd .. && git status",
+            "cd src && ls && cd .. && git status",
         ],
+    );
+    floor_with(
+        &c,
+        "R11 H18 10-cd chain collapses active cwds -> >= 85",
+        85,
+        &["cd src && cd .. && cd src && cd .. && cd src && cd .. && cd src && cd .. && cd src && cd .. && ls"],
     );
     // `;` after `cd` still keeps the pre-cd cwd, so `cd q1/q2/q3; echo x >> ../../../../../outside` -> 101.
     floor_with(
@@ -500,21 +508,25 @@ fn m4_m5_m7_m8_medium_fixes() {
         &["grep -r VAL ../..", "rg -uu VAL ../..", "grep -r VAL .."],
     );
 
-    // M8: clean repo `.git/index` (no tracked sensitive files) -> `git log -p`, `git show`, `git diff` stay 1.
+    // Round 11 (M10): history-content readers (`git log -p`, `git show HEAD~1`, `git diff HEAD~1 HEAD`)
+    // now ALWAYS floor at 85 even in a clean repo.
     let st = Command::new("git")
         .args(["add", "src/lib.rs"])
         .current_dir(&run)
         .status()
         .expect("git add");
     assert!(st.success());
+    floor_with(
+        &c,
+        "R11 M10 history-content readers always >= 85 even with clean index",
+        85,
+        &["git log -p", "git show HEAD~1", "git diff HEAD~1 HEAD"],
+    );
+    // Clean index keeps `git diff --cached` at 1.
     table_with(
         &c,
-        "M8 clean index keeps git log -p / show / diff at 1",
-        &[
-            ("git log -p", "git.read", 1),
-            ("git show HEAD~1", "git.read", 1),
-            ("git diff HEAD~1 HEAD", "git.read", 1),
-        ],
+        "R11 M10 clean index keeps git diff --cached at 1",
+        &[("git diff --cached", "git.read", 1)],
     );
 
     // M8: once a shared-list file (`.env`) is tracked in `.git/index`, history-content readers -> 85!

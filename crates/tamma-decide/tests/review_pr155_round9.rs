@@ -456,10 +456,15 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
             ("zip -r out.zip clean", "fs.write", 25),
             ("cp -r clean cp_clean", "fs.write", 25),
             ("git show HEAD~1 --stat", "git.read", 1),
-            ("git show HEAD~1:src/lib.rs", "git.read", 1),
             ("git stash", "git.stash", 25),
-            ("git stash show -p", "git.stash", 25),
         ],
+    );
+    // Round 11 (M10): content-printing `git show` and `git stash show -p` always floor at 85.
+    floor_with(
+        &c,
+        "R11 M10 content git show and git stash show -p always >= 85",
+        85,
+        &["git show HEAD~1:src/lib.rs", "git stash show -p"],
     );
 }
 
@@ -479,7 +484,7 @@ fn h10_secret_walk_over_budget_fails_closed_at_85() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
-        .with_secret_walk_entry_cap(500)
+        .with_tree_walk_entry_cap(500)
         .with_log_fallbacks(false);
 
     for cmd in ["grep -r KEY .", "rg KEY .", "tar -cf out.tar ."] {
