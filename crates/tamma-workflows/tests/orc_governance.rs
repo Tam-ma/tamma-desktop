@@ -452,6 +452,9 @@ fn a_project_turn_is_scoped_to_every_repository_the_project_tracks() {
     let api = h.base.join("api");
     for dir in [&web, &api] {
         std::fs::create_dir_all(dir).unwrap();
+        common::git(dir, &["init", "-q", "-b", "main"]);
+        common::git(dir, &["config", "user.name", "Test"]);
+        common::git(dir, &["config", "user.email", "test@example.invalid"]);
     }
     let (w, a) = (web.clone(), api.clone());
     wf.set_project_folder(std::sync::Arc::new(move |_| Ok(Some(w.clone()))));
