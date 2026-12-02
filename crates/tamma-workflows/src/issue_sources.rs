@@ -268,7 +268,8 @@ impl IssueSources {
                 }
             }
         }
-        // Newest first; ties keep the source order.
+        // Newest first; ties keep the source order. (A pick order that weighs people's labels,
+        // with `blocked` and `wontfix` lowering priority, comes in a later change.)
         items.sort_by(|a, b| b.updated_at().cmp(a.updated_at()));
         items.truncate(query.limit);
         FindResult { items, notes }

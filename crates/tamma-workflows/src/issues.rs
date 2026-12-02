@@ -461,10 +461,11 @@ pub const RESERVED_LABELS: &[&[&str]] = &[
     &[TRIAGING_LABEL, PROCESSING_LABEL, ERROR_LABEL],
 ];
 
-/// People's labels that hold work back. They can only stop work, never start it.
+/// People's `blocked` and `wontfix` labels. Like every unprefixed label they never decide
+/// readiness: the pick order (a later change) treats them as lowering an issue's priority.
+/// Only the tracker's own blocked-by relation ([`IssueSummary::blocked`]) holds work back.
 pub const BLOCKED_LABEL: &str = "blocked";
 pub const WONTFIX_LABEL: &str = "wontfix";
-pub const HOLD_LABELS: &[&str] = &[BLOCKED_LABEL, WONTFIX_LABEL];
 
 /// Labels that mean "not ready to work on yet", for the question intake asks about an issue a
 /// person named (people's labels; not the `find` rules).
@@ -564,14 +565,13 @@ impl TammaTriage {
 }
 
 /// Everything the rules read about one issue: Tamma's triage, plus a few facts of the
-/// tracker. People's labels are not in it, except those that hold work back.
+/// tracker. People's labels are not in it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageFacts {
     pub open: bool,
     pub tamma: TammaTriage,
-    /// Blocked by another open issue (the tracker's own relation), or a person marked it
-    /// `blocked` or `wontfix`.
-    pub held: bool,
+    /// Blocked by another open issue, by the tracker's own relation (never from a label).
+    pub blocked: bool,
     pub open_children: u32,
 }
 
@@ -582,15 +582,15 @@ impl TriageFacts {
         self.open && !self.tamma.is_busy() && !self.tamma.is_triaged()
     }
 
-    /// Ready: open, fully triaged as [`AUTO_LABEL`], not busy, not held and without open
-    /// sub-issues. Triaged as `tamma:assist` or `tamma:needs-human`, an issue is neither
+    /// Ready: open, fully triaged as [`AUTO_LABEL`], not busy, not blocked by another issue
+    /// and without open sub-issues. Triaged as `tamma:assist` or `tamma:needs-human`, an issue is neither
     /// untriaged nor ready: it waits for a person.
     pub fn is_ready(&self) -> bool {
         self.open
             && self.tamma.is_triaged()
             && self.tamma.automation == Some(Automation::Auto)
             && !self.tamma.is_busy()
-            && !self.held
+            && !self.blocked
             && self.open_children == 0
     }
 }
@@ -731,14 +731,10 @@ impl IssueSummary {
             .clone()
             .unwrap_or_else(|| TammaTriage::from_labels(&self.labels));
         tamma.triaging |= self.triaging;
-        let held_by_label = self
-            .labels
-            .iter()
-            .any(|l| HOLD_LABELS.iter().any(|h| l.eq_ignore_ascii_case(h)));
         TriageFacts {
             open: self.open,
             tamma,
-            held: self.blocked || held_by_label,
+            blocked: self.blocked,
             open_children: self.open_children,
         }
     }
@@ -1479,16 +1475,16 @@ mod tests {
                 false,
             ),
             (
-                "a ready pair + blocked",
+                "a ready pair + a person's blocked label",
                 &[KIND, AUTO_LABEL, BLOCKED_LABEL],
                 false,
-                false,
+                true,
             ),
             (
-                "a ready pair + Wontfix",
+                "a ready pair + a person's Wontfix label",
                 &[KIND, AUTO_LABEL, "Wontfix"],
                 false,
-                false,
+                true,
             ),
             ("a person's blocked alone", &[BLOCKED_LABEL], true, false),
             (
@@ -1566,8 +1562,15 @@ mod tests {
                 && !is_tamma_label("tamma:-x")
                 && !is_tamma_label("tamma:a b")
         );
-        // Intake's own question keeps people's labels, sharing the hold labels' constants.
-        assert!(HOLD_LABELS.iter().all(|h| NOT_READY_LABELS.contains(h)));
+        // Intake's own question about a named issue keeps people's labels.
+        assert!(
+            NOT_READY_LABELS.contains(&BLOCKED_LABEL) && NOT_READY_LABELS.contains(&WONTFIX_LABEL)
+        );
+        // A person's blocked label stays on a ready item, in order.
+        let s = summary(&[KIND, BLOCKED_LABEL, AUTO_LABEL]);
+        assert!(s.facts().is_ready());
+        assert!(!s.facts().blocked, "never derived from a label");
+        assert_eq!(s.labels, [KIND, BLOCKED_LABEL, AUTO_LABEL]);
     }
 
     #[test]
@@ -1581,8 +1584,10 @@ mod tests {
         });
         assert!(s.facts().is_ready());
         assert_eq!(s.labels, ["bug"]);
-        // A person's hold still applies.
+        // A person's label never decides readiness; the tracker's blocked-by relation does.
         s.labels.push(BLOCKED_LABEL.into());
+        assert!(s.facts().is_ready());
+        s.blocked = true;
         assert!(!s.facts().is_ready());
     }
 

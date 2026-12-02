@@ -479,9 +479,18 @@ fn issue_find_keeps_every_label_and_converted_alerts_leave_the_list() {
     ];
     ready.updated_at = "2026-12-01T00:00:00Z".into();
     issues.add(ready);
-    let mut held = issue("acme/app#21");
-    held.labels = vec!["tamma:ui-bug".into(), "tamma:auto".into(), "blocked".into()];
-    issues.add(held);
+    // A person's `blocked` label lowers priority later; it never decides readiness.
+    let mut labelled = issue("acme/app#21");
+    labelled.labels = vec!["tamma:ui-bug".into(), "blocked".into(), "tamma:auto".into()];
+    issues.add(labelled);
+    // Fully triaged but marked as being worked on: not ready.
+    let mut busy = issue("acme/app#22");
+    busy.labels = vec![
+        "tamma:ui-bug".into(),
+        "tamma:auto".into(),
+        "tamma:processing".into(),
+    ];
+    issues.add(busy);
     issues.add_alert(tamma_workflows::issues::AlertSummary {
         alert: tamma_workflows::issues::AlertRef {
             source: tamma_workflows::issues::AlertKind::Dependabot,
@@ -501,12 +510,17 @@ fn issue_find_keeps_every_label_and_converted_alerts_leave_the_list() {
         .unwrap();
     assert_eq!(out["status"], "completed", "{out}");
     let items = out["result"]["items"].as_array().unwrap();
-    assert_eq!(items.len(), 1, "{out}");
+    assert_eq!(items.len(), 2, "{out}");
     assert_eq!(items[0]["kind"], "issue");
     assert_eq!(items[0]["reference"], "acme/app#20");
     assert_eq!(
         items[0]["labels"],
         json!(["Frontend", "tamma:ui-bug", "tamma:auto", "urgent"])
+    );
+    assert_eq!(items[1]["reference"], "acme/app#21");
+    assert_eq!(
+        items[1]["labels"],
+        json!(["tamma:ui-bug", "blocked", "tamma:auto"])
     );
     assert!(
         !out.to_string().contains(BODY_CANARY),
