@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 8;
+pub const SCHEMA_VERSION: i64 = 9;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -570,6 +570,25 @@ fn migrate_8(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 9: local ownership records for Desktop's `tamma:triaging` markers so stale markers
+/// can be removed when a Brain cell run expires without touching human-added labels.
+fn migrate_9(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS triage_markers (
+            run_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            issue TEXT NOT NULL,
+            tracker TEXT NOT NULL,
+            workflow_id TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS triage_markers_project ON triage_markers(project_id);
+        CREATE INDEX IF NOT EXISTS triage_markers_workflow ON triage_markers(workflow_id);",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -579,6 +598,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (6, migrate_6),
     (7, migrate_7),
     (8, migrate_8),
+    (9, migrate_9),
 ];
 
 /// Opens (creating if needed) and migrates the database.

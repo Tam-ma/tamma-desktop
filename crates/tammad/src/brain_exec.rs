@@ -922,6 +922,27 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             .map_err(workflow_error)?;
         Ok(())
     }
+
+    fn cell_run_presence(
+        &self,
+        run_id: &str,
+    ) -> tamma_workflows::Result<tamma_workflows::service::CellRunPresence> {
+        let presence = self
+            .runtime
+            .block_on(self.service.cell_run_presence(run_id))
+            .map_err(workflow_error)?;
+        Ok(match presence {
+            tamma_brain_client::CellRunPresence::Exists => {
+                tamma_workflows::service::CellRunPresence::Exists
+            }
+            tamma_brain_client::CellRunPresence::Missing => {
+                tamma_workflows::service::CellRunPresence::Missing
+            }
+            tamma_brain_client::CellRunPresence::Unknown => {
+                tamma_workflows::service::CellRunPresence::Unknown
+            }
+        })
+    }
 }
 
 /// Adds `(account, model)` to the authors unless that exact pair is already there: one account

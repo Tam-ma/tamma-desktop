@@ -1249,6 +1249,19 @@ impl IssueTracker for RecordingIssues {
             }
             if let Some(t) = change.triaging {
                 i.triaging = t;
+                if i.tracker != Tracker::Local {
+                    if t {
+                        if !i
+                            .labels
+                            .iter()
+                            .any(|l| l.eq_ignore_ascii_case(TRIAGING_LABEL))
+                        {
+                            i.labels.push(TRIAGING_LABEL.to_owned());
+                        }
+                    } else {
+                        i.labels.retain(|l| !l.eq_ignore_ascii_case(TRIAGING_LABEL));
+                    }
+                }
             }
             if change.clear_parent {
                 i.parent = None;

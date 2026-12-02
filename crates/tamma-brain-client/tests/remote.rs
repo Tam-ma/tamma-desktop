@@ -1116,3 +1116,213 @@ async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
             .contains(&format!("{name}/proj")));
     }
 }
+
+#[tokio::test]
+async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
+    use tamma_brain_client::protocol::{Role, TriageReceipt};
+    use tamma_brain_client::triage::{
+        ALLOWED_RECEIPT_FIELDS, DESKTOP_TRIAGE_WORKFLOW_ID, SAFE_TRIAGE_ISSUE_TITLE,
+    };
+
+    const TITLE_CANARY: &str = "CANARY-TRIAGE-TITLE-9a7c2b";
+    const BODY_CANARY: &str = "CANARY-TRIAGE-BODY-/home/alice/repo/src/billing.rs";
+    const HUMAN_LABEL: &str = "team-billing-human-label";
+
+    struct TriageExecutor;
+    impl ExactCallExecutor for TriageExecutor {
+        fn execute(&self, ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            let triage = match ctx.directive.stage_id.as_str() {
+                "ambiguity.score" => Some(TriageReceipt {
+                    clarity: Some("clear".into()),
+                    // Must be dropped on `ambiguity.score` and because "enhancement" is invalid.
+                    kind: Some("enhancement".into()),
+                    ..Default::default()
+                }),
+                "decision.draft" => Some(TriageReceipt {
+                    kind: Some("tamma:backend-bug".into()),
+                    priority: Some("HIGH".into()),
+                    automation: Some("tamma-auto".into()),
+                    split: Some(false),
+                    clarity: Some(TITLE_CANARY.into()),
+                    child_count: None,
+                }),
+                _ => Some(TriageReceipt {
+                    kind: Some(BODY_CANARY.into()),
+                    priority: Some("not-a-priority".into()),
+                    ..Default::default()
+                }),
+            };
+            CallOutcome {
+                status: CallStatus::Succeeded,
+                artifacts: vec![Artifact {
+                    kind: DocumentKind::Plan,
+                    bytes: Zeroizing::new(format!("{TITLE_CANARY}\n{BODY_CANARY}").into_bytes()),
+                    summary: format!("leaked {TITLE_CANARY}"),
+                }],
+                tests_passed: Some(true),
+                lint_passed: Some(true),
+                review_approved: Some(true),
+                note: Some(format!("note {BODY_CANARY}")),
+                triage,
+            }
+        }
+    }
+
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_playbook(
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+        vec![
+            ("ambiguity.score", Role::Planner, vec![]),
+            ("decision.draft", Role::Planner, vec![]),
+            ("decision.review.developer", Role::Reviewer, vec![]),
+            ("triage.unmark", Role::Orchestrator, vec![]),
+        ],
+        MARKER,
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(TriageExecutor)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": DESKTOP_TRIAGE_WORKFLOW_ID,
+        "issue": {
+            "title": TITLE_CANARY,
+            "summary": BODY_CANARY,
+            "labels": [HUMAN_LABEL, "bug", "tamma:p2", "tamma:unknown-label"],
+            "language": "rust"
+        },
+        "wait": true
+    }))
+    .unwrap();
+    let result = svc.run_start(params).await.unwrap();
+    assert_eq!(result["status"], "completed", "{result}");
+
+    let bodies = mock.request_bodies();
+    let all_wire = serde_json::to_string(&bodies).unwrap();
+    assert!(!all_wire.contains(TITLE_CANARY), "title leaked: {all_wire}");
+    assert!(!all_wire.contains(BODY_CANARY), "body leaked: {all_wire}");
+    assert!(
+        !all_wire.contains("billing.rs"),
+        "file name leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains(HUMAN_LABEL),
+        "human label leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains("enhancement"),
+        "unknown kind leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains("not-a-priority"),
+        "unknown priority leaked: {all_wire}"
+    );
+    assert!(
+        !all_wire.contains("tamma:unknown-label"),
+        "unknown tamma label leaked: {all_wire}"
+    );
+
+    // Start request carries only the placeholder title and allowlisted tamma: labels.
+    let start_body = &bodies[1];
+    assert_eq!(start_body["issue"]["title"], SAFE_TRIAGE_ISSUE_TITLE);
+    assert_eq!(start_body["issue"]["summary"], "");
+    assert_eq!(start_body["issue"]["labels"], json!(["tamma:p2"]));
+
+    // Every step receipt carries only allowlisted fields and closed label values.
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 4);
+    for r in &receipts {
+        for key in r.as_object().unwrap().keys() {
+            assert!(
+                ALLOWED_RECEIPT_FIELDS.contains(&key.as_str()),
+                "unexpected receipt field {key}: {r}"
+            );
+        }
+    }
+    assert_eq!(
+        receipts[0],
+        json!({"status": "succeeded", "triage": {"clarity": "clear"}})
+    );
+    assert_eq!(
+        receipts[1],
+        json!({
+            "status": "succeeded",
+            "triage": {
+                "kind": "backend-bug",
+                "priority": "p1",
+                "automation": "auto",
+                "split": false
+            }
+        })
+    );
+    assert_eq!(
+        receipts[2],
+        json!({"status": "succeeded", "review_approved": true})
+    );
+    assert_eq!(receipts[3], json!({"status": "succeeded"}));
+}
+
+#[tokio::test]
+async fn cell_run_presence_reports_exists_missing_and_unknown() {
+    use tamma_brain_client::store::{NewRun, RunUpdate};
+    use tamma_brain_client::{CellRunPresence, DESKTOP_TRIAGE_WORKFLOW_ID};
+
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+
+    svc.store()
+        .insert_run(&NewRun {
+            run_id: "triage-run-1",
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: DESKTOP_TRIAGE_WORKFLOW_ID,
+            pack_version: "p@1",
+            workflow_version: "1",
+            stage_id: "ambiguity.ask",
+            step_seq: 3,
+            run_token: "tok-live",
+        })
+        .unwrap();
+    svc.store()
+        .update_run(
+            "triage-run-1",
+            &RunUpdate {
+                status: Some("interrupted"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Cell answers 200 -> run exists.
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Exists
+    );
+
+    // Transient cell outage -> Unknown (do not strip markers).
+    mock.inject("/v1/workflows/evaluate", 503, ErrorCode::CellUnavailable);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Unknown
+    );
+
+    // Cell reports 404 (expired under 48h retention / unknown) -> Missing.
+    mock.inject("/v1/workflows/evaluate", 404, ErrorCode::NotFound);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Missing
+    );
+}

@@ -185,6 +185,17 @@ pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
 /// Asks the host to wake a receiving project's Tamma for a peer message in the background.
 pub type PeerWaker = Arc<dyn Fn(String, String) + Send + Sync>;
 
+/// Whether a remote cell run still exists on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRunPresence {
+    /// The cell still has this run (active, waiting, or completed normally).
+    Exists,
+    /// The cell explicitly reported the run is gone (expired after retention or unknown).
+    Missing,
+    /// Could not determine presence (offline or transient outage); leave local markers alone.
+    Unknown,
+}
+
 /// Remote playbook execution through the host. Only the explicitly submitted request
 /// crosses the service boundary. The repository path stays with the local executor.
 pub trait CloudPlanner: Send + Sync {
@@ -193,6 +204,10 @@ pub trait CloudPlanner: Send + Sync {
     fn start(&self, workflow: &crate::engine::WorkflowRow, playbook: &str) -> Result<String>;
     fn status(&self, run_id: &str) -> Result<String>;
     fn cancel(&self, run_id: &str) -> Result<()>;
+    /// Checks whether `run_id` still exists on the remote cell or has expired/been purged.
+    fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
+        Ok(CellRunPresence::Unknown)
+    }
 }
 
 /// The workflow runtime.
