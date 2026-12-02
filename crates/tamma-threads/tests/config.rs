@@ -476,3 +476,32 @@ fn a_repository_tweaking_any_field_of_a_trusted_mcp_server_is_gated() {
         .iter()
         .any(|s| s["name"] == "lint" && s["status"] == "blocked_untrusted_repo"));
 }
+
+#[test]
+fn worktree_setup_plan_reads_project_setup_from_local_config() {
+    use tamma_git::SetupPlan;
+    let fx = Fx::new();
+    let t = fx.threads();
+    assert_eq!(t.worktree_setup_plan(&fx.repo), SetupPlan::NoScript);
+
+    write(
+        &fx.repo.join(".tamma/local.toml"),
+        "[project]\nsetup = \"pnpm install && cp .env.example .env.local\"\nsetup_env = [\"NPM_TOKEN_NAME_ONLY\"]\n",
+    );
+    assert_eq!(
+        t.worktree_setup_plan(&fx.repo),
+        SetupPlan::Run {
+            command: "pnpm install && cp .env.example .env.local".into(),
+            env: vec!["NPM_TOKEN_NAME_ONLY".into()],
+        }
+    );
+
+    // TAMMA_* names are rejected, and an invalid config skips the setup.
+    write(
+        &fx.repo.join(".tamma/local.toml"),
+        "[project]\nsetup = \"make setup\"\nsetup_env = [\"TAMMA_USER_SESSION\"]\n",
+    );
+    let r = ok(&t, "config.resolve", json!({"repo_path": fx.repo_str()}));
+    assert_eq!(r["valid"], false);
+    assert_eq!(t.worktree_setup_plan(&fx.repo), SetupPlan::Skip);
+}

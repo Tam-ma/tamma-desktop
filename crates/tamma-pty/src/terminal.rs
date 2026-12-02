@@ -229,6 +229,10 @@ impl Terminal {
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TAMMA_TERMINAL_ID", &ctx.id);
+        // A worktree terminal gets its own port block; an inherited `PORT` would collide.
+        if spec.env.iter().any(|(k, _)| k == "TAMMA_WORKTREE_PATH") {
+            cmd.env_remove("PORT");
+        }
         for (k, v) in &spec.env {
             let ku = k.to_ascii_uppercase();
             if matches!(

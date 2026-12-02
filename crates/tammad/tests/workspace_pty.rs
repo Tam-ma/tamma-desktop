@@ -559,3 +559,61 @@ async fn daemon_shutdown_stops_owned_terminals() {
     let table = String::from_utf8_lossy(&ps.stdout).into_owned();
     assert!(!table.contains("sleep 3182") && !table.contains("sleep 3183"));
 }
+
+#[tokio::test]
+async fn worktree_setup_result_and_terminal_env() {
+    // The daemon inherits this; a worktree terminal must not.
+    std::env::set_var("PORT", "4242");
+    let home = Home::new();
+    let (_r, repo) = repo();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+    let wt = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-setup-env", "base_ref": "main"}),
+        )
+        .await
+        .unwrap();
+    let wt = &wt["worktree"];
+    let id = wt["worktree_id"].as_str().unwrap().to_owned();
+    let path = wt["worktree_path"].as_str().unwrap().to_owned();
+    assert_eq!(wt["setup"], "no-script");
+
+    // The event carries the result only.
+    let page = c
+        .call("events.replay", json!({"after_seq": "0", "limit": 128}))
+        .await
+        .unwrap();
+    let setup = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["type"] == "WORKTREE.SETUP.RESULT")
+        .cloned()
+        .unwrap();
+    assert_eq!(
+        setup["payload"],
+        json!({"worktree_id": id, "status": "no-script"})
+    );
+
+    let t = c
+        .call(
+            "pty.spawn",
+            json!({
+                "worktree_id": id,
+                "argv": ["/bin/sh", "-c", "echo \"P=$TAMMA_PORT_BASE W=$TAMMA_WORKTREE_PATH X=${PORT-unset} END\"; sleep 5"],
+            }),
+        )
+        .await
+        .unwrap();
+    let tid = t["terminal"]["terminal_id"].as_str().unwrap().to_owned();
+    let att = c
+        .call("pty.attach", json!({"terminal_id": tid}))
+        .await
+        .unwrap();
+    let att = att["attachment_id"].as_u64().unwrap();
+    let (seen, _) = output_until(&mut c, att, "END").await;
+    let want = format!("P={} W={path} X=unset END", tamma_git::port_base(&id));
+    assert!(seen.contains(&want), "{seen}");
+}

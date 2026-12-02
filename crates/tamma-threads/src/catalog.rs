@@ -310,6 +310,35 @@ impl Threads {
         Ok(project)
     }
 
+    /// The worktree setup plan for a project: `project.setup` from the user's own layers
+    /// (`.tamma/local.toml` or runtime), with the `project.setup_env` names to pass through.
+    /// An invalid config skips the setup instead of guessing.
+    pub fn worktree_setup_plan(&self, repo: &Path) -> tamma_git::SetupPlan {
+        let Ok(inputs) = self.inputs(Some(repo)) else {
+            return tamma_git::SetupPlan::Skip;
+        };
+        let r = config::resolve(&inputs);
+        let command = r.value["project"]["setup"].as_str().unwrap_or("").trim();
+        if command.is_empty() {
+            return tamma_git::SetupPlan::NoScript;
+        }
+        if r.has_errors() {
+            return tamma_git::SetupPlan::Skip;
+        }
+        tamma_git::SetupPlan::Run {
+            command: command.to_owned(),
+            env: r.value["project"]["setup_env"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        }
+    }
+
     pub(crate) fn config_resolve(&self, raw: Value) -> Result<Value> {
         let p: ScopeParams = parse(raw)?;
         let repo = repo_of(p.repo_path.as_ref())?;

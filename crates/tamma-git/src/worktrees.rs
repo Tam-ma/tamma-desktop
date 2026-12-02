@@ -58,8 +58,14 @@ pub struct GitWorktreeEntry {
 
 impl Workspace {
     /// Creates a managed worktree for `workflow_id` at exactly the commit `base_ref` resolves
-    /// to (resolved under the repository lock).
+    /// to (resolved under the repository lock), then starts the project's setup command in
+    /// the background (see [`crate::setup`]).
     pub fn create(&self, req: &CreateRequest) -> Result<WorktreeRecord> {
+        let (rec, project_root) = self.create_checkout(req)?;
+        self.start_setup(rec, &project_root)
+    }
+
+    fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {
         validate_workflow_id(&req.workflow_id)?;
         let repo = RepoIdentity::discover(&self.git, &req.repo_path)?;
         let _guard = self.locks.lock(&repo);
@@ -123,6 +129,7 @@ impl Workspace {
             created_at: now.clone(),
             updated_at: now,
             note: None,
+            setup: None,
         };
         // Durable intent before any Git I/O.
         self.mutate(|m| {
@@ -191,7 +198,7 @@ impl Workspace {
                 resolved.oid
             )));
         }
-        self.get(&record.worktree_id)
+        Ok((self.get(&record.worktree_id)?, repo.toplevel))
     }
 
     /// One record by id.
@@ -570,6 +577,7 @@ impl Workspace {
                 .arg(&pin)
                 .run_allow_fail();
         }
+        let _ = std::fs::remove_file(self.setup_log_path(&rec.worktree_id));
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);
             m.checkpoints
