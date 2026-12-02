@@ -161,7 +161,7 @@ impl Workflows {
             let row = c
                 .query_row(
                     "SELECT workflow_id, status, outputs, updated_at FROM workflows
-                     WHERE definition_id = ?1 AND project_id = ?2
+                     WHERE definition_id = ?1 AND project_id = ?2 AND dry_run = 0
                      ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     params![DEFINITION_ID, project_id],
                     |r| {

@@ -163,3 +163,96 @@ fn a_missing_folder_reports_failed() {
         .unwrap();
     assert_eq!(out["outcome"], "failed");
 }
+
+#[derive(Debug, Default)]
+struct RecordingCloud {
+    started: std::sync::Mutex<Vec<String>>,
+}
+
+impl tamma_workflows::service::CloudPlanner for RecordingCloud {
+    fn enabled(&self) -> tamma_workflows::Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _request: &str) -> tamma_workflows::Result<()> {
+        Ok(())
+    }
+    fn start(
+        &self,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+        playbook: &str,
+    ) -> tamma_workflows::Result<String> {
+        self.started
+            .lock()
+            .unwrap()
+            .push(format!("{}:{playbook}", workflow.definition_id));
+        Ok("run-1".into())
+    }
+    fn status(&self, _run_id: &str) -> tamma_workflows::Result<String> {
+        Ok("running".into())
+    }
+    fn cancel(&self, _run_id: &str) -> tamma_workflows::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn a_chat_request_stays_local_when_tamma_ai_is_on() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let (h, repo) = Harness::new().with_git();
+    std::fs::write(repo.join(".env"), "x").unwrap();
+    let wf = h.open();
+    let cloud = std::sync::Arc::new(RecordingCloud::default());
+    wf.set_cloud_planner(cloud.clone());
+    let folder = repo.clone();
+    wf.set_project_folder(std::sync::Arc::new(move |_| Ok(Some(folder.clone()))));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.chat.push(ChatReply {
+        text: "Checking the repository.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "repo-hygiene", "playbook": "issue-to-pr"}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Check my repo for secrets", "project_id": "proj", "command_id": "c1"}),
+            "local:test",
+        )
+        .unwrap();
+    let started = &r["tool_results"][0];
+    assert_eq!(started["status"], "completed", "{r}");
+    let id = started["result"]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.drive(&id).unwrap();
+    let st = common::status(&wf, &id);
+    assert_eq!(st["definition_id"], "repo-hygiene", "{st}");
+    assert_eq!(st["status"], "completed");
+    assert!(
+        cloud.started.lock().unwrap().is_empty(),
+        "nothing went to Tamma AI"
+    );
+    let recorded = h.events_of("REPO.HYGIENE.RECORDED");
+    assert_eq!(recorded[0]["trigger"], "chat-request");
+    assert_eq!(recorded[0]["outcome"], "needs-you");
+}
+
+#[test]
+fn dry_runs_do_not_count_as_the_latest_check() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.workflow_start(
+        json!({"definition_id": "repo-hygiene", "project_id": "proj", "repo_path": repo, "dry_run": true}),
+        "local:test",
+    )
+    .unwrap();
+    assert_eq!(
+        wf.repo_hygiene_status(json!({"project_id": "proj"}))
+            .unwrap()["state"],
+        "none"
+    );
+}

@@ -56,7 +56,7 @@
   });
   // The repository check: an outcome and counts per project (never file names).
   $effect(() => {
-    if (daemon.connection.phase !== "connected") return;
+    if (show === "worktrees" || daemon.connection.phase !== "connected") return;
     for (const p of projects.filter((p) => p.registered)) void daemon.loadRepoHygiene(p.id).catch(() => {});
   });
   const HYGIENE: Record<string, { key: MessageKey; cls: string }> = {

@@ -21,6 +21,9 @@ use crate::runner::{split_nul, Git};
 /// Most paths kept per category in [`Findings`]. Counts stay exact.
 pub const MAX_STORED_PATHS: usize = 1000;
 
+/// Most pathspec bytes passed to one `git` call.
+const ARGV_CHUNK_BYTES: usize = 16 * 1024;
+
 /// What to scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {
@@ -239,12 +242,24 @@ fn scan_full(git: &Git, repo: &Path) -> Result<(Report, Findings)> {
         }
     }
     if !expand.is_empty() {
-        let inner = git
-            .cmd(repo)
-            .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
-            .args(&expand)
-            .run()?
-            .stdout;
+        // Chunked so the command line stays well under Windows's 32 KB limit.
+        let mut inner = Vec::new();
+        let mut chunk: Vec<&str> = Vec::new();
+        let mut bytes = 0;
+        for (i, dir) in expand.iter().enumerate() {
+            chunk.push(dir);
+            bytes += dir.len() + 1;
+            if bytes >= ARGV_CHUNK_BYTES || i + 1 == expand.len() {
+                let out = git
+                    .cmd(repo)
+                    .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
+                    .args(&chunk)
+                    .run()?;
+                inner.extend_from_slice(&out.stdout);
+                chunk.clear();
+                bytes = 0;
+            }
+        }
         for rec in split_nul(&inner) {
             let path = String::from_utf8_lossy(rec).into_owned();
             if path.ends_with('/') {

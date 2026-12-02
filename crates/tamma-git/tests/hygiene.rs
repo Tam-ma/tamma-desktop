@@ -254,3 +254,14 @@ fn report_serializes_counts_only() {
     );
     assert!(json.contains("\"outcome\":\"gaps-found\""), "{json}");
 }
+
+#[test]
+fn many_new_folders_are_searched_in_chunks() {
+    let fx = Fx::new();
+    let long = "x".repeat(80);
+    for i in 0..300 {
+        write(&fx.repo, &format!("new_{i}_{long}/.env"), "x");
+    }
+    let (r, _) = fx.scan();
+    assert_eq!(r.counts.secret, 300);
+}
