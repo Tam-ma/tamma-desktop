@@ -7,7 +7,42 @@ use uuid::Uuid;
 
 use crate::{events::ev, Result, Threads, ThreadsError};
 
+/// Read-only link between a managed worktree and its owning thread (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeThreadLink {
+    pub thread_id: String,
+    pub project_id: Option<String>,
+    pub root_workflow_id: Option<String>,
+}
+
 impl Threads {
+    /// Looks up the thread that owns `worktree_id` (or whose `thread_id` matches `workflow_id`).
+    pub fn worktree_link(
+        &self,
+        worktree_id: &str,
+        workflow_id: &str,
+    ) -> Result<Option<WorktreeThreadLink>> {
+        self.read(|db| {
+            let row: Option<(String, String, Option<String>)> = db
+                .query_row(
+                    "SELECT thread_id, project_id, root_workflow_id
+                     FROM threads
+                     WHERE worktree_id = ?1 OR thread_id = ?2
+                     ORDER BY CASE WHEN worktree_id = ?1 THEN 0 ELSE 1 END
+                     LIMIT 1",
+                    params![worktree_id, workflow_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row.map(
+                |(thread_id, project_id, root_workflow_id)| WorktreeThreadLink {
+                    thread_id,
+                    project_id: (!project_id.is_empty()).then_some(project_id),
+                    root_workflow_id: root_workflow_id.filter(|s| !s.is_empty()),
+                },
+            ))
+        })
+    }
     /// Standalone runs have no project selector. Only an unambiguous registration is usable.
     pub fn sole_project_path(&self) -> Result<Option<String>> {
         self.read(|db| {

@@ -926,3 +926,45 @@ fn removal_keeps_a_pushed_branch_and_its_checkpoint() {
         "the snapshot stays pinned for inspection"
     );
 }
+
+#[test]
+fn worktree_status_reports_dirty_ahead_behind_and_size() {
+    let fx = Fx::new();
+    let ws = fx.workspace();
+    let rec = fx.create(&ws, "wf-status", "main");
+
+    // Fresh checkout is clean, 0 ahead / 0 behind, with size matching only tracked files (no .git).
+    let clean = ws.status(&rec);
+    assert_eq!(clean.dirty, Some(false));
+    assert_eq!(clean.ahead, Some(0));
+    assert_eq!(clean.behind, Some(0));
+    assert_eq!(clean.size_bytes, Some(6)); // "hello\n"
+    assert_eq!(clean.size_approximate, Some(false));
+
+    // Uncommitted change makes it dirty and increases size_bytes.
+    write(&rec.worktree_path, "notes.txt", "1234567890");
+    let dirty = ws.status(&rec);
+    assert_eq!(dirty.dirty, Some(true));
+    assert_eq!(dirty.ahead, Some(0));
+    assert_eq!(dirty.behind, Some(0));
+    assert_eq!(dirty.size_bytes, Some(16));
+    assert_eq!(dirty.size_approximate, Some(false));
+
+    // Committing makes it clean again and ahead 1 vs its recorded base commit.
+    commit_all(&rec.worktree_path, "add notes");
+    let ahead = ws.status(&rec);
+    assert_eq!(ahead.dirty, Some(false));
+    assert_eq!(ahead.ahead, Some(1));
+    assert_eq!(ahead.behind, Some(0));
+    assert_eq!(ahead.size_bytes, Some(16));
+    assert_eq!(ahead.size_approximate, Some(false));
+
+    // Missing directory degrades every status field to None rather than erroring.
+    std::fs::remove_dir_all(&rec.worktree_path).unwrap();
+    let missing = ws.status(&rec);
+    assert_eq!(missing.dirty, None);
+    assert_eq!(missing.ahead, None);
+    assert_eq!(missing.behind, None);
+    assert_eq!(missing.size_bytes, None);
+    assert_eq!(missing.size_approximate, None);
+}

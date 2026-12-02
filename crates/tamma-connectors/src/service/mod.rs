@@ -41,6 +41,13 @@ use crate::vault::{FileVault, Secret, SecretRef, SecretVault};
 
 pub(crate) use accounts::Account;
 
+/// Read-only link to a pull request already stored in the local connector cache.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedPrLink {
+    pub number: u64,
+    pub url: String,
+}
+
 /// The routing decision for one governed action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Decision {
@@ -371,6 +378,32 @@ impl Connectors {
                 }
             }
         }
+    }
+
+    /// Looks up an already-cached PR for `branch` (accepting either short or `refs/heads/` form).
+    /// Reads SQLite only; never makes a network request.
+    pub fn cached_pr_for_branch(&self, branch: &str) -> Result<Option<CachedPrLink>> {
+        let short = branch.trim_start_matches("refs/heads/");
+        if short.is_empty() {
+            return Ok(None);
+        }
+        self.read(|conn| {
+            let row: Option<(i64, String)> = conn
+                .query_row(
+                    "SELECT number, url
+                     FROM cached_prs
+                     WHERE tombstone = 0 AND head_ref = ?1
+                     ORDER BY CASE WHEN state = 'open' THEN 0 ELSE 1 END, observed_at DESC, number DESC
+                     LIMIT 1",
+                    [short],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            Ok(row.and_then(|(num, url)| {
+                let number = u64::try_from(num).ok().filter(|&n| n > 0)?;
+                Some(CachedPrLink { number, url })
+            }))
+        })
     }
 
     pub(crate) fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {

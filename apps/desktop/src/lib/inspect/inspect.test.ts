@@ -10,7 +10,21 @@ import { DEMO_TOML, DemoOps } from "../../test/fixtures/demo-ops";
 import { actionsFor, flatten, normalizeTree, panels, rootsOf } from "../threads/tree";
 import { cwdLabel, heldExpiresIn, leaseState, normalizeGrant, normalizeOutput, normalizeTerminals, ScrollbackRing, shouldRenew, stripAnsi } from "../terminal/session";
 import { diffTotals, emptyDiff, mergeDiffPage, readerRows } from "./diff";
-import { checkpointFromEvent, isStale, normalizeChecks, normalizePr, normalizeStack, normalizeWorktrees, postable, restoreGuard, rollup, type Checkpoint } from "./pr";
+import {
+  checkpointFromEvent,
+  formatWorktreeSize,
+  groupWorktreesByProject,
+  isStale,
+  normalizeChecks,
+  normalizePr,
+  normalizeStack,
+  normalizeWorktrees,
+  postable,
+  restoreGuard,
+  rollup,
+  shortWorktreeBranch,
+  type Checkpoint,
+} from "./pr";
 
 const NOW = Date.UTC(2026, 10, 28, 12);
 const ops = () => new DemoOps(() => demoSnapshot(NOW), () => NOW);
@@ -65,6 +79,124 @@ describe("D5-4 paged diff", () => {
   it("projects checkpoint events", () => {
     expect(checkpointFromEvent({ checkpoint_id: "c9", worktree_id: "w", turn_id: "9", attribution: { status: "uncertain" } }, NOW)).toMatchObject({ id: "c9", label: "Turn 9", state: "sealed", attributionClean: false });
     expect(checkpointFromEvent({ checkpoint_id: "c9" }, NOW)).toBeNull();
+  });
+
+  it("normalizes worktree status, links, sizes, and project grouping", () => {
+    const rows = normalizeWorktrees({
+      worktrees: [
+        {
+          worktree_id: "wt-1",
+          branch: "refs/heads/tamma/wf/run-1",
+          generation: 3,
+          ownership_state: "active",
+          workflow_id: "run-1",
+          dirty: true,
+          ahead: 2,
+          behind: 1,
+          size_bytes: 2048,
+          size_approximate: false,
+          project_id: "proj-a",
+          thread_id: null,
+          run_id: "run-1",
+          pr_number: 42,
+          pr_url: "https://github.com/org/repo/pull/42",
+        },
+        {
+          worktree_id: "wt-2",
+          branch: "refs/heads/tamma/wf/th-9",
+          generation: 1,
+          ownership_state: "active",
+          workflow_id: "th-9",
+          dirty: false,
+          ahead: 0,
+          behind: 0,
+          size_bytes: 5 * 1024 * 1024,
+          size_approximate: true,
+          project_id: null,
+          thread_id: "th-9",
+          run_id: null,
+          pr_number: null,
+          pr_url: null,
+        },
+        {
+          worktree_id: "wt-missing",
+          branch: "",
+          generation: 0,
+          ownership_state: "missing",
+        },
+      ],
+    });
+
+    expect(rows).toEqual([
+      {
+        id: "wt-1",
+        branch: "refs/heads/tamma/wf/run-1",
+        generation: 3,
+        ownership: "active",
+        dirty: true,
+        ahead: 2,
+        behind: 1,
+        sizeBytes: 2048,
+        sizeApproximate: false,
+        projectId: "proj-a",
+        threadId: null,
+        runId: "run-1",
+        workflowId: "run-1",
+        prNumber: 42,
+        prUrl: "https://github.com/org/repo/pull/42",
+      },
+      {
+        id: "wt-2",
+        branch: "refs/heads/tamma/wf/th-9",
+        generation: 1,
+        ownership: "active",
+        dirty: false,
+        ahead: 0,
+        behind: 0,
+        sizeBytes: 5 * 1024 * 1024,
+        sizeApproximate: true,
+        projectId: null,
+        threadId: "th-9",
+        runId: null,
+        workflowId: "th-9",
+        prNumber: null,
+        prUrl: null,
+      },
+      {
+        id: "wt-missing",
+        branch: "",
+        generation: 0,
+        ownership: "missing",
+        dirty: null,
+        ahead: null,
+        behind: null,
+        sizeBytes: null,
+        sizeApproximate: false,
+        projectId: null,
+        threadId: null,
+        runId: null,
+        workflowId: null,
+        prNumber: null,
+        prUrl: null,
+      },
+    ]);
+
+    expect(shortWorktreeBranch("refs/heads/tamma/wf/run-1")).toBe("tamma/wf/run-1");
+    expect(shortWorktreeBranch("main")).toBe("main");
+    expect(formatWorktreeSize(512, false)).toBe("512 B");
+    expect(formatWorktreeSize(2048, false)).toBe("2.0 KB");
+    expect(formatWorktreeSize(5 * 1024 * 1024, true)).toBe("~5.0 MB");
+    expect(formatWorktreeSize(null, false)).toBeNull();
+
+    const groups = groupWorktreesByProject(
+      rows,
+      [{ id: "proj-a", name: "Alpha" }, { id: "proj-empty", name: "Empty" }],
+      "Other worktrees",
+    );
+    expect(groups.map((g) => [g.key, g.label, g.rows.map((r) => r.id)])).toEqual([
+      ["proj-a", "Alpha", ["wt-1"]],
+      ["__unassigned__", "Other worktrees", ["wt-2", "wt-missing"]],
+    ]);
   });
 
   it("normalizes PR, CI rollup, stack layers and binds comments to a revision", () => {

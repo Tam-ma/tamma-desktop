@@ -47,4 +47,6 @@ pub mod watch;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};
-pub use service::{Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, FAULT_POINTS};
+pub use service::{
+    Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, WorktreeWorkflowLink, FAULT_POINTS,
+};

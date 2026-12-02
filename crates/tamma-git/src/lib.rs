@@ -40,7 +40,10 @@ pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
-pub use worktrees::{CreateRequest, RemoveOptions, RemoveOutcome};
+pub use worktrees::{
+    dir_size_excluding_git, CreateRequest, RemoveOptions, RemoveOutcome, WorktreeSize,
+    WorktreeStatus, MAX_SIZE_WALK_ENTRIES,
+};
 
 use registry::{Layout, Manifest};
 

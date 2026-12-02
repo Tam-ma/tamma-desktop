@@ -13,6 +13,27 @@ use crate::{FailPoint, Workspace};
 /// Prefix of managed branches.
 pub const MANAGED_BRANCH_PREFIX: &str = "tamma/wf/";
 
+/// Entry cap when walking a worktree to measure its size on disk (excluding `.git`).
+pub const MAX_SIZE_WALK_ENTRIES: usize = 50_000;
+
+/// Result of walking a worktree directory to measure its size on disk (excluding `.git`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorktreeSize {
+    pub bytes: u64,
+    pub approximate: bool,
+}
+
+/// Live per-worktree status computed for `worktree.list`. Every field is optional so a single
+/// failing git or filesystem check degrades to `None` rather than failing the list.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorktreeStatus {
+    pub dirty: Option<bool>,
+    pub ahead: Option<u64>,
+    pub behind: Option<u64>,
+    pub size_bytes: Option<u64>,
+    pub size_approximate: Option<bool>,
+}
+
 /// `worktree.create` input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreateRequest {
@@ -703,6 +724,64 @@ impl Workspace {
         Ok(!out.stdout.is_empty())
     }
 
+    /// Commits `(ahead, behind)` of `HEAD` relative to `base_oid`.
+    pub fn ahead_behind(&self, worktree: &Path, base_oid: &str) -> Result<(u64, u64)> {
+        if !crate::runner::is_full_oid(base_oid) {
+            return Err(GitError::InvalidRef {
+                reference: base_oid.to_owned(),
+                reason: "expected full commit oid".to_owned(),
+            });
+        }
+        let range = format!("{base_oid}...HEAD");
+        let out = self
+            .git
+            .cmd(worktree)
+            .args(["rev-list", "--left-right", "--count", &range, "--"])
+            .run()?;
+        let text = out.text();
+        let mut parts = text.split_whitespace();
+        let (Some(left), Some(right)) = (parts.next(), parts.next()) else {
+            return Err(GitError::Command {
+                command: "rev-list --left-right --count".into(),
+                code: out.code,
+                stderr: format!("unexpected output: {text}"),
+            });
+        };
+        let behind: u64 = left.parse().map_err(|_| GitError::Command {
+            command: "rev-list --left-right --count".into(),
+            code: out.code,
+            stderr: format!("invalid behind count: {left}"),
+        })?;
+        let ahead: u64 = right.parse().map_err(|_| GitError::Command {
+            command: "rev-list --left-right --count".into(),
+            code: out.code,
+            stderr: format!("invalid ahead count: {right}"),
+        })?;
+        Ok((ahead, behind))
+    }
+
+    /// Best-effort status for one worktree record (dirty, ahead/behind vs recorded base, and
+    /// bounded folder size excluding `.git`). Individual probe failures yield `None`.
+    pub fn status(&self, rec: &WorktreeRecord) -> WorktreeStatus {
+        let dirty = self.is_dirty(&rec.worktree_path).ok();
+        let (ahead, behind) = match self.ahead_behind(&rec.worktree_path, &rec.resolved_base_oid) {
+            Ok((a, b)) => (Some(a), Some(b)),
+            Err(_) => (None, None),
+        };
+        let (size_bytes, size_approximate) =
+            match dir_size_excluding_git(&rec.worktree_path, MAX_SIZE_WALK_ENTRIES) {
+                Some(sz) => (Some(sz.bytes), Some(sz.approximate)),
+                None => (None, None),
+            };
+        WorktreeStatus {
+            dirty,
+            ahead,
+            behind,
+            size_bytes,
+            size_approximate,
+        }
+    }
+
     /// Parses `git worktree list --porcelain -z`.
     pub fn git_worktrees(&self, repo_dir: &Path) -> Result<Vec<GitWorktreeEntry>> {
         let out = self
@@ -712,6 +791,62 @@ impl Workspace {
             .run()?;
         Ok(parse_worktree_porcelain(&out.stdout))
     }
+}
+
+/// Sums regular file sizes under `root`, skipping any `.git` entry and never following symlinks.
+/// Stops after `max_entries` visited directory entries and marks the result `approximate`.
+pub fn dir_size_excluding_git(root: &Path, max_entries: usize) -> Option<WorktreeSize> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut stack = vec![root.to_path_buf()];
+    let mut bytes: u64 = 0;
+    let mut entries: usize = 0;
+    let mut approximate = false;
+
+    while let Some(dir) = stack.pop() {
+        let read = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(_) => {
+                if dir == root {
+                    return None;
+                }
+                approximate = true;
+                continue;
+            }
+        };
+        for item in read {
+            if entries >= max_entries {
+                approximate = true;
+                return Some(WorktreeSize { bytes, approximate });
+            }
+            let Ok(entry) = item else {
+                approximate = true;
+                continue;
+            };
+            if entry.file_name() == std::ffi::OsStr::new(".git") {
+                continue;
+            }
+            entries += 1;
+            let Ok(ft) = entry.file_type() else {
+                approximate = true;
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                match entry.metadata() {
+                    Ok(meta) => bytes = bytes.saturating_add(meta.len()),
+                    Err(_) => approximate = true,
+                }
+            }
+        }
+    }
+
+    Some(WorktreeSize { bytes, approximate })
 }
 
 /// Parses NUL-delimited porcelain output: fields separated by NUL, records by an empty field.
@@ -797,5 +932,25 @@ mod tests {
         assert_eq!(e[0].branch.as_deref(), Some("refs/heads/main"));
         assert!(e[1].detached);
         assert_eq!(e[1].locked.as_deref(), Some("tamma-op:1"));
+    }
+
+    #[test]
+    fn dir_size_skips_git_and_caps_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/objects"), vec![0u8; 4096]).unwrap();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        std::fs::create_dir(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"world!").unwrap();
+
+        let exact = dir_size_excluding_git(root, MAX_SIZE_WALK_ENTRIES).unwrap();
+        assert_eq!(exact.bytes, 11);
+        assert!(!exact.approximate);
+
+        let capped = dir_size_excluding_git(root, 1).unwrap();
+        assert!(capped.approximate);
+
+        assert!(dir_size_excluding_git(&root.join("missing"), MAX_SIZE_WALK_ENTRIES).is_none());
     }
 }
