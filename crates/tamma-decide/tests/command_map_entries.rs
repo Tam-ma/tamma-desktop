@@ -501,7 +501,7 @@ fn command_shape_redacts_secrets_paths_cwd_and_nonconforming_options() {
 
     // End-to-end check on an unmapped command carrying secrets, paths, and weird flags.
     let secret_cmd = format!(
-        "curl --token=sk-live-999999 -pMySecretPassword --sk-live-01234567890123456789012345678901234567890 --bad_opt=1 https://secret.internal/api {}/src/main.rs /Users/alice/.ssh/id_rsa",
+        "curl --token=sk-live-999999 -pMySecretPassword --sk-live-01234567890123456789012345678901234567890 --bad_opt=1 https://secret.internal/api {}/src/main.rs /home/alice/.ssh/id_rsa",
         repo.display()
     );
     let res = check_shell_command(matrix, &map, &ctx, &secret_cmd);
@@ -541,7 +541,7 @@ fn command_shape_redacts_secrets_paths_cwd_and_nonconforming_options() {
     assert!(!gser.contains("secret-canary-999"));
 
     // Grammar-rejected command with an outside read inside `$()` still raises to 90 and leaks nothing.
-    let gram_out = check_shell_command(matrix, &map, &ctx, "ls $(cat /Users/alice/secret.txt)");
+    let gram_out = check_shell_command(matrix, &map, &ctx, "ls $(cat /home/alice/secret.txt)");
     assert!(gram_out.classification.level >= 90);
     if let Some(s) = &gram_out.command_shape {
         let ser = serde_json::to_string(s).expect("ser");
