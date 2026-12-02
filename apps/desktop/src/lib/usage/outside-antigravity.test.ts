@@ -1,6 +1,9 @@
+import { cleanup, render, screen } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
-import type { DaemonStore } from "../stores/daemon.svelte";
-import { OUTSIDE_ANTIGRAVITY_KEY, UsageStore } from "../stores/usage.svelte";
+import UsageLimits from "../components/views/UsageLimits.svelte";
+import { daemon, type DaemonStore } from "../stores/daemon.svelte";
+import { OUTSIDE_ANTIGRAVITY_KEY, UsageStore, usage } from "../stores/usage.svelte";
 import { normalizeOutsideRows, RANGE_MS } from "./model";
 
 const NOW = 1_800_000_000_000;
@@ -62,4 +65,25 @@ it("says so quietly when the files cannot be read here", async () => {
   await store.setIncludeOutside(true);
   expect(store.outside).toEqual([]);
   expect(store.outsideState).toBe("unavailable");
+});
+
+it("toggling it reads once and does not restart the view's checks", { timeout: 30_000 }, async () => {
+  const refresh = vi.spyOn(usage, "refresh").mockResolvedValue();
+  const request = vi.spyOn(daemon, "request").mockResolvedValue([] as never);
+  const reads = () => request.mock.calls.filter(([cmd]) => cmd === "antigravity_usage_outside").length;
+  try {
+    render(UsageLimits);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    expect(reads()).toBe(0);
+    await userEvent.click(screen.getByTestId("outside-antigravity").querySelector("input")!);
+    expect(usage.includeOutside).toBe(true);
+    await Promise.resolve();
+    // The toggle's own read only: the view's open-time checks do not run again.
+    expect(reads()).toBe(1);
+    expect(refresh).toHaveBeenCalledTimes(1);
+  } finally {
+    await usage.setIncludeOutside(false);
+    cleanup();
+    vi.restoreAllMocks();
+  }
 });

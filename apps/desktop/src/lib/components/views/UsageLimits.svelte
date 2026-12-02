@@ -6,6 +6,7 @@
   checks are throttled to one per five minutes).
 -->
 <script lang="ts">
+  import { untrack } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { isMacPlatform, resolveUsageShortcut } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
@@ -20,8 +21,11 @@
 
   let now = $state(Date.now());
   $effect(() => {
-    void usage.refresh();
-    void usage.loadOutside();
+    // Once on open: reading the store here must not re-run this (and reset the clock).
+    untrack(() => {
+      void usage.refresh();
+      void usage.loadOutside();
+    });
     const t = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(t);
   });

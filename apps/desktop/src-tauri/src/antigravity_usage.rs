@@ -3,11 +3,14 @@
 //! Reads `agy`'s own conversation databases on this computer (see
 //! [`tamma_agy_usage`]) when the person has turned on "Include Antigravity
 //! use outside Tamma". Local display only: the rows go to this window and nowhere else, and
-//! nothing is stored. Tamma's own Antigravity turns are already on the screen from their turn
-//! records; their private profiles are not among the folders read here, so nothing is counted
-//! twice. If `agy` changes its format the answer is simply empty.
+//! nothing is stored. Only the fixed folders under the home folder are read (no override
+//! variable is honoured). Tamma's own Antigravity turns are already on the screen from their turn
+//! records: every `antigravity-acp` folder (where Tamma's sessions live) and Tamma's own state
+//! folder are skipped, so nothing is counted twice. If `agy` changes its format the answer is
+//! simply empty.
 
-use std::sync::{Mutex, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use serde::Serialize;
 use tamma_agy_usage::{history_roots, AntigravityUsageReader, AntigravityUsageRecord};
@@ -38,12 +41,10 @@ pub struct OutsideUsageRow {
     pub session: String,
 }
 
-fn reader() -> std::sync::MutexGuard<'static, AntigravityUsageReader> {
-    static READER: OnceLock<Mutex<AntigravityUsageReader>> = OnceLock::new();
-    READER
-        .get_or_init(|| Mutex::new(AntigravityUsageReader::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+/// Shared by every call; it locks its cache only briefly, never while a database is read.
+fn reader() -> &'static AntigravityUsageReader {
+    static READER: OnceLock<AntigravityUsageReader> = OnceLock::new();
+    READER.get_or_init(AntigravityUsageReader::new)
 }
 
 fn row(r: AntigravityUsageRecord) -> OutsideUsageRow {
@@ -71,10 +72,20 @@ pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> Vec<O
             .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
             .map(|(_, v)| v.as_str())
     };
-    let home = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(std::path::Path::new);
-    let roots = history_roots(home, get("ANTIGRAVITY_DATA_DIR"));
+    let Some(home) = get(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+        .map(Path::new)
+        .filter(|h| h.is_absolute())
+    else {
+        return Vec::new();
+    };
+    let roots = history_roots(home);
+    // Tamma's own state folder (account profiles live there): `TAMMA_HOME`, else `~/.tamma`.
+    let state: PathBuf = get(tamma_core::paths::TAMMA_HOME_ENV)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(".tamma"));
     let since = since_ms.max(now_ms.saturating_sub(MAX_LOOKBACK_MS));
-    let records = reader().scan(&roots, since);
+    let records = reader().scan(&roots, &[state], since);
     let skip = records.len().saturating_sub(MAX_ROWS);
     records.into_iter().skip(skip).map(row).collect()
 }
