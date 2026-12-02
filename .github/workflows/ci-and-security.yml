@@ -10,12 +10,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # PRs share a group per PR (superseded runs cancel); every other run gets its own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # Decides which heavy jobs run. Gated jobs are skipped (reported as passing),
-  # never removed, so the check names stay stable.
+  # On PRs, decides which heavy jobs run. Pushes to main skip the filter and run
+  # everything. Gated jobs are skipped (reported as passing), never removed, so
+  # the check names stay stable.
   changes:
     name: Detect changed paths
     runs-on: ubuntu-latest
@@ -24,13 +26,14 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      code: ${{ steps.code.outputs.code }}
+      # rust implies code, so a docs/spec-only change still runs the Rust jobs.
+      code: ${{ steps.code.outputs.code == 'true' || steps.rust.outputs.rust == 'true' }}
       rust: ${{ steps.rust.outputs.rust }}
     steps:
-      - uses: actions/checkout@v4
       # code: anything except docs, Markdown and the mobile apps (they have their own workflows).
       - uses: dorny/paths-filter@v3
         id: code
+        if: github.event_name == 'pull_request'
         with:
           predicate-quantifier: every
           filters: |
@@ -42,16 +45,22 @@ jobs:
               - '!apps/ios/**'
       # rust: platform code. cfg(windows)/cfg(unix) code is spread across nearly every
       # crate and the Tauri host, so any Rust change runs the Windows jobs on PRs.
+      # docs/spec/** is here because Rust tests read it (e.g. secret-paths.v1.json).
       - uses: dorny/paths-filter@v3
         id: rust
+        if: github.event_name == 'pull_request'
         with:
           filters: |
             rust:
               - 'crates/**'
               - 'apps/desktop/src-tauri/**'
+              - 'docs/spec/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'clippy.toml'
+              - 'rustfmt.toml'
               - 'rust-toolchain*'
+              - '.cargo/**'
               - '.github/workflows/ci-and-security.yml'
 
   secret-and-instance-guard:
@@ -123,7 +132,7 @@ jobs:
   ts-contracts:
     name: TypeScript & Contracts Gate
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -154,7 +163,7 @@ jobs:
   rust-workspace:
     name: Rust Build, Clippy & Tests
     needs: changes
-    if: needs.changes.outputs.code == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -195,7 +204,7 @@ jobs:
     name: Connector HTTPS (Windows)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -210,7 +219,7 @@ jobs:
     name: Daemon & Core (Windows)
     needs: changes
     # Windows on PRs only when Rust (platform) code changed; always on main.
-    if: needs.changes.outputs.code == 'true' && (github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true')
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -223,18 +232,14 @@ jobs:
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
 
-  desktop-tauri:
-    name: Desktop Host (${{ matrix.os }})
-    # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
-    # Windows runs too so the named-pipe client (cfg(windows)) is compiled and linted:
-    # always on main, and on PRs when Rust (platform) code changed.
+  # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
+  # Two static jobs (not a matrix) so the Windows check is always created and
+  # reports as skipped when it doesn't run.
+  desktop-tauri-linux:
+    name: Desktop Host (ubuntu-latest)
     needs: changes
-    if: needs.changes.outputs.code == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: ${{ fromJSON((github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true') && '["ubuntu-latest","windows-latest"]' || '["ubuntu-latest"]') }}
-    runs-on: ${{ matrix.os }}
+    if: github.event_name != 'pull_request' || needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     defaults:
       run:
@@ -242,12 +247,46 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Install Tauri Linux system deps
-        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf \
             libssl-dev libxdo-dev libgtk-3-dev build-essential pkg-config
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+      - name: Build frontend (generate_context! embeds ../dist)
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @tamma/desktop build
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+      - name: Format, Clippy & Test (incl. live socket round-trip)
+        working-directory: apps/desktop/src-tauri
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+
+  desktop-tauri-windows:
+    name: Desktop Host (windows-latest)
+    # Builds so the named-pipe client (cfg(windows)) is compiled and linted:
+    # always on main, and on PRs when Rust (platform) code changed.
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:

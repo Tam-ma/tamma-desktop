@@ -26,8 +26,8 @@ jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
     runs-on: ubuntu-latest
-    # Rust takes ~12-16 min; the other languages ~1 min.
-    timeout-minutes: ${{ matrix.language == 'rust' && 30 || 10 }}
+    # Rust takes ~12-16 min (up to ~18 cold); the other languages ~1 min.
+    timeout-minutes: ${{ matrix.language == 'rust' && 35 || 10 }}
     permissions:
       contents: read
       actions: read
