@@ -493,6 +493,64 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 ALWAYS_HUMAN,
                 "Rotate or reveal a secret.",
             ),
+            // Environment access (5i). These are the actions' normal levels; the built-in
+            // environment floor (`tamma_decide::env_floor`) raises them per environment.
+            d(
+                "effect:env.observe.read",
+                "deploy-control",
+                "read-only",
+                true,
+                70,
+                "Read logs, metrics or traces from an environment.",
+            ),
+            d(
+                "effect:env.shell",
+                "command-execution",
+                "mutating",
+                true,
+                85,
+                "Open a shell on a server.",
+            ),
+            d(
+                "effect:env.debug.attach",
+                "command-execution",
+                "mutating",
+                true,
+                85,
+                "Attach a debugger to a running service.",
+            ),
+            d(
+                "effect:env.db.read",
+                "deploy-control",
+                "read-only",
+                true,
+                70,
+                "Read from a database.",
+            ),
+            d(
+                "effect:env.db.write",
+                "deploy-control",
+                "mutating",
+                true,
+                85,
+                "Write to a database or run a migration.",
+            ),
+            d(
+                "effect:env.userdata.read",
+                "secrets",
+                "read-only",
+                true,
+                90,
+                "See real user data.",
+            ),
+            d(
+                "effect:env.config.change",
+                "deploy-control",
+                "mutating",
+                true,
+                85,
+                "Change hosting or configuration.",
+            ),
             d(
                 "automation:schedule.dispatch",
                 "platform-automation",
@@ -1066,6 +1124,9 @@ mod tests {
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
+        for a in tamma_decide::env_floor::EnvAction::ALL {
+            assert!(cat.get(a.action_key()).is_some(), "{a:?}");
+        }
         for k in DocumentTypeKey::ALL {
             assert!(cat.get(&k.action_key()).is_some(), "{k}");
         }

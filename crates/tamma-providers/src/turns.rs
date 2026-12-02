@@ -384,7 +384,7 @@ impl LiveTurn {
             slot.consumed |= consume;
             slot.review.clone()
         };
-        let baseline = if timeout.is_none() {
+        let baseline = if timeout.is_none() || self.policy.env_denied(self.cwd.as_deref(), req) {
             Disposition::Refuse
         } else if self.policy.allows(self.cwd.as_deref(), req) {
             Disposition::Run
@@ -465,9 +465,12 @@ impl LiveTurn {
                 let audit = if let Some(audit) = jev_decision_audit {
                     audit
                 } else if final_disposition == Disposition::Refuse {
-                    decision_req.action.primary.refused = true;
-                    decision_req.action.primary.force_reason =
-                        Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
+                    // Keep the environment floor's own refusal reason when it is the cause.
+                    if !decision_req.action.all_entries().any(|e| e.refused) {
+                        decision_req.action.primary.refused = true;
+                        decision_req.action.primary.force_reason =
+                            Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
+                    }
                     DecisionModule::with_rules(self.policy.dial)
                         .decide_with_audit(&decision_req)
                         .1

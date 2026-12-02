@@ -3356,8 +3356,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "tamma-connectors",
  "tamma-core",
+ "tempfile",
  "uuid",
 ]
 
