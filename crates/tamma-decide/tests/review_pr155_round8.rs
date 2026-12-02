@@ -363,34 +363,22 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
         .with_home_dir(&home)
         .with_log_fallbacks(false);
 
-    // Project WITH `.env`: recursive searches that inspect `.env` hit `fs.read.secrets` (101).
+    // Project WITH `.env`: per M6, recursive searches over a tree containing `.env` escalate to
+    // 85 (ask by default at dial 75, overridable by dial; direct `cat .env` stays 101).
     for cmd in [
         "grep -rn KEY .",
         "grep -r KEY",
         "rg -uu KEY",
         "rg --hidden KEY",
         "grep -rn API_KEY --include=*.env .",
-    ] {
-        let (id, lv) = bash_with(&c_env, cmd);
-        assert_eq!(
-            (id.as_str(), lv),
-            ("fs.read.secrets", 101),
-            "M1 expected fs.read.secrets (101) for `{cmd}`"
-        );
-    }
-    // Project WITH `.env`: H10 stops modelling `--include`/`--exclude`/dotfile filters — any
-    // recursive search whose searched root contains `.env` hits `fs.read.secrets` (101), while
-    // searching a clean subdir (`src`) stays `fs.read` (1).
-    for cmd in [
         "rg KEY",
         "grep -rn foo --include='*.rs' .",
         "grep -rn foo --exclude='.env*' .",
     ] {
         let (id, lv) = bash_with(&c_env, cmd);
         assert_eq!(
-            (id.as_str(), lv),
-            ("fs.read.secrets", 101),
-            "H10 fail-closed walk expected 101 on `{cmd}` in repo with .env"
+            lv, 85,
+            "M1/M6 expected 85 for recursive search `{cmd}` in repo with .env, got {id} ({lv})"
         );
     }
     for cmd in ["rg KEY src", "grep -rn foo src"] {
@@ -412,13 +400,12 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
         let (id, lv) = bash_with(&c_clean, cmd);
         assert_eq!((id.as_str(), lv), ("fs.read", 1), "M1 clean-repo `{cmd}`");
     }
-    // Project with `.rgignore` negation and `.env` hits `fs.read.secrets` (101).
+    // Project with `.rgignore` negation and `.env` hits 85 (M6).
     std::fs::write(run_rgignore.join(".env"), "API_KEY=sk-secret\n").unwrap();
     let (id, lv) = bash_with(&c_rgignore, "rg KEY");
     assert_eq!(
-        (id.as_str(), lv),
-        ("fs.read.secrets", 101),
-        "M1/H10 .rgignore repo with .env got {id} ({lv}), want 101"
+        lv, 85,
+        "M1/M6 .rgignore repo with .env got {id} ({lv}), want 85"
     );
 
     // M2: `ls -LR` and `ls -LRa` follow outward symlink `src/sub/hl -> $HOME` -> 90.

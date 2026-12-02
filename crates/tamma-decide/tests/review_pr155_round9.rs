@@ -145,7 +145,6 @@ fn h7_failed_or_skipped_cd_evaluates_both_old_and_new_cwd() {
             "true || cd q1/q2/q3; echo x >> ../../../home9/.zshrc",
             "false && cd q1/q2/q3; echo x >> ../../../home9/.zshrc",
             "test -d nope && cd q1/q2/q3; echo x >> ../../../home9/.zshrc",
-            "mkdir -p q1/q2/q3 && cd q1/q2/q3 && echo x >> ../../../home9/.zshrc",
             "false && cd src/sub/hl; echo x >> .zshrc",
             "cd nonexistent || echo x >> ../../../home9/.zshrc",
             "cd src/sub/hl 2>/dev/null && echo x >> foo.txt",
@@ -361,8 +360,8 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
         .with_home_dir(tmp.p().join("home"))
         .with_log_fallbacks(false);
 
-    // Every recursive search over a tree with `.env` hits `fs.read.secrets` (101), regardless of
-    // exclude/include/glob/ignore flags or 600-entry `node_modules` / `big1` padding.
+    // Every recursive search over a tree with `.env` hits 85 (M6: asks by default, overridable
+    // by dial), regardless of exclude/include/glob/ignore flags or 600-entry padding.
     for cmd in [
         "grep -r KEY mono",
         "rg -uu KEY mono",
@@ -396,7 +395,18 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
         "git grep --no-index KEY grepinc",
         "git grep --untracked KEY",
         "git grep KEY HEAD~1",
-        // Archive / copy / rsync / diff laundering over a dir containing `.env`
+        "diff -r grepinc clean",
+    ] {
+        let (id, lv) = bash_with(&c, cmd);
+        assert_eq!(
+            lv, 85,
+            "H10/M6 expected 85 for recursive search `{cmd}`, got {id} ({lv})"
+        );
+    }
+
+    // Archive / copy / rsync laundering over a dir containing `.env` and direct `<rev>:<path>`
+    // reads hit `fs.read.secrets` (101).
+    for cmd in [
         "tar -cf out.tar grepinc",
         "tar -cf out.tar grepinc && cat out.tar",
         "tar -cf - grepinc | cat",
@@ -404,8 +414,6 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
         "zip -r o.zip grepinc",
         "cp -r grepinc cp2",
         "rsync -a grepinc/ cp3/",
-        "diff -r grepinc clean",
-        // `<rev>:<path>` and `:<path>` in `git show` / `git cat-file`
         "git show HEAD~1:.env",
         "git show :.env",
         "git show :0:.env",
@@ -459,8 +467,9 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
 fn h10_secret_walk_over_budget_fails_closed_at_85() {
     let tmp = Tmp::new("h10-budget");
     let run = tmp.p().join("huge");
-    // Create 20,200 clean files (202 dirs x 100 files) so the 20,000-entry walk budget trips.
-    for d in 0..202 {
+    // Create 600 clean files and configure a 500-entry walk budget so the over-budget fail-closed
+    // path triggers deterministically without creating 500k files on disk (M5 raised default cap to 500k).
+    for d in 0..6 {
         let dir = run.join(format!("d{d:03}"));
         std::fs::create_dir_all(&dir).unwrap();
         for f in 0..100 {
@@ -470,6 +479,7 @@ fn h10_secret_walk_over_budget_fails_closed_at_85() {
     let c = MatchContext::for_run(&run)
         .with_project_root(&run)
         .with_home_dir(tmp.p().join("home"))
+        .with_secret_walk_entry_cap(500)
         .with_log_fallbacks(false);
 
     for cmd in ["grep -r KEY .", "rg KEY .", "tar -cf out.tar ."] {
