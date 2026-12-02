@@ -9,6 +9,7 @@
   import { normalizeWorktrees } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
+  import type { MessageKey } from "../../i18n/catalog.en";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
@@ -53,6 +54,24 @@
       } catch { choices = []; }
     })();
   });
+  // The repository check: an outcome and counts per project (never file names).
+  $effect(() => {
+    if (daemon.connection.phase !== "connected") return;
+    for (const p of projects.filter((p) => p.registered)) void daemon.loadRepoHygiene(p.id).catch(() => {});
+  });
+  const HYGIENE: Record<string, { key: MessageKey; cls: string }> = {
+    clean: { key: "hygiene.clean", cls: "text-ok" },
+    fixed: { key: "hygiene.fixed", cls: "text-ok" },
+    "needs-you": { key: "hygiene.needsYou", cls: "text-warn" },
+    "secret-tracked-rotate": { key: "hygiene.needsYou", cls: "text-danger" },
+    failed: { key: "hygiene.failed", cls: "text-faint" },
+    running: { key: "hygiene.running", cls: "text-muted" },
+  };
+  async function checkNow(projectId: string) {
+    error = "";
+    try { await daemon.checkRepository(projectId, "chat-request"); } catch (e) { error = e instanceof Error ? e.message : String(e); }
+  }
+
   async function chooseModel(projectId: string, key: string) {
     error = "";
     const choice = choices.find((c) => keyOf(c) === key);
@@ -72,7 +91,7 @@
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">
       {#each projects as project (project.id)}
-        <li class="flex items-center justify-between gap-4 px-4 py-2.5">
+        <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5">
           {#if editing === project.id}
             <form class="flex gap-2" onsubmit={(e) => {e.preventDefault(); void change({op:"project_rename",project_id:project.id,name});}}>
               <input class="field" aria-label="Project name" maxlength="200" bind:value={name}/>
@@ -96,6 +115,21 @@
             {/if}
           {/if}
           {#if project.branch}<span class="shrink-0 truncate font-mono text-xs text-faint">{project.branch}</span>{/if}
+          {#if project.registered}
+            {@const h = daemon.state.repoHygiene[project.id]}
+            {@const meta = h ? HYGIENE[h.outcome] : undefined}
+            <div class="flex basis-full items-center gap-2 text-xs" data-testid="repo-hygiene-{project.id}" data-outcome={h?.outcome ?? "none"}>
+              <span class="text-muted">{i18n.t("hygiene.title")}</span>
+              {#if meta}<span class="chip !h-5 text-2xs {meta.cls}" data-testid="repo-hygiene-chip">{i18n.t(meta.key)}</span>{/if}
+              {#if h && h.trackedSecret > 0}
+                <span class="min-w-0 flex-1 truncate font-medium text-danger">{i18n.t("hygiene.secretTracked")}</span>
+              {:else if h && h.outcome === "needs-you"}
+                <span class="min-w-0 flex-1 truncate text-muted">{i18n.t("hygiene.gaps", { secret: h.secret, generated: h.generated, local: h.local })}</span>
+              {:else}<span class="flex-1"></span>{/if}
+              <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)}>{i18n.t("hygiene.run")}</button>
+            </div>
+            {#if h && h.trackedSecret > 0}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
+          {/if}
         </li>
       {:else}<li class="px-4 py-3 text-muted">No registered projects.</li>{/each}
     </ul>

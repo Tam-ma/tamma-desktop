@@ -5159,6 +5159,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tamma-core",
+ "tamma-sensitive-paths",
  "thiserror 2.0.21",
  "uuid",
 ]
@@ -5247,6 +5248,10 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
 ]
+
+[[package]]
+name = "tamma-sensitive-paths"
+version = "0.1.0"
 
 [[package]]
 name = "tamma-store"

@@ -172,6 +172,11 @@ pub enum StageDef {
         stage_id: String,
         action_key: String,
     },
+    /// A step that runs on this computer without a model (see [`crate::repo_hygiene`]).
+    Local {
+        stage_id: String,
+        op: crate::repo_hygiene::LocalOp,
+    },
 }
 
 impl StageDef {
@@ -181,13 +186,18 @@ impl StageDef {
             StageDef::Lifecycle { spec, .. } => &spec.stage_id,
             StageDef::Implement { stage_id, .. }
             | StageDef::VisualVerify { stage_id, .. }
-            | StageDef::Effect { stage_id, .. } => stage_id,
+            | StageDef::Effect { stage_id, .. }
+            | StageDef::Local { stage_id, .. } => stage_id,
         }
     }
 
     /// Mutates a repository or the outside world (dry runs stop here).
     pub fn mutating(&self) -> bool {
-        !matches!(self, StageDef::Lifecycle { .. })
+        match self {
+            StageDef::Lifecycle { .. } => false,
+            StageDef::Local { op, .. } => op.mutating(),
+            _ => true,
+        }
     }
 
     /// The governing action key.
@@ -201,6 +211,7 @@ impl StageDef {
             StageDef::Implement { .. } => "agent-action:implement-task".into(),
             StageDef::VisualVerify { .. } => crate::visual_verify::ACTION_VISUAL_VERIFY.into(),
             StageDef::Effect { action_key, .. } => action_key.clone(),
+            StageDef::Local { .. } => "platform-task:repo.hygiene.check".into(),
         }
     }
 
@@ -211,11 +222,17 @@ impl StageDef {
             StageDef::Implement { .. } => "implementer",
             StageDef::VisualVerify { role, .. } => role,
             StageDef::Effect { .. } => "forge",
+            StageDef::Local { .. } => "Tamma",
         }
     }
 }
 
 impl WorkflowDefinition {
+    /// Every step runs on this computer without a model: no accounts, no completion check.
+    pub fn local_only(&self) -> bool {
+        local_only(&self.stages)
+    }
+
     /// The routing roles this workflow's steps run as: each stage's producer, a reviewer when
     /// a stage is reviewed, the implementer and its debugger, and Chat (the completion check
     /// asks it). Starting the workflow needs a ranking for these, and only these.
@@ -252,7 +269,7 @@ impl WorkflowDefinition {
                         add(r, &mut roles);
                     }
                 }
-                StageDef::Effect { .. } => {}
+                StageDef::Effect { .. } | StageDef::Local { .. } => {}
             }
         }
         // The design step for interface work joins a run before code is written.
@@ -261,6 +278,10 @@ impl WorkflowDefinition {
         }
         roles
     }
+}
+
+pub(crate) fn local_only(stages: &[StageDef]) -> bool {
+    !stages.is_empty() && stages.iter().all(|s| matches!(s, StageDef::Local { .. }))
 }
 
 /// A versioned catalog entry.
@@ -395,6 +416,7 @@ pub fn catalog() -> Vec<WorkflowDefinition> {
             stages: vec![lc("triage", K::TriageDecision, "triager", "triage-issue", "Classify the issue and decide its disposition.", &[], 0)],
             deliverable_stage: Some("triage".into()),
         },
+        crate::repo_hygiene::definition(),
     ]
 }
 
@@ -582,6 +604,11 @@ pub(crate) fn stage_title(stage_id: &str) -> &str {
         "push" => "Push changes",
         "pr" => "Open pull request",
         "merge" => "Merge",
+        "hygiene-check" => "Check the repository",
+        "propose" => "Suggest fixes",
+        "approve" => "Your OK",
+        "apply" => "Apply fixes",
+        "report" => "Report",
         other => other,
     }
 }
@@ -849,7 +876,7 @@ impl Workflows {
         }
         // Nothing starts on accounts nobody chose, whatever path started it. A dry run only
         // previews, so it never asks.
-        if !p.dry_run.unwrap_or(false) {
+        if !p.dry_run.unwrap_or(false) && !def.local_only() {
             self.cfg.ports.agent.ready(
                 p.project_id.as_deref().unwrap_or("default"),
                 &def.routing_roles(),
@@ -1063,6 +1090,7 @@ impl Workflows {
                             StageDef::Implement { .. } => "implement",
                             StageDef::VisualVerify { .. } => "visual_verify",
                             StageDef::Effect { .. } => "effect",
+                            StageDef::Local { .. } => "local",
                         },
                         "role": s.agent(),
                         "action_key": s.action_key(),
@@ -2139,6 +2167,22 @@ impl Workflows {
             })?;
         }
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
+            // Local-only runs have nothing for a model to check: they finish here.
+            if local_only(&wf.graph) && !wf.dry_run {
+                let status = self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'completed', updated_at = ?2
+                         WHERE workflow_id = ?1 AND status IN ('running', 'waiting') AND generation = ?3",
+                        params![wf.workflow_id, now, wf.generation],
+                    )?;
+                    if changed == 1 {
+                        wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "completed", json!({"accepted": 0}))?;
+                        self.finish_occurrence(tx, wf, "completed", &now)?;
+                    }
+                    Ok(load_workflow(tx, &wf.workflow_id)?.status)
+                })?;
+                return Ok(Some(status));
+            }
             // The completion check runs tests and a model check: it waits for the tutorial too.
             match self.tutorial_hold(wf, "completion")? {
                 Some(Step::Waiting { bookmark_id, kind }) => {
@@ -2353,7 +2397,9 @@ impl Workflows {
         // Until the automation tutorial is finished, no stage starts by itself: the run waits
         // in Needs you for a person's OK. Restart recovery, limits waits and every next stage
         // come through here.
+        // A local step runs no model and changes nothing without its own approval step.
         let gated = match gated {
+            None if matches!(stage, StageDef::Local { .. }) => None,
             None => self.tutorial_hold(wf, stage.id())?,
             held => held,
         };
@@ -2492,6 +2538,7 @@ impl Workflows {
                     stage_id,
                     action_key,
                 } => self.run_effect(wf, stage_id, action_key)?,
+                StageDef::Local { stage_id, op } => self.run_local(wf, stage_id, *op)?,
             }
         };
         let now = self.now();

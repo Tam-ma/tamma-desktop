@@ -1,0 +1,256 @@
+//! Name-only hygiene scan against real system Git.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tamma_git::hygiene::{scan, CheckOutcome, Findings, Report, Scope};
+use tamma_git::Git;
+use tamma_sensitive_paths::Category;
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn write(dir: &Path, rel: &str, content: impl AsRef<[u8]>) {
+    let p = dir.join(rel);
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(p, content).unwrap();
+}
+
+fn commit_all(dir: &Path, msg: &str) {
+    git(dir, &["add", "-A"]);
+    git(dir, &["commit", "-q", "--no-verify", "-m", msg]);
+}
+
+struct Fx {
+    _tmp: tempfile::TempDir,
+    base: PathBuf,
+    repo: PathBuf,
+}
+
+impl Fx {
+    fn new() -> Fx {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let repo = base.join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        init(&repo);
+        write(&repo, "README.md", "hello\n");
+        commit_all(&repo, "init");
+        Fx {
+            _tmp: tmp,
+            base,
+            repo,
+        }
+    }
+
+    fn scan(&self) -> (Report, Findings) {
+        scan(&Git::system().unwrap(), &self.repo, Scope::Full).unwrap()
+    }
+}
+
+fn init(repo: &Path) {
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "user.email", "test@example.invalid"]);
+    git(repo, &["config", "commit.gpgsign", "false"]);
+    // Keep the developer's global excludes out of the test.
+    git(repo, &["config", "core.excludesFile", "/dev/null"]);
+}
+
+fn paths(f: &Findings) -> Vec<String> {
+    let mut v: Vec<String> = f.items.iter().map(|i| i.path.clone()).collect();
+    v.sort();
+    v
+}
+
+#[test]
+fn clean_repo_is_clean() {
+    let fx = Fx::new();
+    let (r, f) = fx.scan();
+    assert_eq!(r.outcome, CheckOutcome::Clean);
+    assert_eq!(r.counts.total(), 0);
+    assert!(f.items.is_empty());
+}
+
+#[test]
+fn untracked_and_tracked_secrets() {
+    let fx = Fx::new();
+    write(&fx.repo, "config/prod.pem", "x");
+    commit_all(&fx.repo, "oops");
+    write(&fx.repo, ".env", "x");
+    write(&fx.repo, ".env.example", "x");
+    write(&fx.repo, "keys/deploy.pub", "x");
+    let (r, f) = fx.scan();
+    assert_eq!(r.outcome, CheckOutcome::SecretTracked);
+    assert_eq!(r.counts.secret, 2);
+    assert_eq!(r.tracked_secret, 1);
+    assert_eq!(paths(&f), vec![".env", "config/prod.pem"]);
+    let tracked: Vec<_> = f.items.iter().filter(|i| i.tracked).collect();
+    assert_eq!(tracked.len(), 1);
+    assert_eq!(tracked[0].category, Category::Secret);
+}
+
+#[test]
+fn ignored_files_are_not_gaps() {
+    let fx = Fx::new();
+    write(&fx.repo, ".gitignore", "node_modules/\r\n.env\r\n");
+    commit_all(&fx.repo, "ignore");
+    write(&fx.repo, "node_modules/a/index.js", "x");
+    write(&fx.repo, ".env", "x");
+    // `.git/info/exclude` and a repo-config `core.excludesFile` are honoured too.
+    write(&fx.repo, ".git/info/exclude", "*.log\n");
+    write(&fx.repo, "debug.log", "x");
+    write(&fx.base, "excludes", ".DS_Store\n");
+    let excludes = fx.base.join("excludes");
+    git(
+        &fx.repo,
+        &["config", "core.excludesFile", excludes.to_str().unwrap()],
+    );
+    write(&fx.repo, ".DS_Store", "x");
+    let (r, f) = fx.scan();
+    assert_eq!(r.outcome, CheckOutcome::Clean, "{:?}", paths(&f));
+}
+
+#[test]
+fn untracked_folders_collapse_and_new_folders_are_searched() {
+    let fx = Fx::new();
+    for i in 0..50 {
+        write(&fx.repo, &format!("node_modules/p{i}/index.js"), "x");
+    }
+    write(&fx.repo, "app/new/.env.local", "x");
+    write(&fx.repo, "app/new/web/node_modules/x/i.js", "x");
+    write(&fx.repo, "app/new/web/node_modules/y/i.js", "x");
+    write(&fx.repo, "app/new/main.rs", "x");
+    let (r, f) = fx.scan();
+    assert_eq!(r.outcome, CheckOutcome::GapsFound);
+    assert_eq!(r.counts.generated, 2);
+    assert_eq!(r.counts.secret, 1);
+    assert_eq!(
+        paths(&f),
+        vec![
+            "app/new/.env.local",
+            "app/new/web/node_modules/",
+            "node_modules/"
+        ]
+    );
+}
+
+#[test]
+fn nested_repos_submodules_and_worktrees_are_skipped() {
+    let fx = Fx::new();
+    // A nested repository with its own secret.
+    let nested = fx.repo.join("vendor/inner");
+    std::fs::create_dir_all(&nested).unwrap();
+    init(&nested);
+    write(&nested, ".env", "x");
+    write(&nested, "a.txt", "x");
+    commit_all(&nested, "inner");
+    // A nested repo inside a brand-new folder (found on the second pass).
+    let deeper = fx.repo.join("tools/sub/repo2");
+    std::fs::create_dir_all(&deeper).unwrap();
+    init(&deeper);
+    write(&deeper, "id_rsa", "x");
+    write(&fx.repo, "tools/readme.txt", "x");
+    // A submodule.
+    let sub_src = fx.base.join("subsrc");
+    std::fs::create_dir_all(&sub_src).unwrap();
+    init(&sub_src);
+    write(&sub_src, "server.key", "x");
+    commit_all(&sub_src, "s");
+    git(
+        &fx.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            sub_src.to_str().unwrap(),
+            "deps/sub",
+        ],
+    );
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "sub"]);
+    let (r, f) = fx.scan();
+    assert_eq!(r.outcome, CheckOutcome::Clean, "{:?}", paths(&f));
+    assert!(f.skipped_nested >= 3, "{}", f.skipped_nested);
+
+    // A linked worktree is scanned in its own checkout.
+    let wt = fx.base.join("wt");
+    git(
+        &fx.repo,
+        &["worktree", "add", "-q", wt.to_str().unwrap(), "-b", "side"],
+    );
+    write(&wt, "secrets.json", "x");
+    let (r, _) = scan(&Git::system().unwrap(), &wt, Scope::Full).unwrap();
+    assert_eq!(r.counts.secret, 1);
+    assert_eq!(fx.scan().0.counts.secret, 0);
+}
+
+#[test]
+fn names_with_spaces_and_unicode() {
+    let fx = Fx::new();
+    write(&fx.repo, "my dir/.env", "x");
+    write(&fx.repo, "مجلد/خادم.pem", "x");
+    write(&fx.repo, "été/notes.md", "x");
+    let (r, f) = fx.scan();
+    assert_eq!(r.counts.secret, 2);
+    assert_eq!(paths(&f), vec!["my dir/.env", "مجلد/خادم.pem"]);
+}
+
+#[cfg(unix)]
+#[test]
+fn secret_files_are_never_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let fx = Fx::new();
+    write(&fx.repo, "tracked.key", "x");
+    commit_all(&fx.repo, "k");
+    write(&fx.repo, ".env", "x");
+    write(&fx.repo, "new/.env.prod", "x");
+    for p in ["tracked.key", ".env", "new/.env.prod"] {
+        std::fs::set_permissions(fx.repo.join(p), std::fs::Permissions::from_mode(0o000)).unwrap();
+    }
+    let (r, f) = fx.scan();
+    for p in ["tracked.key", ".env", "new/.env.prod"] {
+        std::fs::set_permissions(fx.repo.join(p), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(r.outcome, CheckOutcome::SecretTracked);
+    assert_eq!(r.counts.secret, 3);
+    assert_eq!(paths(&f), vec![".env", "new/.env.prod", "tracked.key"]);
+}
+
+#[test]
+fn report_serializes_counts_only() {
+    let fx = Fx::new();
+    write(&fx.repo, "CANARY_HYG_7Q.env", "x");
+    write(&fx.repo, "canary_dir_7Q/.DS_Store", "x");
+    let (r, _) = fx.scan();
+    let json = serde_json::to_string(&r).unwrap();
+    assert!(
+        !json.contains("CANARY") && !json.contains("canary"),
+        "{json}"
+    );
+    assert!(json.contains("\"outcome\":\"gaps-found\""), "{json}");
+}

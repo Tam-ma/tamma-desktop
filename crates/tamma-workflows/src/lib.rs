@@ -34,6 +34,7 @@ pub mod lifecycle;
 pub mod orc;
 pub mod policy;
 pub mod ports;
+pub mod repo_hygiene;
 mod review_history;
 pub mod schedule;
 pub mod service;
