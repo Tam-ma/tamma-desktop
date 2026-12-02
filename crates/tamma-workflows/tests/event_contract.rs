@@ -335,6 +335,18 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         )
         .unwrap();
     wf.intake_tick().unwrap();
+
+    // Repository check: a planted secret and folder never reach an event, only counts.
+    std::fs::write(repo.join("CANARY_HYG_7Q.env"), "x").unwrap();
+    std::fs::create_dir_all(repo.join("canary_dir_7Q/node_modules/m")).unwrap();
+    std::fs::write(repo.join("canary_dir_7Q/node_modules/m/i.js"), "x").unwrap();
+    let checked = wf
+        .repo_hygiene_run(
+            json!({"project_id": "proj", "trigger": "project-added", "repo_path": repo_s, "wait": true}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(checked["outcome"], "needs-you", "{checked}");
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
@@ -378,6 +390,13 @@ fn every_emitted_event_appends_to_a_real_store() {
             "{} leaks a local path: {raw}",
             e.event_type
         );
+        for name in ["CANARY_HYG_7Q", "canary_dir_7Q"] {
+            assert!(
+                !raw.contains(name),
+                "{} leaks a file name: {raw}",
+                e.event_type
+            );
+        }
         if let Some(s) = e.payload.get("status") {
             assert!(
                 s.as_str().is_some_and(|s| !s.is_empty() && s.len() <= 64),
@@ -483,6 +502,17 @@ fn every_emitted_event_appends_to_a_real_store() {
                 && o["recommended"].is_boolean()
         );
     }
+    let r = first("REPO.HYGIENE.RECORDED");
+    assert!(r["projectId"].is_string() && r["workflowId"].is_string());
+    assert_eq!(
+        (
+            r["secret"].as_u64(),
+            r["generated"].as_u64(),
+            r["local"].as_u64(),
+            r["trackedSecret"].as_u64()
+        ),
+        (Some(1), Some(1), Some(0), Some(0))
+    );
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
 
@@ -507,6 +537,7 @@ fn every_emitted_event_appends_to_a_real_store() {
                     "LAWH.",
                     "SCHEDULE.OCCURRENCE",
                     "SCHEDULE.DEFINITION",
+                    "REPO.",
                 ]
                 .iter()
                 .any(|p| ty.starts_with(p))

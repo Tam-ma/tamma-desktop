@@ -61,7 +61,7 @@ import {
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
-import { applyBatch, initialDaemonState, type DaemonState, type Effect } from "./reducer";
+import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
 
@@ -351,7 +351,20 @@ export class DaemonStore {
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
       if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
+      if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
     }
+  }
+
+  /** Runs the repository check (`project-opened` is skipped after a recent run). */
+  async checkRepository(projectId: string, trigger: "project-opened" | "chat-request"): Promise<void> {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project?.registered || project.scratch) return;
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_run", project_id: projectId, trigger })));
+  }
+
+  /** Loads the latest repository check for a project. */
+  async loadRepoHygiene(projectId: string): Promise<void> {
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_status", project_id: projectId })));
   }
 
   /** Hydrates non-secret peer message text and replies omitted from metadata-only DCB events. */

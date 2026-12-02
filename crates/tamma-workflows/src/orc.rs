@@ -966,11 +966,18 @@ impl Workflows {
         } else {
             json!({})
         };
+        // A local-only workflow (the repository check) always runs on this computer: it is
+        // never rewritten into a Tamma AI playbook.
+        let local_only = args["definition_id"]
+            .as_str()
+            .and_then(crate::engine::definition)
+            .is_some_and(|d| d.local_only());
         let playbook = if cloud_enabled && *name == "workflow.start" {
             args.as_object_mut().and_then(|o| o.remove("playbook"))
         } else {
             None
         };
+        let cloud_enabled = cloud_enabled && !local_only;
         let result = match *name {
             "workflow.list" => self.workflow_list(args),
             "workflow.status" => self.workflow_status(args),

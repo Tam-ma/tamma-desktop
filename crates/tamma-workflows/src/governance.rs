@@ -526,6 +526,14 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 "Create, pause, resume or run a schedule now.",
             ),
             d(
+                "platform-task:repo.hygiene.check",
+                "platform-automation",
+                "read-only",
+                true,
+                10,
+                "Check a repository for files that should not be in git (names only).",
+            ),
+            d(
                 "platform-task:workflow.control",
                 "platform-automation",
                 "mutating",

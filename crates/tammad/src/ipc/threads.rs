@@ -108,6 +108,8 @@ pub(crate) async fn dispatch(
     let changes_projects = matches!(method, "project.add" | "project.remove");
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
+    let is_add = method == "project.add";
+    let principal_for_check = principal.clone();
     let raw = raw.unwrap_or(Value::Null);
     match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
         Ok(r) => {
@@ -115,6 +117,24 @@ pub(crate) async fn dispatch(
                 if let Some(host) = &state.saqr {
                     host.settings_changed.notify_one();
                 }
+            }
+            // A new project gets a repository check (`project-added`), in the background.
+            if let (Ok(added), true, Some(wf)) = (&r, is_add, state.workflows.clone()) {
+                let start = serde_json::json!({
+                    "project_id": added["project_id"],
+                    "repo_path": added["path"],
+                    "trigger": "project-added",
+                    "source": "workflow",
+                });
+                let principal = principal_for_check;
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = wf.repo_hygiene_run(start, &principal) {
+                        tracing::warn!(
+                            code = e.stable_code().unwrap_or("internal"),
+                            "repository check did not start"
+                        );
+                    }
+                });
             }
             // A project added or removed: bind or unbind its GitHub repository for updates.
             if r.is_ok() && changes_projects {

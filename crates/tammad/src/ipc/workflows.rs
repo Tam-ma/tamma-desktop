@@ -18,6 +18,7 @@
 //! | `governance.tutorial.status` / `tutorial.levels` / `tutorial.complete` | The automation tutorial: nothing runs by itself until it is finished |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
+//! | `repo.hygiene.status` / `run` | The `repo-hygiene` check (local only; enums and counts) |
 
 use std::sync::Arc;
 
@@ -37,6 +38,7 @@ pub(crate) const PREFIXES: &[&str] = &[
     "governance.",
     "task.",
     "schedule.",
+    "repo.hygiene.",
 ];
 
 pub(crate) fn handles(method: &str) -> bool {
@@ -96,6 +98,8 @@ pub(super) fn call(
         "schedule.run_now" => wf.schedule_run_now(raw, principal),
         "schedule.history" => wf.schedule_history(raw),
         "schedule.trigger" => wf.schedule_trigger(raw),
+        "repo.hygiene.status" => wf.repo_hygiene_status(raw),
+        "repo.hygiene.run" => wf.repo_hygiene_run(raw, principal),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -242,7 +246,9 @@ pub(crate) async fn dispatch(
                 return wf
                     .orc_project_chat_from(raw, &principal, root, desktop)
                     .map_err(rpc_error);
-            } else if method == "workflow.start" && raw["repo_path"].is_null() {
+            } else if matches!(method.as_str(), "workflow.start" | "repo.hygiene.run")
+                && raw["repo_path"].is_null()
+            {
                 if let Some(path) = threads
                     .project_path(project)
                     .map_err(|e| RpcError::new(e.code, e.message))?

@@ -1323,6 +1323,16 @@ export const en = {
   "accountEnv.newValue": "New value for {name}",
   "accountEnv.other": "Other variables",
   "accountEnv.badName": "Use letters, digits and underscores for the name, starting with a letter or underscore.",
+  "hygiene.title": "Repository check",
+  "hygiene.clean": "All clear",
+  "hygiene.fixed": "Fixed",
+  "hygiene.needsYou": "Needs you",
+  "hygiene.failed": "Couldn't check",
+  "hygiene.running": "Checking…",
+  "hygiene.secretTracked": "A secret file is in git",
+  "hygiene.secretTrackedWarning": "This file was committed before. Removing it from git keeps it out of new commits, but older commits still contain it. Replace that secret where it was issued. Tamma never rewrites history.",
+  "hygiene.gaps": "Not ignored by git: {secret} secret, {generated} generated, {local} local",
+  "hygiene.run": "Check now",
 } as const;
 
 export type MessageKey = keyof typeof en;
