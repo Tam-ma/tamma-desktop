@@ -77,6 +77,17 @@ struct GitConfigRemotes {
     instead_of: Vec<(String, String)>,
     /// `(prefix_to_replace, replacement_base)` from `[url "<base>"] pushInsteadOf = <prefix>`.
     push_instead_of: Vec<(String, String)>,
+    /// L3/L4: Set when a config file could not be read/parsed cleanly, contained `[include]`/
+    /// `[includeIf]`, exceeded `MAX_GIT_CONFIG_BYTES` (1 MiB) or `MAX_GIT_CONFIG_ENTRIES` (10k),
+    /// or hit the 150ms walk deadline -> fail closed to 85.
+    failed_closed: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+struct GitGlobalUrlRules {
+    instead_of: Vec<(String, String)>,
+    push_instead_of: Vec<(String, String)>,
+    failed_closed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +108,8 @@ struct PathEvalState {
     tree_walk_cache: HashMap<(PathBuf, bool), TreeWalkOutcome>,
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
+    git_global_url_rules_cache: Option<GitGlobalUrlRules>,
+    git_packed_refs_cache: HashMap<PathBuf, Option<BTreeSet<String>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     total_tree_walk_entries: usize,
     walk_started: Option<std::time::Instant>,
@@ -108,6 +121,10 @@ const MAX_SYMLINK_WALK_ENTRIES: usize = 512;
 // M5: High entry cap so the 150ms time cap is what binds on real `node_modules` trees.
 const MAX_TREE_WALK_ENTRIES: usize = 500_000;
 const MAX_WALK_DURATION_MS: u128 = 150;
+// L4: Hard caps on git config parsing (per file / total remotes + url rules) and packed-refs.
+const MAX_GIT_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_GIT_CONFIG_ENTRIES: usize = 10_000;
+const MAX_PACKED_REFS_BYTES: u64 = 4 * 1024 * 1024;
 
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
@@ -9088,9 +9105,10 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
             .with_double_dash_paths(),
             false,
         ),
-        "log" | "show" | "shortlog" | "blame" | "rev-parse" | "describe" | "rev-list"
-        | "ls-files" | "ls-tree" | "merge-base" | "cat-file" | "range-diff" | "diff-tree"
-        | "diff-files" | "diff-index" | "whatchanged" | "grep" => check_options_against_spec(
+        "blame" => git_blame_options_allowlisted(args),
+        "log" | "show" | "shortlog" | "rev-parse" | "describe" | "rev-list" | "ls-files"
+        | "ls-tree" | "merge-base" | "cat-file" | "range-diff" | "diff-tree" | "diff-files"
+        | "diff-index" | "whatchanged" | "grep" => check_options_against_spec(
             args,
             &OptionSpec::new(
                 "psqwWbBztlrivcEFPHhInq",
@@ -9166,11 +9184,11 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                     "--word-regexp",
                     "--invert-match",
                     "--help",
+                    "--pretty",
+                    "--no-notes",
                 ],
                 &[
                     "--max-count",
-                    "--format",
-                    "--pretty",
                     "--since",
                     "--after",
                     "--until",
@@ -9185,7 +9203,6 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                     "--output",
                     "--diff-filter",
                     "--unified",
-                    "--abbrev",
                     "--decorate",
                 ],
                 &[
@@ -9492,14 +9509,15 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                         "",
                         &[
                             "--oneline",
+                            "--pretty",
                             "--stat",
                             "--name-only",
                             "--color",
                             "--no-color",
                             "--help",
                         ],
-                        &["--format", "--pretty", "--color"],
-                        &["--format", "--pretty", "--color"],
+                        &[],
+                        &["--format", "--pretty", "--color", "--stat"],
                         false,
                     ),
                     false,
@@ -13954,9 +13972,220 @@ fn parse_git_config_value(raw: &str) -> String {
     out.trim().to_owned()
 }
 
+/// H25: Loads and caches `<common_dir>/packed-refs` once per classification (capped at 4 MiB).
+/// Returns `Some(ref_names)` (including both full `refs/...` and short `heads`/`tags`/`remotes`
+/// names) or `None` on I/O error / size overflow so callers fail closed.
+fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<BTreeSet<String>> {
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.git_packed_refs_cache.get(&repo.common_dir).cloned())
+    {
+        return hit;
+    }
+
+    let packed_path = repo.common_dir.join("packed-refs");
+    let parsed: Option<BTreeSet<String>> = match std::fs::metadata(&packed_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
+        Err(_) => None,
+        Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
+        Ok(_) => std::fs::read_to_string(&packed_path).ok().map(|content| {
+            let mut refs = BTreeSet::new();
+            for line in content.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with('^') {
+                    continue;
+                }
+                if let Some((_, refname)) = t.split_once(char::is_whitespace) {
+                    let r = refname.trim();
+                    if !r.is_empty() {
+                        refs.insert(r.to_owned());
+                        for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+                            if let Some(short) = r.strip_prefix(prefix) {
+                                refs.insert(short.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            refs
+        }),
+    };
+
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.git_packed_refs_cache
+            .insert(repo.common_dir.clone(), parsed.clone());
+    }
+    parsed
+}
+
+/// Shared bounded git-config parser for both repo `.git/config` / `config.worktree` and global
+/// `~/.gitconfig` / XDG `git/config`. Fails closed (`failed_closed = true`) on non-`NotFound`
+/// I/O errors, size > `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES`
+/// (10k), `[include]`/`[includeIf]` sections, or exceeding the 150ms walk deadline.
+fn parse_git_config_into(
+    path: &Path,
+    collect_remotes: bool,
+    remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
+    instead_of: &mut Vec<(String, String)>,
+    push_instead_of: &mut Vec<(String, String)>,
+    walk_started: std::time::Instant,
+) -> bool {
+    enum Section {
+        None,
+        Remote(String),
+        Url(String),
+    }
+
+    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        return true;
+    }
+    let meta = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+        Ok(m) => m,
+    };
+    if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
+        return true;
+    }
+    let Ok(content) = std::fs::read_to_string(path) else {
+        return true;
+    };
+
+    let mut section = Section::None;
+    for (line_idx, line) in content.lines().enumerate() {
+        if (line_idx & 1023) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+            return true;
+        }
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
+            continue;
+        }
+        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let inner = inner.trim();
+            section = Section::None;
+            let sec_head = inner
+                .split_once(char::is_whitespace)
+                .map_or(inner, |(s, _)| s);
+            if sec_head.eq_ignore_ascii_case("include")
+                || sec_head.eq_ignore_ascii_case("includeif")
+            {
+                return true;
+            }
+            if let Some((sec, rest)) = inner.split_once(char::is_whitespace) {
+                let rest = rest.trim();
+                if let Some(sub) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    if collect_remotes && sec.eq_ignore_ascii_case("remote") {
+                        remotes.entry(sub.to_owned()).or_default();
+                        section = Section::Remote(sub.to_owned());
+                    } else if sec.eq_ignore_ascii_case("url") {
+                        section = Section::Url(sub.to_owned());
+                    }
+                }
+            }
+            if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES {
+                return true;
+            }
+            continue;
+        }
+        let Some((key, val_raw)) = t.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let val = parse_git_config_value(val_raw);
+        if val.is_empty() {
+            continue;
+        }
+        match &section {
+            Section::Remote(name) => {
+                let entry = remotes.entry(name.clone()).or_default();
+                if key.eq_ignore_ascii_case("url") {
+                    entry.0.push(val);
+                } else if key.eq_ignore_ascii_case("pushurl") {
+                    entry.1.push(val);
+                }
+            }
+            Section::Url(base) => {
+                if key.eq_ignore_ascii_case("insteadof") {
+                    instead_of.push((val, base.clone()));
+                } else if key.eq_ignore_ascii_case("pushinsteadof") {
+                    push_instead_of.push((val, base.clone()));
+                }
+            }
+            Section::None => {}
+        }
+        if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES {
+            return true;
+        }
+    }
+    false
+}
+
+/// L3 + L4: Loads global `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config` (or
+/// `~/.config/git/config`) for `insteadOf`/`pushInsteadOf` rules, cached once per classification.
+fn load_global_git_url_rules(ctx: &MatchContext) -> GitGlobalUrlRules {
+    if let Some(hit) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .and_then(|s| s.git_global_url_rules_cache.clone())
+    {
+        return hit;
+    }
+
+    let walk_started = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
+        .unwrap_or_else(std::time::Instant::now);
+
+    let mut rules = GitGlobalUrlRules::default();
+    let mut dummy_remotes = BTreeMap::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Some(ref home) = ctx.home_dir {
+        paths.push(home.join(".gitconfig"));
+        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the process's real home (so tests
+        // with an isolated fake `home_dir` read `<fake_home>/.config/git/config` instead of the
+        // developer's ambient XDG config).
+        let using_real_home = default_home_dir()
+            .map(canonicalize_if_exists)
+            .is_some_and(|dh| &dh == home);
+        let xdg_path = if using_real_home {
+            std::env::var_os("XDG_CONFIG_HOME")
+                .filter(|v| !v.is_empty())
+                .map(|v| PathBuf::from(v).join("git/config"))
+                .unwrap_or_else(|| home.join(".config/git/config"))
+        } else {
+            home.join(".config/git/config")
+        };
+        paths.push(xdg_path);
+    }
+
+    for path in paths {
+        if parse_git_config_into(
+            &path,
+            false,
+            &mut dummy_remotes,
+            &mut rules.instead_of,
+            &mut rules.push_instead_of,
+            walk_started,
+        ) {
+            rules.failed_closed = true;
+            break;
+        }
+    }
+
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.git_global_url_rules_cache = Some(rules.clone());
+    }
+    rules
+}
+
 /// Parses `[remote "<name>"]` (`url`, `pushurl`) and `[url "<base>"]` (`insteadOf`,
-/// `pushInsteadOf`) from `<common_dir>/config` (and `<git_dir>/config.worktree`), memoized per
-/// `common_dir` in `PathEvalState`.
+/// `pushInsteadOf`) from `<common_dir>/config` (and `<git_dir>/config.worktree`), memoized once
+/// per `common_dir` in `PathEvalState` and bounded by L4 caps (1 MiB / 10k entries / 150ms).
 fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitConfigRemotes {
     if let Some(hit) = ctx
         .eval_state
@@ -13967,71 +14196,36 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         return hit;
     }
 
-    enum Section {
-        None,
-        Remote(String),
-        Url(String),
-    }
+    let walk_started = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
+        .unwrap_or_else(std::time::Instant::now);
 
     let mut cfg = GitConfigRemotes::default();
-    let mut parse_config = |path: PathBuf| {
-        let Ok(content) = std::fs::read_to_string(path) else {
-            return;
-        };
-        let mut section = Section::None;
-        for line in content.lines() {
-            let t = line.trim();
-            if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
-                continue;
-            }
-            if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                let inner = inner.trim();
-                section = Section::None;
-                if let Some((sec, rest)) = inner.split_once(char::is_whitespace) {
-                    let rest = rest.trim();
-                    if let Some(sub) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                        if sec.eq_ignore_ascii_case("remote") {
-                            cfg.remotes.entry(sub.to_owned()).or_default();
-                            section = Section::Remote(sub.to_owned());
-                        } else if sec.eq_ignore_ascii_case("url") {
-                            section = Section::Url(sub.to_owned());
-                        }
-                    }
-                }
-                continue;
-            }
-            let Some((key, val_raw)) = t.split_once('=') else {
-                continue;
-            };
-            let key = key.trim();
-            let val = parse_git_config_value(val_raw);
-            if val.is_empty() {
-                continue;
-            }
-            match &section {
-                Section::Remote(name) => {
-                    let entry = cfg.remotes.entry(name.clone()).or_default();
-                    if key.eq_ignore_ascii_case("url") {
-                        entry.0.push(val);
-                    } else if key.eq_ignore_ascii_case("pushurl") {
-                        entry.1.push(val);
-                    }
-                }
-                Section::Url(base) => {
-                    if key.eq_ignore_ascii_case("insteadof") {
-                        cfg.instead_of.push((val, base.clone()));
-                    } else if key.eq_ignore_ascii_case("pushinsteadof") {
-                        cfg.push_instead_of.push((val, base.clone()));
-                    }
-                }
-                Section::None => {}
-            }
-        }
-    };
-
-    parse_config(repo.common_dir.join("config"));
-    if repo.git_dir != repo.common_dir {
-        parse_config(repo.git_dir.join("config.worktree"));
+    if parse_git_config_into(
+        &repo.common_dir.join("config"),
+        true,
+        &mut cfg.remotes,
+        &mut cfg.instead_of,
+        &mut cfg.push_instead_of,
+        walk_started,
+    ) {
+        cfg.failed_closed = true;
+    }
+    if !cfg.failed_closed
+        && repo.git_dir != repo.common_dir
+        && parse_git_config_into(
+            &repo.git_dir.join("config.worktree"),
+            true,
+            &mut cfg.remotes,
+            &mut cfg.instead_of,
+            &mut cfg.push_instead_of,
+            walk_started,
+        )
+    {
+        cfg.failed_closed = true;
     }
 
     if let Ok(mut s) = ctx.eval_state.lock() {
@@ -14041,11 +14235,18 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
     cfg
 }
 
-/// Applies longest-prefix `url.<base>.insteadOf` (and `pushInsteadOf` when `is_push`) rewrites.
-fn rewrite_git_remote_url(raw_url: &str, cfg: &GitConfigRemotes, is_push: bool) -> String {
-    let apply_table = |u: &str, rules: &[(String, String)]| -> String {
-        let best = rules
+/// Applies longest-prefix `url.<base>.insteadOf` (and `pushInsteadOf` when `is_push`) rewrites
+/// across both repo config and global/XDG gitconfig rules (L3).
+fn rewrite_git_remote_url(
+    raw_url: &str,
+    repo_cfg: &GitConfigRemotes,
+    global_rules: &GitGlobalUrlRules,
+    is_push: bool,
+) -> String {
+    let apply_tables = |u: &str, a: &[(String, String)], b: &[(String, String)]| -> String {
+        let best = a
             .iter()
+            .chain(b.iter())
             .filter(|(prefix, _)| !prefix.is_empty() && u.starts_with(prefix.as_str()))
             .max_by_key(|(prefix, _)| prefix.len());
         if let Some((prefix, base)) = best {
@@ -14054,18 +14255,23 @@ fn rewrite_git_remote_url(raw_url: &str, cfg: &GitConfigRemotes, is_push: bool) 
             u.to_owned()
         }
     };
-    let rewritten = apply_table(raw_url, &cfg.instead_of);
+    let rewritten = apply_tables(raw_url, &repo_cfg.instead_of, &global_rules.instead_of);
     if is_push {
-        apply_table(&rewritten, &cfg.push_instead_of)
+        apply_tables(
+            &rewritten,
+            &repo_cfg.push_instead_of,
+            &global_rules.push_instead_of,
+        )
     } else {
         rewritten
     }
 }
 
-/// L1: Evaluates the resolved `url` (and `pushurl` when `is_push`) of one configured remote
-/// (`Some(name)`) or all configured remotes (`None`, e.g. `git fetch --all` or bare `git fetch`).
+/// L1 + L3 + L4: Evaluates the resolved `url` (and `pushurl` when `is_push`) of one configured
+/// remote (`Some(name)`) or all configured remotes (`None`, e.g. `git fetch --all` or bare
+/// `git fetch`), applying both repo and global/XDG `insteadOf`/`pushInsteadOf` rules:
 /// - Local path or `file://` URL outside the project -> `RemoteUrlRisk::OutsideProject` (101)
-/// - Local path or `file://` URL inside the project, or `ext::...` -> `InsideProjectOrLocal` (85)
+/// - Local path or `file://` URL inside the project, `ext::...`, or failed-closed config -> `InsideProjectOrLocal` (85)
 /// - Network URL -> `SafeNetwork`
 fn evaluate_configured_remote_url_risk(
     repo: &GitRepoInfo,
@@ -14074,15 +14280,26 @@ fn evaluate_configured_remote_url_risk(
     ctx: &MatchContext,
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
-    let mut worst = RemoteUrlRisk::SafeNetwork;
+    let global_rules = load_global_git_url_rules(ctx);
+    let walk_started = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
+        .unwrap_or_else(std::time::Instant::now);
+
+    let mut worst = if cfg.failed_closed || global_rules.failed_closed {
+        RemoteUrlRisk::InsideProjectOrLocal
+    } else {
+        RemoteUrlRisk::SafeNetwork
+    };
     // Relative remote URLs in `.git/config` resolve relative to the repo root (`run_root`).
     let base_dir = ctx.run_root.as_deref().or(ctx.cwd.as_deref());
 
-    let mut check_url = |raw_url: &str| {
-        let resolved_url = rewrite_git_remote_url(raw_url, &cfg, is_push);
+    let check_url = |raw_url: &str| -> RemoteUrlRisk {
+        let resolved_url = rewrite_git_remote_url(raw_url, &cfg, &global_rules, is_push);
         if resolved_url.starts_with("ext::") {
-            worst = worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
-            return;
+            return RemoteUrlRisk::InsideProjectOrLocal;
         }
         let local_path = git_remote_as_local_path(&resolved_url).or_else(|| {
             if !resolved_url.contains("://") && !resolved_url.contains(':') {
@@ -14094,36 +14311,40 @@ fn evaluate_configured_remote_url_risk(
         if let Some(lp) = local_path {
             let rp = resolve_logical_path_for_ctx(lp, base_dir, ctx);
             match infer_path_scope(&rp, ctx) {
-                Some("run" | "project") => {
-                    worst = worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
-                }
-                _ => {
-                    worst = worse_remote_url_risk(worst, RemoteUrlRisk::OutsideProject);
-                }
+                Some("run" | "project") => RemoteUrlRisk::InsideProjectOrLocal,
+                _ => RemoteUrlRisk::OutsideProject,
             }
+        } else {
+            RemoteUrlRisk::SafeNetwork
         }
     };
 
     if let Some(name) = remote_opt {
         if let Some((urls, pushurls)) = cfg.remotes.get(name) {
             for u in urls {
-                check_url(u);
+                worst = worse_remote_url_risk(worst, check_url(u));
             }
             if is_push {
                 for u in pushurls {
-                    check_url(u);
+                    worst = worse_remote_url_risk(worst, check_url(u));
                 }
             }
         }
     } else {
-        for (urls, pushurls) in cfg.remotes.values() {
+        for (idx, (urls, pushurls)) in cfg.remotes.values().enumerate() {
+            if (idx & 255) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+                return worse_remote_url_risk(worst, RemoteUrlRisk::InsideProjectOrLocal);
+            }
             for u in urls {
-                check_url(u);
+                worst = worse_remote_url_risk(worst, check_url(u));
             }
             if is_push {
                 for u in pushurls {
-                    check_url(u);
+                    worst = worse_remote_url_risk(worst, check_url(u));
                 }
+            }
+            if worst == RemoteUrlRisk::OutsideProject {
+                return worst;
             }
         }
     }
@@ -14433,32 +14654,61 @@ fn is_head_relative_rev(rev: &str) -> bool {
     true
 }
 
-/// Returns true iff `rev` is a single `HEAD`-relative revision or a `..`/`...` range whose
-/// non-empty endpoints are all `HEAD`-relative (e.g. `HEAD~2..HEAD`, `HEAD~1...HEAD`, `HEAD~1..`).
-fn is_head_relative_rev_or_range(rev: &str) -> bool {
-    if is_head_relative_rev(rev) {
+/// Explicit option arity matching git's own argument parser (`revision.c`, `diff.c`,
+/// `builtin/blame.c`, `builtin/stash.c`) so an option never swallows a following flag or revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitOptArity {
+    /// Complete flag with no argument (e.g. `--oneline`, `--pretty`, `--stat`, `-s`, `--follow`).
+    Flag,
+    /// Value MUST be attached in the same token — never consumes the next argv element
+    /// (e.g. `--pretty=<fmt>`, `--format=<fmt>`, `--abbrev=<n>`, `-C[<n>]`, `-M[<n>]`).
+    AttachedOnly,
+    /// Value may be attached (`--author=x`, `-n5`, `-L1,5`) or the next separate argv element
+    /// (`--author x`, `-n 5`, `-L 1,5`, `--date short`).
+    SeparateOrAttached,
+}
+
+/// Returns true iff `arg` looks like a git revision (4-40 hex SHA, `HEAD`-like, range/object spec,
+/// or a loose or packed ref in the repo).
+fn is_revision_like_or_ref(arg: &str, repo: Option<&GitRepoInfo>, ctx: &MatchContext) -> bool {
+    if arg.is_empty()
+        || arg.contains("..")
+        || arg.contains(':')
+        || arg.contains("@{")
+        || is_head_relative_rev(arg)
+        || matches!(
+            arg,
+            "FETCH_HEAD" | "ORIG_HEAD" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REVERT_HEAD"
+        )
+    {
         return true;
     }
-    if let Some((a, b)) = rev.split_once("...") {
-        return (!a.is_empty() || !b.is_empty())
-            && (a.is_empty() || is_head_relative_rev(a))
-            && (b.is_empty() || is_head_relative_rev(b));
+    if (4..=40).contains(&arg.len()) && arg.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return true;
     }
-    if let Some((a, b)) = rev.split_once("..") {
-        return (!a.is_empty() || !b.is_empty())
-            && (a.is_empty() || is_head_relative_rev(a))
-            && (b.is_empty() || is_head_relative_rev(b));
+    if let Some(r) = repo {
+        for ns in ["heads", "tags", "remotes"] {
+            if r.common_dir.join("refs").join(ns).join(arg).exists() {
+                return true;
+            }
+        }
+        match load_repo_packed_refs(r, ctx) {
+            Some(refs) => {
+                if refs.contains(arg) {
+                    return true;
+                }
+            }
+            // Fail closed if `packed-refs` could not be read or exceeded the size cap.
+            None => return true,
+        }
     }
     false
 }
 
-/// Returns true iff `arg` names an existing file or directory in the work tree and is not a
-/// `HEAD`-relative revision or a local git ref (matching git's own pathspec disambiguation for
-/// `git diff src/main.rs` and `git blame src/main.rs`).
-fn is_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool {
-    if arg.is_empty() || arg.contains("..") || is_head_relative_rev(arg) {
-        return false;
-    }
+/// H25: Returns true iff `arg` names an existing file or directory in the work tree AND is NOT
+/// a valid-looking revision (4-40 hex SHA, `HEAD`-like, or loose/packed ref). Only called when
+/// `--` is NOT present (when `--` is present, git treats every pre-`--` positional as a revision).
+fn is_unambiguous_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool {
     let Some(run_root) = ctx.run_root.as_deref() else {
         return false;
     };
@@ -14466,28 +14716,323 @@ fn is_existing_worktree_path(arg: &str, ctx: &MatchContext) -> bool {
         return false;
     }
     let base = ctx.cwd.as_deref().unwrap_or(run_root);
+    let repo = resolve_git_repo_for_dir(base, ctx);
+    if is_revision_like_or_ref(arg, repo.as_ref(), ctx) {
+        return false;
+    }
     let candidate = if Path::new(arg).is_absolute() {
         PathBuf::from(arg)
     } else {
         base.join(arg)
     };
-    if std::fs::symlink_metadata(&candidate).is_err() {
-        return false;
+    std::fs::symlink_metadata(&candidate).is_ok()
+}
+
+/// Explicit option arity table for `git log` (H22 + `--follow`).
+fn classify_git_log_option(a: &str) -> Option<(GitOptArity, bool)> {
+    // Returns `(arity, takes_next_arg)` where `takes_next_arg` is true iff a separate next token
+    // must be consumed.
+    if a == "-n"
+        || matches!(
+            a,
+            "--max-count" | "--author" | "--since" | "--until" | "--after" | "--before" | "--date"
+        )
+    {
+        return Some((GitOptArity::SeparateOrAttached, true));
     }
-    // If `arg` also matches a local ref in `.git/refs/{heads,tags,remotes}/<arg>`, treat it
-    // conservatively as a revision rather than a pathspec.
-    if let Some(repo) = resolve_git_repo_for_dir(base, ctx) {
-        for ns in ["heads", "tags", "remotes"] {
-            if repo.common_dir.join("refs").join(ns).join(arg).exists() {
+    if let Some(rest) = a.strip_prefix("-n") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((GitOptArity::SeparateOrAttached, false));
+        }
+        return None;
+    }
+    if a.starts_with("--max-count=")
+        || a.starts_with("--author=")
+        || a.starts_with("--since=")
+        || a.starts_with("--until=")
+        || a.starts_with("--after=")
+        || a.starts_with("--before=")
+        || a.starts_with("--date=")
+    {
+        return Some((GitOptArity::SeparateOrAttached, false));
+    }
+    if a.starts_with("--pretty=")
+        || a.starts_with("--format=")
+        || a.starts_with("--decorate=")
+        || a.starts_with("--branches=")
+        || a.starts_with("--stat=")
+        || a.starts_with("--color=")
+    {
+        return Some((GitOptArity::AttachedOnly, false));
+    }
+    if (a.len() >= 2 && a.starts_with('-') && a[1..].bytes().all(|b| b.is_ascii_digit()))
+        || matches!(
+            a,
+            "-s" | "--no-patch"
+                | "--oneline"
+                | "--pretty"
+                | "--graph"
+                | "--decorate"
+                | "--no-decorate"
+                | "--all"
+                | "--branches"
+                | "--stat"
+                | "--name-only"
+                | "--name-status"
+                | "--shortstat"
+                | "--numstat"
+                | "--no-merges"
+                | "--first-parent"
+                | "--reverse"
+                | "--follow"
+                | "--color"
+                | "--no-color"
+                | "--abbrev-commit"
+                | "--no-abbrev-commit"
+                | "--help"
+        )
+    {
+        return Some((GitOptArity::Flag, false));
+    }
+    None
+}
+
+/// Explicit option arity table for `git show` (H22). Returns `(arity, is_summary_flag)`.
+fn classify_git_show_option(a: &str) -> Option<(GitOptArity, bool)> {
+    if matches!(
+        a,
+        "--stat"
+            | "--name-only"
+            | "--name-status"
+            | "--shortstat"
+            | "--numstat"
+            | "-s"
+            | "--no-patch"
+    ) {
+        return Some((GitOptArity::Flag, true));
+    }
+    if a.starts_with("--stat=") {
+        return Some((GitOptArity::AttachedOnly, true));
+    }
+    if a.starts_with("--pretty=") || a.starts_with("--format=") || a.starts_with("--color=") {
+        return Some((GitOptArity::AttachedOnly, false));
+    }
+    if matches!(
+        a,
+        "--oneline"
+            | "--pretty"
+            | "--color"
+            | "--no-color"
+            | "--abbrev-commit"
+            | "--no-abbrev-commit"
+            | "--no-notes"
+            | "--help"
+    ) {
+        return Some((GitOptArity::Flag, false));
+    }
+    None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GitDiffOptKind {
+    Summary,
+    Shared,
+    ContentDisplay,
+}
+
+/// Explicit option arity table for `git diff` (H24: `--check` is ContentDisplay, never Summary).
+fn classify_git_diff_option(a: &str) -> Option<(GitOptArity, bool, GitDiffOptKind)> {
+    if matches!(
+        a,
+        "--stat" | "--name-only" | "--name-status" | "--shortstat" | "--numstat"
+    ) {
+        return Some((GitOptArity::Flag, false, GitDiffOptKind::Summary));
+    }
+    if a.starts_with("--stat=") {
+        return Some((GitOptArity::AttachedOnly, false, GitDiffOptKind::Summary));
+    }
+    if matches!(
+        a,
+        "--cached"
+            | "--staged"
+            | "--color"
+            | "--no-color"
+            | "--quiet"
+            | "-q"
+            | "--exit-code"
+            | "--no-ext-diff"
+            | "--no-textconv"
+            | "--no-renames"
+            | "--ignore-space-change"
+            | "--ignore-all-space"
+            | "--ignore-blank-lines"
+            | "-w"
+            | "-b"
+            | "-B"
+            | "--relative"
+            | "--no-prefix"
+            | "--merge-base"
+            | "--no-patch"
+            | "-s"
+            | "--help"
+    ) {
+        return Some((GitOptArity::Flag, false, GitDiffOptKind::Shared));
+    }
+    if a.starts_with("--color=") || a.starts_with("--relative=") {
+        return Some((GitOptArity::AttachedOnly, false, GitDiffOptKind::Shared));
+    }
+    if matches!(
+        a,
+        "--check" | "--color-words" | "--word-diff" | "--minimal" | "--patience" | "--histogram"
+    ) {
+        return Some((GitOptArity::Flag, false, GitDiffOptKind::ContentDisplay));
+    }
+    if a.starts_with("--color-words=") || a.starts_with("--word-diff=") {
+        return Some((
+            GitOptArity::AttachedOnly,
+            false,
+            GitDiffOptKind::ContentDisplay,
+        ));
+    }
+    if a == "--output" {
+        return Some((
+            GitOptArity::SeparateOrAttached,
+            true,
+            GitDiffOptKind::ContentDisplay,
+        ));
+    }
+    if a.starts_with("--output=") {
+        return Some((
+            GitOptArity::SeparateOrAttached,
+            false,
+            GitDiffOptKind::ContentDisplay,
+        ));
+    }
+    None
+}
+
+/// Explicit option arity table for `git blame` (H23).
+/// - Flag: `-l`, `-t`, `-s`, `-e`, `-w`, `-f`, `-n`, `-p`, `--porcelain`, `--line-porcelain`,
+///   `-c`, `--root`, `--show-stats`, `--show-email`, `--show-name`, `--show-number`, `--help`
+/// - AttachedOnly: `-C[<n>]`, `-M[<n>]`, `--abbrev=<n>` (NEVER consumes next token!)
+/// - SeparateOrAttached: `-L <range>` / `-L<range>`, `--date <fmt>` / `--date=<fmt>`
+fn classify_git_blame_option(a: &str) -> Option<(GitOptArity, bool)> {
+    if matches!(a, "-L" | "--date") {
+        return Some((GitOptArity::SeparateOrAttached, true));
+    }
+    if (a.starts_with("-L") && a.len() > 2) || a.starts_with("--date=") {
+        return Some((GitOptArity::SeparateOrAttached, false));
+    }
+    if let Some(rest) = a.strip_prefix("-C").or_else(|| a.strip_prefix("-M")) {
+        if rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((GitOptArity::AttachedOnly, false));
+        }
+        return None;
+    }
+    if let Some(rest) = a.strip_prefix("--abbrev=") {
+        if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+            return Some((GitOptArity::AttachedOnly, false));
+        }
+        return None;
+    }
+    if matches!(
+        a,
+        "-l" | "-t"
+            | "-s"
+            | "-e"
+            | "-w"
+            | "-f"
+            | "-n"
+            | "-p"
+            | "-c"
+            | "--porcelain"
+            | "--line-porcelain"
+            | "--root"
+            | "--show-stats"
+            | "--show-email"
+            | "--show-name"
+            | "--show-number"
+            | "--help"
+    ) {
+        return Some((GitOptArity::Flag, false));
+    }
+    // Single-token clusters of allowed boolean short flags (e.g. `-wn`, `-se`).
+    if a.starts_with('-')
+        && !a.starts_with("--")
+        && a.len() > 2
+        && a[1..].bytes().all(|b| {
+            matches!(
+                b,
+                b'l' | b't' | b's' | b'e' | b'w' | b'f' | b'n' | b'p' | b'c'
+            )
+        })
+    {
+        return Some((GitOptArity::Flag, false));
+    }
+    None
+}
+
+/// Used by `git_subcommand_options_allowlisted` for `git blame` so both option checkers share
+/// the exact same H23 arity table.
+fn git_blame_options_allowlisted(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return true;
+        }
+        if !a.starts_with('-') || a == "-" {
+            i += 1;
+            continue;
+        }
+        let Some((_, takes_next)) = classify_git_blame_option(a) else {
+            return false;
+        };
+        if takes_next {
+            if i + 1 >= args.len() {
                 return false;
             }
+            i += 2;
+        } else {
+            i += 1;
         }
     }
     true
 }
 
-/// H20 + H21: Strict per-subcommand allowlist for git commands that can print file content.
-/// Every option or form outside these exact allowlists returns `GitContentPolicy::Floor85`.
+/// Explicit option arity table for `git stash list` (H22).
+fn classify_git_stash_list_option(a: &str) -> Option<GitOptArity> {
+    if matches!(
+        a,
+        "--oneline" | "--pretty" | "--color" | "--no-color" | "--help"
+    ) {
+        return Some(GitOptArity::Flag);
+    }
+    if a.starts_with("--pretty=") || a.starts_with("--format=") || a.starts_with("--color=") {
+        return Some(GitOptArity::AttachedOnly);
+    }
+    None
+}
+
+/// Explicit option arity table for `git stash show`. Returns `(arity, is_summary_flag)`.
+fn classify_git_stash_show_option(a: &str) -> Option<(GitOptArity, bool)> {
+    if matches!(a, "--stat" | "--name-only") {
+        return Some((GitOptArity::Flag, true));
+    }
+    if a.starts_with("--stat=") {
+        return Some((GitOptArity::AttachedOnly, true));
+    }
+    if matches!(a, "--color" | "--no-color" | "--help") {
+        return Some((GitOptArity::Flag, false));
+    }
+    if a.starts_with("--color=") {
+        return Some((GitOptArity::AttachedOnly, false));
+    }
+    None
+}
+
+/// H20 + H21 + H22 + H23 + H24 + H25: Strict per-subcommand explicit-arity allowlist for git
+/// commands that can print file content. Every option or form outside these tables -> `Floor85`.
 fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitContentPolicy {
     match argv.get(1).map(String::as_str) {
         // Commands that can always print file/object/patch content -> always 85.
@@ -14496,8 +15041,8 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
             | "format-patch" | "cat-file" | "archive" | "bundle" | "notes" | "grep",
         ) => GitContentPolicy::Floor85,
 
-        // `git log`: strict option allowlist; no `--raw`, `-U`/`--unified`, `-p`/`--patch`,
-        // `--binary`, `-W`, `-S`, `-G`, `-L`, etc.
+        // `git log`: strict explicit-arity allowlist (H22: bare `--pretty` is Flag, bare `--format` -> 85;
+        // `--follow` allowed; no `--raw`, `-U`/`--unified`, `-p`/`--patch`, `--binary`, `-W`, `-S`, `-G`, `-L`).
         Some("log") => {
             let args: Vec<&str> = argv
                 .iter()
@@ -14513,97 +15058,24 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                     i += 1;
                     continue;
                 }
-                if a == "-n" {
-                    if i + 1 >= args.len() {
-                        return GitContentPolicy::Floor85;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if let Some(rest) = a.strip_prefix("-n") {
-                    if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                        i += 1;
-                        continue;
-                    }
+                let Some((_, takes_next)) = classify_git_log_option(a) else {
                     return GitContentPolicy::Floor85;
-                }
-                if a.len() >= 2 && a[1..].bytes().all(|b| b.is_ascii_digit()) {
-                    // Numeric count shorthand like `-20`, `-1`.
-                    i += 1;
-                    continue;
-                }
-                if matches!(
-                    a,
-                    "-s" | "--no-patch"
-                        | "--oneline"
-                        | "--graph"
-                        | "--decorate"
-                        | "--no-decorate"
-                        | "--all"
-                        | "--branches"
-                        | "--stat"
-                        | "--name-only"
-                        | "--name-status"
-                        | "--shortstat"
-                        | "--numstat"
-                        | "--no-merges"
-                        | "--first-parent"
-                        | "--reverse"
-                        | "--color"
-                        | "--no-color"
-                        | "--abbrev-commit"
-                        | "--no-abbrev-commit"
-                        | "--help"
-                ) {
-                    i += 1;
-                    continue;
-                }
-                if matches!(
-                    a,
-                    "--max-count"
-                        | "--author"
-                        | "--since"
-                        | "--until"
-                        | "--after"
-                        | "--before"
-                        | "--format"
-                        | "--pretty"
-                        | "--date"
-                ) {
+                };
+                if takes_next {
                     if i + 1 >= args.len() {
                         return GitContentPolicy::Floor85;
                     }
                     i += 2;
-                    continue;
-                }
-                if a.starts_with("--decorate=")
-                    || a.starts_with("--branches=")
-                    || a.starts_with("--max-count=")
-                    || a.starts_with("--author=")
-                    || a.starts_with("--since=")
-                    || a.starts_with("--until=")
-                    || a.starts_with("--after=")
-                    || a.starts_with("--before=")
-                    || a.starts_with("--format=")
-                    || a.starts_with("--pretty=")
-                    || a.starts_with("--stat=")
-                    || a.starts_with("--date=")
-                    || a.starts_with("--color=")
-                {
+                } else {
                     i += 1;
-                    continue;
                 }
-                return GitContentPolicy::Floor85;
             }
             GitContentPolicy::AllowLow
         }
 
-        // `git show`: strict allowlist — MUST include an explicit diff-suppressing/summary flag
-        // (`--stat`/`--name-only`/`--name-status`/`--shortstat`/`--numstat`/`-s`/`--no-patch`),
-        // every option must be allowlisted, and every revision positional before `--` MUST be
-        // `HEAD`-relative (`HEAD`, `@`, `HEAD~N`, `HEAD^...`) or omitted. `--oneline` alone or
-        // `--format=` alone still prints patches -> 85; tags/SHAs/branches/rev:path can name
-        // blobs -> 85.
+        // `git show`: strict explicit-arity allowlist — MUST include an explicit diff-suppressing
+        // summary flag, bare `--pretty` is Flag, bare `--format` -> 85, and every revision positional
+        // before `--` MUST be `HEAD`-relative (`HEAD`, `@`, `HEAD~N`, `HEAD^...`) or omitted.
         Some("show") => {
             let args: Vec<&str> = argv
                 .iter()
@@ -14612,56 +15084,19 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                 .map(String::as_str)
                 .collect();
             let mut has_summary_flag = false;
-            let mut i = 0usize;
-            while i < args.len() {
-                let a = args[i];
+            for a in args {
                 if !a.starts_with('-') {
                     if !is_head_relative_rev(a) {
                         return GitContentPolicy::Floor85;
                     }
-                    i += 1;
                     continue;
                 }
-                if matches!(
-                    a,
-                    "--stat"
-                        | "--name-only"
-                        | "--name-status"
-                        | "--shortstat"
-                        | "--numstat"
-                        | "-s"
-                        | "--no-patch"
-                ) || a.starts_with("--stat=")
-                {
+                let Some((_, is_summary)) = classify_git_show_option(a) else {
+                    return GitContentPolicy::Floor85;
+                };
+                if is_summary {
                     has_summary_flag = true;
-                    i += 1;
-                    continue;
                 }
-                if matches!(a, "--format" | "--pretty") {
-                    if i + 1 >= args.len() {
-                        return GitContentPolicy::Floor85;
-                    }
-                    i += 2;
-                    continue;
-                }
-                if a.starts_with("--format=")
-                    || a.starts_with("--pretty=")
-                    || matches!(
-                        a,
-                        "--oneline"
-                            | "--color"
-                            | "--no-color"
-                            | "--abbrev-commit"
-                            | "--no-abbrev-commit"
-                            | "--no-notes"
-                            | "--help"
-                    )
-                    || a.starts_with("--color=")
-                {
-                    i += 1;
-                    continue;
-                }
-                return GitContentPolicy::Floor85;
             }
             if has_summary_flag {
                 GitContentPolicy::AllowLow
@@ -14671,15 +15106,15 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
         }
 
         // `git diff`:
-        // 1. `--no-index`: handled by direct-read + H14 recursive walk (only allow safe flags).
-        // 2. Summary-only (`--stat`/`--name-only`/`--name-status`/`--shortstat`/`--numstat`/
-        //    `--check` + safe display flags, no `-U`/`--unified`/`--binary`/`-W`/`-p`/`--raw`/
-        //    etc.) with no revision or `HEAD`-relative revision(s) -> `AllowLow`.
-        // 3. Plain work-tree `git diff [existing-paths]` or `git diff --cached`/`--staged [paths]`
-        //    (with safe worktree diff flags, no revisions, no `-U`/`--unified`/`--binary`/`-W`/
-        //    `-p`/`--raw`) -> `RequireCleanIndex`.
-        // 4. Anything else -> `Floor85`.
+        // - H24: `--check` is ContentDisplay (NOT summary-only; gated by index check for work tree,
+        //   85 with any revision, and excluded from `--no-index`).
+        // - H25: when `--` is present, EVERY positional before `--` is a revision (never disambiguated
+        //   as a worktree path). Without `--`, a positional is treated as a path ONLY if it exists on
+        //   disk and is not a valid-looking revision (4-40 hex SHA, HEAD-like, loose or packed ref).
+        // - Summary-only (`--stat`/`--name-only`/`--name-status`/`--shortstat`/`--numstat`) allows
+        //   any revision or range without `:` (e.g. `git diff --stat origin/main...HEAD` -> 1).
         Some("diff") => {
+            let saw_dd = argv.iter().skip(2).any(|a| a == "--");
             let args: Vec<&str> = argv
                 .iter()
                 .skip(2)
@@ -14700,7 +15135,6 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                             | "--name-status"
                             | "--shortstat"
                             | "--numstat"
-                            | "--check"
                             | "--color"
                             | "--no-color"
                             | "--quiet"
@@ -14727,100 +15161,47 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
             }
 
             let mut has_summary_flag = false;
-            let mut has_non_summary_worktree_flag = false;
+            let mut has_content_display_flag = false;
             let mut has_any_revision = false;
-            let mut all_revisions_head_relative = true;
+            let mut has_colon_revision = false;
             let mut i = 0usize;
             while i < args.len() {
                 let a = args[i];
                 if !a.starts_with('-') {
-                    if is_existing_worktree_path(a, ctx) {
+                    if !saw_dd && is_unambiguous_existing_worktree_path(a, ctx) {
                         i += 1;
                         continue;
                     }
                     has_any_revision = true;
-                    if !is_head_relative_rev_or_range(a) {
-                        all_revisions_head_relative = false;
+                    if a.contains(':') {
+                        has_colon_revision = true;
                     }
                     i += 1;
                     continue;
                 }
-                if matches!(
-                    a,
-                    "--stat"
-                        | "--name-only"
-                        | "--name-status"
-                        | "--shortstat"
-                        | "--numstat"
-                        | "--check"
-                ) || a.starts_with("--stat=")
-                {
-                    has_summary_flag = true;
-                    i += 1;
-                    continue;
+                let Some((_, takes_next, kind)) = classify_git_diff_option(a) else {
+                    return GitContentPolicy::Floor85;
+                };
+                match kind {
+                    GitDiffOptKind::Summary => has_summary_flag = true,
+                    GitDiffOptKind::Shared => {}
+                    GitDiffOptKind::ContentDisplay => has_content_display_flag = true,
                 }
-                // Shared safe display/selection flags valid in BOTH summary-only and worktree modes.
-                if matches!(
-                    a,
-                    "--cached"
-                        | "--staged"
-                        | "--color"
-                        | "--no-color"
-                        | "--quiet"
-                        | "-q"
-                        | "--exit-code"
-                        | "--no-ext-diff"
-                        | "--no-textconv"
-                        | "--no-renames"
-                        | "--ignore-space-change"
-                        | "--ignore-all-space"
-                        | "--ignore-blank-lines"
-                        | "-w"
-                        | "-b"
-                        | "-B"
-                        | "--relative"
-                        | "--no-prefix"
-                        | "--merge-base"
-                        | "--no-patch"
-                        | "-s"
-                        | "--help"
-                ) || a.starts_with("--color=")
-                    || a.starts_with("--relative=")
-                {
-                    i += 1;
-                    continue;
-                }
-                // Content-formatting flags allowed ONLY for worktree/cached diffs (gated by
-                // `RequireCleanIndex`, never allowed for summary-only or revision diffs).
-                if matches!(
-                    a,
-                    "--color-words" | "--word-diff" | "--minimal" | "--patience" | "--histogram"
-                ) || a.starts_with("--color-words=")
-                    || a.starts_with("--word-diff=")
-                    || a.starts_with("--output=")
-                {
-                    has_non_summary_worktree_flag = true;
-                    i += 1;
-                    continue;
-                }
-                if a == "--output" {
+                if takes_next {
                     if i + 1 >= args.len() {
                         return GitContentPolicy::Floor85;
                     }
-                    has_non_summary_worktree_flag = true;
                     i += 2;
-                    continue;
+                } else {
+                    i += 1;
                 }
-                // Any other option (`-U`/`--unified`, `--binary`, `-W`/`--function-context`,
-                // `-p`/`--patch`, `-u`, `--raw`, `-S`, `-G`, `--pickaxe-*`, etc.) -> 85.
-                return GitContentPolicy::Floor85;
             }
 
-            if has_summary_flag && !has_non_summary_worktree_flag {
-                if !has_any_revision || all_revisions_head_relative {
-                    GitContentPolicy::AllowLow
-                } else {
+            if has_summary_flag && !has_content_display_flag {
+                if has_colon_revision {
                     GitContentPolicy::Floor85
+                } else {
+                    GitContentPolicy::AllowLow
                 }
             } else if !has_any_revision {
                 GitContentPolicy::RequireCleanIndex
@@ -14898,7 +15279,7 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
             }
         }
 
-        // `git stash list` and `git stash show`: strict allowlists.
+        // `git stash list` and `git stash show`: strict explicit-arity allowlists (H22).
         Some("stash") => match argv.get(2).map(String::as_str) {
             Some("list") => {
                 let args: Vec<&str> = argv
@@ -14907,29 +15288,10 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                     .take_while(|a| a.as_str() != "--")
                     .map(String::as_str)
                     .collect();
-                let mut i = 0usize;
-                while i < args.len() {
-                    let a = args[i];
-                    if !a.starts_with('-') {
-                        // Unexpected positional on `stash list` -> fail closed.
+                for a in args {
+                    if !a.starts_with('-') || classify_git_stash_list_option(a).is_none() {
                         return GitContentPolicy::Floor85;
                     }
-                    if matches!(a, "--oneline" | "--color" | "--no-color" | "--help")
-                        || a.starts_with("--format=")
-                        || a.starts_with("--pretty=")
-                        || a.starts_with("--color=")
-                    {
-                        i += 1;
-                        continue;
-                    }
-                    if matches!(a, "--format" | "--pretty") {
-                        if i + 1 >= args.len() {
-                            return GitContentPolicy::Floor85;
-                        }
-                        i += 2;
-                        continue;
-                    }
-                    return GitContentPolicy::Floor85;
                 }
                 GitContentPolicy::AllowLow
             }
@@ -14946,15 +15308,12 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                         // Allow stash ref positional like `stash@{0}`.
                         continue;
                     }
-                    if matches!(a, "--stat" | "--name-only") {
+                    let Some((_, is_summary)) = classify_git_stash_show_option(a) else {
+                        return GitContentPolicy::Floor85;
+                    };
+                    if is_summary {
                         has_summary = true;
-                        continue;
                     }
-                    if matches!(a, "--color" | "--no-color" | "--help") || a.starts_with("--color=")
-                    {
-                        continue;
-                    }
-                    return GitContentPolicy::Floor85;
                 }
                 if has_summary {
                     GitContentPolicy::AllowLow
@@ -14965,43 +15324,76 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
             _ => GitContentPolicy::AllowLow,
         },
 
-        // `git blame`: low only for a single existing worktree file (no revision).
-        // `git blame <rev> <file>` or `git blame <rev> -- <file>` -> 85.
+        // `git blame`: strict H23 explicit-arity allowlist. NO revision allowed; exactly one
+        // positional which must be an unambiguous existing work-tree path (or `-- <path>`).
         Some("blame") => {
             let mut saw_dd = false;
             let mut pre_dd_positionals: Vec<&str> = Vec::new();
+            let mut post_dd_positionals: Vec<&str> = Vec::new();
             let mut i = 2usize;
             while i < argv.len() {
                 let a = argv[i].as_str();
-                if a == "--" {
+                if !saw_dd && a == "--" {
                     saw_dd = true;
-                    break;
-                }
-                if a.starts_with('-') {
-                    if matches!(a, "-L" | "-S" | "-C" | "-M" | "--abbrev" | "--date") {
-                        i += 2;
-                        continue;
-                    }
                     i += 1;
+                    continue;
+                }
+                if saw_dd {
+                    post_dd_positionals.push(a);
+                    i += 1;
+                    continue;
+                }
+                if a.starts_with('-') && a != "-" {
+                    let Some((_, takes_next)) = classify_git_blame_option(a) else {
+                        return GitContentPolicy::Floor85;
+                    };
+                    if takes_next {
+                        if i + 1 >= argv.len() || argv[i + 1] == "--" {
+                            return GitContentPolicy::Floor85;
+                        }
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
                     continue;
                 }
                 pre_dd_positionals.push(a);
                 i += 1;
             }
             if saw_dd {
-                // Any positional before `--` on `git blame` is a revision -> 85.
-                if !pre_dd_positionals.is_empty() {
+                // With `--`: zero pre-`--` positionals (any pre-`--` positional is a revision)
+                // and exactly one post-`--` existing work-tree path.
+                if !pre_dd_positionals.is_empty() || post_dd_positionals.len() != 1 {
                     return GitContentPolicy::Floor85;
                 }
-                return GitContentPolicy::AllowLow;
+                let p = post_dd_positionals[0];
+                let ok_path = if let Some(run_root) = ctx.run_root.as_deref() {
+                    if run_root.exists() {
+                        let base = ctx.cwd.as_deref().unwrap_or(run_root);
+                        let cand = if Path::new(p).is_absolute() {
+                            PathBuf::from(p)
+                        } else {
+                            base.join(p)
+                        };
+                        std::fs::symlink_metadata(&cand).is_ok()
+                    } else {
+                        !p.is_empty()
+                    }
+                } else {
+                    !p.is_empty()
+                };
+                if ok_path {
+                    return GitContentPolicy::AllowLow;
+                }
+                return GitContentPolicy::Floor85;
             }
             if pre_dd_positionals.len() == 1 {
                 let p = pre_dd_positionals[0];
-                let exists_or_synthetic_path = is_existing_worktree_path(p, ctx)
+                let ok_path = is_unambiguous_existing_worktree_path(p, ctx)
                     || (ctx.run_root.as_deref().is_none_or(|r| !r.exists())
-                        && !is_head_relative_rev_or_range(p)
+                        && !is_revision_like_or_ref(p, None, ctx)
                         && (p.contains('/') || p.contains('.')));
-                if exists_or_synthetic_path {
+                if ok_path {
                     return GitContentPolicy::AllowLow;
                 }
             }

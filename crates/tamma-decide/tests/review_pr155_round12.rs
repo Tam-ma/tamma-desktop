@@ -178,12 +178,12 @@ fn h20_git_history_content_allowlist_closes_patch_flags_oneline_raw_and_blobs() 
             "git show -s t",
             "git show --stat main",
             "git show --stat HEAD~1:src/main.rs",
-            // `git diff` disallowed options or non-HEAD revisions with --stat
+            // `git diff` disallowed options or colon object-spec revisions with --stat
             "git diff --stat -U3 HEAD~2 HEAD~1",
             "git diff --stat --binary HEAD~2",
             "git diff --stat -W HEAD~2",
             "git diff --raw HEAD~2 HEAD~1",
-            "git diff --stat origin/main",
+            "git diff --stat HEAD~1:src/main.rs",
             // Content-printing git plumbing/porcelain subcommands
             "git diff-tree -p HEAD",
             "git diff-tree --stat HEAD",
@@ -228,6 +228,7 @@ fn h20_git_history_content_allowlist_closes_patch_flags_oneline_raw_and_blobs() 
             ("git show -s --oneline HEAD~1", "git.read", 1),
             ("git diff --stat", "git.read", 1),
             ("git diff --stat HEAD~1", "git.read", 1),
+            ("git diff --stat origin/main", "git.read", 1),
             ("git diff --name-only HEAD~2..HEAD", "git.read", 1),
             ("git diff --name-status HEAD~1...HEAD", "git.read", 1),
             ("git diff --shortstat", "git.read", 1),
