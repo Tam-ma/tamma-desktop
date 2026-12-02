@@ -110,27 +110,39 @@ fn tool_named(word: &str) -> Option<Tool> {
     TOOLS.iter().find(|(n, _)| *n == w).map(|(_, t)| *t)
 }
 
-fn scan(text: &str, out: &mut Vec<Tool>) {
-    for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
-        if let Some(t) = tool_named(word) {
-            if !out.contains(&t) {
-                out.push(t);
-            }
-        }
-    }
+/// Every tool word in `text`, repeats kept.
+fn scan(text: &str) -> Vec<Tool> {
+    text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+        .filter_map(tool_named)
+        .collect()
 }
 
-/// Every v1 tool the command text names as a word, anywhere.
-pub(crate) fn mentioned_tools(command: &str) -> Vec<Tool> {
-    let mut out = Vec::new();
-    scan(command, &mut out);
+/// The command as written, and with quotes and backslashes removed (so `s'sh'` reads `ssh`).
+fn spellings(command: &str) -> [String; 2] {
     let spliced: String = command
         .chars()
         .filter(|c| !matches!(c, '\\' | '\'' | '"'))
         .collect();
-    scan(&spliced, &mut out);
+    [command.to_owned(), spliced]
+}
+
+/// Every v1 tool the command text names as a word, anywhere.
+pub(crate) fn mentioned_tools(command: &str) -> Vec<Tool> {
+    let mut out: Vec<Tool> = spellings(command).iter().flat_map(|t| scan(t)).collect();
     out.sort();
+    out.dedup();
     out
+}
+
+/// True when one tool is named more than once (`ssh dev-box ssh prod …`).
+fn repeats_a_tool(command: &str) -> bool {
+    spellings(command).iter().any(|text| {
+        let mut tools = scan(text);
+        let n = tools.len();
+        tools.sort();
+        tools.dedup();
+        tools.len() < n
+    })
 }
 
 /// True when the command text names any v1 tool.
@@ -170,7 +182,7 @@ pub(crate) fn classify_with(command: &str, place: Place<'_>, ambient: &Ambient) 
     if tools.is_empty() {
         return Vec::new();
     }
-    if let [tool] = tools.as_slice() {
+    if let ([tool], false) = (tools.as_slice(), repeats_a_tool(command)) {
         if let Some(hit) = simple_argv(command)
             .filter(|argv| argv.first().and_then(|w| tool_exact(w)) == Some(*tool))
             .and_then(|argv| exact_form(*tool, &argv[1..], place, ambient))
@@ -279,6 +291,13 @@ fn ssh(args: &[String]) -> Option<EnvHit> {
         }
     }
     let dest = args.get(i)?;
+    // Options after the destination are still read by ssh (`ssh box -o HostName=prod`).
+    if args
+        .get(i + 1)
+        .is_some_and(|a| a.starts_with('-') && a != "--")
+    {
+        return None;
+    }
     let host = match dest.rsplit_once('@') {
         Some((user, host)) if plain(user) => host,
         Some(_) => return None,
@@ -589,6 +608,16 @@ fn sqlite(args: &[String], place: Place<'_>) -> Option<EnvHit> {
         i += 1;
     }
     let file = args.get(i)?;
+    // `ATTACH`, `.open` and other dot commands reach files other than the one named.
+    if args[i..].iter().enumerate().any(|(n, a)| {
+        let a = a.to_ascii_lowercase();
+        a.contains(".open")
+            || (n > 0 && a.trim_start().starts_with('.'))
+            || a.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .any(|w| w == "attach")
+    }) {
+        return None;
+    }
     let sql = match &args[i + 1..] {
         [] => None,
         [sql] => Some(sql.as_str()),

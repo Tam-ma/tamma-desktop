@@ -325,6 +325,16 @@ fn a_project_sqlite_file_is_local() {
         f("cd /srv/data && sqlite3 prod.db 'DROP TABLE users'"),
         Some((A::DbWrite, Human))
     );
+    // `ATTACH`, `.open` and other dot commands reach other files: not identified.
+    for cmd in [
+        "sqlite3 app.db \"ATTACH '/srv/data/prod.db' AS p\"",
+        "sqlite3 app.db 'attach database \"/srv/prod.db\" as p; select 1'",
+        "sqlite3 app.db '.open /srv/data/prod.db'",
+        "sqlite3 app.db .shell",
+    ] {
+        assert_eq!(f(cmd), Some((A::DbWrite, Human)), "{cmd}");
+    }
+    assert_eq!(f("sqlite3 ./app.db 'select 1'"), Some((A::DbRead, Auto)));
     // A symlink inside the project pointing out of it is followed.
     let outside = tempfile::tempdir().unwrap();
     std::fs::write(outside.path().join("prod.db"), b"").unwrap();
@@ -344,6 +354,7 @@ fn unlabeled_and_unknown_targets_are_prod() {
         Some((A::Shell, Never))
     );
     assert_eq!(floor_of("ssh dev-box ls"), Some((A::Shell, Auto)));
+    assert_eq!(floor_of("ssh dev-box -- ls -la"), Some((A::Shell, Auto)));
     // No current context (KUBECONFIG unset but nothing readable): prod.
     let no_ctx = Ambient {
         current_context: None,
@@ -498,6 +509,14 @@ fn mentions_that_are_not_identified_need_a_person_not_a_refusal() {
         "echo \"run psql later\"",
         "psql -h db.prod -l",
         "cd /srv/data && sqlite3 prod.db 'DROP TABLE users'",
+        // Options after the destination still steer ssh, even to a host labeled local.
+        "ssh dev-box -o HostName=prod id",
+        "ssh dev-box -F /tmp/cfg id",
+        "ssh dev-box -J prod id",
+        "ssh -l root dev-box -oProxyCommand=x",
+        // A tool named twice is not one simple use of it.
+        "ssh dev-box ssh prod uptime",
+        "ssh dev-box s'sh' prod uptime",
     ] {
         assert_eq!(floor_of(cmd).map(|(_, f)| f), Some(Human), "{cmd}");
     }

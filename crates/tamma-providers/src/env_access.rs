@@ -182,6 +182,40 @@ fn home() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+/// True when a word of the (lower-cased) command names a path under the state root that is
+/// not the run's own folder. Each mention is read as a path from the root's spelling to the
+/// end of its word, `..` parts are resolved lexically, and only whole components count, so
+/// `run-10` is not inside `run-1`.
+fn names_state_root(text: &str, prefixes: &[(String, PathBuf)], own: &[PathBuf]) -> bool {
+    let words = text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                ';' | '&' | '|' | '<' | '>' | '(' | ')' | '\'' | '"' | '`' | '=' | ':' | ','
+            )
+    });
+    for word in words {
+        for (spelling, root) in prefixes {
+            for (at, _) in word.match_indices(spelling.as_str()) {
+                let rest = &word[at + spelling.len()..];
+                let path = if rest.is_empty() {
+                    root.clone()
+                } else if let Some(rel) = rest.strip_prefix('/') {
+                    root.join(rel)
+                } else {
+                    // `<root>x…` is a sibling, not under the root.
+                    continue;
+                };
+                let path = PathBuf::from(lexical(&path).to_string_lossy().to_ascii_lowercase());
+                if !own.iter().any(|o| path.starts_with(o)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// True when the request could change Tamma's own state: a non-read tool aimed under the
 /// state root (other than the run's own folder, since worktrees live there), the labels file
 /// from anywhere, or a shell command that mentions the labels file or the state root.
@@ -197,38 +231,40 @@ pub(crate) fn touches_state_root(
         .map(landing)
         .filter(|p| roots.iter().any(|r| p.starts_with(r) && p != r));
     if let Some(command) = command_of(req) {
-        let mut text = command.to_ascii_lowercase();
-        let mut prefixes: Vec<String> = roots
+        let text = command.to_ascii_lowercase();
+        if [LABELS_FILE, "tamma_home"].iter().any(|n| text.contains(n)) {
+            return true;
+        }
+        // Each spelling of the state root, with the path it stands for.
+        let mut prefixes: Vec<(String, PathBuf)> = roots
             .iter()
-            .map(|r| r.to_string_lossy().to_ascii_lowercase())
+            .map(|r| (r.to_string_lossy().to_ascii_lowercase(), r.clone()))
             .collect();
         if let (Some(h), Some(name)) = (home(), state_root.file_name()) {
             if lexical(state_root) == h.join(name) {
                 let name = name.to_string_lossy().to_ascii_lowercase();
-                prefixes.extend([
+                for spelling in [
                     format!("~/{name}"),
                     format!("$home/{name}"),
                     format!("${{home}}/{name}"),
-                ]);
-            }
-        }
-        // Mentions of the run's own folder are fine.
-        if let Some(own) = &own {
-            for r in &roots {
-                if let Ok(rel) = own.strip_prefix(r) {
-                    let rel = rel.to_string_lossy().to_ascii_lowercase();
-                    for p in &prefixes {
-                        text = text.replace(&format!("{p}/{rel}"), "");
-                    }
+                ] {
+                    prefixes.push((spelling, roots[0].clone()));
                 }
             }
         }
-        let needles = [LABELS_FILE.to_owned(), "tamma_home".to_owned()];
-        if needles
+        prefixes.retain(|(p, _)| !p.is_empty());
+        // The run's own folder under each spelling of the root (lower case, like the text).
+        let own_paths: Vec<PathBuf> = own
             .iter()
-            .chain(prefixes.iter())
-            .any(|n| !n.is_empty() && text.contains(n.as_str()))
-        {
+            .flat_map(|own| {
+                roots
+                    .iter()
+                    .filter_map(move |r| own.strip_prefix(r).ok())
+                    .flat_map(|rel| roots.iter().map(move |r| r.join(rel)))
+            })
+            .map(|p| PathBuf::from(p.to_string_lossy().to_ascii_lowercase()))
+            .collect();
+        if names_state_root(&text, &prefixes, &own_paths) {
             return true;
         }
     }
@@ -497,6 +533,24 @@ mod tests {
             "Bash",
             json!({"command": format!("rm {}/tamma.db", state.display())})
         ));
+        assert!(!in_wt(
+            "Bash",
+            json!({"command": format!("cargo build --manifest-path={}/Cargo.toml", wt.display())})
+        ));
+        // `..` out of the worktree, a sibling run whose name starts the same, and a second
+        // path next to an allowed one are all refused.
+        for command in [
+            format!("rm {}/../../tamma.db", wt.display()),
+            format!("rm {}/src/../../run-2/a", wt.display()),
+            format!(
+                "echo x > {}/a",
+                state.join("worktrees").join("run-10").display()
+            ),
+            format!("cp {0}/a {1}/b", wt.display(), state.display()),
+            format!("ls {}:{}/x", wt.display(), state.display()),
+        ] {
+            assert!(in_wt("Bash", json!({ "command": command })), "{command}");
+        }
         // Reading Tamma's state is not a write; other project files are untouched.
         assert!(!policy.env_denied(Some(&workspace), &req("Read", json!({"file_path": abs}))));
         assert!(!policy.env_denied(
