@@ -53,12 +53,12 @@ impl ErrorKind {
     }
 }
 
-/// A stable reason the app translates for an error, as its wire code (e.g. `agy_shared_sign_in`).
+/// A stable reason the app translates for an error, as its wire code (e.g. `agy_sign_in_unconfirmed`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasonCode {
-    /// A separate Antigravity account on an `agy` (1.5.22+) that shares one sign-in.
-    AgySharedSignIn,
+    /// A separate Antigravity account whose own sign-in could not be confirmed before a prompt.
+    AgySignInUnconfirmed,
     /// A code from a newer build.
     #[serde(other)]
     Other,
@@ -67,7 +67,7 @@ pub enum ReasonCode {
 impl ReasonCode {
     pub fn as_str(self) -> &'static str {
         match self {
-            ReasonCode::AgySharedSignIn => "agy_shared_sign_in",
+            ReasonCode::AgySignInUnconfirmed => "agy_sign_in_unconfirmed",
             ReasonCode::Other => "other",
         }
     }

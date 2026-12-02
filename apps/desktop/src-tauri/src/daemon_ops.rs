@@ -521,6 +521,23 @@ pub enum DaemonOp {
     ProviderLoginCancel {
         login_id: String,
     },
+    /// The code from the Google page, for a pending sign-in that waits for one.
+    ProviderLoginSubmitCode {
+        login_id: String,
+        code: SignInCode,
+    },
+    /// The installed `agy` version and the newest one listed.
+    ProviderAgyVersion {
+        instance_id: String,
+    },
+    /// The installed `agy` version and the newest one listed, read when needed.
+    ProviderAgyHint {
+        instance_id: String,
+    },
+    /// Runs `agy update`, because the person pressed **Update agy**.
+    ProviderAgyUpdate {
+        instance_id: String,
+    },
     ProviderModelsRefresh {
         instance_id: String,
     },
@@ -1077,6 +1094,20 @@ impl std::fmt::Debug for AccountEnvValue {
         f.write_str("AccountEnvValue([REDACTED])")
     }
 }
+
+/// A sign-in code pasted in Settings. `Debug` never prints it, and no error repeats it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SignInCode(pub(crate) String);
+
+impl std::fmt::Debug for SignInCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SignInCode([REDACTED])")
+    }
+}
+
+/// The longest sign-in code (or code page address) Settings sends.
+const MAX_SIGN_IN_CODE: usize = 16 * 1024;
 
 /// An environment variable name: letters, digits and underscores, not starting with a digit.
 fn env_name(v: &str) -> Result<String, CommandError> {
@@ -2173,6 +2204,30 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
         DaemonOp::ProviderLoginCancel { login_id } => {
             m.insert("login_id".into(), json!(id("login_id", login_id)?));
             "provider.account.login.cancel"
+        }
+        DaemonOp::ProviderLoginSubmitCode { login_id, code } => {
+            let code = code.0.trim();
+            if code.is_empty()
+                || code.len() > MAX_SIGN_IN_CODE
+                || code.chars().any(char::is_control)
+            {
+                return Err(bad("Paste the code from the Google page."));
+            }
+            m.insert("login_id".into(), json!(id("login_id", login_id)?));
+            m.insert("code".into(), json!(code));
+            "provider.account.login.submit_code"
+        }
+        DaemonOp::ProviderAgyVersion { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.version"
+        }
+        DaemonOp::ProviderAgyHint { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.hint"
+        }
+        DaemonOp::ProviderAgyUpdate { instance_id } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            "provider.account.agy.update"
         }
         DaemonOp::ProviderModelsRefresh { instance_id } => {
             m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
@@ -3351,6 +3406,7 @@ fn client_error(e: ClientError) -> CommandError {
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
     let raw = match op {
         DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
+        DaemonOp::ProviderLoginSubmitCode { code, .. } => code.0.trim(),
         DaemonOp::ProviderAccountEnvSet {
             value,
             secret: true,
@@ -3721,6 +3777,22 @@ mod tests {
             (
                 json!({"op": "provider_login_cancel", "login_id": "l1"}),
                 "provider.account.login.cancel",
+            ),
+            (
+                json!({"op": "provider_login_submit_code", "login_id": "l1", "code": "4/abc"}),
+                "provider.account.login.submit_code",
+            ),
+            (
+                json!({"op": "provider_agy_version", "instance_id": "a"}),
+                "provider.account.agy.version",
+            ),
+            (
+                json!({"op": "provider_agy_hint", "instance_id": "a"}),
+                "provider.account.agy.hint",
+            ),
+            (
+                json!({"op": "provider_agy_update", "instance_id": "a"}),
+                "provider.account.agy.update",
             ),
             (
                 json!({"op": "provider_models_refresh", "instance_id": "a"}),
@@ -4917,6 +4989,40 @@ mod tests {
             op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K", "value": "v", "extra": 1}))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn a_pasted_sign_in_code_is_never_echoed() {
+        let code = "4/sign-in-canary-code";
+        let submit = op(json!({"op": "provider_login_submit_code", "login_id": "l1", "code": format!("  {code}  ")}))
+            .expect("provider_login_submit_code must parse");
+        let debug_repr = format!("{submit:?}");
+        assert!(!debug_repr.contains(code), "{debug_repr}");
+        assert!(debug_repr.contains("[REDACTED]"));
+        let (method, params) = plan(&submit).expect("a code plans");
+        assert_eq!(method, "provider.account.login.submit_code");
+        assert_eq!(params["code"], code);
+
+        for invalid in ["   ", "4/canary\nmore", &"y".repeat(16 * 1024 + 1)] {
+            let parsed =
+                op(json!({"op": "provider_login_submit_code", "login_id": "l1", "code": invalid}))
+                    .unwrap();
+            let err = plan(&parsed).expect_err("an invalid code is refused");
+            assert!(
+                !err.message.contains("canary") && !err.message.contains("yyyy"),
+                "{}",
+                err.message
+            );
+        }
+        // A daemon error that repeats the code has it removed.
+        let err = scrub_op_error(
+            &submit,
+            CommandError {
+                code: "invalid".into(),
+                message: format!("bad code {code}"),
+            },
+        );
+        assert!(!err.message.contains(code), "{}", err.message);
     }
 
     #[test]

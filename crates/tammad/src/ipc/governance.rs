@@ -196,6 +196,10 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("answer approval decisions")
         }
         "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
+        // `account.credentials.change`: signing in is something only the person does.
+        "provider.account.login.submit_code" => Some("sign in to an account"),
+        // Changes the program every Antigravity account runs.
+        "provider.account.agy.update" => Some("update agy"),
         // `account.credentials.change` (locked): an account's agent variables hold its API keys,
         // and a plain one (a base URL) can redirect where a key is sent.
         "provider.account.env.set" | "provider.account.env.remove" => {
@@ -639,6 +643,8 @@ mod tests {
             "lawh.decision_answer",
             "reading_room.decision_answer",
             "provider.account.login.terminal",
+            "provider.account.login.submit_code",
+            "provider.account.agy.update",
             "provider.account.env.set",
             "provider.account.env.remove",
             "provider.account.credential.set",

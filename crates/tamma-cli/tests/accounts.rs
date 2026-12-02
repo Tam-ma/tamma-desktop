@@ -87,6 +87,7 @@ async fn accounts_setup_login_models_and_probe() {
             verification_uri: Some("https://example.com/device".into()),
             user_code: Some("WXYZ-1234".into()),
             message: None,
+            awaiting_code: None,
         },
         Ok(LoginOutcome {
             verified: true,

@@ -10,8 +10,9 @@
   import { t } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
+  import AgyUpdates from "./AgyUpdates.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
-  import { cannotRunReason, type ProviderDetection, type ProviderInstance } from "./providerStatus";
+  import { cannotRunReason, SIGN_IN_AGAIN, signInBlocked, type ProviderDetection, type ProviderInstance } from "./providerStatus";
 
   let {
     instance,
@@ -43,7 +44,9 @@
   const installed = $derived(detection?.installed ?? false);
   const signedIn = $derived(detection?.authState === "authenticated");
   // Signing in here would replace someone else's sign-in: no sign-in at all, only the reason.
-  const cannotRun = $derived(detection?.authState === "cannot_run");
+  // An account that must sign in again (its own sign-in couldn't be confirmed) still can.
+  const cannotRun = $derived(signInBlocked(detection?.authState, detection?.authReason));
+  const signInAgain = $derived(!signedIn && detection?.authReason === SIGN_IN_AGAIN);
 
   $effect(() => {
     if (cannotRun) terminalOpen = false;
@@ -138,6 +141,8 @@
           Install <code class="font-mono text-fg">{detection.binaryName}</code> on your machine or set a custom binary path below, then sign in with the CLI.
         {:else if cannotRun}
           <span class="font-medium text-warn" data-testid="provider-cannot-run">{t("provider.cannotRun")}</span> · {cannotRunReason(detection.authReason)}
+        {:else if signInAgain}
+          <span class="font-medium text-warn" data-testid="provider-sign-in-again">{cannotRunReason(detection.authReason)}</span>
         {:else if signedIn}
           {#if detection.authEmail}
             Signed in as <span class="font-medium text-fg">{detection.authEmail}</span>
@@ -145,6 +150,8 @@
           {:else}
             Signed in via {driverLabel} CLI{detection.authMethod ? ` (${detection.authMethod})` : ""}.
           {/if}
+        {:else if detection.loginFlow === "code"}
+          <span data-testid="provider-code-sign-in">{t("provider.codeSignIn.hint")}</span>
         {:else if detection.usesApiKey}
           <span data-testid="provider-uses-api-key">{t("provider.usesApiKeyDetail")}</span>
           To use your subscription instead, run <code class="font-mono text-fg">{loginCmd}</code> in the terminal.
@@ -193,6 +200,10 @@
       {/if}
     </div>
   </div>
+
+  {#if instance.driver === "antigravity" && installed}
+    <AgyUpdates instanceId={instance.instanceId} {daemonOffline} onUpdated={onRefreshDetection} />
+  {/if}
 
   {#if terminalOpen}
     <ProviderAuthTerminal

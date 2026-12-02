@@ -393,6 +393,7 @@ async fn setup_check_login_and_models_refresh() {
             verification_uri: Some("https://example.com/device".into()),
             user_code: Some("ABCD-EFGH".into()),
             message: None,
+            awaiting_code: None,
         },
         Ok(LoginOutcome {
             verified: true,

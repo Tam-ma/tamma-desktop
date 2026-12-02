@@ -464,7 +464,7 @@ pub struct UsageState {
     #[serde(default)]
     pub unavailable: Option<Unavailability>,
     /// Why this account cannot run with its tool as installed (a stable code, e.g.
-    /// `agy_shared_sign_in`). Kept in memory only: it is checked again after a restart.
+    /// `agy_sign_in_unconfirmed`). Kept in memory only: it is checked again after a restart.
     #[serde(skip)]
     pub cannot_run: Option<String>,
     /// `Some(false)` once a probe reported unsupported.

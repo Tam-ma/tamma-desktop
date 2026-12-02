@@ -592,8 +592,8 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "quota_exhausted" => "is out of quota",
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
-        crate::drivers::antigravity_layout::SHARED_SIGN_IN_CODE => {
-            "can't run with this agy version"
+        crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
+            "couldn't confirm it was using its own sign-in"
         }
         _ => "cannot run right now",
     }
@@ -3906,7 +3906,9 @@ impl ProviderHub {
         let mut reset = None;
         // The probe got as far as the tool (whatever it answered): the account can run again,
         // e.g. after agy was downgraded. A refusal records its reason below.
-        if !matches!(&result, Err(e) if e.kind == ErrorKind::CannotRun) {
+        // An unsupported check never ran the tool, so it says nothing either way.
+        if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+        {
             inner.state.usage_mut(&current).cannot_run = None;
         }
         match result {
@@ -6010,16 +6012,17 @@ impl ProviderHub {
         let (inst, ctx) = self.live_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
-        let refusal = crate::drivers::antigravity_layout::shared_sign_in_refusal(&ctx);
-        self.note_cannot_run(
-            &inst,
-            refusal
-                .as_ref()
-                .and_then(|e| e.code)
-                .map(crate::driver::ReasonCode::as_str),
-        );
-        let auth = if let Some(e) = &refusal {
-            crate::setup::AuthStatus::cannot_run(e)
+        let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
+            // The file being there is not enough after a stop or a refused sign-in.
+            if self.own_sign_in_blocked(&inst) {
+                status = crate::setup::AuthStatus::new(
+                    crate::setup::AuthState::Required,
+                    "Sign in to this account again.",
+                );
+                status.code =
+                    Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
+            }
+            status
         } else if self.acp_verified(&ctx) {
             crate::setup::AuthStatus::new(
                 crate::setup::AuthState::Authenticated,
@@ -6030,7 +6033,29 @@ impl ProviderHub {
             self.record_identity(&inst, &auth);
             auth
         };
-        let report = crate::setup::setup_report(&ctx, &health, auth);
+        let mut report = crate::setup::setup_report(&ctx, &health, auth);
+        // What a separate Antigravity account leaves out of the person's own instructions and
+        // skills, and why: said here, never left silent.
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && inst.account_home == crate::registry::AccountHome::Isolated
+        {
+            if let Some(home) = crate::drivers::acp::user_home(&ctx) {
+                let refused = crate::drivers::antigravity_skills::refused_entries(&home);
+                if !refused.is_empty() {
+                    report.steps.push(crate::setup::SetupStep {
+                        id: "shared_files".into(),
+                        title: "Some of your instructions or skills aren't shared".into(),
+                        detail: refused
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(". "),
+                        command: None,
+                        done: false,
+                    });
+                }
+            }
+        }
         let mut v = serde_json::to_value(&report)?;
         if let Some(o) = v.as_object_mut() {
             o.insert("instance_state".into(), json!(inst.state));
@@ -6062,6 +6087,11 @@ impl ProviderHub {
             let generation = inst.credential_generation;
             let nonce = inst.instance_nonce.clone();
             let identity = AcpLoginIdentity::from_context(&ctx);
+            // A separate Antigravity account on agy 1.5.22+ signs in with a pasted code.
+            let code_inbox = (inst.driver == crate::ids::DriverKind::Antigravity
+                && crate::drivers::antigravity_layout::account_needs_file_sign_in(&ctx))
+            .then(|| self.logins.inbox(&view.login_id))
+            .flatten();
             let spawned = std::thread::Builder::new()
                 .name("tamma-provider-login".into())
                 .spawn(move || {
@@ -6072,7 +6102,18 @@ impl ProviderHub {
                             hub.logins.progress(&progress_id, &p);
                         }
                     };
-                    let result = driver.login(&ctx, &control, &progress);
+                    let result = match &code_inbox {
+                        Some(inbox) => crate::drivers::antigravity_login::run(
+                            &ctx,
+                            &control,
+                            inbox,
+                            crate::drivers::antigravity_login::BrowserHelper::this_program()
+                                .as_ref(),
+                            crate::drivers::antigravity_login::SIGN_IN_TIMEOUT,
+                            &progress,
+                        ),
+                        None => driver.login(&ctx, &control, &progress),
+                    };
                     if let Some(hub) = weak.upgrade() {
                         let instance_id = ctx.instance.instance_id.to_string();
                         // Only a sign-in that was applied to this very account: a stale one
@@ -6159,6 +6200,8 @@ impl ProviderHub {
         {
             let u = inner.state.usage_mut(&inst);
             u.probe_supported = None;
+            // Signed in again: an account set aside for its sign-in is tried again.
+            u.cannot_run = None;
             if u.unavailable == Some(Unavailability::AuthRequired) {
                 u.unavailable = None;
             }
@@ -6218,6 +6261,85 @@ impl ProviderHub {
     /// `provider.account.login.cancel`.
     pub fn login_cancel(&self, login_id: &str) -> Result<Value, HubError> {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
+    }
+
+    /// The `agy` an Antigravity account runs, and the environment to ask it with (no secrets).
+    fn agy_program(&self, id: &str) -> Result<(String, Vec<(String, String)>), HubError> {
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
+        if inst.driver != crate::ids::DriverKind::Antigravity {
+            return Err(HubError::invalid("this account doesn't use agy"));
+        }
+        let program = crate::drivers::antigravity_layout::program(&ctx);
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let resolved = crate::detect::resolve_executable_in_env(&program, &env, cfg!(windows))
+            .filter(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")))
+            .ok_or_else(|| HubError::not_found("agy was not found for this account"))?;
+        Ok((resolved.to_string_lossy().into_owned(), env))
+    }
+
+    fn agy_installed_version(program: &str, env: &[(String, String)]) -> Option<String> {
+        let mut env = env.to_vec();
+        crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
+        let out = crate::detect::run_probe_command(
+            program,
+            &["--version".to_owned()],
+            &env,
+            None,
+            crate::detect::VERSION_PROBE_TIMEOUT,
+        )
+        .ok()?;
+        crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+    }
+
+    /// `provider.account.agy.version`: the installed `agy` version, at once, and the newest one
+    /// listed only when a recent reading is kept (never fetched here: `provider.account.agy.hint`
+    /// does that). Nothing is updated.
+    pub fn agy_version(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env);
+        let listed = crate::drivers::agy_updates::cached_listed();
+        Ok(Self::agy_hint_json(installed, listed))
+    }
+
+    /// `provider.account.agy.hint`: like `provider.account.agy.version`, reading the newest
+    /// listed version when no recent reading is kept
+    /// ([`crate::drivers::agy_updates::latest_listed`]).
+    pub fn agy_hint(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env);
+        let listed = crate::drivers::agy_updates::latest_listed();
+        Ok(Self::agy_hint_json(installed, Some(listed)))
+    }
+
+    /// `listed`: `None` when the newest listed version hasn't been read yet.
+    fn agy_hint_json(installed: Option<String>, listed: Option<Option<String>>) -> Value {
+        let newer = matches!((&installed, &listed), (Some(i), Some(Some(l)))
+            if crate::drivers::agy_updates::is_newer(i, l));
+        json!({
+            "installed": installed,
+            "latest_listed": listed.clone().flatten(),
+            "hint_read": listed.is_some(),
+            "newer_listed": newer,
+        })
+    }
+
+    /// `provider.account.agy.update`: runs `agy update` once, because the person pressed
+    /// **Update agy**. Tamma never updates `agy` on its own.
+    pub fn agy_update(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        crate::drivers::agy_updates::run_update(
+            &program,
+            &env,
+            crate::drivers::agy_updates::UPDATE_TIMEOUT,
+        )
+        .map_err(|e| HubError::internal(e.message))?;
+        Ok(json!({"updated": true, "installed": Self::agy_installed_version(&program, &env)}))
+    }
+
+    /// `provider.account.login.submit_code`: the code from the Google page, for a pending
+    /// sign-in that waits for one. It goes only to `agy`: never to an event, a log or an error.
+    pub fn login_submit_code(&self, login_id: &str, code: &str) -> Result<Value, HubError> {
+        Ok(json!({"login": self.logins.submit_code(login_id, code)?}))
     }
 
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
@@ -6471,6 +6593,23 @@ impl ProviderHub {
 
     /// Records why an account cannot run (`None` when it can), for routing, the limits and the
     /// account list, and tells the app when that changed. Kept in memory only.
+    /// Whether a separate Antigravity account must sign in again before it runs: its last
+    /// launch could not confirm its own sign-in, or its sign-in was refused. Only a completed
+    /// sign-in ([`Self::apply_login`]) or a changed account lifts this.
+    fn own_sign_in_blocked(&self, observed: &ProviderInstance) -> bool {
+        let inner = self.lock();
+        let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
+            return false;
+        };
+        current.state == InstanceState::AuthRequired
+            || inner
+                .state
+                .usage
+                .get(&current.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.as_deref())
+                == Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE)
+    }
+
     fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>) {
         let now = self.now();
         let mut inner = self.lock();
@@ -6596,6 +6735,7 @@ impl ProviderHub {
                 &env_vars,
                 Some(&ctx.profile_root),
                 crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home),
+                crate::drivers::antigravity_layout::own_folder(&ctx).as_deref(),
                 now,
             );
             let same_binary = spec
@@ -6608,14 +6748,31 @@ impl ProviderHub {
                         || Some(bin) == inst.config.get("binary").and_then(Value::as_str)
                 });
             let cannot_run = result.auth_state == crate::setup::AuthState::CannotRun;
-            if result.installed && same_binary && !cannot_run && self.acp_verified(&ctx) {
-                result.auth_state = crate::setup::AuthState::Authenticated;
-            }
-            if same_binary {
-                self.note_cannot_run(&inst, result.auth_reason.as_deref().filter(|_| cannot_run));
-            }
-            if same_binary {
-                self.observe_cli_auth(&inst, result.auth_state)?;
+            // A separate Antigravity account on agy 1.5.22+: its sign-in file decides only
+            // whether it may be signed in. Detection never lifts a stop from its last launch
+            // or a refused sign-in: only a completed sign-in does.
+            let code_flow = result.login_flow.as_deref() == Some("code");
+            if code_flow && self.own_sign_in_blocked(&inst) {
+                result.auth_state = crate::setup::AuthState::Required;
+                result.auth_reason =
+                    Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
+                result.auth_detail = "Sign in to this account again.".to_owned();
+            } else {
+                if result.installed
+                    && same_binary
+                    && !cannot_run
+                    && !code_flow
+                    && self.acp_verified(&ctx)
+                {
+                    result.auth_state = crate::setup::AuthState::Authenticated;
+                }
+                if same_binary {
+                    self.note_cannot_run(
+                        &inst,
+                        result.auth_reason.as_deref().filter(|_| cannot_run),
+                    );
+                    self.observe_cli_auth(&inst, result.auth_state)?;
+                }
             }
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
@@ -6691,19 +6848,19 @@ impl ProviderHub {
                     HubError::not_found(format!("`{name}` was not found on PATH"))
                 })?
         };
-        // Signing a separate account in on an `agy` that shares one sign-in would replace this
-        // computer's own Antigravity sign-in.
+        // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this
+        // computer's sign-in): it pastes the code from the Google page (`login_start`).
         if inst.driver == crate::ids::DriverKind::Antigravity
-            && crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home)
-            && crate::drivers::antigravity_layout::layout(
+            && crate::drivers::antigravity_layout::needs_file_sign_in(
+                &ctx,
                 &resolved.to_string_lossy(),
-                ctx.env.vars(),
-            ) == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+            )
         {
-            let refusal = crate::drivers::antigravity_layout::shared_sign_in_error();
-            self.note_cannot_run(&inst, refusal.code.map(crate::driver::ReasonCode::as_str));
-            return Err(HubError::invalid(refusal.message)
-                .with_data(json!({"reason": "cannot_run", "code": refusal.code})));
+            return Ok(None);
+        }
+        if inst.driver == crate::ids::DriverKind::Antigravity {
+            // Updates happen only when the person asks, from Settings.
+            crate::drivers::antigravity_layout::agy_env_pairs(&mut env_vars);
         }
         let path = resolved.to_string_lossy();
         let login_args: Vec<String> =
@@ -6946,13 +7103,16 @@ mod account_reuse_tests {
 
     #[test]
     fn an_account_that_cannot_run_says_why_in_the_chat_note() {
-        let code = crate::drivers::antigravity_layout::SHARED_SIGN_IN_CODE;
+        let code = crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE;
         let err = HubError::invalid("x")
             .with_data(json!({"exclusions": [{"reason": "cannot_run", "code": code}]}));
         assert_eq!(pin_exclusion(&err), code);
-        let failed = crate::drivers::antigravity_layout::shared_sign_in_error();
+        let failed = crate::drivers::antigravity_layout::sign_in_unconfirmed();
         assert_eq!(pin_error_reason(&failed), code);
-        assert_eq!(pin_fallback_phrase(code), "can't run with this agy version");
+        assert_eq!(
+            pin_fallback_phrase(code),
+            "couldn't confirm it was using its own sign-in"
+        );
         assert_eq!(
             pin_error_reason(&ProviderError::new(ErrorKind::AuthExpired, "x")),
             "auth_required"
@@ -7177,5 +7337,204 @@ mod account_reuse_tests {
             .usage
             .get("claude")
             .is_none_or(|u| u.last_manual_try_ms.is_none() && u.hard_block.is_none()));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod own_sign_in_tests {
+    use super::*;
+    use crate::drivers::antigravity_layout::{
+        SIGN_IN_UNCONFIRMED_CODE, TAMMA_APP_DATA_DIR, TOKEN_FILE_NAME,
+    };
+    use std::os::unix::fs::PermissionsExt;
+
+    /// A separate Antigravity account on agy 1.5.22 whose own sign-in file is in place, but
+    /// whose last launch could not confirm it, or whose sign-in was refused. Opening Settings
+    /// never lifts either: the account keeps asking to sign in again and stays out of turns.
+    #[test]
+    fn detection_never_lifts_a_sign_in_stop() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let agy = home.join("agy");
+        std::fs::write(
+            &agy,
+            "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-work", "driver": "antigravity",
+                "account_home": {"custom": "~/.gemini-work"}, "config": {"binary": agy}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let folder = home.join(".gemini-work").join(TAMMA_APP_DATA_DIR);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join(TOKEN_FILE_NAME), "not looked at").unwrap();
+        std::fs::set_permissions(
+            folder.join(TOKEN_FILE_NAME),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+        let detect = || {
+            hub.detect(serde_json::from_value(json!({"instance_id": "agy-work"})).unwrap())
+                .unwrap()
+        };
+        let cannot_run = || {
+            let inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner
+                .state
+                .usage
+                .get(&inst.instance_id.fold_key())
+                .and_then(|u| u.cannot_run.clone())
+        };
+        let state = || hub.lock().state.registry.live("agy-work").unwrap().state;
+        assert_eq!(detect()["auth_state"], "authenticated");
+
+        // 1. Stopped before its prompt: the file is there, but it must sign in again.
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner.state.usage_mut(&inst).cannot_run = Some(SIGN_IN_UNCONFIRMED_CODE.to_owned());
+        }
+        for _ in 0..2 {
+            let status = detect();
+            assert_eq!(status["auth_state"], "required");
+            assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(status["login_flow"], "code");
+            let setup = hub.setup_check("agy-work").unwrap();
+            assert_eq!(setup["auth"]["state"], "required");
+            assert_eq!(setup["auth"]["code"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(cannot_run().as_deref(), Some(SIGN_IN_UNCONFIRMED_CODE));
+        }
+
+        // 2. Its sign-in was refused (the agent answered "sign in"): it stays that way.
+        {
+            let mut inner = hub.lock();
+            let inst = inner.state.registry.live("agy-work").unwrap().clone();
+            inner.state.usage_mut(&inst).cannot_run = None;
+            inner.state.registry.live_mut("agy-work").unwrap().state = InstanceState::AuthRequired;
+        }
+        for _ in 0..2 {
+            let status = detect();
+            assert_eq!(status["auth_state"], "required");
+            assert_eq!(status["auth_reason"], SIGN_IN_UNCONFIRMED_CODE);
+            assert_eq!(state(), InstanceState::AuthRequired);
+        }
+    }
+
+    /// Instructions or skills that lead to sign-ins are left out, and the setup check says so.
+    #[test]
+    fn the_setup_check_says_what_isnt_shared() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(home.join(".ssh")).unwrap();
+        std::fs::create_dir_all(home.join(".gemini/config")).unwrap();
+        std::os::unix::fs::symlink(home.join(".ssh"), home.join(".gemini/config/skills")).unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-work", "driver": "antigravity", "account_home": "isolated",
+                "config": {"binary": home.join("agy"), "user_home": home}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let setup = hub.setup_check("agy-work").unwrap();
+        let steps = setup["steps"].as_array().unwrap();
+        let step = steps.iter().find(|s| s["id"] == "shared_files").unwrap();
+        assert_eq!(step["done"], false);
+        assert_eq!(
+            step["detail"],
+            "~/.gemini/config/skills isn't shared: it leads into, or holds, a folder with \
+             sign-ins or keys"
+        );
+    }
+
+    /// Every agy run from Settings has automatic updates off: the status check, the version,
+    /// the hint and the sign-in terminal. Only **Update agy** runs `agy update`.
+    #[test]
+    fn every_agy_run_has_automatic_updates_off() {
+        use crate::drivers::antigravity_layout::DISABLE_AUTO_UPDATE_ENV;
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let agy = home.join("agy");
+        let runs = home.join("runs.log");
+        std::fs::write(
+            &agy,
+            format!(
+                "#!/bin/sh\necho \"${{{DISABLE_AUTO_UPDATE_ENV}:-unset}} $*\" >> '{}'\n\
+                 [ \"$1\" = --version ] && {{ echo 1.5.21; exit 0; }}\n\
+                 [ \"$1\" = models ] && {{ printf 'gemini-test\\tTest\\n'; exit 0; }}\nexit 0\n",
+                runs.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = HubConfig::new(home.join(".tamma/providers"));
+        config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+        let hub = Arc::new(
+            ProviderHub::open(
+                config,
+                Arc::new(|_| {}),
+                tamma_core::agent_pids::AgentPidRegistry::new(),
+            )
+            .unwrap(),
+        );
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": "agy-normal", "driver": "antigravity", "account_home": "system",
+                "config": {"binary": agy}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        hub.detect(serde_json::from_value(json!({"instance_id": "agy-normal"})).unwrap())
+            .unwrap();
+        hub.agy_version("agy-normal").unwrap();
+        // The setup check asks agy too (`--version` and `models`).
+        let _ = std::fs::remove_file(&runs);
+        hub.setup_check("agy-normal").unwrap();
+        let ran = std::fs::read_to_string(&runs).unwrap_or_default();
+        assert!(ran.lines().any(|l| l == "true --version"), "{ran}");
+        assert!(ran.lines().any(|l| l == "true models"), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
+        let terminal = hub.prepare_login_terminal("agy-normal").unwrap().unwrap();
+        assert!(terminal
+            .env
+            .iter()
+            .any(|(k, v)| k == DISABLE_AUTO_UPDATE_ENV && v == "true"));
+        let ran = std::fs::read_to_string(&runs).unwrap();
+        assert!(!ran.is_empty(), "{ran}");
+        assert!(ran.lines().all(|l| l.starts_with("true ")), "{ran}");
+
+        // The update itself runs as agy would on its own.
+        hub.agy_update("agy-normal").unwrap();
+        assert!(std::fs::read_to_string(&runs)
+            .unwrap()
+            .lines()
+            .any(|l| l == "unset update"));
     }
 }

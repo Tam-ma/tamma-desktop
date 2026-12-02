@@ -69,7 +69,11 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "TAMMA_USER_SESSION_SECRET",
     "TAMMA_USER_SESSION",
     "TAMMA_CONSENT_EXECUTABLE",
+    // Where agy keeps its sign-in, and whether it updates itself: Tamma sets these.
     "AGY_ACP_FORCE_FILE_STORAGE",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
+    "GEMINI_HOME",
     "NODE_OPTIONS",
     "NODE_PATH",
     "PYTHONPATH",
@@ -412,6 +416,15 @@ impl LaunchEnv {
             && instance.account_home != crate::registry::AccountHome::System
         {
             vars.insert("AGY_ACP_FORCE_FILE_STORAGE".into(), "1".into());
+        }
+        // Every agy process Tamma starts, whatever it is for (a turn, a check, a sign-in, a
+        // version): automatic updates off. Only `agy update` itself runs without it
+        // (`drivers::agy_updates::run_update`).
+        if instance.driver == crate::ids::DriverKind::Antigravity {
+            vars.insert(
+                crate::drivers::antigravity_layout::DISABLE_AUTO_UPDATE_ENV.into(),
+                "true".into(),
+            );
         }
         // Everything set so far is the launcher's own.
         let mut owned: std::collections::BTreeSet<String> = vars.keys().map(|k| upper(k)).collect();

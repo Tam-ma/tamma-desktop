@@ -269,16 +269,15 @@ fn normal_folders_name_the_real_folder_and_any_session_redirect() {
     );
 }
 
-/// agy 1.5.22 and later use this computer's Antigravity sign-in for every folder. A separate
-/// account (or one on an existing folder) then cannot run: agy is asked its version and nothing
-/// else, the account says why with a code the app translates, offers no sign-in, and is left out
-/// of routing. The normal sign-in is unaffected, and 1.5.21 still keeps a separate account's
-/// sign-in in its own folder.
+/// agy 1.5.22 and later keep the sign-in in the system keyring unless told to use a file. A
+/// separate account (or one on an existing folder) keeps its own sign-in file instead: agy is
+/// asked its version and nothing else (`agy models` and `agy usage` would answer as this
+/// computer's account), the account is signed in exactly when its own file is in place, it
+/// signs in with a pasted code rather than a terminal, and its limits fall back to what its
+/// turns report. The normal sign-in is unaffected, and 1.5.21 still works as before.
 #[test]
-fn a_separate_antigravity_account_cannot_run_on_agy_1_5_22() {
-    use tamma_providers::drivers::antigravity_layout::{
-        SHARED_SIGN_IN_CODE, SHARED_SIGN_IN_MESSAGE,
-    };
+fn a_separate_antigravity_account_keeps_its_own_sign_in_on_agy_1_5_22() {
+    use tamma_providers::drivers::antigravity_layout::{TAMMA_APP_DATA_DIR, TOKEN_FILE_NAME};
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
     let binary = home.join("agy");
@@ -349,70 +348,51 @@ exit 1
 
     let normal = detect("agy-normal");
     assert_eq!(normal["auth_state"], "authenticated");
+    assert!(normal.get("login_flow").is_none());
     assert!(hub.login_terminal_launch("agy-normal").is_ok());
     for version in [Some("1.5.22"), None] {
         write(version, if version.is_some() { "" } else { "unreadable" });
         let _ = fs::remove_file(&runs);
         for id in ["agy-separate", "agy-folder"] {
             let status = detect(id);
-            assert_eq!(status["auth_state"], "cannot_run", "{id} {version:?}");
-            assert_eq!(status["auth_reason"], SHARED_SIGN_IN_CODE);
-            assert_eq!(status["auth_detail"], SHARED_SIGN_IN_MESSAGE);
+            assert_eq!(status["auth_state"], "required", "{id} {version:?}");
+            assert_eq!(status["login_flow"], "code");
+            assert!(status.get("auth_reason").is_none());
             assert!(status.get("login_command").is_none());
-            let err = hub.login_terminal_launch(id).unwrap_err();
-            assert!(err.to_string().contains(SHARED_SIGN_IN_MESSAGE), "{err}");
+            // Never a terminal: the code flow runs instead.
+            assert!(hub.prepare_login_terminal(id).unwrap().is_none());
             let setup = hub.setup_check(id).unwrap();
-            assert_eq!(setup["auth"]["state"], "cannot_run");
-            let steps = setup["steps"].as_array().unwrap();
-            assert!(steps.iter().all(|s| s["id"] != "sign_in"), "{steps:?}");
-            assert!(steps.iter().any(|s| s["id"] == "cannot_run"));
-            // Set aside for routing and the limits, with the reason.
+            assert_eq!(setup["auth"]["state"], "required");
+            // No limits reading from agy: it would be this computer's account.
+            hub.probe(id).unwrap();
             let usage = &hub.quota_snapshot(Some(id)).unwrap()["accounts"][0];
-            assert_eq!(usage["status"], "cannot_run");
-            assert_eq!(usage["unavailable"]["reason"], "cannot_run");
-            assert_eq!(usage["unavailable"]["code"], SHARED_SIGN_IN_CODE);
+            assert_ne!(usage["status"], "cannot_run");
         }
         let ran = separate_runs();
         assert!(!ran.is_empty());
         assert!(ran.iter().all(|args| args == "--version"), "{ran:?}");
     }
+    // Its own sign-in file (private, not a link) is what makes it signed in. Never read.
+    let folder = home.join(".gemini-work").join(TAMMA_APP_DATA_DIR);
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(folder.join(TOKEN_FILE_NAME), "not looked at").unwrap();
+    fs::set_permissions(
+        folder.join(TOKEN_FILE_NAME),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    assert_eq!(detect("agy-folder")["auth_state"], "authenticated");
+    assert_eq!(detect("agy-separate")["auth_state"], "required");
     assert_eq!(
         hub.quota_snapshot(Some("agy-normal")).unwrap()["accounts"][0]["status"],
         "standby"
     );
-    let can_run = |id: &str| {
-        let view = hub.limits_view_for(None);
-        view["accounts"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|a| a["accountId"] == id)
-            .unwrap()["canRun"]
-            .clone()
-    };
-    assert_eq!(can_run("agy-folder"), false);
-    assert_eq!(can_run("agy-normal"), true);
-    // A limit check on the same agy is refused again and keeps the reason.
-    hub.probe("agy-folder").unwrap();
-    assert_eq!(
-        hub.quota_snapshot(Some("agy-folder")).unwrap()["accounts"][0]["status"],
-        "cannot_run"
-    );
-    // After a downgrade, a limit check that reaches agy (whatever it answers) clears it.
-    write(Some("1.5.21"), "downgraded");
-    hub.probe("agy-folder").unwrap();
-    assert_ne!(
-        hub.quota_snapshot(Some("agy-folder")).unwrap()["accounts"][0]["status"],
-        "cannot_run"
-    );
-    assert_eq!(can_run("agy-folder"), true);
 
-    // agy 1.5.21: the separate account has its own (empty) sign-in, and may sign in.
+    // agy 1.5.21: the separate account has its own (empty) sign-in, and signs in in a terminal.
+    write(Some("1.5.21"), "downgraded");
     let status = detect("agy-separate");
     assert_eq!(status["auth_state"], "required");
-    assert!(status.get("auth_reason").is_none());
-    let usage = &hub.quota_snapshot(Some("agy-separate")).unwrap()["accounts"][0];
-    assert_ne!(usage["status"], "cannot_run");
+    assert!(status.get("login_flow").is_none());
     let launch = hub.login_terminal_launch("agy-separate").unwrap();
     assert!(launch.env.iter().any(|(k, _)| k == "GEMINI_HOME"));
     assert_eq!(&launch.argv[1..], ["acp", "--login"]);

@@ -152,6 +152,16 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.account.update",
             json!({"instance_id": "work", "account_home": {"custom": "/home/someone/.claude-work"}}),
         ),
+        // Signing in is something only the person does: a pasted code never comes from anywhere
+        // else. And `agy update` changes the program every Antigravity account runs.
+        (
+            "provider.account.login.submit_code",
+            json!({"login_id": "l-1", "code": "4/governance-canary"}),
+        ),
+        (
+            "provider.account.agy.update",
+            json!({"instance_id": "work"}),
+        ),
         // The sign-ins on this computer, with their emails.
         ("provider.signins.detect", json!({})),
         // Who does each kind of work: the roles page and the routing chains it is made of.
