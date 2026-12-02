@@ -850,8 +850,6 @@ export interface CommandMap {
   // Settings command-line tool installer (src-tauri/src/cli_install.rs)
   cli_install_status: { args: NoArgs; result: CliInstallStatus };
   cli_install: { args: { target?: string; confirmed: boolean }; result: CliInstallResult };
-  // Antigravity use outside Tamma, read on this computer (src-tauri/src/antigravity_usage.rs)
-  antigravity_usage_outside: { args: { sinceMs: number }; result: unknown };
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
   daemon_restart: { args: { confirmed: boolean }; result: RestartDaemonOutcome };
@@ -879,7 +877,6 @@ export const SHELL_COMMANDS = [
   "connector_connect_gh_cli",
   "cli_install_status",
   "cli_install",
-  "antigravity_usage_outside",
   "daemon_attach",
   "daemon_restart",
 ] as const satisfies readonly CommandName[];

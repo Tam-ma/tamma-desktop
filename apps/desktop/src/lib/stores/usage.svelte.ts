@@ -10,21 +10,11 @@
  */
 import type { ProviderAccount } from "../ipc/types";
 import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
-import { loadOverrides, normalizeOutside, RANGE_MS, sanitizeOverrides, saveOverrides, type PriceOverride, type UsageRecord } from "../usage/model";
+import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
 import { normalizeTotals, type TotalsQuery, type TotalsResult } from "../usage/turn-costs";
 import { daemon, type DaemonStore } from "./daemon.svelte";
 
 const MAX_ACTIVE_PROBES = 3;
-/** Per-viewer choice: include Antigravity use from outside Tamma (read on this computer). */
-export const OUTSIDE_ANTIGRAVITY_KEY = "tamma.desktop.usage.antigravityOutside.v1";
-
-/**
- * Off; reading; still reading (the first answer left files for later); read; read in part (still
- * not every file after the last round); or could not be read here (e.g. outside the desktop app).
- */
-export type OutsideState = "off" | "reading" | "continuing" | "ready" | "partial" | "unavailable";
-/** Asks for Antigravity use outside Tamma at most this many times per load. */
-export const OUTSIDE_ROUNDS = 4;
 export const AUTO_CHECK_MS = 5 * 60_000;
 
 /** What Try again found: back, still out, asked too soon (once a minute), or could not ask. */
@@ -77,15 +67,6 @@ export class UsageStore {
   /** Try again in progress, and its last answer, per account. */
   trying = $state<Record<string, boolean>>({});
   tried = $state<Record<string, TryAgainResult>>({});
-  /** Antigravity use outside Tamma: only read after the person turns it on. */
-  includeOutside = $state(false);
-  outside = $state<UsageRecord[]>([]);
-  outsideState = $state<OutsideState>("off");
-  /** More calls were found than the host sends: only the newest are shown. */
-  outsideTrimmed = $state(false);
-  private outsideSequence = 0;
-  /** The load in progress, which a second `loadOutside()` joins instead of reading again. */
-  private outsideLoad: Promise<void> | null = null;
 
   /** Snapshot accounts, or the projected accounts until the first reading lands. */
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
@@ -111,76 +92,6 @@ export class UsageStore {
     this.storage = storage;
     this.now = now;
     this.overrides = loadOverrides(storage);
-    try {
-      this.includeOutside = storage?.getItem(OUTSIDE_ANTIGRAVITY_KEY) === "1";
-    } catch {
-      this.includeOutside = false;
-    }
-  }
-
-  /** Turn Antigravity use outside Tamma on (and read it) or off (and forget it). */
-  async setIncludeOutside(on: boolean): Promise<void> {
-    this.includeOutside = on;
-    try {
-      if (on) this.storage?.setItem(OUTSIDE_ANTIGRAVITY_KEY, "1");
-      else this.storage?.removeItem(OUTSIDE_ANTIGRAVITY_KEY);
-    } catch {
-      // Remembered for this session only.
-    }
-    if (on) return this.loadOutside();
-    this.cancelOutside();
-    this.outside = [];
-    this.outsideTrimmed = false;
-    this.outsideState = "off";
-  }
-
-  /**
-   * Stops the rounds of the load in progress (e.g. when Usage & Limits closes). A host read
-   * already asked for still finishes there, but its answer is not used and nothing more is asked.
-   */
-  cancelOutside(): void {
-    this.outsideSequence++;
-    this.outsideLoad = null;
-  }
-
-  /**
-   * Reads Antigravity use outside Tamma for the longest range, when it is turned on. An answer
-   * that left files for later is shown and asked again (the host keeps what it already read),
-   * up to `OUTSIDE_ROUNDS` times; after that the part read so far stays, with a note. While a
-   * load is in progress, calling this again joins it rather than starting a second read.
-   */
-  loadOutside(): Promise<void> {
-    if (!this.includeOutside) return Promise.resolve();
-    if (this.outsideLoad) return this.outsideLoad;
-    const sequence = ++this.outsideSequence;
-    const load = this.readOutside(sequence).finally(() => {
-      if (this.outsideLoad === load) this.outsideLoad = null;
-    });
-    this.outsideLoad = load;
-    return load;
-  }
-
-  private async readOutside(sequence: number): Promise<void> {
-    this.outsideState = "reading";
-    try {
-      for (let round = 1; ; round++) {
-        const raw = await this.daemon.request("antigravity_usage_outside", { sinceMs: this.now() - RANGE_MS["90d"] });
-        if (sequence !== this.outsideSequence) return;
-        const { rows, complete, trimmed } = normalizeOutside(raw);
-        this.outside = rows;
-        this.outsideTrimmed = trimmed;
-        if (complete || round >= OUTSIDE_ROUNDS) {
-          this.outsideState = complete ? "ready" : "partial";
-          return;
-        }
-        this.outsideState = "continuing";
-      }
-    } catch {
-      if (sequence !== this.outsideSequence) return;
-      this.outside = [];
-      this.outsideTrimmed = false;
-      this.outsideState = "unavailable";
-    }
   }
 
   /** Check limits; automatic checks are throttled, explicit ones are not. */

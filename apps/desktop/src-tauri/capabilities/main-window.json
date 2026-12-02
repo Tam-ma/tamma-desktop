@@ -40,7 +40,6 @@
     "allow-cli-install-status",
     "allow-cli-install",
     "allow-detect-provider",
-    "allow-detect-providers",
-    "allow-antigravity-usage-outside"
+    "allow-detect-providers"
   ]
 }
