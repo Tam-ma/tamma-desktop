@@ -1187,3 +1187,68 @@ fn a_steer_into_a_thread_nothing_is_driving_starts_its_turn() {
     assert_eq!(sent["mode"], "steer", "{sent}");
     assert_eq!(kicked.lock().unwrap().clone(), vec![id.clone()]);
 }
+
+/// A local bare `origin` one commit ahead of local `main`; returns (local, origin) commits.
+fn origin_ahead(fx: &Fx) -> (String, String) {
+    use common::git;
+    let origin = fx.base.join("origin.git");
+    git(
+        &fx.base,
+        &["init", "-q", "--bare", "-b", "main", "origin.git"],
+    );
+    git(
+        &fx.repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    std::fs::write(fx.repo.join("ahead.txt"), "ahead\n").unwrap();
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "ahead"]);
+    let ahead = git(&fx.repo, &["rev-parse", "HEAD"]);
+    git(&fx.repo, &["push", "-q", "origin", "main"]);
+    git(&fx.repo, &["reset", "-q", "--hard", "HEAD~1"]);
+    git(&fx.repo, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    (git(&fx.repo, &["rev-parse", "HEAD"]), ahead)
+}
+
+fn worktree_head(v: &Value) -> String {
+    let wt = std::path::PathBuf::from(v["worktree_path"].as_str().unwrap());
+    common::git(&wt, &["rev-parse", "HEAD"])
+}
+
+#[test]
+fn only_a_root_thread_without_a_base_starts_from_origin() {
+    let fx = Fx::new();
+    let (local, ahead) = origin_ahead(&fx);
+    let t = fx.threads();
+    let create = |base: Option<&str>| {
+        let mut p = json!({"title": "Fresh", "role": "orc", "project_id": "payments",
+            "repo_path": fx.repo_str(), "workspace_mode": "worktree"});
+        if let Some(b) = base {
+            p["base_ref"] = json!(b);
+        }
+        ok(&t, "thread.create", p)
+    };
+
+    // Omitted base: independent root work starts from the fetched origin default.
+    let fresh = create(None);
+    assert_eq!(fresh["workspace_state"], "ready", "{fresh}");
+    assert_eq!(worktree_head(&fresh), ahead);
+
+    // An explicit base, `HEAD` included, is honoured.
+    assert_eq!(worktree_head(&create(Some("HEAD"))), local);
+    assert_eq!(worktree_head(&create(Some("main"))), local);
+
+    // A delegated child merges back into its parent's local checkout: it keeps the local base
+    // and targets the parent's branch.
+    let parent = root(&fx, &t, true);
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": parent, "role": "developer", "task": "Child", "isolation": "worktree"}),
+    );
+    assert_eq!(worktree_head(&d["thread"]), local);
+    assert_eq!(
+        d["thread"]["options"]["target_branch"], "refs/heads/main",
+        "{d}"
+    );
+}

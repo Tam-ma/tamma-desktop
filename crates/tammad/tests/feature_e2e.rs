@@ -647,8 +647,6 @@ fn sync_playbook(
     ]
 }
 
-/// Sync tests start from local `main`: with no chosen base, a run would already start from the
-/// fetched origin and sync would have nothing to bring in.
 fn attach_origin_and_push_base_commit(
     home: &Home,
     repo: &std::path::Path,
@@ -724,7 +722,7 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
         &mut c,
         "workflow.start",
         json!({
-            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync after verify", "base_ref":"main",
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync after verify",
             "wait":false, "test_command":["node","verify.js"]
         }),
     )
@@ -907,7 +905,7 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
         &mut c,
         "workflow.start",
         json!({
-            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync with conflict", "base_ref":"main",
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync with conflict",
             "wait":false, "test_command":["node","verify.js"]
         }),
     )
@@ -1028,7 +1026,7 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
         &mut c,
         "workflow.start",
         json!({
-            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync then repair", "base_ref":"main",
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync then repair",
             "wait":false, "test_command":["node","verify.js"]
         }),
     )

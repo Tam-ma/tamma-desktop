@@ -1019,15 +1019,47 @@ fn start_from_origin_fetches_and_starts_from_the_remote_default() {
 }
 
 #[test]
-fn a_requested_base_is_honoured_over_origin() {
+fn start_from_origin_with_a_requested_base() {
+    // The flag is the caller's decision: with a reachable origin it wins over `base_ref`.
     let fx = Fx::new();
+    let first = git(&fx.repo, &["rev-parse", "HEAD"]);
+    write(&fx.repo, "second.txt", "second\n");
+    commit_all(&fx.repo, "second");
     let ahead = with_origin_ahead(&fx);
-    let local = git(&fx.repo, &["rev-parse", "HEAD"]);
-    assert_ne!(local, ahead);
     let ws = fx.workspace();
-    let rec = ws.create(&req(&fx.repo, "chosen", "main")).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            start_from_origin: true,
+            ..req(&fx.repo, "flagged", &first)
+        })
+        .unwrap();
+    assert!(rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, ahead);
+    assert_eq!(rec.requested_base_ref, first);
+
+    // Without the flag the requested base is used as is.
+    let rec = ws.create(&req(&fx.repo, "chosen", &first)).unwrap();
     assert!(!rec.started_from_origin);
-    assert_eq!(rec.resolved_base_oid, local);
+    assert_eq!(rec.resolved_base_oid, first);
+
+    // When origin cannot be reached, the requested base (not HEAD) is the fallback.
+    git(
+        &fx.repo,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            fx.base.join("gone.git").to_str().unwrap(),
+        ],
+    );
+    let rec = ws
+        .create(&CreateRequest {
+            start_from_origin: true,
+            ..req(&fx.repo, "fallback", &first)
+        })
+        .unwrap();
+    assert!(!rec.started_from_origin);
+    assert_eq!(rec.resolved_base_oid, first);
 }
 
 #[test]
@@ -1103,6 +1135,15 @@ fn prune_still_removes_branches_with_the_old_prefix() {
         ws.get(&rec.worktree_id).unwrap().branch.as_deref(),
         Some("refs/heads/tamma/wf/old")
     );
+    // While the main checkout itself is on a managed branch, old prefix or new, prune does
+    // nothing.
+    for managed in ["tamma/wf/elsewhere", "tamma/elsewhere"] {
+        git(&fx.repo, &["checkout", "-q", "-b", managed]);
+        ws.prune_merged(&fx.repo).unwrap();
+        assert!(rec.worktree_path.exists(), "pruned while on {managed}");
+        git(&fx.repo, &["checkout", "-q", "main"]);
+        git(&fx.repo, &["branch", "-q", "-D", managed]);
+    }
     ws.prune_merged(&fx.repo).unwrap();
     assert!(!rec.worktree_path.exists());
     assert!(git(&fx.repo, &["branch", "--list", "tamma/wf/*"]).is_empty());

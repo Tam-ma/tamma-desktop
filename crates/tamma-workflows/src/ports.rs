@@ -1006,6 +1006,12 @@ pub trait Forge: Send + Sync + Debug {
     fn perform(&self, req: &EffectRequest) -> Result<Value, PortError>;
     /// Looks the effect up remotely by its idempotency key after an ambiguous dispatch.
     fn reconcile(&self, effect_key: &str) -> Option<Value>;
+    /// True when this project's work lands through the remote (push and pull request) rather
+    /// than a local merge into the user's checkout. Only then does a new checkout start from
+    /// the fetched remote default branch.
+    fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
+        false
+    }
 }
 
 /// No forge connector is configured.
@@ -1029,11 +1035,18 @@ impl Forge for NoForge {
 #[derive(Debug, Default)]
 pub struct RecordingForge {
     done: Mutex<Vec<(EffectRequest, Value)>>,
+    remote: std::sync::atomic::AtomicBool,
 }
 
 impl RecordingForge {
     pub fn new() -> Arc<Self> {
         Arc::new(RecordingForge::default())
+    }
+
+    /// Makes [`Forge::lands_remotely`] answer `remote`.
+    pub fn set_lands_remotely(&self, remote: bool) {
+        self.remote
+            .store(remote, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Distinct effects performed, in order.
@@ -1064,6 +1077,10 @@ impl Forge for RecordingForge {
             .iter()
             .find(|(r, _)| r.effect_key == effect_key)
             .map(|(_, v)| v.clone())
+    }
+
+    fn lands_remotely(&self, _project_id: &str, _repo: &std::path::Path) -> bool {
+        self.remote.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
 

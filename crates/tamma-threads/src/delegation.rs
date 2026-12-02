@@ -569,7 +569,7 @@ impl Threads {
         })
     }
 
-    /// Creates (or re-attempts) a child's managed worktree after its row committed.
+    /// Creates (or re-attempts) a thread's managed worktree after its row committed.
     pub(crate) fn checkout(&self, thread_id: &str) {
         let Some(ws) = self.cfg.workspace.clone() else {
             return;
@@ -595,17 +595,14 @@ impl Threads {
             .run()
             .ok()
             .map(|o| o.text());
-        let base_ref = row.base_ref.clone().unwrap_or_else(|| "HEAD".into());
         let result = match existing {
             Some(rec) => Ok(rec),
-            // No chosen base: independent work starts from the fetched remote default (a child
-            // of a worktree thread keeps its parent's local base; tamma-git checks that).
             None => ws.create(&tamma_git::CreateRequest {
                 repo_path: repo.into(),
                 workflow_id: row.thread_id.clone(),
-                start_from_origin: base_ref == "HEAD",
-                base_ref,
+                base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
                 mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: starts_from_origin(&row),
             }),
         };
         let _ = self.tx(|tx| {
@@ -1210,4 +1207,10 @@ fn needs_ranking(routing_role: &str, project_id: &str) -> ThreadsError {
         &[tamma_providers::roles::work_role_id(Some(routing_role))],
     )
     .into()
+}
+
+/// Only a root thread with no requested base starts from the fetched remote default. A
+/// delegated child merges back into its parent's local checkout, so it keeps that local base.
+pub(crate) fn starts_from_origin(row: &ThreadRow) -> bool {
+    row.parent_thread_id.is_none() && row.base_ref.is_none()
 }

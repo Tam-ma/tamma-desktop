@@ -119,22 +119,23 @@ fn set_escalation_field(tx: &Connection, wf: &WorkflowRow, key: &str, value: Val
     Ok(())
 }
 
-/// No base was chosen, so the work is independent and starts from the fetched remote default.
-fn base_unchosen(wf: &WorkflowRow) -> bool {
-    matches!(wf.params["base_ref"].as_str(), None | Some("HEAD"))
+fn existing_checkout(
+    ws: &tamma_git::Workspace,
+    wf: &WorkflowRow,
+) -> tamma_git::Result<Option<tamma_git::WorktreeRecord>> {
+    Ok(ws
+        .list(None)?
+        .into_iter()
+        .find(|r| r.workflow_id == wf.workflow_id))
 }
 
 fn workflow_checkout(
     ws: &tamma_git::Workspace,
     wf: &WorkflowRow,
     repo: &std::path::Path,
-    start_from_origin: bool,
+    start_from_origin: impl FnOnce() -> bool,
 ) -> tamma_git::Result<tamma_git::WorktreeRecord> {
-    if let Some(record) = ws
-        .list(None)?
-        .into_iter()
-        .find(|r| r.workflow_id == wf.workflow_id)
-    {
+    if let Some(record) = existing_checkout(ws, wf)? {
         return Ok(record);
     }
     ws.create(&tamma_git::CreateRequest {
@@ -142,7 +143,7 @@ fn workflow_checkout(
         workflow_id: wf.workflow_id.clone(),
         base_ref: wf.params["base_ref"].as_str().unwrap_or("HEAD").to_owned(),
         mode: tamma_git::CheckoutMode::Branch,
-        start_from_origin,
+        start_from_origin: start_from_origin(),
     })
 }
 
@@ -3108,6 +3109,15 @@ impl Workflows {
         }
     }
 
+    /// A new checkout starts from the fetched remote default only when no base was requested
+    /// (an explicit `HEAD` counts as requested) and the work lands through the remote. Work
+    /// that merges into the local checkout keeps the local base, so a local merge never pulls
+    /// in remote commits the user has not pulled.
+    pub(crate) fn start_from_origin(&self, wf: &WorkflowRow, repo: &std::path::Path) -> bool {
+        wf.params["base_ref"].as_str().is_none()
+            && self.cfg.ports.forge.lands_remotely(&wf.project_id, repo)
+    }
+
     /// Edits and checks share this workflow's managed checkout across root and child turns.
     pub fn cloud_worktree(&self, wf: &WorkflowRow) -> Result<PathBuf> {
         let ws = self
@@ -3122,19 +3132,29 @@ impl Workflows {
         let git_error = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
         let repo = std::path::Path::new(repo);
         self.require_git_identity(repo)?;
+        if let Some(record) = existing_checkout(ws, wf).map_err(git_error)? {
+            return ws.active_path(&record.worktree_id).map_err(git_error);
+        }
+        let from_origin = self.start_from_origin(wf, repo);
         let mut pinned = wf.clone();
-        let from_origin = base_unchosen(wf);
-        if from_origin {
-            let base = ws
+        if pinned.params["base_ref"].as_str().unwrap_or("HEAD") == "HEAD" {
+            // Pin the checked-out branch by name. Origin needs no local branch, so a detached
+            // HEAD only blocks a run that starts from the local checkout.
+            let head = ws
                 .git()
                 .cmd(repo)
-                .args(["symbolic-ref", "HEAD"])
-                .run()
-                .map_err(git_error)?
-                .text();
-            pinned.params["base_ref"] = json!(base);
+                .args(["symbolic-ref", "--quiet", "HEAD"])
+                .run_allow_fail()
+                .map_err(git_error)?;
+            if head.success() {
+                pinned.params["base_ref"] = json!(head.text());
+            } else if !from_origin {
+                return Err(WorkflowError::conflict(
+                    "Check out a branch in the project folder first.",
+                ));
+            }
         }
-        let record = workflow_checkout(ws, &pinned, repo, from_origin).map_err(git_error)?;
+        let record = workflow_checkout(ws, &pinned, repo, || from_origin).map_err(git_error)?;
         ws.active_path(&record.worktree_id).map_err(git_error)
     }
 
@@ -3152,7 +3172,8 @@ impl Workflows {
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
-        let rec = workflow_checkout(ws, wf, repo, base_unchosen(wf)).map_err(git_err)?;
+        let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
+            .map_err(git_err)?;
         let root = ws.active_path(&rec.worktree_id).map_err(git_err)?;
         let cp = ws
             .checkpoint_for_turn(&rec.worktree_id, turn)
@@ -3243,7 +3264,8 @@ impl Workflows {
                 .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
         );
         let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
-        let rec = workflow_checkout(ws, wf, repo, base_unchosen(wf)).map_err(git_err)?;
+        let rec = workflow_checkout(ws, wf, repo, || self.start_from_origin(wf, repo))
+            .map_err(git_err)?;
         if let Some(ch) = change {
             if let (Some(head), Some(tree)) = (ch["head"].as_str(), ch["tree"].as_str()) {
                 ws.materialize_commit(&rec.worktree_id, head, tree)
@@ -3696,8 +3718,10 @@ impl Workflows {
         let worktree_id = match state["worktree_id"].as_str() {
             Some(id) => id.to_owned(),
             None => {
-                let rec =
-                    workflow_checkout(&ws, wf, &repo_path, base_unchosen(wf)).map_err(git_err)?;
+                let rec = workflow_checkout(&ws, wf, &repo_path, || {
+                    self.start_from_origin(wf, &repo_path)
+                })
+                .map_err(git_err)?;
                 state["worktree_id"] = json!(rec.worktree_id);
                 state["branch"] = json!(rec.branch);
                 state["base_branch"] =
