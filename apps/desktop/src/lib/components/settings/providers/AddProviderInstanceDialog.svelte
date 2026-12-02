@@ -7,6 +7,7 @@
 <script lang="ts">
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
+  import { chosenHome, existingSignIns, firstUnused, sameHome, signInsFor } from "./existingSignIns.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { i18n } from "../../../i18n/i18n.svelte";
@@ -89,6 +90,8 @@
   let probingBinary = $state(false);
   let probeResult = $state<ProviderDetection | null>(null);
   let accountHome = $state<AccountHome>("system");
+  // Set once the person picks a sign-in themselves; until then the first unused one is chosen.
+  let folderPicked = $state(false);
   let creating = $state(false);
   let error = $state<string | null>(null);
   let createdInstance = $state<ProviderInstance | null>(null);
@@ -104,6 +107,9 @@
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver, undefined, "subscription"));
   const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, providerSettingsStore.normalFolders));
   const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
+  const signIns = $derived(signInsFor(existingSignIns.list, selectedDriver, folderVariable));
+  /** The chosen sign-in, when another account already uses it (the list can change while open). */
+  const takenChoice = $derived(signIns.find((s) => s.usedBy && sameHome(s.home, accountHome)) ?? null);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -137,7 +143,24 @@
       return instance.driver === driver || (!!folderVariable && (instance.profileEnvVar ?? tool?.profileEnvVar) === folderVariable);
     });
     accountHome = alreadyUsed && (!driver.startsWith("acpRegistry:") || !!folderVariable) ? "isolated" : "system";
+    folderPicked = false;
   }
+
+  // Start with the first sign-in already on this computer that no other account uses.
+  $effect(() => {
+    const first = firstUnused(signIns);
+    if (first && !untrack(() => folderPicked) && !(selectedDriver === initialDriver && initialHome)) {
+      accountHome = typeof first.home === "object" ? { custom: first.home.custom } : first.home;
+    }
+  });
+
+  // A sign-in that became taken while the dialog was open: move to the first free one.
+  $effect(() => {
+    if (takenChoice) {
+      const next = firstUnused(signIns)?.home ?? "isolated";
+      accountHome = typeof next === "object" ? { custom: next.custom } : next;
+    }
+  });
 
   // Accounts can finish loading after the wizard opens; never leave a taken normal folder selected.
   $effect(() => {
@@ -200,6 +223,7 @@
   $effect(() => {
     if (open) {
       untrack(resetWizard);
+      void existingSignIns.refresh();
       void probeAll();
       void loadAgents();
     }
@@ -233,7 +257,7 @@
 
   async function createInstance(): Promise<void> {
     // The step header can start this too; a tool whose only folder is taken can't add another.
-    if (onlyAccountTaken) return;
+    if (onlyAccountTaken || takenChoice) return;
     if (typeof accountHome === "object" && !accountHome.custom.trim()) return;
     if (daemonOffline) {
       error = "Reconnect Tamma before adding a provider.";
@@ -254,7 +278,7 @@
         op: {
           op: "provider_account_register",
           instance_id: cleanId,
-          account_home: typeof accountHome === "object" ? {custom: accountHome.custom.trim()} : accountHome,
+          account_home: chosenHome(accountHome, normalFolder?.folder),
           driver: selectedDriver,
           display_name: displayName,
           billing: "subscription",
@@ -517,7 +541,8 @@
             {:else if isolationUnavailable}
               <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
             {:else}
-              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} {normalFolder} normalInUse={normalOwner} />
+              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} {normalFolder} normalInUse={normalOwner}
+                {signIns} onPick={() => (folderPicked = true)} />
             {/if}
 
             <!-- Identity -->
@@ -596,7 +621,7 @@
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || (typeof accountHome === "object" && !accountHome.custom.trim())}
+            disabled={creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || !!takenChoice || (typeof accountHome === "object" && !accountHome.custom.trim())}
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >

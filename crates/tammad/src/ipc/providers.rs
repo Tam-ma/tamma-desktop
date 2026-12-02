@@ -122,6 +122,14 @@ struct ListParams {
     include_removed: bool,
 }
 
+/// `provider.signins.detect`: the tool folder variables Tamma Desktop was started with.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignInsParams {
+    #[serde(default)]
+    inherited: Vec<(String, String)>,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InstanceParams {
@@ -360,6 +368,7 @@ fn call(
         }
         "provider.account.env.set" => hub.set_env(params::<EnvSetSpec>(raw)?),
         "provider.account.env.remove" => hub.remove_env(params::<EnvRemoveSpec>(raw)?),
+        "provider.signins.detect" => hub.detect_sign_ins(&params::<SignInsParams>(raw)?.inherited),
         "provider.account.signout" => hub.sign_out(&params::<InstanceParams>(raw)?.instance_id),
         "provider.quota.snapshot" => {
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())

@@ -63,6 +63,7 @@ pub mod registry;
 pub mod roles;
 pub mod session_usage;
 pub mod setup;
+pub mod sign_ins;
 pub mod turn_usage;
 pub mod turns;
 pub mod usage;

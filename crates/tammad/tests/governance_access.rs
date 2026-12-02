@@ -143,6 +143,17 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.detect",
             json!({"instance_id": "work", "binary": "/tmp/glm-acp-agent"}),
         ),
+        // Switching between an existing sign-in and the account's own one.
+        (
+            "provider.account.update",
+            json!({"instance_id": "work", "account_home": "system"}),
+        ),
+        (
+            "provider.account.update",
+            json!({"instance_id": "work", "account_home": {"custom": "/home/someone/.claude-work"}}),
+        ),
+        // The sign-ins on this computer, with their emails.
+        ("provider.signins.detect", json!({})),
         // Who does each kind of work: the roles page and the routing chains it is made of.
         (
             "provider.roles.set",
@@ -646,6 +657,11 @@ elif mode == "account":
     ]:
         out[method] = attempt(None, method, params)
     print(json.dumps(out))
+elif mode == "home":
+    change = {{"instance_id": "evil-acct", "account_home": "system"}}
+    print(json.dumps(attempt(None, "provider.account.update", change)))
+elif mode == "signins":
+    print(json.dumps(attempt(None, "provider.signins.detect", {{}})))
 "#,
         sock_path = sock_path.to_str().unwrap(),
     );
@@ -673,6 +689,8 @@ r_chain = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, 
 r_select = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "select"], text=True))
 r_env = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "env"], text=True))
 r_account = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "account"], text=True))
+r_home = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "home"], text=True))
+r_signins = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "signins"], text=True))
 
 report = {{
     "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
@@ -683,6 +701,8 @@ report = {{
     "select": r_select,
     "env": r_env,
     "account": r_account,
+    "home": r_home,
+    "signins": r_signins,
 }}
 with open({report_path:?}, "w") as f:
     json.dump(report, f)
@@ -776,6 +796,14 @@ print(json.dumps({{
             "an agent may never change an account or run its own program as one: {method} {report}"
         );
     }
+    assert_eq!(
+        report["home"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "an agent may never switch which sign-in an account uses: {report}"
+    );
+    assert_eq!(
+        report["signins"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "an agent may never list the sign-ins on this computer: {report}"
+    );
 
     let after = c.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(after["value"], 75, "dial must remain unchanged at 75");

@@ -176,6 +176,8 @@ impl DaemonConfig {
                 env_secrets: Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
                     state_root.path(),
                 )),
+                // Detecting existing sign-ins only checks that a keychain item exists.
+                sign_in_keychain: Arc::new(tamma_providers::sign_ins::SystemKeychainItems),
                 ..tamma_providers::HubConfig::for_state_root(&state_root)
             },
             // Placeholder registry on the config template; `tammad::start` always binds

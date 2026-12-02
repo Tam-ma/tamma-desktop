@@ -132,6 +132,67 @@ impl AccountFolders<'_> {
         Ok(())
     }
 
+    /// The folder as the person chose it: trimmed, `~` expanded, trailing separators removed.
+    /// Nothing else changes: no symbolic links resolved, no case changed.
+    pub(crate) fn as_chosen(&self, path: &Path) -> Result<PathBuf, HubError> {
+        let Some(raw) = path.to_str() else {
+            return Ok(path.to_owned());
+        };
+        let raw = raw.trim();
+        let mut chosen = match raw.strip_prefix('~') {
+            Some(rest) if rest.chars().next().is_none_or(std::path::is_separator) => {
+                let home = self
+                    .home()
+                    .ok_or_else(|| HubError::invalid("Home directory is unavailable"))?;
+                let rest = rest.trim_start_matches(std::path::is_separator);
+                if rest.is_empty() {
+                    home
+                } else {
+                    home.join(rest)
+                }
+            }
+            _ => PathBuf::from(raw),
+        };
+        while chosen
+            .to_str()
+            .is_some_and(|s| s.ends_with(std::path::is_separator))
+            && chosen.parent().is_some()
+        {
+            let mut s = chosen.into_os_string().into_string().unwrap_or_default();
+            s.pop();
+            chosen = PathBuf::from(s);
+        }
+        Ok(chosen)
+    }
+
+    fn check_outside_state_and_git(&self, canonical: &Path) -> Result<(), HubError> {
+        let providers = resolved(self.layout.root())?;
+        let state = if providers
+            .file_name()
+            .is_some_and(|name| name == "providers")
+        {
+            providers.parent().unwrap_or(&providers)
+        } else {
+            &providers
+        };
+        if identity(canonical).starts_with(identity(state)) {
+            return Err(HubError::invalid(
+                "Choose an account folder outside Tamma's state directory",
+            ));
+        }
+        if canonical.ancestors().any(|dir| {
+            dir.join(".git").exists()
+                || (dir.join("HEAD").is_file()
+                    && dir.join("objects").is_dir()
+                    && dir.join("refs").is_dir())
+        }) {
+            return Err(HubError::invalid(
+                "Choose an account folder outside a Git repository",
+            ));
+        }
+        Ok(())
+    }
+
     pub fn validate(
         &self,
         mode: &mut AccountHome,
@@ -146,40 +207,27 @@ impl AccountFolders<'_> {
                     "This tool does not support a custom account folder",
                 ));
             }
-            if let Some(raw) = path.to_str() {
-                *path = PathBuf::from(raw.trim());
-            }
-            if let Ok(relative) = path.strip_prefix("~") {
-                *path = self
-                    .home()
-                    .ok_or_else(|| HubError::invalid("Home directory is unavailable"))?
-                    .join(relative);
-            }
+            // Kept exactly as chosen: a tool can key its saved sign-in on the folder's spelling
+            // (Claude names its Keychain item after the exact `CLAUDE_CONFIG_DIR` text), so a
+            // resolved or re-cased path would look like a new, signed-out folder.
+            *path = self.as_chosen(path)?;
             check_custom_path(path)?;
-            *path = resolved(path)?;
-            let providers = resolved(self.layout.root())?;
-            let state = if providers
-                .file_name()
-                .is_some_and(|name| name == "providers")
+            // The resolved form is only for the checks below, never stored or launched.
+            let canonical = resolved(path)?;
+            if *driver != DriverKind::OpenCode
+                && self
+                    .folder(&AccountHome::System, driver, id)
+                    .filter(|normal| normal.is_absolute())
+                    .map(|normal| resolved(&normal))
+                    .transpose()?
+                    .is_some_and(|normal| identity(&normal) == identity(&canonical))
             {
-                providers.parent().unwrap_or(&providers)
+                // The tool's own default folder is its normal sign-in: launching with the
+                // variable unset is what the tool itself does, and what it saved the login under.
+                *mode = AccountHome::System;
+                self.check_host_folder(mode, driver)?;
             } else {
-                &providers
-            };
-            if identity(path).starts_with(identity(state)) {
-                return Err(HubError::invalid(
-                    "Choose an account folder outside Tamma's state directory",
-                ));
-            }
-            if path.ancestors().any(|dir| {
-                dir.join(".git").exists()
-                    || (dir.join("HEAD").is_file()
-                        && dir.join("objects").is_dir()
-                        && dir.join("refs").is_dir())
-            }) {
-                return Err(HubError::invalid(
-                    "Choose an account folder outside a Git repository",
-                ));
+                self.check_outside_state_and_git(&canonical)?;
             }
         }
         let folder = self
@@ -214,8 +262,9 @@ impl AccountFolders<'_> {
     }
 }
 
-// Use the same comparison for existing directories and missing path components.
-fn identity(path: &Path) -> PathBuf {
+// Use the same comparison for existing directories and missing path components. For
+// comparisons only: never store or launch this form.
+pub(crate) fn identity(path: &Path) -> PathBuf {
     if cfg!(any(windows, target_os = "macos")) {
         PathBuf::from(path.to_string_lossy().to_lowercase())
     } else {
@@ -379,5 +428,119 @@ mod review_regressions {
                 "accepted {input}"
             );
         }
+    }
+
+    fn claude_accounts(home: &Path) -> (ProfileLayout, Vec<(String, String)>) {
+        let layout = ProfileLayout::new(home.join("state/providers")).unwrap();
+        // `HOME` on Unix, `USERPROFILE` on Windows.
+        (
+            layout,
+            vec![
+                ("HOME".into(), home.display().to_string()),
+                ("USERPROFILE".into(), home.display().to_string()),
+            ],
+        )
+    }
+
+    #[test]
+    fn custom_folder_is_stored_as_chosen() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude-msd")).unwrap();
+        let (layout, ambient) = claude_accounts(&home);
+        let folders = AccountFolders {
+            layout: &layout,
+            ambient: &ambient,
+        };
+        let id = ProviderInstanceId::parse("msd").unwrap();
+        let exact = home.join(".claude-msd");
+        for typed in [
+            "~/.claude-msd".to_owned(),
+            "  ~/.claude-msd/ ".to_owned(),
+            format!("{}//", exact.display()),
+        ] {
+            let mut mode = AccountHome::Custom(PathBuf::from(typed.clone()));
+            folders
+                .validate(
+                    &mut mode,
+                    &DriverKind::ClaudeAgent,
+                    &id,
+                    &Registry::default(),
+                )
+                .unwrap();
+            assert_eq!(mode, AccountHome::Custom(exact.clone()), "{typed}");
+        }
+        // A different spelling of the same folder is kept as typed, not re-cased.
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let mut mode = AccountHome::Custom(home.join(".CLAUDE-MSD"));
+            folders
+                .validate(
+                    &mut mode,
+                    &DriverKind::ClaudeAgent,
+                    &id,
+                    &Registry::default(),
+                )
+                .unwrap();
+            assert_eq!(mode, AccountHome::Custom(home.join(".CLAUDE-MSD")));
+        }
+    }
+
+    #[test]
+    fn the_default_folder_chosen_by_path_is_the_normal_sign_in() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let (layout, ambient) = claude_accounts(&home);
+        let folders = AccountFolders {
+            layout: &layout,
+            ambient: &ambient,
+        };
+        let id = ProviderInstanceId::parse("main").unwrap();
+        for typed in ["~/.claude", "~/.claude/"] {
+            let mut mode = AccountHome::Custom(typed.into());
+            folders
+                .validate(
+                    &mut mode,
+                    &DriverKind::ClaudeAgent,
+                    &id,
+                    &Registry::default(),
+                )
+                .unwrap();
+            assert_eq!(mode, AccountHome::System, "{typed}");
+        }
+        // Codex too: its default folder is ~/.codex.
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let mut mode = AccountHome::Custom(home.join(".codex"));
+        folders
+            .validate(&mut mode, &DriverKind::Codex, &id, &Registry::default())
+            .unwrap();
+        assert_eq!(mode, AccountHome::System);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_through_a_symbolic_link_is_refused_never_resolved() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        std::fs::create_dir_all(home.join("real/.claude-x")).unwrap();
+        std::os::unix::fs::symlink(home.join("real"), home.join("link")).unwrap();
+        let (layout, ambient) = claude_accounts(&home);
+        let folders = AccountFolders {
+            layout: &layout,
+            ambient: &ambient,
+        };
+        let mut mode = AccountHome::Custom(home.join("link/.claude-x"));
+        let err = folders
+            .validate(
+                &mut mode,
+                &DriverKind::ClaudeAgent,
+                &ProviderInstanceId::parse("x").unwrap(),
+                &Registry::default(),
+            )
+            .unwrap_err();
+        assert!(err.message.contains("symbolic link"), "{}", err.message);
+        // Not swapped for the link's target either.
+        assert_eq!(mode, AccountHome::Custom(home.join("link/.claude-x")));
     }
 }

@@ -55,6 +55,8 @@ impl Home {
         // Tests never touch the real system keychain.
         config.providers.env_secrets =
             std::sync::Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
+        config.providers.sign_in_keychain =
+            std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems);
         config
     }
 

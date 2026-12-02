@@ -499,6 +499,8 @@ pub enum DaemonOp {
         expected_generation: Option<u64>,
         name: String,
     },
+    /// Sign-ins already on this computer that an account can use (Settings only).
+    ProviderSigninsDetect,
     ProviderAccountSignout {
         instance_id: String,
         #[serde(default)]
@@ -2129,6 +2131,17 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "expected_generation", *expected_generation);
             m.insert("name".into(), json!(env_name(name)?));
             "provider.account.env.remove"
+        }
+        DaemonOp::ProviderSigninsDetect => {
+            // The tool folder variables this app was started with: Tamma never passes them on,
+            // but a folder set there is one of the person's sign-ins.
+            m.insert(
+                "inherited".into(),
+                json!(crate::account_env::inherited_tool_folders(
+                    &std::env::vars_os().collect::<Vec<_>>()
+                )),
+            );
+            "provider.signins.detect"
         }
         DaemonOp::ProviderAccountSignout {
             instance_id,
@@ -3810,6 +3823,10 @@ mod tests {
             (
                 json!({"op": "linear_doc_reconcile", "publication_id": "pub-1"}),
                 "tracker.linear.doc.reconcile",
+            ),
+            (
+                json!({"op": "provider_signins_detect"}),
+                "provider.signins.detect",
             ),
         ];
         for (raw, method) in cases {

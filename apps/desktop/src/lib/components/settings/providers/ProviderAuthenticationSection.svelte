@@ -145,6 +145,9 @@
           {:else}
             Signed in via {driverLabel} CLI{detection.authMethod ? ` (${detection.authMethod})` : ""}.
           {/if}
+        {:else if detection.usesApiKey}
+          <span data-testid="provider-uses-api-key">{t("provider.usesApiKeyDetail")}</span>
+          To use your subscription instead, run <code class="font-mono text-fg">{loginCmd}</code> in the terminal.
         {:else if detection.authState === "required"}
           Not signed in. Run <code class="font-mono text-fg">{loginCmd}</code> in the terminal to sign in with your own subscription.
         {:else}

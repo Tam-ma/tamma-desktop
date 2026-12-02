@@ -506,6 +506,55 @@ fn detection_runs_a_named_program_without_any_secret_and_never_reads_the_keychai
 
 #[cfg(unix)]
 #[test]
+fn a_signed_out_cli_with_a_saved_api_key_says_it_uses_the_key_without_reading_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut f = Fixture::new();
+    f.add("work", "claude");
+    let cli = f.dir.path().join("signed-out-claude");
+    std::fs::write(
+        &cli,
+        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo \"2.3.4 (Claude Code)\"; exit 0; fi\n\
+         if [ \"$1\" = \"auth\" ]; then echo '{\"loggedIn\":false}'; exit 1; fi\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::fs::Permissions::from_mode(0o700)).unwrap();
+    f.hub
+        .update(
+            serde_json::from_value(
+                json!({"instance_id": "work", "binary": cli.display().to_string()}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let detect = |f: &Fixture| {
+        f.hub
+            .detect(DetectSpec {
+                instance_id: Some("work".into()),
+                driver: None,
+                binary: None,
+            })
+            .unwrap()
+    };
+    let before = detect(&f);
+    assert_eq!(before["auth_state"], "required", "{before}");
+    assert!(before.get("uses_api_key").is_none());
+    // A plain setting isn't a key.
+    f.set("work", "MY_REGION", "eu", false).unwrap();
+    assert!(detect(&f).get("uses_api_key").is_none());
+
+    f.set("work", "ANTHROPIC_API_KEY", KEY, true).unwrap();
+    f.reopen();
+    f.store.set_locked(true);
+    let reads = f.store.reads();
+    let after = detect(&f);
+    assert_eq!(after["auth_state"], "required");
+    assert_eq!(after["uses_api_key"], true, "{after}");
+    assert_eq!(f.store.reads(), reads, "detection read the keychain");
+    assert!(!after.to_string().contains(KEY));
+}
+
+#[cfg(unix)]
+#[test]
 fn the_sign_in_terminal_never_gets_a_secret_and_works_with_a_locked_keychain() {
     let mut f = Fixture::new();
     f.add("work", "claude");
