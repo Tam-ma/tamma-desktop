@@ -41,6 +41,7 @@ fn issue(reference: &str) -> Issue {
         parent: None,
         children: vec![],
         triaging: false,
+        blocked: false,
         source_alert: None,
     }
 }
@@ -124,8 +125,9 @@ fn every_tool_is_governed_by_its_own_action_and_asks_below_the_maximum() {
             .filter(|t| t.name != "providers.limits")
     };
     for t in asking() {
-        // Agents may not take on issues at all (see below); Tamma may, with the person's OK.
-        let caller = if t.name == "issue.work" {
+        // Agents may not take on, file or look for issues at all (see below); Tamma may,
+        // with the person's OK.
+        let caller = if matches!(t.name, "issue.work" | "issue.create" | "issue.find") {
             tamma("proj-a")
         } else {
             agent("proj-a")
@@ -209,12 +211,14 @@ fn at_the_maximum_dial_tools_run_and_a_person_can_confirm_below_it() {
             .map_err(|e| e.message);
         match t.name {
             "watch.cancel" => assert!(out.unwrap_err().contains("not found")),
-            // Even at the maximum level an agent cannot take on an issue.
-            "issue.work" => assert_eq!(out.unwrap()["status"], "denied"),
+            // Even at the maximum level an agent cannot take on, file or look for an issue.
+            "issue.work" | "issue.create" | "issue.find" => {
+                assert_eq!(out.unwrap()["status"], "denied", "{}", t.name)
+            }
             _ => assert_eq!(out.unwrap()["status"], "completed", "{}", t.name),
         }
     }
-    // issue.read twice and one issue.update; the refused issue.work touched nothing.
+    // issue.read twice and one issue.update; the refused calls touched nothing.
     assert_eq!(issues.reads().len(), 2);
     assert_eq!(issues.updates().len(), 1);
 }
@@ -369,8 +373,8 @@ fn issue_create_and_find_are_gated_like_issue_update() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
     let create = json!({"title": TITLE_CANARY, "body": BODY_CANARY, "labels": ["feature"], "command_id": "new-1"});
-    // Below the maximum, Tamma and agents are asked to wait for the person; nothing runs.
-    for caller in [tamma("proj-a"), agent("proj-a"), person(false)] {
+    // Below the maximum, Tamma is asked to wait for the person; nothing runs.
+    for caller in [tamma("proj-a"), person(false)] {
         let out = wf
             .builtin_tool_call(&caller, "issue.create", create.clone())
             .unwrap();
@@ -403,6 +407,19 @@ fn issue_create_and_find_are_gated_like_issue_update() {
         .builtin_tool_call(&tamma("proj-a"), "issue.create", create.clone())
         .unwrap();
     assert_eq!(again["result"]["reference"], out["result"]["reference"]);
+    assert_eq!(issues.creates().len(), 1);
+    // Agents can't file or look for issues at any level.
+    for (tool, args) in [
+        ("issue.create", create.clone()),
+        ("issue.find", json!({"kind": "ready"})),
+    ] {
+        let out = wf.builtin_tool_call(&agent("proj-a"), tool, args).unwrap();
+        assert_eq!(out["status"], "denied", "{out}");
+        assert!(
+            out["reason"].as_str().unwrap().contains("Agents cannot"),
+            "{out}"
+        );
+    }
     assert_eq!(issues.creates().len(), 1);
     let child = wf
         .builtin_tool_call(

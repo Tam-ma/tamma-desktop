@@ -270,6 +270,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         parent: None,
         children: vec![],
         triaging: false,
+        blocked: false,
         source_alert: None,
     });
     wf.set_issue_tracker(issues);
@@ -314,6 +315,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         parent: None,
         children: vec![],
         triaging: false,
+        blocked: false,
         source_alert: None,
     });
     wf.set_issue_tracker(intake_issues);

@@ -642,7 +642,7 @@ impl Connectors {
                     limit: 500,
                 };
                 let (rows, _) = self.read(|c| cache::query(c, &acct, &filter))?;
-                let items: Vec<Value> = rows
+                let matching: Vec<cache::Entity> = rows
                     .into_iter()
                     .filter(|e| {
                         let closed = linear_closed(e);
@@ -663,22 +663,26 @@ impl Connectors {
                             .iter()
                             .all(|l| have.iter().any(|h| h.eq_ignore_ascii_case(l)))
                     })
-                    .collect::<Vec<_>>()
-                    .into_iter()
-                    .map(|e| {
-                        let (open_children, milestone, parent) =
-                            self.read(|c| linear_relations(c, &acct, &e))?;
-                        Ok(
-                            json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
-                               "title": e.title,
-                               "updated_at": e.source_version,
-                               "labels": e.fields["labels"].as_array().cloned().unwrap_or_default(),
-                               "open_children": open_children,
-                               "milestone": milestone,
-                               "parent": parent}),
-                        )
-                    })
-                    .collect::<Result<_>>()?;
+                    .collect();
+                // One read of the cache for every item's relations.
+                let items: Vec<Value> = self.read(|c| {
+                    matching
+                        .iter()
+                        .map(|e| {
+                            let (open_children, milestone, parent) =
+                                linear_relations(c, &acct, e)?;
+                            Ok(
+                                json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
+                                   "title": e.title,
+                                   "updated_at": e.source_version,
+                                   "labels": e.fields["labels"].as_array().cloned().unwrap_or_default(),
+                                   "open_children": open_children,
+                                   "milestone": milestone,
+                                   "parent": parent}),
+                            )
+                        })
+                        .collect()
+                })?;
                 Ok(json!({"items": items}))
             }
             (None, "security_alerts") => Err(ConnectorError::invalid(

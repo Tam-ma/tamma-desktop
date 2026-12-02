@@ -141,13 +141,18 @@ impl IssueSources {
         issue: &IssueRef,
     ) -> std::result::Result<IssueRef, PortError> {
         let resolved = self.resolve(ctx, issue);
-        if issue.is_bare()
-            && !self.serves(ctx, resolved.tracker)
-            && self.backends.iter().any(|(t, b)| b.has_account(ctx, *t))
-        {
+        if !issue.is_bare() || self.serves(ctx, resolved.tracker) {
+            return Ok(resolved);
+        }
+        let shown = issue.display();
+        if self.backends.values().any(|b| b.has_github_origin(ctx)) {
             return Err(invalid(&format!(
-                "This project folder has no GitHub origin, so {} can't be looked up. Use the full issue link or key.",
-                issue.display()
+                "Connect GitHub in Settings → Connectors to look up {shown}."
+            )));
+        }
+        if self.backends.iter().any(|(t, b)| b.has_account(ctx, *t)) {
+            return Err(invalid(&format!(
+                "This project folder has no GitHub origin, so {shown} can't be looked up. Use the full issue link or key."
             )));
         }
         Ok(resolved)
@@ -410,6 +415,7 @@ mod tests {
             parent: None,
             children: vec![],
             triaging: false,
+            blocked: false,
             source_alert: None,
         }
     }
@@ -736,6 +742,16 @@ mod tests {
             e.message
         );
         assert!(local.reads().is_empty() && gh.reads().is_empty());
+        // The folder has a GitHub origin but GitHub can't serve it: connect GitHub.
+        gh.set_github_origin(true);
+        let e = sources
+            .read(&ctx(), &IssueRef::parse("#12").unwrap())
+            .unwrap_err();
+        assert_eq!(
+            e.message,
+            "Connect GitHub in Settings → Connectors to look up #12."
+        );
+        gh.set_github_origin(false);
         // Explicit references still go where they say.
         gh.add(issue(Tracker::Github, "acme/app#12", &[], "1"));
         assert!(sources

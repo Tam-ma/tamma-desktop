@@ -239,6 +239,10 @@ impl IssueTracker for ConnectorIssues {
         }
     }
 
+    fn has_github_origin(&self, ctx: &IssueContext) -> bool {
+        self.project_repo(ctx.repo_path.as_deref()).is_ok()
+    }
+
     fn has_account(&self, _ctx: &IssueContext, tracker: Tracker) -> bool {
         match tracker {
             Tracker::Github => self.has_active_account("github"),

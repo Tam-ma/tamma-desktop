@@ -321,6 +321,9 @@ pub struct Issue {
     /// Tamma is triaging it now (the [`TRIAGING_LABEL`] marker, or a local flag).
     #[serde(default)]
     pub triaging: bool,
+    /// Another issue blocks this one: the tracker's own blocked-by relation, never a label.
+    #[serde(default)]
+    pub blocked: bool,
     /// The security alert this issue was made from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_alert: Option<AlertRef>,
@@ -368,6 +371,7 @@ impl Issue {
             "parent": self.parent,
             "children": self.children.iter().take(MAX_CHILDREN).collect::<Vec<_>>(),
             "triaging": self.triaging,
+            "blocked": self.blocked,
             "source_alert": self.source_alert,
         })
     }
@@ -509,27 +513,9 @@ pub const RESERVED_LABELS: &[&[&str]] = &[
     &[TRIAGING_LABEL, PROCESSING_LABEL, ERROR_LABEL],
 ];
 
-/// People's `blocked` and `wontfix` labels. Like every unprefixed label they never decide
-/// readiness: the pick order (a later change) treats them as lowering an issue's priority.
-/// Only the tracker's own blocked-by relation ([`IssueSummary::blocked`]) holds work back.
-pub const BLOCKED_LABEL: &str = "blocked";
-pub const WONTFIX_LABEL: &str = "wontfix";
-
-/// Labels that mean "not ready to work on yet", for the question intake asks about an issue a
-/// person named (people's labels; not the `find` rules).
-pub const NOT_READY_LABELS: &[&str] = &[
-    "needs-info",
-    "needs info",
-    "needs-triage",
-    "question",
-    "discussion",
-    BLOCKED_LABEL,
-    WONTFIX_LABEL,
-    "duplicate",
-];
-
-/// How much of an issue triage decided Tamma may do.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How much of an issue triage decided Tamma may do, from least to most restrictive. When an
+/// issue carries more than one, the most restrictive wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Automation {
     Auto,
@@ -586,9 +572,9 @@ impl TammaTriage {
                 TRIAGING_LABEL => t.triaging = true,
                 PROCESSING_LABEL => t.processing = true,
                 ERROR_LABEL => t.error = true,
-                AUTO_LABEL => t.automation = Some(Automation::Auto),
-                ASSIST_LABEL => t.automation = Some(Automation::Assist),
-                NEEDS_HUMAN_LABEL => t.automation = Some(Automation::NeedsHuman),
+                AUTO_LABEL => t.restrict(Automation::Auto),
+                ASSIST_LABEL => t.restrict(Automation::Assist),
+                NEEDS_HUMAN_LABEL => t.restrict(Automation::NeedsHuman),
                 n => {
                     if let Some(p) = PRIORITY_LABELS.iter().position(|p| *p == n) {
                         t.priority = u8::try_from(p).ok();
@@ -599,6 +585,11 @@ impl TammaTriage {
             }
         }
         t
+    }
+
+    /// Keeps the most restrictive automation level seen so far.
+    fn restrict(&mut self, level: Automation) {
+        self.automation = self.automation.max(Some(level));
     }
 
     /// Triage gave it both a kind and an automation level.
@@ -940,6 +931,11 @@ pub trait IssueTracker: Send + Sync + Debug {
     fn has_account(&self, ctx: &IssueContext, tracker: Tracker) -> bool {
         self.serves(ctx, tracker)
     }
+    /// Whether the project folder's `origin` is a GitHub repository, whether or not a GitHub
+    /// account is connected.
+    fn has_github_origin(&self, _ctx: &IssueContext) -> bool {
+        false
+    }
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> std::result::Result<Issue, PortError>;
     /// Applies `change`; `command_id` makes a retry replay instead of acting twice.
     /// `confirmed` is true only when a person at Tamma Desktop confirmed this call, so the
@@ -1096,6 +1092,7 @@ pub struct RecordingIssues {
     alerts: Mutex<Vec<AlertSummary>>,
     unserved: Mutex<BTreeSet<Tracker>>,
     find_error: Mutex<Option<String>>,
+    github_origin: Mutex<bool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -1128,6 +1125,11 @@ impl RecordingIssues {
         } else {
             unserved.insert(tracker);
         }
+    }
+
+    /// Whether the fake project folder has a GitHub `origin` (no by default).
+    pub fn set_github_origin(&self, has: bool) {
+        *lock(&self.github_origin) = has;
     }
 
     /// Makes every `find` and `find_alerts` fail with `message` (or work again with `None`).
@@ -1188,6 +1190,10 @@ impl IssueTracker for RecordingIssues {
     /// A fake tracker stands for a connected account, even when it serves no project.
     fn has_account(&self, _: &IssueContext, _: Tracker) -> bool {
         true
+    }
+
+    fn has_github_origin(&self, _: &IssueContext) -> bool {
+        *lock(&self.github_origin)
     }
 
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> std::result::Result<Issue, PortError> {
@@ -1312,6 +1318,7 @@ impl IssueTracker for RecordingIssues {
             parent: new.parent.as_ref().map(IssueRef::display),
             children: vec![],
             triaging: false,
+            blocked: false,
             source_alert: new.source_alert.clone(),
         };
         issues.push(issue.clone());
@@ -1577,7 +1584,7 @@ mod tests {
             ),
             (
                 "a ready pair + a person's blocked label",
-                &[KIND, AUTO_LABEL, BLOCKED_LABEL],
+                &[KIND, AUTO_LABEL, "blocked"],
                 false,
                 true,
             ),
@@ -1587,7 +1594,25 @@ mod tests {
                 false,
                 true,
             ),
-            ("a person's blocked alone", &[BLOCKED_LABEL], true, false),
+            ("a person's blocked alone", &["blocked"], true, false),
+            (
+                "conflicting automation: needs-human then auto",
+                &[KIND, NEEDS_HUMAN_LABEL, AUTO_LABEL],
+                false,
+                false,
+            ),
+            (
+                "conflicting automation: auto then needs-human",
+                &[KIND, AUTO_LABEL, NEEDS_HUMAN_LABEL],
+                false,
+                false,
+            ),
+            (
+                "conflicting automation: auto and assist",
+                &[KIND, AUTO_LABEL, ASSIST_LABEL],
+                false,
+                false,
+            ),
             (
                 "TAMMA:AUTO casing matches",
                 &["TAMMA:UI-BUG", "TAMMA:AUTO"],
@@ -1663,15 +1688,11 @@ mod tests {
                 && !is_tamma_label("tamma:-x")
                 && !is_tamma_label("tamma:a b")
         );
-        // Intake's own question about a named issue keeps people's labels.
-        assert!(
-            NOT_READY_LABELS.contains(&BLOCKED_LABEL) && NOT_READY_LABELS.contains(&WONTFIX_LABEL)
-        );
         // A person's blocked label stays on a ready item, in order.
-        let s = summary(&[KIND, BLOCKED_LABEL, AUTO_LABEL]);
+        let s = summary(&[KIND, "blocked", AUTO_LABEL]);
         assert!(s.facts().is_ready());
         assert!(!s.facts().blocked, "never derived from a label");
-        assert_eq!(s.labels, [KIND, BLOCKED_LABEL, AUTO_LABEL]);
+        assert_eq!(s.labels, [KIND, "blocked", AUTO_LABEL]);
     }
 
     #[test]
@@ -1686,7 +1707,7 @@ mod tests {
         assert!(s.facts().is_ready());
         assert_eq!(s.labels, ["bug"]);
         // A person's label never decides readiness; the tracker's blocked-by relation does.
-        s.labels.push(BLOCKED_LABEL.into());
+        s.labels.push("blocked".into());
         assert!(s.facts().is_ready());
         s.blocked = true;
         assert!(!s.facts().is_ready());

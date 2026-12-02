@@ -756,6 +756,17 @@ impl Workflows {
                 "reason": "Agents cannot take on issues. Ask Tamma in the project chat instead.",
             }));
         }
+        // Filing and finding issues are not open to agents yet.
+        if matches!(planned, Planned::IssueCreate(..) | Planned::IssueFind(_))
+            && matches!(caller, ToolCaller::Agent { .. })
+        {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Agents cannot file or look for issues yet. Ask Tamma in the project chat instead.",
+            }));
+        }
         let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
         let confirmed = matches!(

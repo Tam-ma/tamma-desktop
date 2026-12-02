@@ -44,13 +44,27 @@ use crate::engine::{definition, stage_title, StageDef};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::shipped_catalog;
-use crate::issues::{fence_untrusted, Issue, IssueRef, NOT_READY_LABELS, UNTRUSTED_NOTE};
+use crate::issues::{fence_untrusted, Issue, IssueRef, TammaTriage, UNTRUSTED_NOTE};
 use crate::orc::{ensure_orc, record_message, OrcMessage};
 use crate::service::{new_id, Workflows};
 use crate::tools::ToolCaller;
 
 /// The flow intake starts.
 pub const INTAKE_DEFINITION: &str = "adl.issue-to-pr";
+
+/// People's labels that mean "not ready to work on yet". Intake asks about them only for an
+/// issue Tamma has not triaged: once triage gave it a kind and an automation level, people's
+/// labels are hints and only the tracker's blocked-by relation holds the work back.
+const NOT_READY_LABELS: &[&str] = &[
+    "needs-info",
+    "needs info",
+    "needs-triage",
+    "question",
+    "discussion",
+    "blocked",
+    "wontfix",
+    "duplicate",
+];
 
 /// Labels that make an issue high-risk: the person decides before work starts.
 const HIGH_RISK_LABELS: &[&str] = &[
@@ -126,13 +140,18 @@ pub fn clarity_questions(issue: &Issue) -> Vec<String> {
             );
         }
     }
-    for label in &issue.labels {
-        let l = label.to_lowercase();
-        if NOT_READY_LABELS.contains(&l.as_str()) {
-            out.push(format!(
-                "The issue is labelled \"{label}\". Is it ready to work on?"
-            ));
+    if !TammaTriage::from_labels(&issue.labels).is_triaged() {
+        for label in &issue.labels {
+            let l = label.to_lowercase();
+            if NOT_READY_LABELS.contains(&l.as_str()) {
+                out.push(format!(
+                    "The issue is labelled \"{label}\". Is it ready to work on?"
+                ));
+            }
         }
+    }
+    if issue.blocked {
+        out.push("Another issue blocks this one. Should it be worked on anyway?".to_owned());
     }
     if issue.state == "closed" {
         out.push("The issue is closed. Should it be reopened and worked on?".to_owned());
@@ -780,10 +799,14 @@ impl Workflows {
             "linked_prs": read["result"]["linked_prs"],
             "url": read["result"]["url"],
             "updated_at": read["result"]["updated_at"],
+            "blocked": read["result"]["blocked"].as_bool().unwrap_or(false),
         }))
         .map_err(|_| WorkflowError::invalid("the issue could not be read"))?;
         // Only now, with the tracker's own resolved reference, is the key safe to use.
-        let resolved = IssueRef::parse(&found.reference).unwrap_or_else(|_| issue.clone());
+        // The reference keeps the tracker that answered, so a bare `#N` stays in it.
+        let resolved = IssueRef::stored(found.tracker, &found.reference)
+            .or_else(|_| IssueRef::parse(&found.reference))
+            .unwrap_or_else(|_| issue.clone());
         let key = intake_key(&resolved);
 
         // 3. Verdict: clarity + risk + rules-only forecast of every planned step, plus the
@@ -1686,6 +1709,7 @@ mod tests {
             parent: None,
             children: vec![],
             triaging: false,
+            blocked: false,
             source_alert: None,
         }
     }

@@ -33,6 +33,7 @@ fn clear_issue(reference: &str, labels: &[&str]) -> Issue {
         parent: None,
         children: vec![],
         triaging: false,
+        blocked: false,
         source_alert: None,
     }
 }
@@ -376,6 +377,45 @@ fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
     let r = work(&f, &tamma(), "acme/app#6");
     assert_eq!(r["verdict"], "needs_you_first");
     assert!(r["headline"].as_str().unwrap().contains("\"security\""));
+    assert_eq!(workflows(&f), 0);
+}
+
+#[test]
+fn a_persons_blocked_label_holds_back_only_an_issue_tamma_has_not_triaged() {
+    // Triaged as ready by Tamma: a person's `blocked` label is a hint, and work starts.
+    let f = fx(100);
+    f.issues.add(clear_issue(
+        "acme/app#30",
+        &["tamma:ui-bug", "blocked", "tamma:auto"],
+    ));
+    let r = work(&f, &tamma(), "acme/app#30");
+    assert_eq!(r["verdict"], "fully_automatic", "{r}");
+    assert_eq!(workflows(&f), 1);
+
+    // Not triaged yet: the same label is a fair moment to ask the person.
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#31", &["blocked"]));
+    let r = work(&f, &tamma(), "acme/app#31");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q.as_str().unwrap().contains("labelled \"blocked\"")));
+    assert_eq!(workflows(&f), 0);
+
+    // Triaged, but the tracker says another issue blocks it: nothing starts.
+    let f = fx(100);
+    f.issues.add(Issue {
+        blocked: true,
+        ..clear_issue("acme/app#32", &["tamma:ui-bug", "tamma:auto"])
+    });
+    let r = work(&f, &tamma(), "acme/app#32");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["questions"].as_array().unwrap().iter().any(|q| q
+        .as_str()
+        .unwrap()
+        .contains("Another issue blocks this one")));
     assert_eq!(workflows(&f), 0);
 }
 
