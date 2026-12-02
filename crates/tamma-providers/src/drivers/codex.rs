@@ -69,6 +69,10 @@ pub trait RpcProcess: Send {
     fn kill(&mut self);
     /// Waits up to `timeout` for exit; `true` when the peer has exited.
     fn wait_for(&mut self, timeout: Duration) -> bool;
+    /// The operating system's process id, when the peer is a real process.
+    fn pid(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// A running peer: writable stdin, a channel of stdout lines (disconnect = EOF), process control
@@ -179,6 +183,10 @@ impl RpcProcess for ChildProcess {
     fn kill(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
+    }
+
+    fn pid(&self) -> Option<u32> {
+        Some(self.0.id())
     }
 
     fn wait_for(&mut self, timeout: Duration) -> bool {
@@ -401,6 +409,9 @@ pub(crate) struct RpcConn {
     pub agent: Value,
     /// Native sessions this live process already holds (ACP).
     pub sessions: HashSet<String>,
+    /// A separate Antigravity account's folder, while this process has not yet shown (in its
+    /// own log) that it signed in from that account's file. No prompt is sent until then.
+    pub sign_in_proof: Option<std::path::PathBuf>,
     dead: bool,
 }
 
@@ -430,6 +441,7 @@ impl RpcConn {
             envelope,
             agent: Value::Null,
             sessions: HashSet::new(),
+            sign_in_proof: None,
             dead: false,
         }
     }
@@ -558,6 +570,11 @@ impl RpcConn {
     /// Whether the connection can serve another turn.
     pub fn alive(&mut self) -> bool {
         !self.dead && self.chan.writer.is_some() && !self.chan.process.wait_for(Duration::ZERO)
+    }
+
+    /// The peer's process id, when it is a real process.
+    pub fn pid(&self) -> Option<u32> {
+        self.chan.process.pid()
     }
 
     pub fn kill(&mut self) {

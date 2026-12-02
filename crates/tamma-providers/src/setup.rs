@@ -378,6 +378,30 @@ pub fn run_status_command(ctx: &DriverContext, program: &str, args: &[String]) -
     }
 }
 
+/// A separate Antigravity account on `agy` 1.5.22+: signed in when its own sign-in file is in
+/// place. Nothing is run (`agy models` would answer as this computer's account) and the file is
+/// never read. `None` for every other account.
+pub fn own_sign_in_file_status(ctx: &DriverContext) -> Option<AuthStatus> {
+    if ctx.instance.driver != DriverKind::Antigravity
+        || !crate::drivers::antigravity_layout::account_needs_file_sign_in(ctx)
+    {
+        return None;
+    }
+    let signed_in = crate::drivers::antigravity_layout::own_folder(ctx)
+        .is_some_and(|g| crate::drivers::antigravity_layout::sign_in_file_ok(&g));
+    Some(if signed_in {
+        AuthStatus::new(
+            AuthState::Authenticated,
+            "signed in with this account's own sign-in",
+        )
+    } else {
+        AuthStatus::new(
+            AuthState::Required,
+            "not signed in: sign in with the code from the Google page",
+        )
+    })
+}
+
 /// The default auth status: BYOK / endpoint validation for HTTP drivers, the official quiet
 /// status command for harnesses that have one, `unknown` otherwise.
 pub fn default_auth_status<D: ProviderDriver + ?Sized>(
@@ -385,8 +409,8 @@ pub fn default_auth_status<D: ProviderDriver + ?Sized>(
     ctx: &DriverContext,
 ) -> AuthStatus {
     let kind = &ctx.instance.driver;
-    if let Some(e) = crate::drivers::antigravity_layout::shared_sign_in_refusal(ctx) {
-        return AuthStatus::cannot_run(&e);
+    if let Some(status) = own_sign_in_file_status(ctx) {
+        return status;
     }
     match kind.family() {
         DriverFamily::ApiKey => {
@@ -704,6 +728,9 @@ pub struct LoginProgress {
     pub user_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Whether the sign-in now waits for a code the person pastes (`None`: unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub awaiting_code: Option<bool>,
 }
 
 /// A completed login.
@@ -1020,6 +1047,9 @@ pub struct LoginView {
     pub verification_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_code: Option<String>,
+    /// The sign-in waits for a code the person pastes (`provider.account.login.submit_code`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub awaiting_code: bool,
     pub detail: String,
     pub verified: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1033,6 +1063,7 @@ pub struct LoginView {
 struct LoginEntry {
     view: LoginView,
     control: TurnControl,
+    inbox: crate::drivers::antigravity_login::CodeInbox,
 }
 
 /// Login sessions, keyed by login id.
@@ -1082,6 +1113,7 @@ impl LoginRegistry {
             status: LoginStatus::Pending,
             verification_uri: None,
             user_code: None,
+            awaiting_code: false,
             detail: "sign-in started".into(),
             verified: false,
             error_kind: None,
@@ -1094,6 +1126,7 @@ impl LoginRegistry {
             LoginEntry {
                 view: view.clone(),
                 control: control.clone(),
+                inbox: Default::default(),
             },
         );
         (view, control, true)
@@ -1113,6 +1146,40 @@ impl LoginRegistry {
             if let Some(m) = &p.message {
                 e.view.detail = tamma_core::redact::sanitize(m, 256);
             }
+            if let Some(awaiting) = p.awaiting_code {
+                e.view.awaiting_code = awaiting;
+            }
+        }
+    }
+
+    /// Where a pending session's pasted code goes.
+    pub fn inbox(&self, login_id: &str) -> Option<crate::drivers::antigravity_login::CodeInbox> {
+        self.lock().get(login_id).map(|e| e.inbox.clone())
+    }
+
+    /// Hands a pasted code to a pending session that waits for one. The code is checked and
+    /// kept only in memory until `agy` reads it; no error or view ever includes it.
+    pub fn submit_code(&self, login_id: &str, code: &str) -> Result<LoginView, HubError> {
+        use crate::drivers::antigravity_login::CodeRefused;
+        let mut g = self.lock();
+        let e = g
+            .get_mut(login_id)
+            .ok_or_else(|| HubError::not_found("unknown login session"))?;
+        if e.view.status != LoginStatus::Pending {
+            return Err(HubError::invalid("this sign-in has already finished"));
+        }
+        match e.inbox.submit(code) {
+            Ok(()) => {
+                e.view.awaiting_code = false;
+                e.view.detail = "Checking the code".into();
+                Ok(e.view.clone())
+            }
+            Err(CodeRefused::NotWaiting) => {
+                Err(HubError::invalid("this sign-in isn't waiting for a code"))
+            }
+            Err(CodeRefused::NotACode) => Err(HubError::invalid(
+                "that doesn't look like the code from the Google page; copy it again",
+            )),
         }
     }
 
@@ -1126,6 +1193,7 @@ impl LoginRegistry {
         let mut g = self.lock();
         let e = g.get_mut(login_id)?;
         e.view.finished_at_ms = Some(now_ms);
+        e.view.awaiting_code = false;
         match result {
             Ok(o) => {
                 e.view.status = LoginStatus::Completed;
@@ -1191,6 +1259,39 @@ impl LoginRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pasted_code_goes_only_to_the_waiting_sign_in() {
+        let r = LoginRegistry::default();
+        let (v, _, _) = r.begin("agy-work", LoginMethod::AcpAuthenticate, 1);
+        let canary = "4/registry-canary";
+        let err = r.submit_code(&v.login_id, canary).unwrap_err();
+        assert!(!err.message.contains("canary"), "{}", err.message);
+        r.inbox(&v.login_id).unwrap().expect(
+            crate::drivers::antigravity_login::parse_authorization_url(
+                "https://accounts.google.com/o/oauth2/auth?response_type=code\
+                 &redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=s",
+            )
+            .unwrap(),
+        );
+        r.progress(
+            &v.login_id,
+            &LoginProgress {
+                awaiting_code: Some(true),
+                ..LoginProgress::default()
+            },
+        );
+        assert!(r.get(&v.login_id).unwrap().awaiting_code);
+        let err = r
+            .submit_code(&v.login_id, "not a code canary!")
+            .unwrap_err();
+        assert!(!err.message.contains("canary"), "{}", err.message);
+        let view = r.submit_code(&v.login_id, canary).unwrap();
+        assert!(!view.awaiting_code);
+        assert!(!serde_json::to_string(&view).unwrap().contains("canary"));
+        assert!(!format!("{:?}", r.entries).contains("canary"));
+        assert!(r.submit_code("nope", canary).is_err());
+    }
 
     #[test]
     fn verification_uri_extraction_drops_credential_urls() {
@@ -1274,6 +1375,7 @@ mod tests {
                 verification_uri: Some("https://auth.example.com/device".into()),
                 user_code: Some("ABCD-EFGH".into()),
                 message: None,
+                awaiting_code: None,
             },
         );
         assert_eq!(

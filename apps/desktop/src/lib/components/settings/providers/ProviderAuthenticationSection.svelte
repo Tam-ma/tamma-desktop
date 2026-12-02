@@ -10,6 +10,7 @@
   import { t } from "../../../i18n/i18n.svelte";
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
+  import AgyUpdates from "./AgyUpdates.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import { cannotRunReason, type ProviderDetection, type ProviderInstance } from "./providerStatus";
 
@@ -145,6 +146,8 @@
           {:else}
             Signed in via {driverLabel} CLI{detection.authMethod ? ` (${detection.authMethod})` : ""}.
           {/if}
+        {:else if detection.loginFlow === "code"}
+          <span data-testid="provider-code-sign-in">{t("provider.codeSignIn.hint")}</span>
         {:else if detection.usesApiKey}
           <span data-testid="provider-uses-api-key">{t("provider.usesApiKeyDetail")}</span>
           To use your subscription instead, run <code class="font-mono text-fg">{loginCmd}</code> in the terminal.
@@ -193,6 +196,10 @@
       {/if}
     </div>
   </div>
+
+  {#if instance.driver === "antigravity" && installed}
+    <AgyUpdates instanceId={instance.instanceId} {daemonOffline} onUpdated={onRefreshDetection} />
+  {/if}
 
   {#if terminalOpen}
     <ProviderAuthTerminal

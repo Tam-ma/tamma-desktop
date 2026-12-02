@@ -65,7 +65,7 @@ export interface LimitAccount {
   checkEnabled?: boolean;
   probeSupported?: boolean;
   reason?: string;
-  /** Stable reason code when `reason` is `cannot_run` (e.g. `agy_shared_sign_in`). */
+  /** Stable reason code when `reason` is `cannot_run` (e.g. `agy_sign_in_unconfirmed`). */
   code?: string;
   failure?: string;
   /** Next plan renewal, where the tool exposes it. */

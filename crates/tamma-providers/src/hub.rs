@@ -592,8 +592,8 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "quota_exhausted" => "is out of quota",
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
-        crate::drivers::antigravity_layout::SHARED_SIGN_IN_CODE => {
-            "can't run with this agy version"
+        crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE => {
+            "couldn't confirm it was using its own sign-in"
         }
         _ => "cannot run right now",
     }
@@ -3906,7 +3906,9 @@ impl ProviderHub {
         let mut reset = None;
         // The probe got as far as the tool (whatever it answered): the account can run again,
         // e.g. after agy was downgraded. A refusal records its reason below.
-        if !matches!(&result, Err(e) if e.kind == ErrorKind::CannotRun) {
+        // An unsupported check never ran the tool, so it says nothing either way.
+        if !matches!(&result, Err(e) if matches!(e.kind, ErrorKind::CannotRun | ErrorKind::Unsupported))
+        {
             inner.state.usage_mut(&current).cannot_run = None;
         }
         match result {
@@ -6010,16 +6012,8 @@ impl ProviderHub {
         let (inst, ctx) = self.live_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
-        let refusal = crate::drivers::antigravity_layout::shared_sign_in_refusal(&ctx);
-        self.note_cannot_run(
-            &inst,
-            refusal
-                .as_ref()
-                .and_then(|e| e.code)
-                .map(crate::driver::ReasonCode::as_str),
-        );
-        let auth = if let Some(e) = &refusal {
-            crate::setup::AuthStatus::cannot_run(e)
+        let auth = if let Some(status) = crate::setup::own_sign_in_file_status(&ctx) {
+            status
         } else if self.acp_verified(&ctx) {
             crate::setup::AuthStatus::new(
                 crate::setup::AuthState::Authenticated,
@@ -6062,6 +6056,11 @@ impl ProviderHub {
             let generation = inst.credential_generation;
             let nonce = inst.instance_nonce.clone();
             let identity = AcpLoginIdentity::from_context(&ctx);
+            // A separate Antigravity account on agy 1.5.22+ signs in with a pasted code.
+            let code_inbox = (inst.driver == crate::ids::DriverKind::Antigravity
+                && crate::drivers::antigravity_layout::account_needs_file_sign_in(&ctx))
+            .then(|| self.logins.inbox(&view.login_id))
+            .flatten();
             let spawned = std::thread::Builder::new()
                 .name("tamma-provider-login".into())
                 .spawn(move || {
@@ -6072,7 +6071,18 @@ impl ProviderHub {
                             hub.logins.progress(&progress_id, &p);
                         }
                     };
-                    let result = driver.login(&ctx, &control, &progress);
+                    let result = match &code_inbox {
+                        Some(inbox) => crate::drivers::antigravity_login::run(
+                            &ctx,
+                            &control,
+                            inbox,
+                            crate::drivers::antigravity_login::BrowserHelper::this_program()
+                                .as_ref(),
+                            crate::drivers::antigravity_login::SIGN_IN_TIMEOUT,
+                            &progress,
+                        ),
+                        None => driver.login(&ctx, &control, &progress),
+                    };
                     if let Some(hub) = weak.upgrade() {
                         let instance_id = ctx.instance.instance_id.to_string();
                         // Only a sign-in that was applied to this very account: a stale one
@@ -6159,6 +6169,8 @@ impl ProviderHub {
         {
             let u = inner.state.usage_mut(&inst);
             u.probe_supported = None;
+            // Signed in again: an account set aside for its sign-in is tried again.
+            u.cannot_run = None;
             if u.unavailable == Some(Unavailability::AuthRequired) {
                 u.unavailable = None;
             }
@@ -6218,6 +6230,62 @@ impl ProviderHub {
     /// `provider.account.login.cancel`.
     pub fn login_cancel(&self, login_id: &str) -> Result<Value, HubError> {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
+    }
+
+    /// The `agy` an Antigravity account runs, and the environment to ask it with (no secrets).
+    fn agy_program(&self, id: &str) -> Result<(String, Vec<(String, String)>), HubError> {
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
+        if inst.driver != crate::ids::DriverKind::Antigravity {
+            return Err(HubError::invalid("this account doesn't use agy"));
+        }
+        let program = crate::drivers::antigravity_layout::program(&ctx);
+        let env: Vec<(String, String)> = ctx.env.vars().clone().into_iter().collect();
+        let resolved = crate::detect::resolve_executable_in_env(&program, &env, cfg!(windows))
+            .filter(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")))
+            .ok_or_else(|| HubError::not_found("agy was not found for this account"))?;
+        Ok((resolved.to_string_lossy().into_owned(), env))
+    }
+
+    fn agy_installed_version(program: &str, env: &[(String, String)]) -> Option<String> {
+        let out = crate::detect::run_probe_command(
+            program,
+            &["--version".to_owned()],
+            env,
+            None,
+            crate::detect::VERSION_PROBE_TIMEOUT,
+        )
+        .ok()?;
+        crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
+    }
+
+    /// `provider.account.agy.version`: the installed `agy` version and the newest one listed
+    /// ([`crate::drivers::agy_updates::latest_listed`]). Nothing is updated.
+    pub fn agy_version(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env);
+        let listed = crate::drivers::agy_updates::latest_listed();
+        let newer = matches!((&installed, &listed), (Some(i), Some(l))
+            if crate::drivers::agy_updates::is_newer(i, l));
+        Ok(json!({"installed": installed, "latest_listed": listed, "newer_listed": newer}))
+    }
+
+    /// `provider.account.agy.update`: runs `agy update` once, because the person pressed
+    /// **Update agy**. Tamma never updates `agy` on its own.
+    pub fn agy_update(&self, id: &str) -> Result<Value, HubError> {
+        let (program, env) = self.agy_program(id)?;
+        crate::drivers::agy_updates::run_update(
+            &program,
+            &env,
+            crate::drivers::agy_updates::UPDATE_TIMEOUT,
+        )
+        .map_err(|e| HubError::internal(e.message))?;
+        Ok(json!({"updated": true, "installed": Self::agy_installed_version(&program, &env)}))
+    }
+
+    /// `provider.account.login.submit_code`: the code from the Google page, for a pending
+    /// sign-in that waits for one. It goes only to `agy`: never to an event, a log or an error.
+    pub fn login_submit_code(&self, login_id: &str, code: &str) -> Result<Value, HubError> {
+        Ok(json!({"login": self.logins.submit_code(login_id, code)?}))
     }
 
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
@@ -6596,6 +6664,7 @@ impl ProviderHub {
                 &env_vars,
                 Some(&ctx.profile_root),
                 crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home),
+                crate::drivers::antigravity_layout::own_folder(&ctx).as_deref(),
                 now,
             );
             let same_binary = spec
@@ -6691,19 +6760,15 @@ impl ProviderHub {
                     HubError::not_found(format!("`{name}` was not found on PATH"))
                 })?
         };
-        // Signing a separate account in on an `agy` that shares one sign-in would replace this
-        // computer's own Antigravity sign-in.
+        // A separate account on agy 1.5.22+ never signs in from a terminal (that would use this
+        // computer's sign-in): it pastes the code from the Google page (`login_start`).
         if inst.driver == crate::ids::DriverKind::Antigravity
-            && crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home)
-            && crate::drivers::antigravity_layout::layout(
+            && crate::drivers::antigravity_layout::needs_file_sign_in(
+                &ctx,
                 &resolved.to_string_lossy(),
-                ctx.env.vars(),
-            ) == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+            )
         {
-            let refusal = crate::drivers::antigravity_layout::shared_sign_in_error();
-            self.note_cannot_run(&inst, refusal.code.map(crate::driver::ReasonCode::as_str));
-            return Err(HubError::invalid(refusal.message)
-                .with_data(json!({"reason": "cannot_run", "code": refusal.code})));
+            return Ok(None);
         }
         let path = resolved.to_string_lossy();
         let login_args: Vec<String> =
@@ -6946,13 +7011,16 @@ mod account_reuse_tests {
 
     #[test]
     fn an_account_that_cannot_run_says_why_in_the_chat_note() {
-        let code = crate::drivers::antigravity_layout::SHARED_SIGN_IN_CODE;
+        let code = crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE;
         let err = HubError::invalid("x")
             .with_data(json!({"exclusions": [{"reason": "cannot_run", "code": code}]}));
         assert_eq!(pin_exclusion(&err), code);
-        let failed = crate::drivers::antigravity_layout::shared_sign_in_error();
+        let failed = crate::drivers::antigravity_layout::sign_in_unconfirmed();
         assert_eq!(pin_error_reason(&failed), code);
-        assert_eq!(pin_fallback_phrase(code), "can't run with this agy version");
+        assert_eq!(
+            pin_fallback_phrase(code),
+            "couldn't confirm it was using its own sign-in"
+        );
         assert_eq!(
             pin_error_reason(&ProviderError::new(ErrorKind::AuthExpired, "x")),
             "auth_required"

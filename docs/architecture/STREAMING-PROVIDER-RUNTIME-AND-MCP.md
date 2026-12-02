@@ -128,6 +128,7 @@ A transport without a quiet endpoint (Codex `exec`, missing app-server methods) 
   * ACP drivers run `authenticate`.
   * HTTP drivers validate the already-bound credential against the endpoint.
 * **`provider.account.login.status`** reports the attempt as `pending`, `completed`, `failed` or `cancelled`. While pending it can carry the verification page (https or loopback only, with sensitive query strings dropped) and the one-time device code. Neither is persisted to the event store.
+* **`provider.account.login.submit_code`** (Desktop session only) hands the code from the Google page to a pending sign-in that waits for one: a separate Antigravity account on `agy` 1.5.22 and later. The code is checked, written to `agy`'s input and dropped; it never reaches an event, a log, an error or the login view.
 * `AuthRequired` clears only on a verified completion, and only if the credential generation is unchanged.
 
 ### Streaming turn RPCs (`crates/tamma-providers/src/turns.rs`, `crates/tammad/src/ipc/providers.rs`)

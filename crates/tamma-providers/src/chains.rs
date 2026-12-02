@@ -866,7 +866,7 @@ mod tests {
         );
         cfg.upsert(c.clone(), None, None, &r).unwrap();
         let mut blocked = UsageState::new(0);
-        blocked.cannot_run = Some("agy_shared_sign_in".into());
+        blocked.cannot_run = Some("agy_sign_in_unconfirmed".into());
         let o = O {
             reg: &r,
             usage: BTreeMap::from([("claude-work".to_owned(), blocked)]),
@@ -877,12 +877,12 @@ mod tests {
         assert_eq!(
             d[0].exclusions,
             vec![Exclusion::CannotRun {
-                code: "agy_shared_sign_in".into()
+                code: "agy_sign_in_unconfirmed".into()
             }]
         );
         assert_eq!(
             serde_json::to_value(&d[0].exclusions[0]).unwrap(),
-            serde_json::json!({"reason": "cannot_run", "code": "agy_shared_sign_in"})
+            serde_json::json!({"reason": "cannot_run", "code": "agy_sign_in_unconfirmed"})
         );
         assert!(d[1].eligible, "the next account takes the work");
     }

@@ -16,11 +16,12 @@
 //! sessions it created, so a resumed session on the same process needs no `session/load`.
 //!
 //! Antigravity additionally gets [`antigravity_launch_env`]: file-backed credential storage (no
-//! shared macOS keychain entry across accounts), ambient Google credentials stripped, and only the
-//! user-global *skills* directories linked into the private profile (MCP servers, hooks and rules
-//! in the real `~/.gemini` stay out). That keeps accounts apart only on `agy` 1.5.21 and
-//! earlier: from 1.5.22 every folder shares one sign-in, so a separate account is refused before
-//! launch ([`antigravity_layout`]). Antigravity cannot roll back its conversation, so
+//! shared macOS keychain entry across accounts), ambient Google credentials stripped, and only an
+//! allowlist of instructions and skills shared from the real `~/.gemini`
+//! ([`super::antigravity_skills`]; MCP servers, hooks, settings and sign-ins stay out). On `agy`
+//! 1.5.22 and later a separate account also gets its own folder and sign-in file, and each new
+//! process must show in its own log that it used that file before the first prompt
+//! ([`antigravity_layout`]). Antigravity cannot roll back its conversation, so
 //! `native_rollback` is `false` and rollback is refused before any effect.
 
 use std::collections::BTreeMap;
@@ -37,7 +38,7 @@ use crate::driver::{
     TurnExecutionContext, TurnOutcome, TurnRequest,
 };
 use crate::drivers::antigravity_errors;
-use crate::drivers::antigravity_layout::{self, AgyLayout};
+use crate::drivers::antigravity_layout;
 use crate::drivers::codex::{
     absolute_config_path, add_usage, call_error, cancelled, finish_turn, pool_slot, prompt_text,
     str_at, u64_at, CallError, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch,
@@ -75,71 +76,13 @@ pub const ANTIGRAVITY_STRIPPED_ENV: &[&str] = &[
     "AGY_ACP_FORCE_FILE_STORAGE",
     "ANTIGRAVITY_HARNESS_PATH",
     "BROWSER",
+    "SSH_CONNECTION",
+    "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
+    "AGY_CLI_DISABLE_AUTO_UPDATE",
 ];
 
 fn wall_now() -> i64 {
     crate::clock::Clock::now_ms(&crate::clock::SystemClock)
-}
-
-/// The two user-global skill directories under a Gemini home.
-fn skill_dirs(gemini_home: &Path) -> [PathBuf; 2] {
-    [
-        gemini_home.join("config").join("skills"),
-        gemini_home.join("antigravity-cli").join("skills"),
-    ]
-}
-
-#[cfg(unix)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, link)
-}
-
-#[cfg(windows)]
-fn link_dir(target: &Path, link: &Path) -> std::io::Result<()> {
-    std::os::windows::fs::symlink_dir(target, link)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn link_dir(_target: &Path, _link: &Path) -> std::io::Result<()> {
-    Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-}
-
-/// Links `<user_home>/.gemini/{config,antigravity-cli}/skills` into the private Gemini home.
-/// Nothing else from the real `~/.gemini` (MCP servers, hooks, rules, credentials) is linked.
-/// Returns the links that now point at user skills. Failures are non-fatal.
-pub fn link_antigravity_user_skills(gemini_home: &Path, user_home: &Path) -> Vec<PathBuf> {
-    let links = skill_dirs(gemini_home);
-    let targets = skill_dirs(&user_home.join(".gemini"));
-    let mut linked = Vec::new();
-    for (link, target) in links.iter().zip(targets.iter()) {
-        let existing = std::fs::read_link(link).ok();
-        if !target.is_dir() {
-            // A dangling link would make the harness's own mkdir fail.
-            if existing.is_some() {
-                let _ = std::fs::remove_file(link);
-            }
-            continue;
-        }
-        if existing.as_deref() == Some(target.as_path()) {
-            linked.push(link.clone());
-            continue;
-        }
-        if existing.is_some() {
-            let _ = std::fs::remove_file(link);
-        } else if link.is_dir() {
-            // An empty placeholder from a launch without the link; never delete content.
-            if std::fs::remove_dir(link).is_err() {
-                continue;
-            }
-        }
-        if let Some(parent) = link.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if link_dir(target, link).is_ok() {
-            linked.push(link.clone());
-        }
-    }
-    linked
 }
 
 fn private_dir(path: &Path) -> Result<(), ProviderError> {
@@ -202,7 +145,7 @@ pub fn antigravity_launch_env(
         let _ = std::fs::write(&settings, "{\"auth\":{\"type\":\"oauth-personal\"}}\n");
     }
     if let Some(home) = user_home(ctx) {
-        link_antigravity_user_skills(&gemini_home, &home);
+        super::antigravity_skills::share_user_entries(&gemini_home, &home);
     }
     env.insert(
         "GEMINI_HOME".into(),
@@ -604,10 +547,16 @@ impl AcpDriver {
         ctx: &DriverContext,
         fresh: bool,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
-        // Antigravity: `agy usage --json`, only for an account that can run (the launch check
-        // refuses a separate account on an agy that shares one sign-in, before agy starts).
+        // Antigravity: `agy usage --json`. It has no way to name a folder, so it would answer
+        // for this computer's account: never run for a separate account on 1.5.22+, which
+        // falls back to "out until" from the errors its turns get.
         if self.kind == DriverKind::Antigravity {
             let launch = self.launch(ctx)?;
+            if antigravity_layout::needs_file_sign_in(ctx, &launch.program) {
+                return Err(ProviderError::unsupported(
+                    "agy cannot report limits for a separate account",
+                ));
+            }
             if Path::new(&launch.program)
                 .file_stem()
                 .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
@@ -683,21 +632,34 @@ impl AcpDriver {
 
     fn launch(&self, ctx: &DriverContext) -> Result<RpcLaunch, ProviderError> {
         let program = self.program(ctx)?;
-        // An account with its own sign-in never runs on an `agy` that would use this computer's
-        // sign-in instead: turns, sign-in, checks and model lists all start here.
-        if self.kind == DriverKind::Antigravity
-            && antigravity_layout::wants_own_sign_in(&ctx.instance.account_home)
-            && antigravity_layout::layout(&program, ctx.env.vars()) == AgyLayout::SharedSignIn
-        {
-            return Err(antigravity_layout::shared_sign_in_error());
-        }
-        let env = match self.kind {
+        let mut env = match self.kind {
             DriverKind::Antigravity => antigravity_launch_env(ctx)?,
             _ => ctx.env.vars().clone(),
         };
         let tamma_args = (self.kind == DriverKind::Antigravity)
             .then(|| antigravity_layout::launch_args(ctx, &program))
             .flatten();
+        if self.kind == DriverKind::Antigravity {
+            // Updates happen only when the person asks, from Settings.
+            env.insert(
+                antigravity_layout::DISABLE_AUTO_UPDATE_ENV.into(),
+                "true".into(),
+            );
+            // A separate account on 1.5.22+: its own folder, its own sign-in file, never the
+            // keyring. Turns, checks and model lists all start here.
+            if antigravity_layout::needs_file_sign_in(ctx, &program) {
+                let folder = antigravity_layout::own_folder(ctx)
+                    .filter(|_| tamma_args.is_some())
+                    .ok_or_else(|| {
+                        ProviderError::new(
+                            ErrorKind::CannotRun,
+                            "Tamma can't start this separate Antigravity account: its folder is \
+                             unknown, or it has agy arguments of its own",
+                        )
+                    })?;
+                antigravity_layout::own_sign_in_env(&mut env, &folder);
+            }
+        }
         Ok(RpcLaunch {
             args: if let Some(args) = tamma_args {
                 args
@@ -724,6 +686,11 @@ impl AcpDriver {
             return Ok((conn, slot));
         }
         let mut conn = RpcConn::new(self.launcher.launch(&launch)?, true);
+        if self.kind == DriverKind::Antigravity
+            && antigravity_layout::needs_file_sign_in(ctx, &launch.program)
+        {
+            conn.sign_in_proof = antigravity_layout::own_folder(ctx);
+        }
         let init = json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
             "clientCapabilities": {
@@ -758,6 +725,28 @@ impl AcpDriver {
         }
         conn.agent = v;
         Ok((conn, slot))
+    }
+
+    /// For a process that still owes proof of its own sign-in ([`RpcConn::sign_in_proof`]):
+    /// reads that process's own `agy` log. On failure the process is stopped.
+    fn confirm_sign_in(conn: &mut RpcConn) -> Result<(), ProviderError> {
+        let Some(folder) = conn.sign_in_proof.clone() else {
+            return Ok(());
+        };
+        match antigravity_layout::confirm_own_sign_in(
+            &folder,
+            conn.pid(),
+            antigravity_layout::LOG_CHECK_TIMEOUT,
+        ) {
+            Ok(()) => {
+                conn.sign_in_proof = None;
+                Ok(())
+            }
+            Err(e) => {
+                conn.kill();
+                Err(e)
+            }
+        }
     }
 
     fn rpc_failure(r: &crate::drivers::codex::RpcError) -> ProviderError {
@@ -849,6 +838,9 @@ impl AcpDriver {
                 (id, v.get("models").cloned().unwrap_or(Value::Null))
             }
         };
+        // A separate account's new process: its own log must say the sign-in came from the
+        // account's file before anything is sent.
+        Self::confirm_sign_in(conn)?;
         conn.sessions.insert(session_id.clone());
         if let Some(model) = model {
             let current = str_at(&models, "currentModelId");
@@ -1266,7 +1258,7 @@ impl AcpDriver {
                 "The agent did not open a session.",
             ));
         }
-        Ok(())
+        Self::confirm_sign_in(conn)
     }
 
     /// Discover the vendor's terminal method only on explicit sign-in. The executable
@@ -1392,7 +1384,10 @@ impl ProviderDriver for AcpDriver {
     /// (`agentCapabilities._meta.models`); no session is created to list them.
     fn discover_models(&self, ctx: &DriverContext) -> Result<Vec<String>, ProviderError> {
         let launch = self.launch(ctx)?;
+        // `agy models` has no way to name a folder: a separate account on 1.5.22+ lists the
+        // models `initialize` advertises (or the built-in list) instead.
         if self.kind == DriverKind::Antigravity
+            && !antigravity_layout::needs_file_sign_in(ctx, &launch.program)
             && Path::new(&launch.program)
                 .file_stem()
                 .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
@@ -1436,6 +1431,15 @@ impl ProviderDriver for AcpDriver {
         cancel: &crate::driver::TurnControl,
         progress: &dyn Fn(crate::setup::LoginProgress),
     ) -> Result<crate::setup::LoginOutcome, ProviderError> {
+        // A separate account on agy 1.5.22+ signs in with a code pasted in Settings
+        // (`antigravity_login`), never through the agent.
+        if self.kind == DriverKind::Antigravity
+            && antigravity_layout::account_needs_file_sign_in(ctx)
+        {
+            return Err(ProviderError::unsupported(
+                "sign in to this account with the code from the Google page, in Settings",
+            ));
+        }
         self.with_agent(ctx, cancel, |conn, init| {
             let methods: Vec<String> = init
                 .get("authMethods")

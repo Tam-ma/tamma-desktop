@@ -262,12 +262,12 @@ describe("ProvidersSettingsPanel", () => {
       const instance = normalizeProviderInstance({instance_id:"agy-work", driver:"antigravity", display_name:"Antigravity", account_home:"isolated"})!;
       const detection = normalizeDetection({
         driver:instance.driver, installed:true, binary_name:"agy", auth_state:"cannot_run",
-        auth_reason:"agy_shared_sign_in", login_command:["agy","acp","--login"],
+        auth_reason:"agy_sign_in_unconfirmed", login_command:["agy","acp","--login"],
       })!;
       const refresh = vi.fn();
       render(ProviderAuthenticationSection, {instance, detection, autoOpenTerminal:true, onRefreshDetection:refresh});
       expect(screen.getByTestId("provider-cannot-run")).toHaveTextContent("Needs attention");
-      expect(screen.getByTestId("provider-auth-section")).toHaveTextContent("Switch this account to the normal sign-in");
+      expect(screen.getByTestId("provider-auth-section")).toHaveTextContent("Sign in to this account again");
       expect(screen.queryByTestId("provider-signin-btn")).toBeNull();
       expect(screen.queryByText(/acp --login/)).toBeNull();
       expect(screen.queryByText(/Not signed in/)).toBeNull();

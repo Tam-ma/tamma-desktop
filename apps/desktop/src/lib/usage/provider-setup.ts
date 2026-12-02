@@ -36,6 +36,8 @@ export interface LoginView {
   status: LoginStatus;
   verificationUri: string | null;
   userCode: string | null;
+  /** Waits for the code from the Google page (`provider_login_submit_code`). */
+  awaitingCode: boolean;
   detail: string;
   verified: boolean;
 }
@@ -82,6 +84,7 @@ export function normalizeLogin(raw: unknown): LoginView | null {
     status: oneOf(v["status"], LOGIN_STATES, "failed"),
     verificationUri: safeVerificationUri(v["verification_uri"]),
     userCode: safeUserCode(v["user_code"]),
+    awaitingCode: v["awaiting_code"] === true,
     detail: s(v["detail"]),
     verified: b(v["verified"]),
   };

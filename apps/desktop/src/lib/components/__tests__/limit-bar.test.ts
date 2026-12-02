@@ -49,9 +49,9 @@ describe("the limits of an account that can't run", () => {
     const { usage } = await import("../../stores/usage.svelte");
     const { normalizeQuotaSnapshot } = await import("../../usage/limits");
     const AccountLimits = (await import("../usage/AccountLimits.svelte")).default;
-    usage.snapshot = normalizeQuotaSnapshot({ accounts: [{ instance_id: "agy", status: "cannot_run", check_enabled: true, unavailable: { reason: "cannot_run", code: "agy_shared_sign_in" } }] });
+    usage.snapshot = normalizeQuotaSnapshot({ accounts: [{ instance_id: "agy", status: "cannot_run", check_enabled: true, unavailable: { reason: "cannot_run", code: "agy_sign_in_unconfirmed" } }] });
     render(AccountLimits, { id: "agy" });
-    expect(screen.getByTestId("limits-cannot-run")).toHaveTextContent("Switch this account to the normal sign-in");
+    expect(screen.getByTestId("limits-cannot-run")).toHaveTextContent("Sign in to this account again");
     expect(screen.queryByText("Sign in to check limits")).toBeNull();
     usage.snapshot = null;
   });

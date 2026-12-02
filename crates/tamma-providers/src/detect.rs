@@ -49,6 +49,10 @@ pub struct DriverDetection {
     pub auth_reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_command: Option<Vec<String>>,
+    /// How this account signs in when it is not the terminal: `code` for a separate Antigravity
+    /// account on `agy` 1.5.22+, which pastes the code from the Google page in Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_flow: Option<String>,
     pub checked_at_ms: i64,
 }
 
@@ -590,19 +594,20 @@ pub fn detect_driver(
     cwd: Option<&Path>,
     now_ms: i64,
 ) -> DriverDetection {
-    detect_account(driver, binary_override, env, cwd, false, now_ms)
+    detect_account(driver, binary_override, env, cwd, false, None, now_ms)
 }
 
 /// [`detect_driver`] for one account. `own_sign_in` is set for an account that keeps a sign-in
-/// of its own (a separate account, or an existing folder). For Antigravity that is decided from
-/// `--version` alone: on an `agy` that shares one sign-in, no status command runs at all (it
-/// would answer as this computer's account), and the account cannot run.
+/// of its own (a separate account, or an existing folder), and `own_folder` is that folder. For
+/// Antigravity 1.5.22+ (decided from `--version`), no status command runs at all (it would
+/// answer as this computer's account): the account's own sign-in file decides.
 pub fn detect_account(
     driver: &DriverKind,
     binary_override: Option<&str>,
     env: &[(String, String)],
     cwd: Option<&Path>,
     own_sign_in: bool,
+    own_folder: Option<&Path>,
     now_ms: i64,
 ) -> DriverDetection {
     let candidates = driver_binary_candidates(driver);
@@ -657,6 +662,7 @@ pub fn detect_account(
             auth_detail: detail,
             auth_reason: None,
             login_command,
+            login_flow: None,
             checked_at_ms: now_ms,
         };
     };
@@ -706,28 +712,40 @@ pub fn detect_account(
             auth_detail: version_err.unwrap_or_else(|| "CLI not found.".to_owned()),
             auth_reason: None,
             login_command,
+            login_flow: None,
             checked_at_ms: now_ms,
         };
     }
 
+    // A separate account on agy 1.5.22+: its own sign-in file decides, and nothing is run
+    // (`agy models` would answer as this computer's account).
     if own_sign_in
         && *driver == DriverKind::Antigravity
         && crate::drivers::antigravity_layout::layout_of(&resolved_str, version.as_deref())
-            == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+            == crate::drivers::antigravity_layout::AgyLayout::KeyringSignIn
     {
-        let refusal = crate::drivers::antigravity_layout::shared_sign_in_error();
+        let signed_in = own_folder.is_some_and(crate::drivers::antigravity_layout::sign_in_file_ok);
         return DriverDetection {
             driver: driver.wire(),
             binary_name,
             binary_path: Some(resolved_str),
             installed,
             version,
-            auth_state: AuthState::CannotRun,
+            auth_state: if signed_in {
+                AuthState::Authenticated
+            } else {
+                AuthState::Required
+            },
             auth_method: None,
             auth_email: None,
-            auth_detail: refusal.message,
-            auth_reason: refusal.code.map(|c| c.as_str().to_owned()),
+            auth_detail: if signed_in {
+                "Signed in with this account's own sign-in.".to_owned()
+            } else {
+                "Not signed in. Sign in with the code from the Google page.".to_owned()
+            },
+            auth_reason: None,
             login_command: None,
+            login_flow: Some("code".to_owned()),
             checked_at_ms: now_ms,
         };
     }
@@ -780,6 +798,7 @@ pub fn detect_account(
         auth_detail: auth.detail,
         auth_reason: auth.code,
         login_command,
+        login_flow: None,
         checked_at_ms: now_ms,
     }
 }

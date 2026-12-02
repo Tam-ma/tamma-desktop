@@ -104,6 +104,13 @@ fn print_json(value: serde_json::Value) {
 }
 
 fn main() -> ExitCode {
+    // `agy` runs this program as its `BROWSER` while a separate Antigravity account signs in:
+    // it only reports the link back, and never opens anything.
+    let argv: Vec<OsString> = std::env::args_os().collect();
+    if let Some(line) = tamma_providers::drivers::antigravity_login::helper_line(&argv) {
+        eprintln!("{line}");
+        return ExitCode::SUCCESS;
+    }
     // Read the local time zone while the process is still single-threaded: limit messages
     // print reset times in local time with no zone.
     tamma_providers::limits::capture_local_offset();

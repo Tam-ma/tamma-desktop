@@ -19,6 +19,8 @@
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |
+//! | `provider.account.login.submit_code` | The code from the Google page for a pending separate-Antigravity sign-in; kept in memory only and never echoed (Desktop session only) |
+//! | `provider.account.agy.version` / `agy.update` | The installed `agy` version and the newest one listed; `agy update` on the person's request (update: Desktop session only) |
 //! | `provider.account.models.refresh` | Explicit model catalog discovery, persisted to the instance |
 //! | `provider.turn.start` | Non-blocking streaming turn (`provider.turn.event` notifications to the starting connection) |
 //! | `provider.turn.events` | Cursor-paged (optionally long-polled) buffered turn events and pending approvals |
@@ -193,6 +195,22 @@ struct LoginIdParams {
     login_id: String,
 }
 
+/// A pasted sign-in code. `Debug` never prints it.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SubmitCodeParams {
+    login_id: String,
+    code: String,
+}
+
+impl std::fmt::Debug for SubmitCodeParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SubmitCodeParams")
+            .field("login_id", &self.login_id)
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct TurnIdParams {
@@ -259,6 +277,16 @@ fn call(
         }
         "provider.account.login.cancel" => {
             hub.login_cancel(&params::<LoginIdParams>(raw)?.login_id)
+        }
+        "provider.account.login.submit_code" => {
+            let p: SubmitCodeParams = params(raw)?;
+            hub.login_submit_code(&p.login_id, &p.code)
+        }
+        "provider.account.agy.version" => {
+            hub.agy_version(&params::<InstanceParams>(raw)?.instance_id)
+        }
+        "provider.account.agy.update" => {
+            hub.agy_update(&params::<InstanceParams>(raw)?.instance_id)
         }
         "provider.account.models.refresh" => {
             hub.models_refresh(&params::<InstanceParams>(raw)?.instance_id)

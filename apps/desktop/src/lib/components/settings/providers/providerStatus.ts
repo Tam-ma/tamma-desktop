@@ -23,8 +23,10 @@ export interface ProviderDetection {
   readonly authMethod: string | null;
   readonly authEmail: string | null;
   readonly authDetail: string;
-  /** Stable reason code for `cannot_run` (e.g. `agy_shared_sign_in`). */
+  /** Stable reason code for `cannot_run` (e.g. `agy_sign_in_unconfirmed`). */
   readonly authReason?: string | null;
+  /** `code`: signs in with the code from the Google page (separate Antigravity accounts). */
+  readonly loginFlow?: "code" | null;
   /** Not signed in, but the account's Environment has a saved API key its turns use. */
   readonly usesApiKey?: boolean;
   readonly loginCommand: readonly string[] | null;
@@ -69,8 +71,8 @@ const VALID_AUTH_STATES: readonly ProviderAuthState[] = ["authenticated", "requi
 
 /** Why an account can't run, in the person's language: a known code, else a general sentence. */
 export function cannotRunReason(code: string | null | undefined): string {
-  return code === "agy_shared_sign_in"
-    ? i18n.t("provider.cannotRun.agy_shared_sign_in")
+  return code === "agy_sign_in_unconfirmed"
+    ? i18n.t("provider.cannotRun.agy_sign_in_unconfirmed")
     : i18n.t("provider.cannotRun.other");
 }
 
@@ -101,6 +103,7 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     authEmail: sOrNull(o["auth_email"]),
     authDetail: s(o["auth_detail"]),
     authReason: sOrNull(o["auth_reason"]),
+    loginFlow: o["login_flow"] === "code" && authState !== "cannot_run" ? "code" : null,
     usesApiKey: authState === "required" && o["uses_api_key"] === true,
     // An account that can't run must never be offered a sign-in command.
     loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
