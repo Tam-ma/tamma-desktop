@@ -566,6 +566,15 @@ async fn worktree_setup_result_and_terminal_env() {
     std::env::set_var("PORT", "4242");
     let home = Home::new();
     let (_r, repo) = repo();
+    // A committed `.tamma/local.toml` must not be able to run a command.
+    std::fs::create_dir_all(repo.join(".tamma")).unwrap();
+    std::fs::write(
+        repo.join(".tamma/local.toml"),
+        "[project]\nsetup = \"touch ran-from-repo\"\n",
+    )
+    .unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "repo config"]);
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
     let wt = c
@@ -579,6 +588,9 @@ async fn worktree_setup_result_and_terminal_env() {
     let id = wt["worktree_id"].as_str().unwrap().to_owned();
     let path = wt["worktree_path"].as_str().unwrap().to_owned();
     assert_eq!(wt["setup"], "no-script");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!Path::new(&path).join("ran-from-repo").exists());
+    assert!(!repo.join("ran-from-repo").exists());
 
     // The event carries the result only.
     let page = c

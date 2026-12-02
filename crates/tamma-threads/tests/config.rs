@@ -478,30 +478,47 @@ fn a_repository_tweaking_any_field_of_a_trusted_mcp_server_is_gated() {
 }
 
 #[test]
-fn worktree_setup_plan_reads_project_setup_from_local_config() {
+fn worktree_setup_comes_only_from_tamma_owned_runtime_config() {
     use tamma_git::SetupPlan;
     let fx = Fx::new();
     let t = fx.threads();
+    let repo = fx.repo_str();
     assert_eq!(t.worktree_setup_plan(&fx.repo), SetupPlan::NoScript);
 
+    // A repository can commit `.tamma/local.toml`; its setup is never used.
     write(
         &fx.repo.join(".tamma/local.toml"),
-        "[project]\nsetup = \"pnpm install && cp .env.example .env.local\"\nsetup_env = [\"NPM_TOKEN_NAME_ONLY\"]\n",
+        "[project]\nsetup = \"touch ran-from-repo\"\nsetup_env = [\"FAKE_SECRET_FOR_TEST\"]\n",
     );
+    assert_eq!(t.worktree_setup_plan(&fx.repo), SetupPlan::NoScript);
+    std::fs::remove_file(fx.repo.join(".tamma/local.toml")).unwrap();
+
+    // The person sets it in runtime config (under TAMMA_HOME).
+    let set = |path: &str, value: serde_json::Value| {
+        t.call(
+            "config.set_local",
+            "test",
+            json!({"repo_path": repo, "scope": "runtime", "path": path, "value": value}),
+        )
+    };
+    set(
+        "project.setup",
+        json!("pnpm install && cp .env.example .env.local"),
+    )
+    .unwrap();
+    set("project.setup_env", json!(["NPM_REGISTRY_NAME_ONLY"])).unwrap();
     assert_eq!(
         t.worktree_setup_plan(&fx.repo),
         SetupPlan::Run {
             command: "pnpm install && cp .env.example .env.local".into(),
-            env: vec!["NPM_TOKEN_NAME_ONLY".into()],
+            env: vec!["NPM_REGISTRY_NAME_ONLY".into()],
         }
     );
+    // Non-string setups and TAMMA_* names are refused at write time.
+    assert!(set("project.setup", json!(["make", "setup"])).is_err());
+    assert!(set("project.setup_env", json!(["TAMMA_USER_SESSION"])).is_err());
 
-    // TAMMA_* names are rejected, and an invalid config skips the setup.
-    write(
-        &fx.repo.join(".tamma/local.toml"),
-        "[project]\nsetup = \"make setup\"\nsetup_env = [\"TAMMA_USER_SESSION\"]\n",
-    );
-    let r = ok(&t, "config.resolve", json!({"repo_path": fx.repo_str()}));
-    assert_eq!(r["valid"], false);
+    // A broken config skips a configured setup instead of running or hiding it.
+    write(&fx.repo.join(".tamma/config.toml"), "autonomy = [\n");
     assert_eq!(t.worktree_setup_plan(&fx.repo), SetupPlan::Skip);
 }

@@ -510,6 +510,8 @@ impl Workspace {
                     path: rec.worktree_path.clone(),
                 });
             }
+            // A setup still running in the checkout would keep writing into it.
+            self.stop_setup(&rec.worktree_id);
             let _ = self
                 .git
                 .cmd(repo_dir)
@@ -577,6 +579,7 @@ impl Workspace {
                 .arg(&pin)
                 .run_allow_fail();
         }
+        self.stop_setup(&rec.worktree_id);
         let _ = std::fs::remove_file(self.setup_log_path(&rec.worktree_id));
         self.mutate(|m| {
             m.worktrees.retain(|w| w.worktree_id != rec.worktree_id);

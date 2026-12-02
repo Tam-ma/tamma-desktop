@@ -172,3 +172,42 @@ fn port_base_is_stable_per_worktree_and_differs_between_worktrees() {
     assert_ne!(port_base("worktree-a"), port_base("worktree-b"));
     assert_ne!(a.worktree_id, b.worktree_id);
 }
+
+#[cfg(unix)]
+#[test]
+fn removing_a_worktree_stops_its_running_setup() {
+    let fx = fx(SetupPlan::Run {
+        command: "echo $$ > .setup.pid.tmp && mv .setup.pid.tmp setup.pid && sleep 60".into(),
+        env: vec![],
+    });
+    let rec = fx.create("wf-remove");
+    let pid_file = rec.worktree_path.join("setup.pid");
+    wait_for("setup start", || pid_file.is_file());
+    let pid = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .to_owned();
+    let alive = |pid: &str| {
+        Command::new("kill")
+            .args(["-0", pid])
+            .status()
+            .unwrap()
+            .success()
+    };
+    assert!(alive(&pid));
+
+    fx.ws
+        .remove(
+            &rec.worktree_id,
+            &tamma_git::RemoveOptions {
+                force: true,
+                expected_generation: None,
+            },
+        )
+        .unwrap();
+    assert!(!alive(&pid), "setup survived its worktree");
+    // The watcher neither recreates the log nor reports on a removed worktree.
+    std::thread::sleep(Duration::from_millis(600));
+    assert!(!fx.ws.setup_log_path(&rec.worktree_id).exists());
+    assert_eq!(*fx.seen.lock().unwrap(), [SetupStatus::Started]);
+}

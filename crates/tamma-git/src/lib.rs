@@ -96,6 +96,7 @@ pub struct Workspace {
     locks: RepoLocks,
     manifest: Mutex<Manifest>,
     setup: OnceLock<setup::SetupHooks>,
+    running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
 }
 
 impl Workspace {
@@ -121,6 +122,7 @@ impl Workspace {
             locks: RepoLocks::new(),
             manifest: Mutex::new(manifest),
             setup: OnceLock::new(),
+            running_setups: Mutex::default(),
         })
     }
 

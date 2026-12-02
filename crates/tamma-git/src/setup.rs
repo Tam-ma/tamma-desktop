@@ -5,6 +5,7 @@
 //! a short allowlist, the names the project lists in `setup_env`, and the `TAMMA_*` variables.
 //! Output goes to a local log file under the registry root, never into events.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -107,8 +108,8 @@ impl Workspace {
             .join(format!("{worktree_id}.log"))
     }
 
-    /// Resolves and starts the setup for a freshly created worktree. Never fails the create:
-    /// any problem becomes [`SetupStatus::Failed`] on the record.
+    /// Resolves and starts the setup for a freshly created worktree. Never fails the create
+    /// once the checkout exists: any problem becomes [`SetupStatus::Failed`] on the record.
     pub(crate) fn start_setup(
         &self,
         rec: WorktreeRecord,
@@ -117,47 +118,73 @@ impl Workspace {
         let Some(hooks) = self.setup.get() else {
             return Ok(rec);
         };
-        let (status, child) = match (hooks.resolve)(project_root) {
-            SetupPlan::NoScript => (SetupStatus::NoScript, None),
-            SetupPlan::Skip => (SetupStatus::Skipped, None),
+        let id = rec.worktree_id.clone();
+        let log = self.setup_log_path(&id);
+        let status = match (hooks.resolve)(project_root) {
+            SetupPlan::NoScript => SetupStatus::NoScript,
+            SetupPlan::Skip => SetupStatus::Skipped,
             SetupPlan::Run { command, env } => {
                 match self.spawn_setup(&rec, project_root, &command, &env) {
-                    Ok(child) => (SetupStatus::Started, Some(child)),
+                    Ok(child) => {
+                        self.running_setups().insert(id.clone(), child);
+                        SetupStatus::Started
+                    }
                     Err(e) => {
                         let _ = append_log(
-                            &self.setup_log_path(&rec.worktree_id),
+                            &log,
                             &format!("[tamma] setup could not start: {e}\n"),
+                            true,
                         );
-                        (SetupStatus::Failed, None)
+                        SetupStatus::Failed
                     }
                 }
             }
         };
-        self.set_setup_status(&rec.worktree_id, status)?;
-        let rec = self.get(&rec.worktree_id)?;
-        (hooks.notify)(&rec, status);
-        if let Some(child) = child {
+        self.report_setup(&id, status, hooks);
+        if status == SetupStatus::Started {
             let ws = hooks.ws.clone();
-            let notify = hooks.notify.clone();
-            let id = rec.worktree_id.clone();
-            let log = self.setup_log_path(&id);
-            std::thread::Builder::new()
+            let watcher_id = id.clone();
+            let spawned = std::thread::Builder::new()
                 .name("tamma-worktree-setup".into())
-                .spawn(move || {
-                    let outcome = wait(child, SETUP_TIMEOUT);
-                    let _ = append_log(&log, &format!("\n[tamma] setup {outcome}\n"));
-                    if outcome.ok() {
-                        return;
-                    }
-                    let Some(ws) = ws.upgrade() else { return };
-                    if ws.set_setup_status(&id, SetupStatus::Failed).is_ok() {
-                        if let Ok(rec) = ws.get(&id) {
-                            notify(&rec, SetupStatus::Failed);
-                        }
-                    }
-                })?;
+                .spawn(move || watch(ws, watcher_id));
+            if let Err(e) = spawned {
+                // Nobody would enforce the timeout: stop the setup now.
+                if let Some(mut child) = self.running_setups().remove(&id) {
+                    kill_tree(&mut child);
+                }
+                let _ = append_log(
+                    &log,
+                    &format!("\n[tamma] setup stopped: no watcher ({e})\n"),
+                    false,
+                );
+                self.report_setup(&id, SetupStatus::Failed, hooks);
+            }
         }
-        Ok(rec)
+        // The checkout exists; a registry hiccup here must not fail the create.
+        Ok(self.get(&id).unwrap_or(rec))
+    }
+
+    /// Records a status and notifies, only while the worktree still exists.
+    fn report_setup(&self, worktree_id: &str, status: SetupStatus, hooks: &SetupHooks) {
+        if self.set_setup_status(worktree_id, status).is_ok() {
+            if let Ok(rec) = self.get(worktree_id) {
+                (hooks.notify)(&rec, status);
+            }
+        }
+    }
+
+    fn running_setups(&self) -> std::sync::MutexGuard<'_, HashMap<String, Child>> {
+        self.running_setups
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Stops a still-running setup (called before its worktree is removed).
+    pub(crate) fn stop_setup(&self, worktree_id: &str) {
+        let child = self.running_setups().remove(worktree_id);
+        if let Some(mut child) = child {
+            kill_tree(&mut child);
+        }
     }
 
     fn set_setup_status(&self, worktree_id: &str, status: SetupStatus) -> Result<()> {
@@ -258,20 +285,47 @@ impl std::fmt::Display for Outcome {
     }
 }
 
-fn wait(mut child: Child, timeout: Duration) -> Outcome {
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return Outcome::Exited(status),
-            Ok(None) if Instant::now() >= deadline => {
-                kill_tree(&mut child);
-                return Outcome::TimedOut;
+/// Polls the running setup until it exits or times out. A setup removed from the running set
+/// (its worktree was removed) ends the watch silently.
+fn watch(ws: Weak<Workspace>, id: String) {
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let (ws, outcome) = loop {
+        let Some(ws) = ws.upgrade() else { return };
+        let step = {
+            let mut running = ws.running_setups();
+            let Some(child) = running.get_mut(&id) else {
+                return;
+            };
+            let step = match child.try_wait() {
+                Ok(Some(status)) => Some((Outcome::Exited(status), false)),
+                Ok(None) if Instant::now() >= deadline => Some((Outcome::TimedOut, true)),
+                Ok(None) => None,
+                Err(_) => Some((Outcome::WaitFailed, true)),
+            };
+            step.map(|(outcome, kill)| (outcome, kill, running.remove(&id)))
+        };
+        match step {
+            Some((outcome, kill, child)) => {
+                if let (true, Some(mut child)) = (kill, child) {
+                    kill_tree(&mut child);
+                }
+                break (ws, outcome);
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(200)),
-            Err(_) => {
-                kill_tree(&mut child);
-                return Outcome::WaitFailed;
+            None => {
+                drop(ws);
+                std::thread::sleep(Duration::from_millis(200));
             }
+        }
+    };
+    // `create = false`: a log removed with its worktree is not recreated.
+    let _ = append_log(
+        &ws.setup_log_path(&id),
+        &format!("\n[tamma] setup {outcome}\n"),
+        false,
+    );
+    if !outcome.ok() {
+        if let Some(hooks) = ws.setup.get() {
+            ws.report_setup(&id, SetupStatus::Failed, hooks);
         }
     }
 }
@@ -297,13 +351,15 @@ fn kill_tree(child: &mut Child) {
     let _ = child.wait();
 }
 
-fn append_log(path: &Path, text: &str) -> std::io::Result<()> {
+fn append_log(path: &Path, text: &str, create: bool) -> std::io::Result<()> {
     use std::io::Write as _;
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
+    if create {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
     }
     std::fs::OpenOptions::new()
-        .create(true)
+        .create(create)
         .append(true)
         .open(path)?
         .write_all(text.as_bytes())
