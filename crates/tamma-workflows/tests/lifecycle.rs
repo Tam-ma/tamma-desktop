@@ -29,6 +29,9 @@ fn no_duplicate_turns(h: &Harness) {
 fn repair_review_revise_and_human_accept() {
     let h = Harness::new();
     let wf = h.open();
+    // Dial 40: findings (35) self-accepts; plan (45) routes acceptance to a human.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     // Research: one invalid production → one bounded repair.
     h.agent
         .push_body(K::Findings, json!({"findings": "not an array"}));
@@ -206,6 +209,8 @@ fn clarification_gate_feeds_answers_forward() {
 fn competing_task_responses_first_completion_wins() {
     let h = Harness::new();
     let wf = Arc::new(h.open());
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     let s = start(&wf, "adl.plan");
     let id = s["workflow_id"].as_str().unwrap().to_owned();
     let task = pending_task(&wf, &id);
@@ -285,6 +290,8 @@ fn fault_injection_resumes_from_latest_committed_state() {
         {
             let wf = h.open();
             wf.recover().unwrap();
+            wf.governance_dial_set(json!({"value": 40}), "local:test")
+                .unwrap();
             h.faults.arm(point, 1);
             let err = wf
                 .workflow_start(json!({"definition_id": "adl.plan", "issue_id": "ISSUE-9", "project_id": "proj"}), "local:test")
@@ -408,6 +415,9 @@ fn review_history_maps_step_ids_and_field_names_to_titles() {
 fn acceptance_card_titles_use_plain_review_numbering() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
+    // Dial 40: findings (35), test_spec (40), implement (25) auto-run; plan & diff review (45) wait.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
+        .unwrap();
     // Plan rev 1 approves, plan rev 2 (after human request_revision) approves,
     // then diff review takes round 1 (request_changes), round 2 (approve),
     // and round 2 revision (approve).

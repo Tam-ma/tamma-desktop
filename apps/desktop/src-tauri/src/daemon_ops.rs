@@ -53,12 +53,11 @@ pub struct TutorialTick {
     pub at: String,
 }
 
-/// An operator's answer to an interactive tool approval.
+/// An operator's answer to an interactive tool approval (decision 15: no session-wide allow).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionChoice {
     AllowOnce,
-    AllowSession,
     Deny,
 }
 
@@ -66,7 +65,6 @@ impl ApprovalDecisionChoice {
     fn wire(self) -> &'static str {
         match self {
             ApprovalDecisionChoice::AllowOnce => "allow_once",
-            ApprovalDecisionChoice::AllowSession => "allow_session",
             ApprovalDecisionChoice::Deny => "deny",
         }
     }
@@ -3889,7 +3887,7 @@ mod tests {
                 "provider.turn.cancel",
             ),
             (
-                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"}),
+                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_once"}),
                 "provider.turn.approval.respond",
             ),
             (
@@ -3983,6 +3981,11 @@ mod tests {
             let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(plan(&parsed).expect("valid op").0, method, "{raw}");
         }
+        // Decision 15: "allow_session" is removed and must be rejected at the host boundary.
+        assert!(
+            op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"})).is_err(),
+            "allow_session must be rejected"
+        );
     }
 
     #[test]

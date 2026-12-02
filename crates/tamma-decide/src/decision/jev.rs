@@ -223,12 +223,26 @@ impl Decider for JevDecider {
         }
 
         let abs = Self::abstract_input(req);
+        // Only canonical shipped v2 action IDs may cross the Jev boundary; arbitrary or unknown
+        // strings are omitted so concrete text can never leak via action_id.
+        let canonical_action_id = crate::matrix::shipped_matrix()
+            .canonical_action_id(&abs.action_id)
+            .map(str::to_owned);
         let state = DecisionState::Module(ModuleDecisionState {
             decision_kind: req.kind,
+            action_id: canonical_action_id,
             category: abs.category,
             level: abs.level.min(ALWAYS_HUMAN),
+            shipped_level: abs.shipped_level.min(ALWAYS_HUMAN),
+            level_source: abs.level_source,
             dial: dial.min(DIAL_MAX),
+            scope: abs.scope,
+            undo: abs.undo,
+            affects: abs.affects,
+            cost: abs.cost,
             traits: abs.traits.clone(),
+            matched_by: abs.matched_by,
+            facts_unknown: abs.facts_unknown,
             counts: abs.counts.clone(),
             stage: abs.stage,
             option_count: u8::try_from(legal.len()).unwrap_or(u8::MAX),

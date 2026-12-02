@@ -255,7 +255,7 @@ export class DemoOps {
         return { revision: 1 };
       case "routing_order_get":
         return {revision: this.rankings.length ? 1 : 0, automatic: !this.rankings.length, chain: this.rankings[0]};
-      case "governance_dial_get": return { value: this.state().autonomy };
+      case "governance_dial_get": return { value: this.state().autonomy, dial_summary: this.state().actionCatalog };
       // Demo mode has finished the automation tutorial, so the screens open for review.
       case "governance_tutorial_status":
         return { version: 1, required_version: 1, completed: true, needs_update: false, completed_version: 1, completed_at: "2026-11-28T09:00:00.000Z", level: this.state().autonomy, automation_paused: false, saved_to: "this_computer" };

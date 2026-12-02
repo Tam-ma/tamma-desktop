@@ -40,7 +40,6 @@ use tamma_computer_use::{memory_sink, Backends, ManualClock, NativeRuntime, Runt
 use tamma_workflows::documents::DocumentTypeKey;
 use tamma_workflows::governance::{
     resolve_threshold, shipped_catalog, AutonomyPolicy, Decision, ALWAYS_HUMAN,
-    PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
 };
 use tamma_workflows::ports::{ImplementPhase, Scripted};
 use tamma_workflows::visual_verify::{
@@ -542,40 +541,25 @@ fn serve_fixture(mut stream: TcpStream) {
 // =========================================================================
 
 #[test]
-fn governance_registers_provisional_browser_actions_and_launch_is_strictly_headless() {
+fn governance_registers_v2_browser_actions_and_launch_is_strictly_headless() {
     let catalog = shipped_catalog();
     let default_policy = AutonomyPolicy::default();
-    for key in [
-        ACTION_VISUAL_VERIFY,
-        ACTION_BROWSER_OPEN,
-        ACTION_BROWSER_CLICK,
-        ACTION_BROWSER_TYPE,
-        ACTION_BROWSER_SCREENSHOT,
+    for (key, expected_id, expected_level) in [
+        (ACTION_VISUAL_VERIFY, "agent.verify.visual", 35),
+        (ACTION_BROWSER_OPEN, "browser.open.local", 30),
+        (ACTION_BROWSER_CLICK, "browser.input.local", 35),
+        (ACTION_BROWSER_TYPE, "browser.input.local", 35),
+        (ACTION_BROWSER_SCREENSHOT, "browser.screenshot", 30),
     ] {
         let desc = catalog.get(key).unwrap_or_else(|| panic!("missing {key}"));
+        assert_eq!(desc.key, expected_id, "{key}");
         assert_eq!(
-            desc.shipped_min_autonomy, PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
-            "{key} should carry provisional browser automation level"
+            desc.shipped_min_autonomy, expected_level,
+            "{key} should carry v2 browser automation level"
         );
-        assert!(
-            desc.description
-                .to_ascii_lowercase()
-                .contains("provisional"),
-            "{key} description must mark provisional status"
-        );
-        let at_default =
-            resolve_threshold(catalog, &default_policy, key, default_policy.global_dial);
-        assert_eq!(
-            at_default.decision,
-            Decision::Human,
-            "{key} at default dial"
-        );
-        let at_auto = resolve_threshold(
-            catalog,
-            &default_policy,
-            key,
-            PROVISIONAL_BROWSER_AUTOMATION_LEVEL,
-        );
+        let below = resolve_threshold(catalog, &default_policy, key, expected_level - 1);
+        assert_eq!(below.decision, Decision::Human, "{key} below level");
+        let at_auto = resolve_threshold(catalog, &default_policy, key, expected_level);
         assert_eq!(at_auto.decision, Decision::Automated, "{key} at level");
     }
 
@@ -1100,7 +1084,8 @@ fn fake_broker_approval_prompt_discloses_url_and_screenshot_errors_and_validatio
     let rt = fake_native_runtime(&h.base.join("native-shot"), fake);
     let h = h.with_native(rt);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 80}), "local:test")
+    // Dial 30 < agent.verify.visual (35): accept earlier gates until visual_verify pauses.
+    wf.governance_dial_set(json!({"value": 30}), "local:test")
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/s.txt", "s\n")]);
@@ -1127,7 +1112,12 @@ fn fake_broker_approval_prompt_discloses_url_and_screenshot_errors_and_validatio
         .unwrap();
     assert_eq!(s["status"], "waiting", "{s}");
     let id = s["workflow_id"].as_str().unwrap().to_owned();
-    let task = pending_task(&wf, &id);
+    let mut task = pending_task(&wf, &id);
+    while task["action_key"] != ACTION_VISUAL_VERIFY {
+        assert!(task["task_id"].is_string(), "{task}");
+        let _ = respond(&wf, &task, "accept", json!({}));
+        task = pending_task(&wf, &id);
+    }
     assert_eq!(task["action_key"], ACTION_VISUAL_VERIFY);
     let summary = task["summary"].as_str().unwrap_or("");
     assert!(
@@ -1164,35 +1154,23 @@ fn fake_broker_approval_prompt_discloses_url_and_screenshot_errors_and_validatio
 
 #[test]
 fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_escaped_command() {
-    // 1. Catalog check: preview_command is its own command-execution action at the same default
-    //    level as `tool:shell_execute` (85 -> asks at default dial 75).
+    // 1. Catalog check: preview_command maps to v2 `preview.run` (level 35, command-execution).
     let catalog = shipped_catalog();
     let preview_desc = catalog
         .get(ACTION_PREVIEW_COMMAND)
         .expect("missing ACTION_PREVIEW_COMMAND in shipped catalog");
-    let shell_desc = catalog
-        .get("tool:shell_execute")
-        .expect("missing tool:shell_execute in shipped catalog");
+    assert_eq!(preview_desc.key, "preview.run");
     assert_eq!(preview_desc.group, "command-execution");
     assert_eq!(preview_desc.risk, "command");
-    assert_eq!(
-        preview_desc.shipped_min_autonomy,
-        shell_desc.shipped_min_autonomy
-    );
+    assert_eq!(preview_desc.shipped_min_autonomy, 35);
     let default_policy = AutonomyPolicy::default();
     assert_eq!(
-        resolve_threshold(
-            catalog,
-            &default_policy,
-            ACTION_PREVIEW_COMMAND,
-            default_policy.global_dial
-        )
-        .decision,
+        resolve_threshold(catalog, &default_policy, ACTION_PREVIEW_COMMAND, 30).decision,
         Decision::Human,
-        "preview_command must ask at default autonomy dial"
+        "preview_command must ask when dial (30) is below preview.run (35)"
     );
 
-    // 2. At dial 80 (below command-execution level 85; plan at 80 auto-accepts),
+    // 2. At dial 30 (below agent.verify.visual 35 and preview.run 35),
     //    `visual-verify` asks first, and even after the user approves `visual-verify`,
     //    `preview_command` must STILL pause on its own `ACTION_PREVIEW_COMMAND` gate BEFORE
     //    spawning any process. Both prompts must disclose the full escaped command line (never
@@ -1203,7 +1181,7 @@ fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_e
     let rt = fake_native_runtime(&h.base.join("native-preview-gate"), fake);
     let h = h.with_native(rt);
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 80}), "local:test")
+    wf.governance_dial_set(json!({"value": 30}), "local:test")
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/p.txt", "p\n")]);
@@ -1237,7 +1215,12 @@ fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_e
     );
 
     let id = s["workflow_id"].as_str().unwrap().to_owned();
-    let vv_task = pending_task(&wf, &id);
+    let mut vv_task = pending_task(&wf, &id);
+    while vv_task["action_key"] != ACTION_VISUAL_VERIFY {
+        assert!(vv_task["task_id"].is_string(), "{vv_task}");
+        let _ = respond(&wf, &vv_task, "accept", json!({}));
+        vv_task = pending_task(&wf, &id);
+    }
     assert_eq!(vv_task["action_key"], ACTION_VISUAL_VERIFY);
     let vv_summary = vv_task["summary"].as_str().unwrap_or("");
     assert!(
@@ -1295,7 +1278,7 @@ fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_e
     let rt2 = fake_native_runtime(&h2.base.join("native-preview-prompt"), fake2);
     let h2 = h2.with_native(rt2);
     let wf2 = h2.open();
-    wf2.governance_dial_set(json!({"value": 80}), "local:test")
+    wf2.governance_dial_set(json!({"value": 30}), "local:test")
         .unwrap();
     h2.implementer
         .on(ImplementPhase::Green, &[("src/p2.txt", "p2\n")]);
@@ -1322,7 +1305,12 @@ fn fake_broker_preview_command_requires_own_governance_gate_and_discloses_full_e
         .unwrap();
     assert_eq!(s2["status"], "waiting", "{s2}");
     let id2 = s2["workflow_id"].as_str().unwrap().to_owned();
-    let task2 = pending_task(&wf2, &id2);
+    let mut task2 = pending_task(&wf2, &id2);
+    while task2["action_key"] != ACTION_VISUAL_VERIFY {
+        assert!(task2["task_id"].is_string(), "{task2}");
+        let _ = respond(&wf2, &task2, "accept", json!({}));
+        task2 = pending_task(&wf2, &id2);
+    }
     assert_eq!(task2["action_key"], ACTION_VISUAL_VERIFY);
     let summary2 = task2["summary"].as_str().unwrap_or("");
     let subject_cmd2 = task2["subject"]["preview_command"].as_str().unwrap_or("");
@@ -1592,17 +1580,16 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
         "visual verify event must not leak host absolute paths"
     );
 
-    // Governance audit events recorded for each browser action used.
+    // Governance audit events recorded for each canonical v2 browser action used.
     let audited_actions: Vec<String> = events
         .iter()
         .filter(|e| e.event_type == "DECISION.AUDIT.MADE")
         .filter_map(|e| e.payload["actionId"].as_str().map(str::to_owned))
         .collect();
     for expected in [
-        ACTION_BROWSER_OPEN,
-        ACTION_BROWSER_SCREENSHOT,
-        ACTION_BROWSER_TYPE,
-        ACTION_BROWSER_CLICK,
+        "browser.open.local",
+        "browser.screenshot",
+        "browser.input.local",
     ] {
         assert!(
             audited_actions.iter().any(|a| a == expected),
@@ -2037,7 +2024,8 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
     );
 
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 80}), "local:test")
+    // Dial 30 < agent.verify.visual (35): accept earlier gates until visual_verify pauses.
+    wf.governance_dial_set(json!({"value": 30}), "local:test")
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/a.txt", "ok\n")]);
@@ -2057,10 +2045,15 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
         .unwrap();
     assert_eq!(s["status"], "waiting", "{s}");
     let id = s["workflow_id"].as_str().unwrap().to_owned();
-    let task = pending_task(&wf, &id);
+    let mut task = pending_task(&wf, &id);
+    while task["action_key"] != ACTION_VISUAL_VERIFY {
+        assert!(task["task_id"].is_string(), "{task}");
+        let _ = respond(&wf, &task, "accept", json!({}));
+        task = pending_task(&wf, &id);
+    }
     assert_eq!(
         task["action_key"], ACTION_VISUAL_VERIFY,
-        "at dial 80, provisional visual_verify (85) must ask the user"
+        "at dial 30, visual_verify (v2 level 35) must ask the user"
     );
 
     let _ = respond(&wf, &task, "accept", json!({}));

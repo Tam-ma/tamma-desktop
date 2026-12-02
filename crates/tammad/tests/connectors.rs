@@ -182,7 +182,8 @@ async fn release_demo_forges_and_stacks() {
             .gh_set_branch("acme/app", b, &git(&repo, &["rev-parse", b]));
     }
 
-    // PR creation is governed: dial 75 < 85 → human confirmation required.
+    // PR creation is governed: v2 forge.pr.create is 65 → dial 60 requires human confirmation.
+    call(&mut c, "governance.dial.set", json!({"value": 60})).await;
     let e = call_err(
         &mut c,
         "forge.pr.create",
@@ -360,7 +361,8 @@ async fn release_demo_trackers_and_publication() {
     assert_eq!(issues["issues"].as_array().unwrap().len(), 2);
     fx.fake.set_offline(false);
 
-    // Approved publication (tracker.issue.update is human at dial 75 → confirmed).
+    // Approved publication (tracker.issue.update is v2 level 60 → dial 55 requires confirmation).
+    call(&mut c, "governance.dial.set", json!({"value": 55})).await;
     let repo = stacked_repo(fx.home.dir.path());
     let src = json!({"repo_path": repo.to_string_lossy(), "path": "docs/design.md", "accepted_ref": "main"});
     let e = call_err(

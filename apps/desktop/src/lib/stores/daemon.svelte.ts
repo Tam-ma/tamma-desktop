@@ -42,7 +42,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
+import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
@@ -50,6 +50,7 @@ import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
   DEFAULT_AGENT_MESSAGING_SETTINGS,
+  type ActionClassThreshold,
   type AgentMessagingSettings,
   type CommandArgs,
   type CommandName,
@@ -933,8 +934,23 @@ export class DaemonStore {
   }
 
   async readAutonomy(): Promise<number> {
-    const { value } = obj(await this.call({op: "governance_dial_get"}));
+    const raw = obj(await this.call({op: "governance_dial_get"}));
+    const value = raw["value"];
     if (typeof value !== "number" || !Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) throw new Error("Invalid autonomy value from daemon.");
+    const summaryRaw = arr(raw["dial_summary"]);
+    if (summaryRaw.length > 0) {
+      const parsed: ActionClassThreshold[] = [];
+      for (const item of summaryRaw) {
+        const entry = obj(item);
+        const actionClass = s(entry["actionClass"]);
+        const label = s(entry["label"]);
+        const at = nOrNull(entry["at"]);
+        if (actionClass && label && (at === null || (Number.isInteger(at) && at >= AUTONOMY_MIN && at <= AUTONOMY_MAX))) {
+          parsed.push({ actionClass, label, at });
+        }
+      }
+      if (parsed.length > 0) this.state.actionCatalog = parsed;
+    }
     this.policyReadError = null;
     this.state.autonomy = value;
     return value;
