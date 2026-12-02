@@ -5,6 +5,7 @@
 //! * [`repo_lock`] — repository identity by canonical common dir and per-repo mutation locks.
 //! * [`registry`] — the durable worktree/checkpoint manifest under `TAMMA_HOME/worktrees`.
 //! * [`worktrees`] — create / list / remove managed worktrees at an exact base OID.
+//! * [`setup`] — the per-project setup command run once in each new worktree.
 //! * [`reconcile`] — restart reconciliation that never deletes dirty or foreign paths.
 //! * [`checkpoint`] — turn snapshots via a private index (the user's index is never touched),
 //!   pinned by daemon-owned refs, plus managed incoming integrations.
@@ -23,10 +24,11 @@ pub mod registry;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;
+pub mod setup;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 pub use attribution::{Attribution, AttributionStatus};
 pub use checkpoint::{IncomingBoundary, IntegrationMode, Snapshot, TurnCheckpoint};
@@ -37,6 +39,7 @@ pub use registry::{CheckoutMode, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
+pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use worktrees::{
     dir_size_excluding_git, CreateRequest, RemoveOptions, RemoveOutcome, WorktreeSize,
     WorktreeStatus, MAX_SIZE_WALK_ENTRIES,
@@ -95,6 +98,8 @@ pub struct Workspace {
     layout: Layout,
     locks: RepoLocks,
     manifest: Mutex<Manifest>,
+    setup: OnceLock<setup::SetupHooks>,
+    running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
 }
 
 impl Workspace {
@@ -119,6 +124,8 @@ impl Workspace {
             layout,
             locks: RepoLocks::new(),
             manifest: Mutex::new(manifest),
+            setup: OnceLock::new(),
+            running_setups: Mutex::default(),
         })
     }
 

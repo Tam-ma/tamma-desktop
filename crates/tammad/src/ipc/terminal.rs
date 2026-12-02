@@ -253,12 +253,31 @@ pub(crate) async fn dispatch(
                         .ok()
                         .map(|w| w.workflow_id)
                 });
+                let mut env = p.env;
+                // Terminals in a managed worktree get its path and port block.
+                if let Some(wt) = state
+                    .workspace
+                    .as_ref()
+                    .and_then(|ws| ws.worktree_containing(&cwd))
+                {
+                    env.retain(|(k, _)| {
+                        !matches!(k.as_str(), "TAMMA_WORKTREE_PATH" | "TAMMA_PORT_BASE")
+                    });
+                    env.push((
+                        "TAMMA_WORKTREE_PATH".into(),
+                        wt.worktree_path.to_string_lossy().into_owned(),
+                    ));
+                    env.push((
+                        "TAMMA_PORT_BASE".into(),
+                        tamma_git::port_base(&wt.worktree_id).to_string(),
+                    ));
+                }
                 let t = sup
                     .spawn(
                         cwd,
                         SpawnRequest {
                             argv: p.argv,
-                            env: p.env,
+                            env,
                             size,
                             workflow_id,
                             worktree_id: p.worktree_id,

@@ -1178,6 +1178,17 @@ pub fn render(template: &str, vars: &Map<String, Value>) -> Result<String, Strin
     Ok(out)
 }
 
+/// A name `project.setup_env` may pass through: a plain variable name outside `TAMMA_*`.
+fn is_setup_env_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    name.len() <= 128
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !name.to_ascii_uppercase().starts_with("TAMMA_")
+}
+
 /// Validates the full merged candidate.
 pub fn validate(v: &Value) -> Vec<Diagnostic> {
     let mut out = Vec::new();
@@ -1220,6 +1231,28 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
                 "expected empty string or http(s) URL",
             ));
         }
+    }
+    if !v["project"]["setup"]
+        .as_str()
+        .is_some_and(|s| s.len() <= 16 * 1024 && !s.contains('\0'))
+    {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.setup",
+            "expected one shell command string",
+        ));
+    }
+    if !v["project"]["setup_env"].as_array().is_some_and(|names| {
+        names.len() <= 64
+            && names
+                .iter()
+                .all(|n| n.as_str().is_some_and(is_setup_env_name))
+    }) {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.setup_env",
+            "expected a list of environment variable names (not TAMMA_*)",
+        ));
     }
     if let Some(mode) = v["project"].get("visual_verify") {
         let ok =

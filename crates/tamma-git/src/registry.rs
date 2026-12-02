@@ -77,6 +77,9 @@ pub struct WorktreeRecord {
     pub updated_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Result of the project setup command (absent when no setup hook is installed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup: Option<crate::setup::SetupStatus>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

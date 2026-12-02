@@ -262,7 +262,9 @@ pub fn document() -> Value {
             "build_command": [],
             "preview_command": [],
             "preview_url": "",
-            "visual_verify": "auto"
+            "visual_verify": "auto",
+            "setup": "",
+            "setup_env": []
         },
         "config": {
             "autonomy": 75,
