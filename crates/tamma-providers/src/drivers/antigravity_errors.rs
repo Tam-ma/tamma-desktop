@@ -134,12 +134,14 @@ fn quota_reset_timestamp(text: &str) -> Option<i64> {
 }
 
 /// When a used-up quota comes back: the provider's timestamp, else its delay from `now_ms`.
-/// Times already past are dropped.
+/// A time already past is skipped, so a usable delay still counts when this computer's clock
+/// runs ahead of the provider's.
 fn quota_reset_at(text: &str, now_ms: i64) -> Option<i64> {
+    let future = |at: &i64| *at > now_ms;
     quota_reset_timestamp(text)
-        .or_else(|| quota_reset_delay(text).map(|d| now_ms.saturating_add(d)))
-        .or_else(|| resets_in(text).map(|d| now_ms.saturating_add(d)))
-        .filter(|at| *at > now_ms)
+        .filter(future)
+        .or_else(|| quota_reset_delay(text).map(|d| now_ms.saturating_add(d)).filter(future))
+        .or_else(|| resets_in(text).map(|d| now_ms.saturating_add(d)).filter(future))
 }
 
 fn quota_error(text: &str, now_ms: i64) -> ProviderError {
@@ -346,6 +348,15 @@ mod tests {
         for (text, want) in cases {
             assert_eq!(go_duration_ms(text), *want, "{text}");
         }
+    }
+
+    #[test]
+    fn a_past_reset_timestamp_falls_back_to_the_delay() {
+        let now = at("2027-01-15T10:05:00Z");
+        let text = "reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2027-01-15T10:00:00Z quotaResetDelay:5m";
+        assert_eq!(quota_reset_at(text, now), Some(now + 300_000));
+        let only_past = "reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2027-01-15T10:00:00Z";
+        assert_eq!(quota_reset_at(only_past, now), None);
     }
 
     struct Case {
