@@ -53,6 +53,8 @@ export interface LimitAccount {
   checkEnabled?: boolean;
   probeSupported?: boolean;
   reason?: string;
+  /** Stable reason code when `reason` is `cannot_run` (e.g. `agy_shared_sign_in`). */
+  code?: string;
   failure?: string;
   /** Next plan renewal, where the tool exposes it. */
   renewal?: PlanRenewal | null;
@@ -132,7 +134,9 @@ export function onlyTryAgain(accounts: LimitAccount[]): LimitAccount[] {
 }
 
 export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {
-  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed");
+  // An account that can't run with its tool as installed takes no work, so it never keeps
+  // "work resumes at" from showing.
+  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed" && a.status !== "cannot_run");
   if (usable.length === 0 || !usable.every((a) => a.limit?.state === "out")) return undefined;
   const known = usable.map((a) => a.limit?.resetsAt ?? null).filter((t): t is number => t !== null);
   return known.length ? Math.min(...known) : null;
@@ -214,6 +218,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
         probeSupported: o["probe_supported"] !== false,
         checkEnabled: o["check_enabled"] !== false,
         reason: s(obj(o["unavailable"])["reason"]),
+        code: s(obj(o["unavailable"])["code"]),
         failure: s(obj(o["unavailable"])["message"]),
         renewal: renewalOf(o["renewal"]),
         staleReason: sOrNull(o["stale_reason"]),

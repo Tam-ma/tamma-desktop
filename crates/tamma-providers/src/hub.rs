@@ -506,25 +506,36 @@ fn turn_request(spec: &TurnSpec) -> RoutingRequest {
 /// Why a pinned account could not be admitted: the first exclusion the selection reported
 /// (`quota_exhausted`, `auth_required`, `budget_denied`, …), or `cannot_run`.
 fn pin_exclusion(err: &HubError) -> String {
-    err.data
+    let first = err
+        .data
         .as_ref()
         .and_then(|d| d["exclusions"].as_array())
-        .and_then(|xs| xs.first())
-        .and_then(|x| x["reason"].as_str())
+        .and_then(|xs| xs.first());
+    // An account that cannot run says why with its own code.
+    first
+        .and_then(|x| x["code"].as_str())
+        .or_else(|| first.and_then(|x| x["reason"].as_str()))
         .unwrap_or("cannot_run")
         .to_owned()
 }
 
-fn pin_error_reason(kind: ErrorKind) -> &'static str {
-    match kind {
+fn pin_error_reason(err: &ProviderError) -> String {
+    if err.kind == ErrorKind::CannotRun {
+        return err
+            .code
+            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+            .to_owned();
+    }
+    match err.kind {
         ErrorKind::QuotaExhausted => "quota_exhausted",
         ErrorKind::AuthExpired => "auth_required",
         ErrorKind::BudgetExceeded => "budget_denied",
         ErrorKind::RateLimited | ErrorKind::Unavailable => "unavailable",
         ErrorKind::ContextOverflow => "context_overflow",
         ErrorKind::Unsupported => "unsupported",
-        ErrorKind::Cancelled | ErrorKind::Unknown => "error",
+        ErrorKind::Cancelled | ErrorKind::CannotRun | ErrorKind::Unknown => "error",
     }
+    .to_owned()
 }
 
 /// Why a pinned account could not run, in the words the chat shows.
@@ -533,6 +544,9 @@ fn pin_fallback_phrase(reason: &str) -> &'static str {
         "quota_exhausted" => "is out of quota",
         "auth_required" => "needs to sign in again",
         "budget_denied" => "is over its budget",
+        crate::drivers::antigravity_layout::SHARED_SIGN_IN_CODE => {
+            "can't run with this agy version"
+        }
         _ => "cannot run right now",
     }
 }
@@ -1220,7 +1234,9 @@ impl HubState {
 
     fn account_status(&self, inst: &ProviderInstance, now: i64) -> &'static str {
         let u = self.usage.get(&inst.instance_id.fold_key());
-        if u.is_some_and(|u| u.hard_block.is_some()) {
+        if u.is_some_and(|u| u.cannot_run.is_some()) {
+            "cannot_run"
+        } else if u.is_some_and(|u| u.hard_block.is_some()) {
             "exhausted"
         } else if u.is_some_and(|u| u.circuit_open_until(now).is_some()) {
             "cooldown"
@@ -2992,7 +3008,11 @@ impl ProviderHub {
             "stale": u.stale,
             "stale_reason": u.stale_reason,
             "renewal": u.renewal,
-            "unavailable": u.unavailable,
+            // An account that cannot run says so (and why) instead of any older reason.
+            "unavailable": u.cannot_run.as_ref().map_or_else(
+                || json!(u.unavailable),
+                |code| json!({"reason": "cannot_run", "code": code}),
+            ),
             "probe_supported": u.probe_supported,
             "windows": windows,
             "hard_block": u.hard_block,
@@ -3074,7 +3094,9 @@ impl ProviderHub {
                     "accountId": inst.instance_id,
                     "account": label,
                     "provider": inst.driver.display_provider(),
-                    "canRun": inst.enabled && inst.state == InstanceState::Active,
+                    "canRun": inst.enabled
+                        && inst.state == InstanceState::Active
+                        && u.cannot_run.is_none(),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
@@ -3132,7 +3154,7 @@ impl ProviderHub {
                 let unreadable = v["applied"].is_null()
                     || matches!(
                         v["usage"]["unavailable"]["reason"].as_str(),
-                        Some("probe_failed" | "auth_required")
+                        Some("probe_failed" | "auth_required" | "cannot_run")
                     );
                 let out = v["usage"]["limits"]["state"] == "out";
                 return Ok(json!({
@@ -3398,6 +3420,11 @@ impl ProviderHub {
         let mut apply = None;
         let mut recovered = false;
         let mut reset = None;
+        // The probe got as far as the tool (whatever it answered): the account can run again,
+        // e.g. after agy was downgraded. A refusal records its reason below.
+        if !matches!(&result, Err(e) if e.kind == ErrorKind::CannotRun) {
+            inner.state.usage_mut(&current).cannot_run = None;
+        }
         match result {
             Ok(snap) => {
                 let full = snap.full;
@@ -3429,6 +3456,15 @@ impl ProviderHub {
                     let usage = inner.state.usage_mut(&current);
                     usage.last_checked_ms = Some(now);
                     usage.probe_unsupported();
+                }
+                ErrorKind::CannotRun => {
+                    let usage = inner.state.usage_mut(&current);
+                    usage.last_checked_ms = Some(now);
+                    usage.cannot_run = Some(
+                        e.code
+                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                            .to_owned(),
+                    );
                 }
                 ErrorKind::AuthExpired => {
                     inner.state.usage_mut(&current).last_checked_ms = Some(now);
@@ -4736,7 +4772,7 @@ impl ProviderHub {
                         pin_fallback = Some(json!({
                             "instance_id": instance_id,
                             "model": model,
-                            "reason": pin_error_reason(err.kind),
+                            "reason": pin_error_reason(&err),
                         }));
                     }
                 }
@@ -5281,6 +5317,15 @@ impl ProviderHub {
                     }
                     true
                 }
+                // Set aside (not signed out): the next account takes the work.
+                ErrorKind::CannotRun => {
+                    inner.state.usage_mut(&inst).cannot_run = Some(
+                        err.code
+                            .map_or("cannot_run", crate::driver::ReasonCode::as_str)
+                            .to_owned(),
+                    );
+                    true
+                }
                 ErrorKind::BudgetExceeded => {
                     budget_excluded.insert(inst.instance_id.fold_key());
                     true
@@ -5470,7 +5515,17 @@ impl ProviderHub {
         let (inst, ctx) = self.live_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
-        let auth = if self.acp_verified(&ctx) {
+        let refusal = crate::drivers::antigravity_layout::shared_sign_in_refusal(&ctx);
+        self.note_cannot_run(
+            &inst,
+            refusal
+                .as_ref()
+                .and_then(|e| e.code)
+                .map(crate::driver::ReasonCode::as_str),
+        );
+        let auth = if let Some(e) = &refusal {
+            crate::setup::AuthStatus::cannot_run(e)
+        } else if self.acp_verified(&ctx) {
             crate::setup::AuthStatus::new(
                 crate::setup::AuthState::Authenticated,
                 "Verified through the agent.",
@@ -5763,6 +5818,9 @@ impl ProviderHub {
                 let reason = match result {
                     Ok(_) => "the provider returned no models",
                     Err(ErrorKind::AuthExpired) => "not signed in",
+                    Err(ErrorKind::CannotRun) => {
+                        "this account can't run with the installed version"
+                    }
                     Err(ErrorKind::Unsupported) => "the tool does not provide a model list",
                     Err(ErrorKind::RateLimited) => "too many requests",
                     Err(_) => "the provider is unavailable",
@@ -5887,6 +5945,8 @@ impl ProviderHub {
         } else if previous_binary.as_ref() != inst.config.get("binary") {
             inner.state.usage_mut(&inst).probe_supported = None;
         }
+        // A changed account is tried again; one that still cannot run is set aside again.
+        inner.state.usage_mut(&inst).cannot_run = None;
         self.save(&inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -5912,6 +5972,31 @@ impl ProviderHub {
             o.insert("status".into(), json!(status));
         }
         Ok(view)
+    }
+
+    /// Records why an account cannot run (`None` when it can), for routing, the limits and the
+    /// account list, and tells the app when that changed. Kept in memory only.
+    fn note_cannot_run(&self, observed: &ProviderInstance, code: Option<&str>) {
+        let now = self.now();
+        let mut inner = self.lock();
+        let Ok(current) = inner.state.registry.live(observed.instance_id.as_str()) else {
+            return;
+        };
+        if current.config_generation != observed.config_generation {
+            return;
+        }
+        let current = current.clone();
+        let usage = inner.state.usage_mut(&current);
+        let code = code.map(str::to_owned);
+        if usage.cannot_run == code {
+            return;
+        }
+        usage.cannot_run = code;
+        let event = inner
+            .state
+            .account_event(ev::QUOTA_UPDATED, &current, now, json!({}));
+        drop(inner);
+        self.emit(vec![event]);
     }
 
     fn observe_cli_auth(
@@ -6009,11 +6094,12 @@ impl ProviderHub {
                     crate::acp_catalog::Agent::validate_target(&path)?;
                 }
             }
-            let mut result = crate::detect::detect_driver(
+            let mut result = crate::detect::detect_account(
                 &inst.driver,
                 override_bin,
                 &env_vars,
                 Some(&ctx.profile_root),
+                crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home),
                 now,
             );
             let same_binary = spec
@@ -6025,8 +6111,12 @@ impl ProviderHub {
                     Some(bin) == ctx.instance.config.get("binary").and_then(Value::as_str)
                         || Some(bin) == inst.config.get("binary").and_then(Value::as_str)
                 });
-            if result.installed && same_binary && self.acp_verified(&ctx) {
+            let cannot_run = result.auth_state == crate::setup::AuthState::CannotRun;
+            if result.installed && same_binary && !cannot_run && self.acp_verified(&ctx) {
                 result.auth_state = crate::setup::AuthState::Authenticated;
+            }
+            if same_binary {
+                self.note_cannot_run(&inst, result.auth_reason.as_deref().filter(|_| cannot_run));
             }
             if same_binary {
                 self.observe_cli_auth(&inst, result.auth_state)?;
@@ -6094,6 +6184,20 @@ impl ProviderHub {
                     HubError::not_found(format!("`{name}` was not found on PATH"))
                 })?
         };
+        // Signing a separate account in on an `agy` that shares one sign-in would replace this
+        // computer's own Antigravity sign-in.
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home)
+            && crate::drivers::antigravity_layout::layout(
+                &resolved.to_string_lossy(),
+                ctx.env.vars(),
+            ) == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+        {
+            let refusal = crate::drivers::antigravity_layout::shared_sign_in_error();
+            self.note_cannot_run(&inst, refusal.code.map(crate::driver::ReasonCode::as_str));
+            return Err(HubError::invalid(refusal.message)
+                .with_data(json!({"reason": "cannot_run", "code": refusal.code})));
+        }
         let path = resolved.to_string_lossy();
         let login_args: Vec<String> =
             if let Some(args) = crate::detect::driver_login_args(&inst.driver) {
@@ -6331,6 +6435,21 @@ mod account_reuse_tests {
             .unwrap(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn an_account_that_cannot_run_says_why_in_the_chat_note() {
+        let code = crate::drivers::antigravity_layout::SHARED_SIGN_IN_CODE;
+        let err = HubError::invalid("x")
+            .with_data(json!({"exclusions": [{"reason": "cannot_run", "code": code}]}));
+        assert_eq!(pin_exclusion(&err), code);
+        let failed = crate::drivers::antigravity_layout::shared_sign_in_error();
+        assert_eq!(pin_error_reason(&failed), code);
+        assert_eq!(pin_fallback_phrase(code), "can't run with this agy version");
+        assert_eq!(
+            pin_error_reason(&ProviderError::new(ErrorKind::AuthExpired, "x")),
+            "auth_required"
+        );
     }
 
     fn signed_in(email: &str) -> AuthStatus {

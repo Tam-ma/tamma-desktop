@@ -11,7 +11,7 @@
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
-  import type { ProviderDetection, ProviderInstance } from "./providerStatus";
+  import { cannotRunReason, type ProviderDetection, type ProviderInstance } from "./providerStatus";
 
   let {
     instance,
@@ -42,16 +42,22 @@
   );
   const installed = $derived(detection?.installed ?? false);
   const signedIn = $derived(detection?.authState === "authenticated");
+  // Signing in here would replace someone else's sign-in: no sign-in at all, only the reason.
+  const cannotRun = $derived(detection?.authState === "cannot_run");
 
   $effect(() => {
-    if (!openedAutomatically && autoOpenTerminal && installed && !signedIn && !daemonOffline) {
+    if (cannotRun) terminalOpen = false;
+  });
+
+  $effect(() => {
+    if (!openedAutomatically && autoOpenTerminal && installed && !signedIn && !cannotRun && !daemonOffline) {
       openedAutomatically = true;
       terminalOpen = true;
     }
   });
 
   $effect(() => {
-    if (!terminalOpen || daemonOffline || signedIn || error) return;
+    if (!terminalOpen || daemonOffline || signedIn || cannotRun || error) return;
     let pending = false;
     const timer = setInterval(async () => {
       if (pending) return;
@@ -130,6 +136,8 @@
           Checking {driverLabel} installation and sign-in status…
         {:else if !installed}
           Install <code class="font-mono text-fg">{detection.binaryName}</code> on your machine or set a custom binary path below, then sign in with the CLI.
+        {:else if cannotRun}
+          <span class="font-medium text-warn" data-testid="provider-cannot-run">{t("provider.cannotRun")}</span> · {cannotRunReason(detection.authReason)}
         {:else if signedIn}
           {#if detection.authEmail}
             Signed in as <span class="font-medium text-fg">{detection.authEmail}</span>
@@ -146,7 +154,7 @@
     </div>
 
     <div class="flex flex-wrap items-center gap-1.5">
-      {#if !terminalOpen}
+      {#if !terminalOpen && !cannotRun}
         <button
           type="button"
           class="btn btn-sm {signedIn ? '' : 'btn-primary'}"

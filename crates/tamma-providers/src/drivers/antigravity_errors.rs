@@ -225,8 +225,9 @@ pub fn gemini_home(ctx: &crate::driver::DriverContext) -> Option<PathBuf> {
     })
 }
 
-/// One ACP session's own conversation log, `<GEMINI_HOME>/antigravity-acp/conversations/<id>.db`.
-/// Read only, never through a link, and quietly: any failure reads as "nothing there".
+/// One ACP session's own conversation log, `<conversations>/<id>.db`, where `conversations` is
+/// the folder [`crate::drivers::antigravity_layout::conversations_dir`] gives for the installed
+/// `agy`. Read only, never through a link, and quietly: any failure reads as "nothing there".
 #[derive(Debug, Clone)]
 pub struct SessionLog {
     dir: PathBuf,
@@ -234,7 +235,7 @@ pub struct SessionLog {
 }
 
 impl SessionLog {
-    pub fn locate(gemini_home: &Path, session_id: &str) -> Option<SessionLog> {
+    pub fn locate(conversations: &Path, session_id: &str) -> Option<SessionLog> {
         let safe = !session_id.is_empty()
             && session_id.len() <= 128
             && session_id
@@ -243,7 +244,7 @@ impl SessionLog {
         if !safe {
             return None;
         }
-        let dir = gemini_home.join("antigravity-acp").join("conversations");
+        let dir = conversations.to_path_buf();
         let path = dir.join(format!("{session_id}.db"));
         Some(SessionLog { dir, path })
     }
@@ -253,12 +254,12 @@ impl SessionLog {
         std::fs::symlink_metadata(&self.path).is_ok()
     }
 
-    /// The log's path, when every component below the Gemini home is a real directory or file.
+    /// The log's path, when the folders holding it and the log itself are real, not links.
     pub fn checked_path(&self) -> Option<&Path> {
         self.file()
     }
 
-    /// The file, when every component below the Gemini home is a real directory or file.
+    /// The file, when `conversations`, the folder holding it and the file are real, not links.
     fn file(&self) -> Option<&Path> {
         let parent = self.dir.parent()?;
         for (p, want_dir) in [
@@ -522,10 +523,10 @@ mod tests {
     #[test]
     fn session_log_reads_only_the_new_last_error_step() {
         let home = tempfile::tempdir().unwrap();
-        let log = SessionLog::locate(home.path(), "s-1").unwrap();
-        assert!(SessionLog::locate(home.path(), "../x").is_none());
-        assert_eq!(log.last_index(), Some(-1), "no log yet");
         let dir = home.path().join("antigravity-acp/conversations");
+        let log = SessionLog::locate(&dir, "s-1").unwrap();
+        assert!(SessionLog::locate(&dir, "../x").is_none());
+        assert_eq!(log.last_index(), Some(-1), "no log yet");
         std::fs::create_dir_all(&dir).unwrap();
         let conn = rusqlite::Connection::open(dir.join("s-1.db")).unwrap();
         conn.execute_batch(
@@ -569,7 +570,8 @@ mod tests {
              INSERT INTO steps VALUES (0, 17, CAST('reason:QUOTA_EXHAUSTED' AS BLOB));",
         )
         .unwrap();
-        let log = SessionLog::locate(home.path(), "s-1").unwrap();
+        let log =
+            SessionLog::locate(&home.path().join("antigravity-acp/conversations"), "s-1").unwrap();
         assert_eq!(log.error_after(-1), None);
     }
 }

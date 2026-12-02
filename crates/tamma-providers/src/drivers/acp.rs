@@ -18,7 +18,9 @@
 //! Antigravity additionally gets [`antigravity_launch_env`]: file-backed credential storage (no
 //! shared macOS keychain entry across accounts), ambient Google credentials stripped, and only the
 //! user-global *skills* directories linked into the private profile (MCP servers, hooks and rules
-//! in the real `~/.gemini` stay out). Antigravity cannot roll back its conversation, so
+//! in the real `~/.gemini` stay out). That keeps accounts apart only on `agy` 1.5.21 and
+//! earlier: from 1.5.22 every folder shares one sign-in, so a separate account is refused before
+//! launch ([`antigravity_layout`]). Antigravity cannot roll back its conversation, so
 //! `native_rollback` is `false` and rollback is refused before any effect.
 
 use std::collections::BTreeMap;
@@ -35,6 +37,7 @@ use crate::driver::{
     TurnExecutionContext, TurnOutcome, TurnRequest,
 };
 use crate::drivers::antigravity_errors;
+use crate::drivers::antigravity_layout::{self, AgyLayout};
 use crate::drivers::codex::{
     absolute_config_path, add_usage, call_error, cancelled, finish_turn, pool_slot, prompt_text,
     str_at, u64_at, CallError, ConnPool, Frame, ProcessLauncher, ReadErr, RpcConn, RpcLaunch,
@@ -553,21 +556,7 @@ impl AcpDriver {
         match &self.kind {
             DriverKind::Cursor => Ok(absolute_config_path(&ctx.instance, "binary")
                 .unwrap_or_else(|| "cursor-agent".into())),
-            DriverKind::Antigravity => {
-                if let Some(program) = absolute_config_path(&ctx.instance, "binary") {
-                    return Ok(program);
-                }
-                let env: Vec<_> = ctx.env.vars().clone().into_iter().collect();
-                Ok(crate::detect::driver_binary_candidates(&self.kind)
-                    .iter()
-                    .find_map(|name| {
-                        crate::detect::resolve_executable_in_env(name, &env, cfg!(windows))
-                    })
-                    .map_or_else(
-                        || "antigravity-acp".to_owned(),
-                        |path| path.to_string_lossy().into_owned(),
-                    ))
-            }
+            DriverKind::Antigravity => Ok(antigravity_layout::program(ctx)),
             DriverKind::AcpRegistry(_) => absolute_config_path(&ctx.instance, "binary")
                 .filter(|p| Path::new(p).is_file())
                 .ok_or_else(|| {
@@ -608,18 +597,25 @@ impl AcpDriver {
 
     fn launch(&self, ctx: &DriverContext) -> Result<RpcLaunch, ProviderError> {
         let program = self.program(ctx)?;
+        // An account with its own sign-in never runs on an `agy` that would use this computer's
+        // sign-in instead: turns, sign-in, checks and model lists all start here.
+        if self.kind == DriverKind::Antigravity
+            && antigravity_layout::wants_own_sign_in(&ctx.instance.account_home)
+            && antigravity_layout::layout(&program, ctx.env.vars()) == AgyLayout::SharedSignIn
+        {
+            return Err(antigravity_layout::shared_sign_in_error());
+        }
         let env = match self.kind {
             DriverKind::Antigravity => antigravity_launch_env(ctx)?,
             _ => ctx.env.vars().clone(),
         };
+        let tamma_args = (self.kind == DriverKind::Antigravity)
+            .then(|| antigravity_layout::launch_args(ctx, &program))
+            .flatten();
         Ok(RpcLaunch {
-            args: if self.kind == DriverKind::Cursor
-                || (self.kind == DriverKind::Antigravity
-                    && Path::new(&program)
-                        .file_stem()
-                        .is_some_and(|s| s.eq_ignore_ascii_case("agy"))
-                    && ctx.instance.config.get("args").is_none())
-            {
+            args: if let Some(args) = tamma_args {
+                args
+            } else if self.kind == DriverKind::Cursor {
                 vec!["acp".into()]
             } else {
                 Self::args(ctx)?
@@ -857,14 +853,13 @@ impl AcpDriver {
         ctx: &DriverContext,
         session_id: &str,
         since_ms: i64,
-        antigravity_baseline: Option<&crate::antigravity_usage::TurnBaseline>,
+        antigravity_baseline: Option<&(PathBuf, crate::antigravity_usage::TurnBaseline)>,
         outcome: &mut TurnOutcome,
     ) {
         if self.kind == DriverKind::Antigravity {
             // Without a baseline from before the turn, earlier calls could be counted again.
-            let logged = antigravity_baseline.and_then(|before| {
-                let home = antigravity_errors::gemini_home(ctx)?;
-                crate::antigravity_usage::session_turn_usage(&home, session_id, before)
+            let logged = antigravity_baseline.and_then(|(conversations, before)| {
+                crate::antigravity_usage::session_turn_usage(conversations, session_id, before)
             });
             if let Some(logged) = logged {
                 outcome.usage = logged.usage;
@@ -928,17 +923,21 @@ impl AcpDriver {
             session_id: session_id.clone(),
             ..AcpTurn::default()
         };
+        // Where this `agy` keeps its session logs: they moved in 1.5.22.
+        let conversations = (self.kind == DriverKind::Antigravity)
+            .then(|| {
+                antigravity_layout::conversations_dir(ctx, antigravity_layout::account_layout(ctx))
+            })
+            .flatten();
         // Antigravity's own session log, and its last step before this prompt.
-        let session_log = (self.kind == DriverKind::Antigravity)
-            .then(|| antigravity_errors::gemini_home(ctx))
-            .flatten()
-            .and_then(|home| antigravity_errors::SessionLog::locate(&home, &session_id))
+        let session_log = conversations
+            .as_deref()
+            .and_then(|dir| antigravity_errors::SessionLog::locate(dir, &session_id))
             .and_then(|log| log.last_index().map(|i| (log, i)));
         // The calls already in that log, so the turn's own usage is exactly what it adds.
-        let usage_baseline = (self.kind == DriverKind::Antigravity)
-            .then(|| antigravity_errors::gemini_home(ctx))
-            .flatten()
-            .and_then(|home| crate::antigravity_usage::session_baseline(&home, &session_id));
+        let usage_baseline = conversations.and_then(|dir| {
+            crate::antigravity_usage::session_baseline(&dir, &session_id).map(|b| (dir, b))
+        });
         let prompt = |conn: &mut RpcConn, text: String| {
             conn.request(
                 "session/prompt",

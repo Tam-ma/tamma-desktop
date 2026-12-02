@@ -28,6 +28,24 @@ function makeDetection(patch: Partial<ProviderDetection> = {}): ProviderDetectio
 }
 
 describe("providerStatus", () => {
+  it("shows an account that can't run as needing attention, with its reason and no sign-in", () => {
+    const detection = normalizeDetection({
+      driver: "antigravity", installed: true, binary_name: "agy", auth_state: "cannot_run",
+      auth_reason: "agy_shared_sign_in", auth_detail: "raw English", login_command: ["agy", "acp", "--login"],
+    })!;
+    expect(detection.authState).toBe("cannot_run");
+    expect(detection.authReason).toBe("agy_shared_sign_in");
+    expect(detection.loginCommand).toBeNull();
+    const instance = { enabled: true, driver: "antigravity" };
+    expect(getProviderStatusKey(instance, detection)).toBe("warning");
+    const summary = getProviderSummary(instance, detection);
+    expect(summary.headline).toBe("Needs attention");
+    expect(summary.detail).toMatch(/^agy 1\.5\.22 and later always use this computer's normal Antigravity sign-in/);
+    // An unknown code still says something true.
+    expect(getProviderSummary(instance, { ...detection, authReason: "other" }).detail)
+      .toBe("This account can't run with the installed version of its tool.");
+  });
+
   it("normalizes accent colors and rejects invalid strings", () => {
     expect(normalizeAccentColor("#2563EB")).toBe("#2563eb");
     expect(normalizeAccentColor("  #d97757  ")).toBe("#d97757");

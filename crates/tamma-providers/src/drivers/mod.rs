@@ -6,6 +6,7 @@
 //!   shared JSON-RPC stdio transport (Wave 13B).
 //! * [`acp`] — Agent Client Protocol stdio client for Antigravity and `acpRegistry:*` (Wave 13B).
 //! * [`antigravity_errors`] — Antigravity limit errors and the session-log error step.
+//! * [`antigravity_layout`] — where the installed `agy` keeps state and sign-in, by version.
 //! * [`http_api`] — direct streaming HTTP adapters for the Anthropic, OpenAI, OpenRouter, Ollama
 //!   and LM Studio APIs (Wave 13C).
 //! * [`extra_harnesses`] — OpenCode, Pi, Cursor CLI and Gemini CLI peer adapters (Wave 13C).
@@ -14,6 +15,7 @@
 
 pub mod acp;
 pub mod antigravity_errors;
+pub mod antigravity_layout;
 pub mod claude;
 pub mod codex;
 pub mod extra_harnesses;

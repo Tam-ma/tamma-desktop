@@ -6,7 +6,8 @@
 import { buildEditApprovalPreview } from "../approvals/edit-preview";
 import { arr, b, n, nOrNull, obj, s, sOrNull } from "../ipc/daemon-ops";
 
-export type AuthState = "authenticated" | "required" | "not_needed" | "unknown";
+/** `cannot_run`: the account's setup can't run with the installed tool (`auth.code` says why). */
+export type AuthState = "authenticated" | "required" | "not_needed" | "unknown" | "cannot_run";
 export type LoginStatus = "pending" | "completed" | "failed" | "cancelled";
 
 export interface SetupStep {
@@ -20,7 +21,7 @@ export interface SetupReport {
   instanceId: string;
   provider: string;
   ready: boolean;
-  auth: { state: AuthState; detail: string; method: string | null };
+  auth: { state: AuthState; detail: string; method: string | null; code: string | null };
   loginMethod: string;
   binary: { program: string; installed: boolean; version: string | null } | null;
   endpoint: { baseUrl: string; loopback: boolean } | null;
@@ -39,7 +40,7 @@ export interface LoginView {
   verified: boolean;
 }
 
-const AUTH_STATES: readonly AuthState[] = ["authenticated", "required", "not_needed", "unknown"];
+const AUTH_STATES: readonly AuthState[] = ["authenticated", "required", "not_needed", "unknown", "cannot_run"];
 const LOGIN_STATES: readonly LoginStatus[] = ["pending", "completed", "failed", "cancelled"];
 
 function oneOf<T extends string>(v: unknown, allowed: readonly T[], fallback: T): T {
@@ -96,7 +97,7 @@ export function normalizeSetup(raw: unknown): SetupReport {
     instanceId: s(v["instance_id"]),
     provider: s(v["provider"]),
     ready: b(v["ready"]),
-    auth: { state: oneOf(auth["state"], AUTH_STATES, "unknown"), detail: s(auth["detail"]), method: sOrNull(auth["method"]) },
+    auth: { state: oneOf(auth["state"], AUTH_STATES, "unknown"), detail: s(auth["detail"]), method: sOrNull(auth["method"]), code: sOrNull(auth["code"]) },
     loginMethod: typeof login === "string" ? login : s(obj(login)["kind"], "manual"),
     binary: bin ? { program: s(bin["program"]), installed: b(bin["installed"]), version: sOrNull(bin["version"]) } : null,
     endpoint: ep ? { baseUrl: s(ep["base_url"]), loopback: b(ep["loopback"]) } : null,
