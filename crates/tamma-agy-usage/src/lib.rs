@@ -496,6 +496,15 @@ fn read_database(path: &Path, session: &str, since_ms: Option<i64>) -> Read {
     }
 }
 
+/// Whether `table` has a column `column` (generated and hidden columns included).
+fn has_column(conn: &rusqlite::Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_xinfo(?1) WHERE name = ?2)",
+        [table, column],
+        |r| r.get(0),
+    )
+}
+
 fn read_database_inner(
     path: &Path,
     session: &str,
@@ -535,18 +544,15 @@ fn read_database_inner(
             &mut out,
         )?;
     }
-    if tables.contains("steps") {
-        let r = read(
+    // Older layouts have no `metadata` column: no step usage. Any error reading it (a damaged
+    // file, an I/O error) is an error, never "no steps".
+    if tables.contains("steps") && has_column(&conn, "steps", "metadata")? {
+        read(
             "SELECT rowid, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps \
              WHERE metadata IS NOT NULL ORDER BY rowid LIMIT ?2",
             true,
             &mut out,
-        );
-        match r {
-            // Older layouts have no `metadata` column: no step usage, not an error.
-            Err(e) if !matches!(read_error(&e), Read::Busy) => {}
-            other => other?,
-        }
+        )?;
     }
     let conversation_ms = if tables.contains("trajectory_metadata_blob") {
         conn.query_row(
@@ -870,10 +876,13 @@ struct Entry {
 }
 
 /// Reads `agy`'s conversation databases, re-reading only those that changed since the last scan.
-/// Shareable: the cache is locked only to look up or store an entry, never while a database is
-/// being read.
+/// Shareable: scans run one at a time (a second one waits, then finds the first one's work in
+/// the cache rather than reading the same files alongside it), and the cache is locked only to
+/// look up or store an entry, never while a database is being read.
 #[derive(Debug)]
 pub struct AntigravityUsageReader {
+    /// Held for a whole scan.
+    scanning: Mutex<()>,
     cache: Mutex<HashMap<PathBuf, Entry>>,
     /// Databases actually opened, over the reader's life.
     reads: AtomicUsize,
@@ -885,6 +894,7 @@ pub struct AntigravityUsageReader {
 impl Default for AntigravityUsageReader {
     fn default() -> Self {
         Self {
+            scanning: Mutex::default(),
             cache: Mutex::default(),
             reads: AtomicUsize::new(0),
             max_files: MAX_FILES,
@@ -908,6 +918,7 @@ impl AntigravityUsageReader {
     /// [`MAX_FILES`] or the time budget runs out it is the oldest that wait (and the scan says it
     /// is not complete; asking again carries on, as finished databases are cached).
     pub fn scan(&self, roots: &[PathBuf], exclude: &[PathBuf], since_ms: i64) -> Scan {
+        let _one_at_a_time = self.scanning.lock().unwrap_or_else(|p| p.into_inner());
         let started = Instant::now();
         let mut files = Vec::new();
         let mut complete = true;
@@ -921,10 +932,14 @@ impl AntigravityUsageReader {
             files.truncate(self.max_files);
             complete = false;
         }
-        let mut visited = HashSet::new();
+        // The cache keeps only the databases this scan wants, so it never fills up with files
+        // that were removed, have aged out of the window, or were pushed out by newer ones.
+        {
+            let wanted: HashSet<&Path> = files.iter().map(|(p, _)| p.as_path()).collect();
+            self.cache().retain(|k, _| wanted.contains(k.as_path()));
+        }
         let mut dbs: Vec<(Arc<Db>, i64)> = Vec::new();
         for (path, newest) in files {
-            visited.insert(path.clone());
             let print = fingerprint(&path);
             let hit = self
                 .cache()
@@ -951,26 +966,21 @@ impl AntigravityUsageReader {
                             continue;
                         }
                     };
-                    let mut cache = self.cache();
-                    if cache.len() < self.max_files || cache.contains_key(&path) {
-                        cache.insert(
-                            path.clone(),
-                            Entry {
-                                print,
-                                since_ms,
-                                db: db.clone(),
-                            },
-                        );
-                    }
+                    // At most `max_files` entries: only this scan's files are kept.
+                    self.cache().insert(
+                        path.clone(),
+                        Entry {
+                            print,
+                            since_ms,
+                            db: db.clone(),
+                        },
+                    );
                     db
                 }
             };
             if let Some(db) = db {
                 dbs.push((db, newest));
             }
-        }
-        if complete {
-            self.cache().retain(|k, _| visited.contains(k));
         }
         Scan {
             records: resolve(&dbs, since_ms),
@@ -1540,6 +1550,116 @@ mod tests {
             conversation_calls(&home.path().join("missing.db")),
             Err(Unread::NotConversation)
         );
+    }
+
+    #[test]
+    fn a_full_cache_still_takes_new_databases_and_drops_the_ones_left_behind() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("conversations");
+        for (name, written) in [("a", T + 10), ("b", T + 20), ("c", T + 30)] {
+            let path = root.join(format!("{name}.db"));
+            put(
+                &db(&path),
+                "steps",
+                "metadata",
+                1,
+                &step(1016, "", T + 1, usage(1016, 1, 1, 0, 0, name)),
+            );
+            touch(&path, written);
+        }
+        let reader = AntigravityUsageReader {
+            max_files: 2,
+            ..AntigravityUsageReader::new()
+        };
+        assert!(!reader.scan(&one(&root), &[], T).complete);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
+        // `a` is written again and is now among the newest two: it is read and cached in place
+        // of `b`, so the next scans read nothing.
+        touch(&root.join("a.db"), T + 40);
+        let ids = |scan: Scan| -> Vec<String> { scan.records.into_iter().map(|r| r.id).collect() };
+        assert_eq!(ids(reader.scan(&one(&root), &[], T)), ["agy:a", "agy:c"]);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 3);
+        assert_eq!(ids(reader.scan(&one(&root), &[], T)), ["agy:a", "agy:c"]);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 3);
+        let mut cached: Vec<PathBuf> = reader.cache().keys().cloned().collect();
+        cached.sort();
+        assert_eq!(cached, [root.join("a.db"), root.join("c.db")]);
+    }
+
+    #[test]
+    fn a_damaged_steps_table_is_an_error_but_a_missing_column_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let gen = generation(1016, "", T, usage(1016, 1, 1, 0, 0, "g-1"));
+        // An older layout: `steps` without a `metadata` column. The generations still count.
+        let older = dir.path().join("older.db");
+        let c = rusqlite::Connection::open(&older).unwrap();
+        c.execute_batch(
+            "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER);
+             INSERT INTO steps (idx, step_type) VALUES (1, 1);",
+        )
+        .unwrap();
+        put(&c, "gen_metadata", "data", 1, &gen);
+        drop(c);
+        assert_eq!(conversation_calls(&older).unwrap().len(), 1);
+        // The `steps` table's page is damaged: reading it fails, which is not "no steps".
+        let damaged = dir.path().join("damaged.db");
+        let c = db(&damaged);
+        put(&c, "gen_metadata", "data", 1, &gen);
+        put(
+            &c,
+            "steps",
+            "metadata",
+            1,
+            &step(1016, "", T, usage(1016, 1, 1, 0, 0, "s-1")),
+        );
+        let (root_page, page_size): (u64, u64) = (
+            c.query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name = 'steps'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap(),
+            c.query_row("PRAGMA page_size", [], |r| r.get(0)).unwrap(),
+        );
+        drop(c);
+        assert_eq!(conversation_calls(&damaged).unwrap().len(), 2);
+        {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::File::options().write(true).open(&damaged).unwrap();
+            f.seek(SeekFrom::Start((root_page - 1) * page_size))
+                .unwrap();
+            f.write_all(&vec![0xff; page_size as usize]).unwrap();
+        }
+        assert_eq!(conversation_calls(&damaged), Err(Unread::NotConversation));
+    }
+
+    #[test]
+    fn scans_at_the_same_time_read_each_database_once() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("conversations");
+        for n in 0..8 {
+            put(
+                &db(&root.join(format!("c{n}.db"))),
+                "steps",
+                "metadata",
+                1,
+                &step(1016, "", T, usage(1016, 1, 1, 0, 0, &format!("k{n}"))),
+            );
+        }
+        let reader = AntigravityUsageReader::new();
+        let roots = one(&root);
+        std::thread::scope(|s| {
+            let scans: Vec<_> = (0..4)
+                .map(|_| s.spawn(|| reader.scan(&roots, &[], 0)))
+                .collect();
+            for scan in scans {
+                let scan = scan.join().unwrap();
+                assert!(scan.complete);
+                assert_eq!(scan.records.len(), 8);
+            }
+        });
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 8);
     }
 
     #[test]
