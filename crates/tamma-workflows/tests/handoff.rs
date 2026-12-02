@@ -406,6 +406,35 @@ fn only_the_hand_off_thread_reports_its_result() {
         assert_eq!(out["status"], "failed", "{project} -> {to}: {out}");
         assert!(blocked(&f), "{project} -> {to}");
     }
+    // Only short references are taken: a Linear link or a path never reaches the event.
+    for (field, value) in [
+        ("issue", "https://linear.app/acme/issue/ENG-12/fix-login"),
+        ("pr", "/home/someone/secret-notes.md"),
+    ] {
+        let out = turn(
+            &f,
+            "api",
+            "thread_send",
+            json!({"threadId": thread_id, "message": "Done.",
+                   "result": {"outcome": "done", field: value}}),
+        );
+        assert_eq!(out["status"], "failed", "{field}: {out}");
+        assert!(blocked(&f));
+        let events = handoff_events(&f);
+        assert!(
+            !events.contains("linear.app") && !events.contains("secret-notes"),
+            "{events}"
+        );
+    }
+    let linked = turn(
+        &f,
+        "api",
+        "thread_send",
+        json!({"threadId": thread_id, "message": "Done.",
+               "result": {"outcome": "needs-you", "pr": "https://github.com/acme/api/pull/4"}}),
+    );
+    assert_eq!(linked["status"], "completed", "{linked}");
+    assert!(handoff_events(&f).contains("\"pr\":\"acme/api#4\""));
     // The opener may still send a follow-up message (no result) to the hand-off thread.
     let follow = turn(
         &f,

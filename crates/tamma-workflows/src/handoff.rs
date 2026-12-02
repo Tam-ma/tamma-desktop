@@ -116,6 +116,65 @@ fn short(field: &str, v: Option<&str>) -> Result<Option<String>> {
     }
 }
 
+/// An issue or pull request as a short reference: `owner/repo#N`, `#N` or `KEY-N`, or a
+/// GitHub issue or pull request URL turned into `owner/repo#N`. Anything else (another URL,
+/// a path, free text) is refused, so it is never stored or sent in an event.
+fn short_ref(field: &str, v: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = v.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    canonical_ref(raw).map(Some).ok_or_else(|| {
+        WorkflowError::invalid(format!(
+            "`{field}` must be owner/repo#N, #N, KEY-N or a GitHub issue or pull request link"
+        ))
+    })
+}
+
+fn canonical_ref(raw: &str) -> Option<String> {
+    let name = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && !s.starts_with(['.', '-'])
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let number = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 12
+            && s.chars().all(|c| c.is_ascii_digit())
+            && !s.starts_with('0')
+    };
+    let lower = raw.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("https://github.com/")
+        .or_else(|| lower.strip_prefix("https://www.github.com/"))
+    {
+        let start = raw.len() - rest.len();
+        let path = raw[start..].split(['?', '#']).next().unwrap_or("");
+        let parts: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+        return match parts.as_slice() {
+            [owner, repo, "issues" | "pull", n, ..] if name(owner) && name(repo) && number(n) => {
+                Some(format!("{owner}/{repo}#{n}"))
+            }
+            _ => None,
+        };
+    }
+    if let Some(n) = raw.strip_prefix('#') {
+        return number(n).then(|| raw.to_owned());
+    }
+    if let Some((repo, n)) = raw.split_once('#') {
+        let (owner, name_part) = repo.split_once('/')?;
+        return (name(owner) && name(name_part) && number(n)).then(|| raw.to_owned());
+    }
+    let (key, n) = raw.split_once('-')?;
+    let key_ok = key.len() <= 10
+        && key.starts_with(|c: char| c.is_ascii_uppercase())
+        && key
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+    (key_ok && number(n)).then(|| raw.to_owned())
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ListArgs {
@@ -346,6 +405,7 @@ fn allowed_remote(url: &str) -> bool {
             lower.strip_prefix("git@")?.split_once(':')?
         };
         let host_ok = !host.is_empty()
+            && !host.starts_with(['-', ':'])
             && host
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
@@ -818,8 +878,8 @@ impl Workflows {
             ));
         }
         let state = result.outcome.as_deref().map(outcome_state).transpose()?;
-        let issue = short("result.issue", result.issue.as_deref())?;
-        let pr = short("result.pr", result.pr.as_deref())?;
+        let issue = short_ref("result.issue", result.issue.as_deref())?;
+        let pr = short_ref("result.pr", result.pr.as_deref())?;
         let head = short("result.head", result.head.as_deref())?;
         let checks = short("result.checks", result.checks.as_deref())?;
         let link = reporting.cloned();
@@ -962,7 +1022,35 @@ impl Workflows {
 
 #[cfg(test)]
 mod tests {
-    use super::allowed_remote;
+    use super::{allowed_remote, canonical_ref};
+
+    #[test]
+    fn results_carry_only_short_references() {
+        for (raw, want) in [
+            ("acme/api#4", "acme/api#4"),
+            ("#12", "#12"),
+            ("ENG-12", "ENG-12"),
+            ("https://github.com/acme/api/pull/4", "acme/api#4"),
+            (
+                "https://github.com/acme/api/issues/3#issuecomment-1",
+                "acme/api#3",
+            ),
+        ] {
+            assert_eq!(canonical_ref(raw).as_deref(), Some(want), "{raw}");
+        }
+        for raw in [
+            "https://linear.app/acme/issue/ENG-12/fix-login",
+            "https://gitlab.com/acme/api/-/merge_requests/4",
+            "https://github.com/acme/api/blob/main/src/lib.rs",
+            "/home/someone/notes.md",
+            "the PR I opened",
+            "acme/api#x",
+            "eng-12",
+            "../acme/api#4",
+        ] {
+            assert_eq!(canonical_ref(raw), None, "{raw}");
+        }
+    }
 
     #[test]
     fn only_plain_network_addresses_are_cloned() {
@@ -989,6 +1077,9 @@ mod tests {
             "file:///srv/app",
             "/srv/app",
             "--upload-pack=x",
+            "ssh://-oProxyCommand=x/acme/app",
+            "https://:443/acme/app",
+            "git@-host:acme/app",
             "",
         ] {
             assert!(!allowed_remote(bad), "{bad}");
