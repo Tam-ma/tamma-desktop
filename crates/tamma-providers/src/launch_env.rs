@@ -239,6 +239,50 @@ pub(crate) fn allowed_ambient(key: &str) -> bool {
     BASE_ALLOWLIST.contains(&ku.as_str()) || account_path || account_session
 }
 
+/// Fills in `USER` and `HOME` when whatever started Tamma left them out, so an agent always
+/// finds its sign-in: tools look up their saved login by the user's name (Claude's Keychain
+/// item) and home folder. `USER` comes from `LOGNAME` when that is set; otherwise both come
+/// from `account` (the current user's entry in the system's user list). Values already set are
+/// never changed.
+pub fn fill_user_and_home(
+    ambient: &mut Vec<(String, String)>,
+    account: impl FnOnce() -> Option<(String, String)>,
+) {
+    let has = |vars: &[(String, String)], key: &str| {
+        vars.iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+    };
+    if !has(ambient, "USER") {
+        let logname = ambient
+            .iter()
+            .rev()
+            .find(|(k, v)| k.eq_ignore_ascii_case("LOGNAME") && !v.is_empty())
+            .map(|(_, v)| v.clone());
+        if let Some(name) = logname {
+            ambient.push(("USER".into(), name));
+        }
+    }
+    if has(ambient, "USER") && has(ambient, "HOME") {
+        return;
+    }
+    let Some((name, home)) = account() else {
+        return;
+    };
+    if !has(ambient, "USER") && !name.is_empty() {
+        ambient.push(("USER".into(), name));
+    }
+    if !has(ambient, "HOME") && !home.is_empty() {
+        ambient.push(("HOME".into(), home));
+    }
+}
+
+/// The current user's name and home folder from the system's user list.
+#[cfg(unix)]
+pub fn current_account() -> Option<(String, String)> {
+    let user = nix::unistd::User::from_uid(nix::unistd::getuid()).ok()??;
+    Some((user.name, user.dir.into_os_string().into_string().ok()?))
+}
+
 /// A fully resolved child environment. `Debug` never prints the secret value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct LaunchEnv {
@@ -672,5 +716,107 @@ mod tests {
         let plain = env.without_secrets(&["MY_TOKEN".to_owned()]);
         assert_eq!(plain.get("MY_TOKEN"), None);
         assert_eq!(plain.get("TAMMA_AGENT_SESSION"), Some("1"));
+    }
+
+    #[test]
+    fn user_and_home_are_filled_in_only_when_missing() {
+        let pairs = |v: &[(&str, &str)]| -> Vec<(String, String)> {
+            v.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
+        };
+        let never = || -> Option<(String, String)> { panic!("not needed") };
+        // Both present: unchanged, and the user list is not consulted.
+        let mut env = pairs(&[("USER", "me"), ("HOME", "/Users/me")]);
+        fill_user_and_home(&mut env, never);
+        assert_eq!(env, pairs(&[("USER", "me"), ("HOME", "/Users/me")]));
+        // USER missing: LOGNAME first.
+        let mut env = pairs(&[("LOGNAME", "me"), ("HOME", "/Users/me")]);
+        fill_user_and_home(&mut env, never);
+        assert!(env.contains(&("USER".into(), "me".into())));
+        // Neither (a bare launch): from the user list; an existing HOME is kept.
+        let mut env = pairs(&[("PATH", "/usr/bin")]);
+        fill_user_and_home(&mut env, || Some(("me".into(), "/Users/me".into())));
+        assert!(env.contains(&("USER".into(), "me".into())));
+        assert!(env.contains(&("HOME".into(), "/Users/me".into())));
+        let mut env = pairs(&[("HOME", "/custom/home")]);
+        fill_user_and_home(&mut env, || Some(("me".into(), "/Users/me".into())));
+        assert_eq!(env, pairs(&[("HOME", "/custom/home"), ("USER", "me")]));
+        // Both reach the agent.
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "claude".into(),
+                    driver: "claude".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let launched = LaunchEnv::build(&inst, &profile, &env, None);
+        assert_eq!(launched.get("USER"), Some("me"));
+        assert_eq!(launched.get("HOME"), Some("/custom/home"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn current_account_is_this_user() {
+        let (name, home) = current_account().unwrap();
+        assert!(!name.is_empty() && home.starts_with('/'));
+    }
+
+    #[test]
+    fn custom_folder_reaches_the_agent_byte_for_byte() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "claude".into(),
+                    driver: "claude".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let ambient = canaries();
+        let system = LaunchEnv::build(&inst, &profile, &ambient, None);
+        assert_eq!(system.get("CLAUDE_CONFIG_DIR"), None);
+        for chosen in [
+            "/Users/Me/.claude-msd",
+            "/Users/me/.Claude_MSD",
+            "/Users/me/link/.claude-x",
+        ] {
+            let mut custom = inst.clone();
+            custom.account_home = crate::registry::AccountHome::Custom(chosen.into());
+            let env = LaunchEnv::build(&custom, &profile, &ambient, None);
+            assert_eq!(env.get("CLAUDE_CONFIG_DIR"), Some(chosen));
+        }
+        // Separate sign-in is the account's own profile folder.
+        let mut isolated = inst.clone();
+        isolated.account_home = crate::registry::AccountHome::Isolated;
+        let env = LaunchEnv::build(&isolated, &profile, &ambient, None);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR"),
+            profile
+                .driver_home
+                .as_deref()
+                .and_then(std::path::Path::to_str)
+        );
+        // The base allowlist is the same whichever folder is used.
+        let keys = |e: &LaunchEnv| {
+            e.vars()
+                .keys()
+                .filter(|k| *k != "CLAUDE_CONFIG_DIR")
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(keys(&system), keys(&env));
     }
 }

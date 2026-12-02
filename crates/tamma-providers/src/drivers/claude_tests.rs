@@ -884,6 +884,34 @@ fn stream_json_argv_carries_exact_tool_and_turn_restrictions() {
 }
 
 #[test]
+fn an_existing_sign_in_never_loads_the_persons_settings_on_restricted_turns() {
+    for (home, sources) in [
+        (crate::registry::AccountHome::System, "--setting-sources="),
+        (
+            crate::registry::AccountHome::Custom("/Users/me/.claude-work".into()),
+            "--setting-sources=",
+        ),
+        (
+            crate::registry::AccountHome::Isolated,
+            "--setting-sources=user",
+        ),
+    ] {
+        let (tmp, mut ctx) = context(json!({}));
+        ctx.cwd = Some(tmp.path().to_path_buf());
+        ctx.instance.account_home = home.clone();
+        let launch = ClaudeDriver::new()
+            .prepare(&ctx, &restricted(Some(&["Read"]), Some(2)))
+            .unwrap();
+        let found: Vec<_> = launch
+            .args
+            .iter()
+            .filter(|a| a.starts_with("--setting-sources"))
+            .collect();
+        assert_eq!(found, vec![sources], "{home:?}");
+    }
+}
+
+#[test]
 fn restricted_turn_without_cwd_never_preapproves_tools() {
     let (_tmp, mut ctx) = context(json!({}));
     assert!(ctx.cwd.is_none());

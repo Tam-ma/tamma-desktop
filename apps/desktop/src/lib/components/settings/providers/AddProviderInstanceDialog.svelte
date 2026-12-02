@@ -7,6 +7,7 @@
 <script lang="ts">
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
+  import { chosenHome, existingSignIns, firstUnused, signInsFor } from "./existingSignIns.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { i18n } from "../../../i18n/i18n.svelte";
@@ -89,6 +90,8 @@
   let probingBinary = $state(false);
   let probeResult = $state<ProviderDetection | null>(null);
   let accountHome = $state<AccountHome>("system");
+  // Set once the person picks a sign-in themselves; until then the first unused one is chosen.
+  let folderPicked = $state(false);
   let creating = $state(false);
   let error = $state<string | null>(null);
   let createdInstance = $state<ProviderInstance | null>(null);
@@ -104,6 +107,7 @@
   const normalOwner = $derived(normalFolderOwner(providerSettingsStore.instances, selectedDriver, undefined, "subscription"));
   const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, providerSettingsStore.normalFolders));
   const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
+  const signIns = $derived(signInsFor(existingSignIns.list, selectedDriver, folderVariable));
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -137,7 +141,16 @@
       return instance.driver === driver || (!!folderVariable && (instance.profileEnvVar ?? tool?.profileEnvVar) === folderVariable);
     });
     accountHome = alreadyUsed && (!driver.startsWith("acpRegistry:") || !!folderVariable) ? "isolated" : "system";
+    folderPicked = false;
   }
+
+  // Start with the first sign-in already on this computer that no other account uses.
+  $effect(() => {
+    const first = firstUnused(signIns);
+    if (first && !untrack(() => folderPicked) && !(selectedDriver === initialDriver && initialHome)) {
+      accountHome = typeof first.home === "object" ? { custom: first.home.custom } : first.home;
+    }
+  });
 
   // Accounts can finish loading after the wizard opens; never leave a taken normal folder selected.
   $effect(() => {
@@ -200,6 +213,7 @@
   $effect(() => {
     if (open) {
       untrack(resetWizard);
+      void existingSignIns.refresh();
       void probeAll();
       void loadAgents();
     }
@@ -254,7 +268,7 @@
         op: {
           op: "provider_account_register",
           instance_id: cleanId,
-          account_home: typeof accountHome === "object" ? {custom: accountHome.custom.trim()} : accountHome,
+          account_home: chosenHome(accountHome, normalFolder?.folder),
           driver: selectedDriver,
           display_name: displayName,
           billing: "subscription",
@@ -517,7 +531,8 @@
             {:else if isolationUnavailable}
               <p class="text-xs text-muted">{i18n.t("providers.unknownAccountFolder")}</p>
             {:else}
-              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} {normalFolder} normalInUse={normalOwner} />
+              <AccountFolder bind:home={accountHome} custom={!!folderVariable} toolName={selectedMeta.shortLabel} {normalFolder} normalInUse={normalOwner}
+                {signIns} onPick={() => (folderPicked = true)} />
             {/if}
 
             <!-- Identity -->

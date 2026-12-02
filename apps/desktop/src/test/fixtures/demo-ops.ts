@@ -203,6 +203,9 @@ export class DemoOps {
       }
       case "quota_snapshot":
         return this.quotaSnapshot();
+      // The demo has no sign-ins on this computer to offer.
+      case "provider_signins_detect":
+        return { sign_ins: [] };
       case "provider_account_list":
       case "provider_account_register":
       case "provider_account_remove":

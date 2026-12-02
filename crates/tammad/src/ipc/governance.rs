@@ -218,6 +218,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         {
             Some("check a different program for an account")
         }
+        // Lists the sign-ins on this computer with their emails: only for Settings.
+        "provider.signins.detect" => Some("see the sign-ins on this computer"),
         // Role rankings are routing chains: every write to a chain changes who does the work,
         // so none of them may come from an agent or a client without the Desktop session.
         "provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove" => {
@@ -643,6 +645,7 @@ mod tests {
             "provider.account.signout",
             "provider.account.update",
             "provider.account.remove",
+            "provider.signins.detect",
             "provider.roles.set",
             "provider.routing.chain.set",
             "provider.routing.chain.remove",

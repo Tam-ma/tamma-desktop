@@ -70,6 +70,9 @@ pub struct HubConfig {
     pub default_mcp_servers: Vec<McpServerSpec>,
     /// Where accounts' secret variables are kept (the OS keychain in `tammad`).
     pub env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
+    /// Checks that a saved sign-in exists in the system keychain, without reading it (the
+    /// real keychain in `tammad`; never in tests).
+    pub sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
 }
 
 impl HubConfig {
@@ -81,6 +84,7 @@ impl HubConfig {
             ambient: AmbientEnv::Process,
             default_mcp_servers: Vec::new(),
             env_secrets: Arc::new(crate::env_secrets::NoKeychain),
+            sign_in_keychain: Arc::new(crate::sign_ins::NoKeychainItems),
         }
     }
 
@@ -2115,6 +2119,7 @@ pub struct ProviderHub {
     /// Secret values already read this run, by keychain entry name (each name includes the
     /// generation, so a replaced value is never served from here). Never persisted.
     env_secret_cache: Mutex<BTreeMap<String, String>>,
+    sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -2234,6 +2239,7 @@ impl ProviderHub {
             pricing,
             env_secrets: config.env_secrets,
             env_secret_cache: Mutex::new(BTreeMap::new()),
+            sign_in_keychain: config.sign_in_keychain,
         };
         {
             let mut inner = hub.lock();
@@ -2391,12 +2397,100 @@ impl ProviderHub {
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
             // "Normal sign-in" is the tool's default folder however Tamma was launched.
-            AmbientEnv::Process => tamma_core::tool_folders::without_tool_folder_vars(
-                std::env::vars_os()
-                    .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-            ),
+            AmbientEnv::Process => {
+                let mut vars = tamma_core::tool_folders::without_tool_folder_vars(
+                    std::env::vars_os()
+                        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
+                );
+                // Started by launchd or Finder, `USER` or `HOME` can be missing.
+                #[cfg(unix)]
+                crate::launch_env::fill_user_and_home(
+                    &mut vars,
+                    crate::launch_env::current_account,
+                );
+                vars
+            }
             AmbientEnv::Fixed(v) => tamma_core::tool_folders::without_tool_folder_vars(v.clone()),
         }
+    }
+
+    /// `provider.signins.detect`: sign-ins already on this computer that a new account can use
+    /// instead of signing in again, each with the account already using it, if any. Read-only:
+    /// nothing is saved, logged or put in an event, and no secret is read (see
+    /// [`crate::sign_ins`]). `inherited` holds the tool folder variables Tamma Desktop was
+    /// started with.
+    pub fn detect_sign_ins(&self, inherited: &[(String, String)]) -> Result<Value, HubError> {
+        let ambient = self.ambient_vars();
+        let env = |key: &str| {
+            ambient
+                .iter()
+                .rev()
+                .find(|(k, v)| k.eq_ignore_ascii_case(key) && !v.is_empty())
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        let Some(home) = env(if cfg!(windows) { "USERPROFILE" } else { "HOME" }) else {
+            return Ok(json!({ "sign_ins": [] }));
+        };
+        let xdg = env("XDG_CONFIG_HOME").filter(|p| p.is_absolute());
+        let inherited: Vec<(String, String)> = inherited
+            .iter()
+            .filter(|(k, _)| tamma_core::tool_folders::is_tool_folder_var(k))
+            .take(16)
+            .cloned()
+            .collect();
+        let found = crate::sign_ins::detect(&crate::sign_ins::Probe {
+            home: &home,
+            xdg_config_home: xdg.as_deref(),
+            inherited: &inherited,
+            keychain: self.sign_in_keychain.as_ref(),
+        });
+        let inner = self.lock();
+        let folders = crate::account_folder::AccountFolders {
+            layout: &self.layout,
+            ambient: &ambient,
+        };
+        let same = |a: &std::path::Path, b: &std::path::Path| match (
+            crate::account_folder::resolved(a),
+            crate::account_folder::resolved(b),
+        ) {
+            (Ok(a), Ok(b)) => {
+                crate::account_folder::identity(&a) == crate::account_folder::identity(&b)
+            }
+            _ => false,
+        };
+        let rows: Vec<Value> = found
+            .iter()
+            .map(|f| {
+                let used_by = inner.state.registry.list(false).into_iter().find(|other| {
+                    if other.driver.profile_env_var() != Some(f.variable)
+                        || f.driver.is_some_and(|d| other.driver.wire() != d)
+                    {
+                        return false;
+                    }
+                    if f.home == crate::registry::AccountHome::System
+                        && other.account_home == crate::registry::AccountHome::System
+                    {
+                        return true;
+                    }
+                    folders
+                        .folder(&other.account_home, &other.driver, &other.instance_id)
+                        .is_some_and(|folder| same(&folder, &f.folder))
+                });
+                json!({
+                    "variable": f.variable,
+                    "driver": f.driver,
+                    "account_home": f.home,
+                    "folder": crate::sign_ins::shown_folder(&f.folder, &home),
+                    "email": f.email,
+                    "saved_key": f.saved_key,
+                    "used_by": used_by.map(|o| json!({
+                        "instance_id": o.instance_id,
+                        "display_name": o.display_name,
+                    })),
+                })
+            })
+            .collect();
+        Ok(json!({ "sign_ins": rows }))
     }
 
     /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
