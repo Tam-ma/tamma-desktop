@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 6;
+pub const SCHEMA_VERSION: i64 = 7;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -517,6 +517,22 @@ fn migrate_6(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 7: Tamma's own triage state for security alerts, which carry no labels. One row per
+/// (project, alert key such as `dependabot:acme/app#5`), with the issue made from it.
+fn migrate_7(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS alert_triage (
+            project_id TEXT NOT NULL,
+            alert_key TEXT NOT NULL,
+            state TEXT NOT NULL CHECK (state IN ('triaging', 'converted', 'dismissed')),
+            issue TEXT,
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, alert_key)
+        );",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -524,6 +540,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (4, migrate_4),
     (5, migrate_5),
     (6, migrate_6),
+    (7, migrate_7),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -596,4 +613,63 @@ pub fn meta(conn: &Connection, key: &str) -> Result<Option<String>> {
     Ok(conn
         .query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
         .optional()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file at schema 6 (the release before alert triage) with one intake row.
+    fn schema_6(path: &Path) {
+        let mut conn = Connection::open(path).unwrap();
+        for (target, migrate) in MIGRATIONS.iter().filter(|(v, _)| *v <= 6) {
+            let tx = conn.transaction().unwrap();
+            migrate(&tx, "2026-11-01T00:00:00Z").unwrap();
+            set_version(&tx, *target).unwrap();
+            tx.commit().unwrap();
+        }
+        conn.execute(
+            "INSERT INTO intakes (intake_id, project_id, issue, tracker, verdict, state, origin,
+                created_at, updated_at)
+             VALUES ('i1', 'p1', '#7', 'github', 'queued', 'queued', 'tamma', 'x', 'x')",
+            [],
+        )
+        .unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), 6);
+    }
+
+    #[test]
+    fn schema_6_upgrades_to_alert_triage_and_keeps_its_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        schema_6(&path);
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        assert!(backup_path(&path, 6).exists());
+        let intakes: i64 = conn
+            .query_row("SELECT COUNT(*) FROM intakes", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(intakes, 1);
+        conn.execute(
+            "INSERT INTO alert_triage (project_id, alert_key, state, issue, updated_at)
+             VALUES ('p1', 'dependabot:acme/app#5', 'converted', 'acme/app#9', 'now')",
+            [],
+        )
+        .unwrap();
+        // Only the three states are kept.
+        assert!(conn
+            .execute(
+                "INSERT INTO alert_triage (project_id, alert_key, state, updated_at)
+                 VALUES ('p1', 'dependabot:acme/app#6', 'ignored', 'now')",
+                [],
+            )
+            .is_err());
+        drop(conn);
+        // Opening again changes nothing.
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM alert_triage", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 }

@@ -38,6 +38,10 @@ fn issue(reference: &str) -> Issue {
         }],
         url: "https://github.com/acme/app/issues/12".into(),
         updated_at: "2026-11-30T10:00:00Z".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        source_alert: None,
     }
 }
 
@@ -82,6 +86,8 @@ fn args_for(tool: &str) -> Value {
     match tool {
         "issue.read" => json!({"issue": "acme/app#12"}),
         "issue.update" => json!({"issue": "acme/app#12", "comment": "On it."}),
+        "issue.create" => json!({"title": "Add a dark theme", "labels": "feature"}),
+        "issue.find" => json!({"kind": "untriaged"}),
         "watch.file" => json!({"path_glob": "src/**/*.rs"}),
         "watch.alert" => json!({"source": "issues", "labels": "bug"}),
         "wake.schedule" => json!({"in_minutes": 30}),
@@ -328,6 +334,251 @@ fn issue_read_and_update_go_through_the_connector_and_events_stay_metadata_only(
     let done = h.events_of("ORC.BUILTIN_TOOL.COMPLETED");
     assert_eq!(done.len(), 3);
     assert_eq!(done[1]["detail"]["change"]["comment"], true);
+}
+
+const TITLE_CANARY: &str = "CANARY_NEW_TITLE";
+
+fn person(confirmed: bool) -> ToolCaller {
+    ToolCaller::Person {
+        project_id: "proj-a".into(),
+        principal: "local-uid:501".into(),
+        confirmed,
+    }
+}
+
+fn disable(h: &Harness, action_key: &str) {
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let mut policy = tamma_workflows::governance::AutonomyPolicy::default();
+    policy
+        .action_assignments
+        .push(tamma_workflows::governance::ActionAssignment {
+            action_key: action_key.into(),
+            min_autonomy: None,
+            enabled: Some(false),
+        });
+    conn.execute(
+        "INSERT INTO policy (id, body, updated_at) VALUES (1, ?1, 'now')
+         ON CONFLICT (id) DO UPDATE SET body = excluded.body",
+        [serde_json::to_string(&policy).unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn issue_create_and_find_are_gated_like_issue_update() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    let create = json!({"title": TITLE_CANARY, "body": BODY_CANARY, "labels": ["feature"], "command_id": "new-1"});
+    // Below the maximum, Tamma and agents are asked to wait for the person; nothing runs.
+    for caller in [tamma("proj-a"), agent("proj-a"), person(false)] {
+        let out = wf
+            .builtin_tool_call(&caller, "issue.create", create.clone())
+            .unwrap();
+        assert_eq!(out["status"], "needs_you", "{out}");
+        assert_eq!(out["action_id"], "tool:issue.create");
+        let out = wf
+            .builtin_tool_call(&caller, "issue.find", json!({"kind": "ready"}))
+            .unwrap();
+        assert_eq!(out["status"], "needs_you", "{out}");
+        assert_eq!(out["action_id"], "tool:issue.find");
+    }
+    assert!(issues.creates().is_empty());
+    // A person's confirmation runs it, and counts as confirmed for the tracker's own rules.
+    let out = wf
+        .builtin_tool_call(&person(true), "issue.create", create.clone())
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(
+        out["result"]["tracker"], "linear",
+        "Linear is bound, so it is the target"
+    );
+    let made = issues.creates();
+    assert_eq!(made.len(), 1);
+    assert!(made[0].confirmed);
+    assert_eq!(made[0].issue.title, TITLE_CANARY);
+    // At the maximum level Tamma runs both; its calls are not a person's confirmation, and a
+    // retry with the same command id files nothing new.
+    dial(&wf, 100);
+    let again = wf
+        .builtin_tool_call(&tamma("proj-a"), "issue.create", create.clone())
+        .unwrap();
+    assert_eq!(again["result"]["reference"], out["result"]["reference"]);
+    assert_eq!(issues.creates().len(), 1);
+    let child = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "issue.create",
+            json!({"title": "Part one", "parent": "acme/app#12"}),
+        )
+        .unwrap();
+    assert_eq!(child["status"], "completed", "{child}");
+    assert_eq!(
+        child["result"]["tracker"], "github",
+        "a parent decides the tracker"
+    );
+    assert_eq!(child["result"]["parent"], "acme/app#12");
+    assert!(!issues.creates()[1].confirmed);
+
+    // Events stay metadata-only: no titles, no bodies.
+    let all = serde_json::to_string(
+        &h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|e| e.payload.clone())
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    assert!(!all.contains(TITLE_CANARY) && !all.contains(BODY_CANARY));
+    // Bad arguments never reach the tracker.
+    for bad in [
+        json!({"title": ""}),
+        json!({"title": "x", "source_alert": "nope"}),
+        json!({"title": "x", "project_id": "other"}),
+    ] {
+        assert!(wf
+            .builtin_tool_call(&tamma("proj-a"), "issue.create", bad)
+            .is_err());
+    }
+    for bad in [
+        json!({"kind": "all"}),
+        json!({"kind": "ready", "limit": 0}),
+        json!({"kind": "ready", "limit": 51}),
+    ] {
+        assert!(wf
+            .builtin_tool_call(&tamma("proj-a"), "issue.find", bad)
+            .is_err());
+    }
+    assert_eq!(issues.creates().len(), 2);
+
+    // Turned off: even a person cannot confirm it.
+    disable(&h, "tool:issue.create");
+    let out = wf
+        .builtin_tool_call(&person(true), "issue.create", create)
+        .unwrap();
+    assert_eq!(out["status"], "denied", "{out}");
+    disable(&h, "tool:issue.find");
+    let out = wf
+        .builtin_tool_call(&person(true), "issue.find", json!({"kind": "ready"}))
+        .unwrap();
+    assert_eq!(out["status"], "denied", "{out}");
+    assert_eq!(issues.creates().len(), 2);
+}
+
+#[test]
+fn issue_find_keeps_every_label_and_converted_alerts_leave_the_list() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    dial(&wf, 100);
+    let mut ready = issue("acme/app#20");
+    ready.labels = vec!["Frontend".into(), "tamma-auto".into(), "urgent".into()];
+    ready.updated_at = "2026-12-01T00:00:00Z".into();
+    issues.add(ready);
+    let mut held = issue("acme/app#21");
+    held.labels = vec!["tamma-auto".into(), "blocked".into()];
+    issues.add(held);
+    issues.add_alert(tamma_workflows::issues::AlertSummary {
+        alert: tamma_workflows::issues::AlertRef {
+            source: tamma_workflows::issues::AlertKind::Dependabot,
+            repo: "acme/app".into(),
+            number: 5,
+        },
+        title: "A vulnerable dependency".into(),
+        severity: Some("high".into()),
+        open: true,
+        updated_at: "2026-12-02T00:00:00Z".into(),
+        url: String::new(),
+        triage: None,
+    });
+
+    let out = wf
+        .builtin_tool_call(&tamma("proj-a"), "issue.find", json!({"kind": "ready"}))
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    let items = out["result"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{out}");
+    assert_eq!(items[0]["kind"], "issue");
+    assert_eq!(items[0]["reference"], "acme/app#20");
+    assert_eq!(
+        items[0]["labels"],
+        json!(["Frontend", "tamma-auto", "urgent"])
+    );
+    assert!(
+        !out.to_string().contains(BODY_CANARY),
+        "summaries carry no body"
+    );
+
+    // Untriaged: the issue with only a person's `bug` label, and the alert.
+    let untriaged = |wf: &Workflows| -> Vec<String> {
+        let out = wf
+            .builtin_tool_call(&tamma("proj-a"), "issue.find", json!({"kind": "untriaged"}))
+            .unwrap();
+        out["result"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| match i["kind"].as_str() {
+                Some("alert") => format!("alert {}", i["alert"]["number"]),
+                _ => i["reference"].as_str().unwrap().to_owned(),
+            })
+            .collect()
+    };
+    assert_eq!(untriaged(&wf), ["alert 5", "acme/app#12"]);
+    // An issue made from the alert converts it, so it is no longer untriaged.
+    let out = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "issue.create",
+            json!({"title": "Update the vulnerable dependency", "source_alert": "dependabot:acme/app#5"}),
+        )
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    let alert = tamma_workflows::issues::AlertRef::parse("dependabot:acme/app#5").unwrap();
+    let (state, made, _) = wf.alert_triage("proj-a", &alert).unwrap().unwrap();
+    assert_eq!(state, tamma_workflows::issues::AlertTriageState::Converted);
+    assert_eq!(made.as_deref(), out["result"]["reference"].as_str());
+    // The new issue has no Tamma labels yet, so it is untriaged itself (newest first: it
+    // has no update time, so it sorts last).
+    assert_eq!(untriaged(&wf), ["acme/app#12", "ENG-1"]);
+
+    // A source that fails is noted; the others still answer.
+    issues.fail_finds(Some("GitHub did not answer"));
+    let out = wf
+        .builtin_tool_call(&tamma("proj-a"), "issue.find", json!({"kind": "untriaged"}))
+        .unwrap();
+    assert_eq!(out["status"], "completed");
+    let notes = out["result"]["notes"].as_array().unwrap();
+    assert!(notes.iter().any(|n| n["tracker"] == "github"), "{out}");
+}
+
+#[test]
+fn issue_create_explains_when_the_tracker_cannot_create_yet() {
+    let h = Harness::new();
+    let wf = h.open();
+    dial(&wf, 100);
+    // No GitHub and no Linear: the project's issues would go to the local tracker, which
+    // cannot store them until it lands.
+    let none = RecordingIssues::new();
+    none.set_serves(Tracker::Github, false);
+    none.set_serves(Tracker::Linear, false);
+    wf.set_issue_tracker(none.clone());
+    let err = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "issue.create",
+            json!({"title": "A thing"}),
+        )
+        .unwrap_err();
+    assert!(
+        err.message.contains("can't create issues yet"),
+        "{}",
+        err.message
+    );
+    assert!(none.creates().is_empty());
+    let out = wf
+        .builtin_tool_call(&tamma("proj-a"), "issue.find", json!({"kind": "ready"}))
+        .unwrap();
+    assert_eq!(out["result"]["items"], json!([]));
 }
 
 #[test]

@@ -30,6 +30,10 @@ fn clear_issue(reference: &str, labels: &[&str]) -> Issue {
         linked_prs: vec![],
         url: String::new(),
         updated_at: "2026-11-30T10:00:00Z".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        source_alert: None,
     }
 }
 

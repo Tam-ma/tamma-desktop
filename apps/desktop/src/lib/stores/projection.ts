@@ -178,6 +178,8 @@ const TOOL_ACTIVITY: Record<string, string> = {
 const BUILTIN_ACTIVITY: Record<string, string> = {
   "issue.read": "read an issue",
   "issue.update": "updated an issue",
+  "issue.create": "created an issue",
+  "issue.find": "looked for issues to work on",
   "issue.work": "started work on an issue",
   "watch.file": "started watching project files",
   "watch.alert": "started watching issues or alerts",

@@ -140,8 +140,13 @@ fn updates_follow_the_connector_autonomy_gate() {
 #[test]
 fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
     let fx = seeded();
-    fx.fake
-        .gh_add_issue("acme/app", 8, "Crash on start", "", &["bug"]);
+    fx.fake.gh_add_issue(
+        "acme/app",
+        8,
+        "Crash on start",
+        "CANARY_SEARCH_BODY",
+        &["bug"],
+    );
     fx.fake.gh_add_issue("acme/app", 9, "Docs", "", &["docs"]);
     fx.fake.gh_add_alert("acme/app", 4);
     let v = fx.call(
@@ -155,14 +160,16 @@ fn search_lists_issue_keys_without_pull_requests_and_open_alerts() {
         .map(|i| i["key"].as_str().unwrap())
         .collect();
     assert_eq!(keys, vec!["#7", "#8"]);
-    // Only keys, labels and times: never titles or bodies.
-    assert!(!v.to_string().contains("Crash on start"));
+    // Keys, titles, labels and times, for finding work: never bodies.
+    assert_eq!(v["items"][1]["title"], "Crash on start");
+    assert!(!v.to_string().contains("CANARY_SEARCH_BODY"));
 
     let v = fx.call(
         "tracker.issue.search",
         json!({"account_id": "gh-a", "repo": "acme/app", "source": "security_alerts"}),
     );
     assert_eq!(v["items"][0]["key"], "alert:4");
+    assert_eq!(v["items"][0]["number"], 4);
 }
 
 #[test]

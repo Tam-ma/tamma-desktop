@@ -665,11 +665,14 @@ async fn open_workflows(
                     }
                 });
             }));
-            // Built-in issue tools read and update issues through the connector runtime.
-            wf.set_issue_tracker(Arc::new(crate::workflow_issues::ConnectorIssues {
-                workspace: workspace_for_issues,
-                connectors,
-            }));
+            // Built-in issue tools reach GitHub and Linear through the connector runtime. The
+            // local tracker has no store yet, so it serves no project.
+            wf.set_issue_sources(crate::workflow_issues::issue_sources(
+                crate::workflow_issues::ConnectorIssues {
+                    workspace: workspace_for_issues,
+                    connectors,
+                },
+            ));
             // A fired watcher wakes only its own project's Tamma, off the request path.
             let handle = tokio::runtime::Handle::current();
             let weak = Arc::downgrade(&wf);

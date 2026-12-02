@@ -641,7 +641,7 @@ impl Workflows {
         let interval_ms =
             i64::try_from(interval_minutes.saturating_mul(60_000)).unwrap_or(i64::MAX);
         let next = Some(now_ms.saturating_add(interval_ms));
-        let tracker = self.issue_tracker();
+        let tracker = self.issue_sources();
         let ctx = IssueContext {
             project_id: w.project_id.clone(),
             repo_path: self.known_project_folder(&w.project_id)?,

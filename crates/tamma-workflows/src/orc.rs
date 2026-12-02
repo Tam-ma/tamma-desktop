@@ -306,7 +306,19 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "issue.update",
         Some("tool:issue.update"),
         "mutation",
-        "Comment on an issue, open or close it, change labels or link a pull request. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr.",
+        "Comment on an issue, open or close it, change labels, link a pull request, set or clear its parent issue, or mark it as being triaged. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr, parent, clear_parent, triaging (true|false).",
+    ),
+    (
+        "issue.create",
+        Some("tool:issue.create"),
+        "mutation",
+        "File a new issue in the project's tracker, or under a parent issue. Args: title, and any of body, labels, parent, source_alert (dependabot:owner/repo#5).",
+    ),
+    (
+        "issue.find",
+        Some("tool:issue.find"),
+        "read",
+        "List issues ready for you to work on, or issues and security alerts nobody has triaged, across every tracker the project has. Args: kind (ready|untriaged), limit (1-50).",
     ),
     (
         "watch.file",

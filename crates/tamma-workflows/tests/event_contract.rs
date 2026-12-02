@@ -267,6 +267,10 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         linked_prs: Vec::new(),
         url: "https://github.com/acme/app/issues/1".into(),
         updated_at: "t".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        source_alert: None,
     });
     wf.set_issue_tracker(issues);
     let person = tamma_workflows::tools::ToolCaller::Person {
@@ -307,6 +311,10 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
         linked_prs: Vec::new(),
         url: "https://github.com/acme/app/issues/2".into(),
         updated_at: "t".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        source_alert: None,
     });
     wf.set_issue_tracker(intake_issues);
     wf.governance_dial_set(json!({"value": 100}), "local:test")

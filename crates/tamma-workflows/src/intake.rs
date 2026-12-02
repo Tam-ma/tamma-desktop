@@ -44,7 +44,7 @@ use crate::engine::{definition, stage_title, StageDef};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::shipped_catalog;
-use crate::issues::{fence_untrusted, Issue, IssueRef, UNTRUSTED_NOTE};
+use crate::issues::{fence_untrusted, Issue, IssueRef, NOT_READY_LABELS, UNTRUSTED_NOTE};
 use crate::orc::{ensure_orc, record_message, OrcMessage};
 use crate::service::{new_id, Workflows};
 use crate::tools::ToolCaller;
@@ -52,17 +52,6 @@ use crate::tools::ToolCaller;
 /// The flow intake starts.
 pub const INTAKE_DEFINITION: &str = "adl.issue-to-pr";
 
-/// Labels that mean "not ready to work on yet".
-const NOT_READY_LABELS: &[&str] = &[
-    "needs-info",
-    "needs info",
-    "needs-triage",
-    "question",
-    "discussion",
-    "blocked",
-    "wontfix",
-    "duplicate",
-];
 /// Labels that make an issue high-risk: the person decides before work starts.
 const HIGH_RISK_LABELS: &[&str] = &[
     "security",
@@ -265,7 +254,7 @@ fn stable_issue_id(tracker: &str, display: &str) -> String {
 ///
 /// A project's issue tools only reach the project's own GitHub repository (the tracker refuses
 /// any other), so `#7`, `acme/app#7` and an issue link are the same issue: `#7`. Linear keys
-/// are compared without case.
+/// are compared without case, and a local issue keeps its own `local#12`.
 ///
 /// Use it only for an issue the tracker already resolved: a reference naming another
 /// repository must reach the tracker as written, so the tracker can refuse it.
@@ -281,6 +270,7 @@ pub fn intake_key(issue: &IssueRef) -> String {
                 None => key,
             }
         }
+        (crate::issues::Tracker::Local, _, _) => issue.display(),
         (_, Some(n), _) => format!("#{n}"),
         _ => issue.display(),
     }
@@ -308,10 +298,7 @@ fn post_note(status: &str, close: bool) -> &'static str {
 }
 
 fn tracker_name(issue: &IssueRef) -> &'static str {
-    match issue.tracker {
-        crate::issues::Tracker::Github => "github",
-        crate::issues::Tracker::Linear => "linear",
-    }
+    issue.tracker.as_str()
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -1258,7 +1245,7 @@ impl Workflows {
                 repo_path: self.known_project_folder(&row.project_id)?,
             };
             // A tracker that cannot answer now is asked again on the next tick.
-            let Ok(found) = self.issue_tracker().read(&ctx, &issue) else {
+            let Ok(found) = self.issue_sources().read(&ctx, &issue) else {
                 continue;
             };
             let closed = found.state == "closed";
@@ -1672,6 +1659,10 @@ mod tests {
             linked_prs: vec![],
             url: String::new(),
             updated_at: String::new(),
+            parent: None,
+            children: vec![],
+            triaging: false,
+            source_alert: None,
         }
     }
 
@@ -1687,6 +1678,8 @@ mod tests {
         }
         assert_eq!(intake_key(&IssueRef::parse("eng-12").unwrap()), "ENG-12");
         assert_eq!(intake_key(&IssueRef::parse("ENG-012").unwrap()), "ENG-12");
+        // A local issue never shares a key with the GitHub issue of the same number.
+        assert_eq!(intake_key(&IssueRef::parse("local#7").unwrap()), "local#7");
     }
 
     #[test]

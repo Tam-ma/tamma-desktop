@@ -5,7 +5,8 @@
 //! * `tracker.issue.update` — state, labels, a comment and a pull request link, through the
 //!   governed mutation protocol (idempotent by `command_id`).
 //! * `tracker.issue.search` — issues (or open security alerts) matching a small query, for
-//!   alert watchers. Returns keys and update times only.
+//!   alert watchers and for finding work. Returns keys, titles, labels and update times (and
+//!   an alert's severity), never body text.
 //!
 //! GitHub reads go to the provider; Linear reads come from the offline cache. Linear updates
 //! are not offered here yet (the Linear tools take provider ids, not names).
@@ -551,8 +552,17 @@ impl Connectors {
                     .flatten()
                     .filter(|i| !i["pull_request"].is_object())
                     .map(|i| {
+                        // Open sub-issues, from GitHub's sub-issue summary when it has one.
+                        let sub = &i["sub_issues_summary"];
+                        let open_children = sub["total"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_sub(sub["completed"].as_u64().unwrap_or(0));
                         json!({"key": format!("#{}", i["number"].as_u64().unwrap_or(0)),
-                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i)})
+                               "title": s(i, "title"),
+                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i),
+                               "milestone": i["milestone"]["title"].as_str(),
+                               "open_children": open_children})
                     })
                     .collect();
                 Ok(json!({"items": items}))
@@ -573,7 +583,11 @@ impl Connectors {
                     .into_iter()
                     .flatten()
                     .map(|a| {
-                        json!({"key": format!("alert:{}", a["number"].as_u64().unwrap_or(0)),
+                        let number = a["number"].as_u64().unwrap_or(0);
+                        json!({"key": format!("alert:{number}"), "number": number,
+                               "title": s(&a["security_advisory"], "summary"),
+                               "severity": a["security_advisory"]["severity"].as_str(),
+                               "url": s(a, "html_url"),
                                "updated_at": s(a, "updated_at"), "labels": []})
                     })
                     .collect();
@@ -619,6 +633,7 @@ impl Connectors {
                     })
                     .map(|e| {
                         json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
+                               "title": e.title,
                                "updated_at": e.source_version,
                                "labels": e.fields["labels"].as_array().cloned().unwrap_or_default()})
                     })
