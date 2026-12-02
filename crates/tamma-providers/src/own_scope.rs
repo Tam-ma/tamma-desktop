@@ -204,6 +204,13 @@ impl OwnScope {
             slugs: &slugs,
         };
         if let Some(command) = command_of(req) {
+            // Two coarse layers first, then the per-command parser.
+            if let Some(key) = indirect(&command, 0) {
+                return Some(key);
+            }
+            if let Some(key) = check.raw_outside(base.as_deref(), &command) {
+                return Some(key);
+            }
             let mut sh = Shell {
                 dir: base,
                 ..Shell::default()
@@ -218,6 +225,288 @@ impl OwnScope {
             .any(|raw| check.outside(&Loc::Path(place(base.as_deref(), raw))))
             .then_some(FS_WRITE)
     }
+}
+
+/// Programs that only run what follows them.
+const PLAIN_WRAPPERS: &[&str] = &[
+    "command",
+    "nohup",
+    "time",
+    "nice",
+    "timeout",
+    "stdbuf",
+    "ionice",
+    "caffeinate",
+    "builtin",
+    "sudo",
+    "doas",
+];
+
+/// Layer 1: indirection the project's Tamma never needs, refused wherever it points, since
+/// what it runs cannot be read from the command: `source` and `.`, `eval`, `exec`, `env`
+/// with options, `xargs`, a shell reading stdin or a file, `git -c`/`--config-env`/
+/// `--exec-path`, `printf -v`, `CDPATH`, and interpreter one-liners. A shell's `-c` script
+/// is looked into instead.
+fn indirect(text: &str, depth: usize) -> Option<&'static str> {
+    if depth > MAX_DEPTH || text.contains("CDPATH") {
+        return Some(FS_WRITE);
+    }
+    for inner in substitutions(text) {
+        if let Some(key) = indirect(&inner, depth + 1) {
+            return Some(key);
+        }
+    }
+    for segment in segments(text) {
+        let words = shlex::split(&segment)
+            .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
+        let mut i = 0;
+        let program = loop {
+            while words.get(i).is_some_and(|w| assignment(w).is_some()) {
+                i += 1;
+            }
+            let Some(first) = words.get(i) else {
+                break None;
+            };
+            let name = Path::new(first)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(first);
+            let wrapper = name == "env" || PLAIN_WRAPPERS.contains(&name);
+            if !wrapper {
+                break Some(name.to_owned());
+            }
+            i += 1;
+            while let Some(w) = words.get(i) {
+                if name == "env" && w.starts_with('-') {
+                    return Some(FS_WRITE);
+                }
+                if w.starts_with('-') || w.parse::<f64>().is_ok() {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+        };
+        let Some(program) = program else {
+            continue;
+        };
+        let rest = &words[i + 1..];
+        match program.as_str() {
+            "source" | "." | "eval" | "exec" | "xargs" => return Some(FS_WRITE),
+            "printf" if rest.iter().any(|w| w.starts_with("-v")) => return Some(FS_WRITE),
+            "git" => {
+                let before = git_sub_at(rest).unwrap_or(rest.len());
+                if rest[..before].iter().any(|a| {
+                    a == "-c" || a.starts_with("--config-env") || a.starts_with("--exec-path")
+                }) {
+                    return Some(GIT_WRITE);
+                }
+            }
+            p if SHELLS.contains(&p) => {
+                let flags = || {
+                    rest.iter()
+                        .filter(|w| w.starts_with('-') && !w.starts_with("--"))
+                };
+                let script = rest
+                    .iter()
+                    .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+                    .and_then(|n| rest.get(n + 1));
+                match script {
+                    Some(script) if !flags().any(|w| w.contains('s')) => {
+                        if let Some(key) = indirect(script, depth + 1) {
+                            return Some(key);
+                        }
+                    }
+                    // Stdin, a here-string or a script file: what runs is not on the line.
+                    _ => return Some(FS_WRITE),
+                }
+            }
+            p if is_interpreter(p) && inline_code(p, rest) => return Some(FS_WRITE),
+            _ => {}
+        }
+    }
+    None
+}
+
+fn is_interpreter(program: &str) -> bool {
+    program.starts_with("python") || ["node", "nodejs", "ruby", "perl", "deno"].contains(&program)
+}
+
+/// `-c`, `-e`, `--eval` and the like: code given on the command line.
+fn inline_code(program: &str, rest: &[String]) -> bool {
+    (program == "deno" && rest.first().is_some_and(|w| w == "eval"))
+        || rest.iter().any(|w| {
+            matches!(w.as_str(), "--eval" | "--print" | "--command")
+                || (w.starts_with('-')
+                    && !w.starts_with("--")
+                    && w[1..].chars().any(|c| {
+                        matches!(c, 'c' | 'e' | 'E') || (c == 'p' && program.starts_with("node"))
+                    }))
+        })
+}
+
+/// Pieces of the raw text that may name a place: cut at blanks, quotes, `=`, redirections,
+/// parentheses, separators and backticks, then at `:` unless the piece is an address.
+fn fragments(text: &str) -> Vec<&str> {
+    text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '\'' | '"' | '`' | '=' | '<' | '>' | '(' | ')' | ';' | '|' | '&'
+            )
+    })
+    .flat_map(|piece| {
+        if piece.contains("://") || piece.starts_with("git@") {
+            vec![piece]
+        } else {
+            piece.split(':').collect()
+        }
+    })
+    .filter(|f| !f.is_empty())
+    .collect()
+}
+
+fn slug_like(f: &str) -> bool {
+    let mut parts = f.split('/');
+    let ok = |p: Option<&str>| {
+        p.is_some_and(|p| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        })
+    };
+    ok(parts.next()) && ok(parts.next()) && parts.next().is_none()
+}
+
+impl Check<'_> {
+    /// Layer 2: a scan of the raw text. When any piece names a place outside the project
+    /// (an absolute, home or `..` path, a repository address, or a `gh` repository), the
+    /// whole command must be a strict read.
+    fn raw_outside(&self, base: Option<&Path>, text: &str) -> Option<&'static str> {
+        let gh = text.contains("GH_REPO")
+            || segments(text).iter().any(|s| {
+                s.split_whitespace()
+                    .find(|w| assignment(w).is_none())
+                    .is_some_and(|w| w == "gh")
+            });
+        let touches = fragments(text)
+            .into_iter()
+            .any(|f| self.fragment_outside(base, f, gh));
+        if touches {
+            strict_read(text)
+        } else {
+            None
+        }
+    }
+
+    fn fragment_outside(&self, base: Option<&Path>, f: &str, gh: bool) -> bool {
+        if f.contains("://") || f.starts_with("git@") {
+            return self.outside(&Loc::Repo(url_repo(f)));
+        }
+        let home_rest = f
+            .strip_prefix("$HOME")
+            .or_else(|| f.strip_prefix("${HOME}"));
+        if let Some(rest) = home_rest {
+            let Some(home) = home() else {
+                return true;
+            };
+            let p = format!("{}{rest}", home.display());
+            return self.outside(&Loc::Path(place(None, &p)));
+        }
+        let dotted = f.contains('/') && f.split('/').any(|s| s == "..");
+        if f.starts_with(['/', '~']) || f.starts_with("..") || dotted {
+            return self.outside(&Loc::Path(place(base, f)));
+        }
+        if gh && !f.starts_with('-') && slug_like(f) && !base.is_some_and(|b| b.join(f).exists()) {
+            return self.outside(&Loc::Repo(Some(f.to_ascii_lowercase())));
+        }
+        false
+    }
+}
+
+/// `None` when every simple command only reads: a read program named bare or from a system
+/// folder, no redirection into anything, no command substitution and no `--output`.
+/// Otherwise the key to refuse with.
+fn strict_read(text: &str) -> Option<&'static str> {
+    for inner in substitutions(text) {
+        if let Some(key) = strict_read(&inner) {
+            return Some(key);
+        }
+    }
+    let mut key = None;
+    let mut failed = text.contains('>')
+        || text.contains("$(")
+        || text.contains('`')
+        || text.contains("--output");
+    for segment in segments(text) {
+        let words = shlex::split(&segment)
+            .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
+        let mut i = 0;
+        let first = loop {
+            while let Some((k, _)) = words.get(i).and_then(|w| assignment(w)) {
+                if !GIT_PATH_ENV.contains(&k.as_str()) && !PLAIN_ENV.contains(&k.as_str()) {
+                    failed = true;
+                }
+                i += 1;
+            }
+            let Some(first) = words.get(i) else {
+                break None;
+            };
+            let name = Path::new(first).file_name().and_then(|n| n.to_str());
+            if !name.is_some_and(|n| n == "env" || PLAIN_WRAPPERS.contains(&n)) {
+                break Some(first);
+            }
+            i += 1;
+            while words
+                .get(i)
+                .is_some_and(|w| w.starts_with('-') || w.parse::<f64>().is_ok())
+            {
+                i += 1;
+            }
+        };
+        let Some(first) = first else {
+            continue;
+        };
+        let name = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first);
+        let rest = &words[i + 1..];
+        // Moving around and setting variables read nothing and change nothing by themselves.
+        if matches!(name, "cd" | "pushd") {
+            continue;
+        }
+        if matches!(
+            name,
+            "export" | "declare" | "typeset" | "readonly" | "local" | "unset"
+        ) {
+            failed |= rest.iter().any(|w| {
+                assignment(w).is_some_and(|(k, _)| {
+                    !GIT_PATH_ENV.contains(&k.as_str()) && !PLAIN_ENV.contains(&k.as_str())
+                })
+            });
+            continue;
+        }
+        if SHELLS.contains(&name) {
+            // Layer 1 let only a `-c` script through: it must be a strict read itself.
+            let script = rest
+                .iter()
+                .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'))
+                .and_then(|n| rest.get(n + 1));
+            match script.map(|s| strict_read(s)) {
+                Some(None) => continue,
+                Some(Some(k)) => return Some(k),
+                None => return Some(FS_WRITE),
+            }
+        }
+        let this = action_key(name, rest);
+        key.get_or_insert(this);
+        let bare = !first.contains('/') || SYSTEM_PROGRAMS.iter().any(|s| first.starts_with(s));
+        if !bare || !reads(name, rest) {
+            return Some(this);
+        }
+    }
+    failed.then(|| key.unwrap_or(FS_WRITE))
 }
 
 /// Deepest nesting of `sh -c`, `eval` and `$(…)` looked into; deeper is refused.
@@ -1072,10 +1361,9 @@ mod tests {
             shell("GH_REPO=acme/b gh issue list".into()),
             shell("gh issue view https://github.com/acme/b/issues/5".into()),
             shell(format!("cd {b} && git log -3 && git status")),
-            shell(format!("sh -c 'git -C {b} show HEAD'")),
             shell(format!("find {b} -name '*.md'")),
-            shell(format!("rg foo {b} 2>/dev/null")),
-            shell(format!("git -C {b} diff > /dev/null")),
+            shell(format!("rg foo {b}")),
+            shell(format!("git -C {b} show HEAD | head -5")),
         ] {
             assert!(!policy.refused(Some(&f.a), &r), "{r:?}");
             assert_ne!(
@@ -1220,6 +1508,66 @@ mod tests {
             let (outcome, audit) = decide(&policy, &f.a, &r);
             assert_eq!(outcome, DecisionOutcome::Refuse, "{command}");
             assert_eq!(audit["actionId"], key, "{command}");
+        }
+    }
+
+    #[test]
+    fn indirection_and_raw_outside_text_are_refused_before_parsing() {
+        let f = fixture();
+        let policy = orch(&f);
+        let b = f.b.to_string_lossy();
+        for command in [
+            // Paths inside strings, run by something else.
+            format!("git -c alias.x='!rm {b}/x' x"),
+            format!("python3 -c 'open(\"{b}/x\", \"w\")'"),
+            format!("node -e 'require(\"fs\").rmSync(\"{b}/x\")'"),
+            format!("perl -pi -e 's/a/b/' {b}/x"),
+            format!("bash <<< 'rm {b}/x'"),
+            format!("echo 'rm {b}/x' | sh"),
+            "bash -s < steps.sh".into(),
+            "sh steps.sh".into(),
+            // Redirections, glued or not, with any descriptor.
+            format!("echo hi>{b}/x"),
+            format!("echo hi >>{b}/x"),
+            format!("echo hi 1<>{b}/x"),
+            format!("echo hi 3>{b}/x"),
+            format!("echo hi >|{b}/x"),
+            format!("cat README.md > {b}/x"),
+            // Changing folder or reading settings out of sight.
+            format!("env -C {b} git commit -am x"),
+            format!("env --chdir={b} git commit -am x"),
+            format!("env -S\"git -C {b} commit -am x\""),
+            "source a.sh && git commit -am x".into(),
+            ". ./a.sh && git commit -am x".into(),
+            format!("CDPATH={b} cd x && git commit -am x"),
+            format!("printf -v GIT_DIR {b}/.git && git commit -am x"),
+            "eval \"$STEP\"".into(),
+            "exec git commit -am x".into(),
+            "ls | xargs touch".into(),
+            // A program inside another project is not the read it is named after.
+            format!("{b}/test -f x"),
+            format!("{b}/cat README.md"),
+        ] {
+            let (outcome, audit) = decide(&policy, &f.a, &shell(command.clone()));
+            assert_eq!(outcome, DecisionOutcome::Refuse, "{command}");
+            assert_eq!(audit["reasonCode"], "outside_project", "{command}");
+        }
+        // Everyday work inside the project, and reads of another, still run.
+        for command in [
+            "git commit -m \"fix\"".to_owned(),
+            "git status".into(),
+            "npm test".into(),
+            "cargo build".into(),
+            "cargo test 2>&1 | tail -20".into(),
+            "gh issue comment 5 --body hi".into(),
+            "echo hi > notes.txt".into(),
+            format!("cat {b}/README.md"),
+            format!("git -C {b} log"),
+        ] {
+            assert!(
+                !policy.refused(Some(&f.a), &shell(command.clone())),
+                "{command}"
+            );
         }
     }
 
