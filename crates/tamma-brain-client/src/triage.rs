@@ -366,6 +366,7 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         notes: None,
         child_summaries: Vec::new(),
         triage,
+        changed: None,
     }
 }
 
@@ -395,6 +396,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             notes: None,
             child_summaries: Vec::new(),
             triage,
+            changed: None,
         },
     )
 }
@@ -442,6 +444,7 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         notes: None,
         child_summaries: Vec::new(),
         triage: triage.sanitize(),
+        changed: None,
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
 }
@@ -491,6 +494,7 @@ mod tests {
                     split: Some(false),
                     child_count: Some(3),
                 }),
+                changed: None,
             }],
         );
 
@@ -597,6 +601,7 @@ mod tests {
             notes: None,
             child_summaries: Vec::new(),
             triage: Some(dirty),
+            changed: None,
         };
         let wire = serde_json::to_value(&receipt).unwrap();
         assert_eq!(wire, json!({"status": "succeeded"}));

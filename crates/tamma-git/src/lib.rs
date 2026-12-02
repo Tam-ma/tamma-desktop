@@ -25,6 +25,7 @@ pub mod repo_lock;
 pub mod restore;
 pub mod runner;
 pub mod setup;
+pub mod sync;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};
@@ -40,6 +41,7 @@ pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
+pub use sync::BranchSyncOutcome;
 pub use worktrees::{
     dir_size_excluding_git, CreateRequest, RemoveOptions, RemoveOutcome, WorktreeSize,
     WorktreeStatus, MAX_SIZE_WALK_ENTRIES,

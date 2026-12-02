@@ -522,7 +522,76 @@ Return a JSON object with:
         Ok(result.stdout)
     }
 
+    fn sync_branch(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
+        if !self.allowed(
+            ctx,
+            "agent-action:implement-task",
+            "Sync this worktree branch with its base branch?",
+        ) {
+            return CallOutcome {
+                status: CallStatus::Blocked,
+                changed: Some(false),
+                note: Some("governance.denied".into()),
+                ..Default::default()
+            };
+        }
+        if !self.ensure_worktree(ctx) {
+            return CallOutcome {
+                status: CallStatus::Blocked,
+                changed: Some(false),
+                note: Some("git_action.no_workspace".into()),
+                ..Default::default()
+            };
+        }
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return CallOutcome {
+                status: CallStatus::Blocked,
+                changed: Some(false),
+                note: Some("git_action.no_workspace".into()),
+                ..Default::default()
+            };
+        };
+        match w.cloud_sync(wf, delivery.change.as_ref()) {
+            Ok((tamma_git::BranchSyncOutcome::Synced { changed, .. }, updated)) => {
+                if let Some(change) = updated {
+                    delivery.change = Some(change);
+                }
+                if changed {
+                    delivery.verified = false;
+                    delivery.approved = false;
+                    let _ = w.record_cloud_review(wf, false, 0);
+                }
+                CallOutcome {
+                    status: CallStatus::Succeeded,
+                    changed: Some(changed),
+                    ..Default::default()
+                }
+            }
+            Ok((tamma_git::BranchSyncOutcome::Conflict { .. }, _)) => {
+                delivery.approved = false;
+                CallOutcome {
+                    status: CallStatus::Blocked,
+                    changed: Some(false),
+                    note: Some("git_action.sync_conflict".into()),
+                    ..Default::default()
+                }
+            }
+            Err(_) => {
+                delivery.approved = false;
+                CallOutcome {
+                    status: CallStatus::Failed,
+                    changed: Some(false),
+                    note: Some("git_action.failed".into()),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
+        if key == "sync" {
+            return self.sync_branch(ctx, delivery);
+        }
         if matches!(
             key,
             "commit" | "commit_work_in_progress" | "open_pull_request"
@@ -602,6 +671,9 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
+            ExactCall::ProviderTurn { .. } if ctx.directive.stage_id == "sync" => {
+                self.sync_branch(ctx, &mut delivery)
+            }
             ExactCall::ProviderTurn {
                 role,
                 allowed_tools,
@@ -1082,5 +1154,62 @@ mod tests {
         let (family, _) = check_command(dir.path(), "tests").unwrap();
         assert_eq!(family, "tests");
         assert_eq!(sanitize_id("a b;c"), "abc");
+    }
+
+    #[test]
+    fn sync_branch_without_worktree_reports_no_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let wf = Arc::new(
+            tamma_workflows::Workflows::open(
+                tamma_workflows::WorkflowsConfig::new(
+                    dir.path().into(),
+                    tamma_core::agent_pids::AgentPidRegistry::new(),
+                ),
+                Arc::new(|_| Ok(())),
+            )
+            .unwrap(),
+        );
+        tamma_workflows::tutorial::testing::seed_finished(dir.path()).unwrap();
+        wf.governance_dial_set(serde_json::json!({"value": 100}), "test")
+            .unwrap();
+        let exec = DaemonExecutor::new(
+            None,
+            None,
+            Arc::downgrade(&wf),
+            None,
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        );
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let directive = tamma_brain_client::protocol::StepDirective {
+            step_id: "sync-1".into(),
+            step_seq: 1,
+            stage_id: "sync".into(),
+            pack_version: "p@1".into(),
+            workflow_version: "1".into(),
+            role: Role::Implementer,
+            recommended_tier: tamma_brain_client::protocol::ModelTier::Balanced,
+            compiled_brief: String::new(),
+            acceptance_checks: vec![],
+            exact_calls: vec![],
+            max_retries: 1,
+            directive_hash: "0".repeat(64),
+            expires_at_ms: 0,
+            watermark_id: String::new(),
+        };
+        let ctx = StepContext {
+            run_id: "run-1",
+            depth: 0,
+            directive: &directive,
+            cancel: &cancel,
+        };
+        let outcome = exec.execute(
+            &ctx,
+            &ExactCall::GitAction {
+                action_key: "sync".into(),
+            },
+        );
+        assert_eq!(outcome.status, CallStatus::Blocked);
+        assert_eq!(outcome.changed, Some(false));
+        assert_eq!(outcome.note.as_deref(), Some("git_action.no_workspace"));
     }
 }

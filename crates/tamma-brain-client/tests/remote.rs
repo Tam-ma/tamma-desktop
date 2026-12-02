@@ -1185,6 +1185,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                 review_approved: Some(true),
                 note: Some(format!("note {BODY_CANARY}")),
                 triage,
+                changed: None,
             }
         }
     }

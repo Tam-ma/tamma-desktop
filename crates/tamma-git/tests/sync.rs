@@ -1,0 +1,411 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use tamma_git::{
+    BranchSyncOutcome, CheckoutMode, CreateRequest, RemoveOptions, Workspace, WorkspaceConfig,
+};
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
+        .output()
+        .expect("run git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed in {}: {}",
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn init_repo_with_origin(root: &Path) -> (PathBuf, PathBuf) {
+    let bare = root.join("origin.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("shared.txt"), "initial\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "initial"]);
+    git(&repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(&repo, &["push", "-u", "origin", "main"]);
+    (repo, bare)
+}
+
+fn push_commit_to_origin(root: &Path, bare: &Path, file: &str, content: &str, message: &str) {
+    let pusher = root.join(format!("pusher-{}", uuid::Uuid::now_v7()));
+    git(
+        root,
+        &[
+            "clone",
+            "-b",
+            "main",
+            bare.to_str().unwrap(),
+            pusher.to_str().unwrap(),
+        ],
+    );
+    git(&pusher, &["config", "user.name", "Upstream User"]);
+    git(&pusher, &["config", "user.email", "upstream@example.com"]);
+    std::fs::write(pusher.join(file), content).unwrap();
+    git(&pusher, &["add", file]);
+    git(&pusher, &["commit", "-m", message]);
+    git(&pusher, &["push", "origin", "main"]);
+}
+
+#[test]
+fn sync_branch_fetches_remote_and_reports_changed_true_then_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+    let root_head_before = git(&repo, &["rev-parse", "HEAD"]);
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-sync-moved".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+
+    // Commit a feature change in the managed worktree.
+    std::fs::write(rec.worktree_path.join("feature.txt"), "from branch\n").unwrap();
+    git(&rec.worktree_path, &["add", "feature.txt"]);
+    git(&rec.worktree_path, &["commit", "-m", "feature commit"]);
+    let branch_head = git(&rec.worktree_path, &["rev-parse", "HEAD"]);
+
+    // Advance origin/main without touching the user's root checkout.
+    push_commit_to_origin(tmp.path(), &bare, "base.txt", "from base\n", "base update");
+
+    let first = ws.sync_branch(&rec.worktree_id).unwrap();
+    match first {
+        BranchSyncOutcome::Synced {
+            changed,
+            head_before,
+            head_after,
+            ..
+        } => {
+            assert!(changed, "head moved so changed must be true");
+            assert_eq!(head_before, branch_head);
+            assert_ne!(head_before, head_after);
+            assert_eq!(git(&rec.worktree_path, &["rev-parse", "HEAD"]), head_after);
+        }
+        other => panic!("expected Synced, got {other:?}"),
+    }
+    assert_eq!(
+        std::fs::read_to_string(rec.worktree_path.join("feature.txt")).unwrap(),
+        "from branch\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(rec.worktree_path.join("base.txt")).unwrap(),
+        "from base\n"
+    );
+    // User's root checkout was never modified.
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), root_head_before);
+    assert_eq!(git(&repo, &["status", "--porcelain"]), "");
+
+    // Syncing again with no further base changes reports changed: false.
+    let second = ws.sync_branch(&rec.worktree_id).unwrap();
+    match second {
+        BranchSyncOutcome::Synced {
+            changed,
+            head_before,
+            head_after,
+            ..
+        } => {
+            assert!(!changed, "already up to date so changed must be false");
+            assert_eq!(head_before, head_after);
+        }
+        other => panic!("expected Synced, got {other:?}"),
+    }
+}
+
+#[test]
+fn sync_branch_already_up_to_date_reports_changed_false() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _bare) = init_repo_with_origin(tmp.path());
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo,
+            workflow_id: "wf-sync-uptodate".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+
+    std::fs::write(rec.worktree_path.join("feature.txt"), "feature\n").unwrap();
+    git(&rec.worktree_path, &["add", "feature.txt"]);
+    git(&rec.worktree_path, &["commit", "-m", "feature commit"]);
+    let head = git(&rec.worktree_path, &["rev-parse", "HEAD"]);
+
+    let outcome = ws.sync_branch(&rec.worktree_id).unwrap();
+    match outcome {
+        BranchSyncOutcome::Synced {
+            changed,
+            head_before,
+            head_after,
+            ..
+        } => {
+            assert!(!changed);
+            assert_eq!(head_before, head);
+            assert_eq!(head_after, head);
+        }
+        other => panic!("expected Synced, got {other:?}"),
+    }
+}
+
+#[test]
+fn sync_branch_conflict_aborts_merge_and_leaves_worktree_clean() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo,
+            workflow_id: "wf-sync-conflict".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+
+    // Edit shared.txt on the worktree branch.
+    std::fs::write(rec.worktree_path.join("shared.txt"), "branch line\n").unwrap();
+    git(&rec.worktree_path, &["add", "shared.txt"]);
+    git(&rec.worktree_path, &["commit", "-m", "branch edit"]);
+    let branch_head = git(&rec.worktree_path, &["rev-parse", "HEAD"]);
+
+    // Push a conflicting edit to shared.txt on origin/main.
+    push_commit_to_origin(
+        tmp.path(),
+        &bare,
+        "shared.txt",
+        "base line\n",
+        "conflicting base edit",
+    );
+
+    let outcome = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert_eq!(
+        outcome,
+        BranchSyncOutcome::Conflict {
+            head: branch_head.clone()
+        }
+    );
+
+    // HEAD did not move, merge was aborted, and the worktree is completely clean.
+    assert_eq!(git(&rec.worktree_path, &["rev-parse", "HEAD"]), branch_head);
+    assert_eq!(git(&rec.worktree_path, &["status", "--porcelain"]), "");
+    assert_eq!(git(&rec.worktree_path, &["ls-files", "--unmerged"]), "");
+    let merge_head = Command::new("git")
+        .current_dir(&rec.worktree_path)
+        .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+        .status()
+        .unwrap();
+    assert!(
+        !merge_head.success(),
+        "MERGE_HEAD must not remain after abort"
+    );
+    let content = std::fs::read_to_string(rec.worktree_path.join("shared.txt")).unwrap();
+    assert_eq!(content, "branch line\n");
+    assert!(!content.contains("<<<<<<<"));
+}
+
+#[test]
+fn sync_branch_works_in_local_only_repo_without_remote() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("local-repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test User"]);
+    git(&repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("shared.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "init"]);
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-local-sync".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+
+    std::fs::write(rec.worktree_path.join("feature.txt"), "feat\n").unwrap();
+    git(&rec.worktree_path, &["add", "feature.txt"]);
+    git(&rec.worktree_path, &["commit", "-m", "feat"]);
+
+    // Advance local main cleanly.
+    std::fs::write(repo.join("other.txt"), "main update\n").unwrap();
+    git(&repo, &["add", "other.txt"]);
+    git(&repo, &["commit", "-m", "main update"]);
+
+    let synced = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        synced,
+        BranchSyncOutcome::Synced { changed: true, .. }
+    ));
+
+    let again = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        again,
+        BranchSyncOutcome::Synced { changed: false, .. }
+    ));
+}
+
+#[test]
+fn sync_branch_falls_back_when_base_exists_only_locally() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, _bare) = init_repo_with_origin(tmp.path());
+
+    // Create a local-only base branch that does NOT exist on `origin`.
+    git(&repo, &["checkout", "-b", "local-base"]);
+    std::fs::write(repo.join("local-base.txt"), "v1\n").unwrap();
+    git(&repo, &["add", "local-base.txt"]);
+    git(&repo, &["commit", "-m", "local base v1"]);
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-local-only-base".into(),
+            base_ref: "refs/heads/local-base".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+
+    std::fs::write(rec.worktree_path.join("feature.txt"), "feat\n").unwrap();
+    git(&rec.worktree_path, &["add", "feature.txt"]);
+    git(&rec.worktree_path, &["commit", "-m", "feat"]);
+
+    // Advance the local-only base branch locally.
+    std::fs::write(repo.join("local-base.txt"), "v2\n").unwrap();
+    git(&repo, &["add", "local-base.txt"]);
+    git(&repo, &["commit", "-m", "local base v2"]);
+
+    let synced = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        synced,
+        BranchSyncOutcome::Synced { changed: true, .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(rec.worktree_path.join("local-base.txt")).unwrap(),
+        "v2\n"
+    );
+
+    let again = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        again,
+        BranchSyncOutcome::Synced { changed: false, .. }
+    ));
+}
+
+#[test]
+fn sync_branch_falls_back_when_remote_is_unreachable() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-offline-sync".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+
+    // Remove the bare remote so `git fetch origin` fails (simulating offline / no credentials).
+    std::fs::remove_dir_all(&bare).unwrap();
+
+    std::fs::write(rec.worktree_path.join("feature.txt"), "feat\n").unwrap();
+    git(&rec.worktree_path, &["add", "feature.txt"]);
+    git(&rec.worktree_path, &["commit", "-m", "feat"]);
+
+    let uptodate = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        uptodate,
+        BranchSyncOutcome::Synced { changed: false, .. }
+    ));
+
+    // A local commit on `main` is still picked up via the local ref fallback.
+    std::fs::write(repo.join("offline-base.txt"), "local main\n").unwrap();
+    git(&repo, &["add", "offline-base.txt"]);
+    git(&repo, &["commit", "-m", "local main commit"]);
+
+    let moved = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        moved,
+        BranchSyncOutcome::Synced { changed: true, .. }
+    ));
+    assert_eq!(
+        std::fs::read_to_string(rec.worktree_path.join("offline-base.txt")).unwrap(),
+        "local main\n"
+    );
+
+    // A worktree pinned to `refs/remotes/origin/main` also falls back to the local tracking ref.
+    let remote_rec = ws
+        .create(&CreateRequest {
+            repo_path: repo,
+            workflow_id: "wf-offline-remote-ref".into(),
+            base_ref: "refs/remotes/origin/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+    let remote_fallback = ws.sync_branch(&remote_rec.worktree_id).unwrap();
+    assert!(matches!(
+        remote_fallback,
+        BranchSyncOutcome::Synced { changed: false, .. }
+    ));
+}
+
+#[test]
+fn remove_deletes_managed_branch_after_sync_moves_head() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, bare) = init_repo_with_origin(tmp.path());
+
+    let ws = Workspace::open(WorkspaceConfig::new(tmp.path().join("worktrees"))).unwrap();
+    let rec = ws
+        .create(&CreateRequest {
+            repo_path: repo.clone(),
+            workflow_id: "wf-sync-cleanup".into(),
+            base_ref: "refs/heads/main".into(),
+            mode: CheckoutMode::Branch,
+        })
+        .unwrap();
+    let branch = rec.branch.clone().unwrap();
+
+    push_commit_to_origin(tmp.path(), &bare, "base.txt", "from base\n", "base update");
+    let synced = ws.sync_branch(&rec.worktree_id).unwrap();
+    assert!(matches!(
+        synced,
+        BranchSyncOutcome::Synced { changed: true, .. }
+    ));
+
+    let removed = ws
+        .remove(&rec.worktree_id, &RemoveOptions::default())
+        .unwrap();
+    assert!(
+        removed.branch_retained.is_none(),
+        "managed branch whose tip matches recorded head should be deleted: {removed:?}"
+    );
+    let exists = Command::new("git")
+        .current_dir(&repo)
+        .args(["rev-parse", "--verify", "--quiet", &branch])
+        .status()
+        .unwrap();
+    assert!(!exists.success(), "managed branch {branch} was left behind");
+}

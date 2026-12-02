@@ -561,6 +561,7 @@ impl Workspace {
                 .run_allow_fail()?;
             if tip.success() {
                 let short = branch.trim_start_matches("refs/heads/");
+                let tip_oid = tip.text();
                 if keep_branch {
                     branch_retained = Some(short.to_owned());
                 } else if let Some(expected) = merged
@@ -571,7 +572,9 @@ impl Workspace {
                         .cmd(repo_dir)
                         .args(["update-ref", "-d", branch, expected])
                         .run()?;
-                } else if tip.text() == rec.resolved_base_oid {
+                } else if tip_oid == rec.resolved_base_oid
+                    || rec.head.as_deref() == Some(tip_oid.as_str())
+                {
                     self.git
                         .cmd(repo_dir)
                         .args(["branch", "-D", "--end-of-options", short])
