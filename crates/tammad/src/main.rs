@@ -108,6 +108,11 @@ fn main() -> ExitCode {
     // (the link as its one argument, `TAMMA_AGY_SIGN_IN_LINK=1`): it only reports the link
     // back, and never opens anything.
     let argv: Vec<OsString> = std::env::args_os().collect();
+    // Lets that `BROWSER` name this program without a space (`C:\PROGRA~1\…`) on Windows.
+    #[cfg(windows)]
+    tamma_providers::drivers::antigravity_login::set_short_path_lookup(
+        tammad::win_short_path::short_path,
+    );
     let flag = std::env::var_os(tamma_providers::drivers::antigravity_login::HELPER_ENV);
     if let Some(line) =
         tamma_providers::drivers::antigravity_login::helper_line(&argv, flag.as_deref())

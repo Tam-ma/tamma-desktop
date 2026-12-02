@@ -17,6 +17,8 @@ pub mod ipc;
 pub mod lock;
 pub mod logging;
 pub mod telemetry;
+#[cfg(windows)]
+pub mod win_short_path;
 mod workflow_forge;
 mod workflow_issues;
 

@@ -265,28 +265,27 @@ impl BrowserHelper {
         std::env::current_exe().ok().map(BrowserHelper::new)
     }
 
-    /// The `BROWSER` value: the program's plain path, which `agy` runs with the link as its
-    /// argument. However `agy` reads it (one program, a list, a command split on spaces), it
-    /// names only this program. `None` when the path has anything that could be read another
-    /// way: a space, a quote, `%`, `$`, a list separator or a control character.
+    /// The `BROWSER` value: a plain path to this program, which `agy` runs with the link as its
+    /// argument ([`pick_browser_path`]). On Windows, a path with a space (`C:\Program Files`)
+    /// becomes its 8.3 short form, or a copy in a folder without one.
     fn browser_value(&self) -> Option<String> {
-        let path = self.program.to_str()?;
-        let safe = |c: char| {
-            c.is_ascii_alphanumeric()
-                || "-_./+@".contains(c)
-                || (cfg!(windows) && c == '\\')
-                || (!c.is_ascii() && !c.is_whitespace() && !c.is_control())
-        };
-        let (drive, rest) = if cfg!(windows) {
-            match path.as_bytes() {
-                [d, b':', ..] if d.is_ascii_alphabetic() => path.split_at(2),
-                _ => ("", path),
-            }
-        } else {
-            ("", path)
-        };
-        (self.program.is_absolute() && !rest.is_empty() && rest.chars().all(safe))
-            .then(|| format!("{drive}{rest}"))
+        let long = self.program.to_str()?;
+        #[cfg(windows)]
+        {
+            // `current_exe` may give the `\\?\` form; the drive form names the same file.
+            let long = long
+                .strip_prefix(r"\\?\")
+                .filter(|rest| rest.as_bytes().get(1) == Some(&b':'))
+                .unwrap_or(long);
+            pick_browser_path(
+                long,
+                short_path(std::path::Path::new(long)).as_deref(),
+                || windows_copy(std::path::Path::new(long)),
+                true,
+            )
+        }
+        #[cfg(not(windows))]
+        pick_browser_path(long, None, || None, false)
     }
 
     /// Runs the helper the way `agy` would, with a link that never resolves, and checks it
@@ -305,6 +304,102 @@ impl BrowserHelper {
             && !out.timed_out
             && out.stdout.is_empty()
             && out.stderr == format!("{LINK_MARKER}\"{PREFLIGHT_URL}\"\n")
+    }
+}
+
+/// Whether `path` may be the `BROWSER` value: an absolute path that every way of reading
+/// `BROWSER` (one program, a list, a command split on spaces) reads as this one program. Letters,
+/// digits, `-_.+@~` and the path separator only (`\\` and a drive on Windows); never a space, a
+/// quote, `%`, `$`, a list separator or a control character. Letters outside ASCII are kept.
+pub fn browser_path_ok(path: &str, windows: bool) -> bool {
+    let rest = if windows {
+        match path.as_bytes() {
+            [d, b':', b'\\', ..] if d.is_ascii_alphabetic() => &path[2..],
+            _ => return false,
+        }
+    } else {
+        match path.strip_prefix('/') {
+            Some(_) => path,
+            None => return false,
+        }
+    };
+    let safe = |c: char| {
+        c.is_ascii_alphanumeric()
+            || "-_.+@~".contains(c)
+            || c == if windows { '\\' } else { '/' }
+            || (!c.is_ascii() && !c.is_whitespace() && !c.is_control())
+    };
+    rest.len() > 1 && rest.chars().all(safe)
+}
+
+/// The `BROWSER` value for a program at `long`: that path when [`browser_path_ok`]; else its
+/// 8.3 short form (`short`, Windows; the same as `long` when short names are off); else the path
+/// of a copy in a folder Tamma owns (`copied`, asked only then). `None` when none of them is.
+pub fn pick_browser_path(
+    long: &str,
+    short: Option<&str>,
+    copied: impl FnOnce() -> Option<String>,
+    windows: bool,
+) -> Option<String> {
+    if browser_path_ok(long, windows) {
+        return Some(long.to_owned());
+    }
+    if let Some(short) = short.filter(|s| browser_path_ok(s, windows)) {
+        return Some(short.to_owned());
+    }
+    copied().filter(|c| browser_path_ok(c, windows))
+}
+
+/// Finds a path's 8.3 short form. Registered by the program at start on Windows
+/// ([`set_short_path_lookup`]); this crate never calls Win32 itself.
+pub type ShortPathLookup = fn(&std::path::Path) -> Option<PathBuf>;
+
+static SHORT_PATH: std::sync::OnceLock<ShortPathLookup> = std::sync::OnceLock::new();
+
+/// Registers how to find a path's 8.3 short form (Windows).
+pub fn set_short_path_lookup(lookup: ShortPathLookup) {
+    let _ = SHORT_PATH.set(lookup);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn short_path(path: &std::path::Path) -> Option<String> {
+    let short = SHORT_PATH.get()?(path)?;
+    short.into_os_string().into_string().ok()
+}
+
+/// The helper's copy in `%LOCALAPPDATA%\Tamma\bin`, for a program in a folder with a space:
+/// a hard link when it can be, else a copy moved into place. Refreshed when the program
+/// changes. Its 8.3 short form when that folder has a space too.
+#[cfg(windows)]
+fn windows_copy(program: &std::path::Path) -> Option<String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())?;
+    let dir = base.join("Tamma").join("bin");
+    std::fs::create_dir_all(&dir).ok()?;
+    let dest = dir.join("tamma-agy-sign-in-link.exe");
+    let source = std::fs::metadata(program).ok()?;
+    let fresh = std::fs::symlink_metadata(&dest).ok().is_some_and(|d| {
+        d.is_file()
+            && d.len() == source.len()
+            && matches!((d.modified(), source.modified()), (Ok(a), Ok(b)) if a >= b)
+    });
+    if !fresh {
+        let _ = std::fs::remove_file(&dest);
+        if std::fs::hard_link(program, &dest).is_err() {
+            let tmp = dir.join(".tamma-agy-sign-in-link.tmp");
+            let _ = std::fs::remove_file(&tmp);
+            if std::fs::copy(program, &tmp).is_err() || std::fs::rename(&tmp, &dest).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+                return None;
+            }
+        }
+    }
+    let path = dest.to_str()?.to_owned();
+    if browser_path_ok(&path, true) {
+        Some(path)
+    } else {
+        short_path(&dest)
     }
 }
 
@@ -711,39 +806,96 @@ mod tests {
         assert!(!noisy.preflight(&noisy.browser_value().unwrap(), &env));
     }
 
+    /// The same rules on every platform: checked here for both.
     #[test]
     fn browser_is_a_plain_path_or_nothing() {
-        let value = |p: &str| BrowserHelper::new(PathBuf::from(p)).browser_value();
-        if cfg!(windows) {
-            assert_eq!(
-                value(r"C:\Tamma\tammad.exe").as_deref(),
-                Some(r"C:\Tamma\tammad.exe")
-            );
-            for bad in [
-                r"C:\Program Files\Tamma\tammad.exe",
-                r"C:\a;b\tammad.exe",
-                r"C:\%x%\tammad.exe",
-            ] {
-                assert_eq!(value(bad), None, "{bad}");
-            }
-        } else {
-            assert_eq!(
-                value("/opt/tamma/tammad").as_deref(),
-                Some("/opt/tamma/tammad")
-            );
-            for bad in [
-                "/a:b/tammad",
-                "/My Apps/tammad",
-                "/a'b/tammad",
-                "/a\"b/tammad",
-                "/a%s/tammad",
-                "/a$HOME/tammad",
-                "/a`x`/tammad",
-                "/a\nb/tammad",
-                "relative/tammad",
-            ] {
-                assert_eq!(value(bad), None, "{bad:?}");
-            }
+        assert!(browser_path_ok("/opt/tamma/tammad", false));
+        assert!(browser_path_ok(
+            "/Applications/Tamma.app/Contents/MacOS/tammad",
+            false
+        ));
+        assert!(browser_path_ok(r"C:\Tamma\tammad.exe", true));
+        assert!(browser_path_ok(r"C:\PROGRA~1\Tamma\tammad.exe", true));
+        assert!(browser_path_ok("D:\\Apps\\T\u{e4}mma\\tammad.exe", true));
+        for bad in [
+            "/a:b/tammad",
+            "/My Apps/tammad",
+            "/a'b/tammad",
+            "/a\"b/tammad",
+            "/a%s/tammad",
+            "/a$HOME/tammad",
+            "/a`x`/tammad",
+            "/a;b/tammad",
+            "/a\nb/tammad",
+            "/a\tb/tammad",
+            "relative/tammad",
+            r"C:\Tamma\tammad.exe",
+            "/",
+        ] {
+            assert!(!browser_path_ok(bad, false), "{bad:?}");
         }
+        for bad in [
+            r"C:\Program Files\Tamma\tammad.exe",
+            r"C:\a;b\tammad.exe",
+            r"C:\%x%\tammad.exe",
+            r"C:\a$b\tammad.exe",
+            r"C:\a'b\tammad.exe",
+            "C:\\a\u{a0}b\\tammad.exe",
+            r"\\server\share\tammad.exe",
+            r"\\?\C:\Tamma\tammad.exe",
+            r"Tamma\tammad.exe",
+            "C:/Tamma/tammad.exe",
+            "/opt/tamma/tammad",
+        ] {
+            assert!(!browser_path_ok(bad, true), "{bad:?}");
+        }
+    }
+
+    /// Which path `BROWSER` gets: the program's own, else its short form, else a copy, and the
+    /// copy is made only when needed.
+    #[test]
+    fn the_browser_path_is_picked_in_order() {
+        let never = || -> Option<String> { panic!("no copy is needed") };
+        assert_eq!(
+            pick_browser_path("/opt/tamma/tammad", None, never, false).as_deref(),
+            Some("/opt/tamma/tammad")
+        );
+        assert_eq!(
+            pick_browser_path("/My Apps/tammad", None, || None, false),
+            None
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_uses_the_short_path_then_a_copy() {
+        let long = r"C:\Program Files\Tamma\tammad.exe";
+        let never = || -> Option<String> { panic!("no copy is needed") };
+        // A path without a space is used as it is.
+        assert_eq!(
+            pick_browser_path(r"C:\Tamma\tammad.exe", None, never, true).as_deref(),
+            Some(r"C:\Tamma\tammad.exe")
+        );
+        // The short form, when the volume has short names.
+        assert_eq!(
+            pick_browser_path(long, Some(r"C:\PROGRA~1\Tamma\tammad.exe"), never, true).as_deref(),
+            Some(r"C:\PROGRA~1\Tamma\tammad.exe")
+        );
+        // Short names off: the lookup gives the long path back, and the copy is used.
+        let copy = r"C:\Users\me\AppData\Local\Tamma\bin\tamma-agy-sign-in-link.exe";
+        assert_eq!(
+            pick_browser_path(long, Some(long), || Some(copy.to_owned()), true).as_deref(),
+            Some(copy)
+        );
+        assert_eq!(
+            pick_browser_path(long, None, || Some(copy.to_owned()), true).as_deref(),
+            Some(copy)
+        );
+        // Refused only when every way fails, or the copy has a space too.
+        assert_eq!(pick_browser_path(long, Some(long), || None, true), None);
+        assert_eq!(
+            pick_browser_path(long, None, || Some(r"C:\Users\A B\x.exe".to_owned()), true),
+            None
+        );
     }
 }
