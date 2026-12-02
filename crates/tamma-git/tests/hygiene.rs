@@ -313,12 +313,12 @@ fn propose_and_apply_untrack_and_ignore_without_committing() {
     assert_eq!(p.untrack, vec![".env", "web/node_modules/"]);
     assert_eq!(p.rules, vec![".env", "node_modules/", "*.pem"]);
 
-    let fp = fingerprint(&g, &fx.repo, &p, "r0").unwrap();
-    assert_eq!(fp, fingerprint(&g, &fx.repo, &p, "r0").unwrap());
+    let fp = fingerprint(&g, &fx.repo, &p).unwrap();
+    assert_eq!(fp, fingerprint(&g, &fx.repo, &p).unwrap());
     // Changing a file being untracked changes the fingerprint.
     write(&fx.repo, ".env", "y");
     git(&fx.repo, &["add", ".env"]);
-    let fp2 = fingerprint(&g, &fx.repo, &p, "r0").unwrap();
+    let fp2 = fingerprint(&g, &fx.repo, &p).unwrap();
     assert_ne!(fp, fp2);
 
     apply(&g, &fx.repo, &p).unwrap();
@@ -401,10 +401,10 @@ fn paths_are_literal_so_a_kept_bracket_folder_is_not_untracked() {
         rules: vec![],
         untrack: vec!["routes/[id]/.env".into()],
     };
-    let before = fingerprint(&g, &fx.repo, &only, "r").unwrap();
+    let before = fingerprint(&g, &fx.repo, &only).unwrap();
     write(&fx.repo, "routes/i/.env", "changed");
     git(&fx.repo, &["add", "routes/i/.env"]);
-    assert_eq!(before, fingerprint(&g, &fx.repo, &only, "r").unwrap());
+    assert_eq!(before, fingerprint(&g, &fx.repo, &only).unwrap());
 }
 
 #[test]

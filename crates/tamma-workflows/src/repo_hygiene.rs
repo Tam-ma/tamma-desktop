@@ -288,7 +288,7 @@ impl Workflows {
         let Ok(proposal) = propose(&git, repo, &findings) else {
             return Ok(None);
         };
-        let Ok(fp) = fingerprint(&git, repo, &proposal, "") else {
+        let Ok(fp) = fingerprint(&git, repo, &proposal) else {
             return Ok(None);
         };
         let now = self.now();
@@ -350,7 +350,7 @@ impl Workflows {
         let (Some(repo), Some(git)) = (Self::repo_of(wf), self.git()) else {
             return Ok(done(json!({"outcome": "not-needed", "error": true})));
         };
-        let Ok(fp) = fingerprint(&git, &repo, &row.proposal, "") else {
+        let Ok(fp) = fingerprint(&git, &repo, &row.proposal) else {
             return Ok(done(json!({"outcome": "not-needed", "error": true})));
         };
         if fp != row.fingerprint {
@@ -438,7 +438,7 @@ impl Workflows {
             _ => None,
         };
         // What was approved must still be exactly what would change.
-        let current = fingerprint(&git, &repo, &row.proposal, "").ok();
+        let current = fingerprint(&git, &repo, &row.proposal).ok();
         if current.is_none() || current != row.approved {
             return Ok(done(json!({"outcome": "failed", "reason": "changed"})));
         }

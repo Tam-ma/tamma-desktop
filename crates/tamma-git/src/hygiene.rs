@@ -387,11 +387,9 @@ pub fn propose(git: &Git, repo: &Path, findings: &[Finding]) -> Result<Proposal>
 
 /// A local SHA-256 over what the fix touches: the sorted (path, blob id) pairs to untrack, the
 /// rules, and the current `.gitignore`. It changes when any of them changes. Never sent.
-pub fn fingerprint(git: &Git, repo: &Path, p: &Proposal, salt: &str) -> Result<String> {
+pub fn fingerprint(git: &Git, repo: &Path, p: &Proposal) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
-    h.update(salt.as_bytes());
-    h.update([0]);
     let mut pairs: Vec<Vec<u8>> = Vec::new();
     for chunk in argv_chunks(&p.untrack) {
         let out = cmd(git, repo)
