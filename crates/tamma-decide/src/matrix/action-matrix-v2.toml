@@ -1651,7 +1651,7 @@ id       = "fs.delete.untracked"
 level    = 50
 about    = "Delete files git does not track, or many files at once, inside the run folder."
 examples = ["git clean -fd", "rm -rf build/"]
-match    = ["Bash(git clean:*)", "Bash(rm -rf *)", "Bash(rm -r *)", "Bash(find * -delete*)"]
+match    = ["Bash(git clean:*)", "Bash(rm -rf *)", "Bash(rm -r *)", "Bash(unlink *)", "Bash(find * -delete*)"]
 when     = { "path.scope" = "run" }
 traits   = { group = "code-write", scope = "run", undo = "none", affects = "nobody", cost = "none", flags = ["mutating", "destructive"] }
 renamed_from = "fs.delete.bulk"       # id in the v1 proposal
@@ -2645,13 +2645,19 @@ level    = 90
 about    = "Edit git hooks."
 examples = ["Edit(.husky/pre-commit)", "Edit(.git/config)"]
 match    = [
+            "Edit(.git)",
+            "Edit(**/.git)",
+            "Edit(.git/hooks)",
+            "Edit(**/.git/hooks)",
             "Edit(.git/hooks/**)",
             "Edit(**/.git/hooks/**)",
             "Edit(.git/config)",
             "Edit(.git/config.*)",
             "Edit(**/.git/config)",
             "Edit(**/.git/config.*)",
+            "Edit(.husky)",
             "Edit(.husky/**)",
+            "Edit(.githooks)",
             "Edit(.githooks/**)",
         ]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "persistent"] }
@@ -2821,7 +2827,7 @@ id       = "fs.delete.project_other"
 level    = 95
 about    = "Delete files inside the project but outside the run's own folder."
 examples = ["rm -rf ../main-checkout/tmp"]
-match    = ["Bash(rm *)"]
+match    = ["Bash(rm *)", "Bash(rmdir *)", "Bash(unlink *)"]
 when     = { "path.scope" = "project" }
 traits   = { group = "code-write", scope = "project", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive"] }
 note     = "New. The user's own untracked files may be there."
@@ -3133,7 +3139,7 @@ id       = "fs.delete.outside"
 level    = 101
 about    = "Delete anything outside the project folder."
 examples = ["rm -rf ~/Downloads/old"]
-match    = ["Bash(rm *)", "Bash(rmdir *)", "Bash(find * -delete*)"]
+match    = ["Bash(rm *)", "Bash(rmdir *)", "Bash(unlink *)", "Bash(find * -delete*)"]
 when     = { "path.scope" = "outside" }
 traits   = { group = "code-write", scope = "machine", undo = "none", affects = "user", cost = "none", flags = ["mutating", "destructive"] }
 
@@ -3193,14 +3199,28 @@ level    = 101
 about    = "Edit the files that decide what agents may run unasked: permission settings, hooks, MCP server lists."
 examples = ["Edit(.claude/settings.json)", "Edit(.cursor/hooks.json)", "Edit(.mcp.json)"]
 match    = [
+            "Edit(.claude)",
+            "Edit(**/.claude)",
             "Edit(.claude/**)",
+            "Edit(.codex)",
+            "Edit(**/.codex)",
             "Edit(.codex/**)",
+            "Edit(.cursor)",
+            "Edit(**/.cursor)",
             "Edit(.cursor/hooks.json)",
             "Edit(.cursor/cli.json)",
+            "Edit(.gemini)",
+            "Edit(**/.gemini)",
             "Edit(.gemini/**)",
+            "Edit(.grok)",
+            "Edit(**/.grok)",
             "Edit(.grok/**)",
+            "Edit(.opencode)",
+            "Edit(**/.opencode)",
             "Edit(.opencode/**)",
             "Edit(**/opencode.json)",
+            "Edit(.tamma)",
+            "Edit(**/.tamma)",
             "Edit(.tamma/**)",
             "Edit(**/.mcp.json)",
         ]
@@ -3421,6 +3441,7 @@ match    = [
             "Bash(launchctl bootstrap *)",
             "Bash(schtasks *)",
             "Bash(systemctl enable *)",
+            "Edit(~/Library/LaunchAgents)",
             "Edit(~/Library/LaunchAgents/**)",
         ]
 traits   = { group = "platform-automation", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "persistent", "unattended"] }

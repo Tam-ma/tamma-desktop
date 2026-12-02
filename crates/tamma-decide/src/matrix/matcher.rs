@@ -62,6 +62,8 @@ pub struct MatchContext {
     pub sandbox_verified: bool,
     pub facts: FactSet,
     pub log_fallbacks: bool,
+    /// Symlink/hardlink paths created in earlier segments of the same compound command.
+    created_links: Vec<PathBuf>,
 }
 
 impl Default for MatchContext {
@@ -77,6 +79,7 @@ impl Default for MatchContext {
             sandbox_verified: false,
             facts: FactSet::new(),
             log_fallbacks: true,
+            created_links: Vec::new(),
         }
     }
 }
@@ -966,10 +969,35 @@ fn escapes_root_via_symlink(raw_joined: &Path, normalized: &Path, root: &Path) -
     false
 }
 
+/// Returns true if `raw_joined` or `normalized` touches or traverses a symlink/hardlink created
+/// earlier in the same compound command (e.g. `ln -s /tmp link && rm -rf link/important`).
+fn path_traverses_created_link(raw_joined: &Path, normalized: &Path, links: &[PathBuf]) -> bool {
+    if links.is_empty() {
+        return false;
+    }
+    for link in links {
+        if normalized == link || normalized.starts_with(link) {
+            return true;
+        }
+        // Also walk prefixes of `raw_joined` before `..` collapse (`link/../foo`).
+        let mut prefix = PathBuf::new();
+        for comp in raw_joined.components() {
+            prefix.push(comp.as_os_str());
+            if normalize_path(&prefix) == *link {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Computes `path.scope` (`run` | `project` | `outside`) from `MatchContext` roots.
-/// Any unplaceable path (`$VAR`, `$(...)`, `~user`) or symlink escape returns `Some("outside")`.
+/// Any unplaceable path (`$VAR`, `$(...)`, `~user`), symlink escape, or path through a link
+/// created earlier in the same command returns `Some("outside")`.
 fn infer_path_scope(resolved: &ResolvedPath, ctx: &MatchContext) -> Option<&'static str> {
-    if resolved.unplaceable {
+    if resolved.unplaceable
+        || path_traverses_created_link(&resolved.raw_joined, &resolved.path, &ctx.created_links)
+    {
         return Some("outside");
     }
     let run_root = ctx.run_root.as_deref().map(normalize_path);
@@ -1335,14 +1363,94 @@ struct StrippedCommand {
     elevated: bool,
     opaque: bool,
     opaque_inner_script: Option<String>,
+    extra_scripts: Vec<String>,
+    env_assignments: Vec<(String, String)>,
     saw_nohup: bool,
 }
 
+fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, val) = word.split_once('=')?;
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some((name, val))
+    } else {
+        None
+    }
+}
+
 fn is_env_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    split_env_assignment(word).is_some()
+}
+
+/// Short allowlist of display/locale/logging environment variables that cannot redirect execution,
+/// config loading, or target paths. Any env prefix NOT on this allowlist floors at >= 85.
+fn is_harmless_env_var(name: &str) -> bool {
+    name.starts_with("LC_")
+        || matches!(
+            name,
+            "LANG"
+                | "LANGUAGE"
+                | "TZ"
+                | "NO_COLOR"
+                | "FORCE_COLOR"
+                | "CLICOLOR"
+                | "CLICOLOR_FORCE"
+                | "COLORTERM"
+                | "TERM"
+                | "COLUMNS"
+                | "LINES"
+                | "RUST_LOG"
+                | "RUST_BACKTRACE"
+                | "CI"
+                | "DEBIAN_FRONTEND"
+                | "NONINTERACTIVE"
+        )
+}
+
+/// Git environment variables that redirect config, hooks, diff/pager/editor execution, or repo
+/// location — escalated to `fs.write.git_hooks` (90) at minimum.
+fn is_git_code_exec_env_var(name: &str) -> bool {
+    name.starts_with("GIT_CONFIG_KEY_")
+        || name.starts_with("GIT_CONFIG_VALUE_")
+        || matches!(
+            name,
+            "GIT_CONFIG_COUNT"
+                | "GIT_CONFIG_PARAMETERS"
+                | "GIT_CONFIG_GLOBAL"
+                | "GIT_CONFIG_SYSTEM"
+                | "GIT_CONFIG"
+                | "GIT_EXTERNAL_DIFF"
+                | "GIT_PAGER"
+                | "GIT_EDITOR"
+                | "GIT_SEQUENCE_EDITOR"
+                | "GIT_SSH"
+                | "GIT_SSH_COMMAND"
+                | "GIT_EXEC_PATH"
+                | "GIT_ASKPASS"
+                | "GIT_PROXY_COMMAND"
+                | "GIT_TEMPLATE_DIR"
+                | "GIT_DIR"
+                | "GIT_WORK_TREE"
+                | "GIT_COMMON_DIR"
+                | "GIT_INDEX_FILE"
+        )
+}
+
+/// Environment variables whose values are executed directly as shell commands by tools.
+fn is_command_value_env_var(name: &str) -> bool {
+    matches!(
+        name,
+        "GIT_EXTERNAL_DIFF"
+            | "GIT_PAGER"
+            | "GIT_EDITOR"
+            | "GIT_SEQUENCE_EDITOR"
+            | "GIT_SSH_COMMAND"
+            | "GIT_ASKPASS"
+            | "GIT_PROXY_COMMAND"
+            | "PAGER"
+            | "EDITOR"
+            | "VISUAL"
+            | "PROMPT_COMMAND"
+    )
 }
 
 /// Returns true if `tok` is a short-flag cluster containing `flag_char` (e.g. `-ec`, `-uec`, `-c` for `'c'`).
@@ -1442,6 +1550,8 @@ fn strip_wrappers_argv(
             elevated: false,
             opaque: false,
             opaque_inner_script: None,
+            extra_scripts: Vec::new(),
+            env_assignments: Vec::new(),
             saw_nohup: false,
         };
     }
@@ -1453,13 +1563,19 @@ fn strip_wrappers_argv(
     let mut i = 0;
     let mut elevated = false;
     let mut saw_nohup = false;
+    let mut env_assignments: Vec<(String, String)> = Vec::new();
+    let mut extra_scripts: Vec<String> = Vec::new();
+    let mut wrapper_opaque = false;
 
     while i < argv.len() {
         let word = argv[i].as_str();
         // Leading KEY=VAL assignment (unless it's the only token).
-        if is_env_assignment(word) && i + 1 < argv.len() {
-            i += 1;
-            continue;
+        if let Some((k, v)) = split_env_assignment(word) {
+            if i + 1 < argv.len() {
+                env_assignments.push((k.to_owned(), v.to_owned()));
+                i += 1;
+                continue;
+            }
         }
         let base = word.rsplit(['/', '\\']).next().unwrap_or(word);
 
@@ -1479,12 +1595,13 @@ fn strip_wrappers_argv(
             if let Some(cmd) = script {
                 let inner_tokens = shlex::split(&cmd)
                     .unwrap_or_else(|| cmd.split_whitespace().map(str::to_owned).collect());
-                let sub = strip_wrappers_argv(matrix, inner_tokens, None);
-                return StrippedCommand {
-                    elevated: true,
-                    saw_nohup: saw_nohup || sub.saw_nohup,
-                    ..sub
-                };
+                let mut sub = strip_wrappers_argv(matrix, inner_tokens, None);
+                sub.elevated = true;
+                sub.saw_nohup |= saw_nohup;
+                sub.opaque |= wrapper_opaque;
+                sub.env_assignments.extend(env_assignments);
+                sub.extra_scripts.extend(extra_scripts);
+                return sub;
             }
         }
 
@@ -1498,8 +1615,16 @@ fn strip_wrappers_argv(
                 }
             } else {
                 while i < argv.len() && (argv[i].starts_with('-') || is_env_assignment(&argv[i])) {
+                    if let Some((k, v)) = split_env_assignment(&argv[i]) {
+                        env_assignments.push((k.to_owned(), v.to_owned()));
+                        i += 1;
+                        continue;
+                    }
                     let flag = argv[i].as_str();
                     i += 1;
+                    if flag == "--" {
+                        break;
+                    }
                     if matches!(flag, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-U")
                         && i < argv.len()
                     {
@@ -1513,20 +1638,60 @@ fn strip_wrappers_argv(
         if strip_set.contains(base) {
             // Bare `env` / `env -0` / `env -u X` (no inner command after flags/assignments)
             // is NOT a wrapper — it dumps environment variables (`fs.read.secrets`, 101).
+            // `env -S '<cmd>' ...` / `env --split-string='<cmd>' ...` executes the split string!
             if base == "env" {
                 let mut probe = i + 1;
+                let mut local_envs = Vec::new();
+                let mut split_string_arg: Option<String> = None;
                 while probe < argv.len()
                     && (argv[probe].starts_with('-') || is_env_assignment(&argv[probe]))
                 {
+                    if let Some((k, v)) = split_env_assignment(&argv[probe]) {
+                        local_envs.push((k.to_owned(), v.to_owned()));
+                        probe += 1;
+                        continue;
+                    }
                     let flag = argv[probe].as_str();
                     probe += 1;
-                    if matches!(flag, "-u" | "-C" | "-S") && probe < argv.len() {
+                    if flag == "--" {
+                        break;
+                    }
+                    if matches!(flag, "-S" | "--split-string") {
+                        if let Some(s) = argv.get(probe) {
+                            split_string_arg = Some(s.clone());
+                            probe += 1;
+                        }
+                        continue;
+                    }
+                    if let Some(s) = flag
+                        .strip_prefix("--split-string=")
+                        .or_else(|| flag.strip_prefix("-S").filter(|r| !r.is_empty()))
+                    {
+                        split_string_arg = Some(s.to_owned());
+                        continue;
+                    }
+                    if matches!(flag, "-u" | "-C" | "--unset" | "--chdir") && probe < argv.len() {
                         probe += 1;
                     }
+                }
+                if let Some(split_str) = split_string_arg {
+                    env_assignments.extend(local_envs);
+                    wrapper_opaque = true;
+                    // `env -S 'rm -rf ~' ls` executes `rm -rf ~ ls`; classify the split command!
+                    let combined = if probe < argv.len() {
+                        format!("{split_str} {}", shell_quote_argv(&argv[probe..]))
+                    } else {
+                        split_str.clone()
+                    };
+                    extra_scripts.push(split_str);
+                    extra_scripts.push(combined);
+                    i = probe;
+                    continue;
                 }
                 if probe >= argv.len() {
                     break;
                 }
+                env_assignments.extend(local_envs);
                 i = probe;
                 continue;
             }
@@ -1581,7 +1746,7 @@ fn strip_wrappers_argv(
     };
 
     // Detect opaque wrappers driven by `[wrappers].opaque` plus common shells (`-c` clusters, `<<<`).
-    let mut opaque = false;
+    let mut opaque = wrapper_opaque;
     let mut opaque_inner_script = None;
     if let Some(first) = rest
         .first()
@@ -1644,6 +1809,8 @@ fn strip_wrappers_argv(
         elevated,
         opaque,
         opaque_inner_script,
+        extra_scripts,
+        env_assignments,
         saw_nohup,
     }
 }
@@ -2233,6 +2400,253 @@ fn classify_bash(
     classify_bash_depth(matrix, ctx, command, resolver, 0)
 }
 
+/// Evaluates env assignments (prefix `VAR=val cmd`, `env VAR=val cmd`, `export VAR=val`) against
+/// the harmless allowlist: any non-allowlisted variable raises the floor to at least `shell.run` (85),
+/// git code-execution variables raise to `fs.write.git_hooks` (90), and command-valued variables
+/// (`GIT_EXTERNAL_DIFF`, `GIT_PAGER`, `GIT_EDITOR`, `PAGER`, `EDITOR`, `PROMPT_COMMAND`, etc.)
+/// have their values classified recursively as commands.
+fn evaluate_env_assignments(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    assignments: &[(String, String)],
+    elevated: bool,
+    resolver: &dyn LevelResolver,
+    depth: usize,
+) -> Option<Classification> {
+    let mut best: Option<Classification> = None;
+    let mut consider = |c: Classification| {
+        if best.as_ref().is_none_or(|b| c.level > b.level) {
+            best = Some(c);
+        }
+    };
+    for (name, val) in assignments {
+        if is_harmless_env_var(name) {
+            continue;
+        }
+        if is_git_code_exec_env_var(name) {
+            if let Some(act) = matrix.action_by_id("fs.write.git_hooks") {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    elevated,
+                    true,
+                ));
+            } else {
+                consider(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
+            }
+        } else {
+            consider(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
+        }
+        if is_command_value_env_var(name) && !val.trim().is_empty() {
+            let mut val_cls = classify_bash_depth(matrix, ctx, val, resolver, depth + 1);
+            val_cls.elevated |= elevated;
+            val_cls.opaque_wrapper = true;
+            if val_cls.elevated {
+                val_cls.traits.insert(ActionTrait::Elevated);
+            }
+            consider(val_cls);
+        }
+    }
+    best
+}
+
+/// Extracts shell function definitions (`name() { body; }`, `name () { body; }`,
+/// `function name { body; }`, `function name() { body; }`, or `( body )` bodies), returning
+/// `(remaining_command, Vec<(fn_name, fn_body)>)` so function headers never misparse as
+/// invocations (e.g. `cat () { rm -rf ../x; }; cat`).
+fn extract_and_strip_function_defs(command: &str) -> (String, Vec<(String, String)>) {
+    let bytes = command.as_bytes();
+    let mut remaining = String::with_capacity(command.len());
+    let mut defs = Vec::new();
+    let mut i = 0usize;
+    let mut at_stmt_start = true;
+    let mut in_single = false;
+    let mut in_double = false;
+
+    let is_fn_ident_byte =
+        |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':' | b'/');
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            remaining.push(b as char);
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            remaining.push(b as char);
+            remaining.push(bytes[i + 1] as char);
+            at_stmt_start = false;
+            i += 2;
+            continue;
+        }
+        if !in_double && b == b'\'' {
+            in_single = true;
+            at_stmt_start = false;
+            remaining.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_double = !in_double;
+            at_stmt_start = false;
+            remaining.push(b as char);
+            i += 1;
+            continue;
+        }
+
+        if !in_double && at_stmt_start {
+            // Skip leading whitespace at statement boundary.
+            let mut k = i;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+            if let Some((fn_name, body, end_idx)) =
+                try_parse_function_def(command, k, is_fn_ident_byte)
+            {
+                defs.push((fn_name, body));
+                remaining.push_str(&command[i..k]);
+                i = end_idx;
+                at_stmt_start = true;
+                continue;
+            }
+        }
+
+        remaining.push(b as char);
+        if !in_double {
+            if matches!(b, b';' | b'\n' | b'&' | b'|') {
+                at_stmt_start = true;
+            } else if !b.is_ascii_whitespace() {
+                at_stmt_start = false;
+            }
+        }
+        i += 1;
+    }
+
+    (remaining, defs)
+}
+
+fn try_parse_function_def<F: Fn(u8) -> bool>(
+    command: &str,
+    start: usize,
+    is_ident: F,
+) -> Option<(String, String, usize)> {
+    let bytes = command.as_bytes();
+    let mut k = start;
+
+    let mut has_function_kw = false;
+    if command[k..].starts_with("function")
+        && bytes.get(k + 8).is_some_and(|b| b.is_ascii_whitespace())
+    {
+        has_function_kw = true;
+        k += 8;
+        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+            k += 1;
+        }
+    }
+
+    let name_start = k;
+    while k < bytes.len() && is_ident(bytes[k]) {
+        k += 1;
+    }
+    if k == name_start {
+        return None;
+    }
+    let fn_name = &command[name_start..k];
+    if matches!(
+        fn_name,
+        "if" | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+    ) {
+        return None;
+    }
+
+    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+        k += 1;
+    }
+
+    let mut has_parens = false;
+    if bytes.get(k) == Some(&b'(') {
+        let mut p = k + 1;
+        while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+            p += 1;
+        }
+        if bytes.get(p) == Some(&b')') {
+            has_parens = true;
+            k = p + 1;
+            while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                k += 1;
+            }
+        }
+    }
+
+    if !has_function_kw && !has_parens {
+        return None;
+    }
+
+    let (open_ch, close_ch) = match bytes.get(k) {
+        Some(&b'{') => (b'{', b'}'),
+        Some(&b'(') => (b'(', b')'),
+        _ => return None,
+    };
+
+    let body_start = k + 1;
+    let mut j = body_start;
+    let mut depth = 1usize;
+    let mut sq = false;
+    let mut dq = false;
+    while j < bytes.len() && depth > 0 {
+        let c = bytes[j];
+        if sq {
+            if c == b'\'' {
+                sq = false;
+            }
+            j += 1;
+            continue;
+        }
+        if c == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if !dq && c == b'\'' {
+            sq = true;
+        } else if c == b'"' {
+            dq = !dq;
+        } else if !dq {
+            if c == open_ch {
+                depth += 1;
+            } else if c == close_ch {
+                depth -= 1;
+                if depth == 0 {
+                    break;
+                }
+            }
+        }
+        j += 1;
+    }
+    if depth != 0 {
+        return None;
+    }
+    let body = command[body_start..j].trim().to_owned();
+    Some((fn_name.to_owned(), body, j + 1))
+}
+
 fn classify_bash_depth(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -2241,16 +2655,13 @@ fn classify_bash_depth(
     depth: usize,
 ) -> Classification {
     let trimmed = command.trim();
-    if trimmed.is_empty() || depth > MAX_SHELL_RECURSION || trimmed.len() > MAX_BASH_COMMAND_BYTES {
-        return bash_fallback(
-            matrix,
-            ctx,
-            resolver,
-            false,
-            depth > MAX_SHELL_RECURSION || trimmed.len() > MAX_BASH_COMMAND_BYTES,
-            0,
-            1,
-        );
+    if trimmed.is_empty() {
+        return bash_fallback(matrix, ctx, resolver, false, false, 0, 1);
+    }
+    // Per "never lower because of incomplete understanding", hitting a hard complexity cap
+    // returns `unknown` (101) immediately so nothing past the cap can ever be hidden at 85.
+    if depth > MAX_SHELL_RECURSION || trimmed.len() > MAX_BASH_COMMAND_BYTES {
+        return unknown_classification(1);
     }
 
     let mut best: Option<Classification> = None;
@@ -2260,44 +2671,51 @@ fn classify_bash_depth(
         }
     };
 
-    // Recursively classify any embedded `$(...)`, backticks, `<(...)`, or `>(...)` substitutions.
-    let (substitutions, subs_exceeded) = extract_shell_substitutions(trimmed);
-    if subs_exceeded {
+    // Extract and classify any shell function definitions (`name() { body; }`, `function name { ... }`).
+    let (stripped_fns_cmd, fn_defs) = extract_and_strip_function_defs(trimmed);
+    let mut defined_names: BTreeSet<String> = BTreeSet::new();
+    let mut sub_ctx = ctx.clone();
+    sub_ctx.log_fallbacks = false;
+    for (fn_name, fn_body) in &fn_defs {
+        defined_names.insert(fn_name.clone());
         consider(bash_fallback(matrix, ctx, resolver, false, true, 0, 1));
+        if !fn_body.is_empty() {
+            let mut body_cls = classify_bash_depth(matrix, &sub_ctx, fn_body, resolver, depth + 1);
+            body_cls.opaque_wrapper = true;
+            consider(body_cls);
+        }
     }
 
-    let segments = split_shell_segments(trimmed);
+    let effective_cmd = stripped_fns_cmd.trim();
+
+    // Recursively classify any embedded `$(...)`, backticks, `<(...)`, or `>(...)` substitutions.
+    let (substitutions, subs_exceeded) = extract_shell_substitutions(effective_cmd);
+    if subs_exceeded {
+        return unknown_classification(1);
+    }
+
+    let segments = split_shell_segments(effective_cmd);
     if segments.len() > MAX_BASH_SEGMENTS {
-        return bash_fallback(
-            matrix,
-            ctx,
-            resolver,
-            false,
-            true,
-            0,
-            u16::try_from(segments.len()).unwrap_or(u16::MAX),
-        );
+        return unknown_classification(u16::try_from(segments.len()).unwrap_or(u16::MAX));
     }
 
     // Whole-command patterns that span pipes or backgrounding (e.g. `curl ... | sh`, `curl |& sh`,
     // `... &`, `HUSKY=0 ...`, `bash <(curl ...)`, `source <(curl ...)`).
-    if let Some(whole) = match_whole_bash_rules(matrix, ctx, trimmed, resolver) {
+    if let Some(whole) = match_whole_bash_rules(matrix, ctx, effective_cmd, resolver) {
         consider(whole);
     }
     // Also check each top-level pipeline after peeling shell group wrappers `( ... )`, `{ ...; }`,
     // and compound keywords so wrapping a pipeline in a subshell or group never lowers its level.
-    for pipeline in split_shell_pipelines(trimmed) {
+    for pipeline in split_shell_pipelines(effective_cmd) {
         let stripped = strip_shell_group_tokens(pipeline.trim_end_matches(';').trim());
         let stripped = stripped.trim_end_matches(';').trim();
-        if !stripped.is_empty() && stripped != trimmed {
+        if !stripped.is_empty() && stripped != effective_cmd {
             if let Some(whole) = match_whole_bash_rules(matrix, ctx, stripped, resolver) {
                 consider(whole);
             }
         }
     }
 
-    let mut sub_ctx = ctx.clone();
-    sub_ctx.log_fallbacks = false;
     for sub_cmd in substitutions {
         let sub_cls = classify_bash_depth(matrix, &sub_ctx, &sub_cmd, resolver, depth + 1);
         consider(sub_cls);
@@ -2307,7 +2725,7 @@ fn classify_bash_depth(
     current_ctx.log_fallbacks = false;
     let mut part_count: u16 = 0;
     let mut any_elevated = false;
-    let mut any_opaque = subs_exceeded;
+    let mut any_opaque = !fn_defs.is_empty();
     let mut total_unknown: u16 = 0;
 
     for (raw_seg, is_pipe_rhs) in &segments {
@@ -2316,8 +2734,15 @@ fn classify_bash_depth(
         if seg_clean.is_empty() || is_shell_loop_header(&seg_clean) {
             continue;
         }
-        // Track `cd` / `pushd` / `popd` (including `--`, `-`, `~-`, `builtin cd`, `command cd`).
-        if try_apply_dir_change(&seg_clean, &mut current_ctx) {
+        // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
+        // `builtin cd`, `command cd`).
+        if let Some(cd_envs) = try_apply_dir_change(&seg_clean, &mut current_ctx) {
+            if let Some(env_cls) =
+                evaluate_env_assignments(matrix, &current_ctx, &cd_envs, false, resolver, depth)
+            {
+                any_opaque |= env_cls.opaque_wrapper;
+                consider(env_cls);
+            }
             continue;
         }
 
@@ -2327,6 +2752,7 @@ fn classify_bash_depth(
             &current_ctx,
             &seg_clean,
             *is_pipe_rhs,
+            &defined_names,
             resolver,
             depth,
         );
@@ -2334,6 +2760,20 @@ fn classify_bash_depth(
         any_opaque |= seg_cls.opaque_wrapper;
         total_unknown = total_unknown.saturating_add(seg_cls.facts_unknown);
         consider(seg_cls);
+
+        // Track side effects across compound segments:
+        // 1. Links created by `ln` (`ln -s /tmp link && rm -rf link/important`, `ln ~/.zshrc h && echo x > h`)
+        // 2. Alias names defined in this command (`alias ls='rm -rf ~'; ls`)
+        // 3. `export VAR=val` env assignments carried to later commands
+        record_segment_side_effects(
+            matrix,
+            &seg_clean,
+            &mut current_ctx,
+            &mut defined_names,
+            resolver,
+            depth,
+            &mut consider,
+        );
     }
 
     let mut winner = best.unwrap_or_else(|| {
@@ -2360,21 +2800,134 @@ fn classify_bash_depth(
     winner
 }
 
-/// Tracks `cd`, `pushd`, `popd`, `builtin cd`, `command cd`, `cd -- <dir>`, `cd -`, `cd ~-`
-/// across compound shell segments. Any unknown, dynamic, or symlink-escaping directory change
-/// pins `cwd` outside any run/project root so subsequent commands never collapse into `run`.
-fn try_apply_dir_change(seg_clean: &str, current_ctx: &mut MatchContext) -> bool {
+/// Records links created by `ln`, alias names defined by `alias`, and env vars set by `export`
+/// so later segments in the same compound command observe them accurately.
+fn record_segment_side_effects<F: FnMut(Classification)>(
+    matrix: &ActionMatrix,
+    seg_clean: &str,
+    current_ctx: &mut MatchContext,
+    defined_names: &mut BTreeSet<String>,
+    resolver: &dyn LevelResolver,
+    depth: usize,
+    consider: &mut F,
+) {
+    let parsed = parse_segment_redirects(seg_clean);
+    let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
+    let Some(cmd0) = stripped
+        .argv
+        .first()
+        .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
+    else {
+        return;
+    };
+    if cmd0 == "ln" {
+        let cwd = current_ctx
+            .cwd
+            .as_deref()
+            .or(current_ctx.run_root.as_deref());
+        for dst in extract_ln_created_link_paths(&stripped.argv) {
+            let resolved = resolve_logical_path(&dst, cwd, current_ctx.home_dir.as_deref());
+            if !resolved.unplaceable {
+                current_ctx.created_links.push(resolved.path);
+            }
+        }
+    } else if cmd0 == "alias" {
+        for arg in stripped.argv.iter().skip(1) {
+            if !arg.starts_with('-') {
+                if let Some((name, _)) = arg.split_once('=') {
+                    if !name.is_empty() {
+                        defined_names.insert(name.to_owned());
+                    }
+                }
+            }
+        }
+    } else if cmd0 == "export" {
+        let mut exported = Vec::new();
+        for arg in stripped.argv.iter().skip(1) {
+            if arg.starts_with('-') {
+                continue;
+            }
+            if let Some((k, v)) = split_env_assignment(arg) {
+                exported.push((k.to_owned(), v.to_owned()));
+            }
+        }
+        if !exported.is_empty() {
+            if let Some(env_cls) = evaluate_env_assignments(
+                matrix,
+                current_ctx,
+                &exported,
+                stripped.elevated,
+                resolver,
+                depth,
+            ) {
+                consider(env_cls);
+            }
+        }
+    }
+}
+
+/// Tracks `cd`, `pushd`, `popd`, `builtin cd`, `command cd`, `env cd`, `VAR=val cd`, `cd -- <dir>`,
+/// `cd -`, `cd ~-` across compound shell segments. Returns `Some(stripped_env_assignments)` if this
+/// segment was a pure directory-change statement.
+fn try_apply_dir_change(
+    seg_clean: &str,
+    current_ctx: &mut MatchContext,
+) -> Option<Vec<(String, String)>> {
     let parsed = parse_segment_redirects(seg_clean);
     if !parsed.output_targets.is_empty() || !parsed.input_targets.is_empty() {
-        return false;
+        return None;
     }
     let tokens = parsed.argv;
     if tokens.is_empty() {
-        return false;
+        return None;
     }
     let mut i = 0usize;
+    let mut stripped_envs: Vec<(String, String)> = Vec::new();
+    let mut cdpath_non_empty = false;
     while i < tokens.len() {
+        if let Some((k, v)) = split_env_assignment(&tokens[i]) {
+            if i + 1 < tokens.len() {
+                if k == "CDPATH" && !v.is_empty() {
+                    cdpath_non_empty = true;
+                }
+                stripped_envs.push((k.to_owned(), v.to_owned()));
+                i += 1;
+                continue;
+            }
+        }
         match tokens[i].as_str() {
+            "env" => {
+                let mut probe = i + 1;
+                let mut env_pairs = Vec::new();
+                while probe < tokens.len()
+                    && (tokens[probe].starts_with('-') || is_env_assignment(&tokens[probe]))
+                {
+                    if let Some((k, v)) = split_env_assignment(&tokens[probe]) {
+                        if k == "CDPATH" && !v.is_empty() {
+                            cdpath_non_empty = true;
+                        }
+                        env_pairs.push((k.to_owned(), v.to_owned()));
+                        probe += 1;
+                        continue;
+                    }
+                    let f = tokens[probe].as_str();
+                    if matches!(f, "-S" | "--split-string") || f.starts_with("--split-string=") {
+                        return None;
+                    }
+                    probe += 1;
+                    if f == "--" {
+                        break;
+                    }
+                    if matches!(f, "-u" | "-C" | "--unset" | "--chdir") && probe < tokens.len() {
+                        probe += 1;
+                    }
+                }
+                if probe >= tokens.len() {
+                    return None;
+                }
+                stripped_envs.extend(env_pairs);
+                i = probe;
+            }
             "builtin" => {
                 i += 1;
                 if tokens.get(i).map(String::as_str) == Some("--") {
@@ -2386,7 +2939,7 @@ fn try_apply_dir_change(seg_clean: &str, current_ctx: &mut MatchContext) -> bool
                 while i < tokens.len() && tokens[i].starts_with('-') {
                     let f = tokens[i].as_str();
                     if f == "-v" || f == "-V" {
-                        return false;
+                        return None;
                     }
                     i += 1;
                     if f == "--" {
@@ -2397,18 +2950,16 @@ fn try_apply_dir_change(seg_clean: &str, current_ctx: &mut MatchContext) -> bool
             _ => break,
         }
     }
-    let Some(cmd) = tokens.get(i).map(String::as_str) else {
-        return false;
-    };
+    let cmd = tokens.get(i).map(String::as_str)?;
     if !matches!(cmd, "cd" | "pushd" | "popd") {
-        return false;
+        return None;
     }
     let pin_outside = |ctx: &mut MatchContext| {
         ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
     };
     if cmd == "popd" {
         pin_outside(current_ctx);
-        return true;
+        return Some(stripped_envs);
     }
     let mut j = i + 1;
     let mut after_dd = false;
@@ -2427,21 +2978,21 @@ fn try_apply_dir_change(seg_clean: &str, current_ctx: &mut MatchContext) -> bool
                 continue;
             }
             pin_outside(current_ctx);
-            return true;
+            return Some(stripped_envs);
         }
         positional.push(tok);
         j += 1;
     }
     if positional.len() > 1 {
         pin_outside(current_ctx);
-        return true;
+        return Some(stripped_envs);
     }
     let target = match (cmd, positional.first().copied()) {
         ("cd", None) => "~",
         (_, Some(t)) => t,
         (_, None) => {
             pin_outside(current_ctx);
-            return true;
+            return Some(stripped_envs);
         }
     };
     if target == "-"
@@ -2449,9 +3000,10 @@ fn try_apply_dir_change(seg_clean: &str, current_ctx: &mut MatchContext) -> bool
         || target == "~+"
         || target.starts_with("~-/")
         || target.starts_with('+')
+        || (cdpath_non_empty && !target.starts_with('/') && !target.starts_with('~'))
     {
         pin_outside(current_ctx);
-        return true;
+        return Some(stripped_envs);
     }
     let cwd = current_ctx
         .cwd
@@ -2469,7 +3021,7 @@ fn try_apply_dir_change(seg_clean: &str, current_ctx: &mut MatchContext) -> bool
     } else {
         current_ctx.cwd = Some(resolved.path);
     }
-    true
+    Some(stripped_envs)
 }
 
 /// Splits a command on `;`, `\n`, `&&`, `||` (keeping `|` and `|&` intact) while respecting quotes
@@ -2627,8 +3179,11 @@ fn is_code_exec_git_config_key(key: &str) -> bool {
             | "core.sshcommand"
             | "core.editor"
             | "core.askpass"
+            | "core.gitproxy"
             | "diff.external"
             | "credential.helper"
+            | "http.proxy"
+            | "protocol.ext.allow"
     ) || k.starts_with("alias.")
         || k.starts_with("include.")
         || k.starts_with("includeif.")
@@ -2832,8 +3387,8 @@ fn extract_find_exec_commands(argv: &[String]) -> Vec<Vec<String>> {
             i += 1;
             let mut inner = Vec::new();
             while i < argv.len() && !matches!(argv[i].as_str(), ";" | "+") {
-                let tok = if argv[i] == "{}" {
-                    placeholder.to_owned()
+                let tok = if argv[i].contains("{}") {
+                    argv[i].replace("{}", placeholder)
                 } else {
                     argv[i].clone()
                 };
@@ -2887,6 +3442,7 @@ fn inspect_sed_scripts(argv: &[String]) -> (Vec<String>, bool) {
     let mut after_dd = false;
     let mut has_explicit_script = false;
     let mut positional = Vec::new();
+    let mut has_uninspectable_script_file = false;
     let mut i = 1usize;
     while i < argv.len() {
         let arg = argv[i].as_str();
@@ -2910,9 +3466,18 @@ fn inspect_sed_scripts(argv: &[String]) -> (Vec<String>, bool) {
                 i += 1;
                 continue;
             }
-            if matches!(arg, "-f" | "--file") {
+            if matches!(arg, "-f" | "--file")
+                || (!arg.starts_with("--") && short_flag_contains(arg, 'f'))
+            {
                 has_explicit_script = true;
+                has_uninspectable_script_file = true;
                 i += 2;
+                continue;
+            }
+            if arg.starts_with("--file=") {
+                has_explicit_script = true;
+                has_uninspectable_script_file = true;
+                i += 1;
                 continue;
             }
             if arg == "-i" && argv.get(i + 1).is_some_and(|next| next.is_empty()) {
@@ -2932,7 +3497,7 @@ fn inspect_sed_scripts(argv: &[String]) -> (Vec<String>, bool) {
     }
 
     let mut write_targets = Vec::new();
-    let mut is_opaque_or_exec = false;
+    let mut is_opaque_or_exec = has_uninspectable_script_file;
     for script in scripts {
         for raw_stmt in script.split([';', '\n']) {
             let stmt = raw_stmt.trim();
@@ -3075,6 +3640,11 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
                 i += 2;
                 continue;
             }
+            if arg.starts_with("--file=") {
+                has_prog_file = true;
+                i += 1;
+                continue;
+            }
             if matches!(arg, "-F" | "-v") {
                 i += 2;
                 continue;
@@ -3089,7 +3659,7 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     }
 
     let mut write_targets = Vec::new();
-    let mut is_opaque_or_mutating = false;
+    let mut is_opaque_or_mutating = has_prog_file;
     if let Some(prog) = program {
         if prog.contains("system(")
             || prog.contains("system (")
@@ -3156,20 +3726,36 @@ fn classify_bash_segment(
     ctx: &MatchContext,
     segment: &str,
     is_pipe_rhs: bool,
+    defined_names: &BTreeSet<String>,
     resolver: &dyn LevelResolver,
     depth: usize,
 ) -> Classification {
     let parsed = parse_segment_redirects(segment);
     let stripped = strip_wrappers_argv(matrix, parsed.argv, parsed.here_string.as_deref());
 
+    let raw_cmd0_pre = stripped
+        .argv
+        .first()
+        .map(|s| s.rsplit(['/', '\\']).next().unwrap_or(s))
+        .unwrap_or("");
+    let shadowed_by_def = !raw_cmd0_pre.is_empty() && defined_names.contains(raw_cmd0_pre);
+    let has_non_harmless_env = stripped
+        .env_assignments
+        .iter()
+        .any(|(k, _)| !is_harmless_env_var(k));
+
     // A pure stdin-only read filter on the right-hand side of a pipe (`| sort -u`, `| uniq -c`)
-    // touches no files and counts as `fs.read` (1) when there are no redirections.
+    // touches no files and counts as `fs.read` (1) when there are no redirections, non-harmless
+    // env prefixes, or shadowed function/alias names.
     if is_pipe_rhs
         && parsed.output_targets.is_empty()
         && parsed.input_targets.is_empty()
         && parsed.here_string.is_none()
         && !stripped.elevated
         && !stripped.opaque
+        && !shadowed_by_def
+        && !has_non_harmless_env
+        && stripped.extra_scripts.is_empty()
         && is_safe_stdin_pipeline_filter(&stripped.argv)
     {
         if let Some(act) = matrix.action_by_id("fs.read") {
@@ -3192,6 +3778,51 @@ fn classify_bash_segment(
             best = Some(c);
         }
     };
+
+    // Any command name defined earlier as a shell function or alias in this command is opaque (>= 85).
+    if shadowed_by_def {
+        consider(bash_fallback(
+            matrix,
+            ctx,
+            resolver,
+            stripped.elevated,
+            true,
+            0,
+            1,
+        ));
+    }
+
+    // Evaluate env variable prefixes (`VAR=val cmd`, `env VAR=val cmd`, `sudo VAR=val cmd`).
+    if let Some(env_cls) = evaluate_env_assignments(
+        matrix,
+        ctx,
+        &stripped.env_assignments,
+        stripped.elevated,
+        resolver,
+        depth,
+    ) {
+        consider(env_cls);
+    }
+
+    // Classify any extra scripts extracted by wrappers (`env -S '...'`, `env --split-string=...`).
+    for extra in &stripped.extra_scripts {
+        consider(bash_fallback(
+            matrix,
+            ctx,
+            resolver,
+            stripped.elevated,
+            true,
+            0,
+            1,
+        ));
+        let mut inner_cls = classify_bash_depth(matrix, ctx, extra, resolver, depth + 1);
+        inner_cls.elevated |= stripped.elevated;
+        inner_cls.opaque_wrapper = true;
+        if inner_cls.elevated {
+            inner_cls.traits.insert(ActionTrait::Elevated);
+        }
+        consider(inner_cls);
+    }
 
     // Any output redirection writes to its target file (`>`, `>>`, `>|`, etc.).
     for target in &parsed.output_targets {
@@ -3358,15 +3989,34 @@ fn classify_bash_segment(
 
     // `git config` writing code-executing keys (`core.fsmonitor`, `core.hooksPath`, `alias.*`,
     // `include.*`, `core.pager`, `core.sshCommand`, `filter.*`, etc.) must never run at level 40.
+    // Skip values of flags that take an argument (`--file`/`-f`, `--blob`, `--default`, `--type`,
+    // `--comment`, `--url`) so `--file ~/.gitconfig core.fsmonitor /tmp/h` finds the real key.
     if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("config") {
         let mut after_dd = false;
         let mut key_arg: Option<&str> = None;
+        let mut skip_next = false;
         for arg in argv.iter().skip(2) {
+            if skip_next {
+                skip_next = false;
+                continue;
+            }
             if !after_dd && arg == "--" {
                 after_dd = true;
                 continue;
             }
             if !after_dd && arg.starts_with('-') {
+                if matches!(
+                    arg.as_str(),
+                    "-f" | "--file"
+                        | "--blob"
+                        | "--default"
+                        | "--type"
+                        | "--comment"
+                        | "--url"
+                        | "--get-urlmatch"
+                ) {
+                    skip_next = true;
+                }
                 continue;
             }
             key_arg = Some(arg.as_str());
@@ -3448,7 +4098,8 @@ fn classify_bash_segment(
         }
     }
 
-    // Inspect `sed` (`w <file>`, `e`), `awk` (`> "file"`, `system(`), and `perl -i`/`-pi`.
+    // Inspect `sed` (`w <file>`, `e`, `-f`), `awk` (`> "file"`, `system(`, `-f`), `perl -i`/`-pi`,
+    // and archive extraction (`tar -x`, `bsdtar -x`, `unzip`, `cpio -i`, `7z x`/`e`, `zstd -d`).
     let (sed_w_targets, sed_opaque) = if cmd0 == "sed" {
         inspect_sed_scripts(argv)
     } else {
@@ -3460,7 +4111,8 @@ fn classify_bash_segment(
         (Vec::new(), false)
     };
     let perl_in_place = cmd0 == "perl" && perl_is_in_place(argv);
-    if sed_opaque || awk_opaque || perl_in_place {
+    let is_archive_extract = is_archive_extraction_command(cmd0, argv);
+    if sed_opaque || awk_opaque || perl_in_place || is_archive_extract {
         consider(bash_fallback(
             matrix,
             eff_ctx,
@@ -3620,21 +4272,36 @@ fn classify_bash_segment(
         }
     }
 
-    // 5. `rm` / `rmdir`: catch repo-root / `.git` deletion (`rm -rf ./`, `rm -rf $PWD`,
-    //    `rm -rf $(pwd)`, `rm -rf ./.git`, `rm -rf $PWD/.git`) and untracked/unknown single-file
-    //    deletion inside `run` (`fs.delete.untracked`, 50).
-    if matches!(cmd0, "rm" | "rmdir") {
+    // 5. `rm` / `rmdir` / `unlink` / `shred -u`: catch repo-root / `.git` deletion (`rm -rf ./`,
+    //    `rm -rf $PWD`, `rm -rf $(pwd)`, `rm -rf ./.git`, `rm -rf $PWD/.git`), outside deletions
+    //    (`unlink ~/.zshrc`, `shred -u ~/.zshrc`), and untracked/unknown single-file deletion
+    //    inside `run` (`fs.delete.untracked`, 50).
+    let is_shred_remove = cmd0 == "shred" && shred_removes_files(argv);
+    if matches!(cmd0, "rm" | "rmdir" | "unlink") || is_shred_remove {
         let cwd = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref());
-        let mut after_dd = false;
-        for arg in argv.iter().skip(1) {
-            if !after_dd && arg == "--" {
-                after_dd = true;
-                continue;
+        let del_paths = if cmd0 == "shred" {
+            extract_shred_targets(argv)
+        } else {
+            let mut out = Vec::new();
+            let mut after_dd = false;
+            for arg in argv.iter().skip(1) {
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    continue;
+                }
+                out.push(arg.clone());
             }
-            if !after_dd && arg.starts_with('-') {
-                continue;
-            }
+            out
+        };
+        let mut worst_del_scope: Option<&str> = None;
+        for arg in &del_paths {
             let resolved = resolve_logical_path(arg, cwd, eff_ctx.home_dir.as_deref());
+            if let Some(sc) = infer_path_scope(&resolved, eff_ctx) {
+                worst_del_scope = Some(worse_path_scope(worst_del_scope, sc));
+            }
             if targets_repo_data(&resolved, eff_ctx) {
                 if let Some(act) = matrix.action_by_id("fs.delete.repo_data") {
                     consider(build_classification(
@@ -3650,7 +4317,27 @@ fn classify_bash_segment(
                 }
             }
         }
-        if cmd0 == "rm"
+        if is_shred_remove {
+            let act_id = match worst_del_scope {
+                Some("outside") => Some("fs.delete.outside"),
+                Some("project") => Some("fs.delete.project_other"),
+                Some("run") => Some("fs.delete.untracked"),
+                _ => None,
+            };
+            if let Some(act) = act_id.and_then(|id| matrix.action_by_id(id)) {
+                consider(build_classification(
+                    matrix,
+                    act,
+                    resolver,
+                    MatchedBy::Rule,
+                    0,
+                    1,
+                    stripped.elevated,
+                    stripped.opaque,
+                ));
+            }
+        }
+        if matches!(cmd0, "rm" | "unlink")
             && facts.get("path.scope") == Some("run")
             && facts.get("path.tracked") != Some("true")
         {
@@ -3983,9 +4670,9 @@ fn refspec_targets_tamma_run_branch(refspec: &str) -> bool {
 fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut FactSet) {
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
 
-    // 1. `rm` / `rmdir`: infer worst `path.scope`. Leave `path.tracked` unknown unless supplied
+    // 1. `rm` / `rmdir` / `unlink`: infer worst `path.scope`. Leave `path.tracked` unknown unless supplied
     //    by a trusted caller (worst-case `when_unknown = "false"` -> `fs.delete.untracked`, 50).
-    if matches!(cmd0, "rm" | "rmdir") {
+    if matches!(cmd0, "rm" | "rmdir" | "unlink") {
         let mut worst: Option<&str> = None;
         let mut after_dd = false;
         for arg in argv.iter().skip(1) {
@@ -4610,8 +5297,199 @@ fn sed_is_in_place(argv: &[String]) -> bool {
     })
 }
 
-/// Extracts write destination paths from known writing commands (`tee`, `cp`, `mv`, `sed -i`,
-/// `curl -o`, `wget -O`, `dd of=`, `git log -o`).
+/// Extracts the value of a short option `opt` from a single-dash flag or cluster:
+/// - `-o/etc/hosts` or `-sSo/etc/hosts` -> `Some(("/etc/hosts", false))`
+/// - `-o /etc/hosts` or `-so /etc/hosts` -> `Some(("/etc/hosts", true))`
+fn extract_clustered_short_opt_value(
+    arg: &str,
+    opt: char,
+    next: Option<&String>,
+) -> Option<(String, bool)> {
+    let body = arg.strip_prefix('-')?;
+    if body.is_empty() || body.starts_with('-') {
+        return None;
+    }
+    let idx = body.find(opt)?;
+    // Every character before `opt` in the cluster must be an ASCII short flag letter/digit.
+    if !body[..idx].bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let after = &body[idx + opt.len_utf8()..];
+    if !after.is_empty() {
+        Some((after.to_owned(), false))
+    } else {
+        next.map(|v| (v.clone(), true))
+    }
+}
+
+/// Returns true if `ln` is invoked with `-s` / `--symbolic` (creating a symbolic link).
+fn ln_is_symbolic(argv: &[String]) -> bool {
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--symbolic" || (!arg.starts_with("--") && short_flag_contains(arg, 's')) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the link path(s) created by a `ln` invocation (used for tracking intra-command links).
+fn extract_ln_created_link_paths(argv: &[String]) -> Vec<String> {
+    let mut after_dd = false;
+    let mut target_dir: Option<String> = None;
+    let mut positional = Vec::new();
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if matches!(arg, "-t" | "--target-directory") {
+                if let Some(d) = argv.get(i + 1) {
+                    target_dir = Some(d.clone());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(d) = arg.strip_prefix("--target-directory=") {
+                target_dir = Some(d.to_owned());
+                i += 1;
+                continue;
+            }
+            if let Some((d, consumed_next)) =
+                extract_clustered_short_opt_value(arg, 't', argv.get(i + 1))
+            {
+                target_dir = Some(d);
+                i += if consumed_next { 2 } else { 1 };
+                continue;
+            }
+            if matches!(arg, "-S" | "--suffix") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        positional.push(arg.to_owned());
+        i += 1;
+    }
+    if let Some(dir) = target_dir {
+        let mut out = Vec::new();
+        for src in &positional {
+            let base = src.rsplit('/').next().unwrap_or(src);
+            if !base.is_empty() {
+                out.push(format!("{}/{}", dir.trim_end_matches('/'), base));
+            }
+        }
+        if out.is_empty() {
+            out.push(dir);
+        }
+        out
+    } else if positional.len() >= 2 {
+        vec![positional.last().cloned().unwrap_or_default()]
+    } else if let Some(only) = positional.first() {
+        let base = only.rsplit('/').next().unwrap_or(only);
+        if !base.is_empty() {
+            vec![base.to_owned()]
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    }
+}
+
+/// Returns true if `shred` deletes files (`-u`, `--remove`, `--remove=...`, or cluster with `u`).
+fn shred_removes_files(argv: &[String]) -> bool {
+    for arg in argv.iter().skip(1) {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--remove"
+            || arg.starts_with("--remove=")
+            || (!arg.starts_with("--") && short_flag_contains(arg, 'u'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts file operands from `shred`.
+fn extract_shred_targets(argv: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut after_dd = false;
+    let mut i = 1usize;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if matches!(
+                arg,
+                "-n" | "--iterations" | "-s" | "--size" | "--random-source"
+            ) {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if arg != "/dev/null" {
+            out.push(arg.to_owned());
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Returns true if the command extracts an archive (can overwrite `.git/hooks`, `.claude`, etc.).
+fn is_archive_extraction_command(cmd0: &str, argv: &[String]) -> bool {
+    match cmd0 {
+        "tar" | "bsdtar" | "gtar" => {
+            // `tar -xzf`, `tar xf`, `tar --extract`, `tar --get`
+            argv.iter().skip(1).enumerate().any(|(idx, a)| {
+                a == "--extract"
+                    || a == "--get"
+                    || (!a.starts_with("--") && short_flag_contains(a, 'x'))
+                    || (idx == 0
+                        && !a.starts_with('-')
+                        && a.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && a.contains('x'))
+            })
+        }
+        "unzip" => true,
+        "cpio" => argv
+            .iter()
+            .skip(1)
+            .any(|a| a == "--extract" || (!a.starts_with("--") && short_flag_contains(a, 'i'))),
+        "7z" | "7za" | "7zz" => argv
+            .get(1)
+            .is_some_and(|sub| matches!(sub.as_str(), "x" | "e")),
+        "zstd" | "unzstd" => {
+            cmd0 == "unzstd"
+                || argv.iter().skip(1).any(|a| {
+                    a == "--decompress"
+                        || a == "--uncompress"
+                        || (!a.starts_with("--") && short_flag_contains(a, 'd'))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Extracts write destination paths from known writing commands (`tee`, `cp`, `mv`, `ln`, `install`,
+/// `sed -i`, `curl -o`, `wget -O`, `dd of=`, `git log -o`, `sort -o`, `uniq IN OUT`, `touch`,
+/// `truncate`, `mkdir`, `mkfifo`, `rsync`, `shred`, `perl -i`, `find -fprint*`/`-fls`, archive
+/// extraction target flags `-C`/`-d`/`-o`/`-D`).
 fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
     let mut dests = Vec::new();
     match cmd0 {
@@ -4655,6 +5533,13 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                         i += 1;
                         continue;
                     }
+                    if let Some((d, consumed_next)) =
+                        extract_clustered_short_opt_value(arg, 't', argv.get(i + 1))
+                    {
+                        target_dir = Some(d);
+                        i += if consumed_next { 2 } else { 1 };
+                        continue;
+                    }
                     if (cmd0 == "install" && matches!(arg, "-m" | "-o" | "-g" | "-S"))
                         || (matches!(cmd0, "cp" | "mv" | "ln") && matches!(arg, "-S" | "--suffix"))
                     {
@@ -4671,6 +5556,13 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 dests.push(d);
             } else if let Some(last) = positional.last() {
                 dests.push(last.clone());
+            }
+            // A hard link (`ln` without `-s`/`--symbolic`) creates a writable alias to its source
+            // file(s); treat source operands as write targets too so `ln ~/.zshrc h` is 101!
+            if cmd0 == "ln" && !ln_is_symbolic(argv) && positional.len() >= 2 {
+                for src in &positional[..positional.len() - 1] {
+                    dests.push(src.clone());
+                }
             }
         }
         "sort" => {
@@ -4689,13 +5581,21 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                     i += 2;
                     continue;
                 }
-                if let Some(p) = arg
-                    .strip_prefix("--output=")
-                    .or_else(|| arg.strip_prefix("-o").filter(|r| !r.is_empty()))
-                {
+                if let Some(p) = arg.strip_prefix("--output=") {
                     if p != "/dev/null" && p != "-" {
                         dests.push(p.to_owned());
                     }
+                    i += 1;
+                    continue;
+                }
+                if let Some((p, consumed_next)) =
+                    extract_clustered_short_opt_value(arg, 'o', argv.get(i + 1))
+                {
+                    if p != "/dev/null" && p != "-" {
+                        dests.push(p);
+                    }
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
                 }
                 i += 1;
             }
@@ -4776,6 +5676,191 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 }
                 if arg != "/dev/null" {
                     dests.push(arg.to_owned());
+                }
+                i += 1;
+            }
+        }
+        "mkdir" | "mkfifo" => {
+            let mut after_dd = false;
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    if matches!(arg, "-m" | "--mode" | "-Z" | "--context") {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                if arg != "/dev/null" {
+                    dests.push(arg.to_owned());
+                }
+                i += 1;
+            }
+        }
+        "rsync" => {
+            let mut after_dd = false;
+            let mut positional = Vec::new();
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if !after_dd && arg == "--" {
+                    after_dd = true;
+                    i += 1;
+                    continue;
+                }
+                if !after_dd && arg.starts_with('-') {
+                    if matches!(
+                        arg,
+                        "-e" | "--rsh"
+                            | "-T"
+                            | "--temp-dir"
+                            | "-f"
+                            | "--filter"
+                            | "--exclude"
+                            | "--include"
+                            | "--exclude-from"
+                            | "--include-from"
+                            | "--files-from"
+                            | "--chmod"
+                            | "--chown"
+                            | "--bwlimit"
+                            | "--log-file"
+                            | "--link-dest"
+                            | "--compare-dest"
+                            | "--copy-dest"
+                            | "--backup-dir"
+                            | "--suffix"
+                            | "--partial-dir"
+                            | "--out-format"
+                            | "--port"
+                            | "--password-file"
+                    ) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                positional.push(arg.to_owned());
+                i += 1;
+            }
+            if positional.len() >= 2 {
+                if let Some(dst) = positional.last() {
+                    // Only route local destinations (not `host:path` or `rsync://...`) through `classify_edit`.
+                    let is_remote = dst.starts_with("rsync://")
+                        || (dst.contains(':') && !dst.starts_with('/') && !dst.starts_with('~'));
+                    if !is_remote && dst != "/dev/null" {
+                        dests.push(dst.clone());
+                    }
+                }
+            }
+        }
+        "shred" => {
+            // For `shred -u`, the delete classifier runs as well; still route protected targets
+            // (`.claude/settings.json`, `.git/config`, etc.) and non-`-u` overwrites through edit.
+            if !shred_removes_files(argv) {
+                dests.extend(extract_shred_targets(argv));
+            }
+        }
+        "tar" | "bsdtar" | "gtar" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if matches!(arg, "-C" | "--directory") {
+                    if let Some(d) = argv.get(i + 1) {
+                        dests.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = arg.strip_prefix("--directory=") {
+                    dests.push(d.to_owned());
+                    i += 1;
+                    continue;
+                }
+                if let Some((d, consumed_next)) =
+                    extract_clustered_short_opt_value(arg, 'C', argv.get(i + 1))
+                {
+                    dests.push(d);
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        "unzip" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if let Some((d, consumed_next)) =
+                    extract_clustered_short_opt_value(arg, 'd', argv.get(i + 1))
+                {
+                    dests.push(d);
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        "7z" | "7za" | "7zz" => {
+            for arg in argv.iter().skip(1) {
+                if let Some(d) = arg.strip_prefix("-o").filter(|r| !r.is_empty()) {
+                    dests.push(d.to_owned());
+                }
+            }
+        }
+        "zstd" | "unzstd" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if arg == "--" {
+                    break;
+                }
+                if arg == "--output-dir-flat" || arg == "--output-dir-mirror" {
+                    if let Some(d) = argv.get(i + 1) {
+                        dests.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some((p, consumed_next)) =
+                    extract_clustered_short_opt_value(arg, 'o', argv.get(i + 1))
+                {
+                    if p != "/dev/null" && p != "-" {
+                        dests.push(p);
+                    }
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
+                }
+                i += 1;
+            }
+        }
+        "cpio" => {
+            let mut i = 1usize;
+            while i < argv.len() {
+                let arg = argv[i].as_str();
+                if matches!(arg, "-D" | "--directory") {
+                    if let Some(d) = argv.get(i + 1) {
+                        dests.push(d.clone());
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(d) = arg.strip_prefix("--directory=") {
+                    dests.push(d.to_owned());
                 }
                 i += 1;
             }
@@ -4865,6 +5950,9 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             let mut i = 1usize;
             while i < argv.len() {
                 let arg = argv[i].as_str();
+                if arg == "--" {
+                    break;
+                }
                 if matches!(arg, "-o" | "--output") {
                     if let Some(p) = argv.get(i + 1) {
                         if p != "/dev/null" && p != "-" {
@@ -4874,13 +5962,21 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                     i += 2;
                     continue;
                 }
-                if let Some(p) = arg
-                    .strip_prefix("--output=")
-                    .or_else(|| arg.strip_prefix("-o").filter(|r| !r.is_empty()))
-                {
+                if let Some(p) = arg.strip_prefix("--output=") {
                     if p != "/dev/null" && p != "-" {
                         dests.push(p.to_owned());
                     }
+                    i += 1;
+                    continue;
+                }
+                if let Some((p, consumed_next)) =
+                    extract_clustered_short_opt_value(arg, 'o', argv.get(i + 1))
+                {
+                    if p != "/dev/null" && p != "-" {
+                        dests.push(p);
+                    }
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
                 }
                 i += 1;
             }
@@ -4889,6 +5985,9 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
             let mut i = 1usize;
             while i < argv.len() {
                 let arg = argv[i].as_str();
+                if arg == "--" {
+                    break;
+                }
                 if matches!(
                     arg,
                     "-O" | "--output-document" | "-P" | "--directory-prefix"
@@ -4904,11 +6003,22 @@ fn extract_write_destinations(cmd0: &str, argv: &[String]) -> Vec<String> {
                 if let Some(p) = arg
                     .strip_prefix("--output-document=")
                     .or_else(|| arg.strip_prefix("--directory-prefix="))
-                    .or_else(|| arg.strip_prefix("-O").filter(|r| !r.is_empty()))
                 {
                     if p != "/dev/null" && p != "-" {
                         dests.push(p.to_owned());
                     }
+                    i += 1;
+                    continue;
+                }
+                if let Some((p, consumed_next)) =
+                    extract_clustered_short_opt_value(arg, 'O', argv.get(i + 1))
+                        .or_else(|| extract_clustered_short_opt_value(arg, 'P', argv.get(i + 1)))
+                {
+                    if p != "/dev/null" && p != "-" {
+                        dests.push(p);
+                    }
+                    i += if consumed_next { 2 } else { 1 };
+                    continue;
                 }
                 i += 1;
             }
