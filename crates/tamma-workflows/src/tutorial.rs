@@ -24,28 +24,18 @@
 //!
 //! **Where the lists come from.** The screens that show what runs and what asks at a level
 //! (4, 5, 11 and 12) and the always-ask list (6) are built from the action matrix's levels,
-//! never written into the app. They read it through one function, [`shipped_matrix`], which
-//! today returns a trimmed v2 fixture (`tutorial-matrix-v2.toml`). The app's tests and demo
-//! mode read the same levels from a generated file, `tutorial-levels.json`, which a test keeps
-//! equal to [`levels_json`].
-//!
-//! To switch to the shipped v2 matrix once `tamma_decide::matrix` lands:
-//! 1. Replace the `pub use self::fixture::shipped_matrix;` line below with
-//!    `pub use tamma_decide::matrix::shipped_matrix;`.
-//! 2. Delete the `fixture` module and `tutorial-matrix-v2.toml`.
-//! 3. Run `UPDATE_TUTORIAL_LEVELS=1 cargo test -p tamma-workflows --test tutorial_levels`.
-//!    It rewrites `apps/desktop/src/test/fixtures/tutorial-levels.json` only if the levels
-//!    differ.
+//! never written into the app. They read the shipped v2 matrix through [`shipped_matrix`]
+//! (`tamma_decide::matrix::shipped_matrix`). The app's tests and demo mode read the same
+//! levels from a generated file, `tutorial-levels.json`, which a test keeps equal to
+//! [`levels_json`].
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::db::meta;
-// The one line to change when the shipped v2 matrix lands:
-// `use tamma_decide::matrix::shipped_matrix;` (and delete `fixture` below).
-pub use self::fixture::shipped_matrix;
 use crate::error::{Result, WorkflowError};
+pub use tamma_decide::matrix::shipped_matrix;
 
 /// The tutorial version the app shows today.
 pub const TUTORIAL_VERSION: u32 = 1;
@@ -276,7 +266,7 @@ pub mod testing {
 }
 
 /// The v2 matrix as the tutorial reads it: the levels, descriptions and locks from the
-/// shipped matrix (or, until it lands, the fixture). The app builds every list from this.
+/// shipped matrix. The app builds every list from this.
 pub fn levels_json() -> Value {
     let m = shipped_matrix();
     json!({
@@ -296,60 +286,12 @@ pub fn levels_json() -> Value {
     })
 }
 
-/// A stand-in for `tamma_decide::matrix` with the same names and field shapes
-/// (`shipped_matrix()`, `ActionMatrix { version, dial, actions }`, `MatrixAction { id, level,
-/// about, locked }`), read from a trimmed copy of the v2 matrix.
-mod fixture {
-    use std::sync::LazyLock;
-
-    use serde::Deserialize;
-
-    const FIXTURE_TOML: &str = include_str!("tutorial-matrix-v2.toml");
-
-    #[derive(Debug, Deserialize)]
-    pub struct DialSpec {
-        pub min: u8,
-        pub max: u8,
-        pub default: u8,
-        pub never: u8,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct MatrixAction {
-        pub id: String,
-        pub level: u8,
-        pub about: String,
-        #[serde(default)]
-        pub locked: bool,
-    }
-
-    #[derive(Debug, Deserialize)]
-    pub struct ActionMatrix {
-        pub schema: String,
-        pub version: u32,
-        pub dial: DialSpec,
-        #[serde(rename = "action")]
-        pub actions: Vec<MatrixAction>,
-    }
-
-    /// The v2 matrix fixture, parsed once.
-    pub fn shipped_matrix() -> &'static ActionMatrix {
-        static MATRIX: LazyLock<ActionMatrix> = LazyLock::new(|| {
-            #[allow(clippy::expect_used)]
-            let m: ActionMatrix =
-                toml::from_str(FIXTURE_TOML).expect("the tutorial matrix fixture parses");
-            m
-        });
-        &MATRIX
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn the_fixture_is_the_v2_matrix() {
+    fn the_tutorial_reads_the_shipped_v2_matrix() {
         let m = shipped_matrix();
         assert_eq!(m.schema, "tamma.action-matrix/2");
         assert_eq!(m.dial.default, 75);

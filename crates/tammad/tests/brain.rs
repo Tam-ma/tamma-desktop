@@ -912,7 +912,8 @@ async fn cloud_implementation_requires_its_own_policy_approval() {
         json!({"definition_id":"adl.triage","playbook":"issue-to-pr"}),
     )
     .await;
-    c.call("governance.dial.set", json!({"value":70}))
+    // Dial 20 < agent.implement (25) so cloud implementation asks for policy approval.
+    c.call("governance.dial.set", json!({"value":20}))
         .await
         .unwrap();
     let q = approved(&mut c, &p).await;

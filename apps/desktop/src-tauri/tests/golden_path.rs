@@ -365,6 +365,9 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     }
     if let Some(value) = dial {
         call(&mut c, "governance.dial.set", json!({"value": value})).await;
+    } else {
+        // Dial 24 < workflow.start (25) so the initial chat proposes start approval.
+        call(&mut c, "governance.dial.set", json!({"value": 24})).await;
     }
     for (path, file) in [
         ("project.test_command", "regression.test.js"),
@@ -401,6 +404,10 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     } else {
         assert_eq!(proposal["flow_title"], "Fix and merge");
         assert_eq!(proposal["status"], "approval_required", "{chat}");
+        // Raise to dial 44 before starting: findings/ambiguity (35), test_spec (40),
+        // implement (25), and project file writes (25) auto-run, while plan (45),
+        // diff review (45), push (60), PR (65), and merge (95) pause for approval.
+        call(&mut c, "governance.dial.set", json!({"value": 44})).await;
         progress("approving start proposal");
         host(
             &desktop,
@@ -419,8 +426,56 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         assert_eq!(task["action_key"], "document-type:plan", "{task}");
         assert_eq!(task["title"], "Accept the plan");
         let mut operator = client(&daemon).await;
+        let mut approver = client(&daemon).await;
+        let (done_tx, mut done_rx) = tokio::sync::oneshot::channel::<()>();
+        let approve_shell = async {
+            loop {
+                tokio::select! {
+                    _ = &mut done_rx => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {
+                        let turns = call(&mut approver, "provider.turn.list", json!({})).await;
+                        if let Some(list) = turns["turns"].as_array() {
+                            for t in list {
+                                if t["workflow_id"] == *id
+                                    && t["pending_approvals"].as_u64().unwrap_or(0) > 0
+                                {
+                                    let turn_id = t["turn_id"].as_str().unwrap();
+                                    let page = call(
+                                        &mut approver,
+                                        "provider.turn.events",
+                                        json!({"turn_id": turn_id, "after_seq": 0}),
+                                    )
+                                    .await;
+                                    if let Some(pending) = page["pending_approvals"].as_array() {
+                                        for p in pending {
+                                            // While v2 shell classification is shadow-only, legacy
+                                            // `tool:shell_execute` requires dial >= 75 and pauses at dial 44.
+                                            assert_eq!(
+                                                p["request"]["tool_name"], "Bash",
+                                                "unexpected non-Bash tool approval at dial 44: {p}"
+                                            );
+                                            let req_id = p["request"]["request_id"].as_str().unwrap();
+                                            host(
+                                                &desktop,
+                                                json!({
+                                                    "op": "provider_approval_respond",
+                                                    "turn_id": turn_id,
+                                                    "request_id": req_id,
+                                                    "decision": "allow_once"
+                                                }),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        };
         progress("accepting plan and steering implementation");
-        let (steer_id, _) = tokio::join!(
+        let (steer_id, _, _) = tokio::join!(
             async {
                 if revise {
                     steer_implementation(&mut operator, &desktop, id, home.dir.path()).await
@@ -428,11 +483,17 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
                     Value::Null
                 }
             },
-            call(
-                &mut c,
-                "task.respond",
-                json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
-            )
+            async {
+                let res = call(
+                    &mut c,
+                    "task.respond",
+                    json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-plan","response":"accept"})
+                )
+                .await;
+                let _ = done_tx.send(());
+                res
+            },
+            approve_shell,
         );
         steer_id
     } else {

@@ -26,8 +26,8 @@ use crate::documents::DocumentTypeKey;
 use crate::error::Result;
 use crate::events::ev;
 use crate::governance::{
-    shipped_catalog, ActionCatalog, AutonomyPolicy, Decision as GovernanceDecision,
-    ResolvedThreshold,
+    shipped_catalog, shipped_matrix, ActionCatalog, AutonomyPolicy, Decision as GovernanceDecision,
+    LevelSource, ResolvedThreshold, ThresholdSource,
 };
 
 /// Emits one [`AuditEvent`] under [`DECISION_MADE_EVENT`] into the workflow database
@@ -43,8 +43,9 @@ pub fn emit_decision_audit(tx: &Connection, audit: &AuditEvent) -> Result<()> {
         .emit(tx)
 }
 
-/// Converts a catalog + policy lookup into an [`ActionEntry`] and [`ActionCategory`].
+/// Converts a catalog + policy lookup into an [`ActionEntry`], [`ActionCategory`], and v2 traits.
 ///
+/// Resolves both v2 IDs and legacy v1 aliases through `action-matrix-v2.toml`.
 /// Unknown catalog keys produce an unknown [`ActionEntry`] (`level: None`), which
 /// [`DecisionModule`] escalates deterministically.
 pub fn action_entry_from_catalog(
@@ -65,7 +66,10 @@ pub fn action_entry_from_catalog(
 
     let resolved = crate::governance::resolve_threshold(catalog, policy, action_key, dial);
     let category = ActionCategory::from_group(&desc.group);
-    let mut traits = traits_for_risk(&desc.risk);
+    let mut traits = shipped_matrix()
+        .action_by_id(&desc.key)
+        .map(|a| a.traits.to_action_traits())
+        .unwrap_or_else(|| traits_for_risk(&desc.risk));
     if resolved.always_escalate {
         traits.insert(ActionTrait::AlwaysHuman);
     }
@@ -97,8 +101,17 @@ pub fn planned_action_from_catalog(
 ) -> PlannedAction {
     let (entry, category, traits) = action_entry_from_catalog(catalog, policy, action_key, dial);
     let level = entry.level.unwrap_or(ALWAYS_HUMAN);
-    let mut abstract_view = AbstractContext::new(&entry.action_id, category, level);
-    abstract_view.traits = traits;
+    let mut abstract_view = if let Some(act) = shipped_matrix().resolve_action(&entry.action_id) {
+        let src = if level == act.level {
+            LevelSource::Shipped
+        } else {
+            LevelSource::Override
+        };
+        AbstractContext::from_matrix_action(act, level, src)
+    } else {
+        AbstractContext::new(&entry.action_id, category, level)
+    };
+    abstract_view.traits.extend(traits);
     PlannedAction::new(
         step,
         DecisionRequest {
@@ -114,8 +127,7 @@ pub fn planned_action_from_catalog(
 }
 
 /// Builds a [`DecisionRequest`] for document acceptance routing (`route_acceptance`),
-/// preserving today's exact [`ResolvedThreshold`] behaviour (including per-document
-/// dial overrides, `Acceptor::Human`, disabled actions, and `ALWAYS_HUMAN` floors).
+/// using the v2 `doc.accept.*` action and populating all §12 Jev abstract context fields.
 pub fn acceptance_request(
     project_id: impl Into<String>,
     run_id: impl Into<String>,
@@ -130,17 +142,19 @@ pub fn acceptance_request(
     } else {
         DecisionKind::ReviewAcceptance
     };
-    let action_id = document_type.action_key();
-    let label = shipped_catalog()
-        .get(&action_id)
-        .map(|d| d.description.clone())
+    let legacy_key = document_type.action_key();
+    let matrix_action = shipped_matrix().resolve_action(&legacy_key);
+    let action_id = matrix_action
+        .map(|a| a.id.clone())
+        .unwrap_or_else(|| legacy_key.clone());
+    let label = matrix_action
+        .map(|a| a.about.clone())
+        .or_else(|| {
+            shipped_catalog()
+                .get(&legacy_key)
+                .map(|d| d.description.clone())
+        })
         .unwrap_or_else(|| format!("Accept {} document", document_type.name()));
-
-    let mut traits = BTreeSet::new();
-    traits.insert(ActionTrait::Mutating);
-    if resolved.always_escalate {
-        traits.insert(ActionTrait::AlwaysHuman);
-    }
 
     let force_human = resolved.decision != GovernanceDecision::Automated
         && resolved.min_autonomy <= resolved.dial
@@ -156,12 +170,23 @@ pub fn acceptance_request(
     let entry = ActionEntry::known(&action_id, &label, resolved.min_autonomy)
         .with_force_human(force_human, force_reason);
 
-    let mut abstract_view = AbstractContext::new(
-        &action_id,
-        ActionCategory::ReviewAndAcceptance,
-        resolved.min_autonomy,
-    );
-    abstract_view.traits = traits;
+    let level_source = match resolved.source {
+        ThresholdSource::ActionOverride | ThresholdSource::GroupOverride => LevelSource::Override,
+        ThresholdSource::Shipped | ThresholdSource::AlwaysEscalateFloor => LevelSource::Shipped,
+    };
+    let mut abstract_view = if let Some(act) = matrix_action {
+        AbstractContext::from_matrix_action(act, resolved.min_autonomy, level_source)
+    } else {
+        AbstractContext::new(
+            &action_id,
+            ActionCategory::ReviewAndAcceptance,
+            resolved.min_autonomy,
+        )
+    };
+    abstract_view.traits.insert(ActionTrait::Mutating);
+    if resolved.always_escalate {
+        abstract_view.traits.insert(ActionTrait::AlwaysHuman);
+    }
     abstract_view.counts = DecisionCounts {
         actions: 1,
         revisions: u16::try_from(revision).unwrap_or(u16::MAX),
@@ -199,21 +224,24 @@ pub fn record_acceptance_human_resolution(
         "reject" => (ChoiceId::reject(), DecisionOutcome::Refuse),
         _ => return Ok(()),
     };
-    let kind = if action_key == "document-type:plan" {
+    let canonical = shipped_matrix()
+        .canonical_action_id(action_key)
+        .unwrap_or(action_key);
+    let kind = if canonical == "doc.accept.plan" {
         DecisionKind::PlanAcceptance
     } else {
         DecisionKind::ReviewAcceptance
     };
-    let resolved = crate::policy::decide(tx, action_key)?;
+    let resolved = crate::policy::decide(tx, canonical)?;
     let label = shipped_catalog()
-        .get(action_key)
+        .get(canonical)
         .map(|d| d.description.as_str())
         .unwrap_or("Accept document");
     let audit = AuditEvent::human_resolution(
         project_id,
         workflow_id,
         kind,
-        action_key,
+        canonical,
         label,
         resolved.min_autonomy,
         resolved.dial,

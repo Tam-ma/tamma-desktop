@@ -201,7 +201,8 @@ fn set_run_status(f: &Fx, workflow_id: &str, status: &str) {
 
 #[test]
 fn work_on_an_issue_from_chat_end_to_end() {
-    let f = fx(75);
+    // Dial 40: Research (35) auto-runs; Plan (45) pauses and posting on the issue (60) waits.
+    let f = fx(40);
     f.issues.add(clear_issue("acme/app#12", &["bug"]));
     let message =
         json!({"text": "work on issue #12", "project_id": P, "command_id": "cmd-chat-12"});
@@ -360,8 +361,8 @@ fn an_unclear_issue_needs_you_first_and_starts_nothing() {
 
 #[test]
 fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
-    // A clear issue, but at a low level the very first step waits for the person.
-    let f = fx(50);
+    // A clear issue, but at a low level (30 < doc.accept.findings 35) the very first step waits.
+    let f = fx(30);
     f.issues.add(clear_issue("acme/app#5", &[]));
     let r = work(&f, &person(), "acme/app#5");
     assert_eq!(r["verdict"], "needs_you_first");
@@ -421,7 +422,8 @@ fn a_persons_blocked_label_holds_back_only_an_issue_tamma_has_not_triaged() {
 
 #[test]
 fn taking_on_an_issue_is_itself_governed() {
-    let f = fx(75);
+    // Dial 20 < workflow.start (25) so taking on an issue asks the person first.
+    let f = fx(20);
     f.issues.add(clear_issue("acme/app#7", &[]));
     let out =
         f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "acme/app#7"}))
@@ -480,8 +482,8 @@ fn an_issue_is_never_closed_without_done() {
 
 #[test]
 fn done_permits_one_close_of_that_issue_however_it_is_named() {
-    // Below the maximum level Tamma's close waits for the person, so "done" stays pending.
-    let f = fx(90);
+    // Below tracker.issue.update (60), Tamma's close waits for the person, so "done" stays pending.
+    let f = fx(55);
     f.issues.add(clear_issue("acme/app#10", &[]));
     let r = work(&f, &person(), "#10");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
@@ -490,7 +492,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
     let checked = check(&f, &wf_id, "all_done").unwrap();
     assert_eq!(
         checked["closed"], false,
-        "closing needs the person's OK at 90"
+        "closing needs the person's OK at 55"
     );
     assert_eq!(f.issues.issue("acme/app#10").unwrap().state, "open");
 
@@ -507,7 +509,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
 
 #[test]
 fn a_new_intake_clears_an_earlier_done() {
-    let f = fx(90);
+    let f = fx(55);
     f.issues.add(clear_issue("acme/app#11", &[]));
     let first = work(&f, &person(), "#11");
     let old = first["workflow_id"].as_str().unwrap().to_owned();
@@ -534,14 +536,13 @@ fn starting_work_follows_the_same_gate_as_any_flow_start() {
     f.issues.add(clear_issue("acme/app#13", &[]));
     f.issues.add(clear_issue("acme/app#14", &[]));
     f.issues.add(clear_issue("acme/app#15", &[]));
-    // Starting a flow always needs the person: Tamma asks instead of starting.
+    // Starting a flow (`platform-task:workflow.control` -> v2 `workflow.start`) always needs
+    // the person: Tamma asks instead of starting (and `tool:issue.work` shares `workflow.start`).
     set_action(&f, "platform-task:workflow.control", Some(101), None);
-    let r = work(&f, &tamma(), "#13");
-    assert_eq!(r["verdict"], "needs_you_first", "{r}");
-    assert!(r["headline"]
-        .as_str()
-        .unwrap()
-        .contains("Starting work needs your OK"));
+    let out =
+        f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "#13"}))
+            .unwrap();
+    assert_eq!(out["status"], "needs_you", "{out}");
     assert_eq!(workflows(&f), 0);
     // A person asking at Tamma Desktop is that OK.
     let r = work(&f, &person(), "#14");
@@ -549,9 +550,10 @@ fn starting_work_follows_the_same_gate_as_any_flow_start() {
     assert_eq!(workflows(&f), 1);
     // Turned off: nobody starts work through intake.
     set_action(&f, "platform-task:workflow.control", None, Some(false));
-    let r = work(&f, &person(), "#15");
-    assert_eq!(r["verdict"], "needs_you_first", "{r}");
-    assert!(r["headline"].as_str().unwrap().contains("turned off"));
+    let out =
+        f.wf.builtin_tool_call(&person(), "issue.work", json!({"issue": "#15"}))
+            .unwrap();
+    assert_eq!(out["status"], "denied", "{out}");
     assert_eq!(workflows(&f), 1);
 }
 
@@ -636,8 +638,8 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
     assert_eq!(comments(&f).len(), posted);
     assert_eq!(workflows(&f), 1);
 
-    // Below the maximum level the trigger itself asks the person.
-    let f = fx(75);
+    // Below workflow.start (25) the trigger itself asks the person.
+    let f = fx(20);
     let woken = waker(&f);
     f.issues.add(clear_issue("acme/app#31", &["tamma"]));
     // A person sets up the watcher; taking on issues still needs their OK each time.

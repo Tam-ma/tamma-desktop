@@ -235,6 +235,8 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     let fx = Fx::new();
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
+    // Dial 40 < doc.accept.plan (45) so recovery routes plan acceptance to a human gate.
+    call(&mut c, "governance.dial.set", json!({"value": 40})).await;
     fx.faults.arm("lifecycle.accept.after_open", 1);
     // The acceptance gate opens either inside `workflow.start` (the call fails with the injected
     // fault) or on the background drive after it returns; both are valid. Wait until the fault
@@ -1357,6 +1359,8 @@ async fn only_the_desktop_session_answers_an_agents_question() {
     let fx = Fx::new();
     let daemon = fx.start().await;
     let mut desktop = client(&daemon).await;
+    // Dial 40 < doc.accept.plan (45) so adl.plan waits at plan acceptance and help asks above dial.
+    call(&mut desktop, "governance.dial.set", json!({"value": 40})).await;
     let started = call(
         &mut desktop,
         "workflow.start",

@@ -184,12 +184,11 @@ impl TurnStartSpec {
     }
 }
 
-/// `allow_once` | `allow_session` | `deny`.
+/// `allow_once` | `deny` (decision 15: "allow for this session" is removed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalChoice {
     AllowOnce,
-    AllowSession,
     Deny,
 }
 
@@ -197,7 +196,6 @@ impl ApprovalChoice {
     fn decision(self, reason: Option<&str>) -> ApprovalDecision {
         match self {
             ApprovalChoice::AllowOnce => ApprovalDecision::AllowOnce,
-            ApprovalChoice::AllowSession => ApprovalDecision::AllowSession,
             ApprovalChoice::Deny => ApprovalDecision::deny(
                 reason
                     .map(|r| tamma_core::redact::sanitize(r, 512))
@@ -1140,9 +1138,6 @@ impl ActiveTurnRegistry {
         if delivered {
             let (choice_id, outcome) = match choice {
                 ApprovalChoice::AllowOnce => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
-                ApprovalChoice::AllowSession => {
-                    (ChoiceId::allow_session(), DecisionOutcome::Proceed)
-                }
                 ApprovalChoice::Deny => (ChoiceId::deny(), DecisionOutcome::Refuse),
             };
             let (action_id, action_label, level) = meta
@@ -1349,8 +1344,9 @@ mod tests {
             ApprovalDecision::AllowOnce
         );
         assert!(!ApprovalChoice::Deny.decision(Some("no")).is_allow());
-        let c: ApprovalChoice = serde_json::from_value(json!("allow_session")).unwrap();
-        assert_eq!(c, ApprovalChoice::AllowSession);
+        let c: ApprovalChoice = serde_json::from_value(json!("allow_once")).unwrap();
+        assert_eq!(c, ApprovalChoice::AllowOnce);
+        assert!(serde_json::from_value::<ApprovalChoice>(json!("allow_session")).is_err());
         let v = stored_view(&json!({"type": "tool_call_started", "input": {"command": "rm -rf"}}));
         assert_eq!(v["input"]["bytes"], 20);
         let spec: TurnStartSpec = serde_json::from_value(
@@ -1468,17 +1464,17 @@ mod tests {
             assert!(audits[0].payload.get("choice").is_none());
         }
 
-        // Human resolves with allow_session and a free-text comment that must never leak.
+        // Human resolves with allow_once and a free-text comment that must never leak.
         const OPERATOR_SECRET: &str = "CANARY_OPERATOR_NOTE_99";
         registry
             .respond(
                 &turn.turn_id,
                 "req-tighten",
-                ApprovalChoice::AllowSession,
+                ApprovalChoice::AllowOnce,
                 Some(OPERATOR_SECRET),
             )
             .unwrap();
-        assert_eq!(exec.decide(&req), ApprovalDecision::AllowSession);
+        assert_eq!(exec.decide(&req), ApprovalDecision::AllowOnce);
         {
             let audits: Vec<_> = stored
                 .lock()
@@ -1492,7 +1488,7 @@ mod tests {
             assert_eq!(human["decider"], "user");
             assert_eq!(human["outcome"], "proceed");
             assert_eq!(human["escalate"], false);
-            assert_eq!(human["choice"], "allow_session");
+            assert_eq!(human["choice"], "allow_once");
             assert_eq!(human["reasonCode"], "human_resolved");
             assert!(!serde_json::to_string(human)
                 .unwrap()
@@ -1557,7 +1553,7 @@ mod tests {
             .collect();
         assert_eq!(summary_events.len(), 1);
         assert_eq!(summary_events[0].payload["count"], 5);
-        assert_eq!(summary_events[0].payload["actionId"], "tool:file_read");
+        assert_eq!(summary_events[0].payload["actionId"], "fs.read");
         assert_eq!(summary_events[0].payload["outcome"], "proceed");
         assert_eq!(summary_events[0].payload["choice"], "allow_once");
         assert_eq!(summary_events[0].payload["reasonCode"], "read_only_summary");
@@ -1593,9 +1589,8 @@ mod tests {
                         choice: "allow_once".into(),
                         confidence: 0.9,
                         probabilities: BTreeMap::from([
-                            ("allow_session".into(), 0.05),
                             ("allow_once".into(), 0.9),
-                            ("deny".into(), 0.05),
+                            ("deny".into(), 0.1),
                         ]),
                     },
                 );

@@ -11,6 +11,7 @@ test-fixtures = []
 [dependencies]
 serde.workspace = true
 sha2.workspace = true
+shlex = "2.0"
 hex.workspace = true
 tamma-core.workspace = true
 
@@ -18,6 +19,9 @@ tamma-connectors.workspace = true
 rand = "0.9"
 serde_json.workspace = true
 indexmap = {version="2", features=["serde"]}
+thiserror.workspace = true
+toml.workspace = true
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

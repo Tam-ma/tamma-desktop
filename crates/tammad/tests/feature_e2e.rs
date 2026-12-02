@@ -162,6 +162,9 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         "codex",
     )
     .await;
+    // Dial 44: findings/ambiguity (35), test_spec (40), implement (25) auto-run;
+    // plan (45), diff review (45), and merge (95) pause for human approval.
+    call(&mut c, "governance.dial.set", json!({"value": 44})).await;
     let started = call(
         &mut c,
         "workflow.start",

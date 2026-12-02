@@ -86,7 +86,8 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     respond(&wf, &esc["escalation_task"], "accept", json!({}));
 
     // D4-2 repair, revise, reject at acceptance, clarification, ambiguity escalation.
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    // Dial 40: findings (35) and triage_decision (40) self-accept; plan (45) pauses for human review.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
     h.agent.push_body(K::Findings, json!({}));
     h.agent.push(
@@ -238,7 +239,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.schedule_resume(json!({"schedule_id": "c1"}), "local:test")
         .unwrap();
     wf.schedule_create(json!({"schedule_id": "q1", "definition_id": "adl.plan", "overlap": "queue_one", "trigger": {"kind": "file", "path_glob": "docs/**"}}), "local:test").unwrap();
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
     wf.schedule_trigger(json!({"schedule_id": "q1", "source_key": "a", "wait": true}))
         .unwrap();

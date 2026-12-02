@@ -390,20 +390,25 @@ fn dial_bounds_floor_at_100_and_document_overrides() {
         "denied",
         "closed catalog: unknown actions fail closed"
     );
-    // What-if evaluation never changes state.
+    // What-if evaluation never changes state (v2 git.push level is 60).
+    let at59 = wf
+        .governance_policy_check(json!({"action_key": "effect:git.push", "dial": 59}))
+        .unwrap();
+    assert_eq!(at59["decision"], "human");
     let at70 = wf
         .governance_policy_check(json!({"action_key": "effect:git.push", "dial": 70}))
         .unwrap();
-    assert_eq!(at70["decision"], "human");
+    assert_eq!(at70["decision"], "automated");
     assert_eq!(wf.governance_dial_get().unwrap()["value"], 100);
 
-    // Per-document override: plans always go to a human, even at 100.
-    wf.governance_dial_set(json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}, {"documentType": "findings", "autonomy": 70}]}), "local:test").unwrap();
+    // Per-document override: plans always go to a human, even at 100; findings (v2 level 35)
+    // asks when its override dial is 30.
+    wf.governance_dial_set(json!({"document_overrides": [{"documentType": "plan", "acceptor": "human"}, {"documentType": "findings", "autonomy": 30}]}), "local:test").unwrap();
     assert_eq!(check("document-type:plan")["decision"], "human");
     assert_eq!(
         check("document-type:findings")["decision"],
         "human",
-        "override dial 70 < findings threshold 75, even with a global dial of 100"
+        "override dial 30 < findings threshold 35, even with a global dial of 100"
     );
     let s = wf
         .workflow_start(

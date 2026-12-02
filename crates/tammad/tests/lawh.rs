@@ -104,7 +104,8 @@ async fn design_gate_resumes_once_across_restart() {
     let hello = c.ack.clone().unwrap().capabilities.features;
     assert!(hello.iter().any(|f| f == "lawh"), "lawh feature advertised");
 
-    // A workflow waiting on a human acceptance gate.
+    // A workflow waiting on a human acceptance gate (dial 40 < doc.accept.plan 45).
+    call(&mut c, "governance.dial.set", json!({"value": 40})).await;
     let s = call(
         &mut c,
         "workflow.start",
@@ -268,7 +269,8 @@ async fn decision_vote_and_lock_through_host_op_path_resumes_gated_workflow() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
 
-    // 1. Start a workflow that blocks on a human acceptance gate.
+    // 1. Start a workflow that blocks on a human acceptance gate (dial 40 < doc.accept.plan 45).
+    call(&mut c, "governance.dial.set", json!({"value": 40})).await;
     let started = call(
         &mut c,
         "workflow.start",

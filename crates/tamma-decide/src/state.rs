@@ -516,18 +516,37 @@ pub struct NotificationState {
     pub event_class: NotificationClass,
 }
 
-/// Strictly abstract state for shared decision-module evaluations (`JevDecider`).
+/// Strictly abstract state for shared decision-module evaluations (`JevDecider`, §12).
 ///
-/// Contains only closed enums, autonomy levels, dial, traits, counts, and option count —
-/// zero free-text strings, paths, commands, code, or raw labels.
+/// Contains only canonical shipped v2 action IDs (never arbitrary strings), closed enums,
+/// autonomy levels, dial, traits, counts, and option count — zero commands, paths, names,
+/// code, or `when` facts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModuleDecisionState {
     pub decision_kind: crate::decision::DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_id: Option<String>,
     pub category: crate::decision::ActionCategory,
     pub level: u8,
+    #[serde(default)]
+    pub shipped_level: u8,
+    #[serde(default)]
+    pub level_source: crate::matrix::LevelSource,
     pub dial: u8,
+    #[serde(default)]
+    pub scope: crate::matrix::ActionScope,
+    #[serde(default)]
+    pub undo: crate::matrix::ActionUndo,
+    #[serde(default)]
+    pub affects: crate::matrix::ActionAffects,
+    #[serde(default)]
+    pub cost: crate::matrix::ActionCost,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub traits: BTreeSet<crate::decision::ActionTrait>,
+    #[serde(default)]
+    pub matched_by: crate::matrix::MatchedBy,
+    #[serde(default)]
+    pub facts_unknown: u16,
     #[serde(default)]
     pub counts: crate::decision::DecisionCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
