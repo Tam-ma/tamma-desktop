@@ -844,17 +844,22 @@ impl CommandMap {
         matrix: &ActionMatrix,
         min_accepted_version: u64,
     ) -> Result<VerifiedCommandMap, CommandMapError> {
-        Self::from_signed_envelope_with_keys(
-            bytes,
-            matrix,
-            PROD_COMMAND_MAP_KEYS,
-            min_accepted_version,
-        )
+        Self::verify_with_keys(bytes, matrix, PROD_COMMAND_MAP_KEYS, min_accepted_version)
     }
 
-    /// Verifies a signed Ed25519 command-map envelope against caller-supplied `trusted_keys`
-    /// (`CURRENT` + optional `NEXT`) and `min_accepted_version`.
+    /// Like [`Self::from_signed_envelope`] with caller-supplied keys. Tests only: release code
+    /// trusts only the pinned [`PROD_COMMAND_MAP_KEYS`].
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub fn from_signed_envelope_with_keys(
+        bytes: &[u8],
+        matrix: &ActionMatrix,
+        trusted_keys: &[TrustedKey],
+        min_accepted_version: u64,
+    ) -> Result<VerifiedCommandMap, CommandMapError> {
+        Self::verify_with_keys(bytes, matrix, trusted_keys, min_accepted_version)
+    }
+
+    fn verify_with_keys(
         bytes: &[u8],
         matrix: &ActionMatrix,
         trusted_keys: &[TrustedKey],

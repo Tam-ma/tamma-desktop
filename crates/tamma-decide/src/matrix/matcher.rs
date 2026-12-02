@@ -11620,20 +11620,16 @@ fn classify_bash_segment(
 
 fn bash_fallback(
     matrix: &ActionMatrix,
-    ctx: &MatchContext,
+    _ctx: &MatchContext,
     resolver: &dyn LevelResolver,
     elevated: bool,
     opaque_wrapper: bool,
     facts_unknown: u16,
     parts: u16,
 ) -> Classification {
-    let key = if elevated {
-        "Bash.elevated"
-    } else if ctx.sandbox_verified {
-        "Bash.sandboxed"
-    } else {
-        "Bash"
-    };
+    // No sandbox lowering here: an unmapped command stays at `shell.run` (85). Sandboxed lowering
+    // comes only from a signed map form for `shell.run.sandboxed`.
+    let key = if elevated { "Bash.elevated" } else { "Bash" };
     if let Some(fb) = matrix.fallback_action(key) {
         build_classification(
             matrix,
@@ -16210,15 +16206,15 @@ mod tests {
                 expect_fallback: true,
             },
             Case {
-                name: "unknown command in verified sandbox -> shell.run.sandboxed (40)",
+                name: "unknown command in verified sandbox, empty map -> shell.run (85)",
                 call: ToolCall::Bash {
                     command: "python script.py".into(),
                 },
                 ctx: test_ctx().with_sandbox_verified(true),
-                expected_id: "shell.run.sandboxed",
-                expected_level: 40,
+                expected_id: "shell.run",
+                expected_level: 85,
                 expect_elevated: false,
-                expect_fallback: false,
+                expect_fallback: true,
             },
             Case {
                 name: "confirmed test command -> test.run (30)",

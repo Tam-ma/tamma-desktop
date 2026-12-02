@@ -84,7 +84,6 @@ unknown    = "cannot be told; treated as the worst case"
 [fallback]                        # used when no rule matches a call to this tool
 "Bash"           = "shell.run"
 "Bash.elevated"  = "shell.run.elevated"
-"Bash.sandboxed" = "shell.run.sandboxed"
 "Edit"           = "fs.write.outside"
 "Read"           = "fs.read.outside"
 "WebFetch"       = "net.request.send"
