@@ -844,6 +844,8 @@ match    = [
 when     = { "env" = "nonprod" }
 traits   = { group = "code-read", scope = "team", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
 
+# M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`;
+# until the runtime wires them, Bash matches fall back conservatively to 85.
 [[action]]
 id       = "db.read.local"
 level    = 20
@@ -1270,6 +1272,8 @@ examples = ["thread.merge_back"]
 match    = ["rpc(thread.merge_back)", "rpc(worktree.integrate)"]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
 
+# M3: Requires runtime-supplied fact (`worktree.dirty`) via `MatchContext::with_fact`;
+# until the runtime wires it, `git worktree remove` falls back conservatively to `worktree.remove.dirty` (85).
 [[action]]
 id       = "worktree.remove.clean"
 level    = 35
@@ -1369,6 +1373,8 @@ examples = ["git cherry-pick abc123"]
 match    = ["Bash(git cherry-pick:*)"]
 traits   = { group = "source-control-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
 
+# M3: Requires runtime-supplied fact (`commit.pushed`) via `MatchContext::with_fact`;
+# until the runtime wires it, `git commit --amend` falls back conservatively to 85.
 [[action]]
 id       = "git.commit.amend"
 level    = 40
@@ -1551,6 +1557,8 @@ match    = [
         ]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "nobody", cost = "none", flags = ["mutating"] }
 
+# M3: Requires runtime-supplied fact (`branch.pushed`) via `MatchContext::with_fact`;
+# until the runtime wires it, `git rebase` falls back conservatively to 85.
 [[action]]
 id       = "git.rebase"
 level    = 45
@@ -1622,6 +1630,9 @@ match    = ["driver(sandboxed_turn)"]
 traits   = { group = "command-execution", scope = "run", undo = "hard", affects = "nobody", cost = "low", flags = ["command"] }
 note     = "Decision 17 and owner answer v2-5. The sandbox reaches only the agent's own model API and holds no git or registry credentials. Inside it the agent can run any command and delete untracked files in the run folder, so the turn takes the highest of those levels. Tamma does the push and pull request afterwards, at their normal levels."
 
+# M3: Requires runtime-supplied fact (`db.env`) via `MatchContext::with_fact`;
+# until the runtime wires it, `prisma migrate dev`, `rails db:migrate`, `alembic upgrade`,
+# and `dotnet ef database update` fall back conservatively to 85.
 [[action]]
 id       = "db.migrate.local"
 level    = 50
@@ -1637,6 +1648,7 @@ match    = [
 when     = { "db.env" = "local" }
 traits   = { group = "command-execution", scope = "machine", undo = "hard", affects = "nobody", cost = "none", flags = ["mutating"] }
 
+# M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`.
 [[action]]
 id       = "db.write.local"
 level    = 50
@@ -1884,6 +1896,8 @@ traits   = { group = "source-control-write", scope = "remote_own", undo = "easy"
 aliases  = ["effect:git.branch.create"]
 note     = "Cloud 35. Same reach as a first push."
 
+# M3: For non-`tamma/` branch names (e.g. `git push origin HEAD` or `git push origin feat`),
+# requires runtime-supplied `branch.owned_by_run` from the run's own branch record via `MatchContext::with_fact`.
 [[action]]
 id       = "git.push"
 level    = 60
@@ -2198,6 +2212,8 @@ match    = [
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "team", cost = "low", flags = ["mutating"] }
 note     = "Runs with repository secrets once pushed."
 
+# M3: Requires runtime-supplied facts (`branch.owned_by_run`, `branch.merged`) via `MatchContext::with_fact`;
+# until wired, remote branch deletion falls back conservatively to `git.branch.delete.remote` (101).
 [[action]]
 id       = "git.branch.delete.remote.own_merged"
 level    = 70
@@ -2248,6 +2264,8 @@ judged   = true                 # picked by the engine or orchestrator from cont
 traits   = { group = "command-execution", scope = "account", undo = "none", affects = "user", cost = "high", flags = ["command", "network"] }
 note     = "Engine judgement from known paid endpoints."
 
+# M3: Requires runtime-supplied facts (`db.env`, `sql.class`) via `MatchContext::with_fact`;
+# until the runtime wires them, `dropdb`, `prisma migrate reset`, and `rails db:drop` fall back conservatively to 85.
 [[action]]
 id       = "db.drop.local"
 level    = 75
@@ -2281,6 +2299,8 @@ match    = ["rpc(forge.pr.review)", "Bash(gh pr review * --request-changes*)"]
 when     = { "review.event" = "request_changes" }
 traits   = { group = "external-comms", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
 
+# M3: Requires runtime-supplied facts (`branch.owned_by_run`, `branch.other_authors`) via `MatchContext::with_fact`;
+# until wired, `git push --force-with-lease` falls back conservatively to `git.push.force.shared` (101).
 [[action]]
 id       = "git.push.force.own"
 level    = 75

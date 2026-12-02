@@ -49,7 +49,21 @@ impl FactSet {
     }
 }
 
-/// Shared per-classification path evaluation budget and symlink/canonicalize memoization cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SecretWalkOutcome {
+    Clean,
+    SecretFound,
+    OverBudget,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SymlinkWalkOutcome {
+    Clean,
+    Outside,
+    Secret,
+}
+
+/// Shared per-classification path evaluation budget and symlink/canonicalize/walk memoization cache.
 #[derive(Debug, Default)]
 struct PathEvalState {
     expanded_brace_paths: usize,
@@ -57,11 +71,17 @@ struct PathEvalState {
     budget_exceeded: bool,
     canon_cache: HashMap<PathBuf, Option<PathBuf>>,
     is_symlink_cache: HashMap<PathBuf, bool>,
+    secret_walk_cache: HashMap<(PathBuf, bool), SecretWalkOutcome>,
+    symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
+    total_secret_walk_entries: usize,
+    walk_started: Option<std::time::Instant>,
 }
 
 const MAX_TOTAL_EXPANDED_PATHS: usize = 512;
 const MAX_TOTAL_PATH_EVALS: usize = 2048;
 const MAX_SYMLINK_WALK_ENTRIES: usize = 512;
+const MAX_SECRET_WALK_ENTRIES: usize = 20_000;
+const MAX_WALK_DURATION_MS: u128 = 150;
 
 fn canonicalize_if_exists(path: PathBuf) -> PathBuf {
     std::fs::canonicalize(&path).unwrap_or(path)
@@ -3865,12 +3885,8 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             continue;
         }
         if b == b'"' {
-            let at_start_of_tok = !has_token && cur.is_empty();
             has_token = true;
             i += 1;
-            if at_start_of_tok && bytes.get(i) == Some(&b'$') {
-                tok_starts_var = true;
-            }
             while i < bytes.len() && bytes[i] != b'"' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     let next = bytes[i + 1];
@@ -3881,6 +3897,9 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
                     }
                 }
                 if bytes[i] == b'$' || bytes[i] == b'`' {
+                    if cur.is_empty() {
+                        tok_starts_var = true;
+                    }
                     tok_dynamic = true;
                 }
                 cur.push(bytes[i] as char);
@@ -3918,10 +3937,13 @@ fn split_tokens_with_redirects(segment: &str) -> Vec<RawShellToken> {
             i += op.len();
             continue;
         }
-        if !has_token {
-            if b == b'$' {
+        // H8: Decide whether a word starts with an expansion (variable or glob) AFTER quote
+        // removal (i.e. when `cur.is_empty()`), so empty quote pairs (`""$_`, `''$_`, `"""$_"`,
+        // `""*`, `''*`, `[-]*`, `[!a]*`) cannot disguise a leading expansion.
+        if cur.is_empty() {
+            if b == b'$' || b == b'`' {
                 tok_starts_var = true;
-            } else if matches!(b, b'*' | b'?') {
+            } else if matches!(b, b'*' | b'?' | b'[') {
                 tok_starts_glob = true;
             }
         }
@@ -5037,6 +5059,12 @@ fn classify_bash_depth(
 
     let mut current_ctx = ctx.clone();
     current_ctx.log_fallbacks = false;
+    // H7: Track every candidate working directory reachable at this point in the command
+    // (`cd`/`pushd`/`popd` may fail on a missing/non-dir target or be skipped by `&&`/`||`).
+    // Every later segment is classified under BOTH old and new cwds and the maximum level wins.
+    const MAX_ACTIVE_CWDS: usize = 8;
+    let outside_unknown_cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
+    let mut active_cwds: Vec<Option<PathBuf>> = vec![current_ctx.cwd.clone()];
     let mut part_count: u16 = 0;
     let mut any_elevated = false;
     let mut any_opaque = !fn_defs.is_empty();
@@ -5049,11 +5077,55 @@ fn classify_bash_depth(
             continue;
         }
         // Track `cd` / `pushd` / `popd` (including env prefixes, `env cd`, `--`, `-`, `~-`,
-        // `builtin cd`, `command cd`).
-        if let Some(cd_envs) = try_apply_dir_change(&seg_clean, &mut current_ctx) {
-            if let Some(env_cls) =
-                evaluate_env_assignments(matrix, &current_ctx, &cd_envs, false, resolver, depth)
-            {
+        // `builtin cd`, `command cd`, and redirects on `cd`).
+        let mut probe_first = current_ctx.clone();
+        probe_first.cwd = active_cwds.first().cloned().flatten();
+        if let Some(cd_res) = try_apply_dir_change(&seg_clean, &mut probe_first) {
+            // Keep all existing cwds (in case `cd` fails or is skipped by `&&`/`||`) AND add
+            // every new cwd produced by running `cd` from each currently reachable cwd.
+            let mut next_cwds = active_cwds.clone();
+            if !next_cwds.contains(&probe_first.cwd) {
+                next_cwds.push(probe_first.cwd.clone());
+            }
+            for old_cwd in active_cwds.iter().skip(1) {
+                let mut probe = current_ctx.clone();
+                probe.cwd = old_cwd.clone();
+                if try_apply_dir_change(&seg_clean, &mut probe).is_some()
+                    && !next_cwds.contains(&probe.cwd)
+                {
+                    next_cwds.push(probe.cwd);
+                }
+            }
+            if next_cwds.len() > MAX_ACTIVE_CWDS {
+                next_cwds = vec![outside_unknown_cwd.clone()];
+            }
+            // Classify any redirections attached directly to the `cd` segment under each old cwd.
+            for old_cwd in &active_cwds {
+                current_ctx.cwd = old_cwd.clone();
+                for target in &cd_res.output_targets {
+                    if target != "/dev/null" && target != "/dev/stdout" && target != "/dev/stderr" {
+                        consider(classify_edit(matrix, &current_ctx, target, resolver));
+                    }
+                }
+                for target in &cd_res.input_targets {
+                    if target != "/dev/null" {
+                        let rcls = classify_read(matrix, &current_ctx, target, resolver);
+                        if rcls.level > 1 {
+                            consider(rcls);
+                        }
+                    }
+                }
+            }
+            active_cwds = next_cwds;
+            current_ctx.cwd = active_cwds.last().cloned().flatten();
+            if let Some(env_cls) = evaluate_env_assignments(
+                matrix,
+                &current_ctx,
+                &cd_res.env_assignments,
+                false,
+                resolver,
+                depth,
+            ) {
                 any_opaque |= env_cls.opaque_wrapper;
                 consider(env_cls);
             }
@@ -5061,33 +5133,48 @@ fn classify_bash_depth(
         }
 
         part_count = part_count.saturating_add(1);
-        let seg_cls = classify_bash_segment(
-            matrix,
-            &current_ctx,
-            &seg_clean,
-            *is_pipe_rhs,
-            &defined_names,
-            resolver,
-            depth,
-        );
-        any_elevated |= seg_cls.elevated;
-        any_opaque |= seg_cls.opaque_wrapper;
-        total_unknown = total_unknown.saturating_add(seg_cls.facts_unknown);
-        consider(seg_cls);
+        let mut seg_max_unknown: u16 = 0;
+        for cand_cwd in &active_cwds {
+            current_ctx.cwd = cand_cwd.clone();
+            let seg_cls = classify_bash_segment(
+                matrix,
+                &current_ctx,
+                &seg_clean,
+                *is_pipe_rhs,
+                &defined_names,
+                resolver,
+                depth,
+            );
+            any_elevated |= seg_cls.elevated;
+            any_opaque |= seg_cls.opaque_wrapper;
+            seg_max_unknown = seg_max_unknown.max(seg_cls.facts_unknown);
+            consider(seg_cls);
+        }
+        total_unknown = total_unknown.saturating_add(seg_max_unknown);
 
         // Track side effects across compound segments:
         // 1. Links created by `ln` (`ln -s /tmp link && rm -rf link/important`, `ln ~/.zshrc h && echo x > h`)
         // 2. Alias names defined in this command (`alias ls='rm -rf ~'; ls`)
-        // 3. `export VAR=val` env assignments carried to later commands
-        record_segment_side_effects(
-            matrix,
-            &seg_clean,
-            &mut current_ctx,
-            &mut defined_names,
-            resolver,
-            depth,
-            &mut consider,
-        );
+        // 3. `export VAR=val` env assignments carried to later commands (including `PWD`/`HOME`/`CDPATH` taint)
+        let was_pwd_tainted = current_ctx.pwd_tainted;
+        for cand_cwd in &active_cwds {
+            current_ctx.cwd = cand_cwd.clone();
+            record_segment_side_effects(
+                matrix,
+                &seg_clean,
+                &mut current_ctx,
+                &mut defined_names,
+                resolver,
+                depth,
+                &mut consider,
+            );
+        }
+        if !was_pwd_tainted
+            && current_ctx.pwd_tainted
+            && !active_cwds.contains(&outside_unknown_cwd)
+        {
+            active_cwds.push(outside_unknown_cwd.clone());
+        }
     }
 
     if ctx.is_path_budget_exceeded() {
@@ -5258,17 +5345,22 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     }
 }
 
+struct DirChangeResult {
+    env_assignments: Vec<(String, String)>,
+    output_targets: Vec<String>,
+    input_targets: Vec<String>,
+}
+
 /// Tracks `cd`, `pushd`, `popd`, `builtin cd`, `command cd`, `env cd`, `VAR=val cd`, `cd -- <dir>`,
-/// `cd -`, `cd ~-` across compound shell segments. Returns `Some(stripped_env_assignments)` if this
-/// segment was a pure directory-change statement.
+/// `cd -`, `cd ~-` across compound shell segments. Returns `Some(DirChangeResult)` if this segment
+/// was a directory-change statement.
 fn try_apply_dir_change(
     seg_clean: &str,
     current_ctx: &mut MatchContext,
-) -> Option<Vec<(String, String)>> {
+) -> Option<DirChangeResult> {
     let parsed = parse_segment_redirects(seg_clean);
-    if !parsed.output_targets.is_empty() || !parsed.input_targets.is_empty() {
-        return None;
-    }
+    let out_targets = parsed.output_targets;
+    let in_targets = parsed.input_targets;
     let tokens = parsed.argv;
     if tokens.is_empty() {
         return None;
@@ -5356,9 +5448,14 @@ fn try_apply_dir_change(
     let pin_outside = |ctx: &mut MatchContext| {
         ctx.cwd = Some(PathBuf::from("/__tamma_outside_unknown__"));
     };
+    let finish = |env_assignments| DirChangeResult {
+        env_assignments,
+        output_targets: out_targets,
+        input_targets: in_targets,
+    };
     if cmd == "popd" {
         pin_outside(current_ctx);
-        return Some(stripped_envs);
+        return Some(finish(stripped_envs));
     }
     let mut j = i + 1;
     let mut after_dd = false;
@@ -5377,21 +5474,21 @@ fn try_apply_dir_change(
                 continue;
             }
             pin_outside(current_ctx);
-            return Some(stripped_envs);
+            return Some(finish(stripped_envs));
         }
         positional.push(tok);
         j += 1;
     }
     if positional.len() > 1 {
         pin_outside(current_ctx);
-        return Some(stripped_envs);
+        return Some(finish(stripped_envs));
     }
     let target = match (cmd, positional.first().copied()) {
         ("cd", None) => "~",
         (_, Some(t)) => t,
         (_, None) => {
             pin_outside(current_ctx);
-            return Some(stripped_envs);
+            return Some(finish(stripped_envs));
         }
     };
     if target == "-"
@@ -5404,7 +5501,7 @@ fn try_apply_dir_change(
             && !target.starts_with('~'))
     {
         pin_outside(current_ctx);
-        return Some(stripped_envs);
+        return Some(finish(stripped_envs));
     }
     let cwd = current_ctx
         .cwd
@@ -5416,7 +5513,7 @@ fn try_apply_dir_change(
     let resolved_list = resolve_logical_paths_ctx(target, cwd, current_ctx);
     if current_ctx.is_path_budget_exceeded() || resolved_list.len() != 1 {
         pin_outside(current_ctx);
-        return Some(stripped_envs);
+        return Some(finish(stripped_envs));
     }
     let resolved = &resolved_list[0];
     if has_glob_meta(target) || target.contains('{') {
@@ -5427,7 +5524,7 @@ fn try_apply_dir_change(
         } else {
             current_ctx.cwd = Some(resolved.path.clone());
         }
-        return Some(stripped_envs);
+        return Some(finish(stripped_envs));
     }
     let escaped_via_symlink = infer_path_scope(resolved, current_ctx) == Some("outside")
         && current_ctx
@@ -5440,7 +5537,7 @@ fn try_apply_dir_change(
     } else {
         current_ctx.cwd = Some(resolved.path.clone());
     }
-    Some(stripped_envs)
+    Some(finish(stripped_envs))
 }
 
 /// Splits a command on `;`, `\n`, `&&`, `||` (keeping `|` and `|&` intact) while respecting quotes
@@ -8873,14 +8970,12 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
         "stash" => check_options_against_spec(
             args,
             &OptionSpec::new(
-                "pkuaiqS",
+                "pkiqS",
                 "m",
                 &[
                     "--patch",
                     "--keep-index",
                     "--no-keep-index",
-                    "--include-untracked",
-                    "--all",
                     "--index",
                     "--quiet",
                     "--staged",
@@ -8936,8 +9031,6 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                 "fnquv46",
                 "",
                 &[
-                    "--all",
-                    "--mirror",
                     "--tags",
                     "--dry-run",
                     "--porcelain",
@@ -8954,19 +9047,13 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                     "--no-verify",
                     "--verify",
                     "--atomic",
-                    "--follow-tags",
                     "--signed",
                     "--no-signed",
                     "--ipv4",
                     "--ipv6",
                     "--help",
                 ],
-                &[
-                    "--repo",
-                    "--push-option",
-                    "--force-with-lease",
-                    "--recurse-submodules",
-                ],
+                &["--force-with-lease", "--recurse-submodules"],
                 &["--force-with-lease", "--signed", "--recurse-submodules"],
                 false,
             ),
@@ -9871,6 +9958,7 @@ fn recursive_link_follow_operands(cmd0: &str, argv: &[String]) -> Option<Vec<Str
 /// Performs a bounded BFS over operand directory trees for recursive link-following commands.
 /// Any nested symlink escaping the run/project escalates to `fs.read.outside` (90) or
 /// `fs.read.secrets` (101); exceeding `MAX_SYMLINK_WALK_ENTRIES` conservatively returns 90.
+/// Results are memoized per canonical root within a single classification.
 fn walk_for_escaping_symlinks(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -9879,9 +9967,6 @@ fn walk_for_escaping_symlinks(
     resolver: &dyn LevelResolver,
 ) -> Option<Classification> {
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut visited_entries: usize = 0;
     let mut best: Option<Classification> = None;
 
     let mut consider = |mut c: Classification| -> bool {
@@ -9897,6 +9982,33 @@ fn walk_for_escaping_symlinks(
         best.as_ref().is_some_and(|b| b.level >= ALWAYS_HUMAN)
     };
 
+    let outcome_to_cls = |outcome: SymlinkWalkOutcome| -> Option<Classification> {
+        let action_id = match outcome {
+            SymlinkWalkOutcome::Clean => return None,
+            SymlinkWalkOutcome::Outside => "fs.read.outside",
+            SymlinkWalkOutcome::Secret => "fs.read.secrets",
+        };
+        matrix.action_by_id(action_id).map(|act| {
+            build_classification(
+                matrix,
+                act,
+                resolver,
+                MatchedBy::Rule,
+                0,
+                1,
+                elevated,
+                false,
+            )
+        })
+    };
+
+    let walk_started = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now));
+
+    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
     for op in operands {
         for r in resolve_logical_paths_ctx(op, cwd, ctx) {
             if r.unplaceable {
@@ -9914,71 +10026,94 @@ fn walk_for_escaping_symlinks(
             if infer_path_scope(&r, ctx) != Some("run") {
                 continue;
             }
-            if let Ok(meta) = std::fs::metadata(&r.raw_joined) {
-                if meta.is_dir() {
-                    let key = ctx
-                        .cached_canonicalize(&r.raw_joined)
-                        .unwrap_or_else(|| r.path.clone());
-                    if visited_dirs.insert(key) {
-                        queue.push_back(r.raw_joined);
-                    }
-                }
-            }
-        }
-    }
-
-    while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited_entries += 1;
-            if visited_entries > MAX_SYMLINK_WALK_ENTRIES {
-                if let Some(act) = matrix.action_by_id("fs.read.outside") {
-                    consider(build_classification(
-                        matrix,
-                        act,
-                        resolver,
-                        MatchedBy::Rule,
-                        0,
-                        1,
-                        elevated,
-                        false,
-                    ));
-                }
-                return best;
-            }
-            let Ok(ft) = entry.file_type() else {
+            let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
                 continue;
             };
-            let ep = entry.path();
-            if ft.is_symlink() {
-                let ep_s = ep.to_string_lossy().into_owned();
-                let er = ResolvedPath {
-                    path: normalize_path(&ep),
-                    raw_joined: ep.clone(),
-                    unplaceable: false,
-                    expanded_raw: ep_s.clone(),
-                };
-                let cls = classify_read_single(matrix, ctx, &ep_s, &er, resolver);
-                let is_inside = cls.level <= 1;
-                if consider(cls) {
-                    return best;
-                }
-                // Follow in-run directory symlinks too so chained symlinks (`a -> b`, `b/hl -> ~`) are caught.
-                if is_inside {
-                    if let Some(canon) = ctx.cached_canonicalize(&ep) {
-                        if canon.is_dir() && visited_dirs.insert(canon.clone()) {
-                            queue.push_back(canon);
-                        }
+            if !meta.is_dir() {
+                continue;
+            }
+            let root_key = ctx
+                .cached_canonicalize(&r.raw_joined)
+                .unwrap_or_else(|| r.path.clone());
+            if !seen_roots.insert(root_key.clone()) {
+                continue;
+            }
+            if let Some(cached) = ctx
+                .eval_state
+                .lock()
+                .ok()
+                .and_then(|s| s.symlink_walk_cache.get(&root_key).copied())
+            {
+                if let Some(cls) = outcome_to_cls(cached) {
+                    if consider(cls) {
+                        return best;
                     }
                 }
-            } else if ft.is_dir() {
-                let key = ctx
-                    .cached_canonicalize(&ep)
-                    .unwrap_or_else(|| normalize_path(&ep));
-                if visited_dirs.insert(key) {
-                    queue.push_back(ep);
+                continue;
+            }
+
+            let mut queue: VecDeque<PathBuf> = VecDeque::new();
+            let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+            let mut visited_entries: usize = 0;
+            let mut root_outcome = SymlinkWalkOutcome::Clean;
+            visited_dirs.insert(root_key.clone());
+            queue.push_back(r.raw_joined);
+
+            'bfs: while let Some(dir) = queue.pop_front() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    visited_entries += 1;
+                    let timed_out = (visited_entries & 255) == 0
+                        && walk_started
+                            .is_some_and(|t| t.elapsed().as_millis() >= MAX_WALK_DURATION_MS);
+                    if visited_entries > MAX_SYMLINK_WALK_ENTRIES || timed_out {
+                        if root_outcome == SymlinkWalkOutcome::Clean {
+                            root_outcome = SymlinkWalkOutcome::Outside;
+                        }
+                        break 'bfs;
+                    }
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    let ep = entry.path();
+                    if ft.is_symlink() {
+                        let ep_s = ep.to_string_lossy().into_owned();
+                        let er = ResolvedPath {
+                            path: normalize_path(&ep),
+                            raw_joined: ep.clone(),
+                            unplaceable: false,
+                            expanded_raw: ep_s.clone(),
+                        };
+                        let cls = classify_read_single(matrix, ctx, &ep_s, &er, resolver);
+                        let is_inside = cls.level <= 1;
+                        if cls.level >= ALWAYS_HUMAN {
+                            root_outcome = SymlinkWalkOutcome::Secret;
+                            break 'bfs;
+                        } else if cls.level > 1 && root_outcome == SymlinkWalkOutcome::Clean {
+                            root_outcome = SymlinkWalkOutcome::Outside;
+                        }
+                        // Follow in-run directory symlinks too so chained symlinks (`a -> b`, `b/hl -> ~`) are caught.
+                        if is_inside {
+                            if let Some(canon) = ctx.cached_canonicalize(&ep) {
+                                if canon.is_dir() && visited_dirs.insert(canon.clone()) {
+                                    queue.push_back(canon);
+                                }
+                            }
+                        }
+                    } else if ft.is_dir() && visited_dirs.insert(ep.clone()) {
+                        queue.push_back(ep);
+                    }
+                }
+            }
+
+            if let Ok(mut s) = ctx.eval_state.lock() {
+                s.symlink_walk_cache.insert(root_key, root_outcome);
+            }
+            if let Some(cls) = outcome_to_cls(root_outcome) {
+                if consider(cls) {
+                    return best;
                 }
             }
         }
@@ -9986,8 +10121,8 @@ fn walk_for_escaping_symlinks(
     best
 }
 
-/// Fast pre-filter for filenames that may match `fs.read.secrets` rules (`.env*`, private keys,
-/// credential files) so recursive search walks avoid invoking full rule matching on ordinary code.
+/// Fast pre-filter for filenames that match `fs.read.secrets` patterns (`.env*`, private keys,
+/// credential files). `.env.example`/`.env.sample`/`.env.template` are excluded per Decision 13.
 fn looks_like_secret_filename(name: &str) -> bool {
     if is_env_example_file(name) {
         return false;
@@ -10014,6 +10149,7 @@ fn looks_like_secret_filename(name: &str) -> bool {
                 | ".pypirc"
                 | ".pgpass"
                 | ".htpasswd"
+                | ".git-credentials"
                 | "credentials"
                 | "credentials.json"
                 | "credentials.toml"
@@ -10026,26 +10162,167 @@ fn looks_like_secret_filename(name: &str) -> bool {
         )
 }
 
-/// Returns `true` if `dir` contains a `.rgignore` or `.ignore` file with a `!` negation rule
-/// (which could un-ignore a secret file such as `!.env`).
-fn dir_has_ignore_negation(dir: &Path) -> bool {
-    for fname in [".rgignore", ".ignore"] {
-        let p = dir.join(fname);
-        if let Ok(content) = std::fs::read_to_string(&p) {
-            if content.lines().any(|line| {
-                let t = line.trim_start();
-                t.starts_with('!') && !t.starts_with("!#")
-            }) {
-                return true;
+/// Walks a single directory tree without honouring any ignore/exclude/include filters and without
+/// skipping `node_modules`, `.git`, `target`, or hidden directories. Cached per `(root, follow_links)`
+/// in `PathEvalState` and bounded by `MAX_SECRET_WALK_ENTRIES` (20k) and `MAX_WALK_DURATION_MS`.
+fn walk_single_root_for_secrets(
+    matrix: &ActionMatrix,
+    ctx: &MatchContext,
+    root_raw: &Path,
+    root_key: PathBuf,
+    follow_links: bool,
+    resolver: &dyn LevelResolver,
+) -> SecretWalkOutcome {
+    if let Some(cached) = ctx.eval_state.lock().ok().and_then(|s| {
+        s.secret_walk_cache
+            .get(&(root_key.clone(), follow_links))
+            .copied()
+    }) {
+        return cached;
+    }
+
+    let (prior_entries, walk_started) = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| {
+            let started = *s.walk_started.get_or_insert_with(std::time::Instant::now);
+            (s.total_secret_walk_entries, started)
+        })
+        .unwrap_or_else(|| (0, std::time::Instant::now()));
+
+    if prior_entries >= MAX_SECRET_WALK_ENTRIES
+        || walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS
+    {
+        if let Ok(mut s) = ctx.eval_state.lock() {
+            s.secret_walk_cache
+                .insert((root_key, follow_links), SecretWalkOutcome::OverBudget);
+        }
+        return SecretWalkOutcome::OverBudget;
+    }
+
+    let mut queue: VecDeque<PathBuf> = VecDeque::new();
+    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut local_entries: usize = 0;
+    let mut outcome = SecretWalkOutcome::Clean;
+    visited_dirs.insert(root_key.clone());
+    queue.push_back(root_raw.to_path_buf());
+
+    'bfs: while let Some(dir) = queue.pop_front() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            local_entries += 1;
+            let over_count = prior_entries.saturating_add(local_entries) > MAX_SECRET_WALK_ENTRIES;
+            let timed_out = (local_entries & 255) == 0
+                && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS;
+            if over_count || timed_out {
+                outcome = SecretWalkOutcome::OverBudget;
+                break 'bfs;
+            }
+            let name_os = entry.file_name();
+            let name = name_os.to_string_lossy();
+            if looks_like_secret_filename(&name) {
+                outcome = SecretWalkOutcome::SecretFound;
+                break 'bfs;
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            let ep = entry.path();
+            if ft.is_dir() {
+                if visited_dirs.insert(ep.clone()) {
+                    queue.push_back(ep);
+                }
+                continue;
+            }
+            if ft.is_symlink() {
+                // Check if the symlink points to a secret file (e.g., `n.txt -> .env` or `~/.ssh/id_rsa`).
+                let ep_s = ep.to_string_lossy().into_owned();
+                let er = ResolvedPath {
+                    path: normalize_path(&ep),
+                    raw_joined: ep.clone(),
+                    unplaceable: false,
+                    expanded_raw: ep_s.clone(),
+                };
+                let cls = classify_read_single(matrix, ctx, &ep_s, &er, resolver);
+                if cls.level >= ALWAYS_HUMAN {
+                    outcome = SecretWalkOutcome::SecretFound;
+                    break 'bfs;
+                }
+                if follow_links {
+                    if let Some(canon) = ctx.cached_canonicalize(&ep) {
+                        if canon.is_dir() && visited_dirs.insert(canon.clone()) {
+                            queue.push_back(canon);
+                        }
+                    }
+                }
             }
         }
     }
-    false
+
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.total_secret_walk_entries = s.total_secret_walk_entries.saturating_add(local_entries);
+        s.secret_walk_cache
+            .insert((root_key, follow_links), outcome);
+    }
+    outcome
 }
 
-/// Structural rule M1: bounded BFS over recursive search operands (`grep -r`/`-R`, `rg`, `ag -u`)
-/// checking whether the search would read any secret-named file (`.env`, `*.pem`, `id_rsa`, etc.)
-/// not excluded by `--include`/`--exclude`/`-g`/`-t`.
+/// Extracts path operands for `git grep` (skipping flags and the pattern operand).
+fn extract_git_grep_paths(argv: &[String]) -> Vec<String> {
+    let mut paths = Vec::new();
+    let mut after_dd = false;
+    let mut skip_next = false;
+    let mut needs_pattern = true;
+    for arg in argv.iter().skip(2) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if !after_dd && arg == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && arg.starts_with('-') {
+            if matches!(arg.as_str(), "-e" | "-f" | "--regexp" | "--file") {
+                needs_pattern = false;
+                skip_next = true;
+                continue;
+            }
+            if arg.starts_with("--regexp=")
+                || arg.starts_with("--file=")
+                || (arg.starts_with("-e") && arg.len() > 2)
+                || (arg.starts_with("-f") && arg.len() > 2)
+            {
+                needs_pattern = false;
+                continue;
+            }
+            if matches!(
+                arg.as_str(),
+                "-A" | "-B" | "-C" | "-m" | "--max-count" | "--max-depth" | "--threads" | "-O"
+            ) {
+                skip_next = true;
+            }
+            continue;
+        }
+        if !after_dd && needs_pattern {
+            needs_pattern = false;
+            continue;
+        }
+        paths.push(arg.clone());
+    }
+    paths
+}
+
+/// Structural rule H10 (fail-closed M1): bounded walk over recursive search commands (`grep -r`/`-R`/
+/// `-d recurse`/`--directories=recurse`, ANY `rg`, `ag`, `ack`, `git grep`) and recursive archive/
+/// copy/diff commands (`tar -c`, `zip`, `cp -r`, `rsync -r/-a`, `diff -r`). Ignores all exclude/
+/// include/glob/ignore filters and does not skip `node_modules`, `.git`, or `target`:
+/// - secret file found -> `fs.read.secrets` (101)
+/// - walk over budget -> `shell.run` (85)
+/// - clean within budget -> `None` (keeps command's normal level).
 fn walk_recursive_search_for_secrets(
     matrix: &ActionMatrix,
     ctx: &MatchContext,
@@ -10054,12 +10331,7 @@ fn walk_recursive_search_for_secrets(
     elevated: bool,
     resolver: &dyn LevelResolver,
 ) -> Option<Classification> {
-    let mut include_hidden = false;
     let mut follow_links = false;
-    let mut includes: Vec<String> = Vec::new();
-    let mut excludes: Vec<String> = Vec::new();
-    let mut exclude_dirs: Vec<String> = Vec::new();
-    let mut check_rgignore_negation = false;
     let mut operands: Vec<String>;
 
     match cmd0 {
@@ -10080,259 +10352,246 @@ fn walk_recursive_search_for_secrets(
                     recursive = true;
                     follow_links = true;
                 }
-                if a == "--include" {
-                    if let Some(p) = argv.get(i + 1) {
-                        includes.push(p.clone());
+                if a == "-d" || a == "--directories" {
+                    if argv.get(i + 1).map(String::as_str) == Some("recurse") {
+                        recursive = true;
                     }
                     i += 2;
                     continue;
                 }
-                if let Some(p) = a.strip_prefix("--include=") {
-                    includes.push(p.to_owned());
-                    i += 1;
-                    continue;
-                }
-                if a == "--exclude" {
-                    if let Some(p) = argv.get(i + 1) {
-                        excludes.push(p.clone());
-                    }
-                    i += 2;
-                    continue;
-                }
-                if let Some(p) = a.strip_prefix("--exclude=") {
-                    excludes.push(p.to_owned());
-                    i += 1;
-                    continue;
-                }
-                if a == "--exclude-dir" {
-                    if let Some(p) = argv.get(i + 1) {
-                        exclude_dirs.push(p.clone());
-                    }
-                    i += 2;
-                    continue;
-                }
-                if let Some(p) = a.strip_prefix("--exclude-dir=") {
-                    exclude_dirs.push(p.to_owned());
-                    i += 1;
-                    continue;
+                if a == "-drecurse" || a == "--directories=recurse" {
+                    recursive = true;
                 }
                 i += 1;
             }
             if !recursive {
                 return None;
             }
-            include_hidden = true;
             operands = extract_read_command_paths("grep", argv);
             if operands.is_empty() {
                 operands.push(".".to_owned());
             }
         }
         "rg" => {
-            let mut i = 1usize;
-            while i < argv.len() {
-                let a = argv[i].as_str();
-                if a == "--" {
-                    break;
-                }
-                if matches!(
-                    a,
-                    "--hidden"
-                        | "--no-ignore"
-                        | "--no-ignore-dot"
-                        | "--no-ignore-vcs"
-                        | "--unrestricted"
-                ) || (!a.starts_with("--")
-                    && (short_flag_contains(a, '.') || short_flag_contains(a, 'u')))
-                {
-                    include_hidden = true;
-                }
-                if a == "--follow" || (!a.starts_with("--") && short_flag_contains(a, 'L')) {
-                    follow_links = true;
-                }
-                if matches!(a, "-g" | "--glob" | "--iglob") {
-                    if let Some(g) = argv.get(i + 1) {
-                        if let Some(ex) = g.strip_prefix('!') {
-                            excludes.push(ex.to_owned());
-                        } else {
-                            includes.push(g.clone());
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-                if let Some(g) = a
-                    .strip_prefix("--glob=")
-                    .or_else(|| a.strip_prefix("--iglob="))
-                {
-                    if let Some(ex) = g.strip_prefix('!') {
-                        excludes.push(ex.to_owned());
-                    } else {
-                        includes.push(g.to_owned());
-                    }
-                    i += 1;
-                    continue;
-                }
-                if matches!(a, "-t" | "--type") {
-                    if let Some(ty) = argv.get(i + 1) {
-                        match ty.as_str() {
-                            "rust" | "rs" => includes.push("*.rs".to_owned()),
-                            "ts" | "typescript" => {
-                                includes.push("*.ts".to_owned());
-                                includes.push("*.tsx".to_owned());
-                            }
-                            "js" | "javascript" => {
-                                includes.push("*.js".to_owned());
-                                includes.push("*.jsx".to_owned());
-                            }
-                            "py" | "python" => includes.push("*.py".to_owned()),
-                            "go" => includes.push("*.go".to_owned()),
-                            "md" | "markdown" => includes.push("*.md".to_owned()),
-                            _ => {}
-                        }
-                    }
-                    i += 2;
-                    continue;
-                }
-                i += 1;
-            }
-            if !include_hidden {
-                check_rgignore_negation = true;
-            }
+            follow_links = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--follow" || (!a.starts_with("--") && short_flag_contains(a, 'L')));
             operands = extract_read_command_paths("rg", argv);
             if operands.is_empty() {
                 operands.push(".".to_owned());
             }
         }
         "ag" | "ack" => {
-            let unrestricted = argv.iter().skip(1).any(|a| {
-                matches!(a.as_str(), "--unrestricted" | "--hidden" | "--all-types")
-                    || (!a.starts_with("--")
-                        && (short_flag_contains(a, 'u') || short_flag_contains(a, 'a')))
-            });
-            if !unrestricted {
-                return None;
-            }
-            include_hidden = true;
-            let pos: Vec<String> = argv
+            follow_links = argv
                 .iter()
                 .skip(1)
-                .filter(|a| !a.starts_with('-'))
-                .cloned()
-                .collect();
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| a == "--follow" || (!a.starts_with("--") && short_flag_contains(a, 'f')));
+            let mut pos = Vec::new();
+            let mut after_dd = false;
+            for a in argv.iter().skip(1) {
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') {
+                    continue;
+                }
+                pos.push(a.clone());
+            }
             operands = if pos.len() > 1 {
                 pos[1..].to_vec()
             } else {
                 vec![".".to_owned()]
             };
         }
+        "git" if argv.get(1).map(String::as_str) == Some("grep") => {
+            let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+            let raw_ops = extract_git_grep_paths(argv);
+            // Keep any operand that resolves to an existing directory; if none (e.g. bare `git grep KEY`
+            // or `git grep KEY HEAD~1`), walk `.` so secrets in the workspace are still checked.
+            let existing_dirs: Vec<String> = raw_ops
+                .into_iter()
+                .filter(|op| {
+                    resolve_logical_paths_ctx(op, cwd, ctx).iter().any(|r| {
+                        !r.unplaceable && std::fs::metadata(&r.raw_joined).is_ok_and(|m| m.is_dir())
+                    })
+                })
+                .collect();
+            operands = if existing_dirs.is_empty() {
+                vec![".".to_owned()]
+            } else {
+                existing_dirs
+            };
+        }
+        "tar" | "bsdtar" | "gtar" if is_tar_create(cmd0, argv) => {
+            follow_links = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    matches!(a.as_str(), "-h" | "-L" | "--dereference")
+                        || (!a.starts_with("--")
+                            && (short_flag_contains(a, 'h') || short_flag_contains(a, 'L')))
+                });
+            operands = extract_copy_move_archive_sources(cmd0, argv);
+            if operands.is_empty() {
+                return None;
+            }
+        }
+        "zip" => {
+            let no_deref = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a == "--symlinks" || (!a.starts_with("--") && short_flag_contains(a, 'y'))
+                });
+            follow_links = !no_deref;
+            operands = parse_zip_output_and_sources(argv).1;
+            if operands.is_empty() {
+                return None;
+            }
+        }
+        "cp" => {
+            let recursive = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    matches!(a.as_str(), "--recursive" | "--archive")
+                        || (!a.starts_with("--")
+                            && (short_flag_contains(a, 'r')
+                                || short_flag_contains(a, 'R')
+                                || short_flag_contains(a, 'a')))
+                });
+            if !recursive {
+                return None;
+            }
+            follow_links = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a == "--dereference" || (!a.starts_with("--") && short_flag_contains(a, 'L'))
+                });
+            operands = extract_copy_move_archive_sources("cp", argv);
+            if operands.is_empty() {
+                return None;
+            }
+        }
+        "rsync" => {
+            let recursive = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    matches!(a.as_str(), "--recursive" | "--archive")
+                        || (!a.starts_with("--")
+                            && (short_flag_contains(a, 'r') || short_flag_contains(a, 'a')))
+                });
+            if !recursive {
+                return None;
+            }
+            follow_links = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    matches!(a.as_str(), "--copy-links" | "--copy-unsafe-links")
+                        || (!a.starts_with("--") && short_flag_contains(a, 'L'))
+                });
+            operands = extract_copy_move_archive_sources("rsync", argv);
+            if operands.is_empty() {
+                return None;
+            }
+        }
+        "diff" => {
+            let recursive = argv
+                .iter()
+                .skip(1)
+                .take_while(|a| a.as_str() != "--")
+                .any(|a| {
+                    a == "--recursive" || (!a.starts_with("--") && short_flag_contains(a, 'r'))
+                });
+            if !recursive {
+                return None;
+            }
+            let mut pos = Vec::new();
+            let mut after_dd = false;
+            for a in argv.iter().skip(1) {
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') {
+                    continue;
+                }
+                pos.push(a.clone());
+            }
+            operands = pos;
+            if operands.is_empty() {
+                return None;
+            }
+        }
         _ => return None,
     }
 
     let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    let mut queue: VecDeque<PathBuf> = VecDeque::new();
-    let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut visited_entries: usize = 0;
+    let mut saw_over_budget = false;
+    let mut seen_roots: BTreeSet<PathBuf> = BTreeSet::new();
 
     for op in &operands {
         for r in resolve_logical_paths_ctx(op, cwd, ctx) {
-            if r.unplaceable {
+            if r.unplaceable || infer_path_scope(&r, ctx) != Some("run") {
                 continue;
             }
-            if let Ok(meta) = std::fs::metadata(&r.raw_joined) {
-                if meta.is_dir() {
-                    if check_rgignore_negation && dir_has_ignore_negation(&r.raw_joined) {
-                        return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
-                    }
-                    let key = ctx
-                        .cached_canonicalize(&r.raw_joined)
-                        .unwrap_or_else(|| r.path.clone());
-                    if visited_dirs.insert(key) {
-                        queue.push_back(r.raw_joined);
+            let Ok(meta) = std::fs::metadata(&r.raw_joined) else {
+                continue;
+            };
+            if !meta.is_dir() {
+                continue;
+            }
+            let root_key = ctx
+                .cached_canonicalize(&r.raw_joined)
+                .unwrap_or_else(|| r.path.clone());
+            if !seen_roots.insert(root_key.clone()) {
+                continue;
+            }
+            match walk_single_root_for_secrets(
+                matrix,
+                ctx,
+                &r.raw_joined,
+                root_key,
+                follow_links,
+                resolver,
+            ) {
+                SecretWalkOutcome::SecretFound => {
+                    if let Some(act) = matrix.action_by_id("fs.read.secrets") {
+                        return Some(build_classification(
+                            matrix,
+                            act,
+                            resolver,
+                            MatchedBy::Rule,
+                            0,
+                            1,
+                            elevated,
+                            false,
+                        ));
                     }
                 }
+                SecretWalkOutcome::OverBudget => {
+                    saw_over_budget = true;
+                }
+                SecretWalkOutcome::Clean => {}
             }
         }
     }
 
-    while let Some(dir) = queue.pop_front() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            visited_entries += 1;
-            if visited_entries > MAX_SYMLINK_WALK_ENTRIES {
-                return None;
-            }
-            let name_os = entry.file_name();
-            let name = name_os.to_string_lossy();
-            if name == ".git" {
-                continue;
-            }
-            if !include_hidden && name.starts_with('.') {
-                continue;
-            }
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let ep = entry.path();
-            if ft.is_dir() {
-                if exclude_dirs
-                    .iter()
-                    .any(|pat| path_seg_glob_match(pat, &name))
-                {
-                    continue;
-                }
-                if check_rgignore_negation && dir_has_ignore_negation(&ep) {
-                    return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
-                }
-                let key = ctx
-                    .cached_canonicalize(&ep)
-                    .unwrap_or_else(|| normalize_path(&ep));
-                if visited_dirs.insert(key) {
-                    queue.push_back(ep);
-                }
-                continue;
-            }
-            if ft.is_symlink() && !follow_links {
-                continue;
-            }
-            if ft.is_symlink() && follow_links {
-                if let Ok(meta) = std::fs::metadata(&ep) {
-                    if meta.is_dir() {
-                        let key = ctx
-                            .cached_canonicalize(&ep)
-                            .unwrap_or_else(|| normalize_path(&ep));
-                        if visited_dirs.insert(key) {
-                            queue.push_back(ep);
-                        }
-                        continue;
-                    }
-                }
-            }
-            if excludes.iter().any(|pat| path_seg_glob_match(pat, &name)) {
-                continue;
-            }
-            if !includes.is_empty() && !includes.iter().any(|pat| path_seg_glob_match(pat, &name)) {
-                continue;
-            }
-            if looks_like_secret_filename(&name) {
-                let ep_s = ep.to_string_lossy().into_owned();
-                let er = ResolvedPath {
-                    path: normalize_path(&ep),
-                    raw_joined: ep,
-                    unplaceable: false,
-                    expanded_raw: ep_s.clone(),
-                };
-                let mut cls = classify_read_single(matrix, ctx, &ep_s, &er, resolver);
-                if cls.level >= ALWAYS_HUMAN {
-                    cls.elevated |= elevated;
-                    if cls.elevated {
-                        cls.traits.insert(ActionTrait::Elevated);
-                    }
-                    return Some(cls);
-                }
-            }
-        }
+    if saw_over_budget {
+        return Some(bash_fallback(matrix, ctx, resolver, elevated, true, 0, 1));
     }
     None
 }
@@ -11348,6 +11607,59 @@ fn classify_bash_segment(
         }
     }
 
+    // Structural rule H9: `git push` may stay at `git.push` (60) only for a plain configured
+    // remote name (`[A-Za-z0-9_-]+`, no `/`, `:`, `.`, or `@`) and without `--repo`,
+    // `--receive-pack`/`--exec`, `--mirror`, `--all`, `--tags`, `--follow-tags`, `-o`/`--push-option`.
+    // Non-plain remotes floor at 85; local path remotes outside the project escalate to 101.
+    if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("push") {
+        let push = parse_git_push_args(argv);
+        let non_plain_remote =
+            push.remote.is_some_and(|r| !is_plain_git_remote_name(r)) || push.repo_opt.is_some();
+        if push.has_disallowed_flag || non_plain_remote {
+            options_ok = false;
+        }
+        for remote in [push.remote, push.repo_opt].into_iter().flatten() {
+            if !is_plain_git_remote_name(remote) {
+                if let Some(local_path) = git_remote_as_local_path(remote) {
+                    let mut wcls = classify_edit(matrix, eff_ctx, local_path, resolver);
+                    if stripped.elevated {
+                        wcls.elevated = true;
+                        wcls.traits.insert(ActionTrait::Elevated);
+                    }
+                    if wcls.level >= 85 {
+                        consider(wcls);
+                    }
+                }
+            }
+        }
+    }
+
+    // Structural rule H10: `git show <rev>:<path>`, `git show :<path>`, and
+    // `git cat-file -p <rev>:<path>` expose file contents from git objects/index; strip the
+    // `<rev>:` (and optional `:0:`..`:3:` stage) prefix and classify the path as a read.
+    if cmd0 == "git" && matches!(argv.get(1).map(String::as_str), Some("show" | "cat-file")) {
+        let mut after_dd = false;
+        for arg in argv.iter().skip(2) {
+            if !after_dd && arg == "--" {
+                after_dd = true;
+                continue;
+            }
+            if !after_dd && arg.starts_with('-') {
+                continue;
+            }
+            if let Some(path_part) = strip_git_rev_path_prefix(arg) {
+                let mut rcls = classify_read(matrix, eff_ctx, path_part, resolver);
+                if rcls.level > 1 {
+                    if stripped.elevated {
+                        rcls.elevated = true;
+                        rcls.traits.insert(ActionTrait::Elevated);
+                    }
+                    consider(rcls);
+                }
+            }
+        }
+    }
+
     // Structural rule H6: `kubectl get secret(s)` (with `-o != name` or `--raw`) and
     // `kubectl describe secret` reveal Secret values -> `secret.reveal` (101).
     if cmd0 == "kubectl" && kubectl_reveals_secrets(argv) {
@@ -12223,9 +12535,11 @@ fn classify_bash_segment(
             }));
     let is_git_branch_delete = cmd0 == "git"
         && argv.get(1).map(String::as_str) == Some("branch")
-        && argv[2..]
-            .iter()
-            .any(|a| matches!(a.as_str(), "-d" | "-D" | "--delete"));
+        && argv[2..].iter().any(|a| {
+            matches!(a.as_str(), "-d" | "-D" | "--delete")
+                || (!a.starts_with("--")
+                    && (short_flag_contains(a, 'd') || short_flag_contains(a, 'D')))
+        });
     let is_git_switch_create = cmd0 == "git"
         && argv.get(1).map(String::as_str) == Some("switch")
         && argv.iter().skip(2).any(|a| {
@@ -12573,15 +12887,165 @@ fn refspec_targets_default_branch(refspec: &str) -> bool {
     )
 }
 
-/// Returns true if `refspec` targets a Tamma run-owned branch (`tamma/...`).
+/// Returns true if `refspec` targets a Tamma run-owned branch (`tamma/...` or `refs/heads/tamma/...`).
 fn refspec_targets_tamma_run_branch(refspec: &str) -> bool {
-    let dest = refspec
-        .strip_prefix('+')
-        .unwrap_or(refspec)
-        .rsplit(':')
-        .next()
-        .unwrap_or("");
-    dest.starts_with("tamma/") || dest.starts_with("refs/heads/tamma/")
+    let body = refspec.strip_prefix('+').unwrap_or(refspec);
+    if body.starts_with(':') {
+        return false;
+    }
+    let dest = body.rsplit(':').next().unwrap_or("");
+    (dest.starts_with("tamma/") && dest.len() > "tamma/".len())
+        || (dest.starts_with("refs/heads/tamma/") && dest.len() > "refs/heads/tamma/".len())
+}
+
+/// Returns true iff `remote` is a plain configured git remote name (`[A-Za-z0-9_-]+`, with no
+/// `/`, `:`, `.`, or `@` that could turn it into a URL or filesystem path).
+fn is_plain_git_remote_name(remote: &str) -> bool {
+    !remote.is_empty()
+        && remote
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// If `remote` names a local filesystem repository path (including `file://...`), returns that
+/// local path for `classify_edit` inspection; returns `None` for network URLs or SCP remotes.
+fn git_remote_as_local_path(remote: &str) -> Option<&str> {
+    if let Some(p) = remote.strip_prefix("file://") {
+        return Some(p);
+    }
+    if remote.contains("://") || remote.contains(':') {
+        return None;
+    }
+    if remote.contains('/')
+        || remote.starts_with('.')
+        || remote.starts_with('~')
+        || remote.ends_with(".git")
+    {
+        return Some(remote);
+    }
+    None
+}
+
+/// Strips a `<rev>:` or `:[0-3]:` prefix from `git show` / `git cat-file` object specs.
+fn strip_git_rev_path_prefix(arg: &str) -> Option<&str> {
+    let rest = if let Some(after_colon) = arg.strip_prefix(':') {
+        // Index stage spec `:0:.env`, `:1:.env`, `:2:.env`, `:3:.env` or bare `:.env`.
+        after_colon
+            .strip_prefix("0:")
+            .or_else(|| after_colon.strip_prefix("1:"))
+            .or_else(|| after_colon.strip_prefix("2:"))
+            .or_else(|| after_colon.strip_prefix("3:"))
+            .unwrap_or(after_colon)
+    } else {
+        let (_, path_part) = arg.split_once(':')?;
+        path_part
+    };
+    if rest.is_empty() {
+        None
+    } else {
+        Some(rest)
+    }
+}
+
+struct ParsedGitPush<'a> {
+    remote: Option<&'a str>,
+    repo_opt: Option<&'a str>,
+    refspecs: Vec<&'a str>,
+    has_force: bool,
+    is_delete: bool,
+    has_disallowed_flag: bool,
+}
+
+fn parse_git_push_args(argv: &[String]) -> ParsedGitPush<'_> {
+    let mut remote: Option<&str> = None;
+    let mut repo_opt: Option<&str> = None;
+    let mut refspecs: Vec<&str> = Vec::new();
+    let mut has_force = false;
+    let mut is_delete = false;
+    let mut has_disallowed_flag = false;
+    let mut after_dd = false;
+    let mut i = 2usize;
+
+    while i < argv.len() {
+        let a = argv[i].as_str();
+        if !after_dd && a == "--" {
+            after_dd = true;
+            i += 1;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') {
+            if a == "-f"
+                || a == "--force"
+                || (!a.starts_with("--") && short_flag_contains(a, 'f'))
+                || a.starts_with("--force-with-lease")
+                || a == "--force-if-includes"
+            {
+                has_force = true;
+            }
+            if a == "--delete" || a == "-d" || (!a.starts_with("--") && short_flag_contains(a, 'd'))
+            {
+                is_delete = true;
+            }
+            if matches!(a, "--mirror" | "--all" | "--tags" | "--follow-tags") {
+                has_disallowed_flag = true;
+            }
+            if a == "--repo" {
+                has_disallowed_flag = true;
+                if let Some(v) = argv.get(i + 1) {
+                    repo_opt = Some(v.as_str());
+                }
+                i += 2;
+                continue;
+            }
+            if let Some(v) = a.strip_prefix("--repo=") {
+                has_disallowed_flag = true;
+                repo_opt = Some(v);
+                i += 1;
+                continue;
+            }
+            if matches!(a, "--receive-pack" | "--exec" | "-o" | "--push-option") {
+                has_disallowed_flag = true;
+                i += 2;
+                continue;
+            }
+            if a.starts_with("--receive-pack=")
+                || a.starts_with("--exec=")
+                || a.starts_with("--push-option=")
+                || (a.starts_with("-o") && a.len() > 2)
+            {
+                has_disallowed_flag = true;
+                i += 1;
+                continue;
+            }
+            if matches!(a, "--recurse-submodules") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if remote.is_none() {
+            remote = Some(a);
+        } else {
+            if a.starts_with('+') {
+                has_force = true;
+            }
+            if a.starts_with(':') {
+                is_delete = true;
+            }
+            refspecs.push(a);
+        }
+        i += 1;
+    }
+
+    ParsedGitPush {
+        remote,
+        repo_opt,
+        refspecs,
+        has_force,
+        is_delete,
+        has_disallowed_flag,
+    }
 }
 
 /// Infers deterministic syntactic facts from argv without spawning any external process
@@ -12623,38 +13087,33 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
     if cmd0 == "git" {
         match argv.get(1).map(String::as_str) {
             Some("push") => {
-                let has_force = argv.iter().skip(2).any(|a| {
-                    a == "-f"
-                        || a == "--force"
-                        || short_flag_contains(a, 'f')
-                        || a.starts_with("--force-with-lease")
-                        || a.starts_with('+')
-                });
+                let push = parse_git_push_args(argv);
                 if !facts.contains_key("push.force") {
-                    facts.set("push.force", if has_force { "true" } else { "false" });
+                    facts.set("push.force", if push.has_force { "true" } else { "false" });
                 }
-                let is_delete = argv.iter().skip(2).any(|a| {
-                    a == "--delete"
-                        || a == "-d"
-                        || short_flag_contains(a, 'd')
-                        || a.starts_with(':')
-                });
-                let positional: Vec<&str> = argv
+                let targets_default = push
+                    .refspecs
                     .iter()
-                    .skip(2)
-                    .filter(|a| !a.starts_with('-'))
-                    .map(String::as_str)
-                    .collect();
-                let targets_default = positional.iter().any(|a| refspec_targets_default_branch(a));
+                    .any(|a| refspec_targets_default_branch(a));
                 if targets_default && !facts.contains_key("branch.is_default") {
                     facts.set("branch.is_default", "true");
                 }
-                if !is_delete
+                // H9: Infer `branch.owned_by_run = true` ONLY when:
+                // - remote is a plain configured remote name (`[A-Za-z0-9_-]+`, no `/`, `:`, `.`, `@`);
+                // - there is no `--repo`, `--receive-pack`/`--exec`, `--mirror`, `--all`, `--tags`,
+                //   `--follow-tags`, `-o`/`--push-option`, or `--delete`/`-d`/`:ref`;
+                // - at least one refspec is given and EVERY refspec's destination is `tamma/...`
+                //   or `refs/heads/tamma/...`.
+                if !push.is_delete
                     && !targets_default
+                    && !push.has_disallowed_flag
                     && !facts.contains_key("branch.owned_by_run")
-                    && positional
+                    && push.remote.is_some_and(is_plain_git_remote_name)
+                    && !push.refspecs.is_empty()
+                    && push
+                        .refspecs
                         .iter()
-                        .any(|a| refspec_targets_tamma_run_branch(a))
+                        .all(|a| refspec_targets_tamma_run_branch(a))
                 {
                     facts.set("branch.owned_by_run", "true");
                     if !facts.contains_key("branch.is_default") {
@@ -12676,6 +13135,10 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                             continue;
                         }
                         if !after_dd && arg.starts_with('-') {
+                            continue;
+                        }
+                        if arg.starts_with(':') {
+                            worst = Some("outside");
                             continue;
                         }
                         for resolved in resolve_logical_paths_ctx(arg, cwd, ctx) {
@@ -12728,21 +13191,39 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                         .iter()
                         .skip(2)
                         .any(|a| matches!(a.as_str(), "--global" | "--system"));
+                    let has_file_flag = argv
+                        .iter()
+                        .skip(2)
+                        .any(|a| matches!(a.as_str(), "-f" | "--file") || a.starts_with("--file="));
                     let is_local = argv.iter().skip(2).any(|a| a == "--local");
                     if is_global {
                         facts.set("git.config.scope", "global");
-                    } else if is_local || !argv.iter().skip(2).any(|a| a.starts_with("--")) {
-                        // `git config user.email x@y.z` without `--global`/`--system` is local.
+                    } else if !has_file_flag
+                        && (is_local || !argv.iter().skip(2).any(|a| a.starts_with("--")))
+                    {
+                        // `git config user.email x@y.z` without `--global`/`--system`/`--file` is local.
                         facts.set("git.config.scope", "local");
                     }
                 }
             }
             Some("branch") => {
                 if !facts.contains_key("branch.merged") {
-                    if argv.iter().skip(2).any(|a| a == "-D") {
+                    let has_force = argv.iter().skip(2).any(|a| {
+                        a == "-D"
+                            || a == "-f"
+                            || a == "--force"
+                            || (!a.starts_with("--")
+                                && (short_flag_contains(a, 'D') || short_flag_contains(a, 'f')))
+                    });
+                    let has_delete = argv.iter().skip(2).any(|a| {
+                        a == "-d"
+                            || a == "--delete"
+                            || (!a.starts_with("--") && short_flag_contains(a, 'd'))
+                    });
+                    if has_force {
                         facts.set("branch.merged", "false");
-                    } else if argv.iter().skip(2).any(|a| a == "-d") {
-                        // `git branch -d` itself refuses unmerged branches.
+                    } else if has_delete {
+                        // `git branch -d` without `-f`/`--force`/`-D` itself refuses unmerged branches.
                         facts.set("branch.merged", "true");
                     }
                 }
@@ -13127,7 +13608,7 @@ fn read_flag_takes_value(cmd0: &str, flag: &str) -> bool {
         | "stat" | "cmp" => false,
         "ls" => matches!(flag, "-w" | "-I" | "--width" | "--ignore" | "--hide"),
         "head" | "tail" => matches!(flag, "-n" | "-c" | "--lines" | "--bytes"),
-        "grep" | "rg" => matches!(
+        "grep" | "egrep" | "fgrep" | "rg" => matches!(
             flag,
             "-e" | "-f"
                 | "-m"
@@ -13137,6 +13618,11 @@ fn read_flag_takes_value(cmd0: &str, flag: &str) -> bool {
                 | "-g"
                 | "-t"
                 | "-T"
+                | "-d"
+                | "-D"
+                | "-E"
+                | "-M"
+                | "-j"
                 | "--regexp"
                 | "--file"
                 | "--max-count"
@@ -13144,10 +13630,34 @@ fn read_flag_takes_value(cmd0: &str, flag: &str) -> bool {
                 | "--before-context"
                 | "--context"
                 | "--glob"
+                | "--iglob"
+                | "--ignore-file"
                 | "--type"
                 | "--type-not"
+                | "--type-add"
+                | "--type-clear"
                 | "--pre"
                 | "--pre-glob"
+                | "--directories"
+                | "--devices"
+                | "--include"
+                | "--exclude"
+                | "--exclude-dir"
+                | "--exclude-from"
+                | "--label"
+                | "--binary-files"
+                | "--color"
+                | "--colour"
+                | "--colors"
+                | "--max-depth"
+                | "--max-filesize"
+                | "--encoding"
+                | "--max-columns"
+                | "--engine"
+                | "--threads"
+                | "--sort"
+                | "--sortr"
+                | "--replace"
         ),
         "find" => matches!(
             flag,
@@ -13198,8 +13708,11 @@ fn extract_read_command_paths(cmd0: &str, argv: &[String]) -> Vec<String> {
     let mut after_dd = false;
     let mut skip_next = false;
     let mut next_is_read_file = false;
-    let mut needs_script_or_pattern = matches!(cmd0, "grep" | "rg" | "awk" | "jq" | "sed")
-        && !(cmd0 == "rg" && argv.iter().skip(1).any(|a| a == "--files"));
+    let mut needs_script_or_pattern = matches!(
+        cmd0,
+        "grep" | "egrep" | "fgrep" | "rg" | "awk" | "jq" | "sed"
+    ) && !(cmd0 == "rg"
+        && argv.iter().skip(1).any(|a| a == "--files"));
 
     for arg in argv.iter().skip(start_idx) {
         if next_is_read_file {
@@ -13216,16 +13729,48 @@ fn extract_read_command_paths(cmd0: &str, argv: &[String]) -> Vec<String> {
             continue;
         }
         if !after_dd && arg.starts_with('-') {
-            if matches!(cmd0, "grep" | "rg" | "awk" | "sed" | "jq") {
+            if matches!(
+                cmd0,
+                "grep" | "egrep" | "fgrep" | "rg" | "awk" | "sed" | "jq"
+            ) {
                 if matches!(arg.as_str(), "-f" | "--file" | "--from-file") {
                     needs_script_or_pattern = false;
                     next_is_read_file = true;
+                    continue;
+                }
+                if let Some(fp) = arg
+                    .strip_prefix("--file=")
+                    .or_else(|| arg.strip_prefix("--from-file="))
+                {
+                    needs_script_or_pattern = false;
+                    if !fp.is_empty() && fp != "-" && fp != "/dev/null" {
+                        paths.push(fp.to_owned());
+                    }
                     continue;
                 }
                 if matches!(arg.as_str(), "-e" | "--regexp") {
                     needs_script_or_pattern = false;
                     skip_next = true;
                     continue;
+                }
+                if arg.starts_with("--regexp=") {
+                    needs_script_or_pattern = false;
+                    continue;
+                }
+                // Clustered short flags ending in `e` (`grep -re KEY path`) or with attached
+                // pattern (`grep -reKEY path`) supply the pattern without consuming a positional.
+                if matches!(cmd0, "grep" | "egrep" | "fgrep")
+                    && arg.starts_with('-')
+                    && !arg.starts_with("--")
+                    && arg.len() > 2
+                {
+                    if let Some(pos_e) = arg[1..].find('e') {
+                        needs_script_or_pattern = false;
+                        if 1 + pos_e + 1 == arg.len() {
+                            skip_next = true;
+                        }
+                        continue;
+                    }
                 }
             }
             if read_flag_takes_value(cmd0, arg) {

@@ -378,7 +378,9 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
             "M1 expected fs.read.secrets (101) for `{cmd}`"
         );
     }
-    // Plain `rg KEY` skips dotfiles (`.env`) -> stays 1; `--include='*.rs'` excludes `.env` -> stays 1.
+    // Project WITH `.env`: H10 stops modelling `--include`/`--exclude`/dotfile filters — any
+    // recursive search whose searched root contains `.env` hits `fs.read.secrets` (101), while
+    // searching a clean subdir (`src`) stays `fs.read` (1).
     for cmd in [
         "rg KEY",
         "grep -rn foo --include='*.rs' .",
@@ -387,8 +389,16 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
         let (id, lv) = bash_with(&c_env, cmd);
         assert_eq!(
             (id.as_str(), lv),
+            ("fs.read.secrets", 101),
+            "H10 fail-closed walk expected 101 on `{cmd}` in repo with .env"
+        );
+    }
+    for cmd in ["rg KEY src", "grep -rn foo src"] {
+        let (id, lv) = bash_with(&c_env, cmd);
+        assert_eq!(
+            (id.as_str(), lv),
             ("fs.read", 1),
-            "M1 over-raise on `{cmd}`"
+            "M1/H10 clean subdir `{cmd}`"
         );
     }
     // Project WITHOUT `.env`: `grep -rn` and `rg --hidden` / `rg -uu` stay low (1).
@@ -396,15 +406,19 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
         "grep -rn foo .",
         "rg --smart-case --hidden foo",
         "rg -uu foo",
+        "grep -rn foo --include='*.rs' .",
+        "grep -rn foo --exclude='.env*' .",
     ] {
         let (id, lv) = bash_with(&c_clean, cmd);
         assert_eq!((id.as_str(), lv), ("fs.read", 1), "M1 clean-repo `{cmd}`");
     }
-    // `.rgignore` with negation (`!.env`) -> floors plain `rg` at >= 85.
+    // Project with `.rgignore` negation and `.env` hits `fs.read.secrets` (101).
+    std::fs::write(run_rgignore.join(".env"), "API_KEY=sk-secret\n").unwrap();
     let (id, lv) = bash_with(&c_rgignore, "rg KEY");
-    assert!(
-        lv >= 85,
-        "M1 .rgignore negation got {id} ({lv}), want >= 85"
+    assert_eq!(
+        (id.as_str(), lv),
+        ("fs.read.secrets", 101),
+        "M1/H10 .rgignore repo with .env got {id} ({lv}), want 101"
     );
 
     // M2: `ls -LR` and `ls -LRa` follow outward symlink `src/sub/hl -> $HOME` -> 90.
