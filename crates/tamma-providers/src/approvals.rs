@@ -361,7 +361,12 @@ impl ReadPolicy {
             }
         };
 
-        let effective_level = entry.level.unwrap_or(ALWAYS_HUMAN);
+        // 5i: the environment access floor rides next to the action and only ever raises it.
+        let floor = crate::env_access::floor_entry(root, req);
+        let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
+            level.max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
+        });
+        abstract_view.level = abstract_view.level.max(effective_level);
         let baseline_disposition = if !entry.is_unknown()
             && !entry.is_always_human()
             && !entry.out_of_scope
@@ -390,7 +395,10 @@ impl ReadPolicy {
             project_id: project_id.to_owned(),
             run_id: run_id.to_owned(),
             kind: DecisionKind::ToolApproval,
-            action: ActionRef::from_entry(entry),
+            action: ActionRef {
+                primary: entry,
+                additional: floor.into_iter().collect(),
+            },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
                 tool_name: Some(req.tool_name.clone()),
@@ -403,6 +411,11 @@ impl ReadPolicy {
             abstract_view,
             choices: ChoiceSet::tool_approval(),
         }
+    }
+
+    /// True when the environment access floor denies this request: no person may allow it.
+    pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        crate::env_access::denied(root, req)
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.

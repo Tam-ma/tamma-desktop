@@ -25,6 +25,7 @@
   import ConfigStudio from "../views/ConfigStudio.svelte";
   import KeybindingsEditor from "../views/KeybindingsEditor.svelte";
   import DevicesSettingsPanel from "./DevicesSettingsPanel.svelte";
+  import EnvironmentsPanel from "./EnvironmentsPanel.svelte";
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
@@ -260,6 +261,8 @@
             </button>
           </section>
         </div>
+      {:else if key === "agents/environments"}
+        <EnvironmentsPanel />
       {:else if key === "agents/messaging"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><AgentsMessagingSection /></div>
       {:else if section.id === "devices"}

@@ -90,6 +90,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         badge: en["fastDecisions.badge"],
       },
       { id: "messaging", label: "Messaging", summary: "Whether agents may message other threads.", keywords: "agents messaging threads cross project send wait" },
+      {
+        id: "environments",
+        label: en["environments.page.label"],
+        summary: en["environments.page.summary"],
+        keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access",
+      },
     ],
   },
   {

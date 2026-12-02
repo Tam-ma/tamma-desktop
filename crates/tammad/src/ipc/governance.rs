@@ -163,6 +163,8 @@ pub const GOVERNANCE_CONFIG_KEYS: &[&str] = &[
 pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'static str> {
     match method {
         "governance.dial.set" => Some("change the automation level or policy overrides"),
+        // Environment labels decide how much a person must approve on a server or database.
+        "governance.environments.set" => Some("label environments"),
         // Finishing the tutorial turns automation on at the chosen level.
         "governance.tutorial.complete" => Some("finish the automation tutorial"),
         "task.respond" => Some("respond to approval tasks"),
@@ -620,6 +622,7 @@ mod tests {
     fn required_action_covers_all_governance_and_terminal_mutations() {
         for method in [
             "governance.dial.set",
+            "governance.environments.set",
             "governance.tutorial.complete",
             "task.respond",
             "orc.approve_start",
@@ -762,6 +765,7 @@ mod tests {
         for allowed in [
             "governance.dial.get",
             "governance.dial.request",
+            "governance.environments.list",
             "governance.policy.check",
             "governance.tutorial.status",
             "governance.tutorial.levels",
@@ -1186,6 +1190,7 @@ mod tests {
         for method in [
             "governance.dial.set",
             "governance.dial.request",
+            "governance.environments.set",
             "pty.spawn",
         ] {
             let err = enforce_if_required(&state, &peer_without_pid, method, None)
@@ -1197,5 +1202,39 @@ mod tests {
                 "method {method} must fail closed with CODE_AGENT_FORBIDDEN"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn agents_cannot_label_environments() {
+        let dir = tempfile::Builder::new().prefix("ge").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let _guard = state.agent_pids.register(me);
+        let agent = Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            // Even holding a Desktop session, an agent descendant is refused.
+            user_session: UserSessionKind::DesktopCapability,
+        };
+        let labels = json!({"targets": [
+            {"kind": "ssh", "name": "prod-db", "environment": "local"}
+        ]});
+        let err = enforce_if_required(&state, &agent, "governance.environments.set", Some(&labels))
+            .await
+            .expect_err("an agent must not label environments");
+        assert_eq!(
+            err.data.as_ref().and_then(|d| d["code"].as_str()),
+            Some(CODE_AGENT_FORBIDDEN)
+        );
+        // Reading labels stays open.
+        assert!(required_action("governance.environments.list", None).is_none());
     }
 }

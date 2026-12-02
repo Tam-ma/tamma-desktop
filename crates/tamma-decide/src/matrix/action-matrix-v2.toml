@@ -2179,6 +2179,26 @@ traits   = { group = "deploy-control", scope = "team", undo = "easy", affects = 
 aliases  = ["effect:deploy.dev"]
 
 [[action]]
+id       = "env.db.read"
+level    = 70
+about    = "Read from a database."
+examples = ["psql -h db.qa -c 'select 1'"]
+match    = []
+judged   = true                 # picked by the environment floor from the command and its labels
+traits   = { group = "code-read", scope = "unknown", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+aliases  = ["effect:env.db.read"]
+
+[[action]]
+id       = "env.observe.read"
+level    = 70
+about    = "Read logs, metrics or traces from an environment."
+examples = ["kubectl logs api-0"]
+match    = []
+judged   = true                 # picked by the environment floor from the command and its labels
+traits   = { group = "deploy-control", scope = "unknown", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
+aliases  = ["effect:env.observe.read"]
+
+[[action]]
 id       = "forge.repo.fork"
 level    = 70
 about    = "Fork a repository into the user's account."
@@ -2450,6 +2470,46 @@ traits   = { group = "deploy-control", scope = "team", undo = "hard", affects = 
 aliases  = ["effect:deploy.staging"]
 
 [[action]]
+id       = "env.config.change"
+level    = 85
+about    = "Change hosting or configuration."
+examples = ["change a service's settings"]
+match    = []
+judged   = true                 # picked by the environment floor from the command and its labels
+traits   = { group = "deploy-control", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+aliases  = ["effect:env.config.change"]
+
+[[action]]
+id       = "env.db.write"
+level    = 85
+about    = "Write to a database or run a migration."
+examples = ["psql -h db.qa -f migrate.sql"]
+match    = []
+judged   = true                 # picked by the environment floor from the command and its labels
+traits   = { group = "deploy-control", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["mutating", "network"] }
+aliases  = ["effect:env.db.write"]
+
+[[action]]
+id       = "env.debug.attach"
+level    = 85
+about    = "Attach a debugger to a running service."
+examples = ["kubectl debug api-0"]
+match    = []
+judged   = true                 # picked by the environment floor from the command and its labels
+traits   = { group = "command-execution", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["command", "network"] }
+aliases  = ["effect:env.debug.attach"]
+
+[[action]]
+id       = "env.shell"
+level    = 85
+about    = "Open a shell on a server."
+examples = ["ssh web-1", "kubectl exec -it api-0 -- sh"]
+match    = []
+judged   = true                 # picked by the environment floor from the command and its labels
+traits   = { group = "command-execution", scope = "unknown", undo = "hard", affects = "customers", cost = "none", flags = ["command", "network"] }
+aliases  = ["effect:env.shell"]
+
+[[action]]
 id       = "forge.repo.create"
 level    = 85
 about    = "Create a new private repository under the user's account or organisation."
@@ -2620,6 +2680,16 @@ match    = ["mcp(database:read)"]
 when     = { "db.env" = "production", "sql.class" = "read" }
 traits   = { group = "code-read", scope = "production", undo = "easy", affects = "customers", cost = "none", flags = ["read_only", "network"] }
 note     = "Customer data goes into the model's context."
+
+[[action]]
+id       = "env.userdata.read"
+level    = 90
+about    = "See real user data."
+examples = ["read a customer's records"]
+match    = []
+judged   = true                 # picked by the environment floor; production is denied until break-glass exists
+traits   = { group = "secrets", scope = "unknown", undo = "none", affects = "customers", cost = "none", flags = ["read_only", "network", "secret"] }
+aliases  = ["effect:env.userdata.read"]
 
 [[action]]
 id       = "forge.pr.approve.others"
