@@ -31,8 +31,9 @@ permissions:
   contents: read
 
 concurrency:
-  group: mobile-android-${{ github.ref }}
-  cancel-in-progress: true
+  # PRs share a group per PR (superseded runs cancel); every other run gets its own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
   run:
@@ -42,7 +43,7 @@ jobs:
   domain-jvm:
     name: Domain (pure JVM, no Android SDK)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     env:
       # Prove the SDK-less path: settings.gradle.kts must skip :app.
       ANDROID_HOME: ""
@@ -95,7 +96,7 @@ jobs:
   android-app:
     name: Android app (Compose, Robolectric, assemble)
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
@@ -131,7 +132,7 @@ jobs:
     needs: [domain-jvm, android-app]
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.build_release == true)
     runs-on: ubuntu-latest
-    timeout-minutes: 50
+    timeout-minutes: 25
     permissions:
       contents: write
     steps:
