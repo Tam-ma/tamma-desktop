@@ -36,7 +36,7 @@ const SHELL_TOOLS: &[&str] = &[
 ];
 
 /// Tool names that only read (compared lower case); everything else may write.
-const READ_TOOLS: &[&str] = &[
+pub(crate) const READ_TOOLS: &[&str] = &[
     "read",
     "read_file",
     "view",
@@ -89,7 +89,7 @@ fn is_shell(req: &ApprovalRequest) -> bool {
 /// The shell command text a request runs, across harnesses. Several commands are joined by
 /// newlines (so none of them can pass as a single simple command). A shell tool with no
 /// command field is judged by its whole request.
-fn command_of(req: &ApprovalRequest) -> Option<String> {
+pub(crate) fn command_of(req: &ApprovalRequest) -> Option<String> {
     if !is_shell(req) {
         return None;
     }
@@ -111,7 +111,7 @@ fn command_of(req: &ApprovalRequest) -> Option<String> {
 }
 
 /// Paths a write or edit request names, across harnesses.
-fn paths_of(req: &ApprovalRequest) -> Vec<String> {
+pub(crate) fn paths_of(req: &ApprovalRequest) -> Vec<String> {
     let mut out = Vec::new();
     let input = &req.input;
     for key in [
@@ -156,7 +156,7 @@ fn lexical(p: &Path) -> PathBuf {
 }
 
 /// Where `p` really lands: symlinks followed as far as the path exists.
-fn landing(p: &Path) -> PathBuf {
+pub(crate) fn landing(p: &Path) -> PathBuf {
     let p = lexical(p);
     if let Ok(c) = tamma_core::paths::canonicalize(&p) {
         return c;
@@ -175,7 +175,7 @@ fn landing(p: &Path) -> PathBuf {
     p
 }
 
-fn home() -> Option<PathBuf> {
+pub(crate) fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|h| !h.is_empty())
@@ -306,7 +306,10 @@ pub(crate) fn touches_state_root(
 }
 
 /// The command's folder: the project, and the request's own `cwd` when it names one.
-fn place_paths(root: Option<&Path>, req: &ApprovalRequest) -> (Option<PathBuf>, Option<PathBuf>) {
+pub(crate) fn place_paths(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+) -> (Option<PathBuf>, Option<PathBuf>) {
     let project = root.and_then(|p| tamma_core::paths::canonicalize(p).ok());
     let cwd = match (req.input["cwd"].as_str(), &project) {
         (Some(c), Some(p)) => Some(landing(&p.join(c))),

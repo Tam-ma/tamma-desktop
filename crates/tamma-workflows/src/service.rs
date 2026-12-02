@@ -210,6 +210,8 @@ impl WorkflowsConfig {
 
 /// Asks the host to drive a workflow in the background (the daemon spawns a blocking task).
 pub type ProjectFolder = Arc<dyn Fn(&str) -> Result<Option<PathBuf>> + Send + Sync>;
+/// Every repository folder a project tracks.
+pub type ProjectRepos = Arc<dyn Fn(&str) -> Result<Vec<PathBuf>> + Send + Sync>;
 pub type ProjectConfig = Arc<dyn Fn(&std::path::Path) -> Result<Value> + Send + Sync>;
 
 pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
@@ -254,6 +256,7 @@ pub struct Workflows {
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
+    pub(crate) project_repos: Mutex<Option<ProjectRepos>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
@@ -292,6 +295,7 @@ impl Workflows {
             project_config: Mutex::new(None),
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
+            project_repos: Mutex::new(None),
             kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
@@ -340,6 +344,24 @@ impl Workflows {
     /// the repository check so a removed project is never scanned again.
     pub fn set_registered_project_folder(&self, resolve: ProjectFolder) {
         *lock(&self.registered_project) = Some(resolve);
+    }
+
+    /// Every repository a project tracks: its Tamma may change these and nothing else.
+    pub fn set_project_repos(&self, resolve: ProjectRepos) {
+        *lock(&self.project_repos) = Some(resolve);
+    }
+
+    /// The repositories `project` tracks (its folder when no lookup is installed).
+    pub(crate) fn project_repos(&self, project: &str) -> Result<Vec<PathBuf>> {
+        let lookup = lock(&self.project_repos).clone();
+        let mut repos = match lookup {
+            Some(lookup) => lookup(project)?,
+            None => Vec::new(),
+        };
+        if repos.is_empty() {
+            repos.extend(self.known_project_folder(project)?);
+        }
+        Ok(repos)
     }
 
     pub fn set_project_config(&self, resolve: ProjectConfig) {

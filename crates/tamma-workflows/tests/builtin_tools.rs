@@ -75,8 +75,24 @@ fn recording_waker(wf: &Workflows) -> Arc<Mutex<Vec<(String, String)>>> {
     woken
 }
 
+/// A tracked repository whose GitHub `origin` is `slug`.
+fn tracked_repo(h: &Harness, name: &str, slug: &str) -> std::path::PathBuf {
+    let dir = h.base.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    common::git(&dir, &["init", "-q"]);
+    let origin = format!("https://github.com/{slug}.git");
+    common::git(&dir, &["remote", "add", "origin", &origin]);
+    dir
+}
+
 fn open_with_issues(h: &Harness) -> (Workflows, Arc<RecordingIssues>) {
     let wf = h.open();
+    // Every project here tracks `acme/app` (and `acme/app-api`, its second repository).
+    let repos = vec![
+        tracked_repo(h, "app", "acme/app"),
+        tracked_repo(h, "app-api", "acme/app-api"),
+    ];
+    wf.set_project_repos(Arc::new(move |_| Ok(repos.clone())));
     let issues = RecordingIssues::new();
     issues.add(issue("acme/app#12"));
     wf.set_issue_tracker(issues.clone());
@@ -345,6 +361,84 @@ fn issue_read_and_update_go_through_the_connector_and_events_stay_metadata_only(
     let done = h.events_of("ORC.BUILTIN_TOOL.COMPLETED");
     assert_eq!(done.len(), 3);
     assert_eq!(done[1]["detail"]["change"]["comment"], true);
+}
+
+#[test]
+fn tamma_never_changes_another_projects_issues_but_may_read_them() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    issues.add(issue("acme/other#5"));
+    issues.add(issue("acme/app-api#3"));
+    dial(&wf, 100);
+    let refused = [
+        (
+            "issue.update",
+            json!({"issue": "acme/other#5", "comment": COMMENT_CANARY}),
+        ),
+        (
+            "issue.update",
+            json!({"issue": "acme/app#12", "parent": "acme/other#5"}),
+        ),
+        (
+            "issue.create",
+            json!({"title": "Follow-up", "parent": "acme/other#5"}),
+        ),
+        (
+            "issue.work",
+            json!({"issue": "https://github.com/acme/other/issues/5"}),
+        ),
+    ];
+    for (tool, args) in refused {
+        let out = wf.builtin_tool_call(&tamma("proj-a"), tool, args).unwrap();
+        assert_eq!(out["status"], "denied", "{tool}: {out}");
+        assert!(
+            out["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("outside-project"),
+            "{out}"
+        );
+    }
+    assert!(issues.updates().is_empty(), "nothing reached the tracker");
+    let audits = h.events_of(DECISION_MADE_EVENT);
+    let outside: Vec<&Value> = audits
+        .iter()
+        .filter(|a| a["reasonCode"] == "outside_project")
+        .collect();
+    assert_eq!(outside.len(), 4);
+    for a in outside {
+        assert_eq!(a["actionId"], "tracker.write.outside");
+        assert!(!a.to_string().contains("acme/other"), "{a}");
+    }
+    // Reading another project's issue is fine.
+    let out = wf
+        .builtin_tool_call(
+            &tamma("proj-a"),
+            "issue.read",
+            json!({"issue": "acme/other#5"}),
+        )
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    // Both of the project's own repositories are its own.
+    for slug in ["acme/app#12", "acme/app-api#3"] {
+        let out = wf
+            .builtin_tool_call(
+                &tamma("proj-a"),
+                "issue.update",
+                json!({"issue": slug, "comment": "On it."}),
+            )
+            .unwrap();
+        assert_eq!(out["status"], "completed", "{slug}: {out}");
+    }
+    // People and agents are not changed by this rule (the tracker keeps its own).
+    let out = wf
+        .builtin_tool_call(
+            &agent("proj-a"),
+            "issue.update",
+            json!({"issue": "acme/other#5", "comment": "x"}),
+        )
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
 }
 
 const TITLE_CANARY: &str = "CANARY_NEW_TITLE";

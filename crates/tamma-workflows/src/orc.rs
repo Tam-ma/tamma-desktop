@@ -755,6 +755,10 @@ impl Workflows {
             (Some((_, path)), Some(resolve)) => resolve(Path::new(path))?,
             _ => Value::Null,
         };
+        // A project's Tamma changes only the repositories its project tracks.
+        let mut repos = self.project_repos(project)?;
+        repos.extend(root.map(|(_, path)| std::path::PathBuf::from(path)));
+        let own_scope = Some(tamma_providers::own_scope::OwnScope { repos });
         self.read(|c| {
             let pending: i64 = c.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND state = 'pending'",
@@ -887,7 +891,7 @@ impl Workflows {
             }
             out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
-            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false }))
+            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope }))
         })
     }
 

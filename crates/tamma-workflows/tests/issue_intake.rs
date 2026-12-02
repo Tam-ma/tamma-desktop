@@ -54,6 +54,11 @@ struct Fx {
 
 fn fx(dial: u8) -> Fx {
     let (h, repo) = Harness::new().with_git();
+    // The project's own GitHub repository.
+    common::git(
+        &repo,
+        &["remote", "add", "origin", "https://github.com/acme/app.git"],
+    );
     let wf = h.open();
     let folder = repo.clone();
     wf.set_project_folder(Arc::new(move |_| Ok(Some(folder.clone()))));
@@ -711,11 +716,19 @@ fn intake_state(f: &Fx, issue: &str) -> String {
 fn another_repository_is_refused_not_mistaken_for_the_projects_own() {
     let f = fx(100);
     f.issues.add(clear_issue("acme/app#7", &[]));
-    let e =
+    // Tamma takes on only its own project's issues: another project's work goes through
+    // that project's own thread.
+    let out =
         f.wf.builtin_tool_call(&tamma(), "issue.work", json!({"issue": "other/secret#7"}))
+            .unwrap();
+    assert_eq!(out["status"], "denied", "{out}");
+    assert!(out["reason"].as_str().unwrap().starts_with("outside-project"));
+    // A person may: the tracker is asked about the repository as named.
+    let e =
+        f.wf.builtin_tool_call(&person(), "issue.work", json!({"issue": "other/secret#7"}))
             .unwrap_err();
     assert!(e.message.contains("not found"), "{}", e.message);
-    // The tracker was asked about the repository as named, and nothing touched #7.
+    // Nothing touched #7.
     assert_eq!(
         f.issues.reads(),
         vec![(P.to_owned(), "other/secret#7".to_owned())]

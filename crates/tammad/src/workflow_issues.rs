@@ -88,37 +88,7 @@ fn invalid(message: &str) -> PortError {
     }
 }
 
-/// `owner/name` from a github.com remote URL (the first one when git lists several):
-/// `https://[user@]github.com/o/r`, `[user@]github.com:o/r` (scp form) and
-/// `ssh://[user@]github.com[:port]/o/r`, with the host in any case.
-pub(crate) fn github_slug(origin: &str) -> Option<String> {
-    let origin = origin.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let (authority, path) = if let Some(rest) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("ssh://"))
-        .or_else(|| origin.strip_prefix("git+ssh://"))
-    {
-        rest.split_once('/')?
-    } else if !origin.contains("://") {
-        // scp form: `[user@]host:owner/name`.
-        origin.split_once(':')?
-    } else {
-        return None;
-    };
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = host.split_once(':').map_or(host, |(h, _)| h);
-    if !host.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
-    let path = path.strip_prefix('/').unwrap_or(path);
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let slug = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = slug.split('/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty() => Some(slug.to_owned()),
-        _ => None,
-    }
-}
+pub(crate) use tamma_providers::own_scope::github_slug;
 
 impl ConnectorIssues {
     fn svc(&self) -> Result<Arc<Connectors>, PortError> {
@@ -204,6 +174,21 @@ impl ConnectorIssues {
         Ok(json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number}))
     }
 
+    /// [`Self::selector`] for a read: any GitHub repository the account can see may be read,
+    /// like any website. Changes stay with the project's own repository.
+    fn read_selector(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Value, PortError> {
+        let own = self.project_repo(ctx.repo_path.as_deref()).ok();
+        match issue.repo.as_deref() {
+            Some(named)
+                if issue.tracker == Tracker::Github
+                    && !own.is_some_and(|own| own.eq_ignore_ascii_case(named)) =>
+            {
+                Ok(json!({"project_id": ctx.project_id, "repo": named, "number": issue.number}))
+            }
+            _ => self.selector(ctx, issue),
+        }
+    }
+
     /// Whether an active account of `kind` is connected at all (the connector picks which).
     fn has_active_account(&self, kind: &str) -> bool {
         let Ok(svc) = self.svc() else {
@@ -252,7 +237,7 @@ impl IssueTracker for ConnectorIssues {
     }
 
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Issue, PortError> {
-        let params = self.selector(ctx, issue)?;
+        let params = self.read_selector(ctx, issue)?;
         let v = self
             .svc()?
             .call("tracker.issue.read", PRINCIPAL, params)
@@ -515,7 +500,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_calls_stay_inside_the_project_repository() {
+    fn issue_changes_stay_inside_the_project_repository() {
         let f = fx();
         let own = f
             .issues
@@ -528,11 +513,13 @@ mod tests {
             .unwrap();
         assert_eq!(same.title, "Broken login");
 
-        let e = f
+        // Reading another repository is fine (the account decides what it can see);
+        // changing it is not.
+        let other = f
             .issues
             .read(&f.ctx, &IssueRef::parse("other/secret#1").unwrap())
-            .unwrap_err();
-        assert!(e.message.contains("only with this project's repository"));
+            .unwrap();
+        assert_eq!(other.reference, "other/secret#1");
         let e = f
             .issues
             .update(

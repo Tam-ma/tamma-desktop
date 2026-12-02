@@ -442,3 +442,29 @@ fn an_agent_first_used_before_recovery_counts_its_boot_once() {
         2
     );
 }
+
+#[test]
+fn a_project_turn_is_scoped_to_every_repository_the_project_tracks() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    let web = h.base.join("web");
+    let api = h.base.join("api");
+    for dir in [&web, &api] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (w, a) = (web.clone(), api.clone());
+    wf.set_project_folder(std::sync::Arc::new(move |_| Ok(Some(w.clone()))));
+    wf.set_project_repos(std::sync::Arc::new(move |p| {
+        Ok(if p == "proj" {
+            vec![web.clone(), a.clone()]
+        } else {
+            vec![]
+        })
+    }));
+    wf.orc_chat(json!({"text": "Hello", "project_id": "proj"}), "local:test")
+        .unwrap();
+    let call = &h.chat.calls()[0];
+    let scope = call.approval_policy.own_scope.as_ref().unwrap();
+    assert!(scope.repos.contains(&api), "{scope:?}");
+}

@@ -65,6 +65,22 @@ impl Threads {
         })
     }
 
+    /// Every repository folder a project tracks: its registered folder, then the folder of
+    /// each of its threads. Folders stay on this computer.
+    pub fn project_repos(&self, id: &str) -> Result<Vec<String>> {
+        self.read(|db| {
+            let mut stmt = db.prepare(
+                "SELECT path FROM projects WHERE id = ?1
+                 UNION SELECT DISTINCT repo_path FROM threads
+                 WHERE project_id = ?1 AND repo_path IS NOT NULL",
+            )?;
+            let rows = stmt
+                .query_map([id], |r| r.get::<_, String>(0))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
     pub fn project_path(&self, id: &str) -> Result<Option<String>> {
         self.read(|db| {
             Ok(db
