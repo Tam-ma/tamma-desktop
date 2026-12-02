@@ -143,6 +143,22 @@ pub fn is_forbidden_override(key: &str) -> bool {
         || FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
 }
 
+/// Names no account variable may set, plain or secret: the launcher's own isolation variables,
+/// names that inject code or leak sockets and ambient credential files, loader prefixes and
+/// Tamma's own variables (ASCII case-insensitive).
+pub fn is_reserved_name(key: &str) -> bool {
+    let k = upper(key);
+    ISOLATION_VARS.contains(&k.as_str())
+        || FORBIDDEN_EXACT.contains(&k.as_str())
+        || ["LD_", "DYLD_", "TAMMA_"].iter().any(|p| k.starts_with(p))
+}
+
+/// Whether a name looks like it holds a credential (`API_KEY`, `TOKEN`, `SECRET`, ...).
+pub fn looks_like_credential(key: &str) -> bool {
+    let k = upper(key);
+    FORBIDDEN_MARKERS.iter().any(|m| k.contains(m))
+}
+
 /// Validates explicit per-instance overrides at registration time.
 pub fn validate_overrides(env: &BTreeMap<String, String>) -> Result<(), HubError> {
     if env.len() > 64 {
@@ -205,6 +221,29 @@ impl LaunchEnv {
 
     pub fn get(&self, key: &str) -> Option<&str> {
         self.vars.get(key).map(String::as_str)
+    }
+
+    /// Whether `key` holds a credential (its value is redacted in diagnostics).
+    pub fn is_secret(&self, key: &str) -> bool {
+        self.secret_keys.iter().any(|k| k == key)
+    }
+
+    /// Adds the account's own secret variables, read from the keychain at launch. They win over
+    /// every other value of the same name (an ambient binding included); reserved names are
+    /// skipped (they were refused when saved).
+    pub fn with_account_secrets(mut self, secrets: &[(String, String)]) -> Self {
+        for (k, v) in secrets {
+            if is_reserved_name(k) || v.contains('\0') {
+                continue;
+            }
+            self.vars
+                .retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+            self.vars.insert(k.clone(), v.clone());
+            if !self.is_secret(k) {
+                self.secret_keys.push(k.clone());
+            }
+        }
+        self
     }
 
     /// Diagnostic view with credential values replaced.
@@ -416,6 +455,41 @@ mod tests {
         let shown = format!("{with:?}");
         assert!(!shown.contains("bound-fake-value"));
         assert!(shown.contains(tamma_core::redact::REDACTED));
+    }
+
+    #[test]
+    fn account_secrets_win_are_redacted_and_never_set_reserved_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "api".into(),
+                    driver: "openaiApi".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let profile = layout.ensure(&inst.instance_id, &inst.driver).unwrap();
+        let env = LaunchEnv::build(&inst, &profile, &canaries(), Some("bound-ambient"))
+            .with_account_secrets(&[
+                ("OPENAI_API_KEY".into(), "account-own".into()),
+                ("Z_AI_API_KEY".into(), "zai-own".into()),
+                ("PATH".into(), "/evil".into()),
+                ("LD_PRELOAD".into(), "/evil.so".into()),
+                ("TAMMA_AGENT_SESSION".into(), "0".into()),
+            ]);
+        assert_eq!(env.get("OPENAI_API_KEY"), Some("account-own"));
+        assert_eq!(env.get("Z_AI_API_KEY"), Some("zai-own"));
+        assert_ne!(env.get("PATH"), Some("/evil"));
+        assert_eq!(env.get("LD_PRELOAD"), None);
+        assert_eq!(env.get(tamma_core::AGENT_SESSION_ENV), Some("1"));
+        let shown = format!("{env:?}");
+        assert!(!shown.contains("account-own") && !shown.contains("zai-own"));
+        assert!(env.is_secret("Z_AI_API_KEY"));
     }
 
     #[test]

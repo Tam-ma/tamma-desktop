@@ -4,7 +4,9 @@
   Product rules:
   - Tamma Desktop runs agents locally through the user's own CLI subscriptions
     (Claude Code, Codex, Gemini CLI, Cursor Agent, OpenCode, and similar).
-  - Never asks for API keys, never stores credentials or "connections".
+  - Sign-in is each tool's own. An agent that needs an API key gets it from the account's
+    Environment section: the key is kept in the system keychain, never in a file, and never
+    shown again.
   - Works 100% locally with no Tamma AI account required.
   - Reports real CLI install/version/auth detection from PATH / tammad / Tauri
     — never fabricates fake or demo provider entries.

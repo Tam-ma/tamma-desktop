@@ -483,6 +483,22 @@ pub enum DaemonOp {
         expected_generation: Option<u64>,
         credential: ProviderCredentialInput,
     },
+    /// One of an account's agent variables. A secret value goes to the system keychain.
+    ProviderAccountEnvSet {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        name: String,
+        value: AccountEnvValue,
+        #[serde(default)]
+        secret: bool,
+    },
+    ProviderAccountEnvRemove {
+        instance_id: String,
+        #[serde(default)]
+        expected_generation: Option<u64>,
+        name: String,
+    },
     ProviderAccountSignout {
         instance_id: String,
         #[serde(default)]
@@ -1047,6 +1063,32 @@ impl std::fmt::Debug for ConnectorSecretInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("ConnectorSecret([REDACTED])")
     }
+}
+
+/// An account variable's value from Settings. `Debug` never prints it (it may be an API key).
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct AccountEnvValue(pub(crate) String);
+
+impl std::fmt::Debug for AccountEnvValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AccountEnvValue([REDACTED])")
+    }
+}
+
+/// An environment variable name: letters, digits and underscores, not starting with a digit.
+fn env_name(v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    let valid = !t.is_empty()
+        && t.len() <= 128
+        && !t.as_bytes()[0].is_ascii_digit()
+        && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !valid {
+        return Err(bad(
+            "Use letters, digits and underscores for the variable name, starting with a letter or underscore.",
+        ));
+    }
+    Ok(t.to_owned())
 }
 
 /// Human / environment signals the Desktop observes (`tamma_computer_use::HumanSignal`).
@@ -2057,6 +2099,36 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "expected_generation", *expected_generation);
             m.insert("credential".into(), validate_credential(credential)?);
             "provider.account.credential.set"
+        }
+        DaemonOp::ProviderAccountEnvSet {
+            instance_id,
+            expected_generation,
+            name,
+            value,
+            secret,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("name".into(), json!(env_name(name)?));
+            let max = if *secret { 16 * 1024 } else { 4096 };
+            if value.0.len() > max || value.0.contains('\0') {
+                return Err(bad(format!(
+                    "The value must be at most {max} bytes without NUL characters."
+                )));
+            }
+            m.insert("value".into(), json!(value.0));
+            m.insert("secret".into(), json!(secret));
+            "provider.account.env.set"
+        }
+        DaemonOp::ProviderAccountEnvRemove {
+            instance_id,
+            expected_generation,
+            name,
+        } => {
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            put(&mut m, "expected_generation", *expected_generation);
+            m.insert("name".into(), json!(env_name(name)?));
+            "provider.account.env.remove"
         }
         DaemonOp::ProviderAccountSignout {
             instance_id,
@@ -3264,11 +3336,17 @@ fn client_error(e: ClientError) -> CommandError {
 }
 
 fn scrub_op_error(op: &DaemonOp, mut err: CommandError) -> CommandError {
-    if let DaemonOp::ConnectorAccountBind { secret, .. } = op {
-        let raw = secret.0.trim();
-        if !raw.is_empty() && err.message.contains(raw) {
-            err.message = err.message.replace(raw, "[redacted]");
-        }
+    let raw = match op {
+        DaemonOp::ConnectorAccountBind { secret, .. } => secret.0.trim(),
+        DaemonOp::ProviderAccountEnvSet {
+            value,
+            secret: true,
+            ..
+        } => value.0.trim(),
+        _ => "",
+    };
+    if !raw.is_empty() && err.message.contains(raw) {
+        err.message = err.message.replace(raw, "[redacted]");
     }
     err
 }
@@ -3606,6 +3684,14 @@ mod tests {
             (
                 json!({"op": "provider_account_signout", "instance_id": "claude-main"}),
                 "provider.account.signout",
+            ),
+            (
+                json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "Z_AI_API_KEY", "value": "k", "secret": true}),
+                "provider.account.env.set",
+            ),
+            (
+                json!({"op": "provider_account_env_remove", "instance_id": "glm", "name": "Z_AI_API_KEY"}),
+                "provider.account.env.remove",
             ),
             (
                 json!({"op": "provider_setup_check", "instance_id": "a"}),
@@ -4765,6 +4851,55 @@ mod tests {
             "task": "x", "target_instance_id": "codex-1"})
         )
         .is_err());
+    }
+
+    #[test]
+    fn account_env_ops_map_and_never_echo_a_secret_value() {
+        let secret = "fixture-zai-not-a-real-key";
+        let set = op(
+            json!({"op": "provider_account_env_set", "instance_id": "glm", "expected_generation": 3,
+            "name": " Z_AI_API_KEY ", "value": secret, "secret": true}),
+        )
+        .unwrap();
+        assert!(!format!("{set:?}").contains(secret));
+        let (method, params) = plan(&set).unwrap();
+        assert_eq!(method, "provider.account.env.set");
+        assert_eq!(
+            params,
+            json!({"instance_id": "glm", "expected_generation": 3, "name": "Z_AI_API_KEY", "value": secret, "secret": true})
+        );
+        // A plain value defaults to not secret.
+        let (_, plain) = plan(
+            &op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "ACP_GLM_BASE_URL", "value": "https://api.z.ai"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(plain["secret"], false);
+        for name in ["", "1ABC", "A-B", "A B", "PATH=x"] {
+            let bad = op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": name, "value": secret, "secret": true}))
+                .unwrap();
+            let err = plan(&bad).unwrap_err();
+            assert!(!err.message.contains(secret));
+        }
+        let long = op(
+            json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K",
+            "value": format!("{secret}{}", "x".repeat(17_000)), "secret": true}),
+        )
+        .unwrap();
+        assert!(!plan(&long).unwrap_err().message.contains(secret));
+        // An error that somehow repeats the value is scrubbed before the WebView sees it.
+        let scrubbed = scrub_op_error(
+            &set,
+            CommandError {
+                code: "X".into(),
+                message: format!("refused {secret}"),
+            },
+        );
+        assert!(!scrubbed.message.contains(secret));
+        assert!(
+            op(json!({"op": "provider_account_env_set", "instance_id": "glm", "name": "K", "value": "v", "extra": 1}))
+                .is_err()
+        );
     }
 
     #[test]

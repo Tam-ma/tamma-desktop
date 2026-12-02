@@ -1,8 +1,8 @@
 <!--
   CLI subscription authentication row inside ProviderInstanceCard and the
   AddProviderInstanceDialog wizard (modeled on T3 Code's ProviderAuthenticationSection).
-  Launches each CLI's own login command inside ProviderAuthTerminal — never asks
-  for API keys or manages credentials.
+  Launches each CLI's own login command inside ProviderAuthTerminal. API keys for an agent are
+  set in the account's Environment section instead.
 -->
 <script lang="ts">
   import { usage } from "../../../stores/usage.svelte";

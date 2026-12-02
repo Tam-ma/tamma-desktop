@@ -11,6 +11,7 @@
 //! |---|---|
 //! | `provider.account.register` / `list` / `remove` / `status` | Isolated multi-account registry (D3-1/2) |
 //! | `provider.account.credential.set` / `signout` | Staged credential replacement and per-account sign-out |
+//! | `provider.account.env.set` / `env.remove` | An account's agent variables; secret values go to the OS keychain and are never returned (Desktop session only) |
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
@@ -32,8 +33,9 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 use tamma_providers::hub::{
-    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, RedeemSpec,
-    RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec, TurnSpec,
+    BudgetSetSpec, ChainRemoveSpec, ChainSetSpec, CredentialSpec, DetectSpec, EnvRemoveSpec,
+    EnvSetSpec, RedeemSpec, RegisterSpec, RolesGetSpec, RolesSetSpec, RouteSpec, SwitchingSetSpec,
+    TurnSpec,
 };
 use tamma_providers::registry::InstanceUpdateSpec;
 use tamma_providers::turns::{ApprovalChoice, BufferedEvent, TurnNotifier, TurnStartSpec};
@@ -356,6 +358,8 @@ fn call(
             let p: CredentialParams = params(raw)?;
             hub.set_credential(&p.instance_id, p.expected_generation, p.credential)
         }
+        "provider.account.env.set" => hub.set_env(params::<EnvSetSpec>(raw)?),
+        "provider.account.env.remove" => hub.remove_env(params::<EnvRemoveSpec>(raw)?),
         "provider.account.signout" => hub.sign_out(&params::<InstanceParams>(raw)?.instance_id),
         "provider.quota.snapshot" => {
             hub.quota_snapshot(params::<OptionalInstance>(raw)?.instance_id.as_deref())

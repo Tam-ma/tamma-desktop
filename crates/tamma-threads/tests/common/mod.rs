@@ -106,6 +106,7 @@ impl Fx {
                     clock: Arc::new(SystemClock),
                     ambient: AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
                     default_mcp_servers: Vec::new(),
+                    env_secrets: std::sync::Arc::new(tamma_providers::env_secrets::NoKeychain),
                 },
                 Arc::new(|_| {}),
                 tamma_core::agent_pids::AgentPidRegistry::new(),

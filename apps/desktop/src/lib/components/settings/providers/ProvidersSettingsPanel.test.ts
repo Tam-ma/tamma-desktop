@@ -224,7 +224,7 @@ describe("ProvidersSettingsPanel", () => {
     expect(within(detected).getByText("v2.1.14")).toBeInTheDocument();
     expect(within(detected).getByText("Codex")).toBeInTheDocument();
 
-    // Product rule: zero API key fields or credential-vault controls anywhere in Providers.
+    // No key prompts before an account exists: keys are set per account, in its Environment section.
     expect(document.querySelector('input[type="password"]')).toBeNull();
     expect(screen.queryByText(/Paste API key/i)).toBeNull();
     expect(screen.queryByText(/API key \(BYOK\)/i)).toBeNull();

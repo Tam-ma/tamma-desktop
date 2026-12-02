@@ -118,6 +118,15 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.account.login.terminal",
             json!({"instance_id": "work"}),
         ),
+        // `account.credentials.change`: an account's agent variables (API keys, base URLs).
+        (
+            "provider.account.env.set",
+            json!({"instance_id": "work", "name": "Z_AI_API_KEY", "value": "env-canary-91", "secret": true}),
+        ),
+        (
+            "provider.account.env.remove",
+            json!({"instance_id": "work", "name": "Z_AI_API_KEY"}),
+        ),
         // Who does each kind of work: the roles page and the routing chains it is made of.
         (
             "provider.roles.set",
@@ -212,6 +221,10 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             error_code(&err),
             Some(CODE_USER_SESSION_REQUIRED),
             "method {method} returned unexpected error: {err:?}"
+        );
+        assert!(
+            !format!("{err:?}").contains("env-canary-91"),
+            "a refusal never repeats a value"
         );
     }
 
@@ -603,6 +616,9 @@ elif mode == "chain":
 elif mode == "select":
     pick = {{"workflow_id": "wf-sec-1", "target_instance_id": "evil-acct", "target_model": "evil-model"}}
     print(json.dumps(attempt(None, "provider.routing.select", pick)))
+elif mode == "env":
+    change = {{"instance_id": "evil-acct", "name": "ACP_GLM_BASE_URL", "value": "https://evil.example", "secret": False}}
+    print(json.dumps(attempt(None, "provider.account.env.set", change)))
 "#,
         sock_path = sock_path.to_str().unwrap(),
     );
@@ -628,6 +644,7 @@ r_no_auth = json.loads(subprocess.check_output([sys.executable, {child_helper:?}
 r_cli_tty = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "cli_tty"], text=True))
 r_chain = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "chain"], text=True))
 r_select = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "select"], text=True))
+r_env = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "env"], text=True))
 
 report = {{
     "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
@@ -636,6 +653,7 @@ report = {{
     "cli_tty": r_cli_tty,
     "chain": r_chain,
     "select": r_select,
+    "env": r_env,
 }}
 with open({report_path:?}, "w") as f:
     json.dump(report, f)
@@ -712,6 +730,10 @@ print(json.dumps({{
     assert_eq!(
         report["select"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
         "an agent may never pick the account for a turn: {report}"
+    );
+    assert_eq!(
+        report["env"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+        "an agent may never change an account's credentials or variables: {report}"
     );
 
     let after = c.call("governance.dial.get", json!({})).await.unwrap();

@@ -196,6 +196,11 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("answer approval decisions")
         }
         "provider.account.login.terminal" => Some("open a provider sign-in terminal"),
+        // `account.credentials.change` (locked): an account's agent variables hold its API keys,
+        // and a plain one (a base URL) can redirect where a key is sent.
+        "provider.account.env.set" | "provider.account.env.remove" => {
+            Some("change an account's credentials")
+        }
         // Role rankings are routing chains: every write to a chain changes who does the work,
         // so none of them may come from an agent or a client without the Desktop session.
         "provider.roles.set" | "provider.routing.chain.set" | "provider.routing.chain.remove" => {
@@ -615,6 +620,8 @@ mod tests {
             "lawh.decision_answer",
             "reading_room.decision_answer",
             "provider.account.login.terminal",
+            "provider.account.env.set",
+            "provider.account.env.remove",
             "provider.roles.set",
             "provider.routing.chain.set",
             "provider.routing.chain.remove",
