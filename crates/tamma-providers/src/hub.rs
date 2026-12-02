@@ -6028,6 +6028,22 @@ impl ProviderHub {
             if result.installed && same_binary && self.acp_verified(&ctx) {
                 result.auth_state = crate::setup::AuthState::Authenticated;
             }
+            // A separate Antigravity account on an `agy` that shares one sign-in: whatever the
+            // check said came from this computer's account, so it needs attention instead.
+            if inst.driver == crate::ids::DriverKind::Antigravity
+                && inst.account_home != crate::registry::AccountHome::System
+                && result.binary_path.as_deref().is_some_and(|path| {
+                    crate::drivers::antigravity_layout::layout(path, ctx.env.vars())
+                        == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+                })
+            {
+                result.auth_state = crate::setup::AuthState::Required;
+                result.auth_method = None;
+                result.auth_email = None;
+                result.auth_detail =
+                    crate::drivers::antigravity_layout::SHARED_SIGN_IN_MESSAGE.to_owned();
+                result.login_command = None;
+            }
             if same_binary {
                 self.observe_cli_auth(&inst, result.auth_state)?;
             }
@@ -6094,6 +6110,19 @@ impl ProviderHub {
                     HubError::not_found(format!("`{name}` was not found on PATH"))
                 })?
         };
+        // Signing a separate account in on an `agy` that shares one sign-in would replace this
+        // computer's own Antigravity sign-in.
+        if inst.driver == crate::ids::DriverKind::Antigravity
+            && inst.account_home != crate::registry::AccountHome::System
+            && crate::drivers::antigravity_layout::layout(
+                &resolved.to_string_lossy(),
+                ctx.env.vars(),
+            ) == crate::drivers::antigravity_layout::AgyLayout::SharedSignIn
+        {
+            return Err(HubError::invalid(
+                crate::drivers::antigravity_layout::SHARED_SIGN_IN_MESSAGE,
+            ));
+        }
         let path = resolved.to_string_lossy();
         let login_args: Vec<String> =
             if let Some(args) = crate::detect::driver_login_args(&inst.driver) {

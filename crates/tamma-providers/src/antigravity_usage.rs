@@ -15,12 +15,13 @@ use crate::session_usage::LoggedUsage;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnBaseline(HashSet<String>);
 
-/// Takes the baseline before a turn: empty when the session has no log yet, or a log that is a
+/// Takes the baseline before a turn, from the session's log in `conversations` (the folder
+/// [`crate::drivers::antigravity_layout::conversations_dir`] gives): empty when the session has no log yet, or a log that is a
 /// database without `agy`'s tables yet; `None` when the log is there but cannot be read (a link,
 /// too large, not a database, or locked right now). The turn's usage is then left unfilled rather
 /// than risk counting earlier calls again.
-pub fn session_baseline(gemini_home: &Path, session_id: &str) -> Option<TurnBaseline> {
-    let log = SessionLog::locate(gemini_home, session_id)?;
+pub fn session_baseline(conversations: &Path, session_id: &str) -> Option<TurnBaseline> {
+    let log = SessionLog::locate(conversations, session_id)?;
     if !log.exists() {
         return Some(TurnBaseline::default());
     }
@@ -34,11 +35,11 @@ pub fn session_baseline(gemini_home: &Path, session_id: &str) -> Option<TurnBase
 
 /// This turn's usage: the calls in the session's log that were not there in `before`.
 pub fn session_turn_usage(
-    gemini_home: &Path,
+    conversations: &Path,
     session_id: &str,
     before: &TurnBaseline,
 ) -> Option<LoggedUsage> {
-    let log = SessionLog::locate(gemini_home, session_id)?;
+    let log = SessionLog::locate(conversations, session_id)?;
     let calls = conversation_calls(log.checked_path()?).ok()?;
     let mut out = LoggedUsage {
         usage: TokenUsage::default(),
@@ -75,7 +76,7 @@ mod tests {
 
     struct Log {
         _home: tempfile::TempDir,
-        home: std::path::PathBuf,
+        dir: std::path::PathBuf,
         db: rusqlite::Connection,
     }
 
@@ -87,7 +88,7 @@ mod tests {
             let db = rusqlite::Connection::open(dir.join("s-1.db")).unwrap();
             db.execute_batch(SCHEMA).unwrap();
             Log {
-                home: home.path().to_path_buf(),
+                dir,
                 _home: home,
                 db,
             }
@@ -103,11 +104,11 @@ mod tests {
         }
 
         fn baseline(&self) -> TurnBaseline {
-            session_baseline(&self.home, "s-1").unwrap()
+            session_baseline(&self.dir, "s-1").unwrap()
         }
 
         fn turn(&self, before: &TurnBaseline) -> Option<LoggedUsage> {
-            session_turn_usage(&self.home, "s-1", before)
+            session_turn_usage(&self.dir, "s-1", before)
         }
     }
 
@@ -158,12 +159,13 @@ mod tests {
     #[test]
     fn a_session_with_no_log_yet_starts_empty_and_bad_ids_are_refused() {
         let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("antigravity-cli/conversations");
         assert_eq!(
-            session_baseline(home.path(), "s-new"),
+            session_baseline(&dir, "s-new"),
             Some(TurnBaseline::default())
         );
-        assert!(session_turn_usage(home.path(), "s-new", &TurnBaseline::default()).is_none());
-        assert!(session_baseline(home.path(), "../s-1").is_none());
+        assert!(session_turn_usage(&dir, "s-new", &TurnBaseline::default()).is_none());
+        assert!(session_baseline(&dir, "../s-1").is_none());
     }
 
     #[test]
@@ -177,19 +179,19 @@ mod tests {
             .execute_batch("PRAGMA user_version = 1;")
             .unwrap();
         assert_eq!(
-            session_baseline(home.path(), "fresh"),
+            session_baseline(&dir, "fresh"),
             Some(TurnBaseline::default())
         );
         // Not a database at all.
         std::fs::write(dir.join("junk.db"), b"not a database").unwrap();
-        assert_eq!(session_baseline(home.path(), "junk"), None);
+        assert_eq!(session_baseline(&dir, "junk"), None);
         // A log whose WAL is too large.
         let big = Log::new();
-        std::fs::File::create(big.home.join("antigravity-acp/conversations/s-1.db-wal"))
+        std::fs::File::create(big.dir.join("s-1.db-wal"))
             .unwrap()
             .set_len((256 << 20) + 1)
             .unwrap();
-        assert_eq!(session_baseline(&big.home, "s-1"), None);
+        assert_eq!(session_baseline(&big.dir, "s-1"), None);
         // A log that is a link.
         #[cfg(unix)]
         {
@@ -200,7 +202,7 @@ mod tests {
                 .execute_batch(SCHEMA)
                 .unwrap();
             std::os::unix::fs::symlink(&target, dir.join("linked.db")).unwrap();
-            assert_eq!(session_baseline(home.path(), "linked"), None);
+            assert_eq!(session_baseline(&dir, "linked"), None);
         }
     }
 }

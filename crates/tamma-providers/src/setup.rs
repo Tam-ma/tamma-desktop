@@ -371,6 +371,9 @@ pub fn default_auth_status<D: ProviderDriver + ?Sized>(
     ctx: &DriverContext,
 ) -> AuthStatus {
     let kind = &ctx.instance.driver;
+    if let Some(e) = crate::drivers::antigravity_layout::shared_sign_in_refusal(ctx) {
+        return AuthStatus::new(AuthState::Required, e.message);
+    }
     match kind.family() {
         DriverFamily::ApiKey => {
             let bound = kind

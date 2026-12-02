@@ -268,3 +268,86 @@ fn normal_folders_name_the_real_folder_and_any_session_redirect() {
         json!({"folder": "~/conf", "source": "XDG_CONFIG_HOME"})
     );
 }
+
+/// agy 1.5.22 and later use this computer's Antigravity sign-in for every folder. A separate
+/// account then needs attention with the reason, and its sign-in terminal never opens (it would
+/// replace this computer's sign-in). The normal sign-in is unaffected, and 1.5.21 still keeps a
+/// separate account's sign-in in its own folder.
+#[test]
+fn a_separate_antigravity_account_needs_attention_on_agy_1_5_22() {
+    use tamma_providers::drivers::antigravity_layout::SHARED_SIGN_IN_MESSAGE;
+    let temp = tempfile::tempdir().unwrap();
+    let home = temp.path().canonicalize().unwrap();
+    let binary = home.join("agy");
+    // `models` succeeds for the computer's own sign-in, or when the account's folder has one.
+    let write = |version: &str, padding: &str| {
+        fs::write(
+            &binary,
+            format!(
+                r#"#!/bin/sh
+# {padding}
+if [ "$1" = --version ]; then echo {version}; exit 0; fi
+if [ "$1" = models ]; then
+    if [ -z "$GEMINI_HOME" ] || [ -f "$GEMINI_HOME/signed-in" ]; then
+        printf 'gemini-test\tTest\n'; exit 0
+    fi
+    echo 'Please sign in.' >&2; exit 1
+fi
+exit 1
+"#
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
+    };
+    write("1.5.22", "");
+    let mut config = HubConfig::new(home.join(".tamma/providers"));
+    config.ambient = AmbientEnv::Fixed(vec![("HOME".into(), home.display().to_string())]);
+    let hub = Arc::new(
+        ProviderHub::open(
+            config,
+            Arc::new(|_| {}),
+            tamma_core::agent_pids::AgentPidRegistry::new(),
+        )
+        .unwrap(),
+    );
+    for (id, mode) in [
+        ("agy-normal", json!("system")),
+        ("agy-separate", json!("isolated")),
+        ("agy-folder", json!({"custom": "~/.gemini-work"})),
+    ] {
+        hub.register(
+            serde_json::from_value(json!({
+                "instance_id": id, "driver": "antigravity", "account_home": mode,
+                "config": {"binary": binary}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+    let detect = |id: &str| {
+        hub.detect(serde_json::from_value(json!({"instance_id": id})).unwrap())
+            .unwrap()
+    };
+
+    let normal = detect("agy-normal");
+    assert_eq!(normal["auth_state"], "authenticated");
+    assert!(hub.login_terminal_launch("agy-normal").is_ok());
+    for id in ["agy-separate", "agy-folder"] {
+        let status = detect(id);
+        assert_eq!(status["auth_state"], "required", "{id}");
+        assert_eq!(status["auth_detail"], SHARED_SIGN_IN_MESSAGE);
+        assert!(status.get("login_command").is_none());
+        let err = hub.login_terminal_launch(id).unwrap_err();
+        assert!(err.to_string().contains(SHARED_SIGN_IN_MESSAGE), "{err}");
+    }
+
+    // agy 1.5.21: the separate account has its own (empty) sign-in, and may sign in.
+    write("1.5.21", "an older agy");
+    let status = detect("agy-separate");
+    assert_eq!(status["auth_state"], "required");
+    assert_ne!(status["auth_detail"], SHARED_SIGN_IN_MESSAGE);
+    let launch = hub.login_terminal_launch("agy-separate").unwrap();
+    assert!(launch.env.iter().any(|(k, _)| k == "GEMINI_HOME"));
+    assert_eq!(&launch.argv[1..], ["acp", "--login"]);
+}
