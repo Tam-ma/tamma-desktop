@@ -755,6 +755,10 @@ impl Workflows {
             (Some((_, path)), Some(resolve)) => resolve(Path::new(path))?,
             _ => Value::Null,
         };
+        // A project's Tamma changes only the repositories its project tracks.
+        let mut repos = self.project_repos(project)?;
+        repos.extend(root.map(|(_, path)| std::path::PathBuf::from(path)));
+        let own_scope = Some(tamma_providers::own_scope::OwnScope { repos });
         self.read(|c| {
             let pending: i64 = c.query_row(
                 "SELECT COUNT(*) FROM tasks WHERE project_id = ?1 AND state = 'pending'",
@@ -887,7 +891,7 @@ impl Workflows {
             }
             out.push_str(&format!("{speaker}: {text}\n"));
             let commands = serde_json::from_value(configured["confirmed_commands"].clone()).unwrap_or_default();
-            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false }))
+            Ok((out, tamma_providers::approvals::ReadPolicy { dial, commands, worktree_edits: false, own_scope }))
         })
     }
 
@@ -1060,12 +1064,15 @@ impl Workflows {
                 }
                 Err(e) => Err(e),
             },
-            "workflow.cancel" => self.workflow_cancel(args, &principal),
+            "workflow.cancel" => self
+                .own_row("workflows", "workflow_id", &args, project)
+                .and_then(|()| self.workflow_cancel(args, &principal)),
             "schedule.run_now" => {
                 // Fires a human-defined schedule with its stored params; never blocks the turn.
                 let mut args = args;
                 args["wait"] = json!(false);
-                self.schedule_run_now(args, &principal)
+                self.own_row("schedules", "schedule_id", &args, project)
+                    .and_then(|()| self.schedule_run_now(args, &principal))
             }
             _ => Err(WorkflowError::invalid("unsupported tool")),
         };
@@ -1077,6 +1084,27 @@ impl Workflows {
                 json!({"tool": name, "status": "completed", "flow_title":playbook, "result": v})
             }
             Err(e) => json!({"tool": name, "status": "failed", "reason": e.message}),
+        }
+    }
+
+    /// Refuses a run or schedule that belongs to another project (same answer as a missing
+    /// one, so another project's ids are not confirmed).
+    fn own_row(&self, table: &str, key: &str, args: &Value, project: &str) -> Result<()> {
+        let id = args[key].as_str().unwrap_or_default().to_owned();
+        let sql = format!("SELECT project_id FROM {table} WHERE {key} = ?1");
+        let owner: Option<String> =
+            self.read(|c| Ok(c.query_row(&sql, [&id], |r| r.get(0)).optional()?))?;
+        if owner.as_deref() == Some(project) {
+            Ok(())
+        } else {
+            Err(WorkflowError::not_found(format!(
+                "No {} with that id in this project.",
+                if table == "workflows" {
+                    "run"
+                } else {
+                    "schedule"
+                }
+            )))
         }
     }
 

@@ -423,6 +423,13 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 .map(|root| root.map(std::path::PathBuf::from))
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
+        let repos = threads.clone();
+        wf.set_project_repos(Arc::new(move |project| {
+            repos
+                .project_repos(project)
+                .map(|list| list.into_iter().map(std::path::PathBuf::from).collect())
+                .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
+        }));
         let threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
             threads

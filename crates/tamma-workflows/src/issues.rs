@@ -279,6 +279,9 @@ impl IssueRef {
 pub struct IssueContext {
     pub project_id: String,
     pub repo_path: Option<PathBuf>,
+    /// Every repository folder the project tracks. A change may name any of them; empty
+    /// means only `repo_path`.
+    pub tracked_repos: Vec<PathBuf>,
 }
 
 /// One comment on an issue.

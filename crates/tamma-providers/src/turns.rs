@@ -382,8 +382,8 @@ impl LiveTurn {
             slot.consumed |= consume;
             slot.review.clone()
         };
-        let env_denied = self.policy.env_denied(self.cwd.as_deref(), req);
-        let baseline = if timeout.is_none() || env_denied {
+        let refused = self.policy.refused(self.cwd.as_deref(), req);
+        let baseline = if timeout.is_none() || refused {
             Disposition::Refuse
         } else if self.policy.allows(self.cwd.as_deref(), req) {
             Disposition::Run
@@ -523,8 +523,9 @@ impl LiveTurn {
             return disposition;
         }
         slot.published = true;
-        if env_denied {
-            // Refused by the environment access floor: nothing for a person to answer.
+        if refused {
+            // Refused by the environment access floor or the project's own scope: nothing for
+            // a person to answer.
             return disposition;
         }
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
@@ -641,6 +642,9 @@ pub const ENV_REFUSAL: &str = "refused by Tamma's environment access rules: this
 production (or unlabeled) server or database, or Tamma's own settings, and no one can allow \
 that here";
 
+pub const OUTSIDE_REFUSAL: &str = "refused: this changes a repository outside this project. \
+Reading it is fine; to change it, open a thread in that project and hand the work to it";
+
 /// Parks each approval until `respond`, the bound, cancellation or the turn's end.
 struct RegistryApprovals {
     turn: Arc<LiveTurn>,
@@ -652,8 +656,11 @@ impl ApprovalHandler for RegistryApprovals {
         match self.turn.approval(req, Some(self.timeout), true) {
             Disposition::Run => return ApprovalDecision::AllowOnce,
             Disposition::Refuse => {
+                let cwd = self.turn.cwd.as_deref();
                 return ApprovalDecision::deny(
-                    if self.turn.policy.env_denied(self.turn.cwd.as_deref(), req) {
+                    if self.turn.policy.outside_project(cwd, req).is_some() {
+                        OUTSIDE_REFUSAL
+                    } else if self.turn.policy.env_denied(cwd, req) {
                         ENV_REFUSAL
                     } else {
                         "the request is no longer available"
@@ -1454,6 +1461,7 @@ mod tests {
         .turn_spec();
         spec.cwd = Some(root.path().to_path_buf());
         spec.approval_policy = crate::approvals::ReadPolicy {
+            own_scope: None,
             dial: 80,
             worktree_edits: false,
             commands: Vec::new(),
@@ -1540,6 +1548,7 @@ mod tests {
         .turn_spec();
         ro_spec.cwd = Some(root.path().to_path_buf());
         ro_spec.approval_policy = crate::approvals::ReadPolicy {
+            own_scope: None,
             dial: 80,
             worktree_edits: false,
             commands: Vec::new(),
@@ -1787,6 +1796,7 @@ mod tests {
             .turn_spec();
             spec.cwd = Some(root.clone());
             spec.approval_policy = crate::approvals::ReadPolicy {
+                own_scope: None,
                 dial: 75,
                 worktree_edits: true,
                 commands: Vec::new(),

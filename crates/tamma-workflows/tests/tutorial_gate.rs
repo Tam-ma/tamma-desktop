@@ -742,6 +742,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
     std::fs::write(root.join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
 
     let gated_read_policy = ReadPolicy {
+        own_scope: None,
         dial: effective_dial_before,
         worktree_edits: true,
         commands: vec![vec!["npm".into(), "test".into()]],
@@ -811,6 +812,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
         .unwrap() as u8;
     assert_eq!(effective_dial_after, 75);
     let active_read_policy = ReadPolicy {
+        own_scope: None,
         dial: effective_dial_after,
         worktree_edits: true,
         commands: vec![vec!["npm".into(), "test".into()]],

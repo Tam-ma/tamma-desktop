@@ -2938,6 +2938,7 @@ impl Workflows {
 
     fn approval_policy(&self, wf: &WorkflowRow) -> Result<tamma_providers::approvals::ReadPolicy> {
         Ok(tamma_providers::approvals::ReadPolicy {
+            own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
             worktree_edits: false,
             commands: serde_json::from_value(wf.params["confirmed_commands"].clone())

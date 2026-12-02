@@ -88,37 +88,7 @@ fn invalid(message: &str) -> PortError {
     }
 }
 
-/// `owner/name` from a github.com remote URL (the first one when git lists several):
-/// `https://[user@]github.com/o/r`, `[user@]github.com:o/r` (scp form) and
-/// `ssh://[user@]github.com[:port]/o/r`, with the host in any case.
-pub(crate) fn github_slug(origin: &str) -> Option<String> {
-    let origin = origin.lines().map(str::trim).find(|l| !l.is_empty())?;
-    let (authority, path) = if let Some(rest) = origin
-        .strip_prefix("https://")
-        .or_else(|| origin.strip_prefix("ssh://"))
-        .or_else(|| origin.strip_prefix("git+ssh://"))
-    {
-        rest.split_once('/')?
-    } else if !origin.contains("://") {
-        // scp form: `[user@]host:owner/name`.
-        origin.split_once(':')?
-    } else {
-        return None;
-    };
-    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
-    let host = host.split_once(':').map_or(host, |(h, _)| h);
-    if !host.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
-    let path = path.strip_prefix('/').unwrap_or(path);
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let slug = path.strip_suffix(".git").unwrap_or(path);
-    let mut parts = slug.split('/');
-    match (parts.next(), parts.next(), parts.next()) {
-        (Some(o), Some(n), None) if !o.is_empty() && !n.is_empty() => Some(slug.to_owned()),
-        _ => None,
-    }
-}
+pub(crate) use tamma_providers::own_scope::github_slug;
 
 impl ConnectorIssues {
     fn svc(&self) -> Result<Arc<Connectors>, PortError> {
@@ -146,17 +116,23 @@ impl ConnectorIssues {
         github_slug(&out.text()).ok_or_else(unknown)
     }
 
-    /// The GitHub repository a call may touch: always the project's own `origin`. A named
-    /// repository must be that same one, so a project's Tamma or agents never reach other
-    /// repositories the connected account can see.
+    /// The GitHub repository a call may change: the project folder's own `origin`, or a named
+    /// one the project tracks, so a project's Tamma or agents never change other repositories
+    /// the connected account can see.
     fn scoped_repo(&self, ctx: &IssueContext, named: Option<&str>) -> Result<String, PortError> {
         let own = self.project_repo(ctx.repo_path.as_deref())?;
-        match named {
-            Some(r) if !r.eq_ignore_ascii_case(&own) => Err(invalid(&format!(
-                "Tamma's issue tools work only with this project's repository ({own})."
-            ))),
-            _ => Ok(own),
-        }
+        let Some(named) = named.filter(|r| !r.eq_ignore_ascii_case(&own)) else {
+            return Ok(own);
+        };
+        ctx.tracked_repos
+            .iter()
+            .filter_map(|path| self.project_repo(Some(path)).ok())
+            .find(|slug| slug.eq_ignore_ascii_case(named))
+            .ok_or_else(|| {
+                invalid(&format!(
+                    "Tamma's issue tools change only this project's repositories ({own})."
+                ))
+            })
     }
 
     /// The active Linear account bound to this project. Without a binding there is none:
@@ -202,6 +178,21 @@ impl ConnectorIssues {
         }
         let repo = self.scoped_repo(ctx, issue.repo.as_deref())?;
         Ok(json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number}))
+    }
+
+    /// [`Self::selector`] for a read: any GitHub repository the account can see may be read,
+    /// like any website. Changes stay with the project's own repository.
+    fn read_selector(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Value, PortError> {
+        let own = self.project_repo(ctx.repo_path.as_deref()).ok();
+        match issue.repo.as_deref() {
+            Some(named)
+                if issue.tracker == Tracker::Github
+                    && !own.is_some_and(|own| own.eq_ignore_ascii_case(named)) =>
+            {
+                Ok(json!({"project_id": ctx.project_id, "repo": named, "number": issue.number}))
+            }
+            _ => self.selector(ctx, issue),
+        }
     }
 
     /// Whether an active account of `kind` is connected at all (the connector picks which).
@@ -252,7 +243,7 @@ impl IssueTracker for ConnectorIssues {
     }
 
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Issue, PortError> {
-        let params = self.selector(ctx, issue)?;
+        let params = self.read_selector(ctx, issue)?;
         let v = self
             .svc()?
             .call("tracker.issue.read", PRINCIPAL, params)
@@ -503,6 +494,7 @@ mod tests {
             ctx: IssueContext {
                 project_id: "p1".into(),
                 repo_path: Some(repo),
+                tracked_repos: Vec::new(),
             },
         }
     }
@@ -515,7 +507,7 @@ mod tests {
     }
 
     #[test]
-    fn issue_calls_stay_inside_the_project_repository() {
+    fn issue_changes_stay_inside_the_project_repository() {
         let f = fx();
         let own = f
             .issues
@@ -528,11 +520,13 @@ mod tests {
             .unwrap();
         assert_eq!(same.title, "Broken login");
 
-        let e = f
+        // Reading another repository is fine (the account decides what it can see);
+        // changing it is not.
+        let other = f
             .issues
             .read(&f.ctx, &IssueRef::parse("other/secret#1").unwrap())
-            .unwrap_err();
-        assert!(e.message.contains("only with this project's repository"));
+            .unwrap();
+        assert_eq!(other.reference, "other/secret#1");
         let e = f
             .issues
             .update(
@@ -543,13 +537,53 @@ mod tests {
                 true,
             )
             .unwrap_err();
-        assert!(e.message.contains("only with this project's repository"));
+        assert!(e.message.contains("only this project's repositories"));
         assert!(f
             .fake
             .gh_issue("other/secret", 1)
             .unwrap()
             .comments
             .is_empty());
+
+        // A second repository the project tracks may be changed too.
+        let api = f._dir.path().join("api");
+        std::fs::create_dir(&api).unwrap();
+        let git = f.issues.workspace.as_ref().unwrap().git();
+        git.cmd(&api)
+            .args(["init", "-q", "-b", "main"])
+            .run()
+            .unwrap();
+        git.cmd(&api)
+            .args(["remote", "add", "origin", "https://github.com/acme/api.git"])
+            .run()
+            .unwrap();
+        f.fake
+            .gh_add_issue("acme/api", 3, "Add invoices", "Needed by the app", &[]);
+        let two = IssueContext {
+            tracked_repos: vec![f.ctx.repo_path.clone().unwrap(), api],
+            ..f.ctx.clone()
+        };
+        f.issues
+            .update(
+                &two,
+                &IssueRef::parse("acme/api#3").unwrap(),
+                &comment("on it"),
+                "cmd-2",
+                true,
+            )
+            .unwrap();
+        assert_eq!(f.fake.gh_issue("acme/api", 3).unwrap().comments.len(), 1);
+        let e = f
+            .issues
+            .update(
+                &f.ctx,
+                &IssueRef::parse("acme/api#3").unwrap(),
+                &comment("not tracked here"),
+                "cmd-3",
+                true,
+            )
+            .unwrap_err();
+        assert!(e.message.contains("only this project's repositories"));
         let query = AlertQuery {
             source: AlertSource::Issues,
             labels: vec![],

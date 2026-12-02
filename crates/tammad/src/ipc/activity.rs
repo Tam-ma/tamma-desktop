@@ -642,6 +642,10 @@ fn safe_action_label(action_id: Option<&str>) -> String {
         "shell.run.sandboxed" => "Run a sandboxed command".into(),
         "test.run" => "Run tests".into(),
         "git.read" => "Check repository state".into(),
+        "git.write.outside" => "Change another project's repository".into(),
+        "git.clone" => "Copy a repository into the project".into(),
+        "git.fetch.foreign" => "Pull in another repository".into(),
+        "tracker.write.outside" => "Change another project's issues".into(),
         "worktree.create" => "Create a working copy".into(),
         "git.push" | "git.push.default" => "Push changes".into(),
         "git.push.force.own" | "git.push.force.shared" => "Force-push changes".into(),
@@ -756,6 +760,9 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         Some(ReasonCode::FailureRequiresReview) => "this failure needs your review".into(),
         Some(ReasonCode::CompletionNeedsVerification) => {
             "completion needs your verification".into()
+        }
+        Some(ReasonCode::OutsideProject) => {
+            "this changes another project; that project's own thread does it instead".into()
         }
         None => "the reason was not recorded.".into(),
     }

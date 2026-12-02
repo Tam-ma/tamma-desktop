@@ -442,3 +442,88 @@ fn an_agent_first_used_before_recovery_counts_its_boot_once() {
         2
     );
 }
+
+#[test]
+fn a_project_turn_is_scoped_to_every_repository_the_project_tracks() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    let web = h.base.join("web");
+    let api = h.base.join("api");
+    for dir in [&web, &api] {
+        std::fs::create_dir_all(dir).unwrap();
+        common::git(dir, &["init", "-q", "-b", "main"]);
+        common::git(dir, &["config", "user.name", "Test"]);
+        common::git(dir, &["config", "user.email", "test@example.invalid"]);
+    }
+    let (w, a) = (web.clone(), api.clone());
+    wf.set_project_folder(std::sync::Arc::new(move |_| Ok(Some(w.clone()))));
+    wf.set_project_repos(std::sync::Arc::new(move |p| {
+        Ok(if p == "proj" {
+            vec![web.clone(), a.clone()]
+        } else {
+            vec![]
+        })
+    }));
+    wf.orc_chat(json!({"text": "Hello", "project_id": "proj"}), "local:test")
+        .unwrap();
+    let call = &h.chat.calls()[0];
+    let scope = call.approval_policy.own_scope.as_ref().unwrap();
+    assert!(scope.repos.contains(&api), "{scope:?}");
+}
+
+#[test]
+fn tamma_cancels_and_runs_only_its_own_projects_runs_and_schedules() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.recover().unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let run = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "issue_id": "ISSUE-9", "project_id": "other", "brief": "Plan it."}),
+            "local:test",
+        )
+        .unwrap()["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    wf.schedule_create(
+        json!({"schedule_id": "nightly", "project_id": "other", "definition_id": "adl.triage",
+               "trigger": {"kind": "cron", "expr": "0 3 * * *"}}),
+        "local:test",
+    )
+    .unwrap();
+    let call = |project: &str, tool: &str, args: serde_json::Value| {
+        h.chat.push(ChatReply {
+            text: "ok".into(),
+            tool_calls: vec![ToolCall {
+                tool: tool.into(),
+                args,
+            }],
+            provider_instance_id: None,
+            output_tokens: 1,
+        });
+        wf.orc_chat(json!({"text": "go", "project_id": project}), "local:test")
+            .unwrap()["tool_results"][0]
+            .clone()
+    };
+    for (tool, args) in [
+        ("workflow.cancel", json!({"workflow_id": run})),
+        ("schedule.run_now", json!({"schedule_id": "nightly"})),
+    ] {
+        let out = call("proj", tool, args.clone());
+        assert_eq!(out["status"], "failed", "{out}");
+        assert!(
+            out["reason"].as_str().unwrap().contains("in this project"),
+            "{out}"
+        );
+    }
+    assert_ne!(
+        wf.workflow_status(json!({"workflow_id": run})).unwrap()["status"],
+        "cancelled"
+    );
+    // The run's own project gets past the check (this run already finished by itself).
+    let out = call("other", "workflow.cancel", json!({"workflow_id": run}));
+    assert!(!out.to_string().contains("in this project"), "{out}");
+}

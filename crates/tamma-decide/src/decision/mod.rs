@@ -181,6 +181,8 @@ pub enum ReasonCode {
     FailureRequiresReview,
     CompletionNeedsVerification,
     ReadOnlySummary,
+    /// A project's Tamma aimed a change outside its own project's repositories.
+    OutsideProject,
 }
 
 impl ReasonCode {
@@ -216,6 +218,9 @@ impl ReasonCode {
             Self::FailureRequiresReview => "failure requires review by default rules",
             Self::CompletionNeedsVerification => "completion requires explicit verification",
             Self::ReadOnlySummary => "auto-allowed read-only tool calls during turn",
+            Self::OutsideProject => {
+                "outside-project: changes go through the other project's own thread"
+            }
         }
     }
 }

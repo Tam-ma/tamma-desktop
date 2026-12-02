@@ -1290,6 +1290,7 @@ impl Workflows {
             let ctx = crate::issues::IssueContext {
                 project_id: row.project_id.clone(),
                 repo_path: self.known_project_folder(&row.project_id)?,
+                tracked_repos: Vec::new(),
             };
             // A tracker that cannot answer now is asked again on the next tick.
             let Ok(found) = self.issue_sources().read(&ctx, &issue) else {

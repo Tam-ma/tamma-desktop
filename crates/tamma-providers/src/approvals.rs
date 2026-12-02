@@ -121,6 +121,9 @@ pub struct ReadPolicy {
     #[serde(default)]
     pub worktree_edits: bool,
     pub commands: Vec<Vec<String>>,
+    /// Set for a project's Tamma: its writes must stay inside these repositories.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_scope: Option<crate::own_scope::OwnScope>,
 }
 
 impl ReadPolicy {
@@ -381,6 +384,7 @@ impl ReadPolicy {
 
         // 5i: the environment access floor rides next to the action and only ever raises it.
         let floor = crate::env_access::floor_entry(root, req);
+        let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level.max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
         });
@@ -389,6 +393,7 @@ impl ReadPolicy {
             && !entry.is_always_human()
             && !entry.out_of_scope
             && !entry.force_human
+            && outside.is_none()
             && self.dial >= effective_level
         {
             PolicyDisposition::Run
@@ -415,7 +420,7 @@ impl ReadPolicy {
             kind: DecisionKind::ToolApproval,
             action: ActionRef {
                 primary: entry,
-                additional: floor.into_iter().collect(),
+                additional: floor.into_iter().chain(outside).collect(),
             },
             concrete: LocalContext {
                 subject_id: Some(req.request_id.clone()),
@@ -434,6 +439,22 @@ impl ReadPolicy {
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         crate::env_access::denied(root, req)
+    }
+
+    /// The refused entry when a project's Tamma aims a write outside its own project.
+    pub fn outside_project(
+        &self,
+        root: Option<&Path>,
+        req: &ApprovalRequest,
+    ) -> Option<ActionEntry> {
+        let key = self.own_scope.as_ref()?.outside_write(root, req)?;
+        Some(crate::own_scope::refusal(key))
+    }
+
+    /// True when no person may allow this request (the environment floor, or a write
+    /// outside the project by its Tamma).
+    pub fn refused(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        self.env_denied(root, req) || self.outside_project(root, req).is_some()
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -1478,6 +1499,7 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(tmp.path(), root.join("link")).unwrap();
         let mut policy = ReadPolicy {
+            own_scope: None,
             dial: 75,
             worktree_edits: false,
             commands: vec![vec!["cargo".into(), "test".into()]],
@@ -1833,6 +1855,7 @@ mod tests {
             assert!(is_governance_command(cmd), "expected governance: {cmd}");
             for dial in [0u8, 70, 75, 90, 100] {
                 let policy = ReadPolicy {
+                    own_scope: None,
                     dial,
                     worktree_edits: true,
                     // Even if someone tried to add it to confirmed project commands, it must be refused.
@@ -1924,6 +1947,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
     let root = tempfile::tempdir().unwrap();
     std::fs::write(root.path().join("readme.txt"), "hi").unwrap();
     let policy = ReadPolicy {
+        own_scope: None,
         dial: 75,
         worktree_edits: false,
         commands: vec![vec!["cargo".into(), "test".into()]],
@@ -1996,6 +2020,7 @@ fn tool_approval_classifier_routes_through_decision_module_without_leaking_concr
 
     // 2. Dynamic MCP tool -> ALWAYS_HUMAN -> escalates even at dial 100, and hides tool name.
     let high_policy = ReadPolicy {
+        own_scope: None,
         dial: 100,
         worktree_edits: true,
         commands: Vec::new(),
@@ -2081,6 +2106,7 @@ fn v2_shell_classification_is_shadow_only() {
     // At dial 50: v2 classifies `ls -la` at level 1 (< 50), but legacy `TOOL_APPROVAL_LEVEL` is 75
     // -> must escalate because the existing path still decides.
     let mid_policy = ReadPolicy {
+        own_scope: None,
         dial: 50,
         worktree_edits: true,
         commands: Vec::new(),
@@ -2100,6 +2126,7 @@ fn v2_shell_classification_is_shadow_only() {
     // At dial 100 with worktree_edits=true: v2 classifies `mkdir sub` at level 25, but legacy
     // `classify_shell` treats `mkdir` as OutOfScope -> must still escalate.
     let high_policy = ReadPolicy {
+        own_scope: None,
         dial: 100,
         worktree_edits: true,
         commands: Vec::new(),
@@ -2136,6 +2163,7 @@ async fn live_shell_decision_is_identical_with_and_without_shadow() {
     ];
     for dial in [0u8, 44, 74, 75, 100] {
         let policy = ReadPolicy {
+            own_scope: None,
             dial,
             worktree_edits: true,
             commands: vec![vec!["cargo".into(), "test".into()]],

@@ -373,6 +373,23 @@ impl Planned {
         }
     }
 
+    /// GitHub repositories this call changes, named outright (`owner/name#12`). Reads are
+    /// not listed: reading another repository is fine.
+    fn changed_repos(&self) -> Vec<&str> {
+        let refs: Vec<&IssueRef> = match self {
+            Planned::IssueUpdate(r, change, _) => std::iter::once(r)
+                .chain(change.set_parent.as_ref())
+                .collect(),
+            Planned::IssueCreate(new, _) => new.parent.iter().collect(),
+            Planned::Work(r) => vec![r],
+            _ => Vec::new(),
+        };
+        refs.into_iter()
+            .filter(|r| r.tracker == Tracker::Github)
+            .filter_map(|r| r.repo.as_deref())
+            .collect()
+    }
+
     /// A watcher that starts work on the issues it finds.
     fn starts_work(&self) -> bool {
         matches!(
@@ -767,7 +784,28 @@ impl Workflows {
                 "reason": "Agents cannot file or look for issues yet. Ask Tamma in the project chat instead.",
             }));
         }
-        let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
+        let (mut req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
+        // A project's Tamma changes only its own project's issues: another project's work
+        // goes through that project's own thread.
+        if matches!(caller, ToolCaller::Tamma { .. }) {
+            let changed = planned.changed_repos();
+            if !changed.is_empty() {
+                let own = tamma_providers::own_scope::OwnScope {
+                    repos: self.project_repos(&project_id)?,
+                }
+                .github_slugs();
+                if changed
+                    .iter()
+                    .any(|r| !own.contains(&r.to_ascii_lowercase()))
+                {
+                    req.action
+                        .additional
+                        .push(tamma_providers::own_scope::refusal(
+                            tamma_providers::own_scope::TRACKER_WRITE,
+                        ));
+                }
+            }
+        }
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
         let confirmed = matches!(
             caller,
@@ -842,6 +880,7 @@ impl Workflows {
             Ok(IssueContext {
                 project_id: project_id.to_owned(),
                 repo_path: self.known_project_folder(project_id)?,
+                tracked_repos: self.project_repos(project_id)?,
             })
         };
         let port = |e: crate::ports::PortError| {

@@ -397,6 +397,7 @@ mod tests {
         IssueContext {
             project_id: "p1".into(),
             repo_path: None,
+            tracked_repos: Vec::new(),
         }
     }
 
