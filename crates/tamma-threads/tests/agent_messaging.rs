@@ -423,12 +423,15 @@ fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
         "{thread}"
     );
 
-    // A person's own message runs it.
-    ok(
+    assert_eq!(thread["work_state"], "idle", "held, not shown as working");
+    // A person's own message, sent with no mode, queues (not a steer for a turn nobody
+    // runs) and runs it.
+    let sent = ok(
         &t,
-        "thread.queue",
+        "thread.send",
         json!({"thread_id": target, "text": "go ahead"}),
     );
+    assert_eq!(sent["mode"], "queue", "{sent}");
     let t = Arc::new(t);
     let driver = {
         let t = t.clone();

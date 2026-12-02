@@ -2117,6 +2117,27 @@ impl Workflows {
 
     fn drive_step(&self, wf: &WorkflowRow) -> Result<Option<String>> {
         let now = self.now();
+        // An escalated question waits for its answer first, before any stage or the done check.
+        if let Some(id) = wf
+            .escalation
+            .as_ref()
+            .and_then(|v| v["user_escalation_bookmark"].as_str())
+        {
+            let bm = self
+                .read(|c| get_bookmark(c, id))?
+                .ok_or_else(|| WorkflowError::internal("missing escalation task"))?;
+            if bm.is_open() {
+                return Ok(Some("escalated".into()));
+            }
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
+                     WHERE workflow_id = ?1 AND generation = ?2 AND status = 'escalated'",
+                    params![wf.workflow_id, wf.generation, now],
+                )?;
+                Ok(())
+            })?;
+        }
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
             // The completion check runs tests and a model check: it waits for the tutorial too.
             match self.tutorial_hold(wf, "completion")? {
@@ -2256,26 +2277,6 @@ impl Workflows {
                 return Ok(Some("waiting".into()));
             }
             return Ok(None);
-        }
-        if let Some(id) = wf
-            .escalation
-            .as_ref()
-            .and_then(|v| v["user_escalation_bookmark"].as_str())
-        {
-            let bm = self
-                .read(|c| get_bookmark(c, id))?
-                .ok_or_else(|| WorkflowError::internal("missing escalation task"))?;
-            if bm.is_open() {
-                return Ok(Some("escalated".into()));
-            }
-            self.tx(|tx| {
-                tx.execute(
-                    "UPDATE workflows SET status = 'running', escalation = NULL, updated_at = ?3
-                     WHERE workflow_id = ?1 AND generation = ?2 AND status = 'escalated'",
-                    params![wf.workflow_id, wf.generation, now],
-                )?;
-                Ok(())
-            })?;
         }
         if let Some(id) = wf
             .escalation
@@ -3229,8 +3230,7 @@ impl Workflows {
     /// `None` once the tutorial is finished, or once a person has said yes to this step.
     fn tutorial_hold(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Option<Step>> {
         if self.unprompted_work_allowed()? {
-            self.settle_tutorial_hold(wf, stage_id)?;
-            return Ok(None);
+            return self.settle_tutorial_hold(wf, stage_id);
         }
         self.action_gate_human_required(
             wf,
@@ -3243,8 +3243,10 @@ impl Workflows {
     }
 
     /// Once the tutorial is finished, a "Run the next step" question it raised needs no answer:
-    /// close it and take it out of Needs you, so the run carries on without a stale task.
-    fn settle_tutorial_hold(&self, wf: &WorkflowRow, stage_id: &str) -> Result<()> {
+    /// close it and take it out of Needs you, so the run carries on without a stale task. A
+    /// question the person already answered keeps their answer: anything but yes (declined,
+    /// or asked for changes) stops the run, exactly as any other approval does.
+    fn settle_tutorial_hold(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Option<Step>> {
         let id = crate::tasks::bookmark_id(
             &wf.workflow_id,
             wf.generation,
@@ -3253,24 +3255,38 @@ impl Workflows {
             &format!("g{}", wf.generation),
             0,
         );
-        let open =
-            self.read(|c| Ok(crate::tasks::get_bookmark(c, &id)?.is_some_and(|b| b.is_open())))?;
-        if !open {
-            return Ok(());
+        let Some(bm) = self.read(|c| crate::tasks::get_bookmark(c, &id))? else {
+            return Ok(None);
+        };
+        if !bm.is_open() {
+            return Ok(
+                match bm.response.as_ref().and_then(|r| r["decision"].as_str()) {
+                    Some("accept") => None,
+                    _ => Some(Step::Rejected {
+                        reason: "The approval request was declined.".into(),
+                    }),
+                },
+            );
         }
         let now = self.now();
-        self.tx(|tx| {
-            if crate::tasks::consume_bookmark(
+        let closed_here = self.tx(|tx| {
+            let consumed = crate::tasks::consume_bookmark(
                 tx,
                 &id,
                 "tutorial",
                 &json!({"decision": "accept", "reason": "tutorial_finished"}),
                 &now,
-            )? {
+            )?;
+            if consumed {
                 crate::tasks::cancel_task_for_bookmark(tx, &id, &now)?;
             }
-            Ok(())
-        })
+            Ok(consumed)
+        })?;
+        if closed_here {
+            return Ok(None);
+        }
+        // The person answered it meanwhile: their answer stands.
+        self.settle_tutorial_hold(wf, stage_id)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -561,3 +561,82 @@ fn finishing_the_tutorial_lets_a_held_done_check_run_without_a_stale_question() 
         "the held question was closed"
     );
 }
+
+#[test]
+fn declining_a_held_step_after_finishing_the_tutorial_still_stops_the_run() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open_before_tutorial();
+    let s = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-8", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"], "title": "Add greeting"}), "local:test").unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+    // The person finishes the tutorial, then says no to the card still in Needs you.
+    wf.governance_tutorial_complete(complete(75), "local-uid:501")
+        .unwrap();
+    let r = respond(&wf, &task, "reject", json!({}));
+    assert_eq!(r["workflow"]["status"], "rejected", "{r}");
+    assert!(h.agent.calls().is_empty(), "the declined step did not run");
+    assert!(h.forge.performed().is_empty());
+}
+
+#[test]
+fn declining_a_held_done_check_after_finishing_the_tutorial_still_stops_the_run() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, id, task) = run_to_completion_hold(&h, &repo);
+    wf.governance_tutorial_complete(complete(75), "local-uid:501")
+        .unwrap();
+    let runs_before = h.runner.calls().len();
+    let r = respond(&wf, &task, "reject", json!({}));
+    assert_eq!(r["workflow"]["status"], "rejected", "{r}");
+    assert_eq!(status(&wf, &id)["status"], "rejected");
+    assert_eq!(
+        h.runner.calls().len(),
+        runs_before,
+        "the done check did not run"
+    );
+}
+
+/// An escalated done-check question waits for its answer, whichever order things happen in.
+#[test]
+fn an_escalated_done_check_waits_for_its_answer() {
+    for finish_first in [false, true] {
+        let (h, repo) = Harness::new().with_git();
+        let (wf, id, task) = run_to_completion_hold(&h, &repo);
+        let r = respond(&wf, &task, "escalate", json!({}));
+        assert_eq!(r["workflow"]["status"], "escalated", "{r}");
+        if finish_first {
+            wf.governance_tutorial_complete(complete(75), "local-uid:501")
+                .unwrap();
+        }
+        let runs_before = h.runner.calls().len();
+        // Something drives it again before the escalation is answered (a restart, a resume).
+        wf.drive(&id).unwrap();
+        assert_eq!(
+            status(&wf, &id)["status"],
+            "escalated",
+            "finish_first={finish_first}"
+        );
+        assert_eq!(
+            h.runner.calls().len(),
+            runs_before,
+            "the done check did not run"
+        );
+        drop(wf);
+        let wf = h.open_before_tutorial();
+        wf.recover().unwrap();
+        assert_eq!(
+            status(&wf, &id)["status"],
+            "escalated",
+            "finish_first={finish_first}"
+        );
+        assert_eq!(h.runner.calls().len(), runs_before);
+
+        // Answering it decides.
+        let esc = pending_task(&wf, &id);
+        let r = respond(&wf, &esc, "accept", json!({}));
+        assert_eq!(
+            r["workflow"]["status"], "completed",
+            "finish_first={finish_first}: {r}"
+        );
+    }
+}

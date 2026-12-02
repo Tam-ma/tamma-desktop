@@ -924,7 +924,9 @@ impl Threads {
         if requested == "auto" {
             out["requested_mode"] = json!("auto");
         }
-        if out["mode"] == "queue" {
+        // A steer joins the next turn. When nothing is driving the thread, start that turn, so
+        // the message is never left waiting for a drive that is not coming.
+        if out["mode"] == "queue" || (out["mode"] == "steer" && !running) {
             self.kick(&p.thread_id);
         }
         Ok(out)
@@ -1299,7 +1301,7 @@ impl Threads {
         let automation_on = !self.cfg.auto_drive || self.cfg.governance.automation_on();
         for t in kicks {
             if !automation_on {
-                self.note_resume_blocked(&t, crate::service::TUTORIAL_WAIT)?;
+                self.park_for_tutorial(&t)?;
                 continue;
             }
             self.kick(&t);
@@ -1358,6 +1360,20 @@ impl Threads {
     }
 
     /// A parked thread may not resume on its own any more: say why on the thread, once.
+    /// Holds a thread until the automation tutorial is finished: nothing is driving it, so it
+    /// shows as idle (like a limit wait) with a note, and the person's next message (sent in
+    /// any mode) queues and starts a turn.
+    pub(crate) fn park_for_tutorial(&self, thread_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            if row.work_state == "working" {
+                set_state(tx, &mut row, "idle")?;
+            }
+            Ok(())
+        })?;
+        self.note_resume_blocked(thread_id, crate::service::TUTORIAL_WAIT)
+    }
+
     pub(crate) fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
@@ -1542,16 +1558,17 @@ impl Threads {
                 .optional()?)
             })?
             .is_some_and(|kind| kind == "agent")
-            // A person's queued message means a person asked: the thread runs.
+            // A person's waiting message (queued, or a steer for the next turn) means a person
+            // asked: the thread runs.
             && !self.read(|c| {
                 Ok(c.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state = 'queued' AND sender_kind = 'user')",
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state IN ('queued', 'pending') AND sender_kind = 'user')",
                     [thread_id],
                     |r| r.get::<_, bool>(0),
                 )?)
             })?;
         if agent_head {
-            self.note_resume_blocked(thread_id, crate::service::TUTORIAL_WAIT)?;
+            self.park_for_tutorial(thread_id)?;
             return Ok(None);
         }
         self.tx(|tx| {

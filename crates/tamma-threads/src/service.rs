@@ -357,7 +357,7 @@ impl Threads {
             for t in requeue {
                 // Resuming after a restart is work nobody asked for at that moment.
                 if !automation_on {
-                    self.note_resume_blocked(&t, TUTORIAL_WAIT)?;
+                    self.park_for_tutorial(&t)?;
                     continue;
                 }
                 self.kick(&t);
