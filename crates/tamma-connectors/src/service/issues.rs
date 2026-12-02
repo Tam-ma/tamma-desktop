@@ -5,7 +5,8 @@
 //! * `tracker.issue.update` — state, labels, a comment and a pull request link, through the
 //!   governed mutation protocol (idempotent by `command_id`).
 //! * `tracker.issue.search` — issues (or open security alerts) matching a small query, for
-//!   alert watchers. Returns keys and update times only.
+//!   alert watchers and for finding work. Returns keys, titles, labels and update times (and
+//!   an alert's severity), never body text.
 //!
 //! GitHub reads go to the provider; Linear reads come from the offline cache. Linear updates
 //! are not offered here yet (the Linear tools take provider ids, not names).
@@ -213,6 +214,38 @@ fn gh_linked_prs(api: &Api<'_>, repo: &str, number: u64) -> Result<Vec<Value>> {
         out.push(json!({"reference": reference, "url": s(src, "html_url"), "state": state}));
     }
     Ok(out)
+}
+
+fn linear_closed(e: &cache::Entity) -> bool {
+    matches!(e.state.as_deref(), Some("completed" | "canceled"))
+}
+
+/// A cached Linear issue's open sub-issues, milestone name and parent key.
+fn linear_relations(
+    c: &rusqlite::Connection,
+    account_id: &str,
+    issue: &cache::Entity,
+) -> Result<(u64, Option<String>, Option<String>)> {
+    let mut open_children = 0u64;
+    for id in cache::sources(c, account_id, &issue.external_id, "parent")? {
+        if cache::get(c, account_id, "issue", &id)?
+            .is_some_and(|child| !child.tombstone && !linear_closed(&child))
+        {
+            open_children += 1;
+        }
+    }
+    let live = |kind: &str, id: &str| -> Result<Option<cache::Entity>> {
+        Ok(cache::get(c, account_id, kind, id)?.filter(|e| !e.tombstone))
+    };
+    let mut milestone = None;
+    if let Some(id) = cache::targets(c, account_id, &issue.external_id, "milestone")?.first() {
+        milestone = live("milestone", id)?.map(|m| m.title);
+    }
+    let mut parent = None;
+    if let Some(id) = cache::targets(c, account_id, &issue.external_id, "parent")?.first() {
+        parent = live("issue", id)?.and_then(|p| p.key);
+    }
+    Ok((open_children, milestone, parent))
 }
 
 impl Connectors {
@@ -551,8 +584,17 @@ impl Connectors {
                     .flatten()
                     .filter(|i| !i["pull_request"].is_object())
                     .map(|i| {
+                        // Open sub-issues, from GitHub's sub-issue summary when it has one.
+                        let sub = &i["sub_issues_summary"];
+                        let open_children = sub["total"]
+                            .as_u64()
+                            .unwrap_or(0)
+                            .saturating_sub(sub["completed"].as_u64().unwrap_or(0));
                         json!({"key": format!("#{}", i["number"].as_u64().unwrap_or(0)),
-                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i)})
+                               "title": s(i, "title"),
+                               "updated_at": s(i, "updated_at"), "labels": gh_labels(i),
+                               "milestone": i["milestone"]["title"].as_str(),
+                               "open_children": open_children})
                     })
                     .collect();
                 Ok(json!({"items": items}))
@@ -573,7 +615,11 @@ impl Connectors {
                     .into_iter()
                     .flatten()
                     .map(|a| {
-                        json!({"key": format!("alert:{}", a["number"].as_u64().unwrap_or(0)),
+                        let number = a["number"].as_u64().unwrap_or(0);
+                        json!({"key": format!("alert:{number}"), "number": number,
+                               "title": s(&a["security_advisory"], "summary"),
+                               "severity": a["security_advisory"]["severity"].as_str(),
+                               "url": s(a, "html_url"),
                                "updated_at": s(a, "updated_at"), "labels": []})
                     })
                     .collect();
@@ -596,10 +642,10 @@ impl Connectors {
                     limit: 500,
                 };
                 let (rows, _) = self.read(|c| cache::query(c, &acct, &filter))?;
-                let items: Vec<Value> = rows
+                let matching: Vec<cache::Entity> = rows
                     .into_iter()
                     .filter(|e| {
-                        let closed = matches!(e.state.as_deref(), Some("completed" | "canceled"));
+                        let closed = linear_closed(e);
                         match state.as_str() {
                             "open" => !closed,
                             "closed" => closed,
@@ -617,12 +663,26 @@ impl Connectors {
                             .iter()
                             .all(|l| have.iter().any(|h| h.eq_ignore_ascii_case(l)))
                     })
-                    .map(|e| {
-                        json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
-                               "updated_at": e.source_version,
-                               "labels": e.fields["labels"].as_array().cloned().unwrap_or_default()})
-                    })
                     .collect();
+                // One read of the cache for every item's relations.
+                let items: Vec<Value> = self.read(|c| {
+                    matching
+                        .iter()
+                        .map(|e| {
+                            let (open_children, milestone, parent) =
+                                linear_relations(c, &acct, e)?;
+                            Ok(
+                                json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
+                                   "title": e.title,
+                                   "updated_at": e.source_version,
+                                   "labels": e.fields["labels"].as_array().cloned().unwrap_or_default(),
+                                   "open_children": open_children,
+                                   "milestone": milestone,
+                                   "parent": parent}),
+                            )
+                        })
+                        .collect()
+                })?;
                 Ok(json!({"items": items}))
             }
             (None, "security_alerts") => Err(ConnectorError::invalid(

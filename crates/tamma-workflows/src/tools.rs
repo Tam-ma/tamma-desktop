@@ -30,7 +30,8 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::shipped_catalog;
 use crate::issues::{
-    AlertQuery, AlertSource, IssueChange, IssueContext, IssueRef, IssueState, Tracker,
+    AlertQuery, AlertRef, AlertSource, AlertTriageState, FindKind, FindQuery, IssueChange,
+    IssueContext, IssueRef, IssueState, NewIssue, Tracker, WorkItem, MAX_FIND,
 };
 use crate::service::{new_id, Workflows};
 use crate::watch::{alert_interval, one_off_at, validate_glob, WatchSpec};
@@ -62,7 +63,21 @@ pub const BUILTIN_TOOLS: &[BuiltinTool] = &[
         action_id: "tool:issue.update",
         read_only: false,
         step: "Update the issue",
-        description: "Comment on an issue, open or close it, add or remove labels, or link a pull request. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr.",
+        description: "Comment on an issue, open or close it, add or remove labels, link a pull request, set or clear its parent issue, or mark it as being triaged. Args: issue, and any of comment, state (open|closed), labels_add, labels_remove, link_pr, parent, clear_parent, triaging (true|false).",
+    },
+    BuiltinTool {
+        name: "issue.create",
+        action_id: "tool:issue.create",
+        read_only: false,
+        step: "Create an issue",
+        description: "File a new issue in the project's tracker (or under a parent issue, in the parent's tracker). Args: title, and any of body, labels, parent, source_alert (dependabot:owner/repo#5).",
+    },
+    BuiltinTool {
+        name: "issue.find",
+        action_id: "tool:issue.find",
+        read_only: true,
+        step: "Find issues",
+        description: "List issues ready for Tamma to work on, or issues and security alerts nobody has triaged, across every tracker the project has. Args: kind (ready|untriaged), limit (1-50).",
     },
     BuiltinTool {
         name: "watch.file",
@@ -194,11 +209,12 @@ impl Labels {
                     "labels must be 1–100 printable characters",
                 ));
             }
-            if !out.iter().any(|x: &String| x == l) {
+            // Label names are compared without case, as trackers do.
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(l)) {
                 out.push(l.to_owned());
             }
         }
-        if out.len() > 20 {
+        if out.len() > MAX_LABELS {
             return Err(WorkflowError::invalid("at most 20 labels at once"));
         }
         Ok(out)
@@ -232,8 +248,46 @@ struct IssueUpdateArgs {
     #[serde(default)]
     link_pr: Option<String>,
     #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    clear_parent: Option<bool>,
+    #[serde(default)]
+    triaging: Option<bool>,
+    #[serde(default)]
     command_id: Option<String>,
 }
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueCreateArgs {
+    title: String,
+    #[serde(default)]
+    body: Option<String>,
+    #[serde(default)]
+    labels: Labels,
+    #[serde(default)]
+    parent: Option<String>,
+    #[serde(default)]
+    source_alert: Option<String>,
+    #[serde(default)]
+    command_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueFindArgs {
+    kind: String,
+    #[serde(default)]
+    limit: Option<u64>,
+}
+
+/// Most labels one call adds or removes (the trackers' own limit).
+const MAX_LABELS: usize = 20;
+/// Longest issue title and body Tamma files.
+const MAX_NEW_TITLE: usize = 256;
+const MAX_NEW_BODY: usize = 32_000;
+/// Items `issue.find` returns when no limit is given.
+const DEFAULT_FIND: usize = 20;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -296,6 +350,8 @@ struct CancelArgs {
 enum Planned {
     IssueRead(IssueRef),
     IssueUpdate(IssueRef, IssueChange, Option<String>),
+    IssueCreate(NewIssue, Option<String>),
+    IssueFind(FindQuery),
     Work(IssueRef),
     Watch(WatchSpec, String),
     List,
@@ -310,9 +366,10 @@ impl Planned {
             Planned::IssueRead(r) | Planned::IssueUpdate(r, ..) | Planned::Work(r) => {
                 Some(r.display())
             }
+            Planned::IssueCreate(new, _) => new.parent.as_ref().map(IssueRef::display),
             Planned::Cancel(id) => Some(id.clone()),
             Planned::Watch(_, label) => Some(label.clone()),
-            Planned::List | Planned::Limits => None,
+            Planned::List | Planned::Limits | Planned::IssueFind(_) => None,
         }
     }
 
@@ -375,22 +432,111 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                 }
                 other => other,
             };
+            let set_parent = match a.parent.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(p) => Some(IssueRef::parse(p)?),
+            };
+            let clear_parent = a.clear_parent.unwrap_or(false);
+            if set_parent.is_some() && clear_parent {
+                return Err(WorkflowError::invalid(
+                    "give either `parent` or `clear_parent`, not both",
+                ));
+            }
+            let labels_add = a.labels_add.list()?;
+            let labels_remove = a.labels_remove.list()?;
+            // The triaging marker is a label on GitHub and Linear: it counts toward the cap.
+            let with_marker = |labels: &[String], marked: bool| {
+                labels.len()
+                    + usize::from(
+                        marked
+                            && !labels
+                                .iter()
+                                .any(|l| l.eq_ignore_ascii_case(crate::issues::TRIAGING_LABEL)),
+                    )
+            };
+            if with_marker(&labels_add, a.triaging == Some(true)) > MAX_LABELS
+                || with_marker(&labels_remove, a.triaging == Some(false)) > MAX_LABELS
+            {
+                return Err(WorkflowError::invalid(
+                    "at most 20 labels at once, counting the triaging marker: add or remove at most 19 with `triaging`",
+                ));
+            }
             let change = IssueChange {
                 state,
-                labels_add: a.labels_add.list()?,
-                labels_remove: a.labels_remove.list()?,
+                labels_add,
+                labels_remove,
                 comment,
                 link_pr,
+                set_parent,
+                clear_parent,
+                triaging: a.triaging,
             };
             if change.is_empty() {
                 return Err(WorkflowError::invalid(
-                    "say what to change: comment, state, labels_add, labels_remove or link_pr",
+                    "say what to change: comment, state, labels_add, labels_remove, link_pr, parent, clear_parent or triaging",
                 ));
             }
             if let Some(cid) = &a.command_id {
                 crate::service::stable_id("command_id", cid)?;
             }
             Planned::IssueUpdate(issue, change, a.command_id)
+        }
+        "issue.create" => {
+            let a: IssueCreateArgs = parse(args)?;
+            let title = a.title.trim().to_owned();
+            if title.is_empty()
+                || title.chars().count() > MAX_NEW_TITLE
+                || title.chars().any(char::is_control)
+            {
+                return Err(WorkflowError::invalid(format!(
+                    "`title` must be 1-{MAX_NEW_TITLE} characters on one line"
+                )));
+            }
+            let body = a.body.unwrap_or_default();
+            if body.chars().count() > MAX_NEW_BODY {
+                return Err(WorkflowError::invalid(format!(
+                    "`body` exceeds {MAX_NEW_BODY} characters"
+                )));
+            }
+            let parent = match a.parent.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(p) => Some(IssueRef::parse(p)?),
+            };
+            let source_alert = match a.source_alert.as_deref().map(str::trim) {
+                None | Some("") => None,
+                Some(raw) => Some(AlertRef::parse(raw)?),
+            };
+            if let Some(cid) = &a.command_id {
+                crate::service::stable_id("command_id", cid)?;
+            }
+            Planned::IssueCreate(
+                NewIssue {
+                    title,
+                    body,
+                    labels: a.labels.list()?,
+                    parent,
+                    source_alert,
+                },
+                a.command_id,
+            )
+        }
+        "issue.find" => {
+            let a: IssueFindArgs = parse(args)?;
+            let kind = match a.kind.trim() {
+                "ready" => FindKind::Ready,
+                "untriaged" => FindKind::Untriaged,
+                _ => return Err(WorkflowError::invalid("`kind` must be ready or untriaged")),
+            };
+            let limit = match a.limit {
+                None => DEFAULT_FIND,
+                Some(n) if (1..=MAX_FIND as u64).contains(&n) => n as usize,
+                Some(_) => {
+                    return Err(WorkflowError::invalid(format!(
+                        "`limit` must be 1-{MAX_FIND}"
+                    )))
+                }
+            };
+            Planned::IssueFind(FindQuery { kind, limit })
         }
         "watch.file" => {
             let a: WatchFileArgs = parse(args)?;
@@ -610,6 +756,17 @@ impl Workflows {
                 "reason": "Agents cannot take on issues. Ask Tamma in the project chat instead.",
             }));
         }
+        // Filing and finding issues are not open to agents yet.
+        if matches!(planned, Planned::IssueCreate(..) | Planned::IssueFind(_))
+            && matches!(caller, ToolCaller::Agent { .. })
+        {
+            return Ok(json!({
+                "tool": tool.name,
+                "action_id": tool.action_id,
+                "status": "denied",
+                "reason": "Agents cannot file or look for issues yet. Ask Tamma in the project chat instead.",
+            }));
+        }
         let (req, dial) = self.tool_request(&project_id, tool, planned.subject())?;
         let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
         let confirmed = matches!(
@@ -705,12 +862,18 @@ impl Workflows {
         );
         match planned {
             Planned::IssueRead(issue) => {
-                let found = self.issue_tracker().read(&ctx()?, &issue).map_err(port)?;
+                let found = self.issue_sources().read(&ctx()?, &issue).map_err(port)?;
                 self.tool_event(caller, tool, json!({"issue": found.reference, "comments": found.comments.len(), "linkedPrs": found.linked_prs.len()}))?;
                 Ok(found.to_tool_json())
             }
             Planned::Work(issue) => self.intake_run(caller, &issue, claim),
             Planned::IssueUpdate(issue, change, command_id) => {
+                // A bare number means the project's own tracker; resolve it first so the
+                // intake records below use the same key as the issue they describe.
+                let issue = match ctx() {
+                    Ok(c) => self.issue_sources().resolve(&c, &issue),
+                    Err(_) => issue,
+                };
                 // Tamma and agents close an issue only with the one close a "done" completion
                 // check permits (see `crate::intake`), taken before the tracker is called. A
                 // person at Tamma Desktop may close it themselves.
@@ -738,7 +901,7 @@ impl Workflows {
                 };
                 let out =
                     match self
-                        .issue_tracker()
+                        .issue_sources()
                         .update(&ctx, &issue, &change, &command_id, confirmed)
                     {
                         Ok(out) => out,
@@ -769,9 +932,51 @@ impl Workflows {
                 )?;
                 Ok(out)
             }
+            Planned::IssueCreate(new, command_id) => {
+                let command_id = command_id.unwrap_or_else(|| format!("issue-create-{}", new_id()));
+                let ctx = ctx()?;
+                let created = self
+                    .issue_sources()
+                    .create(&ctx, &new, &command_id, confirmed)
+                    .map_err(port)?;
+                if let Some(alert) = &new.source_alert {
+                    self.alert_triage_mark(
+                        project_id,
+                        alert,
+                        AlertTriageState::Converted,
+                        Some(&created.reference),
+                    )?;
+                }
+                self.tool_event(
+                    caller,
+                    tool,
+                    json!({"issue": created.reference, "tracker": created.tracker, "new": new.summary()}),
+                )?;
+                Ok(json!({
+                    "tracker": created.tracker,
+                    "reference": created.reference,
+                    "url": created.url,
+                    "state": created.state,
+                    "parent": created.parent,
+                }))
+            }
+            Planned::IssueFind(query) => {
+                let found = self.issue_find(&ctx()?, &query)?;
+                let alerts = found
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i, WorkItem::Alert(_)))
+                    .count();
+                self.tool_event(
+                    caller,
+                    tool,
+                    json!({"kind": query.kind, "issues": found.items.len() - alerts, "alerts": alerts, "failedSources": found.notes.len()}),
+                )?;
+                Ok(found.to_tool_json())
+            }
             Planned::Watch(spec, label) => {
                 if let WatchSpec::Alert { query, .. } = &spec {
-                    self.issue_tracker()
+                    self.issue_sources()
                         .check_query(&ctx()?, query)
                         .map_err(port)?;
                 }
@@ -859,6 +1064,55 @@ mod tests {
             );
             assert_eq!(t.read_only, d.risk == "read-only", "{}", t.name);
         }
+    }
+
+    #[test]
+    fn the_triaging_marker_counts_toward_the_label_cap() {
+        let update = builtin_tool("issue.update").unwrap();
+        let labels = |n: usize| (0..n).map(|i| format!("l{i}")).collect::<Vec<_>>();
+        let e = plan(
+            update,
+            json!({"issue": "#1", "labels_add": labels(20), "triaging": true}),
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("counting the triaging marker"),
+            "{}",
+            e.message
+        );
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_remove": labels(20), "triaging": false}),
+            0
+        )
+        .is_err());
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_add": labels(19), "triaging": true}),
+            0
+        )
+        .is_ok());
+        // Naming the marker itself does not count it twice.
+        let mut with_marker = labels(19);
+        with_marker.push("TAMMA:TRIAGING".into());
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_add": with_marker, "triaging": true}),
+            0
+        )
+        .is_ok());
+        // Twenty without the marker is still fine, and names differing only in case are one.
+        assert!(plan(update, json!({"issue": "#1", "labels_add": labels(20)}), 0).is_ok());
+        let Planned::IssueUpdate(_, change, _) = plan(
+            update,
+            json!({"issue": "#1", "labels_add": "Bug, bug, BUG"}),
+            0,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(change.labels_add, ["Bug"]);
     }
 
     #[test]

@@ -212,8 +212,8 @@ pub struct Workflows {
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
     /// Runs a woken project's Tamma (installed by the host; `None` = wakes wait for recovery).
     pub(crate) waker: Mutex<Option<crate::watch::Waker>>,
-    /// The issue tracker behind `issue.*` and alert watchers (installed by the host).
-    pub(crate) issues: Mutex<Option<Arc<dyn crate::issues::IssueTracker>>>,
+    /// The issue sources behind `issue.*` and alert watchers (installed by the host).
+    pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
 }
@@ -291,7 +291,6 @@ impl Workflows {
         *lock(&self.project_config) = Some(resolve);
     }
 
-    /// Installs the issue tracker behind `issue.read` / `issue.update` and alert watchers.
     /// Where Tamma's `providers.limits` tool reads account limits.
     pub fn set_limits_source(&self, source: Arc<dyn crate::tools::LimitsSource>) {
         *lock(&self.limits) = Some(source);
@@ -307,15 +306,20 @@ impl Workflows {
         }
     }
 
-    pub fn set_issue_tracker(&self, tracker: Arc<dyn crate::issues::IssueTracker>) {
-        *lock(&self.issues) = Some(tracker);
+    /// Installs the issue sources behind the `issue.*` tools and alert watchers.
+    pub fn set_issue_sources(&self, sources: crate::issue_sources::IssueSources) {
+        *lock(&self.issues) = Some(Arc::new(sources));
     }
 
-    /// The installed issue tracker, or one that explains how to connect a tracker.
-    pub(crate) fn issue_tracker(&self) -> Arc<dyn crate::issues::IssueTracker> {
-        lock(&self.issues)
-            .clone()
-            .unwrap_or_else(|| Arc::new(crate::issues::NoIssueTracker))
+    /// Installs one backend for GitHub and Linear (see
+    /// [`crate::issue_sources::IssueSources::single`]).
+    pub fn set_issue_tracker(&self, tracker: Arc<dyn crate::issues::IssueTracker>) {
+        self.set_issue_sources(crate::issue_sources::IssueSources::single(tracker));
+    }
+
+    /// The installed issue sources; with none, every call explains how to connect a tracker.
+    pub(crate) fn issue_sources(&self) -> Arc<crate::issue_sources::IssueSources> {
+        lock(&self.issues).clone().unwrap_or_default()
     }
 
     /// Installs the background driver used by non-waiting starts, responses and schedules.

@@ -30,6 +30,11 @@ fn clear_issue(reference: &str, labels: &[&str]) -> Issue {
         linked_prs: vec![],
         url: String::new(),
         updated_at: "2026-11-30T10:00:00Z".into(),
+        parent: None,
+        children: vec![],
+        triaging: false,
+        blocked: false,
+        source_alert: None,
     }
 }
 
@@ -372,6 +377,45 @@ fn the_automation_level_or_a_risky_label_can_require_the_person_first() {
     let r = work(&f, &tamma(), "acme/app#6");
     assert_eq!(r["verdict"], "needs_you_first");
     assert!(r["headline"].as_str().unwrap().contains("\"security\""));
+    assert_eq!(workflows(&f), 0);
+}
+
+#[test]
+fn a_persons_blocked_label_holds_back_only_an_issue_tamma_has_not_triaged() {
+    // Triaged as ready by Tamma: a person's `blocked` label is a hint, and work starts.
+    let f = fx(100);
+    f.issues.add(clear_issue(
+        "acme/app#30",
+        &["tamma:ui-bug", "blocked", "tamma:auto"],
+    ));
+    let r = work(&f, &tamma(), "acme/app#30");
+    assert_eq!(r["verdict"], "fully_automatic", "{r}");
+    assert_eq!(workflows(&f), 1);
+
+    // Not triaged yet: the same label is a fair moment to ask the person.
+    let f = fx(100);
+    f.issues.add(clear_issue("acme/app#31", &["blocked"]));
+    let r = work(&f, &tamma(), "acme/app#31");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|q| q.as_str().unwrap().contains("labelled \"blocked\"")));
+    assert_eq!(workflows(&f), 0);
+
+    // Triaged, but the tracker says another issue blocks it: nothing starts.
+    let f = fx(100);
+    f.issues.add(Issue {
+        blocked: true,
+        ..clear_issue("acme/app#32", &["tamma:ui-bug", "tamma:auto"])
+    });
+    let r = work(&f, &tamma(), "acme/app#32");
+    assert_eq!(r["verdict"], "needs_you_first", "{r}");
+    assert!(r["questions"].as_array().unwrap().iter().any(|q| q
+        .as_str()
+        .unwrap()
+        .contains("Another issue blocks this one")));
     assert_eq!(workflows(&f), 0);
 }
 
@@ -754,6 +798,9 @@ struct FlakyClose {
 }
 
 impl tamma_workflows::issues::IssueTracker for FlakyClose {
+    fn serves(&self, ctx: &tamma_workflows::issues::IssueContext, tracker: Tracker) -> bool {
+        self.inner.serves(ctx, tracker)
+    }
     fn read(
         &self,
         ctx: &tamma_workflows::issues::IssueContext,
@@ -829,6 +876,47 @@ fn done_permits_one_close_even_when_a_close_fails_or_is_cut_off() {
         .any(|t| t.contains("could not confirm that #44 was closed")));
     assert!(close_by(&f, &tamma(), "#44").is_err());
     assert_eq!(f.issues.issue("acme/app#44").unwrap().state, "open");
+}
+
+#[test]
+fn a_stored_github_issue_is_never_looked_up_in_another_tracker() {
+    let f = fx(100);
+    let flaky = Arc::new(FlakyClose {
+        inner: f.issues.clone(),
+        fail: Mutex::new(None),
+    });
+    // A local tracker that has its own, closed, issue 44.
+    let local = RecordingIssues::new();
+    local.add(Issue {
+        tracker: Tracker::Local,
+        state: "closed".into(),
+        ..clear_issue("local#44", &[])
+    });
+    f.wf.set_issue_sources(
+        tamma_workflows::issue_sources::IssueSources::single(flaky.clone())
+            .with(Tracker::Local, local.clone()),
+    );
+    f.issues.add(clear_issue("acme/app#44", &[]));
+    let r = work(&f, &tamma(), "#44");
+    let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
+    set_run_status(&f, &wf_id, "completed");
+    f.wf.intake_tick().unwrap();
+    // The close is cut off with an unknown outcome, so the tick checks on it later.
+    *flaky.fail.lock().unwrap() = Some(true);
+    check(&f, &wf_id, "all_done").unwrap();
+    assert_eq!(intake_state(&f, "#44"), "closing");
+    // Meanwhile the project loses its GitHub origin: a bare `#44` would now mean the local
+    // tracker. The stored row still names GitHub, so the tick reads GitHub's issue 44.
+    f.issues.set_serves(Tracker::Github, false);
+    f.h.clock.advance(11 * 60_000);
+    f.wf.intake_tick().unwrap();
+    assert_eq!(intake_state(&f, "#44"), "close_unconfirmed");
+    assert!(local.reads().is_empty(), "never read in the local tracker");
+    assert!(
+        f.issues.reads().iter().any(|(_, r)| r == "#44"),
+        "{:?}",
+        f.issues.reads()
+    );
 }
 
 #[test]

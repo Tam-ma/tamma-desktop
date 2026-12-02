@@ -44,7 +44,7 @@ use crate::engine::{definition, stage_title, StageDef};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::shipped_catalog;
-use crate::issues::{fence_untrusted, Issue, IssueRef, UNTRUSTED_NOTE};
+use crate::issues::{fence_untrusted, Issue, IssueRef, TammaTriage, UNTRUSTED_NOTE};
 use crate::orc::{ensure_orc, record_message, OrcMessage};
 use crate::service::{new_id, Workflows};
 use crate::tools::ToolCaller;
@@ -52,7 +52,9 @@ use crate::tools::ToolCaller;
 /// The flow intake starts.
 pub const INTAKE_DEFINITION: &str = "adl.issue-to-pr";
 
-/// Labels that mean "not ready to work on yet".
+/// People's labels that mean "not ready to work on yet". Intake asks about them only for an
+/// issue Tamma has not triaged: once triage gave it a kind and an automation level, people's
+/// labels are hints and only the tracker's blocked-by relation holds the work back.
 const NOT_READY_LABELS: &[&str] = &[
     "needs-info",
     "needs info",
@@ -63,6 +65,7 @@ const NOT_READY_LABELS: &[&str] = &[
     "wontfix",
     "duplicate",
 ];
+
 /// Labels that make an issue high-risk: the person decides before work starts.
 const HIGH_RISK_LABELS: &[&str] = &[
     "security",
@@ -137,13 +140,18 @@ pub fn clarity_questions(issue: &Issue) -> Vec<String> {
             );
         }
     }
-    for label in &issue.labels {
-        let l = label.to_lowercase();
-        if NOT_READY_LABELS.contains(&l.as_str()) {
-            out.push(format!(
-                "The issue is labelled \"{label}\". Is it ready to work on?"
-            ));
+    if !TammaTriage::from_labels(&issue.labels).is_triaged() {
+        for label in &issue.labels {
+            let l = label.to_lowercase();
+            if NOT_READY_LABELS.contains(&l.as_str()) {
+                out.push(format!(
+                    "The issue is labelled \"{label}\". Is it ready to work on?"
+                ));
+            }
         }
+    }
+    if issue.blocked {
+        out.push("Another issue blocks this one. Should it be worked on anyway?".to_owned());
     }
     if issue.state == "closed" {
         out.push("The issue is closed. Should it be reopened and worked on?".to_owned());
@@ -265,7 +273,7 @@ fn stable_issue_id(tracker: &str, display: &str) -> String {
 ///
 /// A project's issue tools only reach the project's own GitHub repository (the tracker refuses
 /// any other), so `#7`, `acme/app#7` and an issue link are the same issue: `#7`. Linear keys
-/// are compared without case.
+/// are compared without case, and a local issue keeps its own `local#12`.
 ///
 /// Use it only for an issue the tracker already resolved: a reference naming another
 /// repository must reach the tracker as written, so the tracker can refuse it.
@@ -281,6 +289,7 @@ pub fn intake_key(issue: &IssueRef) -> String {
                 None => key,
             }
         }
+        (crate::issues::Tracker::Local, _, _) => issue.display(),
         (_, Some(n), _) => format!("#{n}"),
         _ => issue.display(),
     }
@@ -308,10 +317,7 @@ fn post_note(status: &str, close: bool) -> &'static str {
 }
 
 fn tracker_name(issue: &IssueRef) -> &'static str {
-    match issue.tracker {
-        crate::issues::Tracker::Github => "github",
-        crate::issues::Tracker::Linear => "linear",
-    }
+    issue.tracker.as_str()
 }
 
 fn clip(s: &str, max: usize) -> String {
@@ -338,10 +344,31 @@ struct IntakeRow {
     workflow_id: Option<String>,
     last_status: Option<String>,
     claimed_at_ms: Option<i64>,
+    /// The tracker the issue was found in (`github`, `linear`, `local`).
+    tracker: String,
 }
 
-const INTAKE_COLUMNS: &str =
-    "intake_id, project_id, issue, attempt, state, workflow_id, last_status, claimed_at_ms";
+impl IntakeRow {
+    /// The issue, in the tracker it was stored with: a stored `#7` stays this project's GitHub
+    /// issue even if the project's trackers change, and never becomes another tracker's `#7`.
+    fn issue_ref(&self) -> Option<IssueRef> {
+        let tracker = match self.tracker.as_str() {
+            "github" => crate::issues::Tracker::Github,
+            "linear" => crate::issues::Tracker::Linear,
+            "local" => crate::issues::Tracker::Local,
+            _ => return None,
+        };
+        IssueRef::stored(tracker, &self.issue).ok()
+    }
+
+    /// [`Self::issue_ref`] as a tool argument that parses back to the same issue.
+    fn issue_arg(&self) -> String {
+        self.issue_ref()
+            .map_or_else(|| self.issue.clone(), |r| r.to_arg())
+    }
+}
+
+const INTAKE_COLUMNS: &str = "intake_id, project_id, issue, attempt, state, workflow_id, last_status, claimed_at_ms, tracker";
 
 fn intake_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeRow> {
     Ok(IntakeRow {
@@ -353,6 +380,7 @@ fn intake_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeRow> {
         workflow_id: r.get(5)?,
         last_status: r.get(6)?,
         claimed_at_ms: r.get(7)?,
+        tracker: r.get(8)?,
     })
 }
 
@@ -445,6 +473,7 @@ pub(crate) fn enqueue_in(
                 workflow_id: None,
                 last_status: None,
                 claimed_at_ms: None,
+                tracker: tracker_name(&reference).to_owned(),
             };
             ev(
                 "ORC.INTAKE.UPDATED",
@@ -738,7 +767,8 @@ impl Workflows {
 
         // 1-2. Read the issue as it was named (governed). The tracker resolves it and refuses
         // a repository other than the project's own before anything else happens.
-        let read = self.builtin_tool_call(caller, "issue.read", json!({"issue": asked}))?;
+        let read =
+            self.builtin_tool_call(caller, "issue.read", json!({"issue": issue.to_arg()}))?;
         match read["status"].as_str() {
             Some("completed") => {}
             Some("needs_you") => {
@@ -769,10 +799,14 @@ impl Workflows {
             "linked_prs": read["result"]["linked_prs"],
             "url": read["result"]["url"],
             "updated_at": read["result"]["updated_at"],
+            "blocked": read["result"]["blocked"].as_bool().unwrap_or(false),
         }))
         .map_err(|_| WorkflowError::invalid("the issue could not be read"))?;
         // Only now, with the tracker's own resolved reference, is the key safe to use.
-        let resolved = IssueRef::parse(&found.reference).unwrap_or_else(|_| issue.clone());
+        // The reference keeps the tracker that answered, so a bare `#N` stays in it.
+        let resolved = IssueRef::stored(found.tracker, &found.reference)
+            .or_else(|_| IssueRef::parse(&found.reference))
+            .unwrap_or_else(|_| issue.clone());
         let key = intake_key(&resolved);
 
         // 3. Verdict: clarity + risk + rules-only forecast of every planned step, plus the
@@ -930,7 +964,7 @@ impl Workflows {
             );
             let comment = self.intake_comment(
                 caller,
-                &key,
+                &resolved.to_arg(),
                 &comment_text,
                 &format!("{}-{}-verdict", row.intake_id, row.attempt),
                 false,
@@ -1112,7 +1146,7 @@ impl Workflows {
         let rows: Vec<IntakeRow> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
-                        w.status, i.claimed_at_ms
+                        w.status, i.claimed_at_ms, i.tracker
                  FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                  WHERE i.state = 'running' AND w.status != COALESCE(i.last_status, '')",
             )?;
@@ -1168,7 +1202,7 @@ impl Workflows {
                 let caller = self.tamma_caller(&row.project_id)?;
                 let comment = self.intake_comment(
                     &caller,
-                    &row.issue,
+                    &row.issue_arg(),
                     &text,
                     &format!("{}-{}-{status}-{seq}", row.intake_id, row.attempt),
                     false,
@@ -1250,7 +1284,7 @@ impl Workflows {
         })?;
         let mut settled = 0;
         for row in rows {
-            let Ok(issue) = IssueRef::parse(&row.issue) else {
+            let Some(issue) = row.issue_ref() else {
                 continue;
             };
             let ctx = crate::issues::IssueContext {
@@ -1258,7 +1292,7 @@ impl Workflows {
                 repo_path: self.known_project_folder(&row.project_id)?,
             };
             // A tracker that cannot answer now is asked again on the next tick.
-            let Ok(found) = self.issue_tracker().read(&ctx, &issue) else {
+            let Ok(found) = self.issue_sources().read(&ctx, &issue) else {
                 continue;
             };
             let closed = found.state == "closed";
@@ -1305,13 +1339,13 @@ impl Workflows {
             let found = tx
                 .query_row(
                     "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
-                            i.last_status, i.claimed_at_ms,
+                            i.last_status, i.claimed_at_ms, i.tracker,
                             json_extract(w.outputs, '$.completion_check.verdict')
                      FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                      WHERE i.workflow_id = ?1 AND i.state IN ('running', 'awaiting_check')
                        AND w.status = 'completed'",
                     [workflow_id],
-                    |r| Ok((intake_row(r)?, r.get::<_, Option<String>>(8)?)),
+                    |r| Ok((intake_row(r)?, r.get::<_, Option<String>>(9)?)),
                 )
                 .optional()?;
             let Some((row, Some(verdict))) = found else {
@@ -1357,7 +1391,7 @@ impl Workflows {
         };
         let comment = self.intake_comment(
             &caller,
-            &row.issue,
+            &row.issue_arg(),
             &text,
             &format!("{}-{}-check-{seq}", row.intake_id, row.attempt),
             close,
@@ -1410,7 +1444,7 @@ impl Workflows {
             match self.builtin_tool_call_claimed(
                 &caller,
                 "issue.work",
-                json!({"issue": issue}),
+                json!({"issue": row.issue_arg()}),
                 Some(&row.intake_id),
             ) {
                 Ok(v) if v["status"] == "completed" => {
@@ -1490,7 +1524,7 @@ impl Workflows {
                  ORDER BY COALESCE(queue_seq, 0), created_at, intake_id"
             ))?;
             let queued = stmt
-                .query_map([], |r| Ok((intake_row(r)?, r.get::<_, i64>(8)?)))?
+                .query_map([], |r| Ok((intake_row(r)?, r.get::<_, i64>(9)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // The head of each project's queue, then the fairest project with room.
             let mut heads: Vec<(usize, i64, IntakeRow)> = Vec::new();
@@ -1606,7 +1640,7 @@ impl Workflows {
                        AND COALESCE(claimed_at_ms, 0) < ?1"
                 ))?;
                 let rows = stmt
-                    .query_map([cutoff], |r| Ok((intake_row(r)?, r.get::<_, bool>(8)?)))?
+                    .query_map([cutoff], |r| Ok((intake_row(r)?, r.get::<_, bool>(9)?)))?
                     .collect::<rusqlite::Result<_>>()?;
                 rows
             };
@@ -1672,6 +1706,11 @@ mod tests {
             linked_prs: vec![],
             url: String::new(),
             updated_at: String::new(),
+            parent: None,
+            children: vec![],
+            triaging: false,
+            blocked: false,
+            source_alert: None,
         }
     }
 
@@ -1687,6 +1726,8 @@ mod tests {
         }
         assert_eq!(intake_key(&IssueRef::parse("eng-12").unwrap()), "ENG-12");
         assert_eq!(intake_key(&IssueRef::parse("ENG-012").unwrap()), "ENG-12");
+        // A local issue never shares a key with the GitHub issue of the same number.
+        assert_eq!(intake_key(&IssueRef::parse("local#7").unwrap()), "local#7");
     }
 
     #[test]

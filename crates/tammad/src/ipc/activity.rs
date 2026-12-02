@@ -903,6 +903,8 @@ fn builtin_tool_activity(tool: &str) -> Option<&'static str> {
     Some(match tool {
         "issue.read" => "read an issue",
         "issue.update" => "updated an issue",
+        "issue.create" => "created an issue",
+        "issue.find" => "looked for issues to work on",
         "watch.file" => "started watching project files",
         "watch.alert" => "started watching issues or alerts",
         "wake.schedule" => "scheduled a wake-up",
