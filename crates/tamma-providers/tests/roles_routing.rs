@@ -614,6 +614,7 @@ fn switching_back_after_recovery_keeps_avoiding_the_authors_model() {
             resets_at_ms: Some(now() + 86_400_000),
             window_duration_mins: Some(10_080),
             model_scope: None,
+            group: None,
             provenance: Provenance::UpstreamProbe,
         }],
         reset_credits: Vec::new(),

@@ -675,6 +675,14 @@ pub fn evaluate(
                                 });
                                 next = b.resets_at_ms.filter(|r| *r > now);
                             }
+                        } else if let Some(w) = u.group_out(Some(&e.model), now) {
+                            // This model's group is used up; the account's other groups may
+                            // still have room.
+                            ex.push(Exclusion::QuotaExhausted {
+                                window: Some(w.id.clone()),
+                                resets_at_ms: w.resets_at_ms,
+                            });
+                            next = w.resets_at_ms.filter(|r| *r > now);
                         }
                         if let Some(until) = u.circuit_open_until(now) {
                             ex.push(Exclusion::CircuitOpen { until_ms: until });
@@ -691,6 +699,7 @@ pub fn evaluate(
                             if !ignore_threshold
                                 && pct >= threshold
                                 && u.blocks(Some(&e.model)).is_none()
+                                && u.group_out(Some(&e.model), now).is_none()
                             {
                                 ex.push(Exclusion::OverThreshold {
                                     used_pct: pct,

@@ -108,6 +108,7 @@ fn window(
         resets_at_ms: None,
         window_duration_mins: None,
         model_scope: None,
+        group: None,
         provenance: Provenance::UpstreamProbe,
     }
 }

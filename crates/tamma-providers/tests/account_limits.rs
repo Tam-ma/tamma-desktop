@@ -144,6 +144,7 @@ fn session(at: i64, pct: f64, resets: i64) -> UsageSnapshot {
         resets_at_ms: Some(resets),
         window_duration_mins: Some(300),
         model_scope: None,
+        group: None,
         provenance: Provenance::UpstreamProbe,
     }];
     s
@@ -810,4 +811,120 @@ fn an_antigravity_account_out_of_quota_is_skipped_until_its_reset_and_then_comes
     rig.clock.advance(3 * HOUR);
     assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
     assert_eq!(rig.factory.account("ag").counters().turns, 1);
+}
+
+/// Antigravity's limits as `agy usage --json` reports them: a 5-hour and a weekly window for
+/// each model group.
+fn agy_groups(at: i64, gemini: (f64, Option<i64>), other: (f64, Option<i64>)) -> UsageSnapshot {
+    use tamma_providers::usage::WindowGroup;
+    let group = |name: &str, models: &[&str]| WindowGroup {
+        name: name.into(),
+        models: models.iter().map(|m| (*m).to_owned()).collect(),
+    };
+    let w = |id: &str, g: &WindowGroup, pct: f64, resets: Option<i64>, kind| UsageWindow {
+        id: id.into(),
+        kind,
+        label: String::new(),
+        used_percent: pct,
+        resets_at_ms: resets,
+        window_duration_mins: None,
+        model_scope: None,
+        group: Some(g.clone()),
+        provenance: Provenance::UpstreamProbe,
+    };
+    let (g, o) = (
+        group("Gemini Models", &["gem"]),
+        group("Claude and GPT models", &["gpt"]),
+    );
+    let mut s = UsageSnapshot::new(at);
+    s.windows = vec![
+        w("agy:gemini-5h", &g, gemini.0, gemini.1, WindowKind::Session),
+        w(
+            "agy:gemini-weekly",
+            &g,
+            20.0,
+            Some(at + 100 * HOUR),
+            WindowKind::Weekly,
+        ),
+        w("agy:3p-5h", &o, other.0, other.1, WindowKind::Session),
+        w("agy:3p-weekly", &o, 0.0, None, WindowKind::Weekly),
+    ];
+    s
+}
+
+#[test]
+fn a_used_up_antigravity_model_group_holds_back_only_its_own_models() {
+    let rig = Rig::with(&[("ag", "antigravity"), ("b", "claude")]);
+    rig.hub
+        .update(spec(json!({"instance_id": "ag", "models": ["gem", "gpt"]})))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": [
+                {"instance_id": "ag", "model": "gem"},
+                {"instance_id": "ag", "model": "gpt"},
+                {"instance_id": "b", "model": "m"},
+            ],
+        }})))
+        .unwrap();
+    let view = |rig: &Rig| {
+        rig.hub.limits_view()["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|x| x["accountId"] == "ag")
+            .unwrap()
+            .clone()
+    };
+
+    // The Gemini group is used up until T0+2h; the other group has room.
+    rig.factory.account("ag").set_probe(Ok(agy_groups(
+        rig.now(),
+        (100.0, Some(T0 + 2 * HOUR)),
+        (10.0, Some(T0 + 4 * HOUR)),
+    )));
+    rig.hub.probe("ag").unwrap();
+    let r = rig.turn("wf-1", false);
+    assert_eq!(r["selected"]["instance_id"], "ag", "{r}");
+    assert_eq!(r["selected"]["model"], "gpt", "{r}");
+    // The account still runs, so it isn't out: its best group decides how much is left.
+    let ag = view(&rig);
+    assert_eq!(ag["state"], "ok", "{ag}");
+    assert_eq!(ag["usedPct"], 10.0, "{ag}");
+    assert_eq!(rig.notices("ag", "out"), 0);
+
+    // Both groups used up: the account is out until the first group comes back.
+    rig.clock.advance(MIN);
+    rig.factory.account("ag").set_probe(Ok(agy_groups(
+        rig.now(),
+        (100.0, Some(T0 + 2 * HOUR)),
+        (100.0, Some(T0 + 4 * HOUR)),
+    )));
+    rig.hub.probe("ag").unwrap();
+    assert_eq!(rig.turn("wf-2", false)["selected"]["instance_id"], "b");
+    let ag = view(&rig);
+    assert_eq!(ag["state"], "out", "{ag}");
+    assert_eq!(ag["resetsAtMs"], T0 + 2 * HOUR, "{ag}");
+    assert_eq!(rig.notices("ag", "out"), 1);
+
+    // The Gemini group resets (unused again: no reset pending); the other is still out.
+    rig.clock.set(T0 + 2 * HOUR + MIN);
+    rig.factory.account("ag").set_probe(Ok(agy_groups(
+        rig.now(),
+        (0.0, None),
+        (100.0, Some(T0 + 4 * HOUR)),
+    )));
+    let probed = rig.hub.probe("ag").unwrap();
+    assert_eq!(probed["recovered"], true);
+    let r = rig.turn("wf-3", false);
+    assert_eq!(r["selected"]["instance_id"], "ag", "{r}");
+    assert_eq!(r["selected"]["model"], "gem", "{r}");
+    assert_eq!(view(&rig)["state"], "ok");
+
+    // The windows reach the usage view with their group.
+    let windows = probed["usage"]["windows"].as_array().unwrap();
+    assert_eq!(windows.len(), 4, "{probed}");
+    let gemini = windows.iter().find(|w| w["id"] == "agy:gemini-5h").unwrap();
+    assert_eq!(gemini["group"]["name"], "Gemini Models", "{probed}");
+    assert_eq!(gemini["group"]["models"], json!(["gem"]), "{probed}");
 }

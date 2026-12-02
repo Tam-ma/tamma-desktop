@@ -1287,6 +1287,24 @@ impl ProviderDriver for AcpDriver {
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        // Antigravity: `agy usage --json`, only for an account that can run (the launch check
+        // refuses a separate account on an agy that shares one sign-in, before agy starts).
+        if self.kind == DriverKind::Antigravity {
+            let launch = self.launch(ctx)?;
+            if Path::new(&launch.program)
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
+            {
+                return super::antigravity_limits::read_limits(
+                    &super::antigravity_limits::AgyCall {
+                        program: &launch.program,
+                        env: &launch.env,
+                        cwd: &launch.cwd,
+                    },
+                    crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+                );
+            }
+        }
         // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
         if let DriverKind::AcpRegistry(slug) = &self.kind {
             let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);

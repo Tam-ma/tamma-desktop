@@ -71,8 +71,24 @@ pub struct UsageWindow {
     /// Restricts the window to one model (model-scoped weekly caps).
     #[serde(default)]
     pub model_scope: Option<String>,
+    /// A limit shared by a named group of models (Antigravity reports one set of windows for
+    /// its Gemini models and another for its Claude and GPT models).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<WindowGroup>,
     #[serde(default = "default_provenance")]
     pub provenance: Provenance,
+}
+
+/// The models one limit is shared by.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowGroup {
+    /// The name the tool shows for the group, e.g. "Gemini Models".
+    pub name: String,
+    /// The account's model ids in the group. Empty when they could not be matched: the limit
+    /// then counts for every model, which may hold work back but never sends it to a model
+    /// that has run out.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub models: Vec<String>,
 }
 
 impl UsageWindow {
@@ -89,8 +105,19 @@ impl UsageWindow {
         Ok(())
     }
 
+    /// Whether the window counts for the whole account: it has no model group, or its group's
+    /// models are unknown.
+    pub fn counts_for_every_model(&self) -> bool {
+        self.group.as_ref().is_none_or(|g| g.models.is_empty())
+    }
+
     /// Whether the window constrains `model` (unscoped windows constrain every model).
     pub fn applies_to(&self, model: Option<&str>) -> bool {
+        if let (Some(group), Some(m)) = (&self.group, model.filter(|m| !m.is_empty())) {
+            if !group.models.is_empty() && !group.models.iter().any(|g| g == m) {
+                return false;
+            }
+        }
         match (&self.model_scope, model) {
             (None, _) => true,
             (Some(scope), Some(m)) => scope == m,
@@ -226,6 +253,7 @@ pub fn windows_from_headers(headers: &[(String, String)], now_ms: i64) -> Vec<Us
                     resets_at_ms: resets,
                     window_duration_mins: None,
                     model_scope: None,
+                    group: None,
                     provenance: Provenance::PassiveTelemetry,
                 },
             );
@@ -582,7 +610,14 @@ impl UsageState {
         // block from an error that named no window adopts the full window that resets last.
         if let Some(block) = &mut self.hard_block {
             if snapshot.checked_at_ms > block.observed_at_ms {
-                let full = || snapshot.windows.iter().filter(|w| w.used_percent >= 100.0);
+                let model = block.model.clone();
+                // Another model group's window says nothing about this block's model.
+                let full = || {
+                    snapshot.windows.iter().filter(|w| {
+                        w.used_percent >= 100.0
+                            && (w.group.is_none() || w.applies_to(model.as_deref()))
+                    })
+                };
                 let unnamed = block.window_id.is_none()
                     && matches!(block.kind, None | Some(WindowKind::Other));
                 let matched = full()
@@ -633,12 +668,7 @@ impl UsageState {
             }
         }
         if self.hard_block.is_none() {
-            if let Some(w) = self
-                .upstream
-                .values()
-                .filter(|w| w.used_percent >= 100.0)
-                .max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MAX))
-            {
+            if let Some(w) = self.account_out_window() {
                 self.hard_block = Some(HardBlock {
                     window_id: Some(w.id.clone()),
                     kind: Some(w.kind),
@@ -668,17 +698,70 @@ impl UsageState {
         Ok((ProbeApply::Accepted, effects))
     }
 
+    /// The used-up window that puts the whole account out: one that counts for every model
+    /// (the one that resets last), or, when every model group is used up, the group window
+    /// that comes back first. One group running out leaves the others' models running.
+    fn account_out_window(&self) -> Option<&UsageWindow> {
+        let reset = |w: &UsageWindow| w.resets_at_ms.unwrap_or(i64::MAX);
+        if let Some(w) = self
+            .upstream
+            .values()
+            .filter(|w| w.used_percent >= 100.0 && w.counts_for_every_model())
+            .max_by_key(|w| reset(w))
+        {
+            return Some(w);
+        }
+        // Each group's used-up window that resets last (`None`: the group has room).
+        let mut groups: BTreeMap<&str, Option<&UsageWindow>> = BTreeMap::new();
+        for w in self.upstream.values() {
+            let Some(g) = &w.group else { continue };
+            let slot = groups.entry(g.name.as_str()).or_insert(None);
+            if w.used_percent >= 100.0 && slot.is_none_or(|s| reset(w) > reset(s)) {
+                *slot = Some(w);
+            }
+        }
+        if groups.is_empty() || groups.values().any(Option::is_none) {
+            return None;
+        }
+        groups.into_values().flatten().min_by_key(|w| reset(w))
+    }
+
+    /// A used-up group window that still holds `model` back (its reset has not passed). Group
+    /// windows don't set [`Self::hard_block`] unless every group is used up.
+    pub fn group_out(&self, model: Option<&str>, now_ms: i64) -> Option<&UsageWindow> {
+        self.upstream
+            .values()
+            .filter(|w| w.group.is_some() && w.used_percent >= 100.0 && w.applies_to(model))
+            .filter(|w| w.resets_at_ms.is_none_or(|r| r > now_ms))
+            .max_by_key(|w| w.resets_at_ms.unwrap_or(i64::MAX))
+    }
+
     fn block_cleared_by(&self, block: &HardBlock, snapshot: &UsageSnapshot) -> bool {
-        let matching = snapshot.windows.iter().find(|w| {
-            block.window_id.as_deref() == Some(w.id.as_str())
-                || (block.kind.is_some()
+        let by_id = snapshot
+            .windows
+            .iter()
+            .find(|w| block.window_id.as_deref() == Some(w.id.as_str()));
+        // A window of the same kind counts only when no window has the block's id, and only
+        // one for every model: another group's window of that kind says nothing about it.
+        let matching = by_id.or_else(|| {
+            snapshot.windows.iter().find(|w| {
+                block.kind.is_some()
                     && block.kind == Some(w.kind)
-                    && w.model_scope == block.model)
+                    && w.model_scope == block.model
+                    && w.group.is_none()
+            })
         });
         match matching {
             Some(w) => w.used_percent < 100.0,
             // Only an authoritative full snapshot can clear a block it does not mention.
-            None => snapshot.full && snapshot.windows.iter().all(|w| w.used_percent < 100.0),
+            None => {
+                snapshot.full
+                    && snapshot
+                        .windows
+                        .iter()
+                        .filter(|w| w.group.is_none() || w.applies_to(block.model.as_deref()))
+                        .all(|w| w.used_percent < 100.0)
+            }
         }
     }
 
@@ -898,6 +981,7 @@ impl UsageState {
                     resets_at_ms: o.resets_at_ms,
                     window_duration_mins: mins,
                     model_scope: None,
+                    group: None,
                     provenance: Provenance::PassiveTelemetry,
                 },
             );
@@ -953,6 +1037,7 @@ impl UsageState {
                         resets_at_ms: oldest.map(|o| o + span),
                         window_duration_mins: Some(l.period.minutes()),
                         model_scope: None,
+                        group: None,
                         provenance: Provenance::LocalPlanLimit,
                     },
                     used,
@@ -1218,6 +1303,7 @@ mod tests {
             resets_at_ms: Some(10_000),
             window_duration_mins: None,
             model_scope: None,
+            group: None,
             provenance: Provenance::UpstreamProbe,
         }
     }

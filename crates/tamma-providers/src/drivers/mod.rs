@@ -16,6 +16,7 @@
 pub mod acp;
 pub mod antigravity_errors;
 pub mod antigravity_layout;
+pub mod antigravity_limits;
 pub mod claude;
 pub mod codex;
 pub mod extra_harnesses;

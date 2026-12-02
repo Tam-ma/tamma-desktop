@@ -27,6 +27,18 @@ export interface LimitWindow {
   resetsAt: number | null;
   modelScope: string | null;
   badge: string;
+  /** The model group sharing this limit (Antigravity: "Gemini Models"), else null. */
+  group?: string | null;
+  /** The account's model ids in `group` (empty when they couldn't be matched). */
+  groupModels?: string[];
+  /** The window's length in minutes, when known (300 = 5 hours). */
+  durationMins?: number | null;
+}
+
+/** One model group's windows (5-hour first, then weekly). */
+export interface LimitGroup {
+  name: string;
+  windows: LimitWindow[];
 }
 
 export interface ResetCredit {
@@ -182,6 +194,7 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
           const wid = sOrNull(x["id"]);
           if (!wid) return null;
           const modelScope = sOrNull(x["model_scope"]);
+          const group = obj(x["group"]);
           const kind = kindOf(s(x["kind"]), modelScope);
           return {
             id: wid,
@@ -191,6 +204,9 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
             resetsAt: nOrNull(x["resets_at_ms"]),
             modelScope,
             badge: s(x["badge"]),
+            group: sOrNull(group["name"]),
+            groupModels: arr(group["models"]).filter((m): m is string => typeof m === "string"),
+            durationMins: nOrNull(x["window_duration_mins"]),
           };
         })
         .filter((w): w is LimitWindow => w !== null)
@@ -228,8 +244,41 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
     .filter((a): a is LimitAccount => a !== null);
 }
 
+/**
+ * The account's window of a kind. A window for every model wins; with only model-group windows
+ * (Antigravity), the group with the most room stands for the account, as it does in routing.
+ */
 function windowOf(a: LimitAccount, kind: WindowKind, scope: string | null = null): LimitWindow | undefined {
-  return a.windows.find((w) => w.kind === kind && (kind !== "model" || w.modelScope === scope));
+  const matching = a.windows.filter((w) => w.kind === kind && (kind !== "model" || w.modelScope === scope));
+  return (
+    matching.find((w) => w.group == null) ??
+    matching.slice().sort((p, q) => (p.usedPct ?? 101) - (q.usedPct ?? 101))[0]
+  );
+}
+
+/** The account's model groups, in the order the tool reported them. */
+export function limitGroups(windows: readonly LimitWindow[]): LimitGroup[] {
+  const groups: LimitGroup[] = [];
+  for (const w of windows) {
+    const name = w.group;
+    if (name == null) continue;
+    let g = groups.find((x) => x.name === name);
+    if (!g) {
+      g = { name, windows: [] };
+      groups.push(g);
+    }
+    g.windows.push(w);
+  }
+  return groups;
+}
+
+/** The localized name of a window ("5-hour", "Weekly"), or its own label. */
+export function windowName(w: LimitWindow): string {
+  if (w.kind === "session" && w.durationMins === 300) return i18n.t("limits.window.5h");
+  if (w.kind === "session" && w.durationMins === 1440) return i18n.t("limits.window.daily");
+  if (w.kind === "weekly") return i18n.t("limits.window.weekly");
+  if (w.kind === "monthly") return i18n.t("limits.window.monthly");
+  return w.label;
 }
 
 export function weeklyExhausted(a: LimitAccount): boolean {

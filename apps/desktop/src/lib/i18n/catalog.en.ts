@@ -856,6 +856,8 @@ export const en = {
   "limits.left": "{window} · {percent}% left",
   "limits.reset": "Resets {time}",
   "limits.noReset": "Reset time unavailable",
+  "limits.group.left": "{percent}% left",
+  "limits.group.noResetPending": "No reset pending",
   "limits.checked": "Last checked {time}",
   "limits.pending": "Not checked yet",
   "limits.unsupported": "This tool doesn't report its limits",
