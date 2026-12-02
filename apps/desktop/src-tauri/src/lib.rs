@@ -6,7 +6,6 @@
 //! on startup and forwards the event stream.
 
 pub mod account_env;
-pub mod antigravity_usage;
 pub mod cli_install;
 pub mod connectors;
 pub mod daemon_client;
@@ -64,7 +63,6 @@ pub fn run() {
             cli_install::cli_install,
             providers::detect_provider,
             providers::detect_providers,
-            antigravity_usage::antigravity_usage_outside,
         ])
         .setup(|app| shell::setup(app))
         .on_window_event(shell::on_window_event)

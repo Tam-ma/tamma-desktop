@@ -31,7 +31,6 @@ fn main() {
             "cli_install",
             "detect_provider",
             "detect_providers",
-            "antigravity_usage_outside",
         ]),
     ))
     .expect("failed to run tauri-build");

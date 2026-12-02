@@ -1,6 +1,6 @@
 [package]
 name = "tamma-agy-usage"
-description = "Reads Antigravity (agy) token usage from its own conversation databases on this computer, read-only and quietly."
+description = "Reads the token usage of one Antigravity (agy) conversation from its database, read-only and bounded."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

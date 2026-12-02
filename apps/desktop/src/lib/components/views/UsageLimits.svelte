@@ -6,7 +6,6 @@
   checks are throttled to one per five minutes).
 -->
 <script lang="ts">
-  import { untrack } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import { isMacPlatform, resolveUsageShortcut } from "../../keybindings";
   import { daemon } from "../../stores/daemon.svelte";
@@ -21,19 +20,11 @@
 
   let now = $state(Date.now());
   $effect(() => {
-    // Once on open: reading the store here must not re-run this (and reset the clock).
-    untrack(() => {
-      void usage.refresh();
-      void usage.loadOutside();
-    });
+    void usage.refresh();
     const t = setInterval(() => (now = Date.now()), 30_000);
-    return () => {
-      clearInterval(t);
-      // Closing the view stops asking for Antigravity history; opening it again carries on.
-      usage.cancelOutside();
-    };
+    return () => clearInterval(t);
   });
-  const envs = $derived(environmentsOf([...daemon.state.usage, ...usage.outside]));
+  const envs = $derived(environmentsOf(daemon.state.usage));
 
   function editable(t: EventTarget | null): boolean {
     return t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
@@ -49,7 +40,7 @@
   }
   async function refresh(): Promise<void> {
     now = Date.now();
-    await Promise.all([usage.checkAll({manual: true}), usage.loadOutside()]);
+    await usage.checkAll({manual: true});
   }
 </script>
 
