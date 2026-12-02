@@ -248,6 +248,16 @@ impl SessionLog {
         Some(SessionLog { dir, path })
     }
 
+    /// Whether anything (even a link) is at the log's path.
+    pub fn exists(&self) -> bool {
+        std::fs::symlink_metadata(&self.path).is_ok()
+    }
+
+    /// The log's path, when every component below the Gemini home is a real directory or file.
+    pub fn checked_path(&self) -> Option<&Path> {
+        self.file()
+    }
+
     /// The file, when every component below the Gemini home is a real directory or file.
     fn file(&self) -> Option<&Path> {
         let parent = self.dir.parent()?;

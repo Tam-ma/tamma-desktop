@@ -16,7 +16,8 @@
 
   let { now }: { now: number } = $props();
 
-  const records = $derived(filterRecords(daemon.state.usage, { range: ui.usageRange, environment: ui.usageEnv, now }));
+  const all = $derived(usage.outside.length ? [...daemon.state.usage, ...usage.outside] : daemon.state.usage);
+  const records = $derived(filterRecords(all, { range: ui.usageRange, environment: ui.usageEnv, now }));
   const sum = $derived(summarize(records, usage.overrides));
   const points = $derived(trend(records, ui.usageRange, now, usage.overrides));
   const rows = $derived(modelBreakdown(records, usage.overrides));
@@ -33,6 +34,25 @@
 </script>
 
 <div class="flex flex-col gap-4" data-testid="usage-tab">
+  <label class="flex items-start gap-2 text-xs" data-testid="outside-antigravity">
+    <input
+      type="checkbox"
+      class="mt-0.5"
+      checked={usage.includeOutside}
+      onchange={(e) => void usage.setIncludeOutside(e.currentTarget.checked)}
+    />
+    <span class="flex flex-col">
+      <span>{i18n.t("usage.outsideAntigravity")}</span>
+      <span class="text-2xs text-faint">{i18n.t("usage.outsideAntigravityHint")}</span>
+      {#if usage.outsideState === "unavailable"}
+        <span class="text-2xs text-warn" data-testid="outside-antigravity-unavailable">{i18n.t("usage.outsideAntigravityUnavailable")}</span>
+      {:else if usage.outsideState === "continuing"}
+        <span class="text-2xs text-faint" role="status" data-testid="outside-antigravity-continuing">{i18n.t("usage.outsideAntigravityContinuing")}</span>
+      {:else if usage.outsideState === "partial"}
+        <span class="text-2xs text-warn" data-testid="outside-antigravity-partial">{i18n.t("usage.outsideAntigravityPartial")}</span>
+      {/if}
+    </span>
+  </label>
   {#if records.length === 0}
     <div class="rounded-xl border border-dashed border-line p-6 text-center text-[13px] text-muted" data-testid="usage-empty">
       {ui.usageEnv !== "all" ? i18n.t("usage.emptyEnv", { env: ui.usageEnv }) : i18n.t("usage.empty")}

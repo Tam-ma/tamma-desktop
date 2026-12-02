@@ -34,6 +34,7 @@
 mod account_folder;
 pub mod account_history;
 mod acp_catalog;
+pub mod antigravity_usage;
 pub mod approvals;
 pub mod chains;
 pub mod clock;

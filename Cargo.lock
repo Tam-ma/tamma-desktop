@@ -3228,6 +3228,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-agy-usage"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
 name = "tamma-brain-client"
 version = "0.1.0"
 dependencies = [
@@ -3418,6 +3426,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "shlex",
+ "tamma-agy-usage",
  "tamma-core",
  "tamma-decide",
  "tamma-store",

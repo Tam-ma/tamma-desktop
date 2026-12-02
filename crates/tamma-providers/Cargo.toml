@@ -12,6 +12,7 @@ publish.workspace = true
 tokio-util.workspace = true
 tamma-decide.workspace = true
 tamma-core.workspace = true
+tamma-agy-usage.workspace = true
 futures-util.workspace = true
 hex.workspace = true
 regex.workspace = true
@@ -30,6 +31,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+tamma-agy-usage = { workspace = true, features = ["test-fixtures"] }
 tamma-decide = { workspace = true, features = ["test-fixtures"] }
 tamma-store.workspace = true
 tempfile.workspace = true

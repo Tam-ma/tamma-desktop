@@ -1603,6 +1603,77 @@ fn antigravity_limit_errors_say_when_the_account_comes_back() {
 }
 
 #[test]
+fn antigravity_turn_usage_comes_from_its_session_log() {
+    use tamma_agy_usage::fixture::{step, usage, SCHEMA};
+    use tamma_providers::drivers::antigravity_errors::gemini_home;
+    let f = fixture("antigravity", json!({}));
+    let conversations = gemini_home(&f.ctx)
+        .unwrap()
+        .join("antigravity-acp/conversations");
+    // agy stamps whole seconds: this second may well be before the turn's start.
+    let second_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64
+        * 1000;
+    // The session already holds an earlier call, which this turn must not count.
+    std::fs::create_dir_all(&conversations).unwrap();
+    let db_path = conversations.join("s-u.db");
+    let db = rusqlite::Connection::open(&db_path).unwrap();
+    db.execute_batch(SCHEMA).unwrap();
+    db.execute(
+        "INSERT INTO steps (idx, step_type, metadata) VALUES (1, 15, ?1)",
+        [step(
+            1016,
+            "",
+            second_ms - 60_000,
+            usage(1016, 999, 9, 0, 0, "earlier"),
+        )],
+    )
+    .unwrap();
+    drop(db);
+    let launcher = MockLauncher::with(vec![script(move |a| {
+        acp_handshake(&a, json!({}));
+        let new = a.expect("session/new");
+        a.reply(&new, json!({"sessionId": "s-u"}));
+        let p = a.expect("session/prompt");
+        // agy records the call: "Gemini 3.1 Pro", 120 in, 30 out (5 thinking), 400 cached.
+        let db = rusqlite::Connection::open(&db_path).unwrap();
+        db.execute(
+            "INSERT INTO steps (idx, step_type, metadata) VALUES (2, 15, ?1)",
+            [step(
+                1016,
+                "Gemini 3.1 Pro",
+                second_ms,
+                usage(1016, 120, 30, 400, 5, "resp-1"),
+            )],
+        )
+        .unwrap();
+        a.notify(
+            "session/update",
+            update(
+                "s-u",
+                json!({"sessionUpdate": "agent_message_chunk",
+            "content": {"type": "text", "text": "done"}}),
+            ),
+        );
+        a.reply(&p, json!({"stopReason": "end_turn"}));
+        a.wait_eof();
+    })]);
+    let driver = acp(DriverKind::Antigravity, &launcher);
+    let out = driver.run_turn(&f.ctx, &turn("", "hi")).unwrap();
+    assert_eq!(out.output, "done");
+    assert!(out.usage_from_session_log);
+    assert_eq!(out.usage.input_tokens, 120);
+    assert_eq!(out.usage.output_tokens, 25);
+    assert_eq!(out.usage.reasoning_tokens, 5);
+    assert_eq!(out.usage.cached_input_tokens, 400);
+    assert_eq!(out.model.as_deref(), Some("gemini-3.1-pro"));
+    drop(driver);
+    launcher.join();
+}
+
+#[test]
 fn a_refusal_from_another_acp_agent_is_not_a_used_up_quota() {
     let f = fixture("acpRegistry:kimi", json!({}));
     let bin = f.root.join("kimi-bin");

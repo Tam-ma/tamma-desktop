@@ -896,6 +896,11 @@ export const ar: Record<MessageKey, string> = {
   "usage.empty": "لا يوجد استخدام مسجّل في هذا النطاق بعد. تُحدَّث الإجماليات تلقائيًا بعد كل جولة.",
   "usage.emptyEnv": "لا يوجد استخدام مسجّل في هذا النطاق على {env} بعد. تُحدَّث الإجماليات تلقائيًا بعد كل جولة.",
   "usage.ledgerUnavailable": "لم تُحمَّل إجماليات الاستخدام بعد — اختر تحديث للتحقق.",
+  "usage.outsideAntigravity": "تضمين استخدام Antigravity خارج Tamma",
+  "usage.outsideAntigravityHint": "يقرأ ملفات Antigravity الخاصة على هذا الجهاز لعرض استهلاكه للرموز. لا يغادر أي شيء هذا الجهاز.",
+  "usage.outsideAntigravityUnavailable": "تعذّرت قراءة ملفات Antigravity هنا.",
+  "usage.outsideAntigravityContinuing": "ما زالت قراءة سجل Antigravity جارية…",
+  "usage.outsideAntigravityPartial": "يُعرض جزء من سجل Antigravity: لم تُقرأ كل ملفاته بعد. اختر تحديث للمحاولة مجددًا.",
 
   "approval.copy": "نسخ",
   "approval.copied": "تم النسخ",

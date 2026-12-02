@@ -5020,6 +5020,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-agy-usage"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
 name = "tamma-brain-client"
 version = "0.1.0"
 dependencies = [
@@ -5122,6 +5129,7 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "tamma-agy-usage",
  "tamma-brain-client",
  "tamma-connectors",
  "tamma-core",
@@ -5191,6 +5199,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "shlex",
+ "tamma-agy-usage",
  "tamma-core",
  "tamma-decide",
  "thiserror 2.0.21",

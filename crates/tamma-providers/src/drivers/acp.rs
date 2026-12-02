@@ -850,15 +850,30 @@ impl AcpDriver {
         }
     }
 
-    /// Agents that report no per-turn usage over ACP: read the tool's own session log
-    /// (read-only) for this turn's counts and model.
+    /// Agents that report no per-turn usage over ACP (Antigravity, Kimi Code): read the tool's
+    /// own session log (read-only) for this turn's counts and model.
     fn fill_from_session_log(
         &self,
         ctx: &DriverContext,
         session_id: &str,
         since_ms: i64,
+        antigravity_baseline: Option<&crate::antigravity_usage::TurnBaseline>,
         outcome: &mut TurnOutcome,
     ) {
+        if self.kind == DriverKind::Antigravity {
+            // Without a baseline from before the turn, earlier calls could be counted again.
+            let logged = antigravity_baseline.and_then(|before| {
+                let home = antigravity_errors::gemini_home(ctx)?;
+                crate::antigravity_usage::session_turn_usage(&home, session_id, before)
+            });
+            if let Some(logged) = logged {
+                outcome.usage = logged.usage;
+                outcome.usage_reported = Some(logged.reported);
+                outcome.model = logged.model;
+                outcome.usage_from_session_log = true;
+            }
+            return;
+        }
         let DriverKind::AcpRegistry(slug) = &self.kind else {
             return;
         };
@@ -919,6 +934,11 @@ impl AcpDriver {
             .flatten()
             .and_then(|home| antigravity_errors::SessionLog::locate(&home, &session_id))
             .and_then(|log| log.last_index().map(|i| (log, i)));
+        // The calls already in that log, so the turn's own usage is exactly what it adds.
+        let usage_baseline = (self.kind == DriverKind::Antigravity)
+            .then(|| antigravity_errors::gemini_home(ctx))
+            .flatten()
+            .and_then(|home| crate::antigravity_usage::session_baseline(&home, &session_id));
         let prompt = |conn: &mut RpcConn, text: String| {
             conn.request(
                 "session/prompt",
@@ -1085,7 +1105,13 @@ impl AcpDriver {
                 single_request: false,
             };
             if !st.reported().any() {
-                self.fill_from_session_log(ctx, &st.session_id, started_wall_ms, &mut outcome);
+                self.fill_from_session_log(
+                    ctx,
+                    &st.session_id,
+                    started_wall_ms,
+                    usage_baseline.as_ref(),
+                    &mut outcome,
+                );
             }
             outcome
         });
