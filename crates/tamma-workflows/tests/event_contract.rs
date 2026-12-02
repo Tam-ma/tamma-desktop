@@ -432,15 +432,29 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     handoff(
         "other",
         "thread_send",
-        json!({"threadId": "chat-proj", "message": "CANARY_HYG_7Q note",
+        json!({"threadId": "handed-1", "message": "CANARY_HYG_7Q note",
                "result": {"outcome": "done", "pr": "acme/api#4"}}),
     );
     handoff("proj", "project_create", json!({"title": "Fresh"}));
+    // Only network addresses are cloned; point this one at the local repository.
+    let gitconfig = h.base.join("gitconfig");
+    std::fs::write(
+        &gitconfig,
+        format!("[url \"{repo_s}\"]\n\tinsteadOf = https://github.com/acme/mirror.git\n"),
+    )
+    .unwrap();
+    let previous = std::env::var_os("GIT_CONFIG_GLOBAL");
+    std::env::set_var("GIT_CONFIG_GLOBAL", &gitconfig);
     handoff(
         "proj",
         "project_clone",
-        json!({"remoteUrl": repo_s, "destinationPath": h.base.join("made/copy")}),
+        json!({"remoteUrl": "https://github.com/acme/mirror.git",
+               "destinationPath": h.base.join("made/copy")}),
     );
+    match previous {
+        Some(v) => std::env::set_var("GIT_CONFIG_GLOBAL", v),
+        None => std::env::remove_var("GIT_CONFIG_GLOBAL"),
+    }
 
     // Repository check: a planted secret and folder never reach an event, only counts.
     std::fs::write(repo.join("CANARY_HYG_7Q.env"), "x").unwrap();

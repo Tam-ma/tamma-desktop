@@ -7,15 +7,16 @@
 //! * `thread_launch` opens a new top-level thread in the other project (with its own worktree,
 //!   from `origin/main` unless told otherwise) and wakes that project's Tamma with the brief.
 //!   The other project owns the work from there, under its own scope, rules and audit.
-//! * `thread_send` sends a follow-up or the final result back. A result (`done`, `needs-you`
-//!   or `failed`) settles the hand-off; `done` unblocks the issue that waited on it.
+//! * `thread_send` sends a follow-up. The project the work was handed to reports back by
+//!   sending to the hand-off thread itself: only that thread's result (`done`, `needs-you` or
+//!   `failed`) settles the hand-off, and `done` unblocks the issue that waited on it.
 //! * An issue that waits on a hand-off is `blocked` (`issue_links`), so it is never picked
 //!   up as ready work meanwhile.
 //!
 //! Events carry only project, thread, issue and pull request ids and outcomes: never brief
 //! or message text, paths or file names.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -27,6 +28,7 @@ use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::orc::{record_message, OrcMessage};
 use crate::service::{stable_id, Workflows};
+use tamma_providers::own_scope::{resolved, OwnScope};
 
 /// One project as the host lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -301,14 +303,59 @@ pub(crate) fn same_issue(
         }
 }
 
-/// `owner/name` for `repository`, or the URL as given. A URL that carries a user name or
-/// password is refused: git's own credential helpers sign in.
 /// Drops absent fields: an event payload never carries a null.
 fn no_nulls(mut v: Value) -> Value {
     if let Some(o) = v.as_object_mut() {
         o.retain(|_, x| !x.is_null());
     }
     v
+}
+
+const BAD_ADDRESS: &str =
+    "Give an https:// or ssh:// repository address, or git@host:owner/name, with no sign-in details.";
+
+/// An address git may clone from: `https://host/path` with no user, `ssh://[git@]host/path`,
+/// or `git@host:path`. No query, fragment, password, `ext::` or `git+` transport.
+fn allowed_remote(url: &str) -> bool {
+    fn check(url: &str) -> Option<()> {
+        let bad = url.len() > 2048
+            || url.starts_with('-')
+            || url.chars().any(|c| c.is_control() || c.is_whitespace())
+            || url.contains(['?', '#', '\\'])
+            || url.to_ascii_lowercase().contains("ext::")
+            || url.to_ascii_lowercase().starts_with("git+");
+        if bad {
+            return None;
+        }
+        let lower = url.to_ascii_lowercase();
+        let (host, path) = if let Some(rest) = lower.strip_prefix("https://") {
+            let (authority, path) = rest.split_once('/')?;
+            if authority.contains('@') {
+                return None;
+            }
+            (authority, path)
+        } else if let Some(rest) = lower.strip_prefix("ssh://") {
+            let (authority, path) = rest.split_once('/')?;
+            let host = match authority.split_once('@') {
+                None => authority,
+                Some(("git", host)) => host,
+                Some(_) => return None,
+            };
+            (host, path)
+        } else {
+            lower.strip_prefix("git@")?.split_once(':')?
+        };
+        let host_ok = !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':'));
+        let path_ok = !path.is_empty()
+            && !path
+                .split('/')
+                .any(|seg| seg == ".." || seg.starts_with('-'));
+        (host_ok && path_ok).then_some(())
+    }
+    check(url).is_some()
 }
 
 fn clone_url(args: &CloneArgs) -> Result<String> {
@@ -318,21 +365,8 @@ fn clone_url(args: &CloneArgs) -> Result<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        if let Some((scheme, rest)) = url.split_once("://") {
-            let authority = rest.split('/').next().unwrap_or("");
-            // `ssh://git@host` names the ssh user; anything else before `@` is a sign-in.
-            let user = authority.rsplit_once('@').map(|(u, _)| u);
-            let web = scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http");
-            if user.is_some_and(|u| web || u.contains(':')) {
-                return Err(WorkflowError::invalid(
-                    "Leave sign-in details out of the address; git signs in with its own helpers.",
-                ));
-            }
-        }
-        if url.starts_with('-') || url.chars().any(char::is_control) {
-            return Err(WorkflowError::invalid(
-                "`remoteUrl` is not a repository address",
-            ));
+        if !allowed_remote(url) {
+            return Err(WorkflowError::invalid(BAD_ADDRESS));
         }
         return Ok(url.to_owned());
     }
@@ -364,12 +398,16 @@ fn clone_url(args: &CloneArgs) -> Result<String> {
 }
 
 fn git() -> Result<tamma_git::Git> {
-    tamma_git::Git::system().map_err(|e| WorkflowError::invalid(e.to_string()))
+    tamma_git::Git::system().map_err(|_| WorkflowError::invalid("Git is not available here."))
 }
 
-fn git_err(e: tamma_git::GitError) -> WorkflowError {
-    WorkflowError::invalid(tamma_core::redact::sanitize(&e.to_string(), 300))
+/// A fixed message: git's own output can name folders, and tool failures reach events.
+fn fixed(message: &'static str) -> impl FnOnce(WorkflowError) -> WorkflowError {
+    move |_| WorkflowError::invalid(message)
 }
+
+const NO_COMMIT: &str =
+    "The first commit was not made. Set git's user.name and user.email, then commit the README.";
 
 impl Workflows {
     pub fn set_project_host(&self, host: Arc<dyn ProjectHost>) {
@@ -389,6 +427,32 @@ impl Workflows {
             .into_iter()
             .find(|p| p.id == project_id)
             .map_or_else(|| project_id.to_owned(), |p| p.title))
+    }
+
+    /// `raw` as a full reference of this project's issue (`#12` → `acme/app#12`).
+    fn own_issue(&self, project: &str, raw: &str) -> Result<String> {
+        let folder = match self.known_project_folder(project)? {
+            Some(folder) => Some(folder),
+            None => self.project_repos(project)?.into_iter().next(),
+        };
+        let ctx = crate::issues::IssueContext {
+            project_id: project.to_owned(),
+            repo_path: folder.clone(),
+            tracked_repos: Vec::new(),
+        };
+        let mut issue = self
+            .issue_sources()
+            .parse(&ctx, raw)
+            .map_err(|_| WorkflowError::invalid("`fromIssue` is not an issue reference"))?;
+        if issue.tracker == crate::issues::Tracker::Github && issue.repo.is_none() {
+            issue.repo = OwnScope {
+                repos: folder.into_iter().collect(),
+            }
+            .github_slugs()
+            .into_iter()
+            .next();
+        }
+        Ok(issue.display())
     }
 
     /// One hand-off tool called by `project`'s Tamma (already governed by its action key).
@@ -417,33 +481,33 @@ impl Workflows {
         Ok(json!({"projects": projects, "nextCursor": (end < all.len()).then_some(end)}))
     }
 
-    /// The folders of every project, and of `project`'s own repositories.
-    fn check_new_folder(&self, project: &str, folder: &std::path::Path) -> Result<()> {
+    /// Where a new project may go: never inside, or around, any project's repositories and
+    /// worktrees, or Tamma's own data. Returns where the folder really lands.
+    fn check_new_folder(&self, folder: &Path) -> Result<PathBuf> {
         if !folder.is_absolute() {
             return Err(WorkflowError::invalid(
                 "Give the folder as an absolute path.",
             ));
         }
-        let own = tamma_providers::own_scope::OwnScope {
-            repos: self.project_repos(project)?,
+        let landing = resolved(folder);
+        let mut taken = Vec::new();
+        for p in self.host()?.projects()? {
+            let mut repos = self.project_repos(&p.id).unwrap_or_default();
+            repos.push(p.workspace_root.clone());
+            taken.extend(OwnScope { repos }.folders());
+            taken.push(resolved(&p.workspace_root));
         }
-        .folders();
-        let landing = tamma_core::paths::canonicalize(folder)
-            .ok()
-            .or_else(|| {
-                folder
-                    .parent()
-                    .and_then(|p| tamma_core::paths::canonicalize(p).ok())
-                    .zip(folder.file_name())
-                    .map(|(p, n)| p.join(n))
-            })
-            .unwrap_or_else(|| folder.to_path_buf());
-        if own.iter().any(|o| landing.starts_with(o)) {
+        taken.extend(tamma_decide::env_floor::state_root().map(|r| resolved(&r)));
+        taken.push(resolved(&self.cfg.dir));
+        if taken
+            .iter()
+            .any(|t| landing.starts_with(t) || t.starts_with(&landing))
+        {
             return Err(WorkflowError::invalid(
-                "A new project goes in its own folder, never inside this project.",
+                "A new project needs its own folder, outside every project and Tamma's own data.",
             ));
         }
-        Ok(())
+        Ok(landing)
     }
 
     fn project_create_tool(&self, project: &str, a: CreateArgs) -> Result<Value> {
@@ -463,7 +527,7 @@ impl Workflows {
             Some(root) => PathBuf::from(root),
             None => host.default_folder(&title)?,
         };
-        self.check_new_folder(project, &folder)?;
+        let folder = self.check_new_folder(&folder)?;
         let git = git()?;
         let mut commit_error = None;
         let creating = named.is_none() || !folder.exists();
@@ -484,7 +548,7 @@ impl Workflows {
             git.cmd(&folder)
                 .args(["init", "-q", "-b", "main"])
                 .run()
-                .map_err(git_err)?;
+                .map_err(|_| WorkflowError::invalid("Could not make a git repository there."))?;
             std::fs::write(folder.join("README.md"), format!("# {title}\n")).map_err(|e| {
                 WorkflowError::invalid(format!("Could not write README: {}", e.kind()))
             })?;
@@ -497,11 +561,13 @@ impl Workflows {
                         .args(["commit", "-q", "-m", "Start the project"])
                         .run()
                 });
-            if let Err(e) = commit {
-                commit_error = Some(tamma_core::redact::sanitize(&e.to_string(), 300));
+            if commit.is_err() {
+                commit_error = Some(NO_COMMIT);
             }
         }
-        let p = host.register(&folder)?;
+        let p = host
+            .register(&folder)
+            .map_err(fixed("Could not add that folder as a project."))?;
         self.tx(|tx| {
             ev(
                 "ORC.PROJECT.CREATED",
@@ -519,8 +585,7 @@ impl Workflows {
 
     fn project_clone_tool(&self, project: &str, a: CloneArgs) -> Result<Value> {
         let url = clone_url(&a)?;
-        let dest = PathBuf::from(a.destination_path.trim());
-        self.check_new_folder(project, &dest)?;
+        let dest = self.check_new_folder(Path::new(a.destination_path.trim()))?;
         if dest.exists()
             && std::fs::read_dir(&dest)
                 .map(|mut d| d.next().is_some())
@@ -543,7 +608,11 @@ impl Workflows {
             .arg(&url)
             .arg(&dest)
             .run()
-            .map_err(git_err)?;
+            .map_err(|_| {
+                WorkflowError::invalid(
+                    "Could not clone that repository. Check the address, and that git can sign in to it.",
+                )
+            })?;
         let repository = tamma_providers::own_scope::github_slug(&url)
             .map(|slug| json!({"provider": "github", "nameWithOwner": slug}));
         self.tx(|tx| {
@@ -587,7 +656,9 @@ impl Workflows {
         }
         let title = text("title", &a.title)?;
         let message = text("message", &a.message)?;
-        let from_issue = short("fromIssue", a.from_issue.as_deref())?;
+        let from_issue = short("fromIssue", a.from_issue.as_deref())?
+            .map(|raw| self.own_issue(project, &raw))
+            .transpose()?;
         if let Some(cid) = &a.client_request_id {
             stable_id("clientRequestId", cid)?;
             let previous = self.read(|c| {
@@ -645,12 +716,14 @@ impl Workflows {
             .find(|p| p.id == project)
             .map_or_else(|| project.to_owned(), |p| p.title.clone());
         let from_thread = host.project_thread(project)?;
-        let thread = host.create_thread(&target.id, &title, &message, &workspace)?;
-        let back = from_thread.as_deref().unwrap_or("(this project's chat)");
+        let thread = host
+            .create_thread(&target.id, &title, &message, &workspace)
+            .map_err(fixed("Could not open a thread in that project."))?;
         let brief = format!(
-            "{message}\n\n---\nThis work is thread {} in your project, opened by Tamma in project {own_title}{}. \
+            "{message}\n\n---\nThis work is thread {0} in your project, opened by Tamma in project {own_title}{1}. \
              It is yours now: do it under your own rules. When it is finished, or if you need the person or cannot do it, \
-             report back with thread_send to thread {back} with a result: outcome (done, needs-you or failed), and the issue and pull request if there are any.",
+             report back with thread_send to thread {0} (this thread) with a result: outcome (done, needs-you or failed), \
+             and the issue and pull request if there are any.",
             thread.thread_id,
             from_issue
                 .as_deref()
@@ -713,35 +786,43 @@ impl Workflows {
         let target = host
             .thread(&a.thread_id)?
             .ok_or_else(|| WorkflowError::not_found("No thread with that id on this computer."))?;
-        if target.project_id == project {
+        let link = self.read(|c| load_link(c, &a.thread_id))?;
+        // A hand-off thread reports back only from the project it was handed to, and its
+        // result goes to the project that opened it. Anything else is a plain message.
+        let reporting = link
+            .as_ref()
+            .filter(|l| l.blocked_by_project_id == project && target.project_id == project);
+        let to_project = match reporting {
+            Some(l) => l.project_id.clone(),
+            None if target.project_id == project => {
+                return Err(WorkflowError::invalid(
+                    "That thread is in your own project: answer it here instead.",
+                ))
+            }
+            None => target.project_id.clone(),
+        };
+        if a.result.is_some() && reporting.is_none() {
             return Err(WorkflowError::invalid(
-                "That thread is in your own project: answer it here instead.",
+                "A result is sent only for a hand-off thread of your project: thread_send to that thread's id.",
             ));
         }
+        if reporting.is_some_and(|l| l.state == "done") && a.result.is_some() {
+            return Err(WorkflowError::invalid("This hand-off is already done."));
+        }
         let own_title = self.project_title(project)?;
+        let has_result = a.result.is_some();
         let result = a.result.unwrap_or_default();
+        if has_result && result.outcome.is_none() {
+            return Err(WorkflowError::invalid(
+                "`result.outcome` must be done, needs-you or failed",
+            ));
+        }
         let state = result.outcome.as_deref().map(outcome_state).transpose()?;
         let issue = short("result.issue", result.issue.as_deref())?;
         let pr = short("result.pr", result.pr.as_deref())?;
         let head = short("result.head", result.head.as_deref())?;
         let checks = short("result.checks", result.checks.as_deref())?;
-        // The hand-off this answers: opened by the target project, worked on here.
-        let link = self.read(|c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {LINK_COLS} FROM issue_links
-                 WHERE project_id = ?1 AND blocked_by_project_id = ?2
-                   AND (from_thread_id = ?3 OR from_thread_id IS NULL)
-                 ORDER BY (state = 'open') DESC, created_at"
-            ))?;
-            let links = stmt
-                .query_map(params![target.project_id, project, a.thread_id], link_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            Ok(links
-                .iter()
-                .find(|l| l.state == "open" && issue.is_some() && l.blocked_by_issue_ref == issue)
-                .or_else(|| links.iter().find(|l| l.state == "open"))
-                .cloned())
-        })?;
+        let link = reporting.cloned();
         let mut line = String::new();
         if let Some(outcome) = &result.outcome {
             line = format!("Result: {outcome}");
@@ -761,11 +842,11 @@ impl Workflows {
             line.push('\n');
         }
         let now = self.now();
-        if let Some(l) = &link {
+        if let (Some(l), Some(state)) = (&link, state) {
             self.tx(|tx| {
                 tx.execute(
                     "UPDATE issue_links SET blocked_by_issue_ref = COALESCE(?2, blocked_by_issue_ref),
-                        pr = COALESCE(?3, pr), state = COALESCE(?4, state), updated_at = ?5
+                        pr = COALESCE(?3, pr), state = ?4, updated_at = ?5
                      WHERE thread_id = ?1",
                     params![l.thread_id, issue, pr, state, now],
                 )?;
@@ -774,7 +855,7 @@ impl Workflows {
                     no_nulls(json!({"projectId": l.project_id, "fromProjectId": project,
                                     "threadId": l.thread_id, "outcome": result.outcome,
                                     "issue": issue, "pr": pr,
-                                    "unblockedIssue": (state == Some("done")).then_some(&l.issue_ref)})),
+                                    "unblockedIssue": (state == "done").then_some(&l.issue_ref)})),
                 )
                 .tag("projectId", &l.project_id)
                 .emit(tx)
@@ -793,7 +874,7 @@ impl Workflows {
             .unwrap_or_default();
         let body = format!("{line}{message}{waiting}");
         let run_id = self.deliver(
-            &target.project_id,
+            &to_project,
             json!({"text": body, "thread_id": a.thread_id, "from_project_id": project,
                    "from_title": own_title, "outcome": result.outcome}),
             a.client_request_id.as_deref().unwrap_or(&a.thread_id),
@@ -815,15 +896,14 @@ impl Workflows {
             // Messages delivered for this thread, and the replies they started.
             let mut stmt = c.prepare(
                 "SELECT m.message_id, m.direction, m.kind, m.body, m.created_at FROM orc_messages m
-                 WHERE m.project_id = ?1 AND (
-                     (m.channel = 'trigger' AND json_extract(m.body, '$.thread_id') = ?2)
+                 WHERE (m.channel = 'trigger' AND json_extract(m.body, '$.thread_id') = ?1)
                   OR (m.channel = 'chat' AND m.kind = 'orc' AND m.causation_id IN (
                         SELECT message_id FROM orc_messages WHERE channel = 'trigger'
-                         AND project_id = ?1 AND json_extract(body, '$.thread_id') = ?2)))
-                 ORDER BY m.seq DESC LIMIT ?3",
+                         AND json_extract(body, '$.thread_id') = ?1))
+                 ORDER BY m.seq DESC LIMIT ?2",
             )?;
             let mut items = stmt
-                .query_map(params![thread.project_id, a.thread_id, limit + 1], |r| {
+                .query_map(params![a.thread_id, limit + 1], |r| {
                     let body: String = r.get(3)?;
                     let body: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
                     Ok(json!({
@@ -876,6 +956,42 @@ impl Workflows {
                 return Ok(out);
             }
             std::thread::sleep(std::time::Duration::from_millis(250));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_remote;
+
+    #[test]
+    fn only_plain_network_addresses_are_cloned() {
+        for ok in [
+            "https://github.com/acme/app.git",
+            "https://git.example.com:8443/team/app",
+            "ssh://github.com/acme/app.git",
+            "ssh://git@github.com:22/acme/app.git",
+            "git@github.com:acme/app.git",
+        ] {
+            assert!(allowed_remote(ok), "{ok}");
+        }
+        for bad in [
+            "https://user@github.com/acme/app.git",
+            "https://user:secret@github.com/acme/app.git",
+            "ssh://deploy@github.com/acme/app.git",
+            "ext::ssh -o ProxyCommand=x host",
+            "git+ssh://github.com/acme/app.git",
+            "https://github.com/acme/app.git?x=1",
+            "https://github.com/acme/app.git#frag",
+            "https://github.com/acme/../app.git",
+            "https://github.com/-upload-pack=x",
+            "http://github.com/acme/app.git",
+            "file:///srv/app",
+            "/srv/app",
+            "--upload-pack=x",
+            "",
+        ] {
+            assert!(!allowed_remote(bad), "{bad}");
         }
     }
 }

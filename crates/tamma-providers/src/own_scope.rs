@@ -36,6 +36,11 @@ pub struct OwnScope {
     pub repos: Vec<PathBuf>,
 }
 
+/// Where `p` really lands: symlinks resolved part by part, as far as the path exists.
+pub fn resolved(p: &Path) -> PathBuf {
+    landing(p)
+}
+
 /// The refused decision entry for `action_key`.
 pub fn refusal(action_key: &str) -> ActionEntry {
     ActionEntry::always_human(action_key, "Change another project")

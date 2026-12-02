@@ -253,7 +253,7 @@ fn a_hand_off_runs_in_the_other_project_and_its_result_unblocks_the_issue() {
         text: String::new(),
         tool_calls: vec![ToolCall {
             tool: "thread_send".into(),
-            args: json!({"threadId": "chat-web", "message": format!("Finished. {NOTE_CANARY}"),
+            args: json!({"threadId": thread_id, "message": format!("Finished. {NOTE_CANARY}"),
                          "result": {"outcome": "done", "issue": "acme/api#3", "pr": "acme/api#4",
                                     "head": "abc1234", "merged": true, "checks": "passing"}}),
         }],
@@ -266,7 +266,12 @@ fn a_hand_off_runs_in_the_other_project_and_its_result_unblocks_the_issue() {
     let api_turn = calls.iter().rev().find(|c| c.project_id == "api").unwrap();
     assert!(api_turn.prompt.contains("From Tamma in project Web"));
     assert!(api_turn.prompt.contains(BRIEF_CANARY));
-    assert!(api_turn.prompt.contains("chat-web"), "the brief links back");
+    assert!(
+        api_turn
+            .prompt
+            .contains(&format!("thread_send to thread {thread_id} (this thread)")),
+        "the brief says how to report back"
+    );
 
     // Done: the issue is free again and the web project's Tamma continues.
     assert!(!blocked(&f));
@@ -292,6 +297,10 @@ fn a_hand_off_runs_in_the_other_project_and_its_result_unblocks_the_issue() {
     // Events carry ids and outcomes only: no brief or note text.
     let events = handoff_events(&f);
     assert!(events.contains("ORC.HANDOFF.OPENED"), "{events}");
+    assert!(
+        events.contains("\"fromIssue\":\"acme/web#12\""),
+        "a bare #12 is stored in full: {events}"
+    );
     assert!(events.contains("ORC.HANDOFF.REPORTED"), "{events}");
     assert!(
         !events.contains(BRIEF_CANARY) && !events.contains(NOTE_CANARY),
@@ -321,7 +330,7 @@ fn needs_you_or_failed_keeps_the_issue_waiting() {
         &f,
         "api",
         "thread_send",
-        json!({"threadId": "chat-web", "message": "I need a database password from the person.",
+        json!({"threadId": thread_id, "message": "I need a database password from the person.",
                "result": {"outcome": "needs-you"}}),
     );
     assert_eq!(sent["status"], "completed", "{sent}");
@@ -338,6 +347,74 @@ fn needs_you_or_failed_keeps_the_issue_waiting() {
         .unwrap()
         .prompt
         .contains("still waits on this. Tell the person"));
+
+    // A plain message changes nothing; a later `done` settles it; nothing after `done`.
+    let reported = |f: &Fx| handoff_events(f).matches("ORC.HANDOFF.REPORTED").count();
+    let before = reported(&f);
+    let note = turn(
+        &f,
+        "api",
+        "thread_send",
+        json!({"threadId": thread_id, "message": "Still waiting on the password."}),
+    );
+    assert_eq!(note["status"], "completed", "{note}");
+    assert_eq!(reported(&f), before);
+    assert!(blocked(&f));
+    let done = turn(
+        &f,
+        "api",
+        "thread_send",
+        json!({"threadId": thread_id, "message": "Got it, done.", "result": {"outcome": "done"}}),
+    );
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(!blocked(&f), "needs-you then done unblocks");
+    let again = turn(
+        &f,
+        "api",
+        "thread_send",
+        json!({"threadId": thread_id, "message": "Oops.", "result": {"outcome": "failed"}}),
+    );
+    assert_eq!(again["status"], "failed", "{again}");
+    assert!(!blocked(&f));
+}
+
+#[test]
+fn only_the_hand_off_thread_reports_its_result() {
+    let f = fx();
+    let launched = turn(
+        &f,
+        "web",
+        "thread_launch",
+        json!({"projectId": "api", "title": "Invoices endpoint", "message": "Add it.",
+               "fromIssue": "#12"}),
+    );
+    let thread_id = launched["result"]["threadId"].as_str().unwrap().to_owned();
+    for (project, to) in [
+        // The project's chat thread is not the hand-off thread.
+        ("api", "chat-web"),
+        // Another project cannot settle it.
+        ("ops", thread_id.as_str()),
+        // Nor can the project that opened it.
+        ("web", thread_id.as_str()),
+    ] {
+        let out = turn(
+            &f,
+            project,
+            "thread_send",
+            json!({"threadId": to, "message": "Done.", "result": {"outcome": "done"}}),
+        );
+        assert_eq!(out["status"], "failed", "{project} -> {to}: {out}");
+        assert!(blocked(&f), "{project} -> {to}");
+    }
+    // The opener may still send a follow-up message (no result) to the hand-off thread.
+    let follow = turn(
+        &f,
+        "web",
+        "thread_send",
+        json!({"threadId": thread_id, "message": "Also add paging."}),
+    );
+    assert_eq!(follow["status"], "completed", "{follow}");
+    assert_eq!(last_wake(&f).0, "api");
 }
 
 #[test]
@@ -368,6 +445,53 @@ fn hand_off_tools_stay_inside_their_rules() {
         json!({"repository": "acme/x", "destinationPath": web.join("vendor/x")}),
     );
     assert_eq!(inside["status"], "failed", "{inside}");
+    for url in [
+        "ext::sh -c touch% /tmp/x",
+        "git+https://github.com/acme/x.git",
+        "https://github.com/acme/x.git?u=1",
+        "https://github.com/acme/x.git#main",
+        "http://github.com/acme/x.git",
+        "ssh://someone@github.com/acme/x.git",
+        "file:///etc",
+        "/srv/repos/x",
+    ] {
+        let out = turn(
+            &f,
+            "web",
+            "project_clone",
+            json!({"remoteUrl": url, "destinationPath": f.h.base.join("x")}),
+        );
+        assert_eq!(out["status"], "failed", "{url}: {out}");
+    }
+    // A failed clone says so in fixed words: git's own output never reaches an event.
+    let dest = f.h.base.join("never-cloned");
+    let failed = turn(
+        &f,
+        "web",
+        "project_clone",
+        json!({"remoteUrl": "https://127.0.0.1:1/acme/x.git", "destinationPath": dest}),
+    );
+    assert_eq!(
+        failed["reason"],
+        "Could not clone that repository. Check the address, and that git can sign in to it.",
+        "{failed}"
+    );
+    assert!(!handoff_events(&f).contains("never-cloned"));
+    // A new project never goes around, inside or onto a project, or into Tamma's data.
+    for root in [
+        f.h.base.clone(),
+        f.h.base.join("api"),
+        f.h.base.join("api/sub"),
+        f.h.base.join("state/workflows/x"),
+    ] {
+        let out = turn(
+            &f,
+            "web",
+            "project_create",
+            json!({"title": "Elsewhere", "workspaceRoot": root, "createWorkspaceRootIfMissing": true}),
+        );
+        assert_eq!(out["status"], "failed", "{}: {out}", root.display());
+    }
     // Below its level the person decides: nothing is created.
     f.wf.governance_dial_set(json!({"value": 75}), "local:test")
         .unwrap();
@@ -399,7 +523,7 @@ fn project_create_makes_a_repository_next_to_the_others_and_registers_it() {
         .lock()
         .unwrap()
         .iter()
-        .any(|p| p.workspace_root == folder));
+        .any(|p| p.workspace_root == std::fs::canonicalize(&folder).unwrap()));
     // Its first commit either landed or says why not (a missing git identity).
     let committed = std::process::Command::new("git")
         .args(["rev-parse", "--verify", "HEAD"])
