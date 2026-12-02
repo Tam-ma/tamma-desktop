@@ -181,7 +181,7 @@ describe("Tamma AI workflow start UI", () => {
     const box = screen.getByRole("textbox");
     await userEvent.type(box, "Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
-    expect(await screen.findByText(i18n.t("tammaAi.workflowNotice"))).toBeVisible();
+    expect(await screen.findByText(i18n.t("tammaAi.sent.intro"))).toBeVisible();
     expect(send).not.toHaveBeenCalled();
     expect(box).toHaveValue("Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Accept and send"}));
@@ -198,9 +198,9 @@ describe("Tamma AI workflow start UI", () => {
     render(Composer);
     await userEvent.type(screen.getByRole("textbox"), "Fix the counter");
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
-    expect(await screen.findByText(i18n.t("tammaAi.workflowNotice"))).toBeVisible();
+    expect(await screen.findByText(i18n.t("tammaAi.sent.intro"))).toBeVisible();
     await tammaAi.setEnabled(false);
-    await waitFor(() => expect(screen.queryByText(i18n.t("tammaAi.workflowNotice"))).toBeNull());
+    await waitFor(() => expect(screen.queryByText(i18n.t("tammaAi.sent.intro"))).toBeNull());
     await userEvent.click(screen.getByRole("button", {name: "Send"}));
     await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
   });

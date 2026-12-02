@@ -665,3 +665,454 @@ async fn every_endpoint_checks_consent_and_evaluation_receipts_are_sanitized_on_
     );
     assert!(!serde_json::to_string(&bodies).unwrap().contains(MARKER));
 }
+
+/// Starts one run with the given issue and returns the `issue` object the mock Tamma AI server
+/// received, plus every request body it saw.
+async fn sent_issue(title: &str, summary: &str, labels: &[String]) -> (serde_json::Value, String) {
+    let dir = tempfile::tempdir().unwrap();
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let svc = paid(dir.path(), &mock, "h.e30.s", Arc::new(Recorder::default())).await;
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "feature.v1",
+        "issue": {"title": title, "summary": summary, "labels": labels},
+        "wait": true,
+    }))
+    .unwrap();
+    let run = svc.run_start(params).await.unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+    let bodies = mock.request_bodies();
+    let issue = bodies
+        .iter()
+        .find_map(|b| b.get("issue").cloned())
+        .expect("start request");
+    (issue, serde_json::to_string(&bodies).unwrap())
+}
+
+/// Key- and path-shaped values are assembled at runtime so the source holds neither.
+fn fake_key() -> String {
+    format!(
+        "{}{}",
+        ["sk", "ant", "api03"].join("-"),
+        "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9"
+    )
+}
+
+fn mac_users() -> String {
+    ["", "Users", ""].join("/")
+}
+
+/// User names that broke earlier shape rules: lower case, particles, initials, apostrophes,
+/// four words, Arabic and Japanese (written as escapes so the source stays ASCII).
+fn leak_names() -> Vec<String> {
+    vec![
+        "john doe".into(),
+        "Mary van der Berg".into(),
+        "Dr. Smith".into(),
+        "John A. Doe".into(),
+        "Maria De La Cruz".into(),
+        "O'Brien".into(),
+        "Pat O'Brien".into(),
+        "\u{645}\u{62d}\u{645}\u{62f} \u{62f}\u{631}\u{648}\u{64a}\u{634}".into(),
+        "\u{5c71}\u{7530} \u{592a}\u{90ce}".into(),
+    ]
+}
+
+/// Regression: a typed request reaches Tamma AI without pasted credentials or the computer's
+/// user name (home folders become `~`), whichever caller built it.
+#[tokio::test]
+async fn the_request_sent_never_carries_credentials_or_home_folders() {
+    let user = "privacyprobeuser";
+    let mac_home = format!("{}{user}", mac_users());
+    let win_home = ["D:", "Users", user].join("\\");
+    let key = fake_key();
+    let (issue, wire) = sent_issue(
+        &format!("Fix {mac_home}/acme/src/lib.rs"),
+        &format!("Fails in {win_home}\\acme\\main.rs with key {key}"),
+        &[format!("{mac_home}/x")],
+    )
+    .await;
+    assert_eq!(issue["title"], "Fix ~/acme/src/lib.rs");
+    assert_eq!(
+        issue["summary"],
+        "Fails in ~\\acme\\main.rs with key [REDACTED]"
+    );
+    assert_eq!(issue["labels"], json!(["~/x"]));
+    assert!(!wire.contains(user), "{wire}");
+    assert!(!wire.contains(&key), "{wire}");
+}
+
+/// Regression: chat and scheduled runs cut one typed request into a title (first 256
+/// characters) and a summary. A key or a home folder straddling that cut must still be removed.
+#[tokio::test]
+async fn a_key_or_home_folder_straddling_the_title_cut_never_reaches_the_wire() {
+    let key = fake_key();
+    let home = format!("{}straddleprobe/acme", mac_users());
+    // Assembled at runtime so no key-shaped literal sits in the source.
+    let pem = [
+        ["-----BEGIN", "PRIVATE", "KEY-----"].join(" "),
+        "UEVNcHJvYmVQRU1wcm9iZQ".to_owned(),
+        ["-----END", "PRIVATE", "KEY-----"].join(" "),
+    ]
+    .join("\n");
+    let jwt = [
+        "eyJhbGciOiJub25lIn0",
+        "cGF5bG9hZHByb2Jl",
+        "c2lnbmF0dXJlcHJvYmU",
+    ]
+    .join(".");
+    for (lead, secret, needle) in [
+        (245, key.as_str(), "Zq9Zq9"),
+        (252, key.as_str(), "Zq9Zq9"),
+        (250, home.as_str(), "straddleprobe"),
+        (230, pem.as_str(), "UEVNcHJvYmVQRU1wcm9iZQ"),
+        (215, pem.as_str(), "UEVNcHJvYmVQRU1wcm9iZQ"),
+        (220, jwt.as_str(), "cGF5bG9hZHByb2Jl"),
+        (240, jwt.as_str(), "c2lnbmF0dXJlcHJvYmU"),
+    ] {
+        let request = format!("{} {secret} and more", "a".repeat(lead));
+        let (title, summary) = tamma_brain_client::scrub::split_request(&request);
+        let (issue, wire) = sent_issue(&title, &summary, &[]).await;
+        assert!(!wire.contains(needle), "lead {lead}: {wire}");
+        let sent = [
+            issue["title"].as_str().unwrap(),
+            issue["summary"].as_str().unwrap(),
+        ]
+        .concat();
+        // Each field is trimmed, so a space at the cut may go; the words after the secret stay.
+        assert!(sent.replace(' ', "").ends_with("andmore"), "{sent}");
+    }
+}
+
+/// Regression: every way a Windows, Linux or macOS home folder is pasted loses its user name on
+/// the wire, including this computer's own home folder (`USERPROFILE` / `HOME`), while routes,
+/// web addresses and kebab-case names stay exactly as typed.
+#[tokio::test]
+async fn home_folders_in_every_form_are_removed_and_ordinary_text_is_kept() {
+    let u = mac_users();
+    let cases: Vec<(String, String)> = vec![
+        (
+            ["C:", "Users", "John Doe", "proj", "a.rs"].join("\\"),
+            "~\\proj\\a.rs".into(),
+        ),
+        (["c:", "users", "alice", "proj"].join("/"), "~/proj".into()),
+        (
+            ["C:", "Users", "alice", "proj"].join("\\\\"),
+            "~\\\\proj".into(),
+        ),
+        (format!("/c{u}alice/proj"), "~/proj".into()),
+        (format!("/mnt/c{u}alice/proj"), "~/proj".into()),
+        ("/home/carol/w/x.py".into(), "~/w/x.py".into()),
+        // Git Bash and WSL in lower case, and with a name that has a space.
+        (
+            ["", "c", "users", "frank", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        (
+            ["", "mnt", "c", "users", "frank", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        (
+            ["", "c", "Users", "Grace Hopper", "proj"].join("/"),
+            "~/proj".into(),
+        ),
+        // Extended-length paths, plain and JSON-escaped, and file:/// addresses.
+        (
+            format!(
+                r"\\?\{}",
+                ["C:", "Users", "frank", "proj", "main.rs"].join("\\")
+            ),
+            r"\\?\~\proj\main.rs".into(),
+        ),
+        (
+            format!(r"\\\\?\\{}", ["C:", "Users", "frank", "x"].join("\\\\")),
+            r"\\\\?\\~\\x".into(),
+        ),
+        (
+            format!("file:///{}", ["c:", "users", "frank", "x"].join("/")),
+            "file:///~/x".into(),
+        ),
+        (
+            format!("file:///{}", ["C:", "Users", "Grace Hopper", "x"].join("/")),
+            "file:///~/x".into(),
+        ),
+        // A name with a space, followed by punctuation or a line break.
+        (["C:", "Users", "Grace Hopper."].join("\\"), "~.".into()),
+        // A comma may be part of a Windows name, so it goes with it.
+        (["C:", "Users", "Grace Hopper,"].join("\\"), "~".into()),
+        (
+            ["C:", "Users", "Grace Hopper\nnext"].join("\\"),
+            "~\nnext".into(),
+        ),
+        (
+            [&["C:", "Users", "frank"].join("\\"), " and foo/bar"].concat(),
+            // Over-redaction is preferred to leaking part of a name.
+            "~/bar".into(),
+        ),
+        ("cd /home/erin".into(), "cd ~".into()),
+        (
+            "scp build:/home/erin/out.log".into(),
+            "scp build:~/out.log".into(),
+        ),
+        // A random key whose body holds a dash is still a key.
+        (
+            ["sk", "Ab3x", "9KqZ_t7Lm2Np4Rs"].join("-"),
+            "[REDACTED]".into(),
+        ),
+        (format!("{u}dave/src"), "~/src".into()),
+        ("GET /users/me".into(), "GET /users/me".into()),
+        ("/users/123/orders".into(), "/users/123/orders".into()),
+        ("/home/hero.tsx".into(), "/home/hero.tsx".into()),
+        (
+            "https://example.test/Users/guide".into(),
+            "https://example.test/Users/guide".into(),
+        ),
+        (
+            "sk-adapter-cloudflare".into(),
+            "sk-adapter-cloudflare".into(),
+        ),
+        ("sk-loading-skeleton.".into(), "sk-loading-skeleton.".into()),
+    ];
+    // Names that broke earlier shape rules, in every Windows spelling (round-3 review).
+    let mut cases = cases;
+    for name in leak_names() {
+        for (path, want) in [
+            (["C:", "Users", &name, "proj"].join("\\"), "~\\proj"),
+            (["", "c", "users", &name, "proj"].join("/"), "~/proj"),
+            (["", "mnt", "c", "users", &name, "proj"].join("/"), "~/proj"),
+            (
+                format!(r"\\?\{}", ["C:", "Users", &name, "proj"].join("\\")),
+                r"\\?\~\proj",
+            ),
+            (
+                format!("FILE:///{}", ["c:", "users", &name, "proj"].join("/")),
+                "FILE:///~/proj",
+            ),
+        ] {
+            cases.push((path, want.into()));
+        }
+        cases.push((
+            format!("{}.", ["C:", "Users", &name].join("\\")),
+            "~.".into(),
+        ));
+    }
+    cases.extend([
+        (format!("{u}O'Brien/proj"), "~/proj".into()),
+        ("/home/o'brien/proj".into(), "~/proj".into()),
+        (format!("File://{u}frank/x"), "File://~/x".into()),
+        (format!("file://localhost{u}frank/x"), "file:~/x".into()),
+        (
+            format!(
+                "cannot open {}: Permission denied",
+                ["C:", "Users", "Grace Hopper"].join("\\")
+            ),
+            "cannot open ~: Permission denied".into(),
+        ),
+    ]);
+    // UNC shares, device and extended-length prefixes, encoded drive colons, dotted Linux homes,
+    // quotes and Unicode line breaks (round-4 review).
+    cases.extend([
+        (
+            format!(r"\\{}", ["s1", "c$", "Users", "frank", "proj"].join("\\")),
+            "~\\proj".into(),
+        ),
+        (
+            format!(
+                r"\\\\{}",
+                ["s1", "c$", "Users", "frank", "proj"].join(r"\\")
+            ),
+            r"~\\proj".into(),
+        ),
+        (
+            format!("//{}", ["s1", "Users", "frank", "proj"].join("/")),
+            "~/proj".into(),
+        ),
+        (
+            format!(
+                r"\\?\UNC\{}",
+                ["s1", "c$", "Users", "Grace Hopper", "proj"].join("\\")
+            ),
+            "~\\proj".into(),
+        ),
+        (
+            format!(
+                "file://{}",
+                ["s1", "c$", "Users", "frank", "proj"].join("/")
+            ),
+            "file:~/proj".into(),
+        ),
+        (
+            format!(r"\\.\{}", ["C:", "Users", "frank", "proj"].join("\\")),
+            r"\\.\~\proj".into(),
+        ),
+        (
+            format!("file:///{}", ["c%3A", "Users", "frank", "proj"].join("/")),
+            "file:///~/proj".into(),
+        ),
+        ("/home/john.doe".into(), "~".into()),
+        ("/home/hero.tsx".into(), "/home/hero.tsx".into()),
+        (
+            format!(
+                "'{}' ok",
+                ["C:", "Users", "Mary Ann van der Berg (Work), Jr"].join("\\")
+            ),
+            "'~' ok".into(),
+        ),
+        (
+            format!("{}\u{2028}ok", ["C:", "Users", "Grace Hopper"].join("\\")),
+            "~\u{2028}ok".into(),
+        ),
+    ]);
+    // A second path on the same line, every opening quote or bracket, PowerShell quoting, diffs,
+    // Markdown and dotted Linux homes after `file:` or `host:` (round-5 review).
+    let win = |parts: &[&str]| parts.join("\\");
+    cases.extend([
+        (
+            format!(
+                "PATH={};{}",
+                win(&["C:", "Users", "alice"]),
+                win(&["C:", "Users", "bob", "bin"])
+            ),
+            "PATH=~;~\\bin".into(),
+        ),
+        (
+            format!(
+                "{} and my repo is {}",
+                win(&["C:", "Users", "alice"]),
+                win(&["C:", "Users", "alice", "repo"])
+            ),
+            "~ ~\\repo".into(),
+        ),
+        (
+            format!(
+                "{} and {}",
+                win(&["C:", "Users", "alice"]),
+                ["C%3A", "Users", "bob", "proj"].join("/")
+            ),
+            "~ ~/proj".into(),
+        ),
+        (
+            format!(
+                "see ({}) when running tests",
+                win(&["C:", "Users", "alice"])
+            ),
+            "see (~) when running tests".into(),
+        ),
+        (
+            format!("({}) ok", win(&["C:", "Users", "Bob (Work)", "x"])),
+            "(~\\x) ok".into(),
+        ),
+        (
+            format!(
+                "\u{201C}{}\u{201D} is mine",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{201C}~\u{201D} is mine".into(),
+        ),
+        (
+            format!(
+                "\u{2018}{}\u{2019} ok",
+                win(&["C:", "Users", "Grace Hopper", "x"])
+            ),
+            "\u{2018}~\\x\u{2019} ok".into(),
+        ),
+        (
+            format!("\u{AB}{}\u{BB} ok", win(&["C:", "Users", "Grace Hopper"])),
+            "\u{AB}~\u{BB} ok".into(),
+        ),
+        (
+            format!(
+                "\u{300C}{}\u{300D} ok",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{300C}~\u{300D} ok".into(),
+        ),
+        (
+            format!(
+                "\u{FF08}{}\u{FF09} ok",
+                win(&["C:", "Users", "Grace Hopper"])
+            ),
+            "\u{FF08}~\u{FF09} ok".into(),
+        ),
+        (
+            format!("'{}' ok", win(&["C:", "Users", "O''Brien", "proj"])),
+            "'~\\proj' ok".into(),
+        ),
+        (
+            format!("'{}' ok", win(&["C:", "Users", "James' Office", "proj"])),
+            "'~\\proj' ok".into(),
+        ),
+        (
+            format!("+{}", win(&["D:", "Users", "frank", "x"])),
+            "+~\\x".into(),
+        ),
+        ("-/home/erin/x".into(), "-~/x".into()),
+        ("_/home/erin/x_".into(), "_~/x_".into()),
+        (
+            format!("_{}_", win(&["C:", "Users", "first_last", "x"])),
+            "_~\\x_".into(),
+        ),
+        ("/home/John.Swift".into(), "~".into()),
+        ("file:///home/hero.tsx".into(), "file://~".into()),
+        ("build:/home/main.rs".into(), "build:~".into()),
+    ]);
+    let mut summary = cases
+        .iter()
+        .map(|(input, _)| input.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut want = cases
+        .iter()
+        .map(|(_, out)| out.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    // This computer's own home folder, read the same way the scrubber reads it.
+    let local = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .ok()
+        .map(|h| h.trim_end_matches(['/', '\\']).to_owned())
+        .filter(|h| h.len() > 2 && h.contains(['/', '\\']));
+    if let Some(home) = &local {
+        summary.push_str(&format!(" ; {home}/proj"));
+        want.push_str(" ; ~/proj");
+    }
+    let (issue, wire) = sent_issue("Check home folders", &summary, &[]).await;
+    assert_eq!(issue["summary"], want.as_str());
+    for name in [
+        "John Doe",
+        "alice",
+        "carol",
+        "dave",
+        "erin",
+        "frank",
+        "Grace",
+        "Hopper",
+        "john.doe",
+        "Jr",
+        "Work",
+        "Berg",
+        "Smith",
+        "Cruz",
+        "Brien",
+        "brien",
+        "\u{62f}\u{631}\u{648}\u{64a}\u{634}",
+        "\u{592a}\u{90ce}",
+        "Doe",
+        "9KqZ_t7Lm2Np4Rs",
+        "bob",
+        "Bob",
+        "James",
+        "Office",
+        "first_last",
+        "Swift",
+    ] {
+        assert!(!wire.contains(name), "{name}: {wire}");
+    }
+    if let Some(home) = local {
+        let name = home.rsplit(['/', '\\']).next().unwrap();
+        assert!(!wire.contains(&home), "{wire}");
+        assert!(!issue["summary"]
+            .as_str()
+            .unwrap()
+            .contains(&format!("{name}/proj")));
+    }
+}

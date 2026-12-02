@@ -25,6 +25,7 @@ use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionSt
 use crate::driver::{ExactCallExecutor, RemoteRunDriver, RetryPolicy, RunOutcome};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{IssueContext, SeatTier, StartRunRequest};
+use crate::scrub::scrub_request_text;
 use crate::store::{status, BrainStore, RunRecord, RunUpdate, DEFAULT_BRAIN_URL};
 
 /// Environment variable overriding the Brain origin (operator / dev override).
@@ -794,10 +795,17 @@ impl BrainService {
         self.check_can_run()?;
         let req = StartRunRequest {
             workflow_id: p.workflow_id.trim().to_owned(),
+            // Scrubbed here as well as on the wire, so validation sees what is sent.
             issue: IssueContext {
-                title: p.issue.title.trim().to_owned(),
-                summary: p.issue.summary.unwrap_or_default(),
-                labels: p.issue.labels.unwrap_or_default(),
+                title: scrub_request_text(p.issue.title.trim()),
+                summary: scrub_request_text(&p.issue.summary.unwrap_or_default()),
+                labels: p
+                    .issue
+                    .labels
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|l| scrub_request_text(l))
+                    .collect(),
                 language: None,
             },
             client_request_id: p.client_request_id,

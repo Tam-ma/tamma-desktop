@@ -866,12 +866,9 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
         playbook: &str,
     ) -> tamma_workflows::Result<String> {
         let request = workflow.params["brief"].as_str().unwrap_or_default();
-        let mut chars = request.chars();
-        let title: String = chars
-            .by_ref()
-            .take(tamma_brain_client::protocol::limits::MAX_TITLE_CHARS)
-            .collect();
-        let summary: String = chars.collect();
+        // Scrub the whole request before cutting it, so a key or a home folder that straddles
+        // the 256-character title cut is still removed (each field is scrubbed again on the wire).
+        let (title, summary) = tamma_brain_client::scrub::split_request(request);
         let params = tamma_brain_client::RunStartParams {
             workflow_id: playbook.to_owned(),
             issue: tamma_brain_client::service::IssueParams {
