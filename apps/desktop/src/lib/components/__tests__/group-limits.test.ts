@@ -82,4 +82,37 @@ describe("limits shared by a model group", () => {
     // The Gemini group is out, but the other group's 5-hour window is unused.
     expect(session?.leftPct).toBe(100);
   });
+
+  /** An account whose two groups report `[5-hour, weekly]` used shares. */
+  const twoGroups = (a: [number, number], o: [number, number]) =>
+    normalizeQuotaSnapshot({
+      accounts: [
+        {
+          instance_id: "antigravity",
+          projection: { provider: "antigravity", account: "Antigravity" },
+          windows: [
+            { id: "agy:gemini-5h", kind: "session", used_percent: a[0], resets_at_ms: local(2026, 12, 1, 11, 30), window_duration_mins: 300, group: gemini },
+            { id: "agy:gemini-weekly", kind: "weekly", used_percent: a[1], resets_at_ms: local(2026, 12, 7, 9, 0), window_duration_mins: 10080, group: gemini },
+            { id: "agy:3p-5h", kind: "session", used_percent: o[0], resets_at_ms: local(2026, 12, 1, 12, 0), window_duration_mins: 300, group: other },
+            { id: "agy:3p-weekly", kind: "weekly", used_percent: o[1], resets_at_ms: local(2026, 12, 8, 9, 0), window_duration_mins: 10080, group: other },
+          ],
+        },
+      ],
+    });
+  const left = (accounts: ReturnType<typeof normalizeQuotaSnapshot>) => {
+    const pool = poolLimits(accounts)[0]!;
+    return ["session", "weekly"].map((k) => pool.windows.find((w) => w.kind === k)?.leftPct);
+  };
+
+  it("takes both of the provider card's windows from the one group the account routes to", () => {
+    // Gemini has more 5-hour room, but its weekly window is nearly used up: the account routes
+    // to the other group, so both windows come from it.
+    expect(left(twoGroups([10, 95], [50, 50]))).toEqual([50, 50]);
+  });
+
+  it("shows the account as out when every group is used up", () => {
+    // Each group has one window with room, but each is out on the other.
+    expect(left(twoGroups([0, 100], [100, 0]))).toEqual([0, 0]);
+    expect(left(twoGroups([100, 100], [100, 100]))).toEqual([0, 0]);
+  });
 });

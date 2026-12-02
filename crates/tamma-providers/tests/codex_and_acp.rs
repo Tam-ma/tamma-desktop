@@ -2066,11 +2066,17 @@ fn agy_calls(f: &Fixture, what: &str) -> usize {
 /// to just after now so the windows are current.
 #[cfg(unix)]
 fn recorded_usage(f: &Fixture) -> String {
+    recorded_usage_resetting_in(f, 2 * 3_600_000)
+}
+
+/// [`recorded_usage`] with the Gemini 5-hour window resetting `in_ms` from now.
+#[cfg(unix)]
+fn recorded_usage_resetting_in(f: &Fixture, in_ms: i64) -> String {
     let now = tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock);
     let text = include_str!("fixtures/agy-usage.json")
         .replace(
             "2026-12-02T15:30:00Z",
-            &tamma_providers::clock::rfc3339(now + 2 * 3_600_000),
+            &tamma_providers::clock::rfc3339(now + in_ms),
         )
         .replace(
             "2026-12-08T00:00:00Z",
@@ -2138,6 +2144,71 @@ fn antigravity_limits_come_from_agy_usage_one_read_at_a_time() {
         weekly.group.as_ref().unwrap().models,
         ["claude-opus-5-5-low"]
     );
+}
+
+/// A cached reading is never served past a reset it reports, and Try again always asks agy.
+#[cfg(unix)]
+#[test]
+fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage_resetting_in(&f, 1_500);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    driver.probe_usage(&f.ctx).unwrap();
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 1, "cached");
+    driver.probe_usage_fresh(&f.ctx).unwrap();
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        2,
+        "Try again skips the cache"
+    );
+    // The Gemini 5-hour window resets: the cached reading is read again, not served.
+    std::thread::sleep(Duration::from_millis(1_700));
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        3,
+        "never served past a reset"
+    );
+}
+
+/// A model the account gained since `agy models` was read has the list read once more, so it
+/// can join its group; until it does, it is held to every group's limits.
+#[cfg(unix)]
+#[test]
+fn a_new_account_model_has_the_model_list_read_once_more() {
+    let mut f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    f.ctx.instance.models = vec!["gemini-4-flash".into()];
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 1);
+    f.ctx.instance.models = vec!["gemini-4-flash".into(), "gemini-5-preview".into()];
+    let snap = driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 2, "read again for the new model");
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        1,
+        "the limits themselves stay cached"
+    );
+    assert!(snap.windows.iter().all(|w| !w
+        .group
+        .as_ref()
+        .unwrap()
+        .models
+        .contains(&"gemini-5-preview".into())));
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 2, "only once for that model");
 }
 
 /// A separate account on agy 1.5.22 can't run, so `agy usage` never runs for it: it would

@@ -619,6 +619,14 @@ pub fn status(u: &UsageState, limits: &[PlanLimit], now_ms: i64) -> LimitStatus 
 /// fuller. So one group running out leaves the account running on its other models.
 fn binding_window(live: Vec<UsageWindow>) -> Option<UsageWindow> {
     let fuller = |a: &UsageWindow, b: &UsageWindow| a.used_percent.total_cmp(&b.used_percent);
+    // On equal shares, the window that resets last binds: it holds the account back longest.
+    let binds = |a: &UsageWindow, b: &UsageWindow| {
+        fuller(a, b).then_with(|| {
+            a.resets_at_ms
+                .unwrap_or(i64::MAX)
+                .cmp(&b.resets_at_ms.unwrap_or(i64::MAX))
+        })
+    };
     let mut every: Option<UsageWindow> = None;
     let mut groups: std::collections::BTreeMap<String, UsageWindow> = Default::default();
     for w in live {
@@ -627,7 +635,7 @@ fn binding_window(live: Vec<UsageWindow>) -> Option<UsageWindow> {
             _ => every.as_mut(),
         };
         match slot {
-            Some(s) if fuller(&w, s).is_le() => {}
+            Some(s) if binds(&w, s).is_le() => {}
             Some(s) => *s = w,
             None => match &w.group {
                 Some(g) if !w.counts_for_every_model() => {
@@ -646,7 +654,7 @@ fn binding_window(live: Vec<UsageWindow>) -> Option<UsageWindow> {
         })
     });
     match (every, best_group) {
-        (Some(e), Some(g)) => Some(if fuller(&g, &e).is_gt() { g } else { e }),
+        (Some(e), Some(g)) => Some(if binds(&g, &e).is_gt() { g } else { e }),
         (e, g) => e.or(g),
     }
 }

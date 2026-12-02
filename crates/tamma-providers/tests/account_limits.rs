@@ -928,3 +928,61 @@ fn a_used_up_antigravity_model_group_holds_back_only_its_own_models() {
     assert_eq!(gemini["group"]["name"], "Gemini Models", "{probed}");
     assert_eq!(gemini["group"]["models"], json!(["gem"]), "{probed}");
 }
+
+/// Try again asks the tool afresh; a background check may use a reading the tool cached.
+#[test]
+fn try_again_skips_a_cached_reading() {
+    let rig = Rig::new(&["a"]);
+    rig.reads("a", 20.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    assert_eq!(rig.factory.account("a").counters().fresh_probes, 0);
+    rig.hub.limit_try_again("a").unwrap();
+    assert_eq!(rig.factory.account("a").counters().fresh_probes, 1);
+}
+
+/// A limit error from a turn blocks the whole Antigravity account until the next reading by
+/// model group. That reading shows the other group has room, so its models run again at once.
+#[test]
+fn a_reading_by_model_group_lifts_a_turn_errors_whole_account_block() {
+    use tamma_providers::drivers::antigravity_errors::limit_error;
+    let rig = Rig::with(&[("ag", "antigravity"), ("b", "claude")]);
+    rig.hub
+        .update(spec(json!({"instance_id": "ag", "models": ["gem", "gpt"]})))
+        .unwrap();
+    rig.hub
+        .set_chain(spec(json!({"chain": {
+            "id": "coding", "scope": {"role": "coder"}, "entries": [
+                {"instance_id": "ag", "model": "gem"},
+                {"instance_id": "ag", "model": "gpt"},
+                {"instance_id": "b", "model": "m"},
+            ],
+        }})))
+        .unwrap();
+    let quota = limit_error(
+        "Error 429, Message: Quota exhausted for this model., Status: RESOURCE_EXHAUSTED, \
+         Details: [map[metadata:map[quotaResetDelay:3h0m0s] reason:QUOTA_EXHAUSTED]]",
+        rig.now(),
+    )
+    .unwrap();
+    rig.factory.account("ag").fail_next_turn(quota);
+    assert_eq!(rig.turn("wf-1", false)["selected"]["instance_id"], "b");
+
+    rig.clock.advance(MIN);
+    rig.factory.account("ag").set_probe(Ok(agy_groups(
+        rig.now(),
+        (100.0, Some(T0 + 2 * HOUR)),
+        (10.0, Some(T0 + 4 * HOUR)),
+    )));
+    rig.hub.probe("ag").unwrap();
+    let r = rig.turn("wf-2", false);
+    assert_eq!(r["selected"]["instance_id"], "ag", "{r}");
+    assert_eq!(r["selected"]["model"], "gpt", "{r}");
+    let view = rig.hub.limits_view();
+    let ag = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["accountId"] == "ag")
+        .unwrap();
+    assert_eq!(ag["state"], "ok", "{ag}");
+}

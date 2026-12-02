@@ -99,13 +99,27 @@ pub struct AgyBucket {
 struct Cached<T> {
     at: Instant,
     ttl: Duration,
+    /// Wall-clock time after which the value is never served (a window resets then).
+    not_after_ms: Option<i64>,
     value: T,
 }
 
+impl<T> Cached<T> {
+    fn live(&self, now_ms: i64) -> bool {
+        self.at.elapsed() < self.ttl && self.not_after_ms.is_none_or(|t| now_ms < t)
+    }
+}
+
+/// The `agy models` list (id, display name), and the account's model ids when it was read.
+type ModelList = (Vec<(String, String)>, Vec<String>);
+
+/// One `agy usage` answer and when it was read.
+type GroupsRead = (i64, Result<Vec<AgyGroup>, ProviderError>);
+
 #[derive(Default)]
 struct Caches {
-    usage: HashMap<u64, Cached<Result<UsageSnapshot, ProviderError>>>,
-    models: HashMap<u64, Cached<Vec<(String, String)>>>,
+    usage: HashMap<u64, Cached<GroupsRead>>,
+    models: HashMap<u64, Cached<ModelList>>,
 }
 
 /// The one lock every `agy usage` / `agy models` read for limits goes through.
@@ -117,14 +131,15 @@ fn caches() -> MutexGuard<'static, Caches> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn fresh<T: Clone>(map: &HashMap<u64, Cached<T>>, key: u64) -> Option<T> {
-    map.get(&key)
-        .filter(|c| c.at.elapsed() < c.ttl)
-        .map(|c| c.value.clone())
-}
-
-fn store<T>(map: &mut HashMap<u64, Cached<T>>, key: u64, ttl: Duration, value: T) {
-    map.retain(|_, c| c.at.elapsed() < c.ttl);
+fn store<T>(
+    map: &mut HashMap<u64, Cached<T>>,
+    key: u64,
+    ttl: Duration,
+    not_after_ms: Option<i64>,
+    now_ms: i64,
+    value: T,
+) {
+    map.retain(|_, c| c.live(now_ms));
     while map.len() >= MAX_CACHED {
         let Some(oldest) = map.iter().min_by_key(|(_, c)| c.at).map(|(k, _)| *k) else {
             break;
@@ -136,43 +151,84 @@ fn store<T>(map: &mut HashMap<u64, Cached<T>>, key: u64, ttl: Duration, value: T
         Cached {
             at: Instant::now(),
             ttl,
+            not_after_ms,
             value,
         },
     );
 }
 
+/// The earliest reset still ahead in a reading: a cached copy is never served past it.
+fn earliest_reset(groups: &[AgyGroup], now_ms: i64) -> Option<i64> {
+    groups
+        .iter()
+        .flat_map(|g| &g.buckets)
+        .filter_map(|b| b.resets_at_ms)
+        .filter(|r| *r > now_ms)
+        .min()
+}
+
 /// The account's limits. Waits for any other read to finish, then answers from the cache
-/// when it is fresh.
-pub fn read_limits(call: &AgyCall<'_>, now_ms: i64) -> Result<UsageSnapshot, ProviderError> {
+/// while it is fresh, unless `fresh` (the person pressed Try again). `models` are the account's
+/// model ids: a new one missing from the cached `agy models` list has the list read again.
+pub fn read_limits(
+    call: &AgyCall<'_>,
+    now_ms: i64,
+    models: &[String],
+    fresh: bool,
+) -> Result<UsageSnapshot, ProviderError> {
     let mut caches = caches();
     let key = call.key();
-    if let Some(hit) = fresh(&caches.usage, key) {
-        return hit;
-    }
-    let result = read_groups(call).map(|groups| {
-        let catalog = match fresh(&caches.models, key) {
-            Some(c) => c,
-            None => {
-                let listed = read_models(call);
-                // An empty list is asked again sooner: it leaves groups unmatched.
-                let ttl = if listed.is_empty() {
-                    FAILURE_TTL
-                } else {
-                    MODELS_TTL
-                };
-                store(&mut caches.models, key, ttl, listed.clone());
-                listed
-            }
-        };
-        snapshot(&groups, &catalog, now_ms)
-    });
-    let ttl = if result.is_ok() {
-        USAGE_TTL
-    } else {
-        FAILURE_TTL
+    let cached = caches
+        .usage
+        .get(&key)
+        .filter(|c| !fresh && c.live(now_ms))
+        .map(|c| c.value.clone());
+    let (read_at, groups) = match cached {
+        Some(hit) => hit,
+        None => {
+            let result = read_groups(call);
+            let (ttl, not_after) = match &result {
+                Ok(groups) => (USAGE_TTL, earliest_reset(groups, now_ms)),
+                Err(_) => (FAILURE_TTL, None),
+            };
+            let read = (now_ms, result);
+            store(&mut caches.usage, key, ttl, not_after, now_ms, read.clone());
+            read
+        }
     };
-    store(&mut caches.usage, key, ttl, result.clone());
-    result
+    let groups = groups?;
+    let catalog = catalog(&mut caches, call, key, models, now_ms);
+    Ok(snapshot(&groups, &catalog, read_at))
+}
+
+/// The `agy models` list. It is read again when it is old or empty, and once when the account
+/// has a model it doesn't name (one added since it was read), so a new model joins its group.
+fn catalog(
+    caches: &mut Caches,
+    call: &AgyCall<'_>,
+    key: u64,
+    models: &[String],
+    now_ms: i64,
+) -> Vec<(String, String)> {
+    if let Some(c) = caches.models.get(&key).filter(|c| c.live(now_ms)) {
+        let (list, asked) = &c.value;
+        let new = models
+            .iter()
+            .any(|m| !m.is_empty() && !list.iter().any(|(id, _)| id == m) && !asked.contains(m));
+        if !new {
+            return list.clone();
+        }
+    }
+    let listed = read_models(call);
+    // An empty list is asked again sooner: it leaves groups unmatched.
+    let ttl = if listed.is_empty() {
+        FAILURE_TTL
+    } else {
+        MODELS_TTL
+    };
+    let value = (listed.clone(), models.to_vec());
+    store(&mut caches.models, key, ttl, None, now_ms, value);
+    listed
 }
 
 fn read_groups(call: &AgyCall<'_>) -> Result<Vec<AgyGroup>, ProviderError> {
@@ -379,22 +435,30 @@ fn window_kind(b: &AgyBucket) -> (WindowKind, Option<u32>, &'static str) {
     }
 }
 
-/// A window id: `agy:` and the bucket's id (letters, digits, `-`, `_`, `.`), unique.
+/// A window id: `agy:` and the bucket's id (letters, digits, `-`, `_`, `.`), made unique with
+/// a number when another window already has it.
 fn window_id(b: &AgyBucket, group: usize, index: usize, taken: &[UsageWindow]) -> String {
     let safe: String =
         b.id.chars()
             .filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c))
             .take(48)
             .collect();
-    let id = if safe.is_empty() {
+    let base = if safe.is_empty() {
         format!("agy:{group}-{index}")
     } else {
         format!("agy:{safe}")
     };
-    if taken.iter().any(|w| w.id == id) {
-        format!("agy:{group}-{index}")
-    } else {
-        id
+    let free = |id: &str| !taken.iter().any(|w| w.id == id);
+    if free(&base) {
+        return base;
+    }
+    let mut n = 2;
+    loop {
+        let id = format!("{base}~{n}");
+        if free(&id) {
+            return id;
+        }
+        n += 1;
     }
 }
 
@@ -550,6 +614,56 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].buckets[0].resets_at_ms, None);
         assert!(groups[0].members.is_empty());
+    }
+
+    #[test]
+    fn window_ids_stay_unique() {
+        let bucket = |id: &str| AgyBucket {
+            id: id.into(),
+            window: "5h".into(),
+            name: String::new(),
+            remaining: 1.0,
+            resets_at_ms: None,
+        };
+        let groups = [
+            AgyGroup {
+                name: "A".into(),
+                members: Vec::new(),
+                buckets: vec![bucket("x"), bucket("x"), bucket("!!"), bucket("")],
+            },
+            AgyGroup {
+                name: "B".into(),
+                members: Vec::new(),
+                buckets: vec![bucket("x"), bucket("0-2")],
+            },
+        ];
+        let ids: Vec<String> = snapshot(&groups, &[], 0)
+            .windows
+            .into_iter()
+            .map(|w| w.id)
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                "agy:x",
+                "agy:x~2",
+                "agy:0-2",
+                "agy:0-3",
+                "agy:x~3",
+                "agy:0-2~2"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_cached_reading_ends_at_its_first_reset_ahead() {
+        let mut groups = parse_usage(RECORDED).unwrap();
+        groups[0].buckets[0].resets_at_ms = Some(9_000);
+        groups[0].buckets[1].resets_at_ms = Some(5_000);
+        assert_eq!(earliest_reset(&groups, 1_000), Some(5_000));
+        // A reset already behind says nothing about how long the reading holds.
+        assert_eq!(earliest_reset(&groups, 6_000), Some(9_000));
+        assert_eq!(earliest_reset(&groups, 10_000), None);
     }
 
     #[test]

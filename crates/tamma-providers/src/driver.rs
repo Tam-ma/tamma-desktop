@@ -786,6 +786,12 @@ pub trait ProviderDriver: Send + Sync + Debug {
         ))
     }
 
+    /// The read the person asked for (Try again): like [`Self::probe_usage`], but never
+    /// answered from a cached reading.
+    fn probe_usage_fresh(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {
+        self.probe_usage(ctx)
+    }
+
     /// True when [`Self::probe_usage`] starts the provider's model (it may spend quota), not
     /// a plain account read. Background re-checks skip such probes until the person has
     /// finished the automation tutorial.

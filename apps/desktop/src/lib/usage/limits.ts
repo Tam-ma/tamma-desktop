@@ -244,16 +244,35 @@ export function normalizeQuotaSnapshot(raw: unknown): LimitAccount[] {
     .filter((a): a is LimitAccount => a !== null);
 }
 
+/** A group's fullest window (null when none is readable). */
+function groupUsed(g: LimitGroup): number | null {
+  const known = g.windows.map((w) => w.usedPct).filter((p): p is number => p !== null);
+  return known.length ? Math.max(...known) : null;
+}
+
 /**
- * The account's window of a kind. A window for every model wins; with only model-group windows
- * (Antigravity), the group with the most room stands for the account, as it does in routing.
+ * The model group that stands for the account (Antigravity reports its limits per group): the
+ * one it would route to, with the most room across its 5-hour and weekly windows. Every window
+ * of the account then comes from that one group. `allOut` when every group is used up.
+ */
+export function routedGroup(a: LimitAccount): { group: LimitGroup; allOut: boolean } | null {
+  const groups = limitGroups(a.windows);
+  if (!groups.length) return null;
+  const ranked = groups.slice().sort((p, q) => (groupUsed(p) ?? 101) - (groupUsed(q) ?? 101));
+  const group = ranked[0]!;
+  return { group, allOut: groups.every((g) => (groupUsed(g) ?? 0) >= 100) };
+}
+
+/**
+ * The account's window of a kind. A window for every model wins; with only model-group windows,
+ * the window comes from the group the account routes to ([`routedGroup`]).
  */
 function windowOf(a: LimitAccount, kind: WindowKind, scope: string | null = null): LimitWindow | undefined {
   const matching = a.windows.filter((w) => w.kind === kind && (kind !== "model" || w.modelScope === scope));
-  return (
-    matching.find((w) => w.group == null) ??
-    matching.slice().sort((p, q) => (p.usedPct ?? 101) - (q.usedPct ?? 101))[0]
-  );
+  const plain = matching.find((w) => w.group == null);
+  if (plain || kind === "model") return plain;
+  const routed = routedGroup(a);
+  return routed?.group.windows.find((w) => w.kind === kind);
 }
 
 /** The account's model groups, in the order the tool reported them. */
@@ -334,6 +353,10 @@ export interface ProviderPool {
 
 function segmentFor(a: LimitAccount, kind: WindowKind, scope: string | null): Segment {
   const w = windowOf(a, kind, scope);
+  // Every model group used up: the account is out, whichever window this card shows.
+  if (w && w.group != null && routedGroup(a)?.allOut) {
+    return { accountId: a.id, leftPct: 0, restorePct: 0, restoreAt: null, gap: false, coupled: false };
+  }
   if (!w) return { accountId: a.id, leftPct: null, restorePct: 0, restoreAt: null, gap: true, coupled: false };
   if (w.usedPct === null) return { accountId: a.id, leftPct: null, restorePct: 0, restoreAt: null, gap: false, coupled: false };
   const used = w.usedPct;

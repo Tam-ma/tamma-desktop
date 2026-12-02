@@ -595,6 +595,92 @@ impl AcpDriver {
             .collect()
     }
 
+    /// Quiet Tier-1 read. Antigravity: `agy usage --json` (cached unless `fresh`). Other agents:
+    /// only when they advertise a quota extension method in `initialize`
+    /// (`agentCapabilities._meta.quotaMethod`). No session is created; agents without the
+    /// extension report `Unsupported` so Tier 2/3 stay active.
+    fn read_usage(
+        &self,
+        ctx: &DriverContext,
+        fresh: bool,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        // Antigravity: `agy usage --json`, only for an account that can run (the launch check
+        // refuses a separate account on an agy that shares one sign-in, before agy starts).
+        if self.kind == DriverKind::Antigravity {
+            let launch = self.launch(ctx)?;
+            if Path::new(&launch.program)
+                .file_stem()
+                .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
+            {
+                return super::antigravity_limits::read_limits(
+                    &super::antigravity_limits::AgyCall {
+                        program: &launch.program,
+                        env: &launch.env,
+                        cwd: &launch.cwd,
+                    },
+                    crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+                    &account_models(ctx),
+                    fresh,
+                );
+            }
+        }
+        // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
+        if let DriverKind::AcpRegistry(slug) = &self.kind {
+            let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
+            let home = |var: &str, fallback: &str| {
+                ctx.env
+                    .get(var)
+                    .map(PathBuf::from)
+                    .or_else(|| ctx.env.get("HOME").map(|h| Path::new(h).join(fallback)))
+            };
+            match slug.as_str() {
+                "kimi-code" => {
+                    let home = home("KIMI_CODE_HOME", ".kimi-code").ok_or_else(|| {
+                        ProviderError::unsupported("Kimi's folder is unknown for this account")
+                    })?;
+                    return crate::plan_sources::kimi_plan(
+                        &home,
+                        now,
+                        &crate::plan_sources::https_get,
+                    );
+                }
+                "glm-acp-agent" => {
+                    return crate::plan_sources::zai_plan(
+                        ctx.env.get("Z_AI_API_KEY"),
+                        home("XDG_CONFIG_HOME", ".config").as_deref(),
+                        ctx.env.get("ACP_GLM_BASE_URL"),
+                        now,
+                        &crate::plan_sources::https_get,
+                    );
+                }
+                _ => {}
+            }
+        }
+        let cancel = crate::driver::TurnControl::new();
+        let timeout = self.limits.request_timeout;
+        self.with_agent(ctx, &cancel, |conn, init| {
+            let Some(method) = crate::probers::acp_quota_method(init) else {
+                return Err(ProviderError::unsupported(
+                    "this ACP agent advertises no quiet quota query",
+                ));
+            };
+            let result = match conn.call(&method, json!({}), timeout, &cancel) {
+                Ok(v) => v,
+                Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
+                    return Err(ProviderError::unsupported(
+                        "this ACP agent advertises no quiet quota query",
+                    ))
+                }
+                Err(CallError::Rpc(r)) => return Err(Self::rpc_failure(&r)),
+                Err(e) => return Err(call_error(&method, e, conn)),
+            };
+            crate::probers::acp_quota_snapshot(
+                &result,
+                crate::clock::Clock::now_ms(&crate::clock::SystemClock),
+            )
+        })
+    }
+
     fn launch(&self, ctx: &DriverContext) -> Result<RpcLaunch, ProviderError> {
         let program = self.program(ctx)?;
         // An account with its own sign-in never runs on an `agy` that would use this computer's
@@ -1244,6 +1330,13 @@ impl AcpDriver {
     }
 }
 
+/// The account's model ids (its list and default model): what a turn can name.
+fn account_models(ctx: &DriverContext) -> Vec<String> {
+    let mut models = ctx.instance.models.clone();
+    models.extend(ctx.instance.default_model.clone());
+    models
+}
+
 impl ProviderDriver for AcpDriver {
     fn capabilities(&self, ctx: &DriverContext) -> Capabilities {
         let mut c = Capabilities::none(Protocol::Acp);
@@ -1280,86 +1373,19 @@ impl ProviderDriver for AcpDriver {
         self.health.health(ctx)
     }
 
-    /// Quiet Tier-1 probe: only when the agent advertises a quota extension method in
-    /// `initialize` (`agentCapabilities._meta.quotaMethod`). No session is created; agents
-    /// without the extension report `Unsupported` so Tier 2/3 stay active.
+    /// Quiet Tier-1 probe (see [`AcpDriver::read_usage`]).
     fn probe_usage(
         &self,
         ctx: &DriverContext,
     ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
-        // Antigravity: `agy usage --json`, only for an account that can run (the launch check
-        // refuses a separate account on an agy that shares one sign-in, before agy starts).
-        if self.kind == DriverKind::Antigravity {
-            let launch = self.launch(ctx)?;
-            if Path::new(&launch.program)
-                .file_stem()
-                .is_some_and(|name| name.eq_ignore_ascii_case("agy"))
-            {
-                return super::antigravity_limits::read_limits(
-                    &super::antigravity_limits::AgyCall {
-                        program: &launch.program,
-                        env: &launch.env,
-                        cwd: &launch.cwd,
-                    },
-                    crate::clock::Clock::now_ms(&crate::clock::SystemClock),
-                );
-            }
-        }
-        // Agents whose plan limits come from the tool's own stored sign-in, not ACP.
-        if let DriverKind::AcpRegistry(slug) = &self.kind {
-            let now = crate::clock::Clock::now_ms(&crate::clock::SystemClock);
-            let home = |var: &str, fallback: &str| {
-                ctx.env
-                    .get(var)
-                    .map(PathBuf::from)
-                    .or_else(|| ctx.env.get("HOME").map(|h| Path::new(h).join(fallback)))
-            };
-            match slug.as_str() {
-                "kimi-code" => {
-                    let home = home("KIMI_CODE_HOME", ".kimi-code").ok_or_else(|| {
-                        ProviderError::unsupported("Kimi's folder is unknown for this account")
-                    })?;
-                    return crate::plan_sources::kimi_plan(
-                        &home,
-                        now,
-                        &crate::plan_sources::https_get,
-                    );
-                }
-                "glm-acp-agent" => {
-                    return crate::plan_sources::zai_plan(
-                        ctx.env.get("Z_AI_API_KEY"),
-                        home("XDG_CONFIG_HOME", ".config").as_deref(),
-                        ctx.env.get("ACP_GLM_BASE_URL"),
-                        now,
-                        &crate::plan_sources::https_get,
-                    );
-                }
-                _ => {}
-            }
-        }
-        let cancel = crate::driver::TurnControl::new();
-        let timeout = self.limits.request_timeout;
-        self.with_agent(ctx, &cancel, |conn, init| {
-            let Some(method) = crate::probers::acp_quota_method(init) else {
-                return Err(ProviderError::unsupported(
-                    "this ACP agent advertises no quiet quota query",
-                ));
-            };
-            let result = match conn.call(&method, json!({}), timeout, &cancel) {
-                Ok(v) => v,
-                Err(CallError::Rpc(r)) if r.code == METHOD_NOT_FOUND => {
-                    return Err(ProviderError::unsupported(
-                        "this ACP agent advertises no quiet quota query",
-                    ))
-                }
-                Err(CallError::Rpc(r)) => return Err(Self::rpc_failure(&r)),
-                Err(e) => return Err(call_error(&method, e, conn)),
-            };
-            crate::probers::acp_quota_snapshot(
-                &result,
-                crate::clock::Clock::now_ms(&crate::clock::SystemClock),
-            )
-        })
+        self.read_usage(ctx, false)
+    }
+
+    fn probe_usage_fresh(
+        &self,
+        ctx: &DriverContext,
+    ) -> Result<crate::usage::UsageSnapshot, ProviderError> {
+        self.read_usage(ctx, true)
     }
 
     /// Explicit catalog refresh from the models the agent advertises in `initialize`
