@@ -276,6 +276,20 @@ pub fn fill_user_and_home(
     }
 }
 
+/// [`fill_user_and_home`] from the system's user list (Unix; elsewhere unchanged).
+pub fn with_user_and_home(vars: Vec<(String, String)>) -> Vec<(String, String)> {
+    #[cfg(unix)]
+    {
+        let mut vars = vars;
+        fill_user_and_home(&mut vars, current_account);
+        vars
+    }
+    #[cfg(not(unix))]
+    {
+        vars
+    }
+}
+
 /// The current user's name and home folder from the system's user list.
 #[cfg(unix)]
 pub fn current_account() -> Option<(String, String)> {

@@ -8,6 +8,7 @@ import ProviderAuthTerminal from "./ProviderAuthTerminal.svelte";
 import ProvidersSettingsPanel from "../ProvidersSettingsPanel.svelte";
 import { PROVIDERS_STORAGE_KEY, providerSettingsStore } from "./providerStore.svelte";
 import { loadInheritedFolders, markInheritedFolderSeen } from "./inheritedFolders";
+import { existingSignIns } from "./existingSignIns.svelte";
 
 vi.mock("./inheritedFolders", () => ({
   loadInheritedFolders: vi.fn(async () => []),
@@ -341,6 +342,50 @@ describe("ProvidersSettingsPanel", () => {
       for (const spy of [log, warn]) {
         expect(JSON.stringify(spy.mock.calls)).not.toMatch(/example\.com/);
       }
+    });
+
+    it("never keeps a sign-in another account took, after adding one or when the list changes", async () => {
+      const msdHome = { custom: "/Users/me/.claude-msd" };
+      const msd = (usedBy: unknown) => ({
+        variable: "CLAUDE_CONFIG_DIR", driver: null, account_home: msdHome, folder: "~/.claude-msd",
+        email: "msd@example.com", saved_key: false, used_by: usedBy,
+      });
+      signIns = [msd(null)];
+      render(ProvidersSettingsPanel);
+      await userEvent.click(await screen.findByTestId("add-provider-btn"));
+      let wizard = within(await screen.findByTestId("add-provider-dialog"));
+      await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+      await waitFor(() => expect(wizard.getByRole("radio", { name: /msd@example\.com/ })).toBeChecked());
+
+      // Another window takes it while this dialog is open: the choice moves off it.
+      signIns = [msd({ instance_id: "other", display_name: "Other" })];
+      await existingSignIns.refresh();
+      await waitFor(() => expect(wizard.getByRole("radio", { name: "Separate Tamma sign-in" })).toBeChecked());
+      expect(wizard.getByRole("radio", { name: /msd@example\.com/ })).toBeDisabled();
+      expect(wizard.getByTestId("wizard-create-btn")).toBeEnabled();
+
+      // Free again; this dialog adds the account on it.
+      signIns = [msd(null)];
+      await existingSignIns.refresh();
+      await userEvent.click(wizard.getByRole("radio", { name: /msd@example\.com/ }));
+      const before = daemonCalls.filter((c) => c["op"] === "provider_signins_detect").length;
+      signIns = [msd({ instance_id: "claude", display_name: "Claude" })];
+      await userEvent.click(wizard.getByTestId("wizard-create-btn"));
+      await wizard.findByTestId("wizard-panel-signin");
+      expect(daemonCalls).toContainEqual(expect.objectContaining({ op: "provider_account_register", account_home: msdHome }));
+      // Adding an account reloads the list, so the next account doesn't start on it.
+      await waitFor(() => expect(daemonCalls.filter((c) => c["op"] === "provider_signins_detect").length).toBeGreaterThan(before));
+      await userEvent.click(wizard.getByTestId("wizard-done-btn"));
+      await waitFor(() => expect(screen.queryByTestId("add-provider-dialog")).toBeNull());
+
+      await userEvent.click(screen.getByTestId("add-provider-btn"));
+      wizard = within(await screen.findByTestId("add-provider-dialog"));
+      await userEvent.click(wizard.getByTestId("wizard-next-btn"));
+      const taken = await wizard.findByRole("radio", { name: /msd@example\.com/ });
+      expect(taken).toBeDisabled();
+      expect(taken).toHaveAccessibleDescription("Already used by your Claude account");
+      expect(taken).not.toBeChecked();
+      expect(wizard.getByRole("radio", { name: "Separate Tamma sign-in" })).toBeChecked();
     });
 
     it("can choose a separate Tamma sign-in or another folder instead", async () => {

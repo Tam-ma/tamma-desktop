@@ -7,7 +7,7 @@
 <script lang="ts">
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
-  import { chosenHome, existingSignIns, firstUnused, signInsFor } from "./existingSignIns.svelte";
+  import { chosenHome, existingSignIns, firstUnused, sameHome, signInsFor } from "./existingSignIns.svelte";
   import type { AccountHome } from "../../../ipc/daemon-ops";
   import { untrack } from "svelte";
   import { i18n } from "../../../i18n/i18n.svelte";
@@ -108,6 +108,8 @@
   const normalFolder = $derived(normalFolderFor(providerSettingsStore.instances, selectedDriver, providerSettingsStore.normalFolders));
   const onlyAccountTaken = $derived(isolationUnavailable && !!normalOwner);
   const signIns = $derived(signInsFor(existingSignIns.list, selectedDriver, folderVariable));
+  /** The chosen sign-in, when another account already uses it (the list can change while open). */
+  const takenChoice = $derived(signIns.find((s) => s.usedBy && sameHome(s.home, accountHome)) ?? null);
   const draft = $derived(getProviderIdentityDraft(drafts, selectedDriver, selectedMeta.label));
   const resolvedInstanceId = $derived(
     draft.instanceIdOverride !== null
@@ -149,6 +151,14 @@
     const first = firstUnused(signIns);
     if (first && !untrack(() => folderPicked) && !(selectedDriver === initialDriver && initialHome)) {
       accountHome = typeof first.home === "object" ? { custom: first.home.custom } : first.home;
+    }
+  });
+
+  // A sign-in that became taken while the dialog was open: move to the first free one.
+  $effect(() => {
+    if (takenChoice) {
+      const next = firstUnused(signIns)?.home ?? "isolated";
+      accountHome = typeof next === "object" ? { custom: next.custom } : next;
     }
   });
 
@@ -247,7 +257,7 @@
 
   async function createInstance(): Promise<void> {
     // The step header can start this too; a tool whose only folder is taken can't add another.
-    if (onlyAccountTaken) return;
+    if (onlyAccountTaken || takenChoice) return;
     if (typeof accountHome === "object" && !accountHome.custom.trim()) return;
     if (daemonOffline) {
       error = "Reconnect Tamma before adding a provider.";
@@ -611,7 +621,7 @@
           <button
             type="button"
             class="btn btn-sm btn-primary"
-            disabled={creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || (typeof accountHome === "object" && !accountHome.custom.trim())}
+            disabled={creating || daemonOffline || instanceIdError !== null || onlyAccountTaken || !!takenChoice || (typeof accountHome === "object" && !accountHome.custom.trim())}
             data-testid="wizard-create-btn"
             onclick={() => void createInstance()}
           >

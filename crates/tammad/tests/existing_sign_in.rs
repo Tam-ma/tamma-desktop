@@ -133,6 +133,27 @@ async fn settings_lists_existing_sign_ins_and_an_account_can_use_one() {
     );
     assert_eq!(found["sign_ins"][0]["used_by"], Value::Null);
 
+    // Claude through the agent catalog uses the same normal sign-in.
+    desktop
+        .call(
+            "provider.account.register",
+            json!({"instance_id": "acp", "driver": "acpRegistry:claude-acp", "display_name": "Catalog", "account_home": "system"}),
+        )
+        .await
+        .unwrap();
+    let found = desktop
+        .call("provider.signins.detect", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        found["sign_ins"][0]["used_by"],
+        json!({"instance_id": "acp", "display_name": "Catalog"})
+    );
+    desktop
+        .call("provider.account.remove", json!({"instance_id": "acp"}))
+        .await
+        .unwrap();
+
     // The default folder chosen by its path is the normal sign-in.
     let view = desktop
         .call(

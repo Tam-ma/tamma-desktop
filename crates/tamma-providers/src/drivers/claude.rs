@@ -23,7 +23,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{mpsc, Arc};
 use std::time::{Duration, Instant};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::driver::{
     ApprovalDecision, ApprovalRequest, Capabilities, CollectingSink, DriverContext, ErrorKind,
@@ -954,6 +954,7 @@ impl ClaudeDriver {
                 if let Some(model) = model {
                     args.push(format!("--model={model}"));
                 }
+                let mut settings = Map::new();
                 if let Some(options) = &req.options {
                     if let Some(level) = options.reasoning_effort.as_deref() {
                         args.push(format!("--effort={}", safe_token("effort", level)?));
@@ -961,13 +962,18 @@ impl ClaudeDriver {
                     // `Some(false)` is an explicit Off: Claude Code keeps its own setting only
                     // when nothing is said.
                     if let Some(fast) = options.fast_mode {
-                        args.push("--settings".into());
-                        args.push(if fast {
-                            r#"{"fastMode":true}"#.to_owned()
-                        } else {
-                            r#"{"fastMode":false}"#.to_owned()
-                        });
+                        settings.insert("fastMode".into(), Value::Bool(fast));
                     }
+                }
+                let shared_folder =
+                    ctx.instance.account_home != crate::registry::AccountHome::Isolated;
+                if shared_folder {
+                    // The person's own Claude folder: their hooks must not run on Tamma's turns.
+                    settings.insert("disableAllHooks".into(), Value::Bool(true));
+                }
+                if !settings.is_empty() {
+                    args.push("--settings".into());
+                    args.push(Value::Object(settings).to_string());
                 }
                 if let Some(id) = resume {
                     args.push(format!("--resume={id}"));
@@ -1015,6 +1021,10 @@ impl ClaudeDriver {
                         "--setting-sources="
                     };
                     args.push(sources.into());
+                }
+                if req.allowed_tools.is_some() || shared_folder {
+                    // A person's own `defaultMode` (e.g. `bypassPermissions`) must not skip
+                    // Tamma's approval.
                     args.push("--permission-mode=default".into());
                 }
                 let mcp_file = if servers.is_empty() {

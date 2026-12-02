@@ -2397,19 +2397,13 @@ impl ProviderHub {
     fn ambient_vars(&self) -> Vec<(String, String)> {
         match &self.ambient {
             // "Normal sign-in" is the tool's default folder however Tamma was launched.
-            AmbientEnv::Process => {
-                let mut vars = tamma_core::tool_folders::without_tool_folder_vars(
+            // Started by launchd or Finder, `USER` or `HOME` can be missing.
+            AmbientEnv::Process => crate::launch_env::with_user_and_home(
+                tamma_core::tool_folders::without_tool_folder_vars(
                     std::env::vars_os()
                         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-                );
-                // Started by launchd or Finder, `USER` or `HOME` can be missing.
-                #[cfg(unix)]
-                crate::launch_env::fill_user_and_home(
-                    &mut vars,
-                    crate::launch_env::current_account,
-                );
-                vars
-            }
+                ),
+            ),
             AmbientEnv::Fixed(v) => tamma_core::tool_folders::without_tool_folder_vars(v.clone()),
         }
     }
@@ -2461,20 +2455,23 @@ impl ProviderHub {
         let rows: Vec<Value> = found
             .iter()
             .map(|f| {
+                // The same rule as `AccountFolders::validate`: one account per tool on the
+                // normal sign-in (a catalog adapter counts as its tool), and one account per
+                // folder whatever its tool.
+                let tool = f
+                    .driver
+                    .and_then(|d| crate::ids::DriverKind::parse(d).ok())
+                    .map(|d| d.system_tool())
+                    .or_else(|| crate::sign_ins::system_tool_of(f.variable).map(str::to_owned));
                 let used_by = inner.state.registry.list(false).into_iter().find(|other| {
-                    if other.driver.profile_env_var() != Some(f.variable)
-                        || f.driver.is_some_and(|d| other.driver.wire() != d)
-                    {
-                        return false;
-                    }
-                    if f.home == crate::registry::AccountHome::System
+                    let same_normal = f.home == crate::registry::AccountHome::System
                         && other.account_home == crate::registry::AccountHome::System
-                    {
-                        return true;
-                    }
-                    folders
-                        .folder(&other.account_home, &other.driver, &other.instance_id)
-                        .is_some_and(|folder| same(&folder, &f.folder))
+                        && tool.as_deref() == Some(other.driver.system_tool().as_str());
+                    same_normal
+                        || folders
+                            .folder(&other.account_home, &other.driver, &other.instance_id)
+                            .filter(|p| p.is_absolute())
+                            .is_some_and(|folder| same(&folder, &f.folder))
                 });
                 json!({
                     "variable": f.variable,

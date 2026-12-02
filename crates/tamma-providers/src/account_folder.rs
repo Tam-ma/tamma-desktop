@@ -432,7 +432,14 @@ mod review_regressions {
 
     fn claude_accounts(home: &Path) -> (ProfileLayout, Vec<(String, String)>) {
         let layout = ProfileLayout::new(home.join("state/providers")).unwrap();
-        (layout, vec![("HOME".into(), home.display().to_string())])
+        // `HOME` on Unix, `USERPROFILE` on Windows.
+        (
+            layout,
+            vec![
+                ("HOME".into(), home.display().to_string()),
+                ("USERPROFILE".into(), home.display().to_string()),
+            ],
+        )
     }
 
     #[test]

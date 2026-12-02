@@ -33,10 +33,54 @@ pub const MAX_FOLDERS: usize = 32;
 /// Largest `.claude.json` read for the email.
 const MAX_CLAUDE_JSON: u64 = 64 * 1024 * 1024;
 
+/// Longest one detection may spend asking the keychain, all lookups together.
+pub const KEYCHAIN_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
+/// Longest one lookup may take.
+const LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// What one keychain lookup found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lookup {
+    Found,
+    Missing,
+    /// No answer in time: the keychain isn't asked again in this detection.
+    TimedOut,
+}
+
 /// Checks that a saved sign-in exists in the system keychain, never reading it.
 pub trait KeychainItems: Send + Sync + std::fmt::Debug {
-    /// Whether a password item with this service name exists. Never reads its value.
-    fn exists(&self, service: &str) -> bool;
+    /// Whether a password item with this service name exists, answered by `deadline`. Never
+    /// reads its value.
+    fn exists(&self, service: &str, deadline: std::time::Instant) -> Lookup;
+}
+
+/// One detection's keychain lookups, under one time budget: after a lookup times out, or the
+/// budget runs out, nothing more is asked and every other item counts as missing.
+struct Budgeted<'a> {
+    keychain: &'a dyn KeychainItems,
+    deadline: std::time::Instant,
+    stopped: std::cell::Cell<bool>,
+}
+
+impl Budgeted<'_> {
+    fn exists(&self, service: &str) -> bool {
+        let now = std::time::Instant::now();
+        if self.stopped.get() || now >= self.deadline {
+            self.stopped.set(true);
+            return false;
+        }
+        match self
+            .keychain
+            .exists(service, self.deadline.min(now + LOOKUP_TIMEOUT))
+        {
+            Lookup::Found => true,
+            Lookup::Missing => false,
+            Lookup::TimedOut => {
+                self.stopped.set(true);
+                false
+            }
+        }
+    }
 }
 
 /// The system keychain. On macOS, asks `security` whether the item exists (attributes only).
@@ -45,21 +89,21 @@ pub trait KeychainItems: Send + Sync + std::fmt::Debug {
 pub struct SystemKeychainItems;
 
 impl KeychainItems for SystemKeychainItems {
-    fn exists(&self, service: &str) -> bool {
+    fn exists(&self, service: &str, deadline: std::time::Instant) -> Lookup {
         #[cfg(target_os = "macos")]
         {
-            macos_item_exists(service)
+            macos_item_exists(service, deadline)
         }
         #[cfg(not(target_os = "macos"))]
         {
-            let _ = service;
-            false
+            let _ = (service, deadline);
+            Lookup::Missing
         }
     }
 }
 
 #[cfg(target_os = "macos")]
-fn macos_item_exists(service: &str) -> bool {
+fn macos_item_exists(service: &str, deadline: std::time::Instant) -> Lookup {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     // Without `-w` or `-g`, `security` reads only the item's attributes: no prompt, no secret.
@@ -70,17 +114,17 @@ fn macos_item_exists(service: &str) -> bool {
         .stderr(Stdio::null())
         .spawn()
     else {
-        return false;
+        return Lookup::Missing;
     };
-    let deadline = Instant::now() + Duration::from_secs(3);
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
+            Ok(Some(status)) if status.success() => return Lookup::Found,
+            Ok(Some(_)) => return Lookup::Missing,
             Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return false;
+                return Lookup::TimedOut;
             }
         }
     }
@@ -91,8 +135,8 @@ fn macos_item_exists(service: &str) -> bool {
 pub struct NoKeychainItems;
 
 impl KeychainItems for NoKeychainItems {
-    fn exists(&self, _: &str) -> bool {
-        false
+    fn exists(&self, _: &str, _: std::time::Instant) -> Lookup {
+        Lookup::Missing
     }
 }
 
@@ -100,6 +144,8 @@ impl KeychainItems for NoKeychainItems {
 #[derive(Debug, Default)]
 pub struct FakeKeychainItems {
     pub items: std::collections::BTreeSet<String>,
+    /// Items that never answer in time.
+    pub slow: std::collections::BTreeSet<String>,
     asked: std::sync::Mutex<Vec<String>>,
 }
 
@@ -107,6 +153,7 @@ impl FakeKeychainItems {
     pub fn with(items: &[&str]) -> Self {
         FakeKeychainItems {
             items: items.iter().map(|s| (*s).to_owned()).collect(),
+            slow: Default::default(),
             asked: Default::default(),
         }
     }
@@ -118,12 +165,18 @@ impl FakeKeychainItems {
 }
 
 impl KeychainItems for FakeKeychainItems {
-    fn exists(&self, service: &str) -> bool {
+    fn exists(&self, service: &str, _: std::time::Instant) -> Lookup {
         self.asked
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .push(service.to_owned());
-        self.items.contains(service)
+        if self.slow.contains(service) {
+            Lookup::TimedOut
+        } else if self.items.contains(service) {
+            Lookup::Found
+        } else {
+            Lookup::Missing
+        }
     }
 }
 
@@ -191,7 +244,12 @@ pub fn detect(p: &Probe<'_>) -> Vec<FoundSignIn> {
 
     // Claude.
     let normal = p.home.join(".claude");
-    if p.keychain.exists(&claude_keychain_service(None))
+    let keychain = Budgeted {
+        keychain: p.keychain,
+        deadline: std::time::Instant::now() + KEYCHAIN_BUDGET,
+        stopped: std::cell::Cell::new(false),
+    };
+    if keychain.exists(&claude_keychain_service(None))
         || is_plain_file(&normal.join(".credentials.json"))
     {
         found.push(FoundSignIn {
@@ -210,7 +268,7 @@ pub fn detect(p: &Probe<'_>) -> Vec<FoundSignIn> {
         &[".claude-", ".claude_"],
     ) {
         let Some(text) = dir.to_str() else { continue };
-        if p.keychain.exists(&claude_keychain_service(Some(text)))
+        if keychain.exists(&claude_keychain_service(Some(text)))
             || is_plain_file(&dir.join(".credentials.json"))
         {
             found.push(FoundSignIn {
@@ -270,6 +328,17 @@ pub fn detect(p: &Probe<'_>) -> Vec<FoundSignIn> {
         });
     }
     found
+}
+
+/// The tool whose normal sign-in a folder variable belongs to, as `DriverKind::system_tool`
+/// names it.
+pub(crate) fn system_tool_of(variable: &str) -> Option<&'static str> {
+    match variable {
+        "CLAUDE_CONFIG_DIR" => Some("claudeAgent"),
+        "CODEX_HOME" => Some("codex"),
+        "KIMI_CODE_HOME" => Some("kimi-code"),
+        _ => None,
+    }
 }
 
 /// A folder as shown in Settings, with the home folder as `~`.
@@ -547,5 +616,32 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].home, AccountHome::Custom(set));
         assert_eq!(keychain.asked().len(), MAX_FOLDERS + 1);
+    }
+
+    #[test]
+    fn the_keychain_is_not_asked_again_after_a_lookup_times_out() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = tamma_core::paths::canonicalize(temp.path()).unwrap();
+        for name in [".claude-a", ".claude-b", ".claude-c"] {
+            std::fs::create_dir_all(home.join(name)).unwrap();
+        }
+        // A folder signed in by file is still found without the keychain.
+        write(&home.join(".claude-c/.credentials.json"), "{}");
+        let a = claude_keychain_service(Some(home.join(".claude-a").to_str().unwrap()));
+        let mut keychain = FakeKeychainItems::default();
+        keychain.slow.insert(a.clone());
+        let found = detect(&Probe {
+            home: &home,
+            xdg_config_home: None,
+            inherited: &[],
+            keychain: &keychain,
+        });
+        assert_eq!(
+            keychain.asked(),
+            vec![claude_keychain_service(None), a],
+            "asked again after a timeout"
+        );
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].home, AccountHome::Custom(home.join(".claude-c")));
     }
 }

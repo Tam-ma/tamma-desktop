@@ -272,6 +272,8 @@
       lastCheckedAtMs = Math.max(lastCheckedAtMs ?? 0, detection.checkedAtMs);
     }
     selectedId = instance.instanceId;
+    // The new account now uses its sign-in: the next "Add" must not offer it as free.
+    void existingSignIns.refresh();
   }
 
   async function handleModelPrefsChange(instanceId: string, patch: Partial<InstanceModelPrefs>): Promise<void> {

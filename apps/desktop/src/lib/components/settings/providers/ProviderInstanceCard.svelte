@@ -435,8 +435,11 @@
         <p class="mb-3 text-xs text-muted">{t("providers.unknownAccountFolder")}</p>
       {:else if onUpdateFolder && meta}
         <div class="mb-3">
-          <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} {normalFolder} normalInUse={normalOwner}
-            {signIns} instanceId={instance.instanceId} />
+          <!-- Started fresh whenever the saved sign-in changes (a typed path may turn out to be a detected one). -->
+          {#key JSON.stringify(instance.accountHome ?? "system")}
+            <AccountFolder bind:home={folderDraft} custom={!!folderVariable} toolName={meta.shortLabel} {normalFolder} normalInUse={normalOwner}
+              {signIns} instanceId={instance.instanceId} />
+          {/key}
           {#if !sameHome(folderToSave, instance.accountHome)}
             {#if signIns.length > 0}<p class="mt-2 text-xs text-muted" data-testid="sign-in-switch-hint">{t("signIn.switchHint")}</p>{/if}
             <button type="button" class="btn btn-sm mt-2" data-testid="save-sign-in" disabled={daemonOffline || !!busy || (typeof folderDraft === "object" && !folderDraft.custom.trim())} onclick={saveFolder}>{signIns.length > 0 ? t("signIn.save") : t("provider.saveFolder")}</button>
