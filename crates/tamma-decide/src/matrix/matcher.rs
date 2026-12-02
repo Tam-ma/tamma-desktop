@@ -11451,7 +11451,10 @@ fn walk_recursive_search_targets(
                     || a.starts_with("--ignore-file=")
                     || (a.starts_with("-g") && a.len() > 2)
                     || (!a.starts_with("--")
-                        && (short_flag_contains(a, '.')
+                        && a.len() > 1
+                        && a.starts_with('-')
+                        // `-.` is rg's short `--hidden`, in any short-flag group.
+                        && (a.contains('.')
                             || short_flag_contains(a, 'u')
                             || short_flag_contains(a, 'g')))
             });

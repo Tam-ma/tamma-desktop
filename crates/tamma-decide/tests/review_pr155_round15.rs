@@ -263,6 +263,8 @@ fn l8_l9_l10_git_config_env_count_missing_global_and_abbreviations() {
 #[test]
 fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
     let (_tmp, _home, repo, ctx) = make_repo("over-raises", true);
+    // An unignored hidden secret: `rg -.` (short `--hidden`) prints it.
+    std::fs::write(repo.join(".env.local"), "TOKEN=hidden-unignored\n").expect("write .env.local");
 
     table_with(
         &ctx,
@@ -301,6 +303,11 @@ fn round15_over_raises_reflog_no_includes_cd_and_rg_dotfiles() {
             "rg --hidden foo",
             "rg -uu foo",
             "rg -g .env foo",
+            "rg -. foo",
+            "rg -.i foo",
+            "rg -i. foo",
+            "rg -n. foo",
+            "rg -. foo .",
         ],
     );
 
