@@ -221,7 +221,7 @@ fn open_with_local_forge(
         cfg.ports.chat = c;
     }
     let events = h.events.clone();
-    Workflows::open(
+    common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &WorkflowEvent| {
             events.lock().unwrap().push(e.clone());
@@ -696,7 +696,7 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         fail_task_index: None,
     });
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &WorkflowEvent| {
             events.lock().unwrap().push(e.clone());
@@ -732,7 +732,7 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         fail_task_index: None,
     });
     let events2 = h2.events.clone();
-    let wf2 = Workflows::open(
+    let wf2 = common::open_after_tutorial(
         cfg2,
         Arc::new(move |e: &WorkflowEvent| {
             events2.lock().unwrap().push(e.clone());
@@ -1211,7 +1211,7 @@ fn pr_mode_without_merge_sha_reads_remote_tracking_ref_not_fetch_head() {
         fail_task_index: None,
     });
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &WorkflowEvent| {
             events.lock().unwrap().push(e.clone());

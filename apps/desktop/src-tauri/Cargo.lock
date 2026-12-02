@@ -5113,6 +5113,7 @@ dependencies = [
  "libc",
  "notify-rust",
  "open",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
@@ -5294,6 +5295,7 @@ dependencies = [
  "tamma-store",
  "thiserror 2.0.21",
  "time",
+ "toml 0.9.12+spec-1.1.0",
  "tracing",
  "uuid",
 ]

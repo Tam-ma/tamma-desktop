@@ -106,8 +106,8 @@ function safeStorage(): Storage | null {
 }
 
 /** Global views open in the center zone; the 4-zone shell stays intact. */
-export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences" | "activity";
-export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences", "activity"];
+export type GlobalView = "orc" | "config" | "providers" | "tasks" | "inbox" | "keybindings" | "welcome" | "connectors" | "lineage" | "preferences" | "activity" | "tutorial";
+export const GLOBAL_VIEWS: readonly GlobalView[] = ["orc", "config", "providers", "tasks", "inbox", "keybindings", "welcome", "connectors", "lineage", "preferences", "activity", "tutorial"];
 
 /** `true` when the OS asks for reduced motion (animations are also disabled in CSS). */
 export function prefersReducedMotion(): boolean {

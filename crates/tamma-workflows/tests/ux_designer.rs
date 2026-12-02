@@ -693,7 +693,7 @@ fn non_claude_write_attempt_is_detected_in_a_disposable_snapshot() {
     let mut config = h.config();
     config.ports.agent = writer.clone();
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         config,
         Arc::new(move |event: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(event.clone());
@@ -811,7 +811,7 @@ fn misbehaving(
     let mut config = h.config();
     config.ports.agent = designer.clone();
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         config,
         Arc::new(move |event: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(event.clone());

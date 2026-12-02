@@ -23,6 +23,7 @@
   import QuitDialog from "./lib/components/shell/QuitDialog.svelte";
   import RolesPrompt from "./lib/components/settings/RolesPrompt.svelte";
   import { rolesPrompt } from "./lib/stores/rolesPrompt.svelte";
+  import { tutorial } from "./lib/stores/tutorial.svelte";
   import TitleBar from "./lib/components/shell/TitleBar.svelte";
   import LiveRegion from "./lib/components/a11y/LiveRegion.svelte";
   import ActionHistoryDrawer from "./lib/components/status/ActionHistoryDrawer.svelte";
@@ -66,6 +67,12 @@
 
   $effect(() => {
     if (daemon.isLive && daemon.state.lifecycle === "ready") return untrack(() => usage.startChecks());
+  });
+
+  // Nothing runs by itself until the automation tutorial is finished. On connecting, read
+  // whether it is, and open it once if it is not and nothing else is open.
+  $effect(() => {
+    if (daemon.isLive) untrack(() => void tutorial.refresh().then(() => tutorial.autoOpen()));
   });
 
   onMount(() => {
@@ -175,6 +182,15 @@
               {#if daemon.restartError}
                 <span class="w-full text-danger" data-testid="restart-tamma-error">{daemon.restartError}</span>
               {/if}
+            </div>
+          {/if}
+          {#if tutorial.paused && ui.view !== "tutorial"}
+            <div class="flex flex-wrap items-center gap-2 border-b border-warn/40 bg-warn/10 px-3 py-2 text-xs text-fg" role="status" data-testid="tutorial-banner">
+              <Icon name="shield" size={14} class="shrink-0 text-warn" />
+              <span class="min-w-0 flex-1">{i18n.t(tutorial.status?.needsUpdate ? "tutorial.banner.update" : "tutorial.banner.paused")}</span>
+              <button type="button" class="btn btn-sm btn-primary" data-testid="tutorial-banner-open" onclick={() => tutorial.open()}>
+                {i18n.t(tutorial.status?.needsUpdate ? "tutorial.banner.update.action" : tutorial.index > 0 ? "tutorial.banner.continue" : "tutorial.banner.start")}
+              </button>
             </div>
           {/if}
           <div class="min-h-0 flex-1">

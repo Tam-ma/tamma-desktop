@@ -499,6 +499,23 @@ impl Workflows {
         let now = self.now();
         let decision = self.read(|c| crate::policy::decide(c, "automation:schedule.dispatch"))?;
         if decision.decision != Decision::Automated {
+            // Until the automation tutorial is finished, scheduled work waits rather than being
+            // dropped; the tick starts it once automation is on.
+            if !self.read(crate::tutorial::automation_allowed)? {
+                self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE occurrences SET state = 'queued', updated_at = ?2 WHERE occurrence_id = ?1 AND state <> 'queued'",
+                        params![occurrence_id, now],
+                    )?;
+                    if changed == 0 {
+                        return Ok(());
+                    }
+                    sched_event(tx, "SCHEDULE.OCCURRENCE.QUEUED", s, "queued", json!({"occurrenceId": occurrence_id, "reason": "tutorial"}))
+                })?;
+                return Ok(
+                    json!({"occurrence_id": occurrence_id, "state": "queued", "reason": "tutorial"}),
+                );
+            }
             self.tx(|tx| {
                 tx.execute("UPDATE occurrences SET state = 'denied', updated_at = ?2 WHERE occurrence_id = ?1", params![occurrence_id, now])?;
                 sched_event(tx, "SCHEDULE.OCCURRENCE.DENIED", s, "denied", json!({"occurrenceId": occurrence_id}))
@@ -834,10 +851,17 @@ impl Workflows {
             Ok(rows)
         })?;
         let mut fired = Vec::new();
+        let automation_on = self.read(crate::tutorial::automation_allowed)?;
         for s in schedules {
-            if let Some(queued) = self.read(|c| {
-                Ok(c.query_row("SELECT occurrence_id FROM occurrences WHERE schedule_id = ?1 AND state = 'queued' ORDER BY scheduled_for_ms LIMIT 1", [&s.schedule_id], |r| r.get::<_, String>(0)).optional()?)
-            })? {
+            // Waiting occurrences stay queued until the tutorial is finished.
+            let queued = if automation_on {
+                self.read(|c| {
+                    Ok(c.query_row("SELECT occurrence_id FROM occurrences WHERE schedule_id = ?1 AND state = 'queued' ORDER BY scheduled_for_ms LIMIT 1", [&s.schedule_id], |r| r.get::<_, String>(0)).optional()?)
+                })?
+            } else {
+                None
+            };
+            if let Some(queued) = queued {
                 if !self.overlapping(&s.schedule_id)? {
                     let now = self.now();
                     self.tx(|tx| {

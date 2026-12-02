@@ -10,6 +10,7 @@
 <script lang="ts">
   import { version } from "../../../../package.json";
   import { i18n } from "../../i18n/i18n.svelte";
+  import { tutorial } from "../../stores/tutorial.svelte";
   import { searchSettings, settingsSection, settingsSections, type SettingsSectionDef, type SettingsSectionId } from "../../settings/pages";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
@@ -241,6 +242,15 @@
           <p class="px-1 text-xs leading-relaxed text-muted">
             {i18n.t("dial.min")} · {i18n.t("dial.max")}. The Autonomy control in the status bar changes this same value.
           </p>
+          <section class="card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4" data-testid="settings-tutorial">
+            <div class="min-w-0 flex-1 basis-64">
+              <p class="text-[13px] font-medium">{i18n.t("tutorial.settings.title")}</p>
+              <p class="mt-0.5 text-xs leading-relaxed text-muted">{i18n.t(tutorial.paused ? "tutorial.settings.paused" : "tutorial.settings.done")}</p>
+            </div>
+            <button type="button" class="btn btn-sm" data-testid="settings-tutorial-open" onclick={() => tutorial.open()}>
+              <Icon name="shield" size={13} />{i18n.t(tutorial.status?.completed ? "tutorial.settings.review" : "tutorial.settings.start")}
+            </button>
+          </section>
         </div>
       {:else if key === "agents/messaging"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><AgentsMessagingSection /></div>

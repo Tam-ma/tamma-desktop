@@ -97,8 +97,22 @@ impl Harness {
         cfg
     }
 
-    /// Opens (or reopens, simulating a daemon restart) the runtime on the same state.
+    /// Opens (or reopens, simulating a daemon restart) the runtime on the same state, as a
+    /// person who has finished the automation tutorial (most tests are about what runs).
     pub fn open(&self) -> Workflows {
+        let wf = self.open_before_tutorial();
+        self.seed_finished_tutorial();
+        wf
+    }
+
+    /// Writes a finished-tutorial record straight into the database, without the events or
+    /// the level change that finishing it in the app makes.
+    pub fn seed_finished_tutorial(&self) {
+        seed_finished_tutorial_at(&self.config().dir);
+    }
+
+    /// Opens the runtime as it is before the person has finished the automation tutorial.
+    pub fn open_before_tutorial(&self) -> Workflows {
         let events = self.events.clone();
         Workflows::open(
             self.config(),
@@ -128,6 +142,35 @@ impl Harness {
             .map(|e| e.payload.clone())
             .collect()
     }
+}
+
+/// Opens the runtime like [`Workflows::open`], as a person who has finished the automation
+/// tutorial.
+pub fn open_after_tutorial(
+    cfg: WorkflowsConfig,
+    sink: tamma_workflows::EventSink,
+) -> tamma_workflows::Result<Workflows> {
+    let dir = cfg.dir.clone();
+    let wf = Workflows::open(cfg, sink)?;
+    seed_finished_tutorial_at(&dir);
+    Ok(wf)
+}
+
+/// Writes a finished-tutorial record into the workflow database under `dir`.
+pub fn seed_finished_tutorial_at(dir: &Path) {
+    let conn = rusqlite::Connection::open(dir.join("workflows.sqlite")).unwrap();
+    let record = json!({
+        "version": tamma_workflows::tutorial::TUTORIAL_VERSION,
+        "level": 75,
+        "ticks": [],
+        "completed_at": "2026-11-28T00:00:00.000Z",
+        "completed_by": "local:test",
+    });
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![tamma_workflows::tutorial::META_KEY, record.to_string()],
+    )
+    .unwrap();
 }
 
 pub fn git(dir: &Path, args: &[&str]) -> String {

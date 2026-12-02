@@ -17,6 +17,7 @@ async fn desktop_user_session_can_change_dial_and_unauthenticated_client_cannot(
     #[cfg(windows)]
     let home = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    seed_finished_tutorial(home.path());
     let mut config = tammad::DaemonConfig::new(root);
     config.inject_tamma_mcp = false;
     let daemon = tammad::start(config).await.unwrap();
@@ -63,6 +64,7 @@ async fn composer_reaches_model_and_running_driver_receives_answers_and_input() 
     #[cfg(windows)]
     let home = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    seed_finished_tutorial(home.path());
     let mut config = tammad::DaemonConfig::new(root);
     let factory = ScriptedFactory::new();
     config.providers.factory = factory.clone();
@@ -266,6 +268,7 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     #[cfg(windows)]
     let home = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    seed_finished_tutorial(home.path());
     let mut config = tammad::DaemonConfig::new(root);
     config.workflows.ports.agent = tamma_workflows::ports::ScriptedAgent::new();
     config.workflow_ports_injected = true;
@@ -371,6 +374,7 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
     #[cfg(windows)]
     let home = tempfile::tempdir().unwrap();
     let root = tamma_core::StateRoot::open(home.path()).unwrap();
+    seed_finished_tutorial(home.path());
     let mut config = tammad::DaemonConfig::new(root);
     let factory = ScriptedFactory::new();
     config.providers.factory = factory.clone();
@@ -456,4 +460,29 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
     );
 
     daemon.shutdown().await;
+}
+
+/// Records the automation tutorial as finished, so automation follows the level these tests
+/// set (nothing runs by itself until it is). The workflow database's migrations create every
+/// other table on first start.
+fn seed_finished_tutorial(home: &std::path::Path) {
+    let dir = home.join("workflows");
+    std::fs::create_dir_all(&dir).unwrap();
+    let conn = rusqlite::Connection::open(dir.join("workflows.sqlite")).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+    )
+    .unwrap();
+    let record = json!({
+        "version": tamma_workflows::tutorial::TUTORIAL_VERSION,
+        "level": 75,
+        "ticks": [],
+        "completed_at": "2026-11-28T00:00:00.000Z",
+        "completed_by": "local:test",
+    });
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        rusqlite::params![tamma_workflows::tutorial::META_KEY, record.to_string()],
+    )
+    .unwrap();
 }

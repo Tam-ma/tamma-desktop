@@ -51,6 +51,8 @@ tamma-connectors = { path = "../../../crates/tamma-connectors", features = ["tes
 tammad = { path = "../../../crates/tammad" }
 tamma-providers = { path = "../../../crates/tamma-providers" }
 tamma-workflows = { path = "../../../crates/tamma-workflows" }
+# The shared tammad test home records the automation tutorial as finished in the workflow database.
+rusqlite = { version = "0.37", features = ["bundled"] }
 tokio = { version = "1", features = ["net", "io-util", "sync", "time", "macros", "rt", "rt-multi-thread"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

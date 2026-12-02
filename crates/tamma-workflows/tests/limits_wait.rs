@@ -268,7 +268,7 @@ fn with_no_read_and_no_reset_time_the_run_says_so_and_try_again_releases_it() {
     let mut cfg = h.config();
     cfg.ports.hub = Some(hub.clone());
     let events = h.events.clone();
-    let wf = tamma_workflows::Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(e.clone());

@@ -19,7 +19,42 @@ impl Home {
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
+        let home = Home { dir, root };
+        home.seed_finished_tutorial();
+        home
+    }
+
+    /// A home whose person has not finished the automation tutorial yet.
+    pub fn before_tutorial() -> Self {
+        let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
         Home { dir, root }
+    }
+
+    /// Records the automation tutorial as finished, so automation follows the level the test
+    /// sets (most tests are about what runs). The workflow database's migrations create every
+    /// other table on first start.
+    pub fn seed_finished_tutorial(&self) {
+        let dir = self.dir.path().join("workflows");
+        std::fs::create_dir_all(&dir).unwrap();
+        let conn = rusqlite::Connection::open(dir.join("workflows.sqlite")).unwrap();
+        let record = json!({
+            "version": tamma_workflows::tutorial::TUTORIAL_VERSION,
+            "level": 75,
+            "ticks": [],
+            "completed_at": "2026-11-28T00:00:00.000Z",
+            "completed_by": "local:test",
+        });
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![tamma_workflows::tutorial::META_KEY, record.to_string()],
+        )
+        .unwrap();
     }
 
     pub fn config(&self) -> DaemonConfig {

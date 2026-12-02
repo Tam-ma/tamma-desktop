@@ -140,14 +140,17 @@ mod settings_tests {
         let requests: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/desktop-settings.json"))
                 .unwrap();
-        let request = &requests["dial"];
-        client
-            .call(
-                request["method"].as_str().unwrap(),
-                request["params"].clone(),
-            )
-            .await
-            .unwrap();
+        // Nothing runs by itself until the person has finished the automation tutorial.
+        for name in ["tutorial", "dial"] {
+            let request = &requests[name];
+            client
+                .call(
+                    request["method"].as_str().unwrap(),
+                    request["params"].clone(),
+                )
+                .await
+                .unwrap();
+        }
         daemon.shutdown().await;
 
         let policies = Arc::new(

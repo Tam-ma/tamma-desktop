@@ -163,6 +163,8 @@ pub const GOVERNANCE_CONFIG_KEYS: &[&str] = &[
 pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'static str> {
     match method {
         "governance.dial.set" => Some("change the automation level or policy overrides"),
+        // Finishing the tutorial turns automation on at the chosen level.
+        "governance.tutorial.complete" => Some("finish the automation tutorial"),
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "provider.turn.approval.respond" => Some("respond to tool approvals"),
@@ -589,6 +591,7 @@ mod tests {
     fn required_action_covers_all_governance_and_terminal_mutations() {
         for method in [
             "governance.dial.set",
+            "governance.tutorial.complete",
             "task.respond",
             "orc.approve_start",
             "provider.turn.approval.respond",
@@ -706,6 +709,8 @@ mod tests {
             "governance.dial.get",
             "governance.dial.request",
             "governance.policy.check",
+            "governance.tutorial.status",
+            "governance.tutorial.levels",
             "daemon.status",
             "task.inbox",
             "config.resolve",

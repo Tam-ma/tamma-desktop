@@ -10,6 +10,7 @@
 //! | D4-4 resident orchestrator and governed toolset | [`orc`] |
 //! | D4-5 autonomy dial, Action Catalog, Task View | [`governance`], [`policy`], [`tasks`] |
 //! | D4-6 schedule ledger | [`schedule`] |
+//! | Automation tutorial (nothing runs by itself until it is finished) | [`tutorial`] |
 //!
 //! [`Workflows`] is the single service object the daemon owns. Every domain write commits with
 //! its DCB events in one SQLite transaction (the outbox in [`events`]); the daemon drains the
@@ -37,6 +38,7 @@ pub mod schedule;
 pub mod service;
 pub mod tasks;
 pub mod tools;
+pub mod tutorial;
 pub(crate) mod ux_design;
 pub mod visual_verify;
 pub mod watch;
