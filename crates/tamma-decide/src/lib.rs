@@ -212,6 +212,7 @@ pub use policy::{DecisionSettings, PointPolicy, RoleModelPair};
 mod jev;
 pub use jev::{Candidate, JevEngine, KeyCheckOutcome};
 pub mod decision;
+pub mod env_floor;
 pub mod matrix;
 
 /// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.

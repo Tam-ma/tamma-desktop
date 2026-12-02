@@ -74,6 +74,55 @@ impl ApprovalDecisionChoice {
 const MAX_TURN_INPUT: usize = 64 * 1024;
 const MAX_STEER: usize = 16 * 1024;
 
+/// One environment label from Settings (the environment access floor).
+#[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EnvironmentLabel {
+    kind: String,
+    name: String,
+    environment: String,
+    #[serde(default)]
+    read_only_role: bool,
+    #[serde(default)]
+    redacting: bool,
+}
+
+const MAX_ENV_LABELS: usize = 2000;
+
+fn environment_labels(targets: &[EnvironmentLabel]) -> Result<Value, CommandError> {
+    if targets.len() > MAX_ENV_LABELS {
+        return Err(bad(format!(
+            "at most {MAX_ENV_LABELS} targets can be labeled"
+        )));
+    }
+    targets
+        .iter()
+        .map(|t| {
+            if !matches!(t.kind.as_str(), "connector" | "ssh" | "kube" | "db") {
+                return Err(bad("unknown target kind"));
+            }
+            if !matches!(
+                t.environment.as_str(),
+                "local" | "dev" | "qa" | "staging" | "prod"
+            ) {
+                return Err(bad("unknown environment"));
+            }
+            let name = t.name.trim();
+            if name.is_empty() || name.len() > 256 || name.chars().any(char::is_control) {
+                return Err(bad("each target name must be 1-256 characters"));
+            }
+            Ok(json!({
+                "kind": t.kind,
+                "name": name,
+                "environment": t.environment,
+                "read_only_role": t.read_only_role,
+                "redacting": t.redacting,
+            }))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Value::Array)
+}
+
 /// The complete set of operations the desktop may run against tammad.
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -607,6 +656,13 @@ pub enum DaemonOp {
         target_instance_id: String,
     },
     GovernanceDialGet,
+    /// Known targets (connector accounts, SSH hosts, kube contexts, databases) and their
+    /// environment labels.
+    GovernanceEnvironmentsList,
+    /// Replaces every environment label (Desktop only; agents are refused by tammad).
+    GovernanceEnvironmentsSet {
+        targets: Vec<EnvironmentLabel>,
+    },
     GovernanceDialSet {
         value: u8,
         surface: Option<String>,
@@ -2384,6 +2440,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             "provider.handoff.plan"
         }
         DaemonOp::GovernanceDialGet => "governance.dial.get",
+        DaemonOp::GovernanceEnvironmentsList => "governance.environments.list",
+        DaemonOp::GovernanceEnvironmentsSet { targets } => {
+            m.insert("targets".into(), environment_labels(targets)?);
+            "governance.environments.set"
+        }
         DaemonOp::GovernanceDialSet { value, surface } => {
             if !(0..=100).contains(value) {
                 return Err(bad("autonomy must be between 0 and 100"));
@@ -3639,6 +3700,16 @@ mod tests {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
             (
+                json!({"op":"governance_environments_list"}),
+                "governance.environments.list",
+            ),
+            (
+                json!({"op":"governance_environments_set","targets":[
+                    {"kind":"ssh","name":"web-1","environment":"dev","read_only_role":true}
+                ]}),
+                "governance.environments.set",
+            ),
+            (
                 json!({"op":"repo_hygiene_status","project_id":"p1"}),
                 "repo.hygiene.status",
             ),
@@ -4252,6 +4323,16 @@ mod tests {
 
     #[test]
     fn params_are_validated_and_bounded() {
+        for bad_label in [
+            json!({"kind":"vpn","name":"a","environment":"dev"}),
+            json!({"kind":"ssh","name":"a","environment":"production"}),
+            json!({"kind":"ssh","name":" ","environment":"dev"}),
+            json!({"kind":"ssh","name":"a\nb","environment":"dev"}),
+        ] {
+            let o =
+                op(json!({"op": "governance_environments_set", "targets": [bad_label]})).unwrap();
+            assert!(plan(&o).is_err());
+        }
         let diff = op(json!({"op": "diff_page", "worktree_id": "w"})).unwrap();
         assert!(plan(&diff).is_err(), "needs checkpoint_id or worktree+turn");
         let rel = op(json!({"op": "import_legacy", "archive_path": "../etc/passwd"})).unwrap();

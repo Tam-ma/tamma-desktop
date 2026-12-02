@@ -382,7 +382,8 @@ impl LiveTurn {
             slot.consumed |= consume;
             slot.review.clone()
         };
-        let baseline = if timeout.is_none() {
+        let env_denied = self.policy.env_denied(self.cwd.as_deref(), req);
+        let baseline = if timeout.is_none() || env_denied {
             Disposition::Refuse
         } else if self.policy.allows(self.cwd.as_deref(), req) {
             Disposition::Run
@@ -414,10 +415,23 @@ impl LiveTurn {
                 self.cwd.as_deref(),
                 req,
             );
+            // The entry that decides (a refusal, else the highest level), so a person answering
+            // an environment-floor approval is recorded against the floor's action.
+            let winning = decision_req
+                .action
+                .all_entries()
+                .find(|e| e.refused)
+                .or_else(|| {
+                    decision_req
+                        .action
+                        .all_entries()
+                        .max_by_key(|e| e.level.unwrap_or(ALWAYS_HUMAN))
+                })
+                .unwrap_or(&decision_req.action.primary);
             let meta = DecisionMeta {
-                action_id: decision_req.action.primary.action_id.clone(),
-                action_label: decision_req.action.primary.label.clone(),
-                level: decision_req.action.primary.level.unwrap_or(ALWAYS_HUMAN),
+                action_id: winning.action_id.clone(),
+                action_label: winning.label.clone(),
+                level: winning.level.unwrap_or(ALWAYS_HUMAN),
             };
 
             let mut jev_decision_audit: Option<AuditEvent> = None;
@@ -463,9 +477,12 @@ impl LiveTurn {
                 let audit = if let Some(audit) = jev_decision_audit {
                     audit
                 } else if final_disposition == Disposition::Refuse {
-                    decision_req.action.primary.refused = true;
-                    decision_req.action.primary.force_reason =
-                        Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
+                    // Keep the environment floor's own refusal reason when it is the cause.
+                    if !decision_req.action.all_entries().any(|e| e.refused) {
+                        decision_req.action.primary.refused = true;
+                        decision_req.action.primary.force_reason =
+                            Some(DecisionReason::new(ReasonCode::NonInteractiveRefused));
+                    }
                     DecisionModule::with_rules(self.policy.dial)
                         .decide_with_audit(&decision_req)
                         .1
@@ -506,6 +523,10 @@ impl LiveTurn {
             return disposition;
         }
         slot.published = true;
+        if env_denied {
+            // Refused by the environment access floor: nothing for a person to answer.
+            return disposition;
+        }
         if let Some(timeout) = timeout.filter(|_| disposition == Disposition::Ask) {
             let (tx, rx) = mpsc::channel();
             let now = now_ms();
@@ -615,6 +636,11 @@ impl TurnEventSink for RegistrySink {
     }
 }
 
+/// Told to the harness when the environment access floor refuses a request.
+pub const ENV_REFUSAL: &str = "refused by Tamma's environment access rules: this reaches a \
+production (or unlabeled) server or database, or Tamma's own settings, and no one can allow \
+that here";
+
 /// Parks each approval until `respond`, the bound, cancellation or the turn's end.
 struct RegistryApprovals {
     turn: Arc<LiveTurn>,
@@ -626,7 +652,13 @@ impl ApprovalHandler for RegistryApprovals {
         match self.turn.approval(req, Some(self.timeout), true) {
             Disposition::Run => return ApprovalDecision::AllowOnce,
             Disposition::Refuse => {
-                return ApprovalDecision::deny("the request is no longer available")
+                return ApprovalDecision::deny(
+                    if self.turn.policy.env_denied(self.turn.cwd.as_deref(), req) {
+                        ENV_REFUSAL
+                    } else {
+                        "the request is no longer available"
+                    },
+                );
             }
             Disposition::Ask => {}
         }

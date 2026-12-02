@@ -4,6 +4,7 @@ mod activity;
 mod brain;
 pub mod codec;
 mod connectors;
+mod environments;
 pub(crate) mod gateway;
 pub mod governance;
 mod health;

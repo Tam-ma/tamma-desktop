@@ -30,6 +30,12 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
+  // Settings → Agents → Environments: labels for the environment access floor.
+  | { op: "governance_environments_list" }
+  | {
+      op: "governance_environments_set";
+      targets: { kind: "connector" | "ssh" | "kube" | "db"; name: string; environment: "local" | "dev" | "qa" | "staging" | "prod"; read_only_role: boolean; redacting: boolean }[];
+    }
   // The automation tutorial: nothing runs by itself until it is finished.
   | { op: "governance_tutorial_status" }
   | { op: "governance_tutorial_levels" }
