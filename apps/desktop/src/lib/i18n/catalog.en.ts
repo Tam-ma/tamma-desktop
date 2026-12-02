@@ -23,6 +23,8 @@ export const en = {
   "provider.folderSummaryFrom": "Account folder: {folder} (from {source})",
   "provider.isolated": "Separate account (Tamma keeps its own folder)",
   "provider.cannotRun": "Needs attention",
+  "provider.usesApiKey": "Uses an API key",
+  "provider.usesApiKeyDetail": "Not signed in. Turns use the API key saved in Environment.",
   "provider.cannotRun.agy_shared_sign_in": "agy 1.5.22 and later always use this computer's normal Antigravity sign-in, so this separate account would run as that account instead. Tamma won't run it. Switch this account to the normal sign-in, or install agy 1.5.21 or earlier.",
   "provider.cannotRun.other": "This account can't run with the installed version of its tool.",
   "provider.custom": "Use an existing folder…",

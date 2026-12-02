@@ -24,6 +24,8 @@ export const ar: Record<MessageKey, string> = {
   "provider.folderSummaryFrom": "مجلد الحساب: {folder} (من {source})",
   "provider.isolated": "حساب منفصل (يحتفظ Tamma بمجلد خاص به)",
   "provider.cannotRun": "يحتاج إلى انتباه",
+  "provider.usesApiKey": "يستخدم مفتاح API",
+  "provider.usesApiKeyDetail": "لم يُسجَّل الدخول. تستخدم الأدوار مفتاح API المحفوظ في «متغيرات البيئة».",
   "provider.cannotRun.agy_shared_sign_in": "يستخدم agy 1.5.22 والإصدارات الأحدث دائمًا تسجيل دخول Antigravity المعتاد على هذا الجهاز، لذا سيعمل هذا الحساب المنفصل بذلك الحساب بدلًا منه. لن يشغّله Tamma. حوّل هذا الحساب إلى تسجيل الدخول المعتاد، أو ثبّت agy 1.5.21 أو إصدارًا أقدم.",
   "provider.cannotRun.other": "لا يمكن تشغيل هذا الحساب بالإصدار المثبّت من أداته.",
   "provider.custom": "استخدام مجلد موجود…",

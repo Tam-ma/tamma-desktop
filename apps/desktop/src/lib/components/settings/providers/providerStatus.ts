@@ -25,6 +25,8 @@ export interface ProviderDetection {
   readonly authDetail: string;
   /** Stable reason code for `cannot_run` (e.g. `agy_shared_sign_in`). */
   readonly authReason?: string | null;
+  /** Not signed in, but the account's Environment has a saved API key its turns use. */
+  readonly usesApiKey?: boolean;
   readonly loginCommand: readonly string[] | null;
   readonly checkedAtMs: number;
 }
@@ -99,6 +101,7 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     authEmail: sOrNull(o["auth_email"]),
     authDetail: s(o["auth_detail"]),
     authReason: sOrNull(o["auth_reason"]),
+    usesApiKey: authState === "required" && o["uses_api_key"] === true,
     // An account that can't run must never be offered a sign-in command.
     loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
     checkedAtMs: n(o["checked_at_ms"], Date.now()),
@@ -163,6 +166,7 @@ export function getProviderStatusKey(
   if (!instance.enabled) return "disabled";
   if (!detection) return "neutral";
   if (!detection.installed) return "error";
+  if (detection.authState === "required" && detection.usesApiKey) return "ready";
   if (detection.authState === "required" || detection.authState === "cannot_run") return "warning";
   if (detection.authState === "authenticated" || detection.authState === "not_needed") return "ready";
   return "neutral";
@@ -195,6 +199,9 @@ export function getProviderSummary(
       headline: i18n.t("provider.cannotRun"),
       detail: cannotRunReason(detection.authReason),
     };
+  }
+  if (detection.authState === "required" && detection.usesApiKey) {
+    return { headline: i18n.t("provider.usesApiKey"), detail: i18n.t("provider.usesApiKeyDetail") };
   }
   if (detection.authState === "required") {
     return {

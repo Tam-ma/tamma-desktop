@@ -142,6 +142,22 @@ describe("providerStatus", () => {
     );
   });
 
+  it("says an account not signed in uses its saved API key, and only when it isn't signed in", () => {
+    const raw = { driver: "claudeAgent", installed: true, auth_state: "required", uses_api_key: true, checked_at_ms: 1 };
+    const det = normalizeDetection(raw)!;
+    expect(det.usesApiKey).toBe(true);
+    expect(getProviderStatusKey({ enabled: true, driver: "claudeAgent" }, det)).toBe("ready");
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, det)).toEqual({
+      headline: "Uses an API key",
+      detail: "Not signed in. Turns use the API key saved in Environment.",
+    });
+    // Signed in wins; a missing or non-true flag means nothing.
+    expect(normalizeDetection({ ...raw, auth_state: "authenticated" })!.usesApiKey).toBe(false);
+    expect(normalizeDetection({ ...raw, uses_api_key: "yes" })!.usesApiKey).toBe(false);
+    expect(getProviderSummary({ enabled: true, driver: "claudeAgent" }, normalizeDetection({ ...raw, uses_api_key: undefined })!).headline)
+      .toBe("Not signed in");
+  });
+
   it("formats version labels and relative check timestamps", () => {
     expect(getProviderVersionLabel("2.1.14")).toBe("v2.1.14");
     expect(getProviderVersionLabel("v0.42.0")).toBe("v0.42.0");

@@ -332,7 +332,7 @@
     </div>
 
     <div class="px-4 pb-3">
-      <AccountLimits id={instance.instanceId} disabled={daemonOffline || detection?.authState === "required"} />
+      <AccountLimits id={instance.instanceId} disabled={daemonOffline || (detection?.authState === "required" && !detection.usesApiKey)} />
     </div>
 
     {#if sectionError}

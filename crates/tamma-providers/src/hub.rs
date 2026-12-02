@@ -6613,6 +6613,16 @@ impl ProviderHub {
             let mut val = serde_json::to_value(&result)?;
             if let Some(o) = val.as_object_mut() {
                 o.insert("instance_id".into(), json!(inst.instance_id));
+                // Not signed in, but turns get a key from the account's Environment. Only the
+                // saved names are looked at: no value is read.
+                if result.auth_state == crate::setup::AuthState::Required
+                    && inst
+                        .secret_env
+                        .keys()
+                        .any(|k| crate::launch_env::looks_like_credential(k))
+                {
+                    o.insert("uses_api_key".into(), json!(true));
+                }
             }
             return Ok(val);
         }

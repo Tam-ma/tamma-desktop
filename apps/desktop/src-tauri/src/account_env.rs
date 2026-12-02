@@ -257,7 +257,6 @@ mod tests {
         assert_eq!(found.is_empty(), cfg!(any(windows, target_os = "macos")));
     }
 
-    #[cfg(unix)]
     #[test]
     fn inherited_tool_folders_are_passed_unchanged() {
         let found = inherited_tool_folders(&env(&[
@@ -274,6 +273,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn values_that_are_not_unicode_do_not_abort() {
         use std::os::unix::ffi::OsStringExt;
