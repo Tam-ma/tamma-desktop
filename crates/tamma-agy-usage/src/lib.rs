@@ -39,8 +39,10 @@ const INDEX_DATABASES: &[&str] = &["conversation_summaries.db"];
 const SKIPPED_DIRS: &[&str] = &["antigravity-acp"];
 /// How deep below a root conversations are looked for.
 const MAX_DEPTH: usize = 4;
-/// Databases looked at (and cached) per scan, at most.
+/// Databases looked at (and cached) per scan, at most: the newest.
 const MAX_FILES: usize = 5_000;
+/// Databases listed per scan, at most, before the newest are picked.
+const MAX_LISTED: usize = 50_000;
 /// Larger databases and WAL files are skipped.
 const MAX_DB_BYTES: u64 = 1 << 30;
 const MAX_WAL_BYTES: u64 = 256 << 20;
@@ -75,6 +77,15 @@ pub struct AntigravityUsageRecord {
     pub reasoning: u64,
     pub cache_read: u64,
     pub cache_write: u64,
+}
+
+/// What a scan found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scan {
+    /// Oldest first.
+    pub records: Vec<AntigravityUsageRecord>,
+    /// `false` when some databases were left for later (too many, out of time, or busy).
+    pub complete: bool,
 }
 
 // ------------------------------------------------------------------------- protobuf
@@ -245,7 +256,8 @@ struct Candidate {
     /// `agy`'s response ids.
     keys: Vec<String>,
     session: String,
-    /// `<session>:<table>:<row>:<n>`, for a call with no response id.
+    /// `<session>:<table>:<rowid>:<slot>` (slot `p`, or `r0`, `r1`, … for retries), for a call
+    /// with no response id.
     fallback_id: String,
     model_id: u64,
     /// `agy`'s own name for this call's model, if it gave one.
@@ -268,38 +280,62 @@ struct Db {
 /// What reading one database gave.
 enum Read {
     Ok(Db),
-    /// Not a conversation (an index, another app's file, too large, malformed): remembered by
-    /// fingerprint and not opened again until the file changes.
+    /// Not a conversation (an index, another app's file, too large, a link, malformed):
+    /// remembered by fingerprint and not opened again until the file changes.
     NotConversation,
+    /// A readable SQLite database with none of `agy`'s tables yet (a conversation just created):
+    /// no calls. Remembered like `NotConversation` until the file changes.
+    NoTables,
     /// Locked or being written: tried again on the next scan.
     Busy,
 }
 
+/// Tiers `agy` adds to a model's display name (`Gemini 3.1 Pro (High)` → `…-high`). They name a
+/// setting of the same model, not another model.
+const DISPLAY_TIERS: &[&str] = &[
+    "-low",
+    "-medium",
+    "-high",
+    "-max",
+    "-minimal",
+    "-thinking",
+    "-fast",
+];
+
+/// A model name without its display tiers: `gemini-3.1-pro-high` → `gemini-3.1-pro`. Only the
+/// known tiers are taken off, so `gemini-2.5-flash-lite` stays itself.
+fn base_model(name: &str) -> &str {
+    let mut s = name;
+    while let Some(rest) = DISPLAY_TIERS
+        .iter()
+        .find_map(|t| s.strip_suffix(t))
+        .filter(|r| !r.is_empty())
+    {
+        s = rest;
+    }
+    s
+}
+
+/// Learns the name of model `id`: its base name (without display tiers), the same whatever
+/// order its tiers are seen in. Two different base names for one id leave it unnamed.
 fn remember(names: &mut HashMap<u64, Option<String>>, id: u64, name: &str) {
     if id == 0 || !concrete(name) {
         return;
     }
+    let base = base_model(name);
     names
         .entry(id)
         .and_modify(|seen| {
-            // The same model is also named by its display name with a tier, e.g.
-            // `gemini-4-neon` and `gemini-4-neon-high`: keep the base name. Anything else
-            // disagreeing leaves the id unnamed.
-            let extends = |long: &str, base: &str| {
-                long.strip_prefix(base)
-                    .is_some_and(|rest| rest.starts_with('-'))
-            };
-            match seen.as_deref() {
-                Some(s) if s == name || extends(name, s) => {}
-                Some(s) if extends(s, name) => *seen = Some(name.to_owned()),
-                _ => *seen = None,
+            if seen.as_deref() != Some(base) {
+                *seen = None;
             }
         })
-        .or_insert_with(|| Some(name.to_owned()));
+        .or_insert_with(|| Some(base.to_owned()));
 }
 
 /// Reads one row's model calls. `step`: a `steps.metadata` row, else `gen_metadata.data`.
-fn row_calls(blob: &[u8], step: bool, session: &str, row: usize, out: &mut Db) {
+/// `rowid` is SQLite's own id of the row, which does not move when other rows are added.
+fn row_calls(blob: &[u8], step: bool, session: &str, rowid: i64, out: &mut Db) {
     let Some(root) = Msg::decode(blob) else {
         return;
     };
@@ -346,13 +382,19 @@ fn row_calls(blob: &[u8], step: bool, session: &str, row: usize, out: &mut Db) {
         id => id,
     };
     remember(&mut out.names, entry_id, &name);
+    // Each usage in the row has its own slot: `p` for the call itself, `r0`, `r1`, … for its
+    // retries (numbered by their place in the row, read or not).
     let retries = data
         .all_bytes(retry_field)
         .take(MAX_RETRIES)
-        .filter_map(Msg::decode)
-        .filter_map(|r| r.msg(2));
+        .enumerate()
+        .filter_map(|(n, b)| Some((format!("r{n}"), Msg::decode(b)?.msg(2)?)));
     let source = if step { "step" } else { "gen" };
-    for (n, usage) in primary.into_iter().chain(retries).enumerate() {
+    for (slot, usage) in primary
+        .map(|u| ("p".to_owned(), u))
+        .into_iter()
+        .chain(retries)
+    {
         if out.candidates.len() >= MAX_CALLS {
             return;
         }
@@ -371,7 +413,7 @@ fn row_calls(blob: &[u8], step: bool, session: &str, row: usize, out: &mut Db) {
                 .filter(|k| !k.is_empty())
                 .collect(),
             session: session.to_owned(),
-            fallback_id: format!("{session}:{source}:{row}:{n}"),
+            fallback_id: format!("{session}:{source}:{rowid}:{slot}"),
             model_id,
             name: if model_id == entry_id {
                 name.clone()
@@ -408,8 +450,9 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// The database and its WAL / shared-memory files are regular files (never links) of a bounded
-/// size. A missing WAL or shared-memory file is fine.
+/// The database and its WAL, shared-memory and rollback-journal files are regular files (never
+/// links) of a bounded size. Any of the last three may be missing; any other error looking at one
+/// refuses the database.
 fn safe_files(path: &Path) -> bool {
     let Ok(m) = std::fs::symlink_metadata(path) else {
         return false;
@@ -417,14 +460,18 @@ fn safe_files(path: &Path) -> bool {
     if !m.is_file() || m.len() > MAX_DB_BYTES {
         return false;
     }
-    [("-wal", MAX_WAL_BYTES), ("-shm", MAX_WAL_BYTES)]
-        .iter()
-        .all(
-            |(suffix, max)| match std::fs::symlink_metadata(sibling(path, suffix)) {
-                Ok(m) => m.is_file() && m.len() <= *max,
-                Err(_) => true,
-            },
-        )
+    [
+        ("-wal", MAX_WAL_BYTES),
+        ("-shm", MAX_WAL_BYTES),
+        ("-journal", MAX_WAL_BYTES),
+    ]
+    .iter()
+    .all(
+        |(suffix, max)| match std::fs::symlink_metadata(sibling(path, suffix)) {
+            Ok(m) => m.is_file() && m.len() <= *max,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        },
+    )
 }
 
 fn open_read_only(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
@@ -444,7 +491,7 @@ fn read_database(path: &Path, session: &str, since_ms: Option<i64>) -> Read {
     }
     match read_database_inner(path, session, since_ms) {
         Ok(Some(db)) => Read::Ok(db),
-        Ok(None) => Read::NotConversation,
+        Ok(None) => Read::NoTables,
         Err(e) => read_error(&e),
     }
 }
@@ -469,21 +516,20 @@ fn read_database_inner(
     let read = |sql: &str, step: bool, out: &mut Db| -> rusqlite::Result<()> {
         let mut stmt = conn.prepare(sql)?;
         let mut rows = stmt.query(rusqlite::params![MAX_BLOB_BYTES, MAX_ROWS])?;
-        let mut n = 0;
         while let Some(row) = rows.next()? {
             if out.candidates.len() >= MAX_CALLS {
                 break;
             }
-            if let rusqlite::types::ValueRef::Blob(b) = row.get_ref(0)? {
-                row_calls(b, step, session, n, out);
+            let rowid: i64 = row.get(0)?;
+            if let rusqlite::types::ValueRef::Blob(b) = row.get_ref(1)? {
+                row_calls(b, step, session, rowid, out);
             }
-            n += 1;
         }
         Ok(())
     };
     if tables.contains("gen_metadata") {
         read(
-            "SELECT CASE WHEN length(data) <= ?1 THEN data END FROM gen_metadata \
+            "SELECT rowid, CASE WHEN length(data) <= ?1 THEN data END FROM gen_metadata \
              ORDER BY rowid LIMIT ?2",
             false,
             &mut out,
@@ -491,7 +537,7 @@ fn read_database_inner(
     }
     if tables.contains("steps") {
         let r = read(
-            "SELECT CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps \
+            "SELECT rowid, CASE WHEN length(metadata) <= ?1 THEN metadata END FROM steps \
              WHERE metadata IS NOT NULL ORDER BY rowid LIMIT ?2",
             true,
             &mut out,
@@ -656,7 +702,9 @@ pub enum Unread {
     Busy,
 }
 
-/// The model calls in one conversation database, each once (merged as in a scan).
+/// The model calls in one conversation database, each once (merged as in a scan). A readable
+/// SQLite database with none of `agy`'s tables yet has no calls; a file that is not a database,
+/// is too large or is a link (or has one beside it) is `NotConversation`.
 pub fn conversation_calls(path: &Path) -> Result<Vec<Call>, Unread> {
     let session = path
         .file_stem()
@@ -664,6 +712,7 @@ pub fn conversation_calls(path: &Path) -> Result<Vec<Call>, Unread> {
         .unwrap_or_default();
     let db = match read_database(path, &session, None) {
         Read::Ok(db) => db,
+        Read::NoTables => return Ok(Vec::new()),
         Read::NotConversation => return Err(Unread::NotConversation),
         Read::Busy => return Err(Unread::Busy),
     };
@@ -758,7 +807,20 @@ fn excluded(path: &Path, exclude: &[PathBuf]) -> bool {
     exclude.iter().any(|e| path.starts_with(e))
 }
 
-fn walk(dir: &Path, depth: usize, exclude: &[PathBuf], out: &mut Vec<PathBuf>) -> bool {
+/// The newest modified time of a database and its WAL (new rows land in the WAL first).
+fn newest_ms(path: &Path) -> i64 {
+    modified_ms(path).max(modified_ms(&sibling(path, "-wal")))
+}
+
+/// Lists the conversation databases below `dir` changed at or after `since_ms`, with that time.
+/// `false` when the listing stopped early at [`MAX_LISTED`].
+fn walk(
+    dir: &Path,
+    depth: usize,
+    exclude: &[PathBuf],
+    since_ms: i64,
+    out: &mut Vec<(PathBuf, i64)>,
+) -> bool {
     if depth > MAX_DEPTH {
         return true;
     }
@@ -768,9 +830,6 @@ fn walk(dir: &Path, depth: usize, exclude: &[PathBuf], out: &mut Vec<PathBuf>) -
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for e in entries {
-        if out.len() >= MAX_FILES {
-            return false;
-        }
         // `DirEntry::file_type` does not follow links: a link is neither a file nor a folder.
         let Ok(ft) = e.file_type() else { continue };
         let path = e.path();
@@ -780,12 +839,22 @@ fn walk(dir: &Path, depth: usize, exclude: &[PathBuf], out: &mut Vec<PathBuf>) -
             continue;
         }
         if ft.is_dir() {
-            if !SKIPPED_DIRS.contains(&name.as_ref()) && !walk(&path, depth + 1, exclude, out) {
+            if !SKIPPED_DIRS.contains(&name.as_ref())
+                && !walk(&path, depth + 1, exclude, since_ms, out)
+            {
                 return false;
             }
         } else if ft.is_file() && name.ends_with(".db") && !INDEX_DATABASES.contains(&name.as_ref())
         {
-            out.push(path);
+            // Not written to since the window opened: it holds no call inside it.
+            let newest = newest_ms(&path);
+            if newest < since_ms {
+                continue;
+            }
+            if out.len() >= MAX_LISTED {
+                return false;
+            }
+            out.push((path, newest));
         }
     }
     true
@@ -803,11 +872,25 @@ struct Entry {
 /// Reads `agy`'s conversation databases, re-reading only those that changed since the last scan.
 /// Shareable: the cache is locked only to look up or store an entry, never while a database is
 /// being read.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct AntigravityUsageReader {
     cache: Mutex<HashMap<PathBuf, Entry>>,
     /// Databases actually opened, over the reader's life.
     reads: AtomicUsize,
+    /// [`MAX_FILES`] and [`SCAN_BUDGET`] (smaller in tests).
+    max_files: usize,
+    budget: Duration,
+}
+
+impl Default for AntigravityUsageReader {
+    fn default() -> Self {
+        Self {
+            cache: Mutex::default(),
+            reads: AtomicUsize::new(0),
+            max_files: MAX_FILES,
+            budget: SCAN_BUDGET,
+        }
+    }
 }
 
 impl AntigravityUsageReader {
@@ -820,24 +903,27 @@ impl AntigravityUsageReader {
     }
 
     /// Every model call at or after `since_ms` in the databases below `roots`, oldest first.
-    /// Nothing at or below a folder in `exclude` is read.
-    pub fn scan(
-        &self,
-        roots: &[PathBuf],
-        exclude: &[PathBuf],
-        since_ms: i64,
-    ) -> Vec<AntigravityUsageRecord> {
+    /// Nothing at or below a folder in `exclude` is read. Databases not written to since
+    /// `since_ms` are not opened; the others are read newest first, so when there are more than
+    /// [`MAX_FILES`] or the time budget runs out it is the oldest that wait (and the scan says it
+    /// is not complete; asking again carries on, as finished databases are cached).
+    pub fn scan(&self, roots: &[PathBuf], exclude: &[PathBuf], since_ms: i64) -> Scan {
         let started = Instant::now();
         let mut files = Vec::new();
         let mut complete = true;
         for root in roots {
             if real_dir(root) && !excluded(root, exclude) {
-                complete &= walk(root, 0, exclude, &mut files);
+                complete &= walk(root, 0, exclude, since_ms, &mut files);
             }
+        }
+        files.sort_by(|(pa, a), (pb, b)| b.cmp(a).then_with(|| pa.cmp(pb)));
+        if files.len() > self.max_files {
+            files.truncate(self.max_files);
+            complete = false;
         }
         let mut visited = HashSet::new();
         let mut dbs: Vec<(Arc<Db>, i64)> = Vec::new();
-        for path in files {
+        for (path, newest) in files {
             visited.insert(path.clone());
             let print = fingerprint(&path);
             let hit = self
@@ -848,7 +934,7 @@ impl AntigravityUsageReader {
             let db = match hit {
                 Some(db) => db,
                 None => {
-                    if started.elapsed() > SCAN_BUDGET {
+                    if started.elapsed() > self.budget {
                         complete = false;
                         continue;
                     }
@@ -859,11 +945,14 @@ impl AntigravityUsageReader {
                         .unwrap_or_default();
                     let db = match read_database(&path, &session, Some(since_ms)) {
                         Read::Ok(db) => Some(Arc::new(db)),
-                        Read::NotConversation => None,
-                        Read::Busy => continue,
+                        Read::NotConversation | Read::NoTables => None,
+                        Read::Busy => {
+                            complete = false;
+                            continue;
+                        }
                     };
                     let mut cache = self.cache();
-                    if cache.len() < MAX_FILES || cache.contains_key(&path) {
+                    if cache.len() < self.max_files || cache.contains_key(&path) {
                         cache.insert(
                             path.clone(),
                             Entry {
@@ -877,13 +966,16 @@ impl AntigravityUsageReader {
                 }
             };
             if let Some(db) = db {
-                dbs.push((db, modified_ms(&path)));
+                dbs.push((db, newest));
             }
         }
         if complete {
             self.cache().retain(|k, _| visited.contains(k));
         }
-        resolve(&dbs, since_ms)
+        Scan {
+            records: resolve(&dbs, since_ms),
+            complete,
+        }
     }
 }
 
@@ -1051,6 +1143,17 @@ mod tests {
         vec![root.to_path_buf()]
     }
 
+    /// Sets a file's modified time.
+    fn touch(path: &Path, ms: i64) {
+        let at = std::time::UNIX_EPOCH + Duration::from_millis(ms as u64);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(at)
+            .unwrap();
+    }
+
     #[test]
     fn model_names() {
         assert_eq!(model_name("Gemini 3.1 Pro (High)"), "gemini-3.1-pro-high");
@@ -1152,8 +1255,12 @@ mod tests {
         // A row that is not protobuf at all is skipped quietly.
         put(&c, "steps", "metadata", 6, &[0xff, 0xff, 0xff]);
         drop(c);
+        // Written after the window opened (the window is in the future here).
+        touch(&root.join("conv-a.db"), T + 60_000);
 
-        let got = AntigravityUsageReader::new().scan(&one(&root), &[], T);
+        let got = AntigravityUsageReader::new()
+            .scan(&one(&root), &[], T)
+            .records;
         let models: Vec<&str> = got.iter().map(|r| r.model.as_str()).collect();
         assert_eq!(
             models,
@@ -1208,7 +1315,9 @@ mod tests {
             ),
         );
         drop(c);
-        let scanned = AntigravityUsageReader::new().scan(&one(dir.path()), &[], 0);
+        let scanned = AntigravityUsageReader::new()
+            .scan(&one(dir.path()), &[], 0)
+            .records;
         assert_eq!(scanned.len(), 3);
         assert!(
             scanned.iter().all(|r| r.model == "gemini-4-neon"),
@@ -1217,19 +1326,175 @@ mod tests {
     }
 
     #[test]
-    fn a_tiered_display_name_does_not_unname_the_model() {
+    fn display_tiers_keep_the_base_name_in_any_order_and_other_models_disagree() {
+        let tiered = ["gemini-4-neon-high", "gemini-4-neon-low", "gemini-4-neon"];
+        let orders = [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ];
+        for order in orders {
+            let mut names = HashMap::new();
+            for i in order {
+                remember(&mut names, 1532, tiered[i]);
+            }
+            assert_eq!(
+                names.get(&1532),
+                Some(&Some("gemini-4-neon".to_owned())),
+                "{order:?}"
+            );
+        }
+        // Only the tier seen, never the base: still the base name.
         let mut names = HashMap::new();
-        remember(&mut names, 1532, "gemini-4-neon-high");
-        remember(&mut names, 1532, "gemini-4-neon");
-        remember(&mut names, 1532, "gemini-4-neon-high");
-        assert_eq!(names.get(&1532), Some(&Some("gemini-4-neon".to_owned())));
-        remember(&mut names, 7, "gemini-4-neon");
-        remember(&mut names, 7, "gemini-4-hydrogen");
-        assert_eq!(names.get(&7), Some(&None));
-        // A shared prefix that is not a whole name part is still a disagreement.
-        remember(&mut names, 8, "gemini-4");
-        remember(&mut names, 8, "gemini-40");
-        assert_eq!(names.get(&8), Some(&None));
+        remember(&mut names, 1, "gemini-3.1-pro-thinking");
+        remember(&mut names, 1, "gemini-3.1-pro-max");
+        assert_eq!(names.get(&1), Some(&Some("gemini-3.1-pro".to_owned())));
+        // Different models: a version or a variant is not a tier.
+        for (a, b) in [
+            ("claude-sonnet-4", "claude-sonnet-4-5"),
+            ("gemini-2.5-flash", "gemini-2.5-flash-lite"),
+            ("gemini-4-neon", "gemini-4-hydrogen"),
+        ] {
+            for (x, y) in [(a, b), (b, a)] {
+                let mut names = HashMap::new();
+                remember(&mut names, 7, x);
+                remember(&mut names, 7, y);
+                assert_eq!(names.get(&7), Some(&None), "{x} vs {y}");
+                // Once they disagree, a third name does not bring one back.
+                remember(&mut names, 7, x);
+                assert_eq!(names.get(&7), Some(&None));
+            }
+        }
+        assert_eq!(base_model("gemini-2.5-flash-lite"), "gemini-2.5-flash-lite");
+        assert_eq!(base_model("-high"), "-high");
+    }
+
+    #[test]
+    fn calls_without_a_response_id_keep_their_row_ids_as_rows_are_added() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.db");
+        let c = db(&path);
+        // A step with no usage yet sits before the one with calls.
+        c.execute("INSERT INTO steps (idx, metadata) VALUES (1, NULL)", [])
+            .unwrap();
+        let retry = |input| Enc::default().msg(2, usage(1016, input, 1, 0, 0, "")).0;
+        let row = Enc(step(1016, "", T, usage(1016, 1, 1, 0, 0, "")))
+            .bytes(28, &retry(2))
+            .bytes(28, &retry(3));
+        put(&c, "steps", "metadata", 2, &row.0);
+        let ids = |path: &Path| -> Vec<Vec<String>> {
+            conversation_calls(path)
+                .unwrap()
+                .into_iter()
+                .map(|c| c.ids)
+                .collect()
+        };
+        let want = vec![
+            vec!["s:step:2:p".to_owned()],
+            vec!["s:step:2:r0".to_owned()],
+            vec!["s:step:2:r1".to_owned()],
+        ];
+        assert_eq!(ids(&path), want);
+        // The earlier step gets its usage later: the ids already seen do not move.
+        c.execute(
+            "UPDATE steps SET metadata = ?1 WHERE idx = 1",
+            [step(1016, "", T, usage(1016, 9, 9, 0, 0, ""))],
+        )
+        .unwrap();
+        let got = ids(&path);
+        assert_eq!(got[0], vec!["s:step:1:p".to_owned()]);
+        assert_eq!(got[1..], want[..]);
+    }
+
+    #[test]
+    fn a_new_database_without_tables_has_no_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("new.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 1;")
+            .unwrap();
+        assert_eq!(conversation_calls(&path), Ok(Vec::new()));
+        std::fs::write(dir.path().join("junk.db"), b"not a database").unwrap();
+        assert_eq!(
+            conversation_calls(&dir.path().join("junk.db")),
+            Err(Unread::NotConversation)
+        );
+    }
+
+    #[test]
+    fn a_rollback_journal_that_is_a_link_or_too_large_refuses_the_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("j.db");
+        put(
+            &db(&path),
+            "steps",
+            "metadata",
+            1,
+            &step(1016, "", T, usage(1016, 1, 1, 0, 0, "j-1")),
+        );
+        assert_eq!(conversation_calls(&path).unwrap().len(), 1);
+        let journal = sibling(&path, "-journal");
+        std::fs::File::create(&journal)
+            .unwrap()
+            .set_len(MAX_WAL_BYTES + 1)
+            .unwrap();
+        assert_eq!(conversation_calls(&path), Err(Unread::NotConversation));
+        std::fs::remove_file(&journal).unwrap();
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &journal).unwrap();
+            assert_eq!(conversation_calls(&path), Err(Unread::NotConversation));
+        }
+    }
+
+    #[test]
+    fn old_databases_are_not_opened_and_the_newest_are_read_first() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().join("conversations");
+        for (name, written) in [("old", T - 1), ("newer", T + 10), ("newest", T + 20)] {
+            let path = root.join(format!("{name}.db"));
+            put(
+                &db(&path),
+                "steps",
+                "metadata",
+                1,
+                &step(1016, "", T + 1, usage(1016, 1, 1, 0, 0, name)),
+            );
+            touch(&path, written);
+        }
+        // Not changed since the window opened: never opened at all.
+        let reader = AntigravityUsageReader::new();
+        let got = reader.scan(&one(&root), &[], T);
+        assert!(got.complete);
+        let ids: Vec<&str> = got.records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["agy:newer", "agy:newest"]);
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
+
+        // Room for one database only: the newest is read, and the scan says it is incomplete.
+        let reader = AntigravityUsageReader {
+            max_files: 1,
+            ..AntigravityUsageReader::new()
+        };
+        let got = reader.scan(&one(&root), &[], T);
+        assert!(!got.complete);
+        let ids: Vec<&str> = got.records.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["agy:newest"]);
+
+        // Out of time: nothing new is opened, and the scan says so.
+        let reader = AntigravityUsageReader {
+            budget: Duration::ZERO,
+            ..AntigravityUsageReader::new()
+        };
+        let got = reader.scan(&one(&root), &[], T);
+        assert!(!got.complete);
+        assert!(got.records.is_empty());
+        assert_eq!(reader.reads.load(Ordering::Relaxed), 0);
     }
 
     #[test]
@@ -1270,7 +1535,7 @@ mod tests {
         assert_eq!(first.at_ms, Some(T));
         assert!(first.ids.contains(&"r".to_owned()));
         assert_eq!(calls[1].model, None, "an unknown id names no model");
-        assert_eq!(calls[1].ids, vec!["s-1:step:1:0".to_owned()]);
+        assert_eq!(calls[1].ids, vec!["s-1:step:2:p".to_owned()]);
         assert_eq!(
             conversation_calls(&home.path().join("missing.db")),
             Err(Unread::NotConversation)
@@ -1298,10 +1563,10 @@ mod tests {
             .unwrap();
         std::fs::write(root.join("broken.db"), b"not a database").unwrap();
         let reader = AntigravityUsageReader::new();
-        assert!(reader.scan(&one(&root), &[], 0).is_empty());
+        assert!(reader.scan(&one(&root), &[], 0).records.is_empty());
         // The index is never opened; the other two are opened once and remembered.
         assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
-        assert!(reader.scan(&one(&root), &[], 0).is_empty());
+        assert!(reader.scan(&one(&root), &[], 0).records.is_empty());
         assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
     }
 
@@ -1320,7 +1585,7 @@ mod tests {
         );
         let reader = AntigravityUsageReader::new();
         // Rows still only in the WAL are read while the writer stays open.
-        assert_eq!(reader.scan(&one(&root), &[], 0).len(), 1);
+        assert_eq!(reader.scan(&one(&root), &[], 0).records.len(), 1);
         // A new row changes the WAL's fingerprint, so the rescan sees it.
         put(
             &c,
@@ -1334,7 +1599,7 @@ mod tests {
                 usage(1016, 5, 5, 0, 0, "w-2"),
             ),
         );
-        assert_eq!(reader.scan(&one(&root), &[], 0).len(), 2);
+        assert_eq!(reader.scan(&one(&root), &[], 0).records.len(), 2);
 
         // Locked exclusively by its writer: skipped for now, without an error or a stall.
         let locked = db(&root.join("locked.db"));
@@ -1351,14 +1616,16 @@ mod tests {
         let started = Instant::now();
         let got = reader.scan(&one(&root), &[], 0);
         assert!(started.elapsed() < Duration::from_secs(5));
-        assert_eq!(got.len(), 2);
+        assert_eq!(got.records.len(), 2);
+        assert!(
+            !got.complete,
+            "a database left for later makes the scan incomplete"
+        );
         locked.execute_batch("COMMIT;").unwrap();
         drop(locked);
-        assert_eq!(
-            reader.scan(&one(&root), &[], 0).len(),
-            3,
-            "read once it is free"
-        );
+        let got = reader.scan(&one(&root), &[], 0);
+        assert_eq!(got.records.len(), 3, "read once it is free");
+        assert!(got.complete);
     }
 
     #[test]
@@ -1375,14 +1642,14 @@ mod tests {
         );
         drop(c);
         let reader = AntigravityUsageReader::new();
-        assert_eq!(reader.scan(&one(&root), &[], 0).len(), 1);
-        assert_eq!(reader.scan(&one(&root), &[], 0).len(), 1);
+        assert_eq!(reader.scan(&one(&root), &[], 0).records.len(), 1);
+        assert_eq!(reader.scan(&one(&root), &[], 0).records.len(), 1);
         assert_eq!(reader.reads.load(Ordering::Relaxed), 1);
         // An earlier window than the cached read needs a fresh read.
-        assert_eq!(reader.scan(&one(&root), &[], -1).len(), 1);
+        assert_eq!(reader.scan(&one(&root), &[], -1).records.len(), 1);
         assert_eq!(reader.reads.load(Ordering::Relaxed), 2);
         std::fs::remove_file(root.join("a.db")).unwrap();
-        assert!(reader.scan(&one(&root), &[], 0).is_empty());
+        assert!(reader.scan(&one(&root), &[], 0).records.is_empty());
         assert!(reader.cache().is_empty());
     }
 
@@ -1415,11 +1682,14 @@ mod tests {
             &step(1016, "", T, usage(1016, 1, 1, 0, 0, "kept")),
         );
         let reader = AntigravityUsageReader::new();
-        let got = reader.scan(&one(&root), &[root.join("profiles")], 0);
+        let got = reader
+            .scan(&one(&root), &[root.join("profiles")], 0)
+            .records;
         let ids: Vec<&str> = got.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["agy:kept"]);
         assert!(reader
             .scan(&one(&root), std::slice::from_ref(&root), 0)
+            .records
             .is_empty());
     }
 
@@ -1496,6 +1766,7 @@ mod tests {
         symlink(elsewhere.path().join("w.db-wal"), root.join("w.db-wal")).unwrap();
         assert!(AntigravityUsageReader::new()
             .scan(&one(&root), &[], 0)
+            .records
             .is_empty());
         assert_eq!(
             conversation_calls(&root.join("x.db")),
@@ -1508,6 +1779,7 @@ mod tests {
         // A root that is itself a link is not scanned.
         assert!(AntigravityUsageReader::new()
             .scan(&one(&root.join("more")), &[], 0)
+            .records
             .is_empty());
     }
 
@@ -1532,6 +1804,7 @@ mod tests {
         assert_eq!(
             AntigravityUsageReader::new()
                 .scan(&one(&root), &[], 0)
+                .records
                 .len(),
             1
         );

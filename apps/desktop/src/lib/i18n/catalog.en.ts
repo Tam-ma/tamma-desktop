@@ -898,6 +898,8 @@ export const en = {
   "usage.outsideAntigravity": "Include Antigravity use outside Tamma",
   "usage.outsideAntigravityHint": "Reads Antigravity's own files on this computer to show its token use. Nothing leaves this computer.",
   "usage.outsideAntigravityUnavailable": "Antigravity's files couldn't be read here.",
+  "usage.outsideAntigravityContinuing": "Still reading Antigravity history…",
+  "usage.outsideAntigravityPartial": "Showing part of Antigravity's history: not all of its files could be read yet. Select Refresh to try again.",
 
   "approval.copy": "Copy",
   "approval.copied": "Copied",

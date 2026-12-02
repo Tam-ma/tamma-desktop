@@ -46,6 +46,10 @@
       <span class="text-2xs text-faint">{i18n.t("usage.outsideAntigravityHint")}</span>
       {#if usage.outsideState === "unavailable"}
         <span class="text-2xs text-warn" data-testid="outside-antigravity-unavailable">{i18n.t("usage.outsideAntigravityUnavailable")}</span>
+      {:else if usage.outsideState === "continuing"}
+        <span class="text-2xs text-faint" role="status" data-testid="outside-antigravity-continuing">{i18n.t("usage.outsideAntigravityContinuing")}</span>
+      {:else if usage.outsideState === "partial"}
+        <span class="text-2xs text-warn" data-testid="outside-antigravity-partial">{i18n.t("usage.outsideAntigravityPartial")}</span>
       {/if}
     </span>
   </label>

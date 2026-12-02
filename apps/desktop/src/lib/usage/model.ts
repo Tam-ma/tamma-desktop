@@ -176,6 +176,20 @@ export function filterRecords(
  * Rows from `antigravity_usage_outside` (Antigravity use outside Tamma, read on this computer)
  * → usage records. Anything malformed is dropped.
  */
+/** One read of Antigravity use outside Tamma: its rows, and whether every file was read. */
+export interface OutsideUsage {
+  rows: UsageRecord[];
+  /** False when some files were left for later (too many, or out of time). */
+  complete: boolean;
+}
+
+/** The host's `{ rows, complete }` answer. A missing `complete` counts as complete. */
+export function normalizeOutside(raw: unknown): OutsideUsage {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { rows: normalizeOutsideRows(raw), complete: true };
+  const o = raw as Record<string, unknown>;
+  return { rows: normalizeOutsideRows(o["rows"]), complete: o["complete"] !== false };
+}
+
 export function normalizeOutsideRows(raw: unknown): UsageRecord[] {
   if (!Array.isArray(raw)) return [];
   const out: UsageRecord[] = [];

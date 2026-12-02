@@ -41,6 +41,16 @@ pub struct OutsideUsageRow {
     pub session: String,
 }
 
+/// What one call read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OutsideUsage {
+    /// Oldest first.
+    pub rows: Vec<OutsideUsageRow>,
+    /// `false` when some files were left for later (too many, or out of time): asking again
+    /// carries on from what is already read.
+    pub complete: bool,
+}
+
 /// Shared by every call; it locks its cache only briefly, never while a database is read.
 fn reader() -> &'static AntigravityUsageReader {
     static READER: OnceLock<AntigravityUsageReader> = OnceLock::new();
@@ -65,7 +75,7 @@ fn row(r: AntigravityUsageRecord) -> OutsideUsageRow {
 }
 
 /// Reads the rows since `since_ms` from the folders `env` points at.
-pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> Vec<OutsideUsageRow> {
+pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> OutsideUsage {
     let get = |key: &str| {
         env.iter()
             .rev()
@@ -76,7 +86,10 @@ pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> Vec<O
         .map(Path::new)
         .filter(|h| h.is_absolute())
     else {
-        return Vec::new();
+        return OutsideUsage {
+            rows: Vec::new(),
+            complete: true,
+        };
     };
     let roots = history_roots(home);
     // Tamma's own state folder (account profiles live there): `TAMMA_HOME`, else `~/.tamma`.
@@ -85,17 +98,18 @@ pub fn rows_since(env: &[(String, String)], since_ms: i64, now_ms: i64) -> Vec<O
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| home.join(".tamma"));
     let since = since_ms.max(now_ms.saturating_sub(MAX_LOOKBACK_MS));
-    let records = reader().scan(&roots, &[state], since);
-    let skip = records.len().saturating_sub(MAX_ROWS);
-    records.into_iter().skip(skip).map(row).collect()
+    let scan = reader().scan(&roots, &[state], since);
+    let skip = scan.records.len().saturating_sub(MAX_ROWS);
+    OutsideUsage {
+        rows: scan.records.into_iter().skip(skip).map(row).collect(),
+        complete: scan.complete,
+    }
 }
 
 /// `antigravity_usage_outside`: Antigravity use from outside Tamma since `since_ms`. Called only
 /// after the person turns it on.
 #[tauri::command]
-pub async fn antigravity_usage_outside(
-    since_ms: i64,
-) -> Result<Vec<OutsideUsageRow>, CommandError> {
+pub async fn antigravity_usage_outside(since_ms: i64) -> Result<OutsideUsage, CommandError> {
     let env = crate::account_env::launch_env();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -119,8 +133,16 @@ mod tests {
             "HOME".to_owned(),
             home.path().to_string_lossy().into_owned(),
         )];
-        assert!(rows_since(&env, 0, 1_800_000_000_000).is_empty());
-        assert!(rows_since(&[], 0, 1_800_000_000_000).is_empty());
+        let empty = OutsideUsage {
+            rows: Vec::new(),
+            complete: true,
+        };
+        assert_eq!(rows_since(&env, 0, 1_800_000_000_000), empty);
+        assert_eq!(rows_since(&[], 0, 1_800_000_000_000), empty);
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::json!({ "rows": [], "complete": true })
+        );
     }
 
     #[test]

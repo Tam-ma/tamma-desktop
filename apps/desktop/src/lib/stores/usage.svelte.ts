@@ -10,7 +10,7 @@
  */
 import type { ProviderAccount } from "../ipc/types";
 import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
-import { loadOverrides, normalizeOutsideRows, RANGE_MS, sanitizeOverrides, saveOverrides, type PriceOverride, type UsageRecord } from "../usage/model";
+import { loadOverrides, normalizeOutside, RANGE_MS, sanitizeOverrides, saveOverrides, type PriceOverride, type UsageRecord } from "../usage/model";
 import { normalizeTotals, type TotalsQuery, type TotalsResult } from "../usage/turn-costs";
 import { daemon, type DaemonStore } from "./daemon.svelte";
 
@@ -18,8 +18,13 @@ const MAX_ACTIVE_PROBES = 3;
 /** Per-viewer choice: include Antigravity use from outside Tamma (read on this computer). */
 export const OUTSIDE_ANTIGRAVITY_KEY = "tamma.desktop.usage.antigravityOutside.v1";
 
-/** Off, reading, read, or could not be read here (e.g. outside the desktop app). */
-export type OutsideState = "off" | "reading" | "ready" | "unavailable";
+/**
+ * Off; reading; still reading (the first answer left files for later); read; read in part (still
+ * not every file after the last round); or could not be read here (e.g. outside the desktop app).
+ */
+export type OutsideState = "off" | "reading" | "continuing" | "ready" | "partial" | "unavailable";
+/** Asks for Antigravity use outside Tamma at most this many times per load. */
+export const OUTSIDE_ROUNDS = 4;
 export const AUTO_CHECK_MS = 5 * 60_000;
 
 /** What Try again found: back, still out, asked too soon (once a minute), or could not ask. */
@@ -124,16 +129,27 @@ export class UsageStore {
     this.outsideState = "off";
   }
 
-  /** Reads Antigravity use outside Tamma for the longest range, when it is turned on. */
+  /**
+   * Reads Antigravity use outside Tamma for the longest range, when it is turned on. An answer
+   * that left files for later is shown and asked again (the host keeps what it already read),
+   * up to `OUTSIDE_ROUNDS` times; after that the part read so far stays, with a note.
+   */
   async loadOutside(): Promise<void> {
     if (!this.includeOutside) return;
     const sequence = ++this.outsideSequence;
     this.outsideState = "reading";
     try {
-      const raw = await this.daemon.request("antigravity_usage_outside", { sinceMs: this.now() - RANGE_MS["90d"] });
-      if (sequence !== this.outsideSequence) return;
-      this.outside = normalizeOutsideRows(raw);
-      this.outsideState = "ready";
+      for (let round = 1; ; round++) {
+        const raw = await this.daemon.request("antigravity_usage_outside", { sinceMs: this.now() - RANGE_MS["90d"] });
+        if (sequence !== this.outsideSequence) return;
+        const { rows, complete } = normalizeOutside(raw);
+        this.outside = rows;
+        if (complete || round >= OUTSIDE_ROUNDS) {
+          this.outsideState = complete ? "ready" : "partial";
+          return;
+        }
+        this.outsideState = "continuing";
+      }
     } catch {
       if (sequence !== this.outsideSequence) return;
       this.outside = [];

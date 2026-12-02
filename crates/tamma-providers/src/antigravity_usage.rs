@@ -15,9 +15,10 @@ use crate::session_usage::LoggedUsage;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TurnBaseline(HashSet<String>);
 
-/// Takes the baseline before a turn: empty when the session has no log yet; `None` when the log
-/// exists but cannot be read right now (the turn's usage is then left unfilled rather than risk
-/// counting earlier calls again).
+/// Takes the baseline before a turn: empty when the session has no log yet, or a log that is a
+/// database without `agy`'s tables yet; `None` when the log is there but cannot be read (a link,
+/// too large, not a database, or locked right now). The turn's usage is then left unfilled rather
+/// than risk counting earlier calls again.
 pub fn session_baseline(gemini_home: &Path, session_id: &str) -> Option<TurnBaseline> {
     let log = SessionLog::locate(gemini_home, session_id)?;
     if !log.exists() {
@@ -27,9 +28,7 @@ pub fn session_baseline(gemini_home: &Path, session_id: &str) -> Option<TurnBase
         Ok(calls) => Some(TurnBaseline(
             calls.into_iter().flat_map(|c| c.ids).collect(),
         )),
-        // A log without its tables yet has no calls.
-        Err(Unread::NotConversation) => log.checked_path().map(|_| TurnBaseline::default()),
-        Err(Unread::Busy) => None,
+        Err(Unread::NotConversation | Unread::Busy) => None,
     }
 }
 
@@ -165,5 +164,43 @@ mod tests {
         );
         assert!(session_turn_usage(home.path(), "s-new", &TurnBaseline::default()).is_none());
         assert!(session_baseline(home.path(), "../s-1").is_none());
+    }
+
+    #[test]
+    fn a_log_without_tables_yet_starts_empty_but_an_unreadable_one_gives_no_baseline() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("antigravity-acp/conversations");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Just created by `agy`: a database with none of its tables yet.
+        rusqlite::Connection::open(dir.join("fresh.db"))
+            .unwrap()
+            .execute_batch("PRAGMA user_version = 1;")
+            .unwrap();
+        assert_eq!(
+            session_baseline(home.path(), "fresh"),
+            Some(TurnBaseline::default())
+        );
+        // Not a database at all.
+        std::fs::write(dir.join("junk.db"), b"not a database").unwrap();
+        assert_eq!(session_baseline(home.path(), "junk"), None);
+        // A log whose WAL is too large.
+        let big = Log::new();
+        std::fs::File::create(big.home.join("antigravity-acp/conversations/s-1.db-wal"))
+            .unwrap()
+            .set_len((256 << 20) + 1)
+            .unwrap();
+        assert_eq!(session_baseline(&big.home, "s-1"), None);
+        // A log that is a link.
+        #[cfg(unix)]
+        {
+            let elsewhere = tempfile::tempdir().unwrap();
+            let target = elsewhere.path().join("real.db");
+            rusqlite::Connection::open(&target)
+                .unwrap()
+                .execute_batch(SCHEMA)
+                .unwrap();
+            std::os::unix::fs::symlink(&target, dir.join("linked.db")).unwrap();
+            assert_eq!(session_baseline(home.path(), "linked"), None);
+        }
     }
 }
