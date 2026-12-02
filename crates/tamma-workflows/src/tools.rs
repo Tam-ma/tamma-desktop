@@ -880,6 +880,7 @@ impl Workflows {
             Ok(IssueContext {
                 project_id: project_id.to_owned(),
                 repo_path: self.known_project_folder(project_id)?,
+                tracked_repos: self.project_repos(project_id)?,
             })
         };
         let port = |e: crate::ports::PortError| {

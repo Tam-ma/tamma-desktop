@@ -5,7 +5,8 @@
 //! against another folder, or an issue or pull request change in another GitHub repository)
 //! is refused at every dial: the work goes to the other project's own thread instead. Copying
 //! another repository in (`git clone`, or a fetch from a URL or folder) is refused too.
-//! Reads stay open, like reading any website.
+//! Reads stay open, like reading any website: a command that names a place outside the
+//! project runs only when it is a known read.
 //!
 //! The refusal carries only the action key and [`ReasonCode::OutsideProject`], never a path.
 
@@ -13,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use tamma_decide::decision::{ActionEntry, DecisionReason, ReasonCode};
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
 
 use crate::driver::ApprovalRequest;
 use crate::env_access::{command_of, home, landing, paths_of, place_paths, READ_TOOLS};
@@ -54,11 +54,9 @@ const READ_GIT: &[&str] = &[
     "rev-list",
     "ls-files",
     "ls-tree",
-    "ls-remote",
     "cat-file",
     "describe",
     "shortlog",
-    "grep",
     "show-ref",
     "for-each-ref",
     "merge-base",
@@ -70,12 +68,6 @@ const READ_GIT: &[&str] = &[
     "check-attr",
     "count-objects",
     "var",
-];
-
-/// `gh` verbs that change an issue, pull request, release, label or repository.
-const GH_WRITES: &[&str] = &[
-    "create", "comment", "edit", "close", "reopen", "merge", "review", "delete", "lock", "unlock",
-    "transfer", "pin", "unpin", "develop", "ready", "upload", "archive", "rename",
 ];
 
 /// `owner/name` from a github.com remote URL (the first one when git lists several):
@@ -192,172 +184,682 @@ impl OwnScope {
     }
 
     /// The action key when this request writes outside the project (`None` = not refused).
+    ///
+    /// Fail-closed: a shell command is split into its simple commands, and each one's every
+    /// location (its folder, every path, repository address or `owner/name` it names, and the
+    /// git and `gh` settings that pick a repository) is placed. A command that names anything
+    /// outside the project runs only when it is a known read. A request that cannot be placed
+    /// (no folder, a variable for a path) counts as outside.
     pub fn outside_write(
         &self,
         root: Option<&Path>,
         req: &ApprovalRequest,
     ) -> Option<&'static str> {
         let (project, cwd) = place_paths(root, req);
-        let base = cwd.or(project)?;
+        let base = cwd.or(project);
         let folders = self.folders();
+        let slugs = self.github_slugs();
+        let check = Check {
+            folders: &folders,
+            slugs: &slugs,
+        };
         if let Some(command) = command_of(req) {
-            return self.shell(&folders, &base, &command);
+            let mut sh = Shell {
+                dir: base,
+                ..Shell::default()
+            };
+            return check.script(&mut sh, &command, 0);
         }
         if is_read_tool(&req.tool_name) {
             return None;
         }
         paths_of(req)
             .iter()
-            .any(|raw| !owns(&folders, &place(&base, raw)))
+            .any(|raw| check.outside(&Loc::Path(place(base.as_deref(), raw))))
             .then_some(FS_WRITE)
     }
+}
 
-    fn shell(&self, folders: &[PathBuf], base: &Path, command: &str) -> Option<&'static str> {
-        let mut dir = base.to_path_buf();
-        for segment in command.split(['\n', ';', '|', '&']) {
-            let argv = shlex::split(segment)
-                .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
-            if let Some(key) = self.argv(folders, &mut dir, &argv) {
+/// Deepest nesting of `sh -c`, `eval` and `$(…)` looked into; deeper is refused.
+const MAX_DEPTH: usize = 8;
+
+/// Programs that only read. `find` and `rg` have exceptions in [`reads`].
+const READ_PROGRAMS: &[&str] = &[
+    "cat", "ls", "head", "tail", "rg", "grep", "egrep", "fgrep", "find", "wc", "stat", "file",
+    "tree", "pwd", "echo", "printf", "true", "test", "[", "basename", "dirname", "realpath",
+    "readlink",
+];
+
+/// `find` options that change files or run commands.
+const FIND_ACTIONS: &[&str] = &[
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
+];
+
+/// Programs that run the rest of their words as a command.
+const WRAPPERS: &[&str] = &[
+    "env",
+    "command",
+    "exec",
+    "nohup",
+    "time",
+    "sudo",
+    "doas",
+    "nice",
+    "timeout",
+    "stdbuf",
+    "ionice",
+    "caffeinate",
+    "builtin",
+];
+
+/// Shells whose `-c` script is checked like the command itself.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "fish"];
+
+/// Variables that name a git repository or index.
+const GIT_PATH_ENV: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_COMMON_DIR",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+];
+
+/// Variables that cannot make a read run something else.
+const PLAIN_ENV: &[&str] = &[
+    "GH_REPO", "LANG", "LC_ALL", "TZ", "NO_COLOR", "TERM", "COLUMNS", "CI",
+];
+
+/// Options whose next word is a folder or repository.
+const PATH_FLAGS: &[&str] = &["-C", "--git-dir", "--work-tree"];
+
+/// Options whose next word is a file the command writes.
+const OUTPUT_FLAGS: &[&str] = &["--output", "--output-file"];
+
+/// Redirections whose next word is a file the command writes.
+const REDIRECTS: &[&str] = &[">", ">>", ">|", "&>", "&>>", "1>", "2>", "1>>", "2>>"];
+
+/// `gh` options that take a value.
+const GH_VALUE_FLAGS: &[&str] = &[
+    "-R",
+    "--repo",
+    "-X",
+    "--method",
+    "-f",
+    "-F",
+    "--field",
+    "--raw-field",
+    "-H",
+    "--header",
+    "--input",
+    "--jq",
+    "-q",
+    "--template",
+    "-t",
+    "--title",
+    "-b",
+    "--body",
+    "--body-file",
+    "--hostname",
+    "--cache",
+    "-l",
+    "--label",
+    "-a",
+    "--assignee",
+    "-B",
+    "--base",
+    "--head",
+    "-m",
+    "--milestone",
+    "-p",
+    "--project",
+    "-r",
+    "--reviewer",
+    "--json",
+    "-L",
+    "--limit",
+    "-s",
+    "--state",
+    "-S",
+    "--search",
+    "-A",
+    "--author",
+];
+
+/// Program folders that are never another project.
+const SYSTEM_PROGRAMS: &[&str] = &[
+    "/usr/",
+    "/bin/",
+    "/sbin/",
+    "/opt/homebrew/",
+    "/opt/local/",
+    "/nix/",
+    "/System/",
+    "/Library/",
+];
+
+/// One place a command names.
+#[derive(Debug)]
+enum Loc {
+    /// A file or folder (`None`: it cannot be placed).
+    Path(Option<PathBuf>),
+    /// A repository (`None`: not a GitHub `owner/name`).
+    Repo(Option<String>),
+}
+
+#[derive(Debug, Default)]
+struct Locs {
+    /// Every place the command names.
+    all: Vec<Loc>,
+    /// Places it writes whatever the command is (redirections, `--output`).
+    writes: Vec<Loc>,
+}
+
+/// What one command carries to the next.
+#[derive(Debug, Clone, Default)]
+struct Shell {
+    /// The working folder (`None`: it cannot be placed).
+    dir: Option<PathBuf>,
+    /// Variables set or exported earlier.
+    env: Vec<(String, String)>,
+    /// A variable was set that can make a read run something else (a pager, an editor).
+    tainted: bool,
+}
+
+impl Shell {
+    fn set(&mut self, vars: impl IntoIterator<Item = (String, String)>) {
+        for (k, v) in vars {
+            if !GIT_PATH_ENV.contains(&k.as_str()) && !PLAIN_ENV.contains(&k.as_str()) {
+                self.tainted = true;
+            }
+            self.env.retain(|(name, _)| *name != k);
+            self.env.push((k, v));
+        }
+    }
+}
+
+struct Check<'a> {
+    folders: &'a [PathBuf],
+    slugs: &'a [String],
+}
+
+impl Check<'_> {
+    fn outside(&self, loc: &Loc) -> bool {
+        match loc {
+            Loc::Path(Some(p)) => !owns(self.folders, p) && !is_sink(p),
+            Loc::Path(None) | Loc::Repo(None) => true,
+            Loc::Repo(Some(slug)) => !self.slugs.contains(slug),
+        }
+    }
+
+    /// A whole script: every command substitution, then every simple command in order.
+    fn script(&self, sh: &mut Shell, text: &str, depth: usize) -> Option<&'static str> {
+        if depth > MAX_DEPTH {
+            return Some(FS_WRITE);
+        }
+        for inner in substitutions(text) {
+            let mut nested = sh.clone();
+            if let Some(key) = self.script(&mut nested, &inner, depth + 1) {
                 return Some(key);
             }
         }
-        // Any other command: the matrix places its paths, checked against every owned folder.
-        if folders.is_empty() {
+        for segment in segments(text) {
+            let words = shlex::split(&segment)
+                .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
+            if let Some(key) = self.command(sh, &words, depth) {
+                return Some(key);
+            }
+        }
+        None
+    }
+
+    /// One simple command. `cd` and variables carry forward to the commands after it.
+    fn command(&self, sh: &mut Shell, words: &[String], depth: usize) -> Option<&'static str> {
+        if depth > MAX_DEPTH {
             return Some(FS_WRITE);
         }
-        folders
-            .iter()
-            .all(|folder| {
-                let ctx = MatchContext::for_run(folder).with_cwd(base);
-                let cls = classify_call(
-                    shipped_matrix(),
-                    &ctx,
-                    &ToolCall::Bash {
-                        command: command.to_owned(),
-                    },
+        let mut local = Vec::new();
+        let mut i = 0;
+        while let Some(pair) = words.get(i).and_then(|w| assignment(w)) {
+            local.push(pair);
+            i += 1;
+        }
+        let Some(first) = words.get(i) else {
+            // Bare assignments: treated as exported for what follows.
+            sh.set(local);
+            return None;
+        };
+        let program = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(first)
+            .to_owned();
+        let rest = &words[i + 1..];
+        match program.as_str() {
+            "export" | "declare" | "typeset" | "readonly" | "local" => {
+                sh.set(
+                    local
+                        .into_iter()
+                        .chain(rest.iter().filter_map(|w| assignment(w))),
                 );
-                matches!(
-                    cls.action_id.as_str(),
-                    "fs.write.outside" | "fs.delete.outside"
-                )
-            })
-            .then_some(FS_WRITE)
-    }
-
-    /// One simple command. `dir` follows `cd` for the commands after it.
-    fn argv(
-        &self,
-        folders: &[PathBuf],
-        dir: &mut PathBuf,
-        argv: &[String],
-    ) -> Option<&'static str> {
-        let mut git_dir = None;
-        let mut i = 0;
-        while let Some(word) = argv.get(i) {
-            match word.split_once('=') {
-                Some((key, value)) if is_env_name(key) => {
-                    if key == "GIT_DIR" || key == "GIT_WORK_TREE" {
-                        git_dir = Some(value.to_owned());
-                    }
-                }
-                _ if ["env", "command", "exec", "sudo", "nohup", "time"]
-                    .contains(&word.as_str()) => {}
-                _ => break,
+                return None;
             }
-            i += 1;
-        }
-        let program = Path::new(argv.get(i)?).file_name()?.to_str()?;
-        let rest = &argv[i + 1..];
-        match program {
+            "unset" => return None,
             "cd" | "pushd" => {
-                if let Some(to) = rest.iter().find(|a| !a.starts_with('-')) {
-                    *dir = place(dir, to);
-                }
-                None
+                let target = rest.iter().find(|a| !a.starts_with('-') || *a == "-");
+                sh.dir = match target.map(String::as_str) {
+                    None => home().map(|h| landing(&h)),
+                    Some("-") => None,
+                    Some(to) => place(sh.dir.as_deref(), to),
+                };
+                return None;
             }
-            "git" => git(folders, dir, git_dir, rest),
-            "gh" => self.gh(rest),
-            _ => None,
-        }
-    }
-
-    fn gh(&self, args: &[String]) -> Option<&'static str> {
-        let mut repo = None;
-        let mut words = Vec::new();
-        let mut i = 0;
-        while let Some(a) = args.get(i) {
-            if a == "-R" || a == "--repo" {
-                repo = args.get(i + 1).cloned();
-                i += 1;
-            } else if let Some(r) = a.strip_prefix("--repo=") {
-                repo = Some(r.to_owned());
-            } else if !a.starts_with('-') && words.len() < 2 {
-                words.push(a.as_str());
+            "popd" => {
+                sh.dir = None;
+                return None;
             }
-            i += 1;
+            "eval" => {
+                let mut nested = sh.clone();
+                nested.set(local);
+                return self.script(&mut nested, &rest.join(" "), depth + 1);
+            }
+            _ => {}
         }
-        let repo = repo?.to_ascii_lowercase();
-        let repo = github_slug(&repo)
-            .map(|s| s.to_ascii_lowercase())
-            .unwrap_or_else(|| repo.trim_start_matches("github.com/").to_owned());
-        let writes = words.get(1).is_some_and(|verb| GH_WRITES.contains(verb));
-        (writes && !self.github_slugs().contains(&repo)).then_some(TRACKER_WRITE)
+        if WRAPPERS.contains(&program.as_str()) {
+            let skip = rest
+                .iter()
+                .take_while(|w| w.starts_with('-') || w.parse::<f64>().is_ok())
+                .count();
+            let inner: Vec<String> = words[..i].iter().chain(&rest[skip..]).cloned().collect();
+            return self.command(sh, &inner, depth + 1);
+        }
+        if SHELLS.contains(&program.as_str()) {
+            let flag = rest
+                .iter()
+                .position(|w| w.starts_with('-') && !w.starts_with("--") && w.contains('c'));
+            if let Some(script) = flag.and_then(|n| rest.get(n + 1)) {
+                let mut nested = sh.clone();
+                nested.set(local);
+                return self.script(&mut nested, script, depth + 1);
+            }
+        }
+        let mut env = sh.env.clone();
+        env.retain(|(k, _)| !local.iter().any(|(l, _)| l == k));
+        let tainted = sh.tainted
+            || local.iter().any(|(k, _)| {
+                !GIT_PATH_ENV.contains(&k.as_str()) && !PLAIN_ENV.contains(&k.as_str())
+            });
+        env.extend(local);
+        let argv = &words[i..];
+        let locs = locations(sh.dir.as_deref(), &env, &program, argv);
+        let key = action_key(&program, rest);
+        if key == GIT_CLONE {
+            return Some(GIT_CLONE);
+        }
+        if locs.writes.iter().any(|l| self.outside(l)) {
+            return Some(key);
+        }
+        let read = !tainted && reads(&program, rest);
+        (!read && locs.all.iter().any(|l| self.outside(l))).then_some(key)
     }
 }
 
-fn git(
-    folders: &[PathBuf],
-    dir: &Path,
-    mut git_dir: Option<String>,
-    args: &[String],
-) -> Option<&'static str> {
-    let mut target = dir.to_path_buf();
+/// `NAME=value`.
+fn assignment(word: &str) -> Option<(String, String)> {
+    let (k, v) = word.split_once('=')?;
+    is_env_name(k).then(|| (k.to_owned(), v.to_owned()))
+}
+
+/// The scripts inside `$(…)` and backticks (quoted or not).
+fn substitutions(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
     let mut i = 0;
-    let sub = loop {
-        let a = args.get(i)?;
-        match a.as_str() {
-            "-C" => {
-                target = place(&target, args.get(i + 1)?);
-                i += 1;
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
+            let start = i + 2;
+            let mut depth = 1;
+            let mut j = start;
+            while j < chars.len() && depth > 0 {
+                match chars[j] {
+                    '(' => depth += 1,
+                    ')' => depth -= 1,
+                    _ => {}
+                }
+                j += 1;
             }
-            "--git-dir" | "--work-tree" => {
-                git_dir = args.get(i + 1).cloned();
-                i += 1;
+            let end = if depth == 0 { j - 1 } else { j };
+            out.push(chars[start..end].iter().collect());
+            i = start;
+        } else if chars[i] == '`' {
+            let start = i + 1;
+            let end = chars[start..]
+                .iter()
+                .position(|c| *c == '`')
+                .map_or(chars.len(), |n| start + n);
+            out.push(chars[start..end].iter().collect());
+            i = end + 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Simple commands: split at unquoted `;`, `&`, `|`, newlines and parentheses (so `&&`,
+/// `||`, subshells and `$(` all split). `>&` and `&>` stay redirections.
+fn segments(text: &str) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    for (i, &c) in chars.iter().enumerate() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        let quoted = single || double;
+        let split = match c {
+            '\\' if !single => {
+                escaped = true;
+                false
             }
-            "-c" | "--namespace" | "--config-env" => i += 1,
-            _ if a.starts_with("--git-dir=") || a.starts_with("--work-tree=") => {
-                git_dir = a.split_once('=').map(|(_, v)| v.to_owned());
+            '\'' if !double => {
+                single = !single;
+                false
             }
-            _ if a.starts_with('-') => {}
-            _ => break a.as_str(),
+            '"' if !single => {
+                double = !double;
+                false
+            }
+            ';' | '|' | '\n' | '(' | ')' => !quoted,
+            '&' => {
+                let prev = i.checked_sub(1).map(|j| chars[j]);
+                let next = chars.get(i + 1).copied();
+                !quoted && !matches!(prev, Some('>' | '<')) && next != Some('>')
+            }
+            _ => false,
+        };
+        if split {
+            out.push(std::mem::take(&mut cur));
+        } else {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out.retain(|s| !s.trim().is_empty());
+    out
+}
+
+/// Every place one command names.
+fn locations(dir: Option<&Path>, env: &[(String, String)], program: &str, argv: &[String]) -> Locs {
+    let mut l = Locs::default();
+    l.all.push(Loc::Path(dir.map(Path::to_path_buf)));
+    for (k, v) in env {
+        if GIT_PATH_ENV.contains(&k.as_str()) {
+            l.all.push(Loc::Path(place(dir, v)));
+        } else if k == "GH_REPO" {
+            l.all.push(Loc::Repo(repo_of(v)));
+        }
+    }
+    if matches!(program, "xargs" | "parallel") {
+        // Its paths come from its input.
+        l.all.push(Loc::Path(None));
+    }
+    let gitish = matches!(program, "git" | "gh");
+    let mut prev: Option<&str> = None;
+    for (n, w) in argv.iter().enumerate() {
+        if n == 0 {
+            if w.contains('/') && !SYSTEM_PROGRAMS.iter().any(|s| w.starts_with(s)) {
+                l.all.push(Loc::Path(place(dir, w)));
+            }
+            prev = Some(w);
+            continue;
+        }
+        match prev {
+            Some(p) if PATH_FLAGS.contains(&p) => l.all.push(Loc::Path(place(dir, w))),
+            Some(p) if REDIRECTS.contains(&p) || OUTPUT_FLAGS.contains(&p) => {
+                l.writes.push(Loc::Path(place(dir, w)));
+            }
+            Some("<") => l.all.push(Loc::Path(place(dir, w))),
+            Some("-R" | "--repo") if program == "gh" => l.all.push(Loc::Repo(repo_of(w))),
+            _ => {}
+        }
+        prev = Some(w);
+        if let Some(target) = attached_redirect(w) {
+            l.writes.push(Loc::Path(place(dir, target)));
+            continue;
+        }
+        if let Some(v) = w.strip_prefix("--output=") {
+            l.writes.push(Loc::Path(place(dir, v)));
+        }
+        if program == "gh" {
+            let attached = w
+                .strip_prefix("--repo=")
+                .or_else(|| w.strip_prefix("-R").filter(|r| !r.is_empty()));
+            if let Some(r) = attached {
+                l.all.push(Loc::Repo(repo_of(r)));
+            }
+        }
+        word(dir, w, gitish, &mut l.all);
+        if let Some((_, v)) = w.split_once('=') {
+            word(dir, v, gitish, &mut l.all);
+        }
+    }
+    if program == "gh" {
+        let words = gh_words(&argv[1..]);
+        match words.as_slice() {
+            ["api", endpoint, ..] => l.all.push(Loc::Repo(api_repo(endpoint))),
+            ["repo", _, target, ..] => l.all.push(Loc::Repo(repo_of(target))),
+            _ => {}
+        }
+    }
+    l
+}
+
+/// The place one word names, if any.
+fn word(dir: Option<&Path>, w: &str, gitish: bool, out: &mut Vec<Loc>) {
+    if w.starts_with('-') {
+        // A flag; its `=value` is looked at on its own.
+        return;
+    }
+    if let Some(loc) = address(w, gitish) {
+        out.push(loc);
+    } else if w.contains('$') || w.contains('`') {
+        out.push(Loc::Path(None));
+    } else if w.contains('/') || w.starts_with('~') || w == ".." {
+        out.push(Loc::Path(place(dir, w)));
+    }
+}
+
+/// A repository or file address: any URL or `user@host:path` for git and `gh`, and GitHub
+/// URLs for every program.
+fn address(w: &str, gitish: bool) -> Option<Loc> {
+    if w.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = w.to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("file://") {
+        return Some(Loc::Path(place(None, &w[w.len() - rest.len()..])));
+    }
+    let scp = w.split_once(':').is_some_and(|(h, p)| {
+        h.contains('@') && !h.contains('/') && !p.is_empty() && !p.starts_with("//")
+    });
+    if !(lower.contains("://") || (gitish && scp)) {
+        return None;
+    }
+    let slug = url_repo(w);
+    (slug.is_some() || gitish).then_some(Loc::Repo(slug))
+}
+
+/// The GitHub `owner/name` a URL points into (any page of it, or its API).
+fn url_repo(url: &str) -> Option<String> {
+    let (authority, path) = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/').unwrap_or((rest, "")),
+        None => url.split_once(':')?,
+    };
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let host = host
+        .split_once(':')
+        .map_or(host, |(h, _)| h)
+        .to_ascii_lowercase();
+    let mut parts = path.split(['/', '?', '#']).filter(|s| !s.is_empty());
+    let (owner, name) = match host.as_str() {
+        "github.com" | "www.github.com" => (parts.next()?, parts.next()?),
+        "api.github.com" => {
+            if parts.next()? != "repos" {
+                return None;
+            }
+            (parts.next()?, parts.next()?)
+        }
+        _ => return None,
+    };
+    let name = name.strip_suffix(".git").unwrap_or(name);
+    Some(format!("{owner}/{name}").to_ascii_lowercase())
+}
+
+/// A `gh` repository: `[HOST/]OWNER/REPO` or a URL.
+fn repo_of(value: &str) -> Option<String> {
+    if value.contains("://") || value.contains('@') {
+        return url_repo(value);
+    }
+    let parts: Vec<&str> = value.split('/').filter(|s| !s.is_empty()).collect();
+    match parts.as_slice() {
+        [owner, name] => Some(format!("{owner}/{name}").to_ascii_lowercase()),
+        [host, owner, name] if host.eq_ignore_ascii_case("github.com") => {
+            Some(format!("{owner}/{name}").to_ascii_lowercase())
+        }
+        _ => None,
+    }
+}
+
+/// The repository a `gh api` endpoint is about (`None`: not one repository).
+fn api_repo(endpoint: &str) -> Option<String> {
+    if endpoint.contains("://") {
+        return url_repo(endpoint);
+    }
+    let mut parts = endpoint
+        .trim_start_matches('/')
+        .split(['/', '?', '#'])
+        .filter(|s| !s.is_empty());
+    if parts.next()? != "repos" {
+        return None;
+    }
+    let (owner, name) = (parts.next()?, parts.next()?);
+    Some(format!("{owner}/{name}").to_ascii_lowercase())
+}
+
+/// `>file`, `2>>file`, `&>file` written as one word (not `>&2`).
+fn attached_redirect(w: &str) -> Option<&str> {
+    let rest = w.trim_start_matches(|c: char| c.is_ascii_digit() || c == '&');
+    let rest = rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>'))?;
+    let rest = rest.strip_prefix('|').unwrap_or(rest);
+    (!rest.is_empty() && !rest.starts_with('&')).then_some(rest)
+}
+
+/// `gh`'s positional words (option values skipped).
+fn gh_words(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        if GH_VALUE_FLAGS.contains(&a.as_str()) {
+            i += 1;
+        } else if !a.starts_with('-') {
+            out.push(a.as_str());
         }
         i += 1;
-    };
-    let after: Vec<&str> = args[i + 1..].iter().map(String::as_str).collect();
-    let first_positional = after.iter().find(|a| !a.starts_with('-'));
-    match sub {
-        "clone" => return Some(GIT_CLONE),
-        "fetch" | "pull" if first_positional.is_some_and(|r| names_location(r)) => {
-            return Some(GIT_FOREIGN)
-        }
-        "remote" if matches!(first_positional, Some(&"add" | &"set-url")) => {
-            return Some(GIT_FOREIGN)
-        }
-        "submodule" | "subtree" if first_positional == Some(&"add") => return Some(GIT_FOREIGN),
-        _ => {}
     }
-    if let Some(d) = git_dir {
-        target = place(&target, &d);
-    }
-    (!READ_GIT.contains(&sub) && !owns(folders, &target)).then_some(GIT_WRITE)
+    out
 }
 
-/// A URL or folder (not a remote's name).
-fn names_location(remote: &str) -> bool {
-    remote.contains("://")
-        || remote.contains(':')
-        || remote.contains('@')
-        || remote.starts_with(['/', '.', '~'])
+/// Where git's subcommand is (global options and their values skipped).
+fn git_sub_at(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while let Some(a) = args.get(i) {
+        match a.as_str() {
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" => i += 1,
+            _ if a.starts_with('-') => {}
+            _ => return Some(i),
+        }
+        i += 1;
+    }
+    None
+}
+
+/// git's subcommand.
+fn git_sub(args: &[String]) -> Option<&str> {
+    git_sub_at(args).map(|i| args[i].as_str())
+}
+
+/// The key a refusal of this command carries.
+fn action_key(program: &str, rest: &[String]) -> &'static str {
+    match program {
+        "git" => match git_sub(rest) {
+            Some("clone") => GIT_CLONE,
+            Some("fetch" | "pull" | "remote" | "submodule" | "subtree" | "config") => GIT_FOREIGN,
+            _ => GIT_WRITE,
+        },
+        "gh" => match gh_words(rest).as_slice() {
+            ["repo", "clone", ..] => GIT_CLONE,
+            _ => TRACKER_WRITE,
+        },
+        _ => FS_WRITE,
+    }
+}
+
+/// True when the command only reads.
+fn reads(program: &str, rest: &[String]) -> bool {
+    match program {
+        "git" => {
+            let Some(at) = git_sub_at(rest) else {
+                return false;
+            };
+            // Settings on the command line can run programs (`-c core.pager=…`).
+            let configured = rest[..at].iter().any(|a| {
+                a == "-c" || a.starts_with("--config-env") || a.starts_with("--exec-path")
+            });
+            !configured && READ_GIT.contains(&rest[at].as_str())
+        }
+        "gh" => match gh_words(rest).as_slice() {
+            ["issue" | "pr", "view" | "list" | "diff" | "checks" | "status", ..] => true,
+            ["repo" | "release" | "run" | "workflow" | "label", "view" | "list", ..] => true,
+            ["search", ..] | ["status", ..] => true,
+            ["api", ..] => api_reads(rest),
+            _ => false,
+        },
+        "find" => !rest.iter().any(|w| FIND_ACTIONS.contains(&w.as_str())),
+        "rg" => !rest.iter().any(|w| w.starts_with("--pre")),
+        _ => READ_PROGRAMS.contains(&program),
+    }
+}
+
+/// `gh api` with GET: no method, or `GET`, and no fields (fields make it a POST).
+fn api_reads(rest: &[String]) -> bool {
+    let mut method = None;
+    let mut fields = false;
+    for (i, a) in rest.iter().enumerate() {
+        match a.as_str() {
+            "-X" | "--method" => method = rest.get(i + 1).cloned(),
+            "-f" | "-F" | "--field" | "--raw-field" | "--input" => fields = true,
+            _ if a.starts_with("--method=") => {
+                method = a.split_once('=').map(|(_, m)| m.to_owned())
+            }
+            _ if a.starts_with("-X") && a.len() > 2 => method = Some(a[2..].to_owned()),
+            _ if ["--field=", "--raw-field=", "--input="]
+                .iter()
+                .any(|p| a.starts_with(p))
+                || ((a.starts_with("-f") || a.starts_with("-F")) && a.len() > 2) =>
+            {
+                fields = true;
+            }
+            _ => {}
+        }
+    }
+    match method {
+        Some(m) => m.eq_ignore_ascii_case("GET"),
+        None => !fields,
+    }
 }
 
 fn is_env_name(key: &str) -> bool {
@@ -378,18 +880,32 @@ fn is_read_tool(name: &str) -> bool {
         .any(|p| last.starts_with(p))
 }
 
-/// Where `raw` lands from `base` (symlinks followed as far as the path exists).
-fn place(base: &Path, raw: &str) -> PathBuf {
-    let p = if let Some(rest) = raw.strip_prefix("~/") {
-        match home() {
-            Some(h) => h.join(rest),
-            // Unplaceable: never inside the project.
-            None => return PathBuf::new(),
-        }
+/// Where `raw` lands from `dir` (symlinks followed as far as the path exists). `None` when
+/// it cannot be placed: a variable, `~user`, or a relative path with no folder.
+fn place(dir: Option<&Path>, raw: &str) -> Option<PathBuf> {
+    if raw.contains('$') || raw.contains('`') {
+        return None;
+    }
+    let p = if raw == "~" {
+        home()?
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home()?.join(rest)
+    } else if raw.starts_with('~') {
+        return None;
+    } else if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
     } else {
-        base.join(raw)
+        dir?.join(raw)
     };
-    landing(&p)
+    Some(landing(&p))
+}
+
+/// Output-only devices a read may redirect into.
+fn is_sink(p: &Path) -> bool {
+    ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"]
+        .iter()
+        .any(|s| p == Path::new(s))
+        || p.starts_with("/dev/fd")
 }
 
 fn owns(folders: &[PathBuf], p: &Path) -> bool {
@@ -550,6 +1066,16 @@ mod tests {
             shell("gh issue view 5 -R acme/b".into()),
             shell("gh pr list --repo acme/b".into()),
             shell("git fetch origin".into()),
+            shell("gh api repos/acme/b/issues".into()),
+            shell("gh api -X GET repos/acme/b/pulls".into()),
+            shell("gh pr view 4 -Racme/b".into()),
+            shell("GH_REPO=acme/b gh issue list".into()),
+            shell("gh issue view https://github.com/acme/b/issues/5".into()),
+            shell(format!("cd {b} && git log -3 && git status")),
+            shell(format!("sh -c 'git -C {b} show HEAD'")),
+            shell(format!("find {b} -name '*.md'")),
+            shell(format!("rg foo {b} 2>/dev/null")),
+            shell(format!("git -C {b} diff > /dev/null")),
         ] {
             assert!(!policy.refused(Some(&f.a), &r), "{r:?}");
             assert_ne!(
@@ -590,6 +1116,10 @@ mod tests {
             shell(format!("git -C {wt_s} commit -am x")),
             shell("echo hi > notes.txt && git add -A".into()),
             shell("gh issue comment 5 -R acme/a-api --body hi".into()),
+            shell(format!("cd {a2} && gh issue comment 5 --body hi")),
+            shell("GH_REPO=acme/a-api gh issue comment 5 --body hi".into()),
+            shell("git push git@github.com:acme/a-api.git main".into()),
+            shell("gh api -X POST repos/acme/a-api/issues -f title=x".into()),
         ] {
             assert!(!policy.refused(Some(&f.a), &r), "{r:?}");
         }
@@ -605,6 +1135,132 @@ mod tests {
                 "{r:?}"
             );
         }
+    }
+
+    #[test]
+    fn every_way_of_pointing_at_another_project_is_refused() {
+        let f = fixture();
+        let policy = orch(&f);
+        let a = f.a.to_string_lossy();
+        let b = f.b.to_string_lossy();
+        let cases: Vec<(String, &str)> = vec![
+            (
+                format!("git --git-dir={b}/.git --work-tree={b} commit -am x"),
+                GIT_WRITE,
+            ),
+            (
+                format!("GIT_DIR={b}/.git git -C {a} commit -am x"),
+                GIT_WRITE,
+            ),
+            (format!("GIT_WORK_TREE={b} git add -A"), GIT_WRITE),
+            (
+                format!("export GIT_DIR={b}/.git; git commit -am x"),
+                GIT_WRITE,
+            ),
+            (format!("git -c core.worktree={b} add -A"), GIT_WRITE),
+            (format!("(cd {b} && git commit -am x)"), GIT_WRITE),
+            (format!("sh -c 'cd {b} && git commit -am x'"), GIT_WRITE),
+            (format!("bash -lc \"git -C {b} push\""), GIT_WRITE),
+            (format!("echo \"$(git -C {b} commit -am x)\""), GIT_WRITE),
+            (format!("env FOO=1 git -C {b} commit -am x"), GIT_WRITE),
+            (
+                "git fetch --depth 1 https://github.com/acme/b.git".into(),
+                GIT_FOREIGN,
+            ),
+            (
+                "git push https://github.com/acme/b.git main".into(),
+                GIT_WRITE,
+            ),
+            ("git push git@github.com:acme/b.git main".into(), GIT_WRITE),
+            (
+                "git config remote.x.url https://github.com/acme/b.git".into(),
+                GIT_FOREIGN,
+            ),
+            ("gh repo clone acme/b".into(), GIT_CLONE),
+            (
+                format!("cd {b} && gh issue comment 5 --body hi"),
+                TRACKER_WRITE,
+            ),
+            (
+                "GH_REPO=acme/b gh issue comment 5 --body hi".into(),
+                TRACKER_WRITE,
+            ),
+            (
+                "export GH_REPO=acme/b && gh pr merge 7".into(),
+                TRACKER_WRITE,
+            ),
+            (
+                "gh issue comment 5 -Racme/b --body hi".into(),
+                TRACKER_WRITE,
+            ),
+            (
+                "gh issue close https://github.com/acme/b/issues/5".into(),
+                TRACKER_WRITE,
+            ),
+            (
+                "gh api -X POST repos/acme/b/issues -f title=x".into(),
+                TRACKER_WRITE,
+            ),
+            (
+                "gh api repos/acme/b/issues -f title=x".into(),
+                TRACKER_WRITE,
+            ),
+            (
+                "gh api --method=PATCH /repos/acme/b/pulls/4".into(),
+                TRACKER_WRITE,
+            ),
+            (format!("cat {a}/README.md > {b}/copy.md"), FS_WRITE),
+            (format!("git -C {b} diff --output={b}/patch"), GIT_WRITE),
+            (format!("find {b} -name '*.md' -delete"), FS_WRITE),
+            (format!("echo {b}/README.md | xargs rm"), FS_WRITE),
+            ("cd \"$OTHER\" && make".into(), FS_WRITE),
+        ];
+        for (command, key) in cases {
+            let r = shell(command.clone());
+            let (outcome, audit) = decide(&policy, &f.a, &r);
+            assert_eq!(outcome, DecisionOutcome::Refuse, "{command}");
+            assert_eq!(audit["actionId"], key, "{command}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_then_dot_dot_lands_in_the_link_target() {
+        let f = fixture();
+        let policy = orch(&f);
+        std::fs::create_dir_all(f.b.join("sub")).unwrap();
+        std::os::unix::fs::symlink(f.b.join("sub"), f.a.join("link")).unwrap();
+        let a = f.a.to_string_lossy();
+        for r in [
+            write(&f.a.join("link/../notes.txt")),
+            req("Write", json!({"file_path": "link/../notes.txt"})),
+            shell(format!("echo hi > {a}/link/../notes.txt")),
+            shell("touch link/../notes.txt".into()),
+        ] {
+            let refused = policy.outside_project(Some(&f.a), &r);
+            assert_eq!(
+                refused.map(|e| e.action_id).as_deref(),
+                Some(FS_WRITE),
+                "{r:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn without_a_folder_only_placeable_project_writes_pass() {
+        let f = fixture();
+        let policy = orch(&f);
+        let b = f.b.to_string_lossy();
+        for r in [
+            write(&f.b.join("README.md")),
+            req("Write", json!({"file_path": "notes.md"})),
+            shell(format!("echo hi > {b}/x")),
+            shell("git commit -am x".into()),
+        ] {
+            assert!(policy.refused(None, &r), "{r:?}");
+        }
+        assert!(!policy.refused(None, &write(&f.a.join("src.rs"))));
+        assert!(!policy.refused(None, &shell(format!("cat {b}/README.md"))));
     }
 
     #[test]

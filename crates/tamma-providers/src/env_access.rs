@@ -155,24 +155,27 @@ fn lexical(p: &Path) -> PathBuf {
     out
 }
 
-/// Where `p` really lands: symlinks followed as far as the path exists.
+/// Where `p` really lands: symlinks followed as far as the path exists. Each part is
+/// resolved in order, so `..` after a symlink leaves the symlink's target, not its folder.
 pub(crate) fn landing(p: &Path) -> PathBuf {
-    let p = lexical(p);
-    if let Ok(c) = tamma_core::paths::canonicalize(&p) {
-        return c;
-    }
-    let mut tail = Vec::new();
-    let mut cur = p.as_path();
-    while let Some(parent) = cur.parent() {
-        if let Some(name) = cur.file_name() {
-            tail.push(name.to_owned());
+    let mut cur = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::Prefix(_) | Component::RootDir => cur.push(c),
+            Component::CurDir => {}
+            // `cur` is already resolved where it exists, so its parent is the real one.
+            Component::ParentDir => {
+                cur.pop();
+            }
+            Component::Normal(name) => {
+                cur.push(name);
+                if let Ok(real) = tamma_core::paths::canonicalize(&cur) {
+                    cur = real;
+                }
+            }
         }
-        if let Ok(c) = tamma_core::paths::canonicalize(parent) {
-            return tail.iter().rev().fold(c, |acc, n| acc.join(n));
-        }
-        cur = parent;
     }
-    p
+    cur
 }
 
 pub(crate) fn home() -> Option<PathBuf> {

@@ -148,6 +148,7 @@ impl Workflows {
         let ctx = IssueContext {
             project_id: project_id.to_owned(),
             repo_path: self.known_project_folder(project_id)?,
+            tracked_repos: Vec::new(),
         };
         let sources = self.issue_sources();
         let resolved = sources.resolve(&ctx, issue);
@@ -212,6 +213,7 @@ impl Workflows {
         let ctx = IssueContext {
             project_id: marker.project_id.clone(),
             repo_path: self.known_project_folder(&marker.project_id)?,
+            tracked_repos: Vec::new(),
         };
         let change = IssueChange {
             triaging: Some(false),
@@ -310,6 +312,7 @@ impl Workflows {
         let ctx = IssueContext {
             project_id: marker.project_id.clone(),
             repo_path: self.known_project_folder(&marker.project_id)?,
+            tracked_repos: Vec::new(),
         };
         // Remove ONLY `tamma:triaging`; leave every label a person added untouched.
         let change = IssueChange {

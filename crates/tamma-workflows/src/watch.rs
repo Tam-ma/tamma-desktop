@@ -653,6 +653,7 @@ impl Workflows {
         let ctx = IssueContext {
             project_id: w.project_id.clone(),
             repo_path: self.known_project_folder(&w.project_id)?,
+            tracked_repos: Vec::new(),
         };
         let items = match tracker.search(&ctx, query) {
             Ok(items) => items,
