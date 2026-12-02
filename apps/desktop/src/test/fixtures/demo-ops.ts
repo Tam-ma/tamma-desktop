@@ -108,7 +108,27 @@ export class DemoOps {
   handle(op: DaemonOp): unknown {
     switch (op.op) {
       case "worktree_list":
-        return { worktrees: [{ worktree_id: "wt-d5-1", branch: "feat/d5-1-tauri2-svelte5-shell", generation: this.generation, ownership_state: "active", workflow_id: "wf-d5-1" }] };
+        return {
+          worktrees: [
+            {
+              worktree_id: "wt-d5-1",
+              branch: "feat/d5-1-tauri2-svelte5-shell",
+              generation: this.generation,
+              ownership_state: "active",
+              workflow_id: "wf-d5-1",
+              dirty: true,
+              ahead: 2,
+              behind: 0,
+              size_bytes: 1_450_000,
+              size_approximate: false,
+              project_id: "tamma-desktop",
+              thread_id: null,
+              run_id: "wf-d5-1",
+              pr_number: 2,
+              pr_url: "https://github.com/Tam-ma/tamma-desktop/pull/2",
+            },
+          ],
+        };
       case "diff_page":
         return this.diffPage(op.checkpoint_id ?? "", op.cursor?.row ?? 0, op.max_rows ?? 400);
       case "checkpoint_restore": {
