@@ -380,9 +380,34 @@ exit 1
         hub.quota_snapshot(Some("agy-normal")).unwrap()["accounts"][0]["status"],
         "standby"
     );
+    let can_run = |id: &str| {
+        let view = hub.limits_view_for(None);
+        view["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["accountId"] == id)
+            .unwrap()["canRun"]
+            .clone()
+    };
+    assert_eq!(can_run("agy-folder"), false);
+    assert_eq!(can_run("agy-normal"), true);
+    // A limit check on the same agy is refused again and keeps the reason.
+    hub.probe("agy-folder").unwrap();
+    assert_eq!(
+        hub.quota_snapshot(Some("agy-folder")).unwrap()["accounts"][0]["status"],
+        "cannot_run"
+    );
+    // After a downgrade, a limit check that reaches agy (whatever it answers) clears it.
+    write(Some("1.5.21"), "downgraded");
+    hub.probe("agy-folder").unwrap();
+    assert_ne!(
+        hub.quota_snapshot(Some("agy-folder")).unwrap()["accounts"][0]["status"],
+        "cannot_run"
+    );
+    assert_eq!(can_run("agy-folder"), true);
 
     // agy 1.5.21: the separate account has its own (empty) sign-in, and may sign in.
-    write(Some("1.5.21"), "an older agy");
     let status = detect("agy-separate");
     assert_eq!(status["auth_state"], "required");
     assert!(status.get("auth_reason").is_none());

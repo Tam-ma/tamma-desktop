@@ -134,7 +134,9 @@ export function onlyTryAgain(accounts: LimitAccount[]): LimitAccount[] {
 }
 
 export function workResumesAt(accounts: LimitAccount[]): number | null | undefined {
-  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed");
+  // An account that can't run with its tool as installed takes no work, so it never keeps
+  // "work resumes at" from showing.
+  const usable = accounts.filter((a) => a.checkEnabled !== false && a.status !== "removed" && a.status !== "cannot_run");
   if (usable.length === 0 || !usable.every((a) => a.limit?.state === "out")) return undefined;
   const known = usable.map((a) => a.limit?.resetsAt ?? null).filter((t): t is number => t !== null);
   return known.length ? Math.min(...known) : null;

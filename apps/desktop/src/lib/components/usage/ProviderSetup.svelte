@@ -12,6 +12,7 @@
   import { normalizeLogin, normalizeSetup, type LoginView, type SetupReport } from "../../usage/provider-setup";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
+  import { cannotRunReason } from "../settings/providers/providerStatus";
 
   let { instanceId, pollMs = 1_500, initialLogin = false, onClose }: { instanceId: string; pollMs?: number; initialLogin?: boolean; onClose?: (() => void) | undefined } = $props();
 
@@ -102,7 +103,9 @@
   }
 
   const authKey = $derived(report ? (`providerSetup.auth.${report.auth.state}` as const) : null);
-  const canSignIn = $derived(report !== null && (report.auth.state === "required" || report.loginMethod === "acp_authenticate") && login?.status !== "pending");
+  // An account that can't run is never signed in here: it would replace someone else's sign-in.
+  const cannotRun = $derived(report?.auth.state === "cannot_run");
+  const canSignIn = $derived(report !== null && !cannotRun && (report.auth.state === "required" || report.loginMethod === "acp_authenticate") && login?.status !== "pending");
 </script>
 
 <section class="flex flex-col gap-2" data-testid="provider-setup" aria-labelledby="provider-setup-title">
@@ -129,8 +132,13 @@
         <li class="flex items-start gap-2 rounded-md bg-surface-2 px-2 py-1.5" data-done={step.done || undefined}>
           <Icon name={step.done ? "check" : "circleDashed"} size={13} class="mt-0.5 shrink-0 {step.done ? 'text-accent' : 'text-faint'}" />
           <span class="min-w-0 flex-1">
-            <span class="block">{step.title}</span>
-            {#if step.detail}<span class="block text-2xs text-faint">{step.detail}</span>{/if}
+            {#if step.id === "cannot_run"}
+              <span class="block text-warn" data-testid="setup-cannot-run">{i18n.t("provider.cannotRun")}</span>
+              <span class="block text-2xs text-faint">{cannotRunReason(report.auth.code)}</span>
+            {:else}
+              <span class="block">{step.title}</span>
+              {#if step.detail}<span class="block text-2xs text-faint">{step.detail}</span>{/if}
+            {/if}
           </span>
         </li>
       {/each}

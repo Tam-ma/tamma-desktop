@@ -3094,7 +3094,9 @@ impl ProviderHub {
                     "accountId": inst.instance_id,
                     "account": label,
                     "provider": inst.driver.display_provider(),
-                    "canRun": inst.enabled && inst.state == InstanceState::Active,
+                    "canRun": inst.enabled
+                        && inst.state == InstanceState::Active
+                        && u.cannot_run.is_none(),
                     "state": s.state,
                     "usedPct": s.used_pct.map(f64::round),
                     "window": s.window,
@@ -3418,6 +3420,11 @@ impl ProviderHub {
         let mut apply = None;
         let mut recovered = false;
         let mut reset = None;
+        // The probe got as far as the tool (whatever it answered): the account can run again,
+        // e.g. after agy was downgraded. A refusal records its reason below.
+        if !matches!(&result, Err(e) if e.kind == ErrorKind::CannotRun) {
+            inner.state.usage_mut(&current).cannot_run = None;
+        }
         match result {
             Ok(snap) => {
                 let full = snap.full;

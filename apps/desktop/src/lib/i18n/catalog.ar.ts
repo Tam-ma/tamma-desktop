@@ -609,6 +609,7 @@ export const ar: Record<MessageKey, string> = {
   "providerSetup.auth.required": "تسجيل الدخول مطلوب",
   "providerSetup.auth.not_needed": "لا حاجة إلى حساب",
   "providerSetup.auth.unknown": "حالة تسجيل الدخول غير معروفة",
+  "providerSetup.auth.cannot_run": "يحتاج إلى انتباه",
   "providerSetup.signIn": "تسجيل الدخول",
   "providerSetup.signingIn": "بانتظار تسجيل الدخول…",
   "providerSetup.signInNote": "يفتح تسجيل الدخول الرسمي للمزوّد داخل الملف الخاص بهذا الحساب. لا يرى تمّة كلمة مرورك أو رمزك أبدًا.",

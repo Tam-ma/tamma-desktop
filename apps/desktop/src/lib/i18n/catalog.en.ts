@@ -566,6 +566,7 @@ export const en = {
   "providerSetup.auth.required": "Sign-in required",
   "providerSetup.auth.not_needed": "No account needed",
   "providerSetup.auth.unknown": "Sign-in status unknown",
+  "providerSetup.auth.cannot_run": "Needs attention",
   "providerSetup.signIn": "Sign in",
   "providerSetup.signingIn": "Waiting for sign-in…",
   "providerSetup.signInNote": "Opens the tool's official sign-in. Tamma never sees your password or token.",
