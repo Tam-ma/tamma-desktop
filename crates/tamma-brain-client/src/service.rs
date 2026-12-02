@@ -942,10 +942,11 @@ impl BrainService {
 
     /// Checks whether a Brain cell run still exists or has been purged/expired by the cell.
     ///
-    /// Returns [`CellRunPresence::Missing`] only when the cell explicitly reports the run is
-    /// gone (`404` / `not_found` / `run_token_expired`) or the run already recorded expiry.
-    /// Connectivity errors, offline mode, and transient outages return [`CellRunPresence::Unknown`]
-    /// so callers never strip local markers during an outage.
+    /// Returns [`CellRunPresence::Missing`] only when the cell explicitly reports `not_found`
+    /// (`ErrorCode::NotFound`) or the run already recorded cell expiry. Gateway token expiry
+    /// (`run_token_expired` / `BRAIN.RUN_TOKEN_EXPIRED`), connectivity errors, offline mode, and
+    /// transient outages return [`CellRunPresence::Unknown`] so callers never strip local markers
+    /// while the cell may still hold the run (e.g. waiting at `ambiguity.ask`).
     pub async fn cell_run_presence(&self, run_id: &str) -> BrainResult<CellRunPresence> {
         if self
             .active
@@ -961,10 +962,8 @@ impl BrainService {
         if matches!(
             record.escalation_code.as_deref(),
             Some("run_expired" | "wait_expired")
-        ) || matches!(
-            record.last_error_code.as_deref(),
-            Some("BRAIN.NOT_FOUND" | "BRAIN.RUN_TOKEN_EXPIRED")
-        ) {
+        ) || record.last_error_code.as_deref() == Some("BRAIN.NOT_FOUND")
+        {
             return Ok(CellRunPresence::Missing);
         }
         if record.status == status::COMPLETED {
@@ -980,9 +979,11 @@ impl BrainService {
             Ok(c) => c,
             Err(_) => return Ok(CellRunPresence::Unknown),
         };
+        // `EvaluateAsync` requires a receipt for every kind except `Ambiguity` before calling
+        // `LoadOwnedAsync`; probing with `Ambiguity` and no issue/receipt reaches the cell lookup.
         let probe = EvaluateRequest {
             run_token,
-            kind: EvaluateKind::Gate,
+            kind: EvaluateKind::Ambiguity,
             autonomy: AutonomyLevel::Supervised,
             issue: None,
             receipt: None,

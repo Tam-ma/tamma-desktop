@@ -115,18 +115,19 @@ impl BrainClientError {
         matches!(self.http_status(), Some(401))
     }
 
-    /// The Brain cell explicitly reported the run is missing (expired under retention or unknown).
+    /// The Brain cell explicitly reported the run is missing (purged under retention or unknown).
     ///
-    /// Transient transport/outage errors (`CellUnavailable`, `RateLimited`, `Transport`) return
-    /// `false`, so callers never drop local markers during a connectivity blip.
+    /// Requires structured `ErrorCode::NotFound` so proxy/undeployed-route 404s never drop
+    /// markers. Expired step tokens (`RunTokenExpired`, HTTP 401 from the gateway) and transient
+    /// outages (`CellUnavailable`, `RateLimited`, `Transport`) return `false` because the cell
+    /// may still hold the run.
     pub fn is_run_missing(&self) -> bool {
         matches!(
             self,
-            BrainClientError::Api { status: 404, .. }
-                | BrainClientError::Api {
-                    code: Some(ErrorCode::NotFound | ErrorCode::RunTokenExpired),
-                    ..
-                }
+            BrainClientError::Api {
+                code: Some(ErrorCode::NotFound),
+                ..
+            }
         )
     }
 }

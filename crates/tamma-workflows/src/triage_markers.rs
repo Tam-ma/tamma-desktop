@@ -18,7 +18,7 @@ use serde_json::json;
 
 use crate::error::Result;
 use crate::events::ev;
-use crate::issues::{IssueChange, IssueContext, IssueRef, Tracker};
+use crate::issues::{IssueChange, IssueContext, IssueRef, Tracker, TRIAGING_LABEL};
 use crate::service::{stable_id, CellRunPresence, Workflows};
 
 /// One `tamma:triaging` marker that Desktop itself set for a `desktop-triage` cell run.
@@ -124,18 +124,26 @@ const SELECT_MARKER: &str =
 
 impl Workflows {
     /// Sets Desktop's `tamma:triaging` marker on `issue` and records local ownership under
-    /// `run_id` so only markers Desktop set can later be cleaned up if the cell run disappears.
+    /// `run_id` only when this call actually adds the marker.
+    ///
+    /// If `run_id` already owns a row, returns that existing row idempotently. If the issue
+    /// already carries `tamma:triaging` (e.g. set manually by a person or another runner), does
+    /// not claim ownership and returns `Ok(None)` so cleanup will never remove someone else's
+    /// marker.
     pub fn triage_marker_set(
         &self,
         project_id: &str,
         issue: &IssueRef,
         run_id: &str,
         workflow_id: Option<&str>,
-    ) -> Result<TriageMarker> {
+    ) -> Result<Option<TriageMarker>> {
         stable_id("project_id", project_id)?;
         stable_id("run_id", run_id)?;
         if let Some(wf_id) = workflow_id {
             stable_id("workflow_id", wf_id)?;
+        }
+        if let Some(existing) = self.triage_marker_for_run(run_id)? {
+            return Ok(Some(existing));
         }
         let ctx = IssueContext {
             project_id: project_id.to_owned(),
@@ -143,6 +151,17 @@ impl Workflows {
         };
         let sources = self.issue_sources();
         let resolved = sources.resolve(&ctx, issue);
+        let current = sources
+            .read(&ctx, &resolved)
+            .map_err(|e| crate::error::WorkflowError::invalid(e.message))?;
+        let already_marked = current.triaging
+            || current
+                .labels
+                .iter()
+                .any(|l| l.eq_ignore_ascii_case(TRIAGING_LABEL));
+        if already_marked {
+            return Ok(None);
+        }
         let change = IssueChange {
             triaging: Some(true),
             ..IssueChange::default()
@@ -177,7 +196,7 @@ impl Workflows {
                 [run_id],
                 row_to_marker,
             )?;
-            Ok(marker)
+            Ok(Some(marker))
         })
     }
 

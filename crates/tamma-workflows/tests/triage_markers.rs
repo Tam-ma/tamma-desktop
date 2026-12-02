@@ -106,8 +106,10 @@ fn nudge_removes_desktop_triaging_marker_when_run_is_gone_and_keeps_human_labels
     ));
 
     let issue_ref = IssueRef::parse("acme/app#11").unwrap();
-    wf.triage_marker_set(PROJECT, &issue_ref, "cell-run-gone", None)
-        .unwrap();
+    assert!(wf
+        .triage_marker_set(PROJECT, &issue_ref, "cell-run-gone", None)
+        .unwrap()
+        .is_some());
 
     // Marker is present on the issue before nudge.
     let marked = issues.issue("acme/app#11").unwrap();
@@ -149,10 +151,14 @@ fn nudge_keeps_triaging_marker_when_cell_run_exists_or_is_unknown() {
 
     let r12 = IssueRef::parse("acme/app#12").unwrap();
     let r13 = IssueRef::parse("acme/app#13").unwrap();
-    wf.triage_marker_set(PROJECT, &r12, "cell-run-alive", None)
-        .unwrap();
-    wf.triage_marker_set(PROJECT, &r13, "cell-run-unknown", None)
-        .unwrap();
+    assert!(wf
+        .triage_marker_set(PROJECT, &r12, "cell-run-alive", None)
+        .unwrap()
+        .is_some());
+    assert!(wf
+        .triage_marker_set(PROJECT, &r13, "cell-run-unknown", None)
+        .unwrap()
+        .is_some());
 
     cloud.set_presence("cell-run-alive", CellRunPresence::Exists);
     cloud.set_presence("cell-run-unknown", CellRunPresence::Unknown);
@@ -197,6 +203,39 @@ fn only_removes_markers_tamma_set_never_human_added_triaging_label() {
 }
 
 #[test]
+fn triage_marker_set_does_not_claim_preexisting_triaging_marker() {
+    let (_h, wf, issues, cloud) = setup();
+    // Issue already has `tamma:triaging` before Desktop tries to set it.
+    issues.add(gh_issue("acme/app#21", &["bug", TRIAGING_LABEL]));
+
+    let r21 = IssueRef::parse("acme/app#21").unwrap();
+    let recorded = wf
+        .triage_marker_set(PROJECT, &r21, "cell-run-preexisting", None)
+        .unwrap();
+    assert!(
+        recorded.is_none(),
+        "must not record ownership when tamma:triaging was already present"
+    );
+    assert!(wf
+        .triage_marker_for_run("cell-run-preexisting")
+        .unwrap()
+        .is_none());
+
+    cloud.set_presence("cell-run-preexisting", CellRunPresence::Missing);
+    assert_eq!(
+        wf.reconcile_triage_marker("cell-run-preexisting", TriageReconcileTrigger::Nudge)
+            .unwrap(),
+        TriageReconcileOutcome::NotOwned
+    );
+    wf.github_nudge(PROJECT).unwrap();
+
+    // The pre-existing `tamma:triaging` marker and human label both stay untouched.
+    let after = issues.issue("acme/app#21").unwrap();
+    assert!(after.triaging);
+    assert_eq!(after.labels, vec!["bug", TRIAGING_LABEL]);
+}
+
+#[test]
 fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
     let (_h, wf, issues, cloud) = setup();
     // Pause at human gate (dial = 0) so `adl.triage` stays waiting and can be resumed.
@@ -214,8 +253,10 @@ fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
         .unwrap();
     let wf_gone = started_gone["workflow_id"].as_str().unwrap().to_owned();
     let r31 = IssueRef::parse("acme/app#31").unwrap();
-    wf.triage_marker_set(PROJECT, &r31, "cell-run-resume-gone", Some(&wf_gone))
-        .unwrap();
+    assert!(wf
+        .triage_marker_set(PROJECT, &r31, "cell-run-resume-gone", Some(&wf_gone))
+        .unwrap()
+        .is_some());
     cloud.set_presence("cell-run-resume-gone", CellRunPresence::Missing);
 
     let resumed_gone = wf
@@ -242,8 +283,10 @@ fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
         .unwrap();
     let wf_live = started_live["workflow_id"].as_str().unwrap().to_owned();
     let r32 = IssueRef::parse("acme/app#32").unwrap();
-    wf.triage_marker_set(PROJECT, &r32, "cell-run-resume-live", Some(&wf_live))
-        .unwrap();
+    assert!(wf
+        .triage_marker_set(PROJECT, &r32, "cell-run-resume-live", Some(&wf_live))
+        .unwrap()
+        .is_some());
     cloud.set_presence("cell-run-resume-live", CellRunPresence::Exists);
 
     let _resumed_live = wf
@@ -259,10 +302,13 @@ fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
         .unwrap()
         .is_some());
 
-    // Direct check of MissingRunAction for resume vs nudge.
-    let r32_gone = IssueRef::parse("acme/app#32").unwrap();
-    wf.triage_marker_set(PROJECT, &r32_gone, "cell-run-direct", None)
-        .unwrap();
+    // Direct check of MissingRunAction for resume on a fresh issue Desktop marks.
+    issues.add(gh_issue("acme/app#33", &["docs"]));
+    let r33 = IssueRef::parse("acme/app#33").unwrap();
+    assert!(wf
+        .triage_marker_set(PROJECT, &r33, "cell-run-direct", None)
+        .unwrap()
+        .is_some());
     cloud.set_presence("cell-run-direct", CellRunPresence::Missing);
     let outcome = wf
         .reconcile_triage_marker("cell-run-direct", TriageReconcileTrigger::Resume)
@@ -271,7 +317,7 @@ fn resume_removes_marker_and_halts_expired_run_or_keeps_marker_when_alive() {
         outcome,
         TriageReconcileOutcome::Removed {
             run_id: "cell-run-direct".into(),
-            issue: "acme/app#32".into(),
+            issue: "acme/app#33".into(),
             action: MissingRunAction::HaltExpired,
         }
     );

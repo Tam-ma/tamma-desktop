@@ -1275,13 +1275,61 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
 
 #[tokio::test]
 async fn cell_run_presence_reports_exists_missing_and_unknown() {
+    use tamma_brain_client::protocol::{AutonomyLevel, EvaluateKind, EvaluateRequest};
     use tamma_brain_client::store::{NewRun, RunUpdate};
-    use tamma_brain_client::{CellRunPresence, DESKTOP_TRIAGE_WORKFLOW_ID};
+    use tamma_brain_client::{
+        BrainClientError, CellRunPresence, DeviceIdentity, RemoteWorkflowBrain,
+        DESKTOP_TRIAGE_WORKFLOW_ID,
+    };
+
+    // Bare proxy/route 404 (no structured `not_found` code) and expired step tokens are NOT missing.
+    assert!(!BrainClientError::Api {
+        status: 404,
+        code: None,
+        message: "HTTP 404".into(),
+        retry_after_ms: None,
+    }
+    .is_run_missing());
+    assert!(!BrainClientError::Api {
+        status: 401,
+        code: Some(ErrorCode::RunTokenExpired),
+        message: "step token expired".into(),
+        retry_after_ms: None,
+    }
+    .is_run_missing());
+    assert!(BrainClientError::Api {
+        status: 404,
+        code: Some(ErrorCode::NotFound),
+        message: "unknown_instance".into(),
+        retry_after_ms: None,
+    }
+    .is_run_missing());
 
     let fixture = "h.e30.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
     let dir = tempfile::tempdir().unwrap();
     let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+
+    // Mock matches `BrainCellBridgeService.EvaluateAsync`: Gate without a receipt returns 400.
+    let raw_client = RemoteWorkflowBrain::new(
+        tamma_brain_client::client::build_http(&Default::default()).unwrap(),
+        mock.url(),
+        Arc::new(DeviceIdentity::load_or_create(&dir.path().join("brain")).unwrap()),
+        Some(Zeroizing::new(fixture.to_owned())),
+        svc.store().clone(),
+    );
+    let gate_err = raw_client
+        .evaluate(&EvaluateRequest {
+            run_token: "tok-live".into(),
+            kind: EvaluateKind::Gate,
+            autonomy: AutonomyLevel::Supervised,
+            issue: None,
+            receipt: None,
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(gate_err.http_status(), Some(400));
+    assert_eq!(gate_err.code(), Some(ErrorCode::BadRequest));
 
     svc.store()
         .insert_run(&NewRun {
@@ -1306,10 +1354,53 @@ async fn cell_run_presence_reports_exists_missing_and_unknown() {
         )
         .unwrap();
 
-    // Cell answers 200 -> run exists.
+    // Probe uses `EvaluateKind::Ambiguity` with no issue/receipt so it reaches `LoadOwnedAsync`.
     assert_eq!(
         svc.cell_run_presence("triage-run-1").await.unwrap(),
         CellRunPresence::Exists
+    );
+    let probe_body = mock.request_bodies().last().cloned().unwrap();
+    assert_eq!(probe_body["kind"], "ambiguity");
+    assert!(probe_body.get("issue").is_none());
+    assert!(probe_body.get("receipt").is_none());
+
+    // Gateway 401 `run_token_expired` (step TTL ~1h) -> Unknown, never Missing.
+    mock.inject("/v1/workflows/evaluate", 401, ErrorCode::RunTokenExpired);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-1").await.unwrap(),
+        CellRunPresence::Unknown
+    );
+
+    // Stored `BRAIN.RUN_TOKEN_EXPIRED` last_error_code also does NOT count as Missing.
+    svc.store()
+        .insert_run(&NewRun {
+            run_id: "triage-run-expired-token",
+            parent_run_id: None,
+            depth: 0,
+            workflow_id: DESKTOP_TRIAGE_WORKFLOW_ID,
+            pack_version: "p@1",
+            workflow_version: "1",
+            stage_id: "ambiguity.ask",
+            step_seq: 3,
+            run_token: "tok-old",
+        })
+        .unwrap();
+    svc.store()
+        .update_run(
+            "triage-run-expired-token",
+            &RunUpdate {
+                status: Some("failed"),
+                last_error_code: Some("BRAIN.RUN_TOKEN_EXPIRED"),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    mock.inject("/v1/workflows/evaluate", 401, ErrorCode::RunTokenExpired);
+    assert_eq!(
+        svc.cell_run_presence("triage-run-expired-token")
+            .await
+            .unwrap(),
+        CellRunPresence::Unknown
     );
 
     // Transient cell outage -> Unknown (do not strip markers).
@@ -1319,7 +1410,7 @@ async fn cell_run_presence_reports_exists_missing_and_unknown() {
         CellRunPresence::Unknown
     );
 
-    // Cell reports 404 (expired under 48h retention / unknown) -> Missing.
+    // Cell reports structured `not_found` (purged under 48h retention / unknown) -> Missing.
     mock.inject("/v1/workflows/evaluate", 404, ErrorCode::NotFound);
     assert_eq!(
         svc.cell_run_presence("triage-run-1").await.unwrap(),
