@@ -1,7 +1,8 @@
 //! The repository check never lets a path or file name out: canary names planted in a project
-//! are absent from store events, the workflow outbox and every other file under the state
-//! root (task titles and summaries live there), Brain request bodies, IPC answers and the
-//! agent-facing workflow status tool.
+//! are absent from store events, every workflows table but the local `repo_hygiene_*` ones
+//! (the outbox, tasks with their titles, summaries and subjects, bookmarks), every other file
+//! under the state root, Brain request bodies, IPC answers and the agent-facing workflow status
+//! tool. Only the local-only `repo.hygiene.proposal` and `repo.hygiene.keep` answers name files.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 use common::*;
 use serde_json::{json, Value};
 use tamma_brain_client::mock::MockBrain;
+use tammad::Client;
 
 const CANARIES: &[&str] = &["CANARY_HYG_7Q", "canary_dir_7Q"];
 
@@ -48,6 +50,8 @@ fn planted_repo(dir: &std::path::Path) -> std::path::PathBuf {
     dir.to_path_buf()
 }
 
+/// Every file under `dir` holding `needle`, except the workflows database: its
+/// `repo_hygiene_*` tables keep file names on purpose, so its other tables are checked by query.
 fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<String> {
     let mut hits = Vec::new();
     let mut stack = vec![dir.to_path_buf()];
@@ -57,8 +61,13 @@ fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<String> {
         };
         for entry in entries.flatten() {
             let path = entry.path();
+            let workflows_db = path
+                .file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("workflows.sqlite"));
             if path.is_dir() {
                 stack.push(path);
+            } else if workflows_db {
+                continue;
             } else if std::fs::read(&path)
                 .is_ok_and(|b| b.windows(needle.len()).any(|w| w == needle))
             {
@@ -67,6 +76,98 @@ fn files_containing(dir: &std::path::Path, needle: &[u8]) -> Vec<String> {
         }
     }
     hits
+}
+
+fn find_named(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).ok()?.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.file_name().is_some_and(|n| n == name) {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+/// Every row of every workflows table except the local `repo_hygiene_*` ones, as text.
+fn workflows_tables_text(db: &std::path::Path) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(db).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let mut out = Vec::new();
+    for table in tables
+        .into_iter()
+        .filter(|t| !t.starts_with("repo_hygiene_"))
+    {
+        let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\"")).unwrap();
+        let cols = stmt.column_count();
+        let mut text = String::new();
+        let mut rows = stmt.query([]).unwrap();
+        while let Some(row) = rows.next().unwrap() {
+            for i in 0..cols {
+                match row.get_ref(i).unwrap() {
+                    rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => {
+                        text.push_str(&String::from_utf8_lossy(b));
+                        text.push('\n');
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out.push((table, text));
+    }
+    out
+}
+
+async fn wait_for_state(c: &mut Client, project: &str, want: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let st = c
+            .call("repo.hygiene.status", json!({"project_id": project}))
+            .await
+            .unwrap();
+        if st["state"] == want {
+            return st;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "check never reached {want}: {st}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn open_task(c: &mut Client, workflow_id: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let inbox = c
+            .call("task.inbox", json!({"workflow_id": workflow_id}))
+            .await
+            .unwrap();
+        if let Some(t) = inbox["tasks"].as_array().and_then(|t| t.first()) {
+            return t.clone();
+        }
+        assert!(Instant::now() < deadline, "no approval task: {inbox}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn tracked(repo: &std::path::Path) -> String {
+    let out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["ls-files"])
+        .output()
+        .unwrap();
+    String::from_utf8_lossy(&out.stdout).into_owned()
 }
 
 fn assert_clean(what: &str, text: &str) {
@@ -99,25 +200,95 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     .await
     .unwrap();
 
-    // project-added: the daemon starts the check by itself.
+    // project-added: the daemon starts the check by itself and asks before changing anything.
     let added = c.call("project.add", json!({"path": repo})).await.unwrap();
     let project = added["project_id"].as_str().unwrap().to_owned();
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let status = loop {
-        let st = c
-            .call("repo.hygiene.status", json!({"project_id": project}))
-            .await
-            .unwrap();
-        if st["state"] == "done" {
-            break st;
-        }
-        assert!(Instant::now() < deadline, "check never finished: {st}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
+    let waiting = wait_for_state(&mut c, &project, "waiting").await;
+    assert_eq!(waiting["counts"]["secret"], 3, "{waiting}");
+    assert_eq!(waiting["counts"]["generated"], 1);
+    assert_eq!(waiting["tracked_secret"], 1);
+    let wf_id = waiting["workflow_id"].as_str().unwrap().to_owned();
+
+    // ...and sets up the weekly check once.
+    let schedules = c.call("schedule.list", json!({})).await.unwrap();
+    let weekly = schedules["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["schedule_id"] == format!("repo-hygiene:{project}"))
+        .collect::<Vec<_>>();
+    assert_eq!(weekly.len(), 1, "{schedules}");
+    assert_eq!(weekly[0]["trigger"]["expr"], "0 9 * * 1", "{schedules}");
+
+    // The local-only file list names the files; nothing else does.
+    let proposal = c
+        .call("repo.hygiene.proposal", json!({"workflow_id": wf_id}))
+        .await
+        .unwrap();
+    assert_eq!(
+        proposal["untrack"],
+        json!(["CANARY_HYG_7Q.env"]),
+        "{proposal}"
+    );
+    assert_eq!(proposal["secret_warning"], true);
+    let key = proposal["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .find(|p| p.ends_with(".key"))
+        .unwrap()
+        .to_owned();
+    let first_task = open_task(&mut c, &wf_id).await;
+    assert_clean("approval task", &first_task.to_string());
+
+    // Keep tracked changes the question: the open one is replaced by a new one.
+    let kept = c
+        .call(
+            "repo.hygiene.keep",
+            json!({"workflow_id": wf_id, "path": key}),
+        )
+        .await
+        .unwrap();
+    assert!(
+        !kept["gitignore_added"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "*.key"),
+        "{kept}"
+    );
+    let task = open_task(&mut c, &wf_id).await;
+    assert_ne!(task["task_id"], first_task["task_id"], "{task}");
+    assert_clean("second approval task", &task.to_string());
+    c.call(
+        "task.respond",
+        json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "hyg-accept", "response": "accept"}),
+    )
+    .await
+    .unwrap();
+    let status = wait_for_state(&mut c, &project, "done").await;
     assert_eq!(status["outcome"], "secret-tracked-rotate", "{status}");
-    assert_eq!(status["counts"]["secret"], 3);
-    assert_eq!(status["counts"]["generated"], 1);
-    assert_eq!(status["tracked_secret"], 1);
+    assert_eq!(status["secret_to_replace"], 1);
+    assert_eq!(status["files_untracked"], 1);
+    assert!(
+        !tracked(&repo).contains("CANARY_HYG_7Q.env"),
+        "still tracked"
+    );
+    assert!(
+        repo.join("CANARY_HYG_7Q.env").exists(),
+        "working copy removed"
+    );
+
+    // "I replaced it" clears the warning; the .key kept out of the rules still shows.
+    let replaced = c
+        .call(
+            "repo.hygiene.replaced",
+            json!({"project_id": project, "wait": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replaced["secret_to_replace"], 0, "{replaced}");
 
     // project-opened right after is skipped; chat-request runs again.
     let opened = c
@@ -138,8 +309,14 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     assert_eq!(asked["skipped"], false);
     let run = asked["workflow_id"].as_str().unwrap().to_owned();
 
-    let mut answers: Vec<(&str, Value)> =
-        vec![("status", status), ("opened", opened), ("asked", asked)];
+    let mut answers: Vec<(&str, Value)> = vec![
+        ("waiting", waiting),
+        ("schedules", schedules),
+        ("status", status),
+        ("replaced", replaced),
+        ("opened", opened),
+        ("asked", asked),
+    ];
     for (name, method, params) in [
         (
             "workflow.status",
@@ -178,7 +355,12 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     }
     d.shutdown().await;
 
-    // Outbox, tasks, logs and every other file the daemon keeps.
+    // Outbox, tasks, bookmarks and every other workflows table but the local file lists.
+    let db = find_named(home.dir.path(), "workflows.sqlite").expect("workflows database");
+    for (table, text) in workflows_tables_text(&db) {
+        assert_clean(&format!("workflows table {table}"), &text);
+    }
+    // Logs and every other file the daemon keeps.
     for c in CANARIES {
         let hits = files_containing(home.dir.path(), c.as_bytes());
         assert!(hits.is_empty(), "{c} found in {hits:?}");

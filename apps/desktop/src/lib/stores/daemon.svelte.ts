@@ -362,6 +362,11 @@ export class DaemonStore {
     recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_run", project_id: projectId, trigger })));
   }
 
+  /** The person replaced the secrets that were in git; checks again. */
+  async markSecretsReplaced(projectId: string): Promise<void> {
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_replaced", project_id: projectId })));
+  }
+
   /** Loads the latest repository check for a project. */
   async loadRepoHygiene(projectId: string): Promise<void> {
     recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_status", project_id: projectId })));

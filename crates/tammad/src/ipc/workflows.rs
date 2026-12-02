@@ -18,7 +18,7 @@
 //! | `governance.tutorial.status` / `tutorial.levels` / `tutorial.complete` | The automation tutorial: nothing runs by itself until it is finished |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
-//! | `repo.hygiene.status` / `run` | The `repo-hygiene` check (local only; enums and counts) |
+//! | `repo.hygiene.status` / `run` / `proposal` / `keep` / `replaced` | The `repo-hygiene` check; only `proposal` names files, and only on this computer |
 
 use std::sync::Arc;
 
@@ -100,6 +100,10 @@ pub(super) fn call(
         "schedule.trigger" => wf.schedule_trigger(raw),
         "repo.hygiene.status" => wf.repo_hygiene_status(raw),
         "repo.hygiene.run" => wf.repo_hygiene_run(raw, principal),
+        // Local only: the one answer with file names (never on the remote allowlist).
+        "repo.hygiene.proposal" => wf.repo_hygiene_proposal(raw),
+        "repo.hygiene.keep" => wf.repo_hygiene_keep(raw),
+        "repo.hygiene.replaced" => wf.repo_hygiene_replaced(raw, principal),
         other => Err(WorkflowError::new(
             ErrorCode::MethodNotFound,
             format!("unknown method `{other}`"),
@@ -246,8 +250,10 @@ pub(crate) async fn dispatch(
                 return wf
                     .orc_project_chat_from(raw, &principal, root, desktop)
                     .map_err(rpc_error);
-            } else if matches!(method.as_str(), "workflow.start" | "repo.hygiene.run")
-                && raw["repo_path"].is_null()
+            } else if matches!(
+                method.as_str(),
+                "workflow.start" | "repo.hygiene.run" | "repo.hygiene.replaced"
+            ) && raw["repo_path"].is_null()
             {
                 if let Some(path) = threads
                     .project_path(project)

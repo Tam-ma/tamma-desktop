@@ -3227,7 +3227,7 @@ impl Workflows {
         action_key: &str,
         title: &str,
     ) -> Result<Option<Step>> {
-        self.action_gate_inner(wf, stage_id, action_key, title, None, None, false)
+        self.action_gate_inner(wf, stage_id, action_key, title, None, None, false, None)
     }
 
     /// Governed approval gate with explicit summary and structured subject metadata.
@@ -3248,6 +3248,32 @@ impl Workflows {
             Some(summary),
             Some(subject),
             false,
+            None,
+        )
+    }
+
+    /// [`Self::action_gate_with_details`] keyed by `g{generation}:{fingerprint}`: when what the
+    /// step would change differs, the earlier answer no longer applies and a new question opens.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn action_gate_at_revision(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        action_key: &str,
+        title: &str,
+        summary: &str,
+        subject: Value,
+        fingerprint: &str,
+    ) -> Result<Option<Step>> {
+        self.action_gate_inner(
+            wf,
+            stage_id,
+            action_key,
+            title,
+            Some(summary),
+            Some(subject),
+            false,
+            Some(format!("g{}:{fingerprint}", wf.generation)),
         )
     }
 
@@ -3270,6 +3296,7 @@ impl Workflows {
             Some(summary),
             Some(subject),
             true,
+            None,
         )
     }
 
@@ -3346,6 +3373,7 @@ impl Workflows {
         summary_override: Option<&str>,
         subject_override: Option<Value>,
         force_human: bool,
+        revision: Option<String>,
     ) -> Result<Option<Step>> {
         let now = self.now();
         let mut resolved = self.read(|c| crate::policy::decide(c, action_key))?;
@@ -3353,7 +3381,7 @@ impl Workflows {
             resolved.decision = Decision::Human;
             resolved.always_escalate = true;
         }
-        let revision = format!("g{}", wf.generation);
+        let revision = revision.unwrap_or_else(|| format!("g{}", wf.generation));
         // The project's Tamma decides through the shared module (same outcome as the policy
         // read) and records it in the project's agent channel once per gate, after the final
         // outcome is known and only for a run that is still active.

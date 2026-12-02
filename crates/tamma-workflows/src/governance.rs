@@ -382,6 +382,22 @@ pub fn shipped_catalog() -> &'static ActionCatalog {
                 "Read Git history, refs and diffs.",
             ),
             d(
+                "effect:repo.ignore.add",
+                "source-control-write",
+                "mutating",
+                true,
+                80,
+                "Add rules to a repository's .gitignore.",
+            ),
+            d(
+                "effect:repo.untrack",
+                "source-control-write",
+                "mutating",
+                true,
+                85,
+                "Stop tracking files in git (the files stay on this computer).",
+            ),
+            d(
                 "effect:git.push",
                 "source-control-write",
                 "mutating",

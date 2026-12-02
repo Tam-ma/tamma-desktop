@@ -28,6 +28,7 @@
   import ReviewThread from "../review/ReviewThread.svelte";
   import CollapsibleSummary from "./CollapsibleSummary.svelte";
   import DocumentPreview from "./DocumentPreview.svelte";
+  import RepoHygieneChanges from "../settings/RepoHygieneChanges.svelte";
 
   let { decision, compact = false, highlighted = false }: { decision: LawhDecision; compact?: boolean; highlighted?: boolean } = $props();
 
@@ -52,6 +53,7 @@
   const headerLabel = $derived(formatDecisionHeader(decision, project));
   const displayTitle = $derived(plainDecisionTitle(decision.title, decision));
   const displaySummary = $derived(plainDecisionSummary(decision.summary));
+  let showHygiene = $state(false);
   const verdict = $derived(typeof decision.documentBody?.["verdict"] === "string" ? decision.documentBody["verdict"].trim().replaceAll("_", " ") : "");
   const detailRows = $derived(decisionDetailRows(decision));
   const leading = $derived(decision.options.reduce((m, o) => Math.max(m, o.votes), 0));
@@ -219,6 +221,10 @@
   </div>
   {#if decision.context}<p class="mt-1 text-2xs text-muted" data-testid="decision-context"><Icon name="info" size={11} class="me-1 inline" />{decision.context}</p>{/if}
   {#if displaySummary && (!compact || isTask)}<CollapsibleSummary text={displaySummary} class="mt-1 text-muted" />{/if}
+  {#if decision.repoHygiene && decision.workflowId}
+    <button type="button" class="btn btn-sm mt-2" data-testid="repo-hygiene-show" onclick={() => (showHygiene = !showHygiene)}>{i18n.t(showHygiene ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
+    {#if showHygiene}<RepoHygieneChanges workflowId={decision.workflowId} />{/if}
+  {/if}
   {#if decision.documentBody || decision.documentId}
     {#if decision.workflowId && (decision.documentType === "plan" || decision.documentType === "review")}
       <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />

@@ -1333,6 +1333,15 @@ export const en = {
   "hygiene.secretTrackedWarning": "This file was committed before. Removing it from git keeps it out of new commits, but older commits still contain it. Replace that secret where it was issued. Tamma never rewrites history.",
   "hygiene.gaps": "Not ignored by git: {secret} secret, {generated} generated, {local} local",
   "hygiene.run": "Check now",
+  "hygiene.showChanges": "Show changes",
+  "hygiene.hideChanges": "Hide changes",
+  "hygiene.gitignoreAdded": "Lines added to .gitignore",
+  "hygiene.untrackList": "No longer tracked by git (the files stay on this computer)",
+  "hygiene.keep": "Keep tracked",
+  "hygiene.noChanges": "Nothing to change.",
+  "hygiene.replaced": "I replaced it",
+  "hygiene.fixedLine": "{rules} rules added to .gitignore, {files} files no longer tracked. Nothing was committed.",
+  "hygiene.loading": "Loading…",
 } as const;
 
 export type MessageKey = keyof typeof en;

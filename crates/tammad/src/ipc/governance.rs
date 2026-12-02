@@ -168,6 +168,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "repo.hygiene.run" => Some("run a repository check"),
+        "repo.hygiene.proposal" => Some("see a repository check's file list"),
+        "repo.hygiene.keep" | "repo.hygiene.replaced" => Some("change a repository check"),
         "provider.turn.approval.respond" => Some("respond to tool approvals"),
         "thread.respond" => Some("respond to thread approvals"),
         "thread.delegate" if has_confirmed_flag(raw) => Some("confirm a human-gated delegation"),

@@ -2,13 +2,26 @@
 //! project's repository (see `docs/spec/REPO-HYGIENE-CONTRACT.md`).
 //!
 //! Steps: `hygiene-check` → `propose` → `approve` → `apply` → `report`. Every step runs on
-//! this computer as a [`StageDef::Local`] step. In this version `propose` / `approve` / `apply`
-//! record `nothing-to-propose` / `not-needed` / `skipped`.
+//! this computer as a [`StageDef::Local`] step.
 //!
-//! Privacy: only [`tamma_git::hygiene::Report`] (enums and counts) is stored in the run's
-//! outputs and events. Paths stay inside the scan and are dropped.
+//! * `hygiene-check` scans by name and keeps the findings in the local
+//!   `repo_hygiene_findings` table, leaving out paths the person chose to keep tracked.
+//! * `propose` builds the `.gitignore` additions and the untrack list
+//!   (`repo_hygiene_proposals`).
+//! * `approve` asks through the governed gate (`effect:repo.untrack`, or
+//!   `effect:repo.ignore.add` when nothing is untracked), keyed by `g{generation}:{fingerprint}`
+//!   so a changed set of files asks again.
+//! * `apply` takes the repository lock, checks the fingerprint again, writes `.gitignore` and
+//!   runs `git rm --cached`. It never commits.
+//! * `report` records `REPO.HYGIENE.RECORDED`.
+//!
+//! Privacy: paths live only in the `repo_hygiene_*` tables and the local-only
+//! `repo.hygiene.proposal` answer. Run outputs, events, task text and everything sent off this
+//! computer carry enums and counts only.
 
-use rusqlite::params;
+use std::path::{Path, PathBuf};
+
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -16,6 +29,14 @@ use crate::engine::{StageDef, Step, WorkflowDefinition, WorkflowRow};
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::Workflows;
+use tamma_git::hygiene::{apply, fingerprint, path_digest, propose, Category, Finding, Proposal};
+
+/// Shown with a tracked secret. History is never rewritten.
+pub const SECRET_WARNING: &str = "This file was committed before. Removing it from git keeps it out of new commits, but older commits still contain it. Replace that secret where it was issued. Tamma never rewrites history.";
+/// The default weekly check (Mondays 09:00 UTC).
+pub const SCHEDULE_CRON: &str = "0 9 * * 1";
+/// Most findings the local proposal view lists.
+const MAX_LISTED: usize = 1000;
 
 pub const DEFINITION_ID: &str = "repo-hygiene";
 pub const EVENT: &str = "REPO.HYGIENE.RECORDED";
@@ -75,13 +96,27 @@ fn done(output: Value) -> Step {
     }
 }
 
-/// The workflow outcome from the check: `clean` · `needs-you` · `secret-tracked-rotate` · `failed`.
-fn workflow_outcome(check: &Value) -> &'static str {
-    match check["outcome"].as_str() {
+/// The run outcome reported by the `report` step.
+fn workflow_outcome(wf: &WorkflowRow, unreplaced: u64) -> &'static str {
+    let o = |stage: &str| wf.outputs.get(stage).and_then(|v| v["outcome"].as_str());
+    let check = o("hygiene-check");
+    let applied = o("apply") == Some("applied");
+    let tracked_secret = wf
+        .outputs
+        .get("hygiene-check")
+        .and_then(|v| v["tracked_secret"].as_u64())
+        .unwrap_or(0);
+    let errored = ["propose", "approve", "apply"]
+        .iter()
+        .any(|s| o(s) == Some("failed") || wf.outputs.get(*s).is_some_and(|v| v["error"] == true));
+    match check {
+        None | Some("failed") => "failed",
+        _ if errored => "failed",
+        // A secret that was ever in git stays in history until it is replaced.
+        _ if (tracked_secret > 0 && !applied) || unreplaced > 0 => "secret-tracked-rotate",
+        _ if applied => "fixed",
         Some("clean") => "clean",
-        Some("secret-tracked") => "secret-tracked-rotate",
-        Some("gaps-found" | "secret-staged") => "needs-you",
-        _ => "failed",
+        _ => "needs-you",
     }
 }
 
@@ -92,67 +127,402 @@ fn trigger_of(wf: &WorkflowRow) -> &str {
         .unwrap_or("chat-request")
 }
 
+fn category_str(c: Category) -> &'static str {
+    c.as_str()
+}
+
+fn category_of(s: &str) -> Option<Category> {
+    Category::ALL.into_iter().find(|c| c.as_str() == s)
+}
+
+/// A proposal row (local only).
+struct ProposalRow {
+    project_id: String,
+    proposal: Proposal,
+    fingerprint: String,
+    approved: Option<String>,
+}
+
 impl Workflows {
+    fn git(&self) -> Option<tamma_git::Git> {
+        match self.cfg.ports.workspace.as_ref() {
+            Some(ws) => Some(ws.git().clone()),
+            None => tamma_git::Git::system().ok(),
+        }
+    }
+
+    fn repo_of(wf: &WorkflowRow) -> Option<PathBuf> {
+        wf.params["repo_path"].as_str().map(PathBuf::from)
+    }
+
     pub(crate) fn run_local(&self, wf: &WorkflowRow, stage_id: &str, op: LocalOp) -> Result<Step> {
-        Ok(match op {
-            LocalOp::HygieneCheck => {
-                let report = self.hygiene_scan(wf);
-                let mut out = serde_json::to_value(report)?;
-                out["outcome"] = json!(report.outcome.as_str());
-                done(out)
+        match op {
+            LocalOp::HygieneCheck => self.hygiene_check(wf),
+            LocalOp::HygienePropose => self.hygiene_propose(wf),
+            LocalOp::HygieneApprove => self.hygiene_approve(wf, stage_id),
+            LocalOp::HygieneApply => self.hygiene_apply(wf),
+            LocalOp::HygieneReport => self.hygiene_report(wf, stage_id),
+        }
+    }
+
+    fn hygiene_check(&self, wf: &WorkflowRow) -> Result<Step> {
+        use tamma_git::hygiene::{scan_with, Report, Scope};
+        let keep: std::collections::HashSet<String> = self.read(|c| {
+            let mut stmt =
+                c.prepare("SELECT path_digest FROM repo_hygiene_keep WHERE project_id = ?1")?;
+            let rows = stmt
+                .query_map([&wf.project_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        let scanned = match (Self::repo_of(wf), self.git()) {
+            (Some(repo), Some(git)) => {
+                // The error can name files: it is never logged or stored.
+                scan_with(&git, &repo, Scope::Full, &|p| {
+                    keep.contains(&path_digest(p))
+                })
+                .ok()
             }
-            LocalOp::HygienePropose => done(json!({"outcome": "nothing-to-propose"})),
-            LocalOp::HygieneApprove => done(json!({"outcome": "not-needed"})),
-            LocalOp::HygieneApply => done(json!({"outcome": "skipped"})),
-            LocalOp::HygieneReport => {
-                let check = wf.outputs.get("hygiene-check").cloned().unwrap_or_default();
-                let outcome = workflow_outcome(&check);
-                let n = |k: &str| check["counts"][k].as_u64().unwrap_or(0);
-                self.tx(|tx| {
-                    ev(
-                        EVENT,
-                        json!({
-                            "projectId": wf.project_id,
-                            "workflowId": wf.workflow_id,
-                            "workflow_id": wf.workflow_id,
-                            "stepId": stage_id,
-                            "trigger": trigger_of(wf),
-                            "outcome": outcome,
-                            "secret": n("secret"),
-                            "generated": n("generated"),
-                            "local": n("local"),
-                            "trackedSecret": check["tracked_secret"].as_u64().unwrap_or(0),
-                        }),
-                    )
-                    .tag("projectId", &wf.project_id)
-                    .tag("workflowId", &wf.workflow_id)
-                    .emit(tx)
-                })?;
-                done(json!({"outcome": "reported", "result": outcome}))
+            _ => None,
+        };
+        let (report, findings) = match scanned {
+            Some(found) => found,
+            None => {
+                tracing::warn!("repository check could not list files");
+                (Report::failed(), Default::default())
             }
+        };
+        self.tx(|tx| {
+            tx.execute(
+                "DELETE FROM repo_hygiene_findings WHERE workflow_id = ?1",
+                [&wf.workflow_id],
+            )?;
+            let mut ins = tx.prepare_cached(
+                "INSERT OR IGNORE INTO repo_hygiene_findings (workflow_id, path, category, tracked)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for f in &findings.items {
+                ins.execute(params![
+                    wf.workflow_id,
+                    f.path,
+                    category_str(f.category),
+                    i64::from(f.tracked)
+                ])?;
+            }
+            Ok(())
+        })?;
+        Ok(done(serde_json::to_value(report)?))
+    }
+
+    fn hygiene_findings(&self, workflow_id: &str) -> Result<Vec<Finding>> {
+        self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT path, category, tracked FROM repo_hygiene_findings
+                 WHERE workflow_id = ?1 ORDER BY path",
+            )?;
+            let rows = stmt
+                .query_map([workflow_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                    ))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows
+                .into_iter()
+                .filter_map(|(path, cat, tracked)| {
+                    Some(Finding {
+                        path,
+                        category: category_of(&cat)?,
+                        tracked: tracked != 0,
+                    })
+                })
+                .collect())
         })
     }
 
-    fn hygiene_scan(&self, wf: &WorkflowRow) -> tamma_git::hygiene::Report {
-        use tamma_git::hygiene::{scan, Report, Scope};
-        let Some(repo) = wf.params["repo_path"].as_str() else {
-            return Report::failed();
+    fn hygiene_proposal_row(&self, workflow_id: &str) -> Result<Option<ProposalRow>> {
+        self.read(|c| {
+            let row = c
+                .query_row(
+                    "SELECT project_id, rules, untrack, fingerprint, approved_fingerprint
+                     FROM repo_hygiene_proposals WHERE workflow_id = ?1",
+                    [workflow_id],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row.map(
+                |(project_id, rules, untrack, fingerprint, approved)| ProposalRow {
+                    project_id,
+                    proposal: Proposal {
+                        rules: serde_json::from_str(&rules).unwrap_or_default(),
+                        untrack: serde_json::from_str(&untrack).unwrap_or_default(),
+                    },
+                    fingerprint,
+                    approved,
+                },
+            ))
+        })
+    }
+
+    /// Builds and stores the proposal for a run from its findings.
+    fn hygiene_store_proposal(
+        &self,
+        wf_id: &str,
+        project_id: &str,
+        repo: &Path,
+    ) -> Result<Option<Proposal>> {
+        let findings = self.hygiene_findings(wf_id)?;
+        let Some(git) = self.git() else {
+            return Ok(None);
         };
-        let git = match self.cfg.ports.workspace.as_ref() {
-            Some(ws) => ws.git().clone(),
-            None => match tamma_git::Git::system() {
-                Ok(git) => git,
-                Err(_) => return Report::failed(),
-            },
+        let Ok(proposal) = propose(&git, repo, &findings) else {
+            return Ok(None);
         };
-        // The error can name files: it is never logged or stored.
-        match scan(&git, std::path::Path::new(repo), Scope::Full) {
-            Ok((report, _findings)) => report,
-            Err(_) => {
-                tracing::warn!("repository check could not list files");
-                Report::failed()
-            }
+        let Ok(fp) = fingerprint(&git, repo, &proposal, "") else {
+            return Ok(None);
+        };
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "INSERT INTO repo_hygiene_proposals
+                    (workflow_id, project_id, rules, untrack, fingerprint, approved_fingerprint, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)
+                 ON CONFLICT (workflow_id) DO UPDATE SET rules = ?3, untrack = ?4, fingerprint = ?5,
+                    approved_fingerprint = NULL",
+                params![
+                    wf_id,
+                    project_id,
+                    serde_json::to_string(&proposal.rules)?,
+                    serde_json::to_string(&proposal.untrack)?,
+                    fp,
+                    now
+                ],
+            )?;
+            Ok(())
+        })?;
+        Ok(Some(proposal))
+    }
+
+    fn hygiene_propose(&self, wf: &WorkflowRow) -> Result<Step> {
+        let check = wf
+            .outputs
+            .get("hygiene-check")
+            .and_then(|v| v["outcome"].as_str());
+        if !matches!(
+            check,
+            Some("gaps-found" | "secret-tracked" | "secret-staged")
+        ) {
+            return Ok(done(json!({"outcome": "nothing-to-propose"})));
         }
+        let Some(repo) = Self::repo_of(wf) else {
+            return Ok(done(
+                json!({"outcome": "nothing-to-propose", "error": true}),
+            ));
+        };
+        Ok(
+            match self.hygiene_store_proposal(&wf.workflow_id, &wf.project_id, &repo)? {
+                None => done(json!({"outcome": "nothing-to-propose", "error": true})),
+                Some(p) if p.is_empty() => done(json!({"outcome": "nothing-to-propose"})),
+                Some(p) => done(json!({
+                    "outcome": "proposed",
+                    "rules_added": p.rules.len(),
+                    "files_untracked": p.untrack.len(),
+                })),
+            },
+        )
+    }
+
+    fn hygiene_approve(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
+        let row = match self.hygiene_proposal_row(&wf.workflow_id)? {
+            Some(row) if !row.proposal.is_empty() => row,
+            _ => return Ok(done(json!({"outcome": "not-needed"}))),
+        };
+        let (Some(repo), Some(git)) = (Self::repo_of(wf), self.git()) else {
+            return Ok(done(json!({"outcome": "not-needed", "error": true})));
+        };
+        let Ok(fp) = fingerprint(&git, &repo, &row.proposal, "") else {
+            return Ok(done(json!({"outcome": "not-needed", "error": true})));
+        };
+        if fp != row.fingerprint {
+            self.tx(|tx| {
+                tx.execute(
+                    "UPDATE repo_hygiene_proposals SET fingerprint = ?2 WHERE workflow_id = ?1",
+                    params![wf.workflow_id, fp],
+                )?;
+                Ok(())
+            })?;
+        }
+        let (n, m) = (row.proposal.rules.len(), row.proposal.untrack.len());
+        let action_key = if m > 0 {
+            "effect:repo.untrack"
+        } else {
+            "effect:repo.ignore.add"
+        };
+        let tracked_secret = wf
+            .outputs
+            .get("hygiene-check")
+            .and_then(|v| v["tracked_secret"].as_u64())
+            .unwrap_or(0);
+        let mut summary = format!(
+            "Add {n} {} to .gitignore and stop tracking {m} {}. The files stay on this computer, and nothing is committed.",
+            if n == 1 { "rule" } else { "rules" },
+            if m == 1 { "file" } else { "files" },
+        );
+        if tracked_secret > 0 {
+            summary.push(' ');
+            summary.push_str(SECRET_WARNING);
+        }
+        let subject = json!({
+            "kind": "repo-hygiene",
+            "id": stage_id,
+            "action_key": action_key,
+            "workflow_id": wf.workflow_id,
+            "rules": n,
+            "untrack": m,
+            "tracked_secret": tracked_secret,
+        });
+        Ok(
+            match self.action_gate_at_revision(
+                wf,
+                stage_id,
+                action_key,
+                "Repository check: suggested fixes",
+                &summary,
+                subject,
+                &fp,
+            )? {
+                None => {
+                    self.tx(|tx| {
+                        tx.execute(
+                            "UPDATE repo_hygiene_proposals SET approved_fingerprint = ?2 WHERE workflow_id = ?1",
+                            params![wf.workflow_id, fp],
+                        )?;
+                        Ok(())
+                    })?;
+                    done(json!({"outcome": "approved"}))
+                }
+                Some(Step::Rejected { .. }) => done(json!({"outcome": "declined"})),
+                Some(step) => step,
+            },
+        )
+    }
+
+    fn hygiene_apply(&self, wf: &WorkflowRow) -> Result<Step> {
+        let approved = wf
+            .outputs
+            .get("approve")
+            .and_then(|v| v["outcome"].as_str())
+            == Some("approved");
+        let row = self.hygiene_proposal_row(&wf.workflow_id)?;
+        let (Some(row), true) = (row, approved) else {
+            return Ok(done(json!({"outcome": "skipped"})));
+        };
+        let (Some(repo), Some(git)) = (Self::repo_of(wf), self.git()) else {
+            return Ok(done(json!({"outcome": "failed"})));
+        };
+        let _guard = match (
+            self.cfg.ports.workspace.as_ref(),
+            tamma_git::RepoIdentity::discover(&git, &repo),
+        ) {
+            (Some(ws), Ok(id)) => Some(ws.locks().lock(&id)),
+            _ => None,
+        };
+        // What was approved must still be exactly what would change.
+        let current = fingerprint(&git, &repo, &row.proposal, "").ok();
+        if current.is_none() || current != row.approved {
+            return Ok(done(json!({"outcome": "failed", "reason": "changed"})));
+        }
+        if apply(&git, &repo, &row.proposal).is_err() {
+            // The error can name files: it is never logged or stored.
+            return Ok(done(json!({"outcome": "failed"})));
+        }
+        let secrets: Vec<String> = self
+            .hygiene_findings(&wf.workflow_id)?
+            .into_iter()
+            .filter(|f| f.tracked && f.category == Category::Secret)
+            .filter(|f| row.proposal.untrack.contains(&f.path))
+            .map(|f| path_digest(&f.path))
+            .collect();
+        let now = self.now();
+        self.tx(|tx| {
+            for d in &secrets {
+                tx.execute(
+                    "INSERT INTO repo_hygiene_secrets (project_id, path_digest, untracked_at, replaced_at)
+                     VALUES (?1, ?2, ?3, NULL)
+                     ON CONFLICT (project_id, path_digest) DO UPDATE SET untracked_at = ?3, replaced_at = NULL",
+                    params![row.project_id, d, now],
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(done(json!({
+            "outcome": "applied",
+            "rules_added": row.proposal.rules.len(),
+            "files_untracked": row.proposal.untrack.len(),
+        })))
+    }
+
+    fn hygiene_unreplaced(&self, project_id: &str) -> Result<u64> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM repo_hygiene_secrets WHERE project_id = ?1 AND replaced_at IS NULL",
+                [project_id],
+                |r| r.get::<_, i64>(0),
+            )?
+            .try_into()
+            .unwrap_or(0))
+        })
+    }
+
+    fn hygiene_report(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Step> {
+        let check = wf.outputs.get("hygiene-check").cloned().unwrap_or_default();
+        let unreplaced = self.hygiene_unreplaced(&wf.project_id)?;
+        let outcome = workflow_outcome(wf, unreplaced);
+        let n = |k: &str| check["counts"][k].as_u64().unwrap_or(0);
+        let applied = wf.outputs.get("apply").cloned().unwrap_or_default();
+        let (rules, files) = (
+            applied["rules_added"].as_u64().unwrap_or(0),
+            applied["files_untracked"].as_u64().unwrap_or(0),
+        );
+        self.tx(|tx| {
+            ev(
+                EVENT,
+                json!({
+                    "projectId": wf.project_id,
+                    "workflowId": wf.workflow_id,
+                    "workflow_id": wf.workflow_id,
+                    "stepId": stage_id,
+                    "trigger": trigger_of(wf),
+                    "outcome": outcome,
+                    "secret": n("secret"),
+                    "generated": n("generated"),
+                    "local": n("local"),
+                    "trackedSecret": check["tracked_secret"].as_u64().unwrap_or(0),
+                    "secretToReplace": unreplaced,
+                    "rulesAdded": rules,
+                    "filesUntracked": files,
+                }),
+            )
+            .tag("projectId", &wf.project_id)
+            .tag("workflowId", &wf.workflow_id)
+            .emit(tx)
+        })?;
+        Ok(done(json!({
+            "outcome": "reported",
+            "result": outcome,
+            "rules_added": rules,
+            "files_untracked": files,
+        })))
     }
 
     /// The latest run for a project, as `repo.hygiene.status` returns it.
@@ -198,7 +568,8 @@ impl Workflows {
         let check = &outputs["hygiene-check"];
         let state = match status.as_str() {
             "completed" => "done",
-            "running" | "waiting" | "escalated" => "running",
+            "waiting" | "escalated" => "waiting",
+            "running" => "running",
             _ => "failed",
         };
         let mut out = json!({
@@ -206,19 +577,167 @@ impl Workflows {
             "workflow_id": workflow_id,
             "state": state,
             "updated_at": at,
+            "secret_to_replace": self.hygiene_unreplaced(&project_id)?,
         });
-        if state == "done" {
-            out["outcome"] = json!(outputs["report"]["result"]
-                .as_str()
-                .unwrap_or_else(|| workflow_outcome(check)));
+        if matches!(state, "done" | "waiting") {
+            out["outcome"] = json!(if state == "waiting" {
+                "needs-you"
+            } else {
+                outputs["report"]["result"].as_str().unwrap_or("failed")
+            });
             out["counts"] = json!({
                 "secret": check["counts"]["secret"].as_u64().unwrap_or(0),
                 "generated": check["counts"]["generated"].as_u64().unwrap_or(0),
                 "local": check["counts"]["local"].as_u64().unwrap_or(0),
             });
             out["tracked_secret"] = json!(check["tracked_secret"].as_u64().unwrap_or(0));
+            out["rules_added"] = json!(outputs["apply"]["rules_added"].as_u64().unwrap_or(0));
+            out["files_untracked"] =
+                json!(outputs["apply"]["files_untracked"].as_u64().unwrap_or(0));
         }
         Ok(out)
+    }
+
+    /// `repo.hygiene.proposal {workflow_id}`: the paths behind a run's proposal. **Local only**:
+    /// the one answer with file names, for the Show changes view on this computer.
+    pub fn repo_hygiene_proposal(&self, raw: Value) -> Result<Value> {
+        let workflow_id = raw["workflow_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?;
+        let findings = self.hygiene_findings(workflow_id)?;
+        let row = self.hygiene_proposal_row(workflow_id)?;
+        let (rules, untrack) = row
+            .map(|r| (r.proposal.rules, r.proposal.untrack))
+            .unwrap_or_default();
+        let listed: Vec<Value> = findings
+            .iter()
+            .take(MAX_LISTED)
+            .map(|f| {
+                json!({
+                    "path": f.path,
+                    "category": f.category.as_str(),
+                    "tracked": f.tracked,
+                    "untrack": untrack.contains(&f.path),
+                })
+            })
+            .collect();
+        Ok(json!({
+            "workflow_id": workflow_id,
+            "gitignore_added": rules,
+            "untrack": untrack,
+            "findings": listed,
+            "secret_warning": findings.iter().any(|f| f.tracked && f.category == Category::Secret),
+        }))
+    }
+
+    /// `repo.hygiene.keep {workflow_id, path}`: "Keep tracked". The path is left out of this and
+    /// later checks for the project (stored as a local digest). A pending approval is replaced
+    /// by one for the smaller set.
+    pub fn repo_hygiene_keep(&self, raw: Value) -> Result<Value> {
+        let workflow_id = raw["workflow_id"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("workflow_id is required"))?
+            .to_owned();
+        let path = raw["path"]
+            .as_str()
+            .ok_or_else(|| WorkflowError::invalid("path is required"))?;
+        let wf = self.read(|c| crate::engine::load_workflow(c, &workflow_id))?;
+        if wf.definition_id != DEFINITION_ID {
+            return Err(WorkflowError::invalid("not a repository check"));
+        }
+        if !self
+            .hygiene_findings(&workflow_id)?
+            .iter()
+            .any(|f| f.path == path)
+        {
+            return Err(WorkflowError::not_found("That file is not in this check."));
+        }
+        let now = self.now();
+        let pending: Vec<String> = self.tx(|tx| {
+            tx.execute(
+                "INSERT OR IGNORE INTO repo_hygiene_keep (project_id, path_digest, created_at) VALUES (?1, ?2, ?3)",
+                params![wf.project_id, path_digest(path), now],
+            )?;
+            tx.execute(
+                "DELETE FROM repo_hygiene_findings WHERE workflow_id = ?1 AND path = ?2",
+                params![workflow_id, path],
+            )?;
+            let mut stmt = tx.prepare(
+                "SELECT bookmark_id FROM bookmarks WHERE workflow_id = ?1 AND subject_id = 'approve' AND closed_at IS NULL",
+            )?;
+            let open = stmt
+                .query_map([&workflow_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(open)
+        })?;
+        let before = self
+            .hygiene_proposal_row(&workflow_id)?
+            .map(|r| r.fingerprint);
+        if let Some(repo) = Self::repo_of(&wf).filter(|_| before.is_some()) {
+            self.hygiene_store_proposal(&workflow_id, &wf.project_id, &repo)?;
+        }
+        let after = self
+            .hygiene_proposal_row(&workflow_id)?
+            .map(|r| r.fingerprint);
+        // An open question about a different set of files no longer applies.
+        if !pending.is_empty() && before != after {
+            self.tx(|tx| {
+                for id in &pending {
+                    if crate::tasks::consume_bookmark(
+                        tx,
+                        id,
+                        "local",
+                        &json!({"decision": "superseded"}),
+                        &now,
+                    )? {
+                        crate::tasks::cancel_task_for_bookmark(tx, id, &now)?;
+                    }
+                }
+                Ok(())
+            })?;
+            self.drive(&workflow_id)?;
+        }
+        self.repo_hygiene_proposal(json!({"workflow_id": workflow_id}))
+    }
+
+    /// `repo.hygiene.replaced {project_id}`: the person replaced the secrets that were in git.
+    /// Clears `secret-tracked-rotate` and checks the repository again.
+    pub fn repo_hygiene_replaced(&self, raw: Value, principal: &str) -> Result<Value> {
+        let project_id = project_param(&raw)?;
+        let now = self.now();
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE repo_hygiene_secrets SET replaced_at = ?2 WHERE project_id = ?1 AND replaced_at IS NULL",
+                params![project_id, now],
+            )?;
+            Ok(())
+        })?;
+        let mut run = json!({"project_id": project_id, "trigger": "chat-request"});
+        for k in ["repo_path", "wait"] {
+            if !raw[k].is_null() {
+                run[k] = raw[k].clone();
+            }
+        }
+        self.repo_hygiene_run(run, principal)
+    }
+
+    /// The default weekly check for a project (`repo-hygiene:<project>`, created once).
+    pub fn repo_hygiene_ensure_schedule(&self, project_id: &str, principal: &str) -> Result<()> {
+        let schedule_id = format!("{DEFINITION_ID}:{project_id}");
+        match self.schedule_create(
+            json!({
+                "schedule_id": schedule_id,
+                "project_id": project_id,
+                "definition_id": DEFINITION_ID,
+                "trigger": {"kind": "cron", "expr": SCHEDULE_CRON},
+                "input": {"input": {"trigger": "schedule"}},
+            }),
+            principal,
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) if e.code == tamma_core::ErrorCode::Conflict => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     /// `repo.hygiene.run {project_id, trigger, repo_path?, wait?}`. A `project-opened` run is
@@ -230,6 +749,9 @@ impl Workflows {
             return Err(WorkflowError::invalid("unknown trigger"));
         }
         let source = raw["source"].as_str().filter(|s| SOURCES.contains(s));
+        if trigger == "project-added" {
+            self.repo_hygiene_ensure_schedule(&project_id, principal)?;
+        }
         if let Some((workflow_id, status, _, at)) = self.hygiene_latest(&project_id)? {
             let going = matches!(status.as_str(), "running" | "waiting" | "escalated");
             let recent = status == "completed" && self.secs_since(&at) < RECENT_SECS;

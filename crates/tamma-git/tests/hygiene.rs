@@ -265,3 +265,116 @@ fn many_new_folders_are_searched_in_chunks() {
     let (r, _) = fx.scan();
     assert_eq!(r.counts.secret, 300);
 }
+
+// ---- Proposals and apply ----
+
+use tamma_git::hygiene::{apply, fingerprint, propose, with_rules, BLOCK_END, BLOCK_START};
+
+#[test]
+fn the_tamma_block_keeps_the_persons_lines_and_line_endings() {
+    let crlf = "# mine\r\nbuild-out/\r\n";
+    let out = with_rules(crlf, &["*.pem".into()]);
+    assert_eq!(
+        out,
+        format!("# mine\r\nbuild-out/\r\n{BLOCK_START}\r\n*.pem\r\n{BLOCK_END}\r\n")
+    );
+    // A later run changes only lines inside the markers.
+    let again = with_rules(&format!("{out}after\r\n"), &["*.pem".into(), ".env".into()]);
+    assert_eq!(
+        again,
+        format!(
+            "# mine\r\nbuild-out/\r\n{BLOCK_START}\r\n*.pem\r\n.env\r\n{BLOCK_END}\r\nafter\r\n"
+        )
+    );
+    // No trailing newline: one is added before the block, nothing else changes.
+    assert_eq!(
+        with_rules("a\nb", &["x/".into()]),
+        format!("a\nb\n{BLOCK_START}\nx/\n{BLOCK_END}\n")
+    );
+    assert_eq!(
+        with_rules("", &["x/".into()]),
+        format!("{BLOCK_START}\nx/\n{BLOCK_END}\n")
+    );
+}
+
+#[test]
+fn propose_and_apply_untrack_and_ignore_without_committing() {
+    let fx = Fx::new();
+    write(&fx.repo, ".gitignore", "# mine\n");
+    write(&fx.repo, ".env", "x");
+    write(&fx.repo, "web/node_modules/a/i.js", "x");
+    commit_all(&fx.repo, "oops");
+    write(&fx.repo, "certs/new.pem", "x");
+    write(&fx.repo, ".env.example", "x");
+    let head = git(&fx.repo, &["rev-parse", "HEAD"]);
+    let g = Git::system().unwrap();
+    let (_, f) = fx.scan();
+    let p = propose(&g, &fx.repo, &f.items).unwrap();
+    assert_eq!(p.untrack, vec![".env", "web/node_modules/"]);
+    assert_eq!(p.rules, vec![".env", "node_modules/", "*.pem"]);
+
+    let fp = fingerprint(&g, &fx.repo, &p, "r0").unwrap();
+    assert_eq!(fp, fingerprint(&g, &fx.repo, &p, "r0").unwrap());
+    // Changing a file being untracked changes the fingerprint.
+    write(&fx.repo, ".env", "y");
+    git(&fx.repo, &["add", ".env"]);
+    let fp2 = fingerprint(&g, &fx.repo, &p, "r0").unwrap();
+    assert_ne!(fp, fp2);
+
+    apply(&g, &fx.repo, &p).unwrap();
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", "HEAD"]),
+        head,
+        "nothing is committed"
+    );
+    assert!(fx.repo.join(".env").exists() && fx.repo.join("web/node_modules/a/i.js").exists());
+    let tracked = git(&fx.repo, &["ls-files"]);
+    assert!(
+        !tracked.contains(".env\n") && !tracked.contains("node_modules"),
+        "{tracked}"
+    );
+    let gi = std::fs::read_to_string(fx.repo.join(".gitignore")).unwrap();
+    assert!(
+        gi.starts_with("# mine\n") && gi.contains(BLOCK_START),
+        "{gi}"
+    );
+    // The repo is clean afterwards; the template stays visible.
+    let (r, f) = fx.scan();
+    assert_eq!(r.outcome, CheckOutcome::Clean, "{:?}", paths(&f));
+    assert!(!git(&fx.repo, &["status", "--porcelain", "--", ".env.example"]).is_empty());
+}
+
+#[test]
+fn already_ignored_tracked_files_are_untracked_without_a_new_rule() {
+    let fx = Fx::new();
+    write(&fx.repo, "a.log", "x");
+    commit_all(&fx.repo, "log");
+    write(&fx.repo, ".gitignore", "*.log\n");
+    commit_all(&fx.repo, "ignore");
+    let g = Git::system().unwrap();
+    let (_, f) = fx.scan();
+    let p = propose(&g, &fx.repo, &f.items).unwrap();
+    assert_eq!(p.untrack, vec!["a.log"]);
+    assert!(p.rules.is_empty(), "{:?}", p.rules);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_symlinked_gitignore_is_refused() {
+    let fx = Fx::new();
+    write(&fx.base, "elsewhere", "x\n");
+    std::os::unix::fs::symlink(fx.base.join("elsewhere"), fx.repo.join(".gitignore")).unwrap();
+    write(&fx.repo, "k.pem", "x");
+    let g = Git::system().unwrap();
+    let (_, f) = fx.scan();
+    assert!(propose(&g, &fx.repo, &f.items).is_err());
+    let p = tamma_git::hygiene::Proposal {
+        rules: vec!["*.pem".into()],
+        untrack: vec![],
+    };
+    assert!(apply(&g, &fx.repo, &p).is_err());
+    assert_eq!(
+        std::fs::read_to_string(fx.base.join("elsewhere")).unwrap(),
+        "x\n"
+    );
+}
