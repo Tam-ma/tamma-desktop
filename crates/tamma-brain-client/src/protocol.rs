@@ -359,6 +359,7 @@ pub(crate) fn receipt_reason(value: &str) -> Option<&str> {
         | "git_action.requires_approval"
         | "git_action.no_workspace"
         | "git_action.failed"
+        | "git_action.sync_conflict"
         | "mcp_tool.not_approved"
         | "git_action.no_executor"
         | "verify_gate.no_executor"
@@ -388,6 +389,9 @@ pub struct StepReceipt {
     pub lint_passed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_approved: Option<bool>,
+    /// Sync stage: `true` when syncing moved the branch head, `false` otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed: Option<bool>,
     #[serde(default, skip_serializing_if = "omit_notes")]
     pub notes: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

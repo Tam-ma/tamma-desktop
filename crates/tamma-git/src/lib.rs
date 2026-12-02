@@ -23,6 +23,7 @@ pub mod registry;
 pub mod repo_lock;
 pub mod restore;
 pub mod runner;
+pub mod sync;
 pub mod worktrees;
 
 use std::path::{Path, PathBuf};
@@ -37,6 +38,7 @@ pub use registry::{CheckoutMode, Ownership, WorktreeRecord};
 pub use repo_lock::{RepoIdentity, RepoLocks};
 pub use restore::{RestoreOutcome, RestoreRequest};
 pub use runner::{Git, ResolvedRef};
+pub use sync::BranchSyncOutcome;
 pub use worktrees::{CreateRequest, RemoveOptions, RemoveOutcome};
 
 use registry::{Layout, Manifest};

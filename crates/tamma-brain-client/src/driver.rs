@@ -74,6 +74,8 @@ pub struct CallOutcome {
     pub tests_passed: Option<bool>,
     pub lint_passed: Option<bool>,
     pub review_approved: Option<bool>,
+    /// Sync stage: `Some(true)` when syncing moved the branch head, `Some(false)` otherwise.
+    pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
 }
@@ -125,6 +127,14 @@ fn and_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
     }
 }
 
+fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
+    match (acc, next) {
+        (None, n) => n,
+        (a, None) => a,
+        (Some(a), Some(b)) => Some(a || b),
+    }
+}
+
 /// Builds the compact receipt: digests + lengths + pass/fail flags, never artifact bytes.
 pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
     let mut status = ReceiptStatus::Succeeded;
@@ -135,7 +145,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         ReceiptStatus::Blocked => 3,
     };
     let mut documents = Vec::new();
-    let (mut tests, mut lint, mut review) = (None, None, None);
+    let (mut tests, mut lint, mut review, mut changed) = (None, None, None, None);
     let mut notes: Vec<String> = Vec::new();
     for o in outcomes {
         let s = match o.status {
@@ -150,6 +160,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         tests = and_flag(tests, o.tests_passed);
         lint = and_flag(lint, o.lint_passed);
         review = and_flag(review, o.review_approved);
+        changed = or_flag(changed, o.changed);
         if let Some(n) = o.note {
             let reason = crate::protocol::receipt_reason(&n).unwrap_or("step.failed");
             notes.push(reason.to_owned());
@@ -180,6 +191,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         tests_passed: tests,
         lint_passed: lint,
         review_approved: review,
+        changed,
         notes,
         child_summaries: Vec::new(),
     }
@@ -548,6 +560,7 @@ impl RemoteRunDriver {
             tests_passed: None,
             lint_passed: None,
             review_approved: None,
+            changed: None,
             notes: None,
             child_summaries: summaries,
         })
@@ -594,9 +607,14 @@ impl RemoteRunDriver {
                     break;
                 }
             }
+            let is_sync = directive.stage_id == "sync";
             drop(calls);
             drop(directive);
-            (build_receipt(outcomes), cancel.is_cancelled())
+            let mut receipt = build_receipt(outcomes);
+            if is_sync && receipt.changed.is_none() {
+                receipt.changed = Some(false);
+            }
+            (receipt, cancel.is_cancelled())
         });
         let (receipt, cancelled) = task
             .await
@@ -694,6 +712,53 @@ mod tests {
             .notes
             .as_deref()
             .is_some_and(|n| n.contains("mcp_tool.not_approved")));
+    }
+
+    #[test]
+    fn sync_receipt_carries_changed_bool_and_strips_paths() {
+        let moved = build_receipt(vec![CallOutcome {
+            status: CallStatus::Succeeded,
+            changed: Some(true),
+            ..Default::default()
+        }]);
+        let moved_json = serde_json::to_value(&moved).unwrap();
+        assert_eq!(moved_json["status"], "succeeded");
+        assert_eq!(moved_json["changed"], true);
+
+        let same = build_receipt(vec![CallOutcome {
+            status: CallStatus::Succeeded,
+            changed: Some(false),
+            ..Default::default()
+        }]);
+        let same_json = serde_json::to_value(&same).unwrap();
+        assert_eq!(same_json["status"], "succeeded");
+        assert_eq!(same_json["changed"], false);
+
+        let conflict = build_receipt(vec![CallOutcome {
+            status: CallStatus::Blocked,
+            changed: Some(false),
+            note: Some("git_action.sync_conflict".into()),
+            ..Default::default()
+        }]);
+        let conflict_json = serde_json::to_value(&conflict).unwrap();
+        assert_eq!(conflict_json["status"], "blocked");
+        assert_eq!(conflict_json["changed"], false);
+        assert_eq!(conflict_json["notes"], "git_action.sync_conflict");
+
+        let noisy = build_receipt(vec![CallOutcome {
+            status: CallStatus::Failed,
+            changed: Some(false),
+            note: Some("/home/alice/repo refs/heads/main src/lib.rs".into()),
+            ..Default::default()
+        }]);
+        let noisy_json = serde_json::to_value(&noisy).unwrap();
+        assert_eq!(noisy_json["changed"], false);
+        assert_eq!(noisy_json["notes"], "step.failed");
+        assert!(!noisy_json.to_string().contains("/home/alice"));
+
+        let non_sync = build_receipt(vec![CallOutcome::default()]);
+        let non_sync_json = serde_json::to_value(&non_sync).unwrap();
+        assert!(non_sync_json.get("changed").is_none());
     }
 
     #[test]

@@ -575,3 +575,410 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     );
     daemon.shutdown().await;
 }
+
+fn sync_playbook(
+    use_git_action: bool,
+) -> Vec<(
+    &'static str,
+    tamma_brain_client::protocol::Role,
+    Vec<tamma_brain_client::protocol::ExactCall>,
+)> {
+    use tamma_brain_client::protocol::{ExactCall, ModelTier, Role};
+    let sync_call = if use_git_action {
+        ExactCall::GitAction {
+            action_key: "sync".into(),
+        }
+    } else {
+        // Exact directive shape emitted by Tamma PR #610 (`DesktopCyclePolicy.StepFor(Sync)`).
+        ExactCall::ProviderTurn {
+            role: Role::Implementer,
+            tier: ModelTier::Balanced,
+            allowed_tools: vec![
+                "read".into(),
+                "grep".into(),
+                "glob".into(),
+                "edit".into(),
+                "write".into(),
+                "bash".into(),
+            ],
+            max_turns: 40,
+        }
+    };
+    vec![
+        (
+            "implement",
+            Role::Implementer,
+            vec![
+                ExactCall::ProviderTurn {
+                    role: Role::Implementer,
+                    tier: ModelTier::Balanced,
+                    allowed_tools: vec![
+                        "read_file".into(),
+                        "search".into(),
+                        "edit_file".into(),
+                        "run_tests".into(),
+                    ],
+                    max_turns: 60,
+                },
+                ExactCall::GitAction {
+                    action_key: "commit".into(),
+                },
+            ],
+        ),
+        (
+            "verify",
+            Role::Tester,
+            vec![ExactCall::VerifyGate {
+                gate_id: "verify".into(),
+                required_checks: vec!["tests".into()],
+            }],
+        ),
+        ("sync", Role::Implementer, vec![sync_call]),
+        (
+            "review",
+            Role::Reviewer,
+            vec![ExactCall::ProviderTurn {
+                role: Role::Reviewer,
+                tier: ModelTier::Frontier,
+                allowed_tools: vec!["read_file".into(), "search".into()],
+                max_turns: 30,
+            }],
+        ),
+    ]
+}
+
+fn attach_origin_and_push_base_commit(
+    home: &Home,
+    repo: &std::path::Path,
+    extra_commit: Option<(&str, &str)>,
+) {
+    let bare = home.dir.path().join("origin.git");
+    std::fs::create_dir_all(&bare).unwrap();
+    git(&bare, &["init", "--bare", "-b", "main"]);
+    git(repo, &["remote", "add", "origin", bare.to_str().unwrap()]);
+    git(repo, &["push", "-u", "origin", "main"]);
+    if let Some((file, content)) = extra_commit {
+        let pusher = home.dir.path().join("pusher");
+        git(
+            home.dir.path(),
+            &[
+                "clone",
+                "-b",
+                "main",
+                bare.to_str().unwrap(),
+                pusher.to_str().unwrap(),
+            ],
+        );
+        git(&pusher, &["config", "user.name", "Base Author"]);
+        git(&pusher, &["config", "user.email", "base@example.com"]);
+        std::fs::write(pusher.join(file), content).unwrap();
+        git(&pusher, &["add", file]);
+        git(&pusher, &["commit", "-m", "advance base"]);
+        git(&pusher, &["push", "origin", "main"]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "SYNC-MOVED-MARKER";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
+    let home = Home::new();
+    let verify = "const fs = require('fs');
+                  require('node:assert/strict').equal(fs.readFileSync('change.txt','utf8'),'SYNC-MOVED-MARKER');";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    attach_origin_and_push_base_commit(&home, &repo, Some(("upstream.txt", "from-base\n")));
+    let root_head_before = git(&repo, &["rev-parse", "HEAD"]);
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve","issues":[]}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync after verify",
+            "wait":false, "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+
+    let step_reqs: Vec<_> = mock
+        .request_bodies()
+        .into_iter()
+        .filter(|b| b.get("stage_id").is_some())
+        .collect();
+    let stages: Vec<&str> = step_reqs
+        .iter()
+        .map(|b| b["stage_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        vec!["implement", "verify", "sync", "verify", "sync", "review"],
+        "sync moving HEAD must trigger a second verify before review"
+    );
+    assert_eq!(step_reqs[2]["receipt"]["status"], "succeeded");
+    assert_eq!(step_reqs[2]["receipt"]["changed"], true);
+    assert_eq!(step_reqs[4]["receipt"]["status"], "succeeded");
+    assert_eq!(step_reqs[4]["receipt"]["changed"], false);
+    for idx in [2, 4] {
+        let raw = step_reqs[idx]["receipt"].to_string();
+        assert!(
+            !raw.contains("upstream.txt"),
+            "receipt leaked file name: {raw}"
+        );
+        assert!(
+            !raw.contains("change.txt"),
+            "receipt leaked file name: {raw}"
+        );
+        assert!(
+            !raw.contains("tamma/wf/"),
+            "receipt leaked branch name: {raw}"
+        );
+        assert!(
+            !raw.contains(repo.to_str().unwrap()),
+            "receipt leaked repo path: {raw}"
+        );
+    }
+    // User's root checkout stayed untouched.
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), root_head_before);
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "SYNC-UPTODATE-MARKER";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(true), MARKER);
+    let home = Home::new();
+    let verify = "const fs = require('fs');
+                  require('node:assert/strict').equal(fs.readFileSync('change.txt','utf8'),'SYNC-UPTODATE-MARKER');";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    attach_origin_and_push_base_commit(&home, &repo, None);
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve","issues":[]}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync already current",
+            "wait":false, "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+
+    let step_reqs: Vec<_> = mock
+        .request_bodies()
+        .into_iter()
+        .filter(|b| b.get("stage_id").is_some())
+        .collect();
+    let stages: Vec<&str> = step_reqs
+        .iter()
+        .map(|b| b["stage_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(stages, vec!["implement", "verify", "sync", "review"]);
+    assert_eq!(step_reqs[2]["receipt"]["status"], "succeeded");
+    assert_eq!(
+        step_reqs[2]["receipt"].get("changed"),
+        Some(&json!(false)),
+        "changed: false must always be present, never omitted"
+    );
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_blocked() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "SYNC-CONFLICT-BRANCH";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
+    let home = Home::new();
+    let verify = "const fs = require('fs');
+                  require('node:assert/strict').equal(fs.readFileSync('change.txt','utf8'),'SYNC-CONFLICT-BRANCH');";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    // Conflicting edit to the same file on origin/main.
+    attach_origin_and_push_base_commit(&home, &repo, Some(("change.txt", "CONFLICTING-BASE")));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","files":{"change.txt":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve","issues":[]}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync with conflict",
+            "wait":false, "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_ne!(run["status"], "completed", "{run}");
+
+    let step_reqs: Vec<_> = mock
+        .request_bodies()
+        .into_iter()
+        .filter(|b| b.get("stage_id").is_some())
+        .collect();
+    let sync_req = step_reqs
+        .iter()
+        .find(|b| b["stage_id"] == "sync")
+        .expect("missing sync receipt");
+    assert_eq!(sync_req["receipt"]["status"], "blocked", "{sync_req}");
+    assert_eq!(sync_req["receipt"]["changed"], false, "{sync_req}");
+    assert_eq!(
+        sync_req["receipt"]["notes"], "git_action.sync_conflict",
+        "{sync_req}"
+    );
+    let raw = sync_req["receipt"].to_string();
+    assert!(
+        !raw.contains("change.txt"),
+        "receipt leaked file name: {raw}"
+    );
+    assert!(
+        !raw.contains("tamma/wf/"),
+        "receipt leaked branch name: {raw}"
+    );
+    assert!(
+        !raw.contains(repo.to_str().unwrap()),
+        "receipt leaked repo path: {raw}"
+    );
+
+    // Inspect the managed worktree on disk: merge was aborted and the worktree is clean.
+    let worktrees = call(&mut c, "worktree.list", json!({})).await;
+    let wt_path = worktrees["worktrees"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workflow_id"] == workflow)
+        .expect("managed worktree")["worktree_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let wt = std::path::Path::new(&wt_path);
+    assert_eq!(git(wt, &["status", "--porcelain"]), "");
+    assert_eq!(git(wt, &["ls-files", "--unmerged"]), "");
+    let merge_head = std::process::Command::new("git")
+        .current_dir(wt)
+        .args(["rev-parse", "--verify", "--quiet", "MERGE_HEAD"])
+        .status()
+        .unwrap();
+    assert!(!merge_head.success(), "MERGE_HEAD must be aborted");
+    assert_eq!(
+        std::fs::read_to_string(wt.join("change.txt")).unwrap(),
+        MARKER
+    );
+    daemon.shutdown().await;
+}

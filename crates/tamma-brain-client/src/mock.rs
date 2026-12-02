@@ -29,9 +29,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::{access_hash, b64d, now_ms, DpopClaims};
 use crate::protocol::{
-    limits, ChildOutcome, ChildRunSummary, Decision, ErrorCode, ExactCall, ModelTier,
-    NextStepRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
-    DPOP_HEADER, PROTOCOL_VERSION,
+    limits, ChildOutcome, ChildRunSummary, Decision, ErrorCode, EscalationDirective, ExactCall,
+    ModelTier, NextStepRequest, ReceiptStatus, Role, RunSummary, SpawnSubWorkflows, StepDirective,
+    SubWorkflowSpawn, DPOP_HEADER, PROTOCOL_VERSION,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -86,6 +86,9 @@ struct RunState {
     scenario_full: bool,
     repeat_turn: bool,
     steps: VecDeque<StepDirective>,
+    last_verify: Option<StepDirective>,
+    last_sync: Option<StepDirective>,
+    sync_loops: u8,
 }
 
 #[derive(Debug, Default)]
@@ -789,6 +792,8 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     let full = matches!(workflow, "feature.v1" | "parallel-feature");
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
     let first = steps.pop_front();
+    let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
+    let last_sync = first.as_ref().filter(|s| s.stage_id == "sync").cloned();
     st.runs.insert(
         run_id.clone(),
         RunState {
@@ -800,6 +805,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             scenario_full: full,
             steps,
             repeat_turn: workflow == "repeat-provider.v1",
+            last_verify,
+            last_sync,
+            sync_loops: 0,
         },
     );
     let token = mint(st, &run_id);
@@ -883,7 +891,45 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
         )
     };
-    if let Some(step) = st.runs.get_mut(&run_id).and_then(|r| r.steps.pop_front()) {
+    if req.stage_id == "sync" {
+        if req.receipt.status == ReceiptStatus::Blocked {
+            let token = mint(st, &run_id);
+            let d = Decision::Escalate(EscalationDirective {
+                stage_id: "sync".into(),
+                reason_code: "blocked".into(),
+                message: "The sync step reported it is blocked.".into(),
+            });
+            return (
+                200,
+                json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+            );
+        }
+        if req.receipt.status == ReceiptStatus::Succeeded && req.receipt.changed == Some(true) {
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                if r.sync_loops < 2 {
+                    if let (Some(mut verify), Some(mut sync)) =
+                        (r.last_verify.clone(), r.last_sync.clone())
+                    {
+                        r.sync_loops += 1;
+                        let base_seq = req.step_seq;
+                        verify.step_seq = base_seq + 1;
+                        sync.step_seq = base_seq + 2;
+                        r.steps.push_front(sync);
+                        r.steps.push_front(verify);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(step) = st.runs.get_mut(&run_id).and_then(|r| {
+        let next = r.steps.pop_front()?;
+        if next.stage_id == "verify" {
+            r.last_verify = Some(next.clone());
+        } else if next.stage_id == "sync" {
+            r.last_sync = Some(next.clone());
+        }
+        Some(next)
+    }) {
         let token = mint(st, &run_id);
         return (
             200,
@@ -935,6 +981,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         scenario_full: false,
                         steps: VecDeque::new(),
                         repeat_turn: false,
+                        last_verify: None,
+                        last_sync: None,
+                        sync_loops: 0,
                     },
                 );
                 let token = mint(st, &child_id);

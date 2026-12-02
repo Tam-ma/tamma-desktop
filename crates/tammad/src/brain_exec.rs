@@ -522,7 +522,69 @@ Return a JSON object with:
         Ok(result.stdout)
     }
 
+    fn sync_branch(&self, ctx: &StepContext<'_>, delivery: &mut Delivery) -> CallOutcome {
+        if !self.allowed(
+            ctx,
+            "agent-action:implement-task",
+            "Sync this worktree branch with its base branch?",
+        ) || !self.ensure_worktree(ctx)
+        {
+            return CallOutcome {
+                status: CallStatus::Blocked,
+                changed: Some(false),
+                note: Some("governance.denied".into()),
+                ..Default::default()
+            };
+        }
+        let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return CallOutcome {
+                status: CallStatus::Blocked,
+                changed: Some(false),
+                note: Some("git_action.no_workspace".into()),
+                ..Default::default()
+            };
+        };
+        match w.cloud_sync(wf, delivery.change.as_ref()) {
+            Ok((tamma_git::BranchSyncOutcome::Synced { changed, .. }, updated)) => {
+                if let Some(change) = updated {
+                    delivery.change = Some(change);
+                }
+                if changed {
+                    delivery.verified = false;
+                    delivery.approved = false;
+                    let _ = w.record_cloud_review(wf, false, 0);
+                }
+                CallOutcome {
+                    status: CallStatus::Succeeded,
+                    changed: Some(changed),
+                    ..Default::default()
+                }
+            }
+            Ok((tamma_git::BranchSyncOutcome::Conflict { .. }, _)) => {
+                delivery.approved = false;
+                CallOutcome {
+                    status: CallStatus::Blocked,
+                    changed: Some(false),
+                    note: Some("git_action.sync_conflict".into()),
+                    ..Default::default()
+                }
+            }
+            Err(_) => {
+                delivery.approved = false;
+                CallOutcome {
+                    status: CallStatus::Failed,
+                    changed: Some(false),
+                    note: Some("git_action.failed".into()),
+                    ..Default::default()
+                }
+            }
+        }
+    }
+
     fn git_action(&self, ctx: &StepContext<'_>, key: &str, delivery: &mut Delivery) -> CallOutcome {
+        if key == "sync" {
+            return self.sync_branch(ctx, delivery);
+        }
         if matches!(
             key,
             "commit" | "commit_work_in_progress" | "open_pull_request"
@@ -602,6 +664,9 @@ impl ExactCallExecutor for DaemonExecutor {
         }
         let mut delivery = self.delivery.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = match call {
+            ExactCall::ProviderTurn { .. } if ctx.directive.stage_id == "sync" => {
+                self.sync_branch(ctx, &mut delivery)
+            }
             ExactCall::ProviderTurn {
                 role,
                 allowed_tools,

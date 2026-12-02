@@ -3104,6 +3104,7 @@ impl Workflows {
         if snap.conflicted || !snap.skipped.is_empty() {
             return Err(WorkflowError::conflict("Incomplete snapshot"));
         }
+        let parent = snap.head.as_deref().unwrap_or(&rec.resolved_base_oid);
         let head = if let Some(head) = &cp.reviewed_commit {
             head.clone()
         } else {
@@ -3116,7 +3117,7 @@ impl Workflows {
                     "commit-tree",
                     &snap.tree,
                     "-p",
-                    &rec.resolved_base_oid,
+                    parent,
                     "-m",
                     "Implement the requested change",
                 ])
@@ -3136,6 +3137,60 @@ impl Workflows {
         });
         self.save_stage_state(&wf.workflow_id, "implement", &change)?;
         Ok(change)
+    }
+
+    /// Bring a cloud workflow's managed worktree branch up to date with its base branch.
+    ///
+    /// Materializes any sealed `cloud_commit` onto the worktree branch before merging so
+    /// `changed` reflects only whether syncing with the base moved `HEAD`. On a merge conflict
+    /// the merge is aborted and the worktree is left clean.
+    pub fn cloud_sync(
+        &self,
+        wf: &WorkflowRow,
+        change: Option<&Value>,
+    ) -> Result<(tamma_git::BranchSyncOutcome, Option<Value>)> {
+        let ws = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .ok_or_else(|| WorkflowError::conflict("Missing workspace"))?;
+        let repo = std::path::Path::new(
+            wf.params["repo_path"]
+                .as_str()
+                .ok_or_else(|| WorkflowError::invalid("Missing repository"))?,
+        );
+        let git_err = |e: tamma_git::GitError| WorkflowError::conflict(e.to_string());
+        let rec = workflow_checkout(ws, wf, repo).map_err(git_err)?;
+        if let Some(ch) = change {
+            if let (Some(head), Some(tree)) = (ch["head"].as_str(), ch["tree"].as_str()) {
+                ws.materialize_commit(&rec.worktree_id, head, tree)
+                    .map_err(git_err)?;
+            }
+        }
+        let outcome = ws.sync_branch(&rec.worktree_id).map_err(git_err)?;
+        let updated = match &outcome {
+            tamma_git::BranchSyncOutcome::Synced {
+                changed: true,
+                head_after,
+                base_oid,
+                tree,
+                ..
+            } => {
+                let next = json!({
+                    "head": head_after,
+                    "tree": tree,
+                    "base_oid": base_oid,
+                    "base_branch": rec.resolved_base_ref,
+                    "worktree_id": rec.worktree_id,
+                    "branch": rec.branch,
+                });
+                self.save_stage_state(&wf.workflow_id, "implement", &next)?;
+                Some(next)
+            }
+            _ => None,
+        };
+        Ok((outcome, updated))
     }
 
     /// Records the latest local reviewer verdict and open issue count for a `tamma-ai.*` run.
