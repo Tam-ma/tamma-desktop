@@ -46,6 +46,7 @@ jobs:
   gates:
     name: Worker gates
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
@@ -71,6 +72,7 @@ jobs:
     needs: gates
     if: github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'relay'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -111,6 +113,7 @@ jobs:
     needs: gates
     if: (github.event_name == 'push' || inputs.target == 'all' || inputs.target == 'lawh') && (inputs.environment || 'production') == 'production'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
     env:

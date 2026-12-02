@@ -22,7 +22,9 @@ use super::rpc::RpcError;
 const DEFAULT_PAGE: usize = 50;
 const MAX_PAGE: usize = 100;
 const MAX_REPLAY_STEPS: usize = 500;
-const MAX_STORE_CACHES: usize = 8;
+// Tests run in parallel, each with its own store; a small cache there lets one test evict
+// another's projection mid-test (seen as a flaky Windows failure).
+const MAX_STORE_CACHES: usize = if cfg!(test) { 1_024 } else { 8 };
 const MAX_PROJECT_CACHES: usize = 64;
 const MAX_ITEMS_PER_PROJECT: usize = 1_000;
 const MAX_RUN_FACETS: usize = 256;
@@ -653,6 +655,13 @@ fn safe_action_label(action_id: Option<&str>) -> String {
         "message.send.team" | "message.send.outside" => "Send an external message".into(),
         "model.turn" => "Run an AI turn".into(),
         "secret.rotate" => "Rotate a credential".into(),
+        "env.observe.read" => "Read logs, metrics or traces".into(),
+        "env.shell" => "Open a server shell".into(),
+        "env.debug.attach" => "Attach a debugger".into(),
+        "env.db.read" => "Read a database".into(),
+        "env.db.write" => "Change a database".into(),
+        "env.userdata.read" => "See real user data".into(),
+        "env.config.change" => "Change hosting or configuration".into(),
         "account.switch" => "Switch accounts".into(),
         "workflow.start" | "workflow.cancel" => "Control a run".into(),
         "schedule.create" | "schedule.update" | "schedule.delete" => "Control a schedule".into(),

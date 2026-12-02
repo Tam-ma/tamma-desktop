@@ -10,6 +10,7 @@
   import { daemon } from "../../stores/daemon.svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
+  import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
@@ -67,6 +68,11 @@
     failed: { key: "hygiene.failed", cls: "text-faint" },
     running: { key: "hygiene.running", cls: "text-muted" },
   };
+  let showing = $state<string | null>(null);
+  async function markReplaced(projectId: string) {
+    error = "";
+    try { await daemon.markSecretsReplaced(projectId); } catch (e) { error = e instanceof Error ? e.message : String(e); }
+  }
   async function checkNow(projectId: string) {
     error = "";
     try { await daemon.checkRepository(projectId, "chat-request"); } catch (e) { error = e instanceof Error ? e.message : String(e); }
@@ -121,14 +127,24 @@
             <div class="flex basis-full items-center gap-2 text-xs" data-testid="repo-hygiene-{project.id}" data-outcome={h?.outcome ?? "none"}>
               <span class="text-muted">{i18n.t("hygiene.title")}</span>
               {#if meta}<span class="chip !h-5 text-2xs {meta.cls}" data-testid="repo-hygiene-chip">{i18n.t(meta.key)}</span>{/if}
-              {#if h && h.trackedSecret > 0}
+              {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}
                 <span class="min-w-0 flex-1 truncate font-medium text-danger">{i18n.t("hygiene.secretTracked")}</span>
+              {:else if h && h.outcome === "fixed"}
+                <span class="min-w-0 flex-1 truncate text-muted">{i18n.t("hygiene.fixedLine", { rules: h.rulesAdded, files: h.filesUntracked })}</span>
               {:else if h && h.outcome === "needs-you"}
                 <span class="min-w-0 flex-1 truncate text-muted">{i18n.t("hygiene.gaps", { secret: h.secret, generated: h.generated, local: h.local })}</span>
               {:else}<span class="flex-1"></span>{/if}
+              {#if h?.workflowId}
+                {@const wfId = h.workflowId}
+                <button type="button" class="text-xs" onclick={() => (showing = showing === wfId ? null : wfId)}>{i18n.t(showing === wfId ? "hygiene.hideChanges" : "hygiene.showChanges")}</button>
+              {/if}
+              {#if h && h.secretToReplace > 0}
+                <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void markReplaced(project.id)}>{i18n.t("hygiene.replaced")}</button>
+              {/if}
               <button type="button" class="text-xs" disabled={!daemon.isLive} onclick={() => void checkNow(project.id)}>{i18n.t("hygiene.run")}</button>
             </div>
-            {#if h && h.trackedSecret > 0}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
+            {#if h && (h.trackedSecret > 0 || h.secretToReplace > 0)}<p class="basis-full text-xs text-muted" data-testid="repo-hygiene-warning">{i18n.t("hygiene.secretTrackedWarning")}</p>{/if}
+            {#if h?.workflowId && showing === h.workflowId}<div class="basis-full"><RepoHygieneChanges workflowId={h.workflowId} /></div>{/if}
           {/if}
         </li>
       {:else}<li class="px-4 py-3 text-muted">No registered projects.</li>{/each}

@@ -62,6 +62,12 @@ impl Decision {
 /// The Action Catalog port (the daemon wires the D4 autonomy policy in).
 pub trait Governance: Send + Sync + std::fmt::Debug {
     fn decide(&self, action_key: &str) -> Decision;
+
+    /// The decision for an effect on one connector account. The daemon raises it with the
+    /// environment access floor for the account's label; it never lowers [`Self::decide`].
+    fn decide_for(&self, action_key: &str, _account_id: &str) -> Decision {
+        self.decide(action_key)
+    }
 }
 
 /// Fail-safe default: every effect needs an explicit human confirmation.
@@ -554,7 +560,10 @@ impl Connectors {
                 ));
             }
         }
-        let decision = self.cfg.governance.decide(m.action_key);
+        let decision = self
+            .cfg
+            .governance
+            .decide_for(m.action_key, &m.account.account_id);
         let governance = json!({"action_key": m.action_key, "decision": decision.as_str(), "confirmed": m.confirmed});
         match decision {
             Decision::Denied => {

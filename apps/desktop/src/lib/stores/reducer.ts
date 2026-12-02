@@ -244,14 +244,19 @@ export function recordRepoHygiene(state: DaemonState, projectId: string, raw: Re
   const num = (v: unknown) => (typeof v === "number" && Number.isFinite(v) ? v : 0);
   const counts = (typeof raw["counts"] === "object" && raw["counts"] !== null ? raw["counts"] : raw) as Record<string, unknown>;
   const st = raw["state"];
-  const outcome = st === "running" ? "running" : st === "failed" ? "failed" : raw["outcome"];
+  const outcome = st === "running" ? "running" : st === "failed" ? "failed" : st === "waiting" ? "needs-you" : raw["outcome"];
   if (typeof outcome !== "string" || !outcome) return;
+  const wf = raw["workflow_id"] ?? raw["workflowId"];
   state.repoHygiene[projectId] = {
     outcome,
     secret: num(counts["secret"]),
     generated: num(counts["generated"]),
     local: num(counts["local"]),
     trackedSecret: num(raw["trackedSecret"] ?? raw["tracked_secret"]),
+    secretToReplace: num(raw["secretToReplace"] ?? raw["secret_to_replace"]),
+    rulesAdded: num(raw["rulesAdded"] ?? raw["rules_added"]),
+    filesUntracked: num(raw["filesUntracked"] ?? raw["files_untracked"]),
+    workflowId: st === "waiting" && typeof wf === "string" ? wf : null,
   };
 }
 

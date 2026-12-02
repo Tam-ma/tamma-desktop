@@ -827,9 +827,11 @@ mod tests {
     fn shipped_catalog_is_exhaustive_and_clean() {
         let cat = shipped_catalog();
         assert_eq!(cat.catalog_version, 2);
-        assert_eq!(cat.descriptors.len(), 260);
+        assert_eq!(cat.descriptors.len(), 269);
         assert_eq!(validate_catalog(cat), Vec::<Violation>::new());
-
+        for a in tamma_decide::env_floor::EnvAction::ALL {
+            assert!(cat.get(a.action_key()).is_some(), "{a:?}");
+        }
         for k in DocumentTypeKey::ALL {
             assert!(cat.get(&k.action_key()).is_some(), "alias for {k}");
         }

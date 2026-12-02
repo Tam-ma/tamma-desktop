@@ -206,6 +206,8 @@ pub struct Workflows {
     /// Signalled whenever a driver releases its claim (synchronous callers wait on it).
     pub(crate) drive_done: Condvar,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
+    /// The folder of a project that is still registered (no fallback to past runs).
+    pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
     kicker: Mutex<Option<Kicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
@@ -243,6 +245,7 @@ impl Workflows {
             drive_done: Condvar::new(),
             project_config: Mutex::new(None),
             project_folder: Mutex::new(None),
+            registered_project: Mutex::new(None),
             kicker: Mutex::new(None),
             peer_waker: Mutex::new(None),
             cloud: Default::default(),
@@ -285,6 +288,12 @@ impl Workflows {
 
     pub fn set_project_folder(&self, resolve: ProjectFolder) {
         *lock(&self.project_folder) = Some(resolve);
+    }
+
+    /// Resolves only projects the person still has; a removed project answers `None`. Used by
+    /// the repository check so a removed project is never scanned again.
+    pub fn set_registered_project_folder(&self, resolve: ProjectFolder) {
+        *lock(&self.registered_project) = Some(resolve);
     }
 
     pub fn set_project_config(&self, resolve: ProjectConfig) {

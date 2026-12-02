@@ -141,6 +141,8 @@ impl ServerState {
             super::provider_event_sink(store.clone()),
         ));
         let agent_pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        // The environment access floor reads the person's labels from this root.
+        tamma_decide::env_floor::set_state_root(state_root.path());
         ServerState {
             notice_cache: Default::default(),
             decisions: None,
@@ -925,6 +927,9 @@ async fn dispatch(
     }
     if method.starts_with("provider.") {
         return super::providers::dispatch(state, method, raw).await;
+    }
+    if super::environments::handles(method) {
+        return super::environments::dispatch(state, method, raw).await;
     }
     if super::workflows::handles(method) {
         return super::workflows::dispatch(state, peer, method, raw).await;

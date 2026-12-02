@@ -895,6 +895,18 @@
       "locked": false
     },
     {
+      "about": "Read from a database.",
+      "id": "env.db.read",
+      "level": 70,
+      "locked": false
+    },
+    {
+      "about": "Read logs, metrics or traces from an environment.",
+      "id": "env.observe.read",
+      "level": 70,
+      "locked": false
+    },
+    {
       "about": "Fork a repository into the user's account.",
       "id": "forge.repo.fork",
       "level": 70,
@@ -1039,8 +1051,44 @@
       "locked": false
     },
     {
+      "about": "Add lines to the project's .gitignore in a marked Tamma block, after a repository check.",
+      "id": "repo.ignore.add",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed.",
+      "id": "repo.untrack",
+      "level": 85,
+      "locked": false
+    },
+    {
       "about": "Deploy to staging.",
       "id": "deploy.staging",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Change hosting or configuration.",
+      "id": "env.config.change",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Write to a database or run a migration.",
+      "id": "env.db.write",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Attach a debugger to a running service.",
+      "id": "env.debug.attach",
+      "level": 85,
+      "locked": false
+    },
+    {
+      "about": "Open a shell on a server.",
+      "id": "env.shell",
       "level": 85,
       "locked": false
     },
@@ -1137,6 +1185,12 @@
     {
       "about": "Read from the production database.",
       "id": "db.read.production",
+      "level": 90,
+      "locked": false
+    },
+    {
+      "about": "See real user data.",
+      "id": "env.userdata.read",
       "level": 90,
       "locked": false
     },

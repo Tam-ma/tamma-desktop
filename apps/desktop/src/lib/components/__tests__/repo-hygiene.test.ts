@@ -20,6 +20,14 @@ function resetStore(): void {
   daemon.state.live = { state: "connected", daemon: null, reason: null };
 }
 
+function proposal(kept: string[]) {
+  const untrack = [".env", "web/node_modules/"].filter((p) => !kept.includes(p));
+  return {
+    workflow_id: "wf-1", gitignore_added: ["*.env", "node_modules/"], untrack,
+    secret_warning: untrack.includes(".env"), findings: [],
+  };
+}
+
 describe("repository check in Projects", () => {
   let sent: DaemonOp[];
   let status: Record<string, unknown>;
@@ -36,6 +44,11 @@ describe("repository check in Projects", () => {
         case "repo_hygiene_status":
         case "repo_hygiene_run":
           return { project_id: op.project_id, ...status } as never;
+        case "repo_hygiene_proposal":
+        case "repo_hygiene_keep":
+          return proposal(op.op === "repo_hygiene_keep" ? [op.path] : []) as never;
+        case "repo_hygiene_replaced":
+          return { project_id: op.project_id, state: "done", outcome: "clean", counts: { secret: 0, generated: 0, local: 0 }, tracked_secret: 0, secret_to_replace: 0 } as never;
         default: return {} as never;
       }
     });
@@ -67,6 +80,30 @@ describe("repository check in Projects", () => {
     await waitFor(() => expect(row.dataset["outcome"]).toBe("needs-you"));
     expect(row.textContent).toContain("3 generated");
     expect(sent.find((op) => op.op === "repo_hygiene_run")).toMatchObject({ project_id: "shop", trigger: "chat-request" });
+  });
+
+  it("shows the suggested changes, keeps a file tracked, and records a replaced secret", async () => {
+    daemon.state.projects = [project("shop", "Shop")];
+    status = { state: "waiting", workflow_id: "wf-1", outcome: "secret-tracked", counts: { secret: 1, generated: 1, local: 0 }, tracked_secret: 1 };
+    render(ProjectsSection, { show: "projects" });
+    const row = await screen.findByTestId("repo-hygiene-shop");
+    await waitFor(() => expect(row.dataset["outcome"]).toBe("needs-you"));
+    await userEvent.click(screen.getByRole("button", { name: "Show changes" }));
+    await waitFor(() => expect(screen.getByTestId("repo-hygiene-rules").textContent).toContain("+ node_modules/"));
+    expect(screen.getByTestId("repo-hygiene-untrack").textContent).toContain(".env");
+    expect(sent.find((op) => op.op === "repo_hygiene_proposal")).toMatchObject({ workflow_id: "wf-1" });
+
+    await userEvent.click(screen.getAllByRole("button", { name: "Keep tracked" })[0]!);
+    await waitFor(() => expect(screen.getByTestId("repo-hygiene-untrack").textContent).not.toContain(".env"));
+    expect(sent.find((op) => op.op === "repo_hygiene_keep")).toMatchObject({ workflow_id: "wf-1", path: ".env" });
+
+    status = { state: "done", outcome: "secret-tracked-rotate", counts: { secret: 0, generated: 0, local: 0 }, tracked_secret: 0, secret_to_replace: 1, rules_added: 1, files_untracked: 1 };
+    await userEvent.click(screen.getByRole("button", { name: "Check now" }));
+    await waitFor(() => expect(row.dataset["outcome"]).toBe("secret-tracked-rotate"));
+    expect(screen.getByTestId("repo-hygiene-warning")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: /replaced/i }));
+    await waitFor(() => expect(row.dataset["outcome"]).toBe("clean"));
+    expect(sent.find((op) => op.op === "repo_hygiene_replaced")).toMatchObject({ project_id: "shop" });
   });
 
   it("switching project asks for a project-opened check", async () => {

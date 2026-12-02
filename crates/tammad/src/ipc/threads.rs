@@ -109,7 +109,15 @@ pub(crate) async fn dispatch(
     let method = method.to_owned();
     let principal = peer.principal.as_str().to_owned();
     let is_add = method == "project.add";
+    let removed = (method == "project.remove")
+        .then(|| {
+            raw.as_ref()
+                .and_then(|r| r["project_id"].as_str())
+                .map(str::to_owned)
+        })
+        .flatten();
     let principal_for_check = principal.clone();
+    let principal_for_forget = principal.clone();
     let raw = raw.unwrap_or(Value::Null);
     match tokio::task::spawn_blocking(move || svc.call(&method, &principal, raw)).await {
         Ok(r) => {
@@ -135,6 +143,16 @@ pub(crate) async fn dispatch(
                         );
                     }
                 });
+            }
+            // A removed project's weekly repository check stops.
+            if let (Ok(_), Some(project), Some(wf)) = (&r, removed, state.workflows.clone()) {
+                let principal = principal_for_forget;
+                if tokio::task::spawn_blocking(move || wf.repo_hygiene_forget(&project, &principal))
+                    .await
+                    .map_or(true, |r| r.is_err())
+                {
+                    tracing::warn!("the weekly repository check was not stopped");
+                }
             }
             // A project added or removed: bind or unbind its GitHub repository for updates.
             if r.is_ok() && changes_projects {
