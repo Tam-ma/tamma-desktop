@@ -282,8 +282,17 @@ fn remember(names: &mut HashMap<u64, Option<String>>, id: u64, name: &str) {
     names
         .entry(id)
         .and_modify(|seen| {
-            if seen.as_deref() != Some(name) {
-                *seen = None;
+            // The same model is also named by its display name with a tier, e.g.
+            // `gemini-4-neon` and `gemini-4-neon-high`: keep the base name. Anything else
+            // disagreeing leaves the id unnamed.
+            let extends = |long: &str, base: &str| {
+                long.strip_prefix(base)
+                    .is_some_and(|rest| rest.starts_with('-'))
+            };
+            match seen.as_deref() {
+                Some(s) if s == name || extends(name, s) => {}
+                Some(s) if extends(s, name) => *seen = Some(name.to_owned()),
+                _ => *seen = None,
             }
         })
         .or_insert_with(|| Some(name.to_owned()));
@@ -296,8 +305,15 @@ fn row_calls(blob: &[u8], step: bool, session: &str, row: usize, out: &mut Db) {
     };
     let data = if step { Some(root) } else { root.msg(1) };
     let Some(data) = data else { return };
-    let model = if step { data.msg(24) } else { None };
-    let model = model.as_ref().unwrap_or(&data);
+    // A step names its model only in its model message (field 24). A step without one names
+    // none: its own field 12 is a conversation id, not a model.
+    let empty = Msg(Vec::new());
+    let step_model = if step { data.msg(24) } else { None };
+    let model = match (&step_model, step) {
+        (Some(m), _) => m,
+        (None, true) => &empty,
+        (None, false) => &data,
+    };
     let (id_field, name_fields, usage_field, retry_field) = if step {
         (1, [12, 8], 9, 28)
     } else {
@@ -1156,6 +1172,64 @@ mod tests {
             (first.input, first.output, first.reasoning, first.cache_read),
             (100, 30, 10, 500)
         );
+    }
+
+    #[test]
+    fn a_step_without_a_model_message_never_takes_its_conversation_id_as_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        // As real `agy` steps look: no field 24, the conversation id in field 12.
+        let bare = |key: &str| {
+            Enc::default()
+                .text(12, "a164420e-90cd-4598-be1f-8c2efcc44550")
+                .msg(9, usage(1532, 10, 5, 100, 1, key))
+                .msg(8, time(T))
+                .0
+        };
+        // Alone, the call keeps its model id but gets no made-up name.
+        let alone = dir.path().join("alone.db");
+        put(&db(&alone), "steps", "metadata", 1, &bare("r-alone"));
+        let calls = conversation_calls(&alone).unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, None);
+        // Next to a generation that names model 1532, the scan names it from there.
+        let named = dir.path().join("named.db");
+        let c = db(&named);
+        put(&c, "steps", "metadata", 1, &bare("r-step"));
+        put(
+            &c,
+            "gen_metadata",
+            "data",
+            1,
+            &generation(
+                1532,
+                "gemini-4-neon",
+                T + 1_000,
+                usage(1532, 3, 2, 0, 0, "r-gen"),
+            ),
+        );
+        drop(c);
+        let scanned = AntigravityUsageReader::new().scan(&one(dir.path()), &[], 0);
+        assert_eq!(scanned.len(), 3);
+        assert!(
+            scanned.iter().all(|r| r.model == "gemini-4-neon"),
+            "{scanned:?}"
+        );
+    }
+
+    #[test]
+    fn a_tiered_display_name_does_not_unname_the_model() {
+        let mut names = HashMap::new();
+        remember(&mut names, 1532, "gemini-4-neon-high");
+        remember(&mut names, 1532, "gemini-4-neon");
+        remember(&mut names, 1532, "gemini-4-neon-high");
+        assert_eq!(names.get(&1532), Some(&Some("gemini-4-neon".to_owned())));
+        remember(&mut names, 7, "gemini-4-neon");
+        remember(&mut names, 7, "gemini-4-hydrogen");
+        assert_eq!(names.get(&7), Some(&None));
+        // A shared prefix that is not a whole name part is still a disagreement.
+        remember(&mut names, 8, "gemini-4");
+        remember(&mut names, 8, "gemini-40");
+        assert_eq!(names.get(&8), Some(&None));
     }
 
     #[test]
