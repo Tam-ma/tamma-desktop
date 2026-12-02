@@ -559,3 +559,104 @@ async fn daemon_shutdown_stops_owned_terminals() {
     let table = String::from_utf8_lossy(&ps.stdout).into_owned();
     assert!(!table.contains("sleep 3182") && !table.contains("sleep 3183"));
 }
+
+#[tokio::test]
+async fn worktree_list_reports_status_and_project_links() {
+    let home = Home::new();
+    let (_r, repo) = repo();
+    let daemon = home.start().await;
+    let mut c = client(&daemon).await;
+
+    let added = c.call("project.add", json!({"path": repo})).await.unwrap();
+    let project_id = added["project_id"].as_str().unwrap().to_owned();
+
+    let clean_wt = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-clean", "base_ref": "main"}),
+        )
+        .await
+        .unwrap()["worktree"]
+        .clone();
+    let ahead_wt = c
+        .call(
+            "worktree.create",
+            json!({"repo_path": repo, "workflow_id": "wf-ahead", "base_ref": "main"}),
+        )
+        .await
+        .unwrap()["worktree"]
+        .clone();
+
+    let clean_id = clean_wt["worktree_id"].as_str().unwrap().to_owned();
+    let clean_path = PathBuf::from(clean_wt["worktree_path"].as_str().unwrap());
+    let ahead_id = ahead_wt["worktree_id"].as_str().unwrap().to_owned();
+    let ahead_path = PathBuf::from(ahead_wt["worktree_path"].as_str().unwrap());
+
+    // Advance wf-ahead by 1 commit, then make it dirty with an untracked file.
+    std::fs::write(ahead_path.join("feature.txt"), "1234567890").unwrap();
+    git(&ahead_path, &["add", "feature.txt"]);
+    git(&ahead_path, &["commit", "-q", "-m", "add feature"]);
+    std::fs::write(ahead_path.join("untracked.txt"), "dirty").unwrap();
+
+    // Without include_status the list stays cheap: links only, no status fields.
+    let cheap = c.call("worktree.list", json!({})).await.unwrap();
+    let cheap_items = cheap["worktrees"].as_array().unwrap();
+    assert_eq!(cheap_items.len(), 2);
+    for w in cheap_items {
+        assert!(w["dirty"].is_null() && w["size_bytes"].is_null() && w["ahead"].is_null());
+        assert_eq!(w["project_id"], project_id);
+    }
+
+    let list = c
+        .call("worktree.list", json!({"include_status": true}))
+        .await
+        .unwrap();
+    let items = list["worktrees"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+
+    let clean = items.iter().find(|w| w["worktree_id"] == clean_id).unwrap();
+    assert_eq!(clean["dirty"], false);
+    assert_eq!(clean["ahead"], 0);
+    assert_eq!(clean["behind"], 0);
+    assert_eq!(clean["size_bytes"], 6); // "hello\n" (excludes .git)
+    assert_eq!(clean["size_approximate"], false);
+    assert_eq!(clean["project_id"], project_id);
+    assert!(clean["thread_id"].is_null());
+    assert!(clean["run_id"].is_null());
+    assert!(clean["pr_number"].is_null());
+    assert!(clean["pr_url"].is_null());
+
+    let ahead = items.iter().find(|w| w["worktree_id"] == ahead_id).unwrap();
+    assert_eq!(ahead["dirty"], true);
+    assert_eq!(ahead["ahead"], 1);
+    assert_eq!(ahead["behind"], 0);
+    assert_eq!(ahead["size_bytes"], 6 + 10 + 5);
+    assert_eq!(ahead["size_approximate"], false);
+    assert_eq!(ahead["project_id"], project_id);
+
+    // If one worktree folder disappears, its status fields degrade to null without failing the list.
+    std::fs::remove_dir_all(&clean_path).unwrap();
+    let degraded = c
+        .call("worktree.list", json!({"include_status": true}))
+        .await
+        .unwrap();
+    let degraded_items = degraded["worktrees"].as_array().unwrap();
+    assert_eq!(degraded_items.len(), 2);
+    let missing = degraded_items
+        .iter()
+        .find(|w| w["worktree_id"] == clean_id)
+        .unwrap();
+    assert!(missing["dirty"].is_null());
+    assert!(missing["ahead"].is_null());
+    assert!(missing["behind"].is_null());
+    assert!(missing["size_bytes"].is_null());
+    assert!(missing["size_approximate"].is_null());
+    let still_ok = degraded_items
+        .iter()
+        .find(|w| w["worktree_id"] == ahead_id)
+        .unwrap();
+    assert_eq!(still_ok["dirty"], true);
+    assert_eq!(still_ok["ahead"], 1);
+
+    daemon.shutdown().await;
+}

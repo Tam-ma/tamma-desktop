@@ -79,7 +79,7 @@ export type DaemonOp =
   | { op: "activity_replay"; project_id: string; run_id: string; through_seq?: string }
   | { op: "activity_replay_state"; project_id: string; run_id: string; seq: string }
   // D5-4
-  | { op: "worktree_list"; repo_path?: string }
+  | { op: "worktree_list"; repo_path?: string; include_status?: boolean }
   | { op: "diff_page"; checkpoint_id?: string; worktree_id?: string; turn_id?: string; cursor?: DiffCursorWire; max_rows?: number }
   | { op: "checkpoint_restore"; checkpoint_id: string; expected_generation: number }
   | { op: "pr_read"; repo: string; number: number; account_id?: string }

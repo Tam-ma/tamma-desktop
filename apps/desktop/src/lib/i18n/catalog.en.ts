@@ -1363,6 +1363,17 @@ export const en = {
   "hygiene.replaced": "I replaced it",
   "hygiene.fixedLine": "{rules} rules added to .gitignore, {files} files no longer tracked. Nothing was committed.",
   "hygiene.loading": "Loading…",
+  "worktrees.unassigned": "Other worktrees",
+  "worktrees.dirty": "Uncommitted changes",
+  "worktrees.clean": "Clean",
+  "worktrees.aheadBehind": "{ahead} ahead, {behind} behind",
+  "worktrees.detached": "Detached HEAD",
+  "worktrees.run": "Run {id}",
+  "worktrees.thread": "Thread {id}",
+  "worktrees.pr": "PR #{number}",
+  "worktrees.empty": "No registered worktrees.",
+  "worktrees.loading": "Loading worktrees…",
+  "worktrees.unavailable": "Worktrees are unavailable.",
 } as const;
 
 export type MessageKey = keyof typeof en;
