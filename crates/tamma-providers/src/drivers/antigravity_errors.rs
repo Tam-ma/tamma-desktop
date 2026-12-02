@@ -140,8 +140,16 @@ fn quota_reset_at(text: &str, now_ms: i64) -> Option<i64> {
     let future = |at: &i64| *at > now_ms;
     quota_reset_timestamp(text)
         .filter(future)
-        .or_else(|| quota_reset_delay(text).map(|d| now_ms.saturating_add(d)).filter(future))
-        .or_else(|| resets_in(text).map(|d| now_ms.saturating_add(d)).filter(future))
+        .or_else(|| {
+            quota_reset_delay(text)
+                .map(|d| now_ms.saturating_add(d))
+                .filter(future)
+        })
+        .or_else(|| {
+            resets_in(text)
+                .map(|d| now_ms.saturating_add(d))
+                .filter(future)
+        })
 }
 
 fn quota_error(text: &str, now_ms: i64) -> ProviderError {
@@ -353,7 +361,8 @@ mod tests {
     #[test]
     fn a_past_reset_timestamp_falls_back_to_the_delay() {
         let now = at("2027-01-15T10:05:00Z");
-        let text = "reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2027-01-15T10:00:00Z quotaResetDelay:5m";
+        let text =
+            "reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2027-01-15T10:00:00Z quotaResetDelay:5m";
         assert_eq!(quota_reset_at(text, now), Some(now + 300_000));
         let only_past = "reason:QUOTA_EXHAUSTED quotaResetTimeStamp:2027-01-15T10:00:00Z";
         assert_eq!(quota_reset_at(only_past, now), None);
