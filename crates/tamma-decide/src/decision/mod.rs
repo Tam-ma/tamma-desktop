@@ -15,6 +15,10 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use crate::matrix::{
+    shipped_matrix, ActionAffects, ActionCost, ActionScope, ActionUndo, Classification,
+    LevelSource, MatchedBy, MatrixAction,
+};
 use crate::state::{DecisionState, StageKind};
 
 pub use engine::{forecast_planned_actions, Decider, DeciderOutcome, DecisionModule};
@@ -493,14 +497,14 @@ impl ChoiceSet {
         }
     }
 
-    /// Tool approval: `allow_session` (0, loosest) < `allow_once` (1) < `deny` (2, strictest).
+    /// Tool approval (decision 15: no "allow for this session"):
+    /// `allow_once` (0) < `deny` (1, strictest).
     pub fn tool_approval() -> Self {
         Self {
             kind: DecisionKind::ToolApproval,
             options: vec![
-                ChoiceOption::new(ChoiceId::allow_session(), "Allow for session", 0),
-                ChoiceOption::new(ChoiceId::allow_once(), "Allow once", 1),
-                ChoiceOption::new(ChoiceId::deny(), "Deny", 2),
+                ChoiceOption::new(ChoiceId::allow_once(), "Allow once", 0),
+                ChoiceOption::new(ChoiceId::deny(), "Deny", 1),
             ],
         }
     }
@@ -817,6 +821,10 @@ pub enum ActionTrait {
     Compound,
     External,
     Network,
+    Secret,
+    Elevated,
+    Persistent,
+    Unattended,
     OutOfScope,
     AlwaysHuman,
     UnknownAction,
@@ -839,14 +847,40 @@ pub struct DecisionCounts {
 }
 
 /// Strictly abstract view of a decision request — the ONLY context a remote decider
-/// (such as TypeSafe Jev) may see. Contains zero concrete text, code, paths, or arguments.
+/// (such as TypeSafe Jev) may see. Contains zero concrete text, code, paths, names,
+/// commands, or `when` facts (§12).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AbstractContext {
     pub action_id: String,
     pub category: ActionCategory,
+    /// Effective level (`1..=101`): account override if present, else shipped level.
     pub level: u8,
+    /// Shipped level from `action-matrix-v2.toml` (`1..=101`).
+    #[serde(default)]
+    pub shipped_level: u8,
+    /// Whether `level` came from the shipped matrix or an account override.
+    #[serde(default)]
+    pub level_source: LevelSource,
+    /// Where the action lands (§3 / §12).
+    #[serde(default)]
+    pub scope: ActionScope,
+    /// Reversibility (§3 / §12).
+    #[serde(default)]
+    pub undo: ActionUndo,
+    /// Who else the action touches (§3 / §12).
+    #[serde(default)]
+    pub affects: ActionAffects,
+    /// Coarse cost tier (§12).
+    #[serde(default)]
+    pub cost: ActionCost,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub traits: BTreeSet<ActionTrait>,
+    /// How the local matcher classified the action (§12).
+    #[serde(default)]
+    pub matched_by: MatchedBy,
+    /// Count of `when` facts that fell back to worst-case (§12; never the fact names/values).
+    #[serde(default)]
+    pub facts_unknown: u16,
     #[serde(default)]
     pub counts: DecisionCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -858,11 +892,106 @@ pub struct AbstractContext {
 
 impl AbstractContext {
     pub fn new(action_id: impl Into<String>, category: ActionCategory, level: u8) -> Self {
+        let action_id = action_id.into();
+        let clamped = level.min(ALWAYS_HUMAN);
+        if let Some(act) = shipped_matrix().resolve_action(&action_id) {
+            return Self {
+                action_id: act.id.clone(),
+                category: if category == ActionCategory::Other {
+                    act.traits.category()
+                } else {
+                    category
+                },
+                level: clamped,
+                shipped_level: act.level,
+                level_source: LevelSource::Shipped,
+                scope: act.traits.scope,
+                undo: act.traits.undo,
+                affects: act.traits.affects,
+                cost: act.traits.cost,
+                traits: act.traits.to_action_traits(),
+                matched_by: MatchedBy::Rule,
+                facts_unknown: 0,
+                counts: DecisionCounts {
+                    actions: 1,
+                    ..Default::default()
+                },
+                stage: None,
+                decision_state: None,
+            };
+        }
         Self {
-            action_id: action_id.into(),
+            action_id,
             category,
-            level: level.min(ALWAYS_HUMAN),
+            level: clamped,
+            shipped_level: clamped,
+            level_source: LevelSource::Shipped,
+            scope: ActionScope::Unknown,
+            undo: ActionUndo::None,
+            affects: ActionAffects::User,
+            cost: ActionCost::None,
             traits: BTreeSet::new(),
+            matched_by: MatchedBy::Rule,
+            facts_unknown: 0,
+            counts: DecisionCounts {
+                actions: 1,
+                ..Default::default()
+            },
+            stage: None,
+            decision_state: None,
+        }
+    }
+
+    /// Builds a §12 [`AbstractContext`] directly from a v2 [`Classification`].
+    pub fn from_classification(cls: &Classification) -> Self {
+        Self {
+            action_id: cls.action_id.clone(),
+            category: cls.category,
+            level: cls.level.min(ALWAYS_HUMAN),
+            shipped_level: cls.shipped_level.min(ALWAYS_HUMAN),
+            level_source: cls.level_source,
+            scope: cls.scope,
+            undo: cls.undo,
+            affects: cls.affects,
+            cost: cls.cost,
+            traits: cls.traits.clone(),
+            matched_by: cls.matched_by,
+            facts_unknown: cls.facts_unknown,
+            counts: DecisionCounts {
+                actions: cls.parts.max(1),
+                ..Default::default()
+            },
+            stage: None,
+            decision_state: None,
+        }
+    }
+
+    /// Builds a §12 [`AbstractContext`] directly from a shipped [`MatrixAction`].
+    pub fn from_matrix_action(
+        action: &MatrixAction,
+        effective_level: u8,
+        level_source: LevelSource,
+    ) -> Self {
+        let mut traits = action.traits.to_action_traits();
+        if effective_level >= ALWAYS_HUMAN {
+            traits.insert(ActionTrait::AlwaysHuman);
+        }
+        if matches!(action.traits.scope, ActionScope::Run | ActionScope::Project) {
+            traits.insert(ActionTrait::WorktreeScoped);
+        }
+        Self {
+            action_id: action.id.clone(),
+            category: action.traits.category(),
+            level: effective_level.min(ALWAYS_HUMAN),
+            shipped_level: action.level,
+            level_source,
+            scope: action.traits.scope,
+            undo: action.traits.undo,
+            affects: action.traits.affects,
+            cost: action.traits.cost,
+            traits,
+            matched_by: MatchedBy::Rule,
+            facts_unknown: 0,
             counts: DecisionCounts {
                 actions: 1,
                 ..Default::default()

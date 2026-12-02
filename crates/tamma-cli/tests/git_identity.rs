@@ -142,6 +142,11 @@ async fn identity_is_checked_before_chat_workflow_and_cli_spend() {
     assert!(added["git_identity_warning"].is_null());
     client.call("orc.chat", chat).await.unwrap();
     assert_eq!(fake_provider::calls(home.path()).len(), 1);
+    // Dial 40 < doc.accept.plan (45) so adl.issue-to-pr pauses at plan acceptance.
+    client
+        .call("governance.dial.set", json!({"value": 40}))
+        .await
+        .unwrap();
     assert_eq!(
         client.call("workflow.start", start).await.unwrap()["status"],
         "waiting"

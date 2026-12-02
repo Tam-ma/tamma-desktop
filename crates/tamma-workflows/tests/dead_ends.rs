@@ -16,7 +16,8 @@ use tamma_workflows::ports::{EffectRequest, Forge, ImplementPhase, PortError};
 fn task_respond_with_wait_false_kicks_workflow_out_of_waiting() {
     let h = Harness::new();
     let wf = Arc::new(h.open());
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    // Dial 40 < doc.accept.plan (45) so adl.plan pauses for human acceptance.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
 
     let kicked: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -72,7 +73,8 @@ fn task_respond_with_wait_false_kicks_workflow_out_of_waiting() {
 fn task_respond_escalate_resolves_opens_needs_you_card_and_resumes() {
     let h = Harness::new();
     let wf = h.open();
-    wf.governance_dial_set(json!({"value": 75}), "local:test")
+    // Dial 40 < doc.accept.plan (45) so adl.plan pauses for human acceptance.
+    wf.governance_dial_set(json!({"value": 40}), "local:test")
         .unwrap();
 
     let started = wf

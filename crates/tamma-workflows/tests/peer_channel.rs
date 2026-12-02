@@ -330,8 +330,9 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
     let approved = desktop_respond(&wf, &task, "accept");
     assert_eq!(approved["peer"]["state"], "acked", "{approved}");
 
-    // 2. Even at dial 100, sending to ANOTHER computer ALWAYS asks the user!
-    dial(&wf, 100);
+    // 2. Sending to ANOTHER computer is level 95 (v2 peer.message.remote): above dial 90
+    //    (where local cross-project messaging at 80 is automated), remote sends still ask.
+    dial(&wf, 90);
     let remote_pending = wf
         .orc_peer_send(
             json!({
@@ -346,9 +347,9 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
         .unwrap();
     assert_eq!(
         remote_pending["state"], "needs_you",
-        "remote sends must ALWAYS ask even at dial 100: {remote_pending}"
+        "remote sends must ask at dial 90 (v2 level 95): {remote_pending}"
     );
-    assert_eq!(remote_pending["level"], 101);
+    assert_eq!(remote_pending["level"], 95);
     assert!(mock.delivered().is_empty());
 
     // User denies the remote send → refused, never delivered.
@@ -360,7 +361,7 @@ fn governance_action_asks_at_default_dial_and_always_asks_for_other_computers() 
         .find(|t| t["task_id"] == remote_pending["task_id"])
         .unwrap()
         .clone();
-    assert_eq!(remote_task["severity"], "always_escalate");
+    assert_eq!(remote_task["action_key"], "peer.message.remote");
     desktop_respond(&wf, &remote_task, "reject");
     assert!(mock.delivered().is_empty());
     let st = wf

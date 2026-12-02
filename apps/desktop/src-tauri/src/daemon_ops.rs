@@ -53,12 +53,11 @@ pub struct TutorialTick {
     pub at: String,
 }
 
-/// An operator's answer to an interactive tool approval.
+/// An operator's answer to an interactive tool approval (decision 15: no session-wide allow).
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ApprovalDecisionChoice {
     AllowOnce,
-    AllowSession,
     Deny,
 }
 
@@ -66,7 +65,6 @@ impl ApprovalDecisionChoice {
     fn wire(self) -> &'static str {
         match self {
             ApprovalDecisionChoice::AllowOnce => "allow_once",
-            ApprovalDecisionChoice::AllowSession => "allow_session",
             ApprovalDecisionChoice::Deny => "deny",
         }
     }
@@ -747,6 +745,15 @@ pub enum DaemonOp {
     },
     ProjectRemove {
         project_id: String,
+    },
+    /// The latest repository check for a project (enums and counts only).
+    RepoHygieneStatus {
+        project_id: String,
+    },
+    /// Runs the repository check (`project-opened` is skipped after a recent run).
+    RepoHygieneRun {
+        project_id: String,
+        trigger: String,
     },
     ThreadList {
         #[serde(default)]
@@ -2572,6 +2579,21 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.remove"
         }
+        DaemonOp::RepoHygieneStatus { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "repo.hygiene.status"
+        }
+        DaemonOp::RepoHygieneRun {
+            project_id,
+            trigger,
+        } => {
+            if !matches!(trigger.as_str(), "project-opened" | "chat-request") {
+                return Err(bad("trigger must be project-opened or chat-request"));
+            }
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("trigger".into(), json!(trigger));
+            "repo.hygiene.run"
+        }
         DaemonOp::ThreadList { project_id, limit } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "limit", limit.map(|l| l.clamp(1, 500)));
@@ -3640,6 +3662,14 @@ mod tests {
     }
 
     #[test]
+    fn repo_hygiene_run_accepts_only_desktop_triggers() {
+        for trigger in ["project-added", "schedule", "bogus"] {
+            let bad = op(json!({"op":"repo_hygiene_run","project_id":"p1","trigger":trigger}));
+            assert!(plan(&bad.unwrap()).is_err(), "{trigger}");
+        }
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
@@ -3652,6 +3682,14 @@ mod tests {
                     {"kind":"ssh","name":"web-1","environment":"dev","read_only_role":true}
                 ]}),
                 "governance.environments.set",
+            ),
+            (
+                json!({"op":"repo_hygiene_status","project_id":"p1"}),
+                "repo.hygiene.status",
+            ),
+            (
+                json!({"op":"repo_hygiene_run","project_id":"p1","trigger":"project-opened"}),
+                "repo.hygiene.run",
             ),
             (
                 json!({"op":"governance_tutorial_status"}),
@@ -3882,7 +3920,7 @@ mod tests {
                 "provider.turn.cancel",
             ),
             (
-                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"}),
+                json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_once"}),
                 "provider.turn.approval.respond",
             ),
             (
@@ -3976,6 +4014,11 @@ mod tests {
             let parsed = op(raw.clone()).unwrap_or_else(|e| panic!("{raw}: {e}"));
             assert_eq!(plan(&parsed).expect("valid op").0, method, "{raw}");
         }
+        // Decision 15: "allow_session" is removed and must be rejected at the host boundary.
+        assert!(
+            op(json!({"op": "provider_approval_respond", "turn_id": "t", "request_id": "r", "decision": "allow_session"})).is_err(),
+            "allow_session must be rejected"
+        );
     }
 
     #[test]

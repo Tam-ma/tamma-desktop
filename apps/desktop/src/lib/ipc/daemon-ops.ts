@@ -173,6 +173,8 @@ export type DaemonOp =
   | { op: "project_add"; drop_token?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
+  | { op: "repo_hygiene_status"; project_id: string }
+  | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
   | { op: "thread_fork"; parent_thread_id: string; role: string; task: string }
   | { op: "thread_cancel"; thread_id: string; reason?: string }
   | { op: "thread_merge_back"; thread_id: string }
@@ -273,7 +275,7 @@ export type DaemonOp =
 
 export type ProviderCredentialWire = { source: "inline"; value: string } | { source: "env"; var: string };
 
-export type ApprovalDecisionWire = "allow_once" | "allow_session" | "deny";
+export type ApprovalDecisionWire = "allow_once" | "deny";
 
 export type ComputerUseAction = "inspect" | "capture" | "press" | "set_value" | "pointer" | "key" | "scroll";
 

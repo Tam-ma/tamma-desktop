@@ -27,14 +27,17 @@ use serde_json::{json, Value};
 use tamma_core::ErrorCode;
 
 use crate::decision::{
-    action_entry_from_catalog, emit_decision_audit, AbstractContext, ActionEntry, ActionRef,
-    ActionTrait, AuditEvent, ChoiceId, ChoiceSet, DecisionCounts, DecisionKind, DecisionModule,
-    DecisionOutcome, DecisionReason, DecisionRequest, LocalContext, ALWAYS_HUMAN,
+    action_entry_from_catalog, emit_decision_audit, AbstractContext, ActionRef, AuditEvent,
+    ChoiceId, ChoiceSet, DecisionCounts, DecisionKind, DecisionModule, DecisionOutcome,
+    DecisionReason, DecisionRequest, LocalContext, ALWAYS_HUMAN,
 };
 use crate::docs::parse;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
-use crate::governance::{shipped_catalog, PEER_MESSAGE_ACTION_KEY};
+use crate::governance::{
+    shipped_catalog, shipped_matrix, LevelSource, PEER_MESSAGE_ACTION_KEY,
+    PEER_MESSAGE_REMOTE_ACTION_KEY,
+};
 use crate::ports::ChatRequest;
 use crate::service::{new_id, stable_id, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask, TaskItem, TaskResponse};
@@ -769,22 +772,26 @@ fn build_peer_decision_request(
 ) -> Result<(DecisionRequest, u8)> {
     let catalog = shipped_catalog();
     let policy = crate::policy::load_policy(tx)?;
-    let resolved = crate::policy::decide(tx, PEER_MESSAGE_ACTION_KEY)?;
+    let action_key = if remote {
+        PEER_MESSAGE_REMOTE_ACTION_KEY
+    } else {
+        PEER_MESSAGE_ACTION_KEY
+    };
+    let resolved = crate::policy::decide(tx, action_key)?;
     let dial = resolved.dial;
-    let (mut entry, category, mut traits) =
-        action_entry_from_catalog(catalog, &policy, PEER_MESSAGE_ACTION_KEY, dial);
-    // Sending to another computer ALWAYS asks the user, regardless of dial.
-    if remote {
-        entry = ActionEntry::known(
-            PEER_MESSAGE_ACTION_KEY,
-            "Send a message to a project on another computer.",
-            ALWAYS_HUMAN,
-        );
-        traits.insert(ActionTrait::AlwaysHuman);
-    }
+    let (entry, category, traits) = action_entry_from_catalog(catalog, &policy, action_key, dial);
     let level = entry.level.unwrap_or(ALWAYS_HUMAN);
-    let mut abstract_view = AbstractContext::new(&entry.action_id, category, level);
-    abstract_view.traits = traits;
+    let mut abstract_view = if let Some(act) = shipped_matrix().resolve_action(&entry.action_id) {
+        let src = if level == act.level {
+            LevelSource::Shipped
+        } else {
+            LevelSource::Override
+        };
+        AbstractContext::from_matrix_action(act, level, src)
+    } else {
+        AbstractContext::new(&entry.action_id, category, level)
+    };
+    abstract_view.traits.extend(traits);
     abstract_view.counts = DecisionCounts {
         actions: 1,
         ..Default::default()
@@ -1012,8 +1019,11 @@ impl Workflows {
                         p.from_project_id, p.to_project_id
                     )
                 };
-                let reason = if remote || decision.level >= ALWAYS_HUMAN {
+                let reason = if remote && decision.level >= ALWAYS_HUMAN {
                     "Sending messages to another computer always asks you first.".to_owned()
+                } else if remote {
+                    "Sending messages to another computer asks you at your current automation level."
+                        .to_owned()
                 } else {
                     "Sending a message to another project asks you at your current automation level."
                         .to_owned()
@@ -1038,9 +1048,13 @@ impl Workflows {
                             "level": decision.level,
                             "dial": dial,
                         }),
-                        action_key: PEER_MESSAGE_ACTION_KEY.to_owned(),
+                        action_key: if remote {
+                            PEER_MESSAGE_REMOTE_ACTION_KEY.to_owned()
+                        } else {
+                            PEER_MESSAGE_ACTION_KEY.to_owned()
+                        },
                         reason,
-                        always_escalate: remote || decision.level >= ALWAYS_HUMAN,
+                        always_escalate: decision.level >= ALWAYS_HUMAN,
                     },
                     &now,
                 )?;
@@ -1121,11 +1135,16 @@ impl Workflows {
             TaskResponse::Accept => (ChoiceId::allow_once(), DecisionOutcome::Proceed),
             _ => (ChoiceId::deny(), DecisionOutcome::Refuse),
         };
+        let audit_action_key = if task.action_key.trim().is_empty() {
+            PEER_MESSAGE_ACTION_KEY
+        } else {
+            task.action_key.as_str()
+        };
         let audit = AuditEvent::human_resolution(
             &task.project_id,
             &task.workflow_id,
             DecisionKind::ToolApproval,
-            PEER_MESSAGE_ACTION_KEY,
+            audit_action_key,
             "Send a message to another project's Tamma.",
             level,
             dial,

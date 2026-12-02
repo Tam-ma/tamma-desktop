@@ -15,9 +15,10 @@ use crate::documents::DocumentTypeKey;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
 use crate::governance::{
-    resolve_document_acceptance, resolve_threshold, shipped_catalog, validate_dial,
-    validate_policy, AutonomyPolicy, Decision, DocumentOverride, ResolvedThreshold, ALWAYS_HUMAN,
-    DIAL_MAX, DIAL_MIN,
+    action_levels_list, dial_summary, resolve_document_acceptance, resolve_threshold,
+    resolve_threshold_with, shipped_catalog, shipped_matrix, validate_dial, validate_policy,
+    AutonomyPolicy, Decision, DocumentOverride, LevelResolver, ResolvedThreshold, ShippedLevels,
+    ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN,
 };
 use crate::service::{receipt_lookup, receipt_store, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
@@ -50,6 +51,20 @@ pub fn tutorial_gated(mut policy: AutonomyPolicy) -> AutonomyPolicy {
         g.min_autonomy = None;
     }
     policy
+}
+
+/// Returns `resolver` once the tutorial is finished, or [`ShippedLevels`] while the tutorial
+/// gate is closed so any v2 [`LevelResolver`] overrides (PR 2) fall back to shipped levels
+/// alongside [`tutorial_gated`].
+pub fn tutorial_gated_resolver(
+    automation_allowed: bool,
+    resolver: &dyn LevelResolver,
+) -> &dyn LevelResolver {
+    if automation_allowed {
+        resolver
+    } else {
+        &ShippedLevels
+    }
 }
 
 /// The stored policy as the person set it (the shipped default until the first write). Only
@@ -88,20 +103,48 @@ fn store_policy(conn: &Connection, p: &AutonomyPolicy, now: &str) -> Result<()> 
     Ok(())
 }
 
-/// Routing decision for `action_key` under the current policy (`document-type:*` keys use the
-/// per-document dial / acceptor override).
-pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThreshold> {
-    let policy = load_policy(conn)?;
+/// Maps either `document-type:<wire>` or v2 `doc.accept.<snake>` to its [`DocumentTypeKey`].
+fn document_type_from_action_key(action_key: &str) -> Option<DocumentTypeKey> {
     if let Some(wire) = action_key.strip_prefix("document-type:") {
-        if let Ok(key) = DocumentTypeKey::parse(wire) {
-            return Ok(resolve_document_acceptance(shipped_catalog(), &policy, key).0);
-        }
+        return DocumentTypeKey::parse(wire).ok();
     }
-    Ok(resolve_threshold(
+    if let Some(snake) = action_key.strip_prefix("doc.accept.") {
+        let wire = snake.replace('_', "-");
+        return DocumentTypeKey::parse(&wire).ok();
+    }
+    None
+}
+
+/// Routing decision for `action_key` under the current policy (accepts both v2 IDs and
+/// legacy v1 aliases; `document-type:*` / `doc.accept.*` honor any saved document override).
+pub(crate) fn decide(conn: &Connection, action_key: &str) -> Result<ResolvedThreshold> {
+    decide_with_resolver(conn, action_key, &ShippedLevels)
+}
+
+/// Like [`decide`], routing through a pluggable v2 [`LevelResolver`] while enforcing the
+/// tutorial gate on both the policy dial and the level resolver.
+pub fn decide_with_resolver(
+    conn: &Connection,
+    action_key: &str,
+    resolver: &dyn LevelResolver,
+) -> Result<ResolvedThreshold> {
+    let allowed = crate::tutorial::automation_allowed(conn)?;
+    let stored = load_stored_policy(conn)?;
+    let policy = if allowed {
+        stored
+    } else {
+        tutorial_gated(stored)
+    };
+    let effective_resolver = tutorial_gated_resolver(allowed, resolver);
+    if let Some(key) = document_type_from_action_key(action_key) {
+        return Ok(resolve_document_acceptance(shipped_catalog(), &policy, key).0);
+    }
+    Ok(resolve_threshold_with(
         shipped_catalog(),
         &policy,
         action_key,
         policy.global_dial,
+        effective_resolver,
     ))
 }
 
@@ -317,6 +360,9 @@ impl Workflows {
             "policy_generation": policy.policy_generation,
             "policy": policy,
             "catalog_version": shipped_catalog().catalog_version,
+            "matrix_version": shipped_matrix().version,
+            "levels": action_levels_list(),
+            "dial_summary": dial_summary(),
         }))
     }
 
@@ -667,11 +713,9 @@ impl Workflows {
                 o.autonomy = None;
             }
         }
-        if let Some(wire) = p.action_key.strip_prefix("document-type:") {
-            if let Ok(key) = DocumentTypeKey::parse(wire) {
-                let (r, ov) = resolve_document_acceptance(shipped_catalog(), &policy, key);
-                return Ok(resolved_json(&r, ov.as_ref()));
-            }
+        if let Some(key) = document_type_from_action_key(&p.action_key) {
+            let (r, ov) = resolve_document_acceptance(shipped_catalog(), &policy, key);
+            return Ok(resolved_json(&r, ov.as_ref()));
         }
         let r = resolve_threshold(
             shipped_catalog(),

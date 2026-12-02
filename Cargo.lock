@@ -3360,6 +3360,9 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "tempfile",
+ "thiserror 2.0.21",
+ "toml 0.9.12+spec-1.1.0",
+ "tracing",
  "uuid",
 ]
 
@@ -3372,6 +3375,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tamma-core",
+ "tamma-sensitive-paths",
  "tempfile",
  "thiserror 2.0.21",
  "uuid",
@@ -3496,6 +3500,10 @@ dependencies = [
  "x25519-dalek",
  "zeroize",
 ]
+
+[[package]]
+name = "tamma-sensitive-paths"
+version = "0.1.0"
 
 [[package]]
 name = "tamma-store"

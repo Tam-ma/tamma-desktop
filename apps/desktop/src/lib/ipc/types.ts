@@ -424,6 +424,16 @@ export interface WorkflowStageState {
   failure?: { code: string; message: string; details: unknown };
 }
 
+/** The latest repository check for a project: an outcome and counts, never paths. */
+export interface RepoHygieneState {
+  /** `clean` · `fixed` · `needs-you` · `secret-tracked-rotate` · `failed` · `running`. */
+  outcome: string;
+  secret: number;
+  generated: number;
+  local: number;
+  trackedSecret: number;
+}
+
 export interface WorkflowRunState {
   workflowId: string;
   projectId: string;

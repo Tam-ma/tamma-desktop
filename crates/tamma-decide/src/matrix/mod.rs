@@ -1,0 +1,970 @@
+//! Action levels v2 matrix loader, §11 validator, alias resolver, `effective_level` hook,
+//! matching engine, and R3 fallback hit logging.
+//!
+//! Embedded from `action-matrix-v2.toml` (schema `tamma.action-matrix/2`).
+
+mod matcher;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Debug;
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN};
+use crate::state::ToolKind;
+
+pub use matcher::{classify_call, classify_step, Classification, FactSet, MatchContext, ToolCall};
+
+/// Embedded shipped v2 action matrix TOML.
+pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");
+
+/// Required schema identifier for the v2 matrix loader.
+pub const EXPECTED_SCHEMA: &str = "tamma.action-matrix/2";
+
+/// Default automation dial for new users (owner answer v2-2).
+pub const DIAL_DEFAULT_V2: u8 = 75;
+
+/// Fallback actions tracked by requirement R3 (logged with abstract shape only).
+pub const R3_FALLBACK_ACTIONS: &[&str] = &[
+    "shell.run",
+    "shell.run.elevated",
+    "mcp.unclassified",
+    "fs.read.outside",
+];
+
+/// Closed scope vocabulary (§3 & §12).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionScope {
+    Run,
+    Project,
+    Tamma,
+    Machine,
+    RemoteOwn,
+    Team,
+    Account,
+    Public,
+    Production,
+    #[default]
+    Unknown,
+}
+
+impl ActionScope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Run => "run",
+            Self::Project => "project",
+            Self::Tamma => "tamma",
+            Self::Machine => "machine",
+            Self::RemoteOwn => "remote_own",
+            Self::Team => "team",
+            Self::Account => "account",
+            Self::Public => "public",
+            Self::Production => "production",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Reversibility classification (§3 & §12).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionUndo {
+    Easy,
+    Hard,
+    #[default]
+    None,
+}
+
+impl ActionUndo {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Easy => "easy",
+            Self::Hard => "hard",
+            Self::None => "none",
+        }
+    }
+}
+
+/// Blast radius / who else the action touches (§3 & §12).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionAffects {
+    Nobody,
+    #[default]
+    User,
+    Team,
+    Public,
+    Customers,
+}
+
+impl ActionAffects {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Nobody => "nobody",
+            Self::User => "user",
+            Self::Team => "team",
+            Self::Public => "public",
+            Self::Customers => "customers",
+        }
+    }
+}
+
+/// Coarse cost tier (§12).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionCost {
+    #[default]
+    None,
+    Low,
+    Medium,
+    High,
+}
+
+impl ActionCost {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Where an effective level came from (§12).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum LevelSource {
+    #[default]
+    Shipped,
+    Override,
+}
+
+impl LevelSource {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shipped => "shipped",
+            Self::Override => "override",
+        }
+    }
+}
+
+/// How the local matcher classified an action (§12).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchedBy {
+    #[default]
+    Rule,
+    Orchestrator,
+    Fallback,
+    UserLabel,
+}
+
+impl MatchedBy {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Rule => "rule",
+            Self::Orchestrator => "orchestrator",
+            Self::Fallback => "fallback",
+            Self::UserLabel => "user_label",
+        }
+    }
+}
+
+/// Matrix action flags (§12).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatrixFlag {
+    ReadOnly,
+    Mutating,
+    Command,
+    Destructive,
+    Network,
+    Secret,
+    Elevated,
+    Persistent,
+    Unattended,
+}
+
+impl MatrixFlag {
+    pub const fn to_action_trait(self) -> ActionTrait {
+        match self {
+            Self::ReadOnly => ActionTrait::ReadOnly,
+            Self::Mutating => ActionTrait::Mutating,
+            Self::Command => ActionTrait::Command,
+            Self::Destructive => ActionTrait::Destructive,
+            Self::Network => ActionTrait::Network,
+            Self::Secret => ActionTrait::Secret,
+            Self::Elevated => ActionTrait::Elevated,
+            Self::Persistent => ActionTrait::Persistent,
+            Self::Unattended => ActionTrait::Unattended,
+        }
+    }
+}
+
+/// `[dial]` section of `action-matrix-v2.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DialSpec {
+    pub min: u8,
+    pub max: u8,
+    pub default: u8,
+    pub never: u8,
+}
+
+/// One entry in `[facts]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactSpec {
+    pub values: String,
+    pub when_unknown: String,
+}
+
+/// `[wrappers]` section of `action-matrix-v2.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrappersSpec {
+    #[serde(default)]
+    pub strip: Vec<String>,
+    #[serde(default)]
+    pub elevate: Vec<String>,
+    #[serde(default)]
+    pub opaque: Vec<String>,
+}
+
+/// Subset of `[overrides]` needed by the loader validator (R4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OverridesSpec {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub locked: Vec<String>,
+}
+
+/// Action traits from `[[action]].traits`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixTraits {
+    pub group: String,
+    pub scope: ActionScope,
+    pub undo: ActionUndo,
+    pub affects: ActionAffects,
+    pub cost: ActionCost,
+    #[serde(default)]
+    pub flags: Vec<MatrixFlag>,
+}
+
+impl MatrixTraits {
+    pub fn category(&self) -> ActionCategory {
+        ActionCategory::from_group(&self.group)
+    }
+
+    pub fn to_action_traits(&self) -> BTreeSet<ActionTrait> {
+        self.flags.iter().map(|f| f.to_action_trait()).collect()
+    }
+}
+
+/// Value in an action's `when = { ... }` table (string or bool in TOML).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum WhenValue {
+    Bool(bool),
+    Str(String),
+}
+
+impl WhenValue {
+    pub fn as_normalized(&self) -> String {
+        match self {
+            Self::Bool(true) => "true".to_owned(),
+            Self::Bool(false) => "false".to_owned(),
+            Self::Str(s) => s.trim().to_ascii_lowercase(),
+        }
+    }
+}
+
+/// One off-the-dial `[[plumbing]]` entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlumbingEntry {
+    pub id: String,
+    pub about: String,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// One `[[action]]` entry from `action-matrix-v2.toml`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixAction {
+    pub id: String,
+    pub level: u8,
+    pub about: String,
+    #[serde(default)]
+    pub examples: Vec<String>,
+    #[serde(default, rename = "match")]
+    pub match_rules: Vec<String>,
+    #[serde(default)]
+    pub when: BTreeMap<String, WhenValue>,
+    #[serde(default)]
+    pub judged: bool,
+    #[serde(default)]
+    pub locked: bool,
+    pub traits: MatrixTraits,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub carved_from: Vec<String>,
+    #[serde(default)]
+    pub renamed_from: Option<String>,
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+/// Raw deserialized TOML document before validation and indexing.
+#[derive(Debug, Deserialize)]
+struct RawMatrix {
+    schema: String,
+    version: u32,
+    dial: DialSpec,
+    #[serde(default)]
+    facts: BTreeMap<String, FactSpec>,
+    #[serde(default)]
+    fallback: BTreeMap<String, String>,
+    #[serde(default)]
+    wrappers: WrappersSpec,
+    #[serde(default)]
+    overrides: OverridesSpec,
+    #[serde(default)]
+    plumbing: Vec<PlumbingEntry>,
+    #[serde(default)]
+    action: Vec<MatrixAction>,
+}
+
+/// §11 validation and parse errors returned by [`ActionMatrix::from_toml`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MatrixError {
+    #[error("failed to parse action matrix TOML: {0}")]
+    Parse(String),
+    #[error("unknown action matrix schema `{got}` (expected `{EXPECTED_SCHEMA}`)")]
+    UnknownSchema { got: String },
+    #[error(
+        "invalid dial bounds in matrix: min={min}, max={max}, default={default}, never={never}"
+    )]
+    InvalidDial {
+        min: u8,
+        max: u8,
+        default: u8,
+        never: u8,
+    },
+    #[error("duplicate matrix entry id `{id}`")]
+    DuplicateId { id: String },
+    #[error("action `{id}` has out-of-range level {level} (expected 1..={ALWAYS_HUMAN})")]
+    InvalidLevel { id: String, level: u8 },
+    #[error("action `{action}` references unknown `when` fact `{fact}` not defined in [facts]")]
+    UnknownFact { action: String, fact: String },
+    #[error("old key `{alias}` appears in multiple aliases lists (`{first}` and `{second}`)")]
+    DuplicateAlias {
+        alias: String,
+        first: String,
+        second: String,
+    },
+    #[error("action `{id}` has neither a match rule nor `judged = true`")]
+    UnmatchableAction { id: String },
+    #[error("action `{id}` has a bare `Bash(*)` rule without a `when` guard")]
+    UnconstrainedBashWildcard { id: String },
+    #[error("locked action `{id}` has level {level} (locked actions must be {ALWAYS_HUMAN})")]
+    LockedActionNotAlwaysAsk { id: String, level: u8 },
+    #[error(
+        "[overrides].locked references `{id}` which is not a locked level-{ALWAYS_HUMAN} action"
+    )]
+    InvalidLockedListEntry { id: String },
+    #[error("[fallback] entry `{key}` references unknown action `{target}`")]
+    UnknownFallbackTarget { key: String, target: String },
+    #[error("action `{id}` has unknown trait group `{group}`")]
+    UnknownGroup { id: String, group: String },
+}
+
+/// Resolution result for any v2 id or v1 alias.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatrixLookup<'a> {
+    Action(&'a MatrixAction),
+    Plumbing(&'a PlumbingEntry),
+}
+
+/// Hook for resolving effective action levels.
+///
+/// In PR 1, [`ShippedLevels`] always returns the shipped level from the matrix.
+/// PR 2 plugs account-synced overrides into this hook without changing call sites.
+pub trait LevelResolver: Debug + Send + Sync {
+    /// Returns `(effective_level, source)` for canonical v2 `action_id`.
+    /// Callers also enforce that locked actions never drop below `ALWAYS_HUMAN`.
+    fn effective_level(&self, matrix: &ActionMatrix, action_id: &str) -> Option<(u8, LevelSource)>;
+}
+
+/// Default PR 1 resolver returning the shipped matrix level with [`LevelSource::Shipped`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ShippedLevels;
+
+impl LevelResolver for ShippedLevels {
+    fn effective_level(&self, matrix: &ActionMatrix, action_id: &str) -> Option<(u8, LevelSource)> {
+        let action = matrix.action_by_id(action_id)?;
+        Some((action.level, LevelSource::Shipped))
+    }
+}
+
+/// Abstract shape recorded for every R3 fallback hit (`shell.run`, `shell.run.elevated`,
+/// `mcp.unclassified`, `fs.read.outside`).
+///
+/// Contains zero commands, paths, server/tool names, arguments, or `when` facts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FallbackHit {
+    pub action_id: String,
+    pub level: u8,
+    pub tool_kind: ToolKind,
+    pub matched_by: MatchedBy,
+    pub scope: ActionScope,
+    pub elevated: bool,
+    pub sandboxed: bool,
+    pub opaque_wrapper: bool,
+    pub parts: u16,
+    pub facts_unknown: u16,
+}
+
+/// Returns `true` when `action_id` is one of the four R3 fallback actions.
+pub fn is_r3_fallback_action(action_id: &str) -> bool {
+    R3_FALLBACK_ACTIONS.contains(&action_id)
+}
+
+/// Emits a structured abstract-only log line for an R3 fallback hit.
+pub fn log_fallback_hit(hit: &FallbackHit) {
+    tracing::info!(
+        target: "tamma::governance::fallback",
+        action_id = %hit.action_id,
+        level = hit.level,
+        tool_kind = ?hit.tool_kind,
+        matched_by = hit.matched_by.as_str(),
+        scope = hit.scope.as_str(),
+        elevated = hit.elevated,
+        sandboxed = hit.sandboxed,
+        opaque_wrapper = hit.opaque_wrapper,
+        parts = hit.parts,
+        facts_unknown = hit.facts_unknown,
+        "action-levels fallback hit"
+    );
+}
+
+/// Loaded, validated, and indexed v2 action matrix.
+#[derive(Debug, Clone)]
+pub struct ActionMatrix {
+    pub schema: String,
+    pub version: u32,
+    pub dial: DialSpec,
+    pub facts: BTreeMap<String, FactSpec>,
+    pub fallback: BTreeMap<String, String>,
+    pub wrappers: WrappersSpec,
+    pub overrides: OverridesSpec,
+    pub plumbing: Vec<PlumbingEntry>,
+    pub actions: Vec<MatrixAction>,
+    action_index: HashMap<String, usize>,
+    plumbing_index: HashMap<String, usize>,
+    alias_to_action: HashMap<String, usize>,
+    alias_to_plumbing: HashMap<String, usize>,
+}
+
+const VALID_GROUPS: &[&str] = &[
+    "planning-and-analysis",
+    "authoring",
+    "review-and-acceptance",
+    "docs",
+    "code-read",
+    "code-write",
+    "command-execution",
+    "ci-and-test",
+    "source-control-read",
+    "source-control-write",
+    "issue-tracking",
+    "deploy-control",
+    "external-comms",
+    "model-invocation",
+    "secrets",
+    "platform-automation",
+];
+
+fn is_bare_bash_wildcard(rule: &str) -> bool {
+    let trimmed = rule.trim();
+    let Some(inner) = trimmed
+        .strip_prefix("Bash(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    matches!(inner.trim(), "*" | ":*" | "*:*")
+}
+
+impl ActionMatrix {
+    /// Parses and validates a v2 matrix TOML string according to §11.
+    pub fn from_toml(toml_src: &str) -> Result<Self, MatrixError> {
+        let raw: RawMatrix =
+            toml::from_str(toml_src).map_err(|e| MatrixError::Parse(e.to_string()))?;
+
+        if raw.schema != EXPECTED_SCHEMA {
+            return Err(MatrixError::UnknownSchema { got: raw.schema });
+        }
+        if raw.dial.min != DIAL_MIN
+            || raw.dial.max != DIAL_MAX
+            || raw.dial.never != ALWAYS_HUMAN
+            || raw.dial.default < raw.dial.min
+            || raw.dial.default > raw.dial.max
+        {
+            return Err(MatrixError::InvalidDial {
+                min: raw.dial.min,
+                max: raw.dial.max,
+                default: raw.dial.default,
+                never: raw.dial.never,
+            });
+        }
+
+        let mut seen_ids = BTreeSet::new();
+        let mut alias_owner: HashMap<String, String> = HashMap::new();
+        let mut action_index = HashMap::with_capacity(raw.action.len());
+        let mut plumbing_index = HashMap::with_capacity(raw.plumbing.len());
+        let mut alias_to_action = HashMap::new();
+        let mut alias_to_plumbing = HashMap::new();
+
+        for (idx, p) in raw.plumbing.iter().enumerate() {
+            if !seen_ids.insert(p.id.clone()) {
+                return Err(MatrixError::DuplicateId { id: p.id.clone() });
+            }
+            plumbing_index.insert(p.id.clone(), idx);
+            for alias in &p.aliases {
+                if let Some(first) = alias_owner.insert(alias.clone(), p.id.clone()) {
+                    return Err(MatrixError::DuplicateAlias {
+                        alias: alias.clone(),
+                        first,
+                        second: p.id.clone(),
+                    });
+                }
+                alias_to_plumbing.insert(alias.clone(), idx);
+            }
+        }
+
+        for (idx, a) in raw.action.iter().enumerate() {
+            if !seen_ids.insert(a.id.clone()) {
+                return Err(MatrixError::DuplicateId { id: a.id.clone() });
+            }
+            if !(1..=ALWAYS_HUMAN).contains(&a.level) {
+                return Err(MatrixError::InvalidLevel {
+                    id: a.id.clone(),
+                    level: a.level,
+                });
+            }
+            if !VALID_GROUPS.contains(&a.traits.group.as_str()) {
+                return Err(MatrixError::UnknownGroup {
+                    id: a.id.clone(),
+                    group: a.traits.group.clone(),
+                });
+            }
+            if a.match_rules.is_empty() && !a.judged {
+                return Err(MatrixError::UnmatchableAction { id: a.id.clone() });
+            }
+            for fact_key in a.when.keys() {
+                if !raw.facts.contains_key(fact_key) {
+                    return Err(MatrixError::UnknownFact {
+                        action: a.id.clone(),
+                        fact: fact_key.clone(),
+                    });
+                }
+            }
+            if a.when.is_empty() && a.match_rules.iter().any(|r| is_bare_bash_wildcard(r)) {
+                return Err(MatrixError::UnconstrainedBashWildcard { id: a.id.clone() });
+            }
+            if a.locked && a.level != ALWAYS_HUMAN {
+                return Err(MatrixError::LockedActionNotAlwaysAsk {
+                    id: a.id.clone(),
+                    level: a.level,
+                });
+            }
+            action_index.insert(a.id.clone(), idx);
+            for alias in &a.aliases {
+                if let Some(first) = alias_owner.insert(alias.clone(), a.id.clone()) {
+                    return Err(MatrixError::DuplicateAlias {
+                        alias: alias.clone(),
+                        first,
+                        second: a.id.clone(),
+                    });
+                }
+                alias_to_action.insert(alias.clone(), idx);
+            }
+        }
+
+        // R4: verify [overrides].locked matches the locked level-101 actions.
+        for locked_id in &raw.overrides.locked {
+            let Some(&idx) = action_index.get(locked_id) else {
+                return Err(MatrixError::InvalidLockedListEntry {
+                    id: locked_id.clone(),
+                });
+            };
+            let act = &raw.action[idx];
+            if !act.locked || act.level != ALWAYS_HUMAN {
+                return Err(MatrixError::LockedActionNotAlwaysAsk {
+                    id: act.id.clone(),
+                    level: act.level,
+                });
+            }
+        }
+
+        // Verify every [fallback] target exists in [[action]].
+        for (key, target) in &raw.fallback {
+            if !action_index.contains_key(target) {
+                return Err(MatrixError::UnknownFallbackTarget {
+                    key: key.clone(),
+                    target: target.clone(),
+                });
+            }
+        }
+
+        Ok(Self {
+            schema: raw.schema,
+            version: raw.version,
+            dial: raw.dial,
+            facts: raw.facts,
+            fallback: raw.fallback,
+            wrappers: raw.wrappers,
+            overrides: raw.overrides,
+            plumbing: raw.plumbing,
+            actions: raw.action,
+            action_index,
+            plumbing_index,
+            alias_to_action,
+            alias_to_plumbing,
+        })
+    }
+
+    /// Looks up a canonical v2 action by its exact v2 ID.
+    pub fn action_by_id(&self, id: &str) -> Option<&MatrixAction> {
+        self.action_index.get(id).map(|&idx| &self.actions[idx])
+    }
+
+    /// Looks up a canonical v2 action by either its v2 ID or any v1 alias.
+    pub fn resolve_action(&self, id_or_alias: &str) -> Option<&MatrixAction> {
+        if let Some(a) = self.action_by_id(id_or_alias) {
+            return Some(a);
+        }
+        self.alias_to_action
+            .get(id_or_alias)
+            .map(|&idx| &self.actions[idx])
+    }
+
+    /// Looks up a plumbing entry by its v2 ID or any v1 alias.
+    pub fn resolve_plumbing(&self, id_or_alias: &str) -> Option<&PlumbingEntry> {
+        if let Some(&idx) = self.plumbing_index.get(id_or_alias) {
+            return Some(&self.plumbing[idx]);
+        }
+        self.alias_to_plumbing
+            .get(id_or_alias)
+            .map(|&idx| &self.plumbing[idx])
+    }
+
+    /// Looks up either an action or a plumbing entry by v2 ID or v1 alias.
+    pub fn resolve(&self, id_or_alias: &str) -> Option<MatrixLookup<'_>> {
+        if let Some(a) = self.resolve_action(id_or_alias) {
+            return Some(MatrixLookup::Action(a));
+        }
+        self.resolve_plumbing(id_or_alias)
+            .map(MatrixLookup::Plumbing)
+    }
+
+    /// Resolves any v2 ID or v1 alias to its canonical v2 ID (action or plumbing).
+    pub fn canonical_id<'a>(&'a self, id_or_alias: &str) -> Option<&'a str> {
+        match self.resolve(id_or_alias)? {
+            MatrixLookup::Action(a) => Some(a.id.as_str()),
+            MatrixLookup::Plumbing(p) => Some(p.id.as_str()),
+        }
+    }
+
+    /// Returns the static canonical v2 action ID for a known action (or v1 alias).
+    /// Returns `None` for unknown IDs so arbitrary strings can never cross the Jev boundary.
+    pub fn canonical_action_id<'a>(&'a self, id_or_alias: &str) -> Option<&'a str> {
+        self.resolve_action(id_or_alias).map(|a| a.id.as_str())
+    }
+
+    /// Returns `(effective_level, source)` for an action (accepts v2 ID or v1 alias).
+    ///
+    /// In PR 1 this returns the shipped level with [`LevelSource::Shipped`].
+    /// PR 2 plugs account overrides via [`Self::effective_level_with`].
+    pub fn effective_level(&self, action: &str) -> Option<(u8, LevelSource)> {
+        self.effective_level_with(action, &ShippedLevels)
+    }
+
+    /// Resolves `(effective_level, source)` through a pluggable [`LevelResolver`].
+    ///
+    /// Locked actions are always pinned to `(ALWAYS_HUMAN, LevelSource::Shipped)` regardless
+    /// of what `resolver` returns (R4 defense in depth).
+    pub fn effective_level_with(
+        &self,
+        action: &str,
+        resolver: &dyn LevelResolver,
+    ) -> Option<(u8, LevelSource)> {
+        let entry = self.resolve_action(action)?;
+        if entry.locked {
+            return Some((ALWAYS_HUMAN, LevelSource::Shipped));
+        }
+        let (lvl, source) = resolver.effective_level(self, &entry.id)?;
+        Some((lvl.clamp(1, ALWAYS_HUMAN), source))
+    }
+
+    /// Returns the fallback action for a `[fallback]` key (e.g. `"Bash"`, `"Bash.elevated"`, `"Read"`).
+    pub fn fallback_action(&self, key: &str) -> Option<&MatrixAction> {
+        let id = self.fallback.get(key)?;
+        self.action_by_id(id)
+    }
+
+    /// Evaluates the highest effective level across a slice of action IDs (or aliases).
+    /// Returns `None` if `actions` is empty or any action is unknown (fail closed).
+    pub fn highest_effective_level<'a>(
+        &'a self,
+        actions: &[&str],
+        resolver: &dyn LevelResolver,
+    ) -> Option<(&'a MatrixAction, u8, LevelSource)> {
+        let mut best: Option<(&'a MatrixAction, u8, LevelSource)> = None;
+        for &action_key in actions {
+            let entry = self.resolve_action(action_key)?;
+            let (lvl, src) = self.effective_level_with(&entry.id, resolver)?;
+            if best.is_none_or(|(_, best_lvl, _)| lvl > best_lvl) {
+                best = Some((entry, lvl, src));
+            }
+        }
+        best
+    }
+}
+
+/// Returns the shipped, validated v2 action matrix (parsed once on first access).
+pub fn shipped_matrix() -> &'static ActionMatrix {
+    static MATRIX: LazyLock<ActionMatrix> = LazyLock::new(|| {
+        ActionMatrix::from_toml(ACTION_MATRIX_V2_TOML)
+            .expect("shipped action-matrix-v2.toml must satisfy §11 validation")
+    });
+    &MATRIX
+}
+
+/// Convenience hook: effective level for `action` against the shipped matrix.
+pub fn effective_level(action: &str) -> Option<(u8, LevelSource)> {
+    shipped_matrix().effective_level(action)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_matrix_loads_and_validates_cleanly() {
+        let m = shipped_matrix();
+        assert_eq!(m.schema, EXPECTED_SCHEMA);
+        assert_eq!(m.version, 2);
+        assert_eq!(m.dial.min, 0);
+        assert_eq!(m.dial.max, 100);
+        assert_eq!(m.dial.default, 75);
+        assert_eq!(m.dial.never, 101);
+        assert_eq!(m.actions.len(), 267);
+        assert_eq!(m.plumbing.len(), 6);
+        assert_eq!(m.facts.len(), 35);
+
+        let always_ask_count = m.actions.iter().filter(|a| a.level == ALWAYS_HUMAN).count();
+        assert_eq!(always_ask_count, 41);
+
+        let locked: Vec<&str> = m
+            .actions
+            .iter()
+            .filter(|a| a.locked)
+            .map(|a| a.id.as_str())
+            .collect();
+        assert_eq!(
+            locked,
+            vec![
+                "account.credentials.change",
+                "fs.write.agent_permissions",
+                "governance.change",
+            ]
+        );
+    }
+
+    #[test]
+    fn effective_level_hook_returns_shipped_and_enforces_locks() {
+        let m = shipped_matrix();
+        assert_eq!(
+            m.effective_level("git.push"),
+            Some((60, LevelSource::Shipped))
+        );
+        assert_eq!(
+            m.effective_level("effect:git.push"),
+            Some((60, LevelSource::Shipped))
+        );
+        assert_eq!(
+            m.effective_level("forge.pr.create"),
+            Some((65, LevelSource::Shipped))
+        );
+        assert_eq!(
+            m.effective_level("governance.change"),
+            Some((101, LevelSource::Shipped))
+        );
+
+        // Even a custom resolver attempting to lower a locked action cannot lower it below 101.
+        #[derive(Debug)]
+        struct LooseResolver;
+        impl LevelResolver for LooseResolver {
+            fn effective_level(&self, _m: &ActionMatrix, _id: &str) -> Option<(u8, LevelSource)> {
+                Some((10, LevelSource::Override))
+            }
+        }
+        assert_eq!(
+            m.effective_level_with("git.push", &LooseResolver),
+            Some((10, LevelSource::Override))
+        );
+        for locked in [
+            "governance.change",
+            "fs.write.agent_permissions",
+            "account.credentials.change",
+        ] {
+            assert_eq!(
+                m.effective_level_with(locked, &LooseResolver),
+                Some((ALWAYS_HUMAN, LevelSource::Shipped)),
+                "locked action {locked} must remain 101"
+            );
+        }
+    }
+
+    fn minimal_valid_matrix() -> String {
+        r#"
+schema  = "tamma.action-matrix/2"
+version = 2
+
+[dial]
+min = 0
+max = 100
+default = 75
+never = 101
+
+[facts]
+"sandbox" = { values = "verified | none", when_unknown = "none" }
+
+[fallback]
+"Bash" = "shell.run"
+
+[wrappers]
+strip = ["env"]
+elevate = ["sudo"]
+opaque = ["sh -c"]
+
+[overrides]
+enabled = true
+locked = ["governance.change"]
+
+[[action]]
+id = "shell.run"
+level = 85
+about = "Fallback command"
+judged = true
+traits = { group = "command-execution", scope = "machine", undo = "hard", affects = "user", cost = "none", flags = ["command"] }
+aliases = ["tool:shell_execute"]
+
+[[action]]
+id = "governance.change"
+level = 101
+about = "Change controls"
+match = ["Bash(tamma dial*)"]
+locked = true
+traits = { group = "platform-automation", scope = "account", undo = "hard", affects = "user", cost = "none", flags = ["mutating"] }
+aliases = ["platform-task:governance.policy.update"]
+"#
+        .to_owned()
+    }
+
+    #[test]
+    fn loader_accepts_minimal_valid_matrix() {
+        assert!(ActionMatrix::from_toml(&minimal_valid_matrix()).is_ok());
+    }
+
+    #[test]
+    fn loader_refuses_unknown_schema() {
+        let bad = minimal_valid_matrix().replace("tamma.action-matrix/2", "tamma.action-matrix/99");
+        assert!(matches!(
+            ActionMatrix::from_toml(&bad),
+            Err(MatrixError::UnknownSchema { .. })
+        ));
+    }
+
+    #[test]
+    fn loader_refuses_unknown_when_fact() {
+        let bad = format!(
+            "{}\n[[action]]\nid = \"bad.fact\"\nlevel = 20\nabout = \"x\"\nmatch = [\"Bash(foo*)\"]\nwhen = {{ \"not.a.fact\" = \"yes\" }}\ntraits = {{ group = \"code-read\", scope = \"run\", undo = \"easy\", affects = \"nobody\", cost = \"none\", flags = [\"read_only\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(matches!(
+            ActionMatrix::from_toml(&bad),
+            Err(MatrixError::UnknownFact { fact, .. }) if fact == "not.a.fact"
+        ));
+    }
+
+    #[test]
+    fn loader_refuses_duplicate_alias() {
+        let bad = format!(
+            "{}\n[[action]]\nid = \"dup.alias\"\nlevel = 20\nabout = \"x\"\nmatch = [\"Bash(foo*)\"]\naliases = [\"tool:shell_execute\"]\ntraits = {{ group = \"code-read\", scope = \"run\", undo = \"easy\", affects = \"nobody\", cost = \"none\", flags = [\"read_only\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(matches!(
+            ActionMatrix::from_toml(&bad),
+            Err(MatrixError::DuplicateAlias { alias, .. }) if alias == "tool:shell_execute"
+        ));
+    }
+
+    #[test]
+    fn loader_refuses_action_without_match_or_judged() {
+        let bad = format!(
+            "{}\n[[action]]\nid = \"no.match\"\nlevel = 20\nabout = \"x\"\ntraits = {{ group = \"code-read\", scope = \"run\", undo = \"easy\", affects = \"nobody\", cost = \"none\", flags = [\"read_only\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(matches!(
+            ActionMatrix::from_toml(&bad),
+            Err(MatrixError::UnmatchableAction { id }) if id == "no.match"
+        ));
+    }
+
+    #[test]
+    fn loader_refuses_bare_bash_wildcard_without_when() {
+        let bad = format!(
+            "{}\n[[action]]\nid = \"too.broad\"\nlevel = 20\nabout = \"x\"\nmatch = [\"Bash(*)\"]\ntraits = {{ group = \"command-execution\", scope = \"run\", undo = \"easy\", affects = \"nobody\", cost = \"none\", flags = [\"command\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(matches!(
+            ActionMatrix::from_toml(&bad),
+            Err(MatrixError::UnconstrainedBashWildcard { id }) if id == "too.broad"
+        ));
+    }
+
+    #[test]
+    fn loader_allows_bash_wildcard_with_when_guard() {
+        let ok = format!(
+            "{}\n[[action]]\nid = \"sandboxed\"\nlevel = 40\nabout = \"x\"\nmatch = [\"Bash(*)\"]\nwhen = {{ \"sandbox\" = \"verified\" }}\ntraits = {{ group = \"command-execution\", scope = \"run\", undo = \"easy\", affects = \"nobody\", cost = \"none\", flags = [\"command\"] }}\n",
+            minimal_valid_matrix()
+        );
+        assert!(ActionMatrix::from_toml(&ok).is_ok());
+    }
+
+    #[test]
+    fn loader_refuses_locked_action_whose_level_is_not_101() {
+        let bad = minimal_valid_matrix().replace("level = 101", "level = 90");
+        assert!(matches!(
+            ActionMatrix::from_toml(&bad),
+            Err(MatrixError::LockedActionNotAlwaysAsk { id, level: 90 }) if id == "governance.change"
+        ));
+    }
+}

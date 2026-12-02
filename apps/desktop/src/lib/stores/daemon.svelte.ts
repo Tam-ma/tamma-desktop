@@ -42,7 +42,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import { normalizeValidation } from "../config/layers";
 import { modelChoices, type ModelChoice } from "../config/settings-routing";
 import { TASK_KINDS, parseToml, validateConfig } from "../config/studio";
-import { arr, b, n, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
+import { arr, b, n, nOrNull, obj, s, sOrNull, type ChatModelPick, type DaemonOp, type SettingsEntry, type TurnOptions } from "../ipc/daemon-ops";
 import { normalizeLawhDecision, normalizeLawhDecisionList } from "../lawh/decisions";
 import { providerLabel } from "../usage/model";
 import { accountLabel, catalogFromAccounts, type CatalogAccount } from "../chat/model-picker";
@@ -50,6 +50,7 @@ import {
   AUTONOMY_MAX,
   AUTONOMY_MIN,
   DEFAULT_AGENT_MESSAGING_SETTINGS,
+  type ActionClassThreshold,
   type AgentMessagingSettings,
   type CommandArgs,
   type CommandName,
@@ -61,7 +62,7 @@ import {
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
-import { applyBatch, initialDaemonState, type DaemonState, type Effect } from "./reducer";
+import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
 
@@ -351,7 +352,20 @@ export class DaemonStore {
       this.markAgentMessagesRead(projectId);
       // Each project can chat with its own model, so the composer's label follows it.
       if (changed && this.isLive) void this.loadChatProvider().catch(() => {});
+      if (changed && this.isLive) void this.checkRepository(projectId, "project-opened").catch(() => {});
     }
+  }
+
+  /** Runs the repository check (`project-opened` is skipped after a recent run). */
+  async checkRepository(projectId: string, trigger: "project-opened" | "chat-request"): Promise<void> {
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (!project?.registered || project.scratch) return;
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_run", project_id: projectId, trigger })));
+  }
+
+  /** Loads the latest repository check for a project. */
+  async loadRepoHygiene(projectId: string): Promise<void> {
+    recordRepoHygiene(this.state, projectId, obj(await this.call({ op: "repo_hygiene_status", project_id: projectId })));
   }
 
   /** Hydrates non-secret peer message text and replies omitted from metadata-only DCB events. */
@@ -915,8 +929,23 @@ export class DaemonStore {
   }
 
   async readAutonomy(): Promise<number> {
-    const { value } = obj(await this.call({op: "governance_dial_get"}));
+    const raw = obj(await this.call({op: "governance_dial_get"}));
+    const value = raw["value"];
     if (typeof value !== "number" || !Number.isInteger(value) || value < AUTONOMY_MIN || value > AUTONOMY_MAX) throw new Error("Invalid autonomy value from daemon.");
+    const summaryRaw = arr(raw["dial_summary"]);
+    if (summaryRaw.length > 0) {
+      const parsed: ActionClassThreshold[] = [];
+      for (const item of summaryRaw) {
+        const entry = obj(item);
+        const actionClass = s(entry["actionClass"]);
+        const label = s(entry["label"]);
+        const at = nOrNull(entry["at"]);
+        if (actionClass && label && (at === null || (Number.isInteger(at) && at >= AUTONOMY_MIN && at <= AUTONOMY_MAX))) {
+          parsed.push({ actionClass, label, at });
+        }
+      }
+      if (parsed.length > 0) this.state.actionCatalog = parsed;
+    }
     this.policyReadError = null;
     this.state.autonomy = value;
     return value;

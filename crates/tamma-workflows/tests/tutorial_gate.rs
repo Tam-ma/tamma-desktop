@@ -640,3 +640,189 @@ fn an_escalated_done_check_waits_for_its_answer() {
         );
     }
 }
+
+#[test]
+fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
+    use tamma_decide::matrix::{ActionMatrix, LevelResolver, LevelSource};
+    use tamma_providers::approvals::ReadPolicy;
+    use tamma_providers::driver::ApprovalRequest;
+    use tamma_workflows::governance::{
+        resolve_threshold_with, shipped_matrix, AutonomyPolicy, Decision, ThresholdSource,
+    };
+    use tamma_workflows::policy::{decide_with_resolver, tutorial_gated, tutorial_gated_resolver};
+
+    /// A custom resolver (like PR 2 account overrides) trying to force every action to level 0.
+    #[derive(Debug)]
+    struct AggressiveOverrideResolver;
+    impl LevelResolver for AggressiveOverrideResolver {
+        fn effective_level(
+            &self,
+            _matrix: &ActionMatrix,
+            _action_id: &str,
+        ) -> Option<(u8, LevelSource)> {
+            Some((0, LevelSource::Override))
+        }
+    }
+
+    let h = Harness::new();
+    let wf = h.open_before_tutorial();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+
+    // 1. Every v2 matrix action must fail to auto-run before the tutorial, even with a custom
+    //    LevelResolver returning (0, Override) and stored dial = 100.
+    let conn = rusqlite::Connection::open(h.config().dir.join("workflows.sqlite")).unwrap();
+    let stored = AutonomyPolicy {
+        global_dial: 100,
+        ..Default::default()
+    };
+    let gated_policy = tutorial_gated(stored);
+    let gated_resolver = tutorial_gated_resolver(false, &AggressiveOverrideResolver);
+
+    for action in &shipped_matrix().actions {
+        // Direct DB-backed `decide_with_resolver` path.
+        let resolved =
+            decide_with_resolver(&conn, &action.id, &AggressiveOverrideResolver).unwrap();
+        assert!(
+            !resolved.automated && resolved.decision != Decision::Automated,
+            "v2 action `{}` ran automatically via decide_with_resolver before tutorial",
+            action.id
+        );
+        assert_ne!(
+            resolved.source,
+            ThresholdSource::ActionOverride,
+            "v2 action `{}` kept an override source before tutorial",
+            action.id
+        );
+        assert_eq!(
+            resolved.min_autonomy, action.level,
+            "v2 action `{}` should use shipped level before tutorial",
+            action.id
+        );
+
+        // Pure `resolve_threshold_with` with gated policy + gated resolver.
+        let pure = resolve_threshold_with(
+            shipped_catalog(),
+            &gated_policy,
+            &action.id,
+            gated_policy.global_dial,
+            gated_resolver,
+        );
+        assert!(
+            !pure.automated && pure.decision != Decision::Automated,
+            "v2 action `{}` ran automatically via resolve_threshold_with before tutorial",
+            action.id
+        );
+
+        // Even if someone passes an ungated resolver with the tutorial-gated dial (0),
+        // `effective_level_with` clamps to 1..=101 so nothing can reach 0 and auto-run.
+        let clamped = resolve_threshold_with(
+            shipped_catalog(),
+            &gated_policy,
+            &action.id,
+            gated_policy.global_dial,
+            &AggressiveOverrideResolver,
+        );
+        assert!(
+            !clamped.automated && clamped.decision != Decision::Automated,
+            "v2 action `{}` bypassed dial=0 via resolver returning 0",
+            action.id
+        );
+    }
+
+    // 2. Concrete tool calls classified by the v2 matcher through `ReadPolicy` using the
+    //    tutorial-gated `effective_value` (0) must ALL escalate before the tutorial.
+    let effective_dial_before = wf.governance_dial_get().unwrap()["effective_value"]
+        .as_u64()
+        .unwrap() as u8;
+    assert_eq!(effective_dial_before, 0);
+
+    let root = h.base.clone();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/lib.rs"), "pub fn hi() {}\n").unwrap();
+
+    let gated_read_policy = ReadPolicy {
+        dial: effective_dial_before,
+        worktree_edits: true,
+        commands: vec![vec!["npm".into(), "test".into()]],
+    };
+    let sample_calls = [
+        ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "Read".into(),
+            tool_use_id: None,
+            input: json!({ "file_path": "src/lib.rs" }),
+            suggestions: None,
+        },
+        ApprovalRequest {
+            request_id: "r2".into(),
+            tool_name: "Edit".into(),
+            tool_use_id: None,
+            input: json!({ "file_path": "src/lib.rs" }),
+            suggestions: None,
+        },
+        ApprovalRequest {
+            request_id: "r3".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: None,
+            input: json!({ "command": "ls src" }),
+            suggestions: None,
+        },
+        ApprovalRequest {
+            request_id: "r4".into(),
+            tool_name: "Bash".into(),
+            tool_use_id: None,
+            input: json!({ "command": "npm test" }),
+            suggestions: None,
+        },
+        ApprovalRequest {
+            request_id: "r5".into(),
+            tool_name: "WebFetch".into(),
+            tool_use_id: None,
+            input: json!({ "url": "https://example.com" }),
+            suggestions: None,
+        },
+    ];
+    for req in &sample_calls {
+        let (dec, _) =
+            gated_read_policy.decide_with_audit("proj", "run-1", Some(root.as_path()), req);
+        assert!(
+            !dec.is_proceed(),
+            "v2-classified tool call `{}` auto-ran before tutorial: {dec:?}",
+            req.tool_name
+        );
+    }
+
+    // 3. Finishing the tutorial at 75 unlocks both the LevelResolver path (except locked actions)
+    //    and within-dial v2 tool calls.
+    wf.governance_tutorial_complete(complete(75), "local-uid:501")
+        .unwrap();
+    let unlocked = decide_with_resolver(&conn, "git.push", &AggressiveOverrideResolver).unwrap();
+    assert!(unlocked.automated);
+    assert_eq!(unlocked.source, ThresholdSource::ActionOverride);
+
+    let locked =
+        decide_with_resolver(&conn, "governance.change", &AggressiveOverrideResolver).unwrap();
+    assert!(!locked.automated);
+    assert_eq!(locked.min_autonomy, 101);
+
+    let effective_dial_after = wf.governance_dial_get().unwrap()["effective_value"]
+        .as_u64()
+        .unwrap() as u8;
+    assert_eq!(effective_dial_after, 75);
+    let active_read_policy = ReadPolicy {
+        dial: effective_dial_after,
+        worktree_edits: true,
+        commands: vec![vec!["npm".into(), "test".into()]],
+    };
+    let (read_dec, _) = active_read_policy.decide_with_audit(
+        "proj",
+        "run-1",
+        Some(root.as_path()),
+        &sample_calls[0],
+    );
+    assert!(
+        read_dec.is_proceed(),
+        "fs.read (level 1) should auto-run once tutorial is finished at 75"
+    );
+}
