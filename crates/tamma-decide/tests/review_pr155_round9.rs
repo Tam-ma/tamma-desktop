@@ -19,7 +19,24 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -56,7 +73,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash_with(c: &MatchContext, command: &str) -> (String, u8) {
-    let cls = classify_call(
+    let cls = classify_fixture(
         shipped_matrix(),
         c,
         &ToolCall::Bash {
@@ -220,11 +237,11 @@ fn h8_empty_quote_prefix_before_expansion_and_bracket_globs() {
 fn h9_and_m3_strict_git_push_and_fact_audit() {
     // Plain configured remote + all refspecs targeting `tamma/...` -> `git.push` (60).
     table(
-        "H9 safe tamma/ pushes stay git.push (60)",
+        "H9 git push deferred from initial map -> 85",
         &[
-            ("git push origin tamma/x", "git.push", 60),
-            ("git push -u origin HEAD:tamma/x", "git.push", 60),
-            ("git push origin HEAD:refs/heads/tamma/x", "git.push", 60),
+            ("git push origin tamma/x", "shell.run", 85),
+            ("git push -u origin HEAD:tamma/x", "shell.run", 85),
+            ("git push origin HEAD:refs/heads/tamma/x", "shell.run", 85),
         ],
     );
 
@@ -296,8 +313,8 @@ fn h9_and_m3_strict_git_push_and_fact_audit() {
         .with_fact("push.force", "false");
     table_with(
         &c_owned,
-        "H9 runtime branch.owned_by_run unlocks plain-remote push",
-        &[("git push origin HEAD", "git.push", 60)],
+        "H9 git push deferred from initial map -> 85",
+        &[("git push origin HEAD", "shell.run", 85)],
     );
     floor_with(
         &c_owned,
@@ -448,12 +465,12 @@ fn h10_fail_closed_secret_walk_git_objects_stash_and_archives() {
     // Clean subdirectories stay low!
     table_with(
         &c,
-        "H10 clean subtrees and safe git commands stay low",
+        "H10 clean subtrees and safe git commands stay low (tar/zip deferred -> 85)",
         &[
             ("grep -rn foo src", "fs.read", 1),
             ("rg KEY clean", "fs.read", 1),
-            ("tar -czf out.tgz src", "fs.write", 25),
-            ("zip -r out.zip clean", "fs.write", 25),
+            ("tar -czf out.tgz src", "shell.run", 85),
+            ("zip -r out.zip clean", "shell.run", 85),
             ("cp -r clean cp_clean", "fs.write", 25),
             ("git show HEAD~1 --stat", "git.read", 1),
             ("git stash", "git.stash", 25),

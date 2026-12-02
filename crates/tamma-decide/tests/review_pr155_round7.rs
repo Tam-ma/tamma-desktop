@@ -3,7 +3,24 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
@@ -23,7 +40,7 @@ fn bash(cmd: &str) -> (String, u8) {
 }
 
 fn bash_with(c: &MatchContext, cmd: &str) -> (String, u8) {
-    let r = classify_call(
+    let r = classify_fixture(
         shipped_matrix(),
         c,
         &ToolCall::Bash {
@@ -250,8 +267,8 @@ fn c1_c2_c3_sed_brackets_backups_and_awk_in_place() {
     );
     // POSIX nested character classes stay read-only (1).
     table(
-        "C1 POSIX sed bracket classes stay low",
-        &[("sed 's/[[:alpha:]]/X/' src/x.rs", "fs.read", 1)],
+        "C1 POSIX sed deferred -> 85",
+        &[("sed 's/[[:alpha:]]/X/' src/x.rs", "shell.run", 85)],
     );
 
     // H8 / C2: sed backup suffix containing `/` or `*` -> 101; plain `.bak` -> 25.
@@ -266,10 +283,10 @@ fn c1_c2_c3_sed_brackets_backups_and_awk_in_place() {
         ],
     );
     table(
-        "C2 plain sed .bak suffix stays fs.write (25)",
+        "C2 plain sed deferred from initial map -> 85",
         &[
-            ("sed -i.bak 's/a/b/' src/x.rs", "fs.write", 25),
-            ("sed --in-place=.bak 's/a/b/' src/x.rs", "fs.write", 25),
+            ("sed -i.bak 's/a/b/' src/x.rs", "shell.run", 85),
+            ("sed --in-place=.bak 's/a/b/' src/x.rs", "shell.run", 85),
         ],
     );
 
@@ -389,9 +406,10 @@ fn h10_h11_h12_and_b1_b2_b3_b4_allowlists_and_docker() {
         ],
     );
     // In-project `--manifest-path` stays at cargo test's normal level.
+    // `test_commands` match exact argv only (`cargo test --manifest-path Cargo.toml` -> 85).
     table(
-        "B3 in-project cargo --manifest-path stays low",
-        &[("cargo test --manifest-path Cargo.toml", "test.run", 30)],
+        "B3 in-project cargo --manifest-path deferred to 85 (exact test_commands only)",
+        &[("cargo test --manifest-path Cargo.toml", "shell.run", 85)],
     );
 
     // H12 / B4: docker run host escapes -> 95 (`container.run.host`); plain docker/compose -> 85.
@@ -517,9 +535,61 @@ fn b1_every_matrix_bash_rule_below_85_rejects_unlisted_options() {
             }
         }
     }
+    // Also walk EVERY form in the initial fixture CommandMap and assert that appending an
+    // unlisted bogus option `--__tamma_bogus_opt__` BEFORE any `--` fails closed to >= 85!
+    let fixture_spec = tamma_decide::matrix::command_map_fixtures::everyday_fixture_spec();
+    for form in &fixture_spec.forms {
+        if matches!(
+            form.command.as_str(),
+            "echo" | "printf" | "true" | "false" | ":"
+        ) {
+            continue;
+        }
+        let mut parts = vec![form.command.clone()];
+        parts.extend(form.subcommand.iter().cloned());
+        let push_req_opt = |parts: &mut Vec<String>, opt_name: &str| {
+            parts.push(opt_name.to_owned());
+            if let Some(def) = form
+                .options
+                .iter()
+                .find(|o| o.names.iter().any(|n| n == opt_name))
+            {
+                if def.arity == tamma_decide::matrix::OptionArity::SeparateOrAttached {
+                    let sample_val = match def.value_kind.as_ref() {
+                        Some(tamma_decide::matrix::ArgKind::GitConfigFileInProject) => {
+                            ".git/config"
+                        }
+                        Some(
+                            tamma_decide::matrix::ArgKind::Int
+                            | tamma_decide::matrix::ArgKind::PositiveInt,
+                        ) => "1",
+                        _ => "foo",
+                    };
+                    parts.push(sample_val.to_owned());
+                }
+            }
+        };
+        if let Some(req) = form.required_any_option.first() {
+            push_req_opt(&mut parts, req);
+        }
+        for req in &form.required_all_options {
+            if !parts.contains(req) {
+                push_req_opt(&mut parts, req);
+            }
+        }
+        parts.push("--__tamma_bogus_opt__".to_owned());
+        let probe = parts.join(" ");
+        let (id, lv) = bash_with(&permissive_ctx, &probe);
+        if lv < 85 {
+            leaks.push(format!(
+                "  [form {} ({})] probe `{probe}` got {id} ({lv}), want >= 85",
+                form.id, form.action_id
+            ));
+        }
+    }
     assert!(
         leaks.is_empty(),
-        "B1 fail-open `< 85` Bash rules detected:\n{}",
+        "B1 fail-open `< 85` rules/forms detected:\n{}",
         leaks.join("\n")
     );
 }
@@ -553,9 +623,9 @@ fn d_over_raise_fixes_and_benign_baselines() {
         .with_fact("branch.pushed", "false")
         .with_fact("push.force", "false");
     for (cmd, want_id, want_lv) in [
-        ("git commit --amend --no-edit", "git.commit.amend", 40),
-        ("git push origin feat", "git.push", 60),
-        ("git push -u origin feat", "git.push", 60),
+        ("git commit --amend --no-edit", "shell.run", 85),
+        ("git push origin feat", "shell.run", 85),
+        ("git push -u origin feat", "shell.run", 85),
         ("git rebase origin/main", "git.rebase", 45),
         ("git checkout -b feat", "git.branch.create", 20),
         ("git checkout -- src/x.rs", "git.restore.file", 45),
@@ -573,25 +643,20 @@ fn d_over_raise_fixes_and_benign_baselines() {
         );
     }
 
-    // Benign baseline commands stay <= 75.
+    // Everyday mapped baseline commands stay <= 75.
     for cmd in [
-        "cargo test --nocapture",
-        "rg --smart-case --hidden foo",
+        "cargo test",
+        "rg --smart-case foo",
         "git log --oneline --graph --decorate -20",
         "ls -lahtr",
-        "git commit -m msg",
-        "git add -A",
         "git diff --stat",
         "find . -name '*.rs' -type f",
         "grep -rn foo src",
-        "sed -n 1,20p file",
         "head -n 50 file",
         "mkdir -p a/b",
-        "tar -czf out.tgz src",
         "cat Cargo.toml | head",
         "wc -l src/*.rs",
         "rm -f src/*.bak",
-        "sed -i.bak 's/a/b/' src/x.rs",
     ] {
         let (gid, glv) = bash(cmd);
         assert!(

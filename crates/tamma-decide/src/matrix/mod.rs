@@ -3,6 +3,9 @@
 //!
 //! Embedded from `action-matrix-v2.toml` (schema `tamma.action-matrix/2`).
 
+pub mod command_map;
+#[cfg(any(test, feature = "test-fixtures"))]
+pub mod command_map_fixtures;
 mod matcher;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -15,7 +18,19 @@ use thiserror::Error;
 use crate::decision::{ActionCategory, ActionTrait, ALWAYS_HUMAN, DIAL_MAX, DIAL_MIN};
 use crate::state::ToolKind;
 
-pub use matcher::{classify_call, classify_step, Classification, FactSet, MatchContext, ToolCall};
+pub use command_map::{
+    build_command_shape, is_safe_shape_option_name, redact_option_for_shape, ArgKind,
+    CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy,
+    DroppedForm, FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
+    PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND,
+    COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS,
+    PROD_COMMAND_MAP_KEYS,
+};
+pub use matcher::{
+    check_shell_command, classify_call, classify_call_with, classify_call_with_map, classify_step,
+    classify_step_with, classify_step_with_map, Classification, FactSet, MatchContext,
+    ShellCheckResult, ToolCall,
+};
 
 /// Embedded shipped v2 action matrix TOML.
 pub const ACTION_MATRIX_V2_TOML: &str = include_str!("action-matrix-v2.toml");
@@ -317,6 +332,8 @@ pub struct MatrixAction {
     #[serde(default)]
     pub judged: bool,
     #[serde(default)]
+    pub command_map: bool,
+    #[serde(default)]
     pub locked: bool,
     pub traits: MatrixTraits,
     #[serde(default)]
@@ -437,6 +454,8 @@ pub struct FallbackHit {
     pub opaque_wrapper: bool,
     pub parts: u16,
     pub facts_unknown: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_shape: Option<CommandShape>,
 }
 
 /// Returns `true` when `action_id` is one of the four R3 fallback actions.
@@ -446,6 +465,17 @@ pub fn is_r3_fallback_action(action_id: &str) -> bool {
 
 /// Emits a structured abstract-only log line for an R3 fallback hit.
 pub fn log_fallback_hit(hit: &FallbackHit) {
+    let shape_cmd = hit
+        .command_shape
+        .as_ref()
+        .map_or("", |s| s.command.as_str());
+    let shape_sub = hit
+        .command_shape
+        .as_ref()
+        .and_then(|s| s.subcommand.as_deref())
+        .unwrap_or("");
+    let shape_reason = hit.command_shape.as_ref().map(|s| s.rejection_reason);
+    let shape_pos = hit.command_shape.as_ref().map_or(0, |s| s.positional_count);
     tracing::info!(
         target: "tamma::governance::fallback",
         action_id = %hit.action_id,
@@ -458,6 +488,10 @@ pub fn log_fallback_hit(hit: &FallbackHit) {
         opaque_wrapper = hit.opaque_wrapper,
         parts = hit.parts,
         facts_unknown = hit.facts_unknown,
+        shape_command = shape_cmd,
+        shape_subcommand = shape_sub,
+        shape_rejection = ?shape_reason,
+        shape_positionals = shape_pos,
         "action-levels fallback hit"
     );
 }
@@ -573,7 +607,7 @@ impl ActionMatrix {
                     group: a.traits.group.clone(),
                 });
             }
-            if a.match_rules.is_empty() && !a.judged {
+            if a.match_rules.is_empty() && !a.judged && !a.command_map {
                 return Err(MatrixError::UnmatchableAction { id: a.id.clone() });
             }
             for fact_key in a.when.keys() {
@@ -957,6 +991,23 @@ aliases = ["platform-task:governance.policy.update"]
             minimal_valid_matrix()
         );
         assert!(ActionMatrix::from_toml(&ok).is_ok());
+    }
+
+    #[test]
+    fn shipped_matrix_has_no_lowering_bash_rules() {
+        let m = shipped_matrix();
+        for a in &m.actions {
+            if a.level < 85 {
+                for rule in &a.match_rules {
+                    assert!(
+                        !rule.trim().starts_with("Bash("),
+                        "action `{}` (level {}) still carries lowering Bash rule `{rule}`",
+                        a.id,
+                        a.level
+                    );
+                }
+            }
+        }
     }
 
     #[test]

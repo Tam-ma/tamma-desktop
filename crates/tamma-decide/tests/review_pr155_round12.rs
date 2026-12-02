@@ -16,14 +16,32 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, ActionMatrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, ActionMatrix, CommandMap, MatchContext, ShippedLevels,
+    ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn matrix() -> &'static ActionMatrix {
     shipped_matrix()
 }
 
 fn bash_with(c: &MatchContext, cmd: &str) -> (String, u8) {
-    let r = classify_call(
+    let r = classify_fixture(
         matrix(),
         c,
         &ToolCall::Bash {
@@ -271,8 +289,8 @@ fn h21_worktree_index_stash_diff_checks_and_path_disambiguation() {
             ("git status", "git.read", 1),
             ("git status -v", "git.read", 1),
             ("git status -vv", "git.read", 1),
-            ("git commit -a -v --dry-run", "git.commit", 30),
-            ("git commit -v -m msg", "git.commit", 30),
+            ("git commit -a -v --dry-run", "shell.run", 85),
+            ("git commit -v -m msg", "shell.run", 85),
             ("git stash list", "git.stash", 25),
             ("git stash list --oneline", "git.stash", 25),
             ("git stash list --format=%gd:%gs", "git.stash", 25),
@@ -468,7 +486,7 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
             ("git fetch origin", "git.fetch", 3),
             ("git pull origin main", "git.pull", 40),
             ("git ls-remote origin", "git.fetch", 3),
-            ("git push origin tamma/x", "git.push", 60),
+            ("git push origin tamma/x", "shell.run", 85),
             ("git fetch pushout", "git.fetch", 3),
         ],
     );
@@ -488,17 +506,17 @@ fn l1_configured_remote_urls_and_l2_recurse_submodules() {
     );
     table_with(
         &c,
-        "L2 git push --recurse-submodules=no|check stay 60",
+        "L2 git push deferred from initial map -> 85",
         &[
             (
                 "git push --recurse-submodules=no origin tamma/x",
-                "git.push",
-                60,
+                "shell.run",
+                85,
             ),
             (
                 "git push --recurse-submodules=check origin tamma/x",
-                "git.push",
-                60,
+                "shell.run",
+                85,
             ),
         ],
     );

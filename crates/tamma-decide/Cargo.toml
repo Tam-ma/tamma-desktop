@@ -9,6 +9,8 @@ publish.workspace = true
 test-fixtures = []
 
 [dependencies]
+base64.workspace = true
+ed25519-dalek.workspace = true
 serde.workspace = true
 sha2.workspace = true
 shlex = "2.0"
@@ -20,6 +22,7 @@ rand = "0.9"
 serde_json.workspace = true
 indexmap = {version="2", features=["serde"]}
 thiserror.workspace = true
+time.workspace = true
 toml.workspace = true
 tracing.workspace = true
 uuid.workspace = true
@@ -29,6 +32,7 @@ tempfile.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring","std"] }
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
+tamma-decide = { workspace = true, features = ["test-fixtures"] }
 
 [lints]
 workspace = true

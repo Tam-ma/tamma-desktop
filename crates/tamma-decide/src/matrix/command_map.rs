@@ -1,0 +1,1482 @@
+//! Server-signed explicit command map format, per-form validator, deterministic arity/kind
+//! matcher, and secret-safe [`CommandShape`] shadow-log redaction.
+//!
+//! # Security invariants
+//! - Production builds ship **zero** command-map lowering data and **zero** test/dev signing keys.
+//! - [`CommandMap::empty`] fails closed: every shell command scores `85` (`shell.run`), while
+//!   raise-only rules still escalate to `90`/`95`/`97`/`101`.
+//! - Per-form validation drops unknown or unsafe forms individually (recording a [`DroppedForm`])
+//!   rather than failing an entire signed map on an older Desktop release.
+//! - Envelope verification uses [`crate::signed_envelope::verify_signed_envelope`] with strict
+//!   Ed25519 verification (`verify_strict`), domain separation (`tamma.command-map.v1`),
+//!   `kind = "command-map"`, strict `key_id`/`issued_at`, and monotonic rollback protection.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::LazyLock;
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+use crate::matrix::ActionMatrix;
+use crate::signed_envelope::{
+    verify_signed_envelope, EnvelopeError, EnvelopePolicy, TrustedKey, VerifiedEnvelope,
+};
+
+/// Domain separation string signed into every command-map Ed25519 envelope.
+pub const COMMAND_MAP_DOMAIN: &str = "tamma.command-map.v1";
+
+/// Envelope `kind` field required for command-map payloads.
+pub const COMMAND_MAP_KIND: &str = "command-map";
+
+/// Current command-map payload schema major version.
+pub const COMMAND_MAP_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum accepted size (in bytes) of the signed command-map envelope and decoded JSON payload.
+pub const MAX_COMMAND_MAP_BYTES: usize = 512 * 1024;
+
+/// Maximum number of forms accepted in a single command map.
+pub const MAX_COMMAND_MAP_FORMS: usize = 1_000;
+
+/// Maximum length of an option name accepted by [`CommandShape`] shadow redaction
+/// (`^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$`).
+const MAX_SHAPE_OPTION_BODY_LEN: usize = 40;
+
+/// Pinned production Ed25519 verifying keys (`CURRENT` + optional `NEXT` for key rotation).
+///
+/// Intentionally empty until the control-plane KMS mints the production command-map signing key;
+/// Desktop fails closed (`CommandMap::empty()`) until a verified production-signed map arrives.
+/// Test/fixture keys are strictly gated to `#[cfg(any(test, feature = "test-fixtures"))]` and
+/// must NEVER appear here.
+pub const PROD_COMMAND_MAP_KEYS: &[TrustedKey] = &[];
+
+/// Errors that reject an entire command-map envelope or top-level payload.
+///
+/// Per-form schema or safety problems do NOT return an error here; they drop only the offending
+/// form into [`CommandMap::dropped_forms`].
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum CommandMapError {
+    #[error(transparent)]
+    Envelope(#[from] EnvelopeError),
+    #[error("malformed command-map JSON payload: {0}")]
+    MalformedPayload(String),
+    #[error("unsupported command-map payload schema_version {got} (expected {COMMAND_MAP_SCHEMA_VERSION})")]
+    UnsupportedPayloadSchema { got: u32 },
+    #[error("command-map form count {actual} exceeds limit {MAX_COMMAND_MAP_FORMS}")]
+    TooManyForms { actual: usize },
+}
+
+/// Option arity in an explicit command form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionArity {
+    /// Takes no argument (`--stat`, `--oneline`, `-l`).
+    Flag,
+    /// Requires a value attached in the same token (`--format=<fmt>`, `-u<mode>`);
+    /// never consumes the next argv token.
+    AttachedOnly,
+    /// Accepts either bare flag (`--stat`, `--pretty`, `--color`) or attached value
+    /// (`--stat=80`, `--pretty=oneline`, `--color=always`); never consumes the next argv token.
+    OptionalAttached,
+    /// Takes a value in the next token or attached (`-n 5`, `-n5`, `--author foo`, `--author=foo`).
+    SeparateOrAttached,
+}
+
+/// Policy for `--` end-of-options marker in a form.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DoubleDashPolicy {
+    Forbidden,
+    #[default]
+    Optional,
+    Required,
+}
+
+/// Repetition count for one positional slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PositionalRepeat {
+    Exact { count: u16 },
+    Optional,
+    ZeroOrMore,
+    OneOrMore,
+}
+
+/// Typed argument validation kind for options and positionals.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArgKind {
+    /// Resolves inside `run_root` (no `..`/symlink escape), not sensitive, not `.git` metadata.
+    PathInProject,
+    /// `PathInProject` or the run repository's own `.git/config` (for `git config -f`).
+    GitConfigFileInProject,
+    /// `PathInProject` + cannot target repo root or `.git` metadata (`.`, `./`, `.git`, `run_root`).
+    PathInProjectNotRepoRoot,
+    /// `PathInProject` + lexical H28 check rejecting any `..` climb above the git repo top-level.
+    GitPathInRepo,
+    /// `GitPathInRepo` + exists on disk + not an ambiguous hex SHA, `HEAD`-like rev, or git ref.
+    ExistingWorktreePath,
+    /// Non-negative ASCII integer (`0..`).
+    Int,
+    /// Strictly positive ASCII integer (`1..`).
+    PositiveInt,
+    /// Exact literal token equality.
+    Literal { value: String },
+    /// Exact literal match against a small allowlisted set.
+    LiteralOneOf { values: Vec<String> },
+    /// Strictly `HEAD`, `@`, `HEAD~N`, `HEAD^...` (no `:`, `..`, `/`, `^{...}`).
+    RevHeadRelative,
+    /// Non-empty git rev/range without `:`, leading `-`, or lexical climb above repo top.
+    RevNoColon,
+    /// Safe local git branch name (`[A-Za-z0-9._/-]+`, no `..`, no leading `-`, not `HEAD`).
+    BranchName,
+    /// Configured git remote with safe effective URL (after repo/global/system/env `insteadOf`)
+    /// and no shadowing local file/dir in cwd.
+    RemoteName,
+    /// `"stash"`, ASCII digits, or `stash@{<digits>}`.
+    StashRef,
+    /// Safe read-only git config key (`user.name`, `user.email`, safe `core.*`, `branch.*`, etc.).
+    SafeGitConfigKey,
+    /// Non-empty plain search pattern (never treated as a filesystem path).
+    SafePattern,
+    /// Non-empty plain text value (never treated as a filesystem path).
+    NonEmptyText,
+}
+
+/// Structural precondition guard evaluated when a form matches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormGuard {
+    /// Git repository discovered at `cwd` must match `run_root`'s repository.
+    RequiresSameRepo,
+    /// `.git/index` must scan clean (no tracked sensitive file; fail-closed on parse error/budget).
+    RequiresCleanIndex,
+    /// Bounded symlink walk on directory positionals (rejects if any symlink escapes `run_root`).
+    RejectRecursiveSymlinkEscape,
+    /// Bounded recursive sensitive-file walk on directory positionals (or `.` if omitted).
+    RejectRecursiveSecretWalk,
+    /// Narrower `rg` recursive secret walk: exempts dot-named secret files ONLY when hidden/no-ignore
+    /// flags, `RIPGREP_CONFIG_PATH`, and `.rgignore`/`.ignore` are all absent.
+    RejectRecursiveSecretWalkRgDotfiles,
+    /// Form is valid only on the right-hand side of a pipeline (`| ...`) with no redirections.
+    PipeRhsOnly,
+}
+
+/// One option specification inside a [`CommandFormSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OptionDefSpec {
+    pub names: Vec<String>,
+    pub arity: OptionArity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_kind: Option<ArgKind>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adds_guards: Vec<FormGuard>,
+    /// When `true` on a single-letter `SeparateOrAttached` option (e.g. `-n`), it may appear at
+    /// the tail of a short-flag cluster (`-ln5` or `-ln 5`). Default `false`.
+    #[serde(default)]
+    pub cluster_tail: bool,
+}
+
+/// One positional slot inside [`PositionalsSpec`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionalSlotSpec {
+    pub kind: ArgKind,
+    pub repeat: PositionalRepeat,
+}
+
+/// Positional specification for a form, split across `--` or unified via `any`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PositionalsSpec {
+    #[serde(default)]
+    pub pre_dd: Vec<PositionalSlotSpec>,
+    #[serde(default)]
+    pub post_dd: Vec<PositionalSlotSpec>,
+    /// Shorthand when pre-`--` and post-`--` positionals share one combined sequence.
+    #[serde(default)]
+    pub any: Vec<PositionalSlotSpec>,
+}
+
+/// Canonical JSON definition of one explicit allowed command form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandFormSpec {
+    pub id: String,
+    pub command: String,
+    #[serde(default)]
+    pub subcommand: Vec<String>,
+    pub action_id: String,
+    /// Optional per-form floor level (`1..=84`); may ONLY raise above the matrix action's level.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_level: Option<u8>,
+    #[serde(default)]
+    pub allow_short_clusters: bool,
+    /// Allows short numeric flags like `-5`, `-20` (and, when `allow_short_clusters` is true,
+    /// allowed short `Flag` letters followed by digits such as `git reflog -s5`).
+    #[serde(default)]
+    pub short_numeric_flag: bool,
+    /// Whether options may appear after positional arguments (default `true`, matching GNU/git/find).
+    #[serde(default = "default_true")]
+    pub options_after_positionals: bool,
+    #[serde(default)]
+    pub required_any_option: Vec<String>,
+    #[serde(default)]
+    pub required_all_options: Vec<String>,
+    #[serde(default)]
+    pub options: Vec<OptionDefSpec>,
+    #[serde(default)]
+    pub double_dash: DoubleDashPolicy,
+    #[serde(default)]
+    pub positionals: PositionalsSpec,
+    #[serde(default)]
+    pub guards: Vec<FormGuard>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Canonical JSON payload signed inside a command-map envelope.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CommandMapSpec {
+    pub schema_version: u32,
+    /// Separable S1 flag: when `true`, allows a trailing `git commit` / verified `git push` run
+    /// after `git add` / `git commit` without tripping the S1 write-then-read floor.
+    /// Defaults to `false` (off until the git commit/push workflow decision lands).
+    #[serde(default)]
+    pub allow_s1_git_commit_push_chain: bool,
+    #[serde(default)]
+    pub forms: Vec<CommandFormSpec>,
+}
+
+/// Raw top-level payload used during per-form validation so a single unrecognized/unsafe form
+/// (e.g., a newer map on an older Desktop) is dropped without rejecting the entire map.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCommandMapPayload {
+    schema_version: u32,
+    #[serde(default)]
+    allow_s1_git_commit_push_chain: bool,
+    #[serde(default)]
+    forms: Vec<serde_json::Value>,
+}
+
+/// Diagnostic recorded when a single form in a signed map is dropped during validation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DroppedForm {
+    pub index: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub form_id: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledOption {
+    canonical_name: String,
+    arity: OptionArity,
+    value_kind: Option<ArgKind>,
+    adds_guards: Vec<FormGuard>,
+    cluster_tail: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledForm {
+    pub id: String,
+    pub command: String,
+    pub subcommand: Vec<String>,
+    pub action_id: String,
+    pub min_level: Option<u8>,
+    pub allow_short_clusters: bool,
+    pub short_numeric_flag: bool,
+    pub options_after_positionals: bool,
+    pub required_any_option: Vec<String>,
+    pub required_all_options: Vec<String>,
+    /// Long options (`--foo`) and single-dash multi-char options (`-name`, `-maxdepth`).
+    long_options: HashMap<String, CompiledOption>,
+    /// Single-character short options (`-x` indexed by `'x'`).
+    short_options: HashMap<char, CompiledOption>,
+    pub double_dash: DoubleDashPolicy,
+    pub positionals: PositionalsSpec,
+    pub guards: Vec<FormGuard>,
+}
+
+/// Precompiled, immutable command map handed into shell classification.
+#[derive(Debug, Clone)]
+pub struct CommandMap {
+    forms_by_command: HashMap<String, Vec<CompiledForm>>,
+    form_count: usize,
+    version: u64,
+    schema_version: u32,
+    key_id: Option<String>,
+    issued_at: Option<String>,
+    allow_s1_git_commit_push_chain: bool,
+    dropped_forms: Vec<DroppedForm>,
+}
+
+/// Verified command map + envelope metadata returned by [`CommandMap::from_signed_envelope`].
+#[derive(Debug, Clone)]
+pub struct VerifiedCommandMap {
+    pub map: CommandMap,
+    pub envelope: VerifiedEnvelope,
+}
+
+/// Abstract rejection/outcome reason for a shell segment against the [`CommandMap`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MapRejectionReason {
+    Matched,
+    MapEmpty,
+    GrammarRejected,
+    UnmappedCommand,
+    UnmappedSubcommand,
+    UnlistedOption,
+    ArityMismatch,
+    MissingRequiredOption,
+    DoubleDashDisallowed,
+    PositionalCountMismatch,
+    PositionalKindFailed,
+    GuardFailed,
+    WhenFactFailed,
+    S1WriteThenRead,
+    StructuralDisqualifier,
+    Raised,
+}
+
+/// Secret-safe abstract command shape recorded locally in shadow mode (and reusable by the
+/// server-side test-loop suggestion pipeline if explicit opt-in upload is ever approved).
+///
+/// Contains **zero** cwd, **zero** project path, **zero** argument values, **zero** file paths,
+/// **zero** env values, and **zero** URLs. Every option name matches
+/// `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$` (with single-dash multi-char tokens redacted to `<other>`
+/// unless pure digits), else `<other>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandShape {
+    pub command: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subcommand: Option<String>,
+    #[serde(default)]
+    pub options: Vec<String>,
+    pub positional_count: u16,
+    #[serde(default)]
+    pub arg_kinds: Vec<String>,
+    pub rejection_reason: MapRejectionReason,
+    pub action_id: String,
+    pub level: u8,
+}
+
+/// Result of matching a single normalized segment against a [`CommandMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FormMatchSuccess {
+    pub form_id: String,
+    pub action_id: String,
+    pub min_level: Option<u8>,
+}
+
+/// Result of attempting to match a segment against the [`CommandMap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SegmentMapOutcome {
+    Matched(FormMatchSuccess),
+    Rejected(MapRejectionReason),
+}
+
+/// Host callbacks used by the generic matcher to validate typed arguments and form guards
+/// without coupling [`CommandMap`] directly to filesystem or git internals.
+pub(crate) trait FormValidationHost {
+    fn validate_arg(&self, kind: &ArgKind, value: &str) -> bool;
+    fn check_guard(&self, guard: FormGuard, argv: &[String], positionals: &[&str]) -> bool;
+    fn check_action_when(&self, action_id: &str) -> bool;
+}
+
+/// Known subcommand-oriented CLIs whose first literal token may be recorded in [`CommandShape`]
+/// when it matches `^[a-z0-9-]+$`.
+const KNOWN_SUBCOMMAND_CLIS: &[&str] = &[
+    "git",
+    "cargo",
+    "npm",
+    "pnpm",
+    "yarn",
+    "gh",
+    "docker",
+    "podman",
+    "kubectl",
+    "terraform",
+    "helm",
+    "brew",
+    "xcrun",
+    "swift",
+    "dotnet",
+    "go",
+    "pip",
+    "pip3",
+    "uv",
+    "poetry",
+];
+
+fn is_valid_form_id(s: &str) -> bool {
+    (1..=80).contains(&s.len())
+        && s.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+fn is_valid_command_name(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && !s.contains('/')
+        && !s.contains('\\')
+        && !s.contains('*')
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-' | b':'))
+}
+
+fn is_valid_subcommand_token(s: &str) -> bool {
+    (1..=40).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_option_spec_name(s: &str) -> bool {
+    if let Some(body) = s.strip_prefix("--") {
+        (1..=40).contains(&body.len())
+            && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    } else if let Some(body) = s.strip_prefix('-') {
+        if body.len() == 1 {
+            let b = body.as_bytes()[0];
+            b.is_ascii_alphanumeric() || b == b'.'
+        } else {
+            // Single-dash multi-char options such as `find`'s `-name`, `-maxdepth`, `-print0`.
+            (2..=32).contains(&body.len())
+                && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        }
+    } else {
+        false
+    }
+}
+
+/// Validates an option name against `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$`.
+pub fn is_safe_shape_option_name(s: &str) -> bool {
+    let body = if let Some(b) = s.strip_prefix("--") {
+        b
+    } else if let Some(b) = s.strip_prefix('-') {
+        b
+    } else {
+        return false;
+    };
+    let bytes = body.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SHAPE_OPTION_BODY_LEN {
+        return false;
+    }
+    bytes[0].is_ascii_alphanumeric()
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
+}
+
+/// Redacts one raw option token for [`CommandShape`].
+///
+/// - Strips any `=...` value before checking `--name`.
+/// - For single-dash tokens (`-x`), keeps exact single-char `-x` or pure numeric `-123`; any
+///   longer single-dash token (`-pSuperSecret`, `-lahtr`) becomes `"<other>"` so attached values
+///   can never leak secrets.
+/// - Any option failing `^--?[A-Za-z0-9][A-Za-z0-9-]{0,39}$` becomes `"<other>"`.
+pub fn redact_option_for_shape(raw: &str) -> String {
+    if raw.starts_with("--") {
+        let name = raw.split_once('=').map_or(raw, |(k, _)| k);
+        if is_safe_shape_option_name(name) {
+            name.to_owned()
+        } else {
+            "<other>".to_owned()
+        }
+    } else if let Some(body) = raw.strip_prefix('-') {
+        if (body.len() == 1 && body.as_bytes()[0].is_ascii_alphanumeric())
+            || (!body.is_empty() && body.len() <= 6 && body.bytes().all(|b| b.is_ascii_digit()))
+        {
+            raw.to_owned()
+        } else {
+            "<other>".to_owned()
+        }
+    } else {
+        "<other>".to_owned()
+    }
+}
+
+/// Builds a secret-safe [`CommandShape`] from a parsed segment's argv (or grammar-rejected state).
+pub fn build_command_shape(
+    argv: &[String],
+    raw_argv0_full: &str,
+    grammar_rejected: bool,
+    untrusted_path: bool,
+    rejection_reason: MapRejectionReason,
+    action_id: &str,
+    level: u8,
+) -> CommandShape {
+    if grammar_rejected {
+        return CommandShape {
+            command: "<grammar_rejected>".to_owned(),
+            subcommand: None,
+            options: Vec::new(),
+            positional_count: 0,
+            arg_kinds: Vec::new(),
+            rejection_reason,
+            action_id: action_id.to_owned(),
+            level,
+        };
+    }
+
+    let command = if untrusted_path || raw_argv0_full.contains('/') || raw_argv0_full.contains('\\')
+    {
+        if untrusted_path {
+            "<untrusted_path>".to_owned()
+        } else {
+            let base = raw_argv0_full.rsplit(['/', '\\']).next().unwrap_or("");
+            if is_valid_command_name(base) && base.len() <= 40 {
+                base.to_owned()
+            } else {
+                "<other>".to_owned()
+            }
+        }
+    } else if let Some(first) = argv.first() {
+        if is_valid_command_name(first) && first.len() <= 40 {
+            first.clone()
+        } else {
+            "<other>".to_owned()
+        }
+    } else {
+        "<empty>".to_owned()
+    };
+
+    let mut start_idx = 1usize;
+    let subcommand = if KNOWN_SUBCOMMAND_CLIS.contains(&command.as_str()) {
+        argv.get(1)
+            .filter(|tok| is_valid_subcommand_token(tok))
+            .map(|tok| {
+                start_idx = 2;
+                tok.clone()
+            })
+    } else {
+        None
+    };
+
+    let mut opt_set: BTreeSet<String> = BTreeSet::new();
+    let mut positional_count: u16 = 0;
+    let mut arg_kinds: Vec<String> = Vec::new();
+    let mut after_dd = false;
+
+    for tok in argv.iter().skip(start_idx) {
+        if !after_dd && tok == "--" {
+            after_dd = true;
+            if arg_kinds.len() < 32 {
+                arg_kinds.push("double_dash".to_owned());
+            }
+            continue;
+        }
+        if !after_dd && tok.starts_with('-') && tok != "-" {
+            opt_set.insert(redact_option_for_shape(tok));
+            if arg_kinds.len() < 32 {
+                arg_kinds.push("option".to_owned());
+            }
+        } else {
+            positional_count = positional_count.saturating_add(1);
+            if arg_kinds.len() < 32 {
+                arg_kinds.push("positional".to_owned());
+            }
+        }
+    }
+
+    CommandShape {
+        command,
+        subcommand,
+        options: opt_set.into_iter().collect(),
+        positional_count,
+        arg_kinds,
+        rejection_reason,
+        action_id: action_id.to_owned(),
+        level,
+    }
+}
+
+fn validate_arg_kind(kind: &ArgKind) -> Result<(), String> {
+    match kind {
+        ArgKind::Literal { value } if value.is_empty() => {
+            Err("literal arg kind must not be empty".to_owned())
+        }
+        ArgKind::LiteralOneOf { values }
+            if values.is_empty() || values.iter().any(String::is_empty) =>
+        {
+            Err("literal_one_of arg kind must contain non-empty values".to_owned())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn validate_and_compile_form(
+    spec: CommandFormSpec,
+    matrix: &ActionMatrix,
+    seen_ids: &mut HashSet<String>,
+) -> Result<CompiledForm, String> {
+    if !is_valid_form_id(&spec.id) {
+        return Err(format!("invalid form id `{}`", spec.id));
+    }
+    if seen_ids.contains(&spec.id) {
+        return Err(format!("duplicate form id `{}`", spec.id));
+    }
+    if !is_valid_command_name(&spec.command) {
+        return Err(format!("invalid command name `{}`", spec.command));
+    }
+    if spec.subcommand.len() > 2 {
+        return Err("subcommand may have at most 2 tokens".to_owned());
+    }
+    for sub in &spec.subcommand {
+        if !is_valid_subcommand_token(sub) {
+            return Err(format!("invalid subcommand token `{sub}`"));
+        }
+    }
+    let Some(action) = matrix.action_by_id(&spec.action_id) else {
+        return Err(format!("unknown action_id `{}`", spec.action_id));
+    };
+    if action.locked {
+        return Err(format!(
+            "action_id `{}` is locked and cannot be lowered by command map",
+            spec.action_id
+        ));
+    }
+    if action.level >= 85 {
+        return Err(format!(
+            "action_id `{}` has level {} >= 85 and cannot be in command map",
+            spec.action_id, action.level
+        ));
+    }
+    if let Some(ml) = spec.min_level {
+        if ml >= 85 {
+            return Err(format!("min_level {ml} must be < 85"));
+        }
+        if ml < action.level {
+            return Err(format!(
+                "min_level {ml} cannot lower below matrix level {} for `{}`",
+                action.level, spec.action_id
+            ));
+        }
+    }
+
+    if !spec.positionals.any.is_empty()
+        && (!spec.positionals.pre_dd.is_empty() || !spec.positionals.post_dd.is_empty())
+    {
+        return Err("positionals cannot combine `any` with `pre_dd`/`post_dd`".to_owned());
+    }
+    for slot in spec
+        .positionals
+        .any
+        .iter()
+        .chain(spec.positionals.pre_dd.iter())
+        .chain(spec.positionals.post_dd.iter())
+    {
+        validate_arg_kind(&slot.kind)?;
+    }
+
+    let mut long_options: HashMap<String, CompiledOption> = HashMap::new();
+    let mut short_options: HashMap<char, CompiledOption> = HashMap::new();
+    let mut all_declared_names: HashSet<String> = HashSet::new();
+
+    for opt in &spec.options {
+        if opt.names.is_empty() {
+            return Err("option definition must list at least one name".to_owned());
+        }
+        match opt.arity {
+            OptionArity::Flag => {
+                if opt.value_kind.is_some() {
+                    return Err("Flag option must not declare value_kind".to_owned());
+                }
+                if opt.cluster_tail {
+                    return Err("Flag option must not set cluster_tail".to_owned());
+                }
+            }
+            OptionArity::AttachedOnly
+            | OptionArity::OptionalAttached
+            | OptionArity::SeparateOrAttached => {
+                let Some(ref vk) = opt.value_kind else {
+                    return Err(format!(
+                        "{:?} option `{}` must declare value_kind",
+                        opt.arity, opt.names[0]
+                    ));
+                };
+                validate_arg_kind(vk)?;
+                if opt.cluster_tail && opt.arity != OptionArity::SeparateOrAttached {
+                    return Err("cluster_tail is only valid on SeparateOrAttached".to_owned());
+                }
+            }
+        }
+
+        for name in &opt.names {
+            if !is_valid_option_spec_name(name) {
+                return Err(format!("invalid option name `{name}`"));
+            }
+            let compiled = CompiledOption {
+                canonical_name: name.clone(),
+                arity: opt.arity,
+                value_kind: opt.value_kind.clone(),
+                adds_guards: opt.adds_guards.clone(),
+                cluster_tail: opt.cluster_tail,
+            };
+            if !name.starts_with("--") && name.len() == 2 {
+                let ch = name.as_bytes()[1] as char;
+                if short_options.contains_key(&ch) {
+                    return Err(format!("duplicate short option `{name}` in form"));
+                }
+                short_options.insert(ch, compiled);
+            } else {
+                if opt.cluster_tail {
+                    return Err(format!(
+                        "cluster_tail is only valid on single-char short option, not `{name}`"
+                    ));
+                }
+                if long_options.contains_key(name) {
+                    return Err(format!("duplicate option `{name}` in form"));
+                }
+                long_options.insert(name.clone(), compiled);
+            }
+            all_declared_names.insert(name.clone());
+        }
+    }
+
+    for req in &spec.required_any_option {
+        if !all_declared_names.contains(req) {
+            return Err(format!(
+                "required_any_option `{req}` is not declared in options"
+            ));
+        }
+    }
+    for req in &spec.required_all_options {
+        if !all_declared_names.contains(req) {
+            return Err(format!(
+                "required_all_options `{req}` is not declared in options"
+            ));
+        }
+    }
+
+    seen_ids.insert(spec.id.clone());
+    Ok(CompiledForm {
+        id: spec.id,
+        command: spec.command,
+        subcommand: spec.subcommand,
+        action_id: spec.action_id,
+        min_level: spec.min_level,
+        allow_short_clusters: spec.allow_short_clusters,
+        short_numeric_flag: spec.short_numeric_flag,
+        options_after_positionals: spec.options_after_positionals,
+        required_any_option: spec.required_any_option,
+        required_all_options: spec.required_all_options,
+        long_options,
+        short_options,
+        double_dash: spec.double_dash,
+        positionals: spec.positionals,
+        guards: spec.guards,
+    })
+}
+
+impl CommandMap {
+    /// Returns an empty fail-closed map (every shell command scores `85`, while raise-only rules
+    /// still escalate to `90`/`95`/`97`/`101`).
+    pub fn empty() -> Self {
+        Self {
+            forms_by_command: HashMap::new(),
+            form_count: 0,
+            version: 0,
+            schema_version: COMMAND_MAP_SCHEMA_VERSION,
+            key_id: None,
+            issued_at: None,
+            allow_s1_git_commit_push_chain: false,
+            dropped_forms: Vec::new(),
+        }
+    }
+
+    /// Returns a shared static reference to an empty fail-closed map.
+    pub fn empty_ref() -> &'static Self {
+        static EMPTY: LazyLock<CommandMap> = LazyLock::new(CommandMap::empty);
+        &EMPTY
+    }
+
+    /// Returns `true` when the map has zero active lowering forms.
+    pub fn is_empty(&self) -> bool {
+        self.form_count == 0
+    }
+
+    /// Number of active validated forms in this map.
+    pub fn form_count(&self) -> usize {
+        self.form_count
+    }
+
+    /// Signed artifact version (`0` for [`CommandMap::empty`]).
+    pub fn version(&self) -> u64 {
+        self.version
+    }
+
+    /// Payload schema version.
+    pub fn schema_version(&self) -> u32 {
+        self.schema_version
+    }
+
+    /// Signing `key_id` when loaded from a signed envelope.
+    pub fn key_id(&self) -> Option<&str> {
+        self.key_id.as_deref()
+    }
+
+    /// RFC 3339 UTC `issued_at` timestamp when loaded from a signed envelope.
+    pub fn issued_at(&self) -> Option<&str> {
+        self.issued_at.as_deref()
+    }
+
+    /// Whether the separable S1 `git add` / `git commit` / `git push` chain exception is enabled.
+    pub fn allows_s1_git_commit_push_chain(&self) -> bool {
+        self.allow_s1_git_commit_push_chain
+    }
+
+    /// Forms dropped individually during validation (for Settings diagnostics).
+    pub fn dropped_forms(&self) -> &[DroppedForm] {
+        &self.dropped_forms
+    }
+
+    /// Verifies a signed Ed25519 command-map envelope against [`PROD_COMMAND_MAP_KEYS`] and
+    /// `min_accepted_version`, then parses and validates forms individually.
+    pub fn from_signed_envelope(
+        bytes: &[u8],
+        matrix: &ActionMatrix,
+        min_accepted_version: u64,
+    ) -> Result<VerifiedCommandMap, CommandMapError> {
+        Self::verify_with_keys(bytes, matrix, PROD_COMMAND_MAP_KEYS, min_accepted_version)
+    }
+
+    /// Like [`Self::from_signed_envelope`] with caller-supplied keys. Tests only: release code
+    /// trusts only the pinned [`PROD_COMMAND_MAP_KEYS`].
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn from_signed_envelope_with_keys(
+        bytes: &[u8],
+        matrix: &ActionMatrix,
+        trusted_keys: &[TrustedKey],
+        min_accepted_version: u64,
+    ) -> Result<VerifiedCommandMap, CommandMapError> {
+        Self::verify_with_keys(bytes, matrix, trusted_keys, min_accepted_version)
+    }
+
+    fn verify_with_keys(
+        bytes: &[u8],
+        matrix: &ActionMatrix,
+        trusted_keys: &[TrustedKey],
+        min_accepted_version: u64,
+    ) -> Result<VerifiedCommandMap, CommandMapError> {
+        let policy = EnvelopePolicy {
+            domain: COMMAND_MAP_DOMAIN,
+            expected_kind: COMMAND_MAP_KIND,
+            expected_schema_version: COMMAND_MAP_SCHEMA_VERSION,
+            max_envelope_bytes: MAX_COMMAND_MAP_BYTES,
+            max_payload_bytes: MAX_COMMAND_MAP_BYTES,
+            trusted_keys,
+            min_accepted_version,
+        };
+        let verified = verify_signed_envelope(bytes, &policy)?;
+        let mut map = Self::from_canonical_json_bytes(&verified.payload_bytes, matrix)?;
+        map.version = verified.version;
+        map.schema_version = verified.schema_version;
+        map.key_id = Some(verified.key_id.clone());
+        map.issued_at = Some(verified.issued_at.clone());
+        Ok(VerifiedCommandMap {
+            map,
+            envelope: verified,
+        })
+    }
+
+    fn from_canonical_json_bytes(
+        payload_bytes: &[u8],
+        matrix: &ActionMatrix,
+    ) -> Result<Self, CommandMapError> {
+        let raw: RawCommandMapPayload = serde_json::from_slice(payload_bytes)
+            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        if raw.schema_version != COMMAND_MAP_SCHEMA_VERSION {
+            return Err(CommandMapError::UnsupportedPayloadSchema {
+                got: raw.schema_version,
+            });
+        }
+        if raw.forms.len() > MAX_COMMAND_MAP_FORMS {
+            return Err(CommandMapError::TooManyForms {
+                actual: raw.forms.len(),
+            });
+        }
+
+        let mut forms_by_command: HashMap<String, Vec<CompiledForm>> = HashMap::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut dropped_forms = Vec::new();
+        let mut form_count = 0usize;
+
+        for (index, val) in raw.forms.into_iter().enumerate() {
+            let raw_id = val
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            let spec: CommandFormSpec = match serde_json::from_value(val) {
+                Ok(s) => s,
+                Err(e) => {
+                    dropped_forms.push(DroppedForm {
+                        index,
+                        form_id: raw_id,
+                        reason: format!("schema parse error: {e}"),
+                    });
+                    continue;
+                }
+            };
+            match validate_and_compile_form(spec, matrix, &mut seen_ids) {
+                Ok(compiled) => {
+                    forms_by_command
+                        .entry(compiled.command.clone())
+                        .or_default()
+                        .push(compiled);
+                    form_count += 1;
+                }
+                Err(reason) => {
+                    dropped_forms.push(DroppedForm {
+                        index,
+                        form_id: raw_id,
+                        reason,
+                    });
+                }
+            }
+        }
+
+        Ok(Self {
+            forms_by_command,
+            form_count,
+            version: 0,
+            schema_version: raw.schema_version,
+            key_id: None,
+            issued_at: None,
+            allow_s1_git_commit_push_chain: raw.allow_s1_git_commit_push_chain,
+            dropped_forms,
+        })
+    }
+
+    /// Test/fixture constructor bypassing Ed25519 envelope verification.
+    /// Strictly gated to tests and the `test-fixtures` feature; never reachable in release builds.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn from_spec(spec: CommandMapSpec, matrix: &ActionMatrix) -> Result<Self, CommandMapError> {
+        let json = serde_json::to_vec(&spec)
+            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        Self::from_canonical_json_bytes(&json, matrix)
+    }
+
+    /// Test/fixture constructor from raw canonical JSON bytes (for testing per-form drop behavior
+    /// with unknown future fields/kinds/guards).
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn from_json_for_tests(
+        json: &[u8],
+        matrix: &ActionMatrix,
+    ) -> Result<Self, CommandMapError> {
+        Self::from_canonical_json_bytes(json, matrix)
+    }
+
+    /// Looks up all compiled forms for an exact command basename.
+    pub(crate) fn forms_for(&self, cmd0: &str) -> Option<&[CompiledForm]> {
+        self.forms_by_command.get(cmd0).map(Vec::as_slice)
+    }
+
+    /// Matches a normalized segment `argv` against this map using `host` for typed arg & guard
+    /// validation. Returns the first matching form (in declaration order) or the most specific
+    /// rejection reason for [`CommandShape`].
+    pub(crate) fn match_segment(
+        &self,
+        cmd0: &str,
+        argv: &[String],
+        host: &dyn FormValidationHost,
+    ) -> SegmentMapOutcome {
+        if self.is_empty() {
+            return SegmentMapOutcome::Rejected(MapRejectionReason::MapEmpty);
+        }
+        let Some(forms) = self.forms_for(cmd0) else {
+            return SegmentMapOutcome::Rejected(MapRejectionReason::UnmappedCommand);
+        };
+
+        let mut best_rejection = MapRejectionReason::UnmappedSubcommand;
+        let mut subcommand_matched_any = false;
+
+        for form in forms {
+            match match_compiled_form(form, argv, host) {
+                Ok(hit) => return SegmentMapOutcome::Matched(hit),
+                Err(reason) => {
+                    if reason != MapRejectionReason::UnmappedSubcommand {
+                        subcommand_matched_any = true;
+                        best_rejection = more_specific_rejection(best_rejection, reason);
+                    } else if !subcommand_matched_any {
+                        best_rejection = MapRejectionReason::UnmappedSubcommand;
+                    }
+                }
+            }
+        }
+        SegmentMapOutcome::Rejected(best_rejection)
+    }
+}
+
+fn rejection_rank(r: MapRejectionReason) -> u8 {
+    match r {
+        MapRejectionReason::UnmappedSubcommand => 1,
+        MapRejectionReason::DoubleDashDisallowed => 2,
+        MapRejectionReason::UnlistedOption => 3,
+        MapRejectionReason::ArityMismatch => 4,
+        MapRejectionReason::MissingRequiredOption => 5,
+        MapRejectionReason::PositionalCountMismatch => 6,
+        MapRejectionReason::PositionalKindFailed => 7,
+        MapRejectionReason::GuardFailed => 8,
+        MapRejectionReason::WhenFactFailed => 9,
+        _ => 0,
+    }
+}
+
+fn more_specific_rejection(a: MapRejectionReason, b: MapRejectionReason) -> MapRejectionReason {
+    if rejection_rank(b) >= rejection_rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+fn match_compiled_form(
+    form: &CompiledForm,
+    argv: &[String],
+    host: &dyn FormValidationHost,
+) -> Result<FormMatchSuccess, MapRejectionReason> {
+    // 1. Check subcommand tokens (0..=2 literal tokens right after argv[0]).
+    let rest_start = 1 + form.subcommand.len();
+    if argv.len() < rest_start {
+        return Err(MapRejectionReason::UnmappedSubcommand);
+    }
+    for (idx, expected) in form.subcommand.iter().enumerate() {
+        if argv[1 + idx] != *expected {
+            return Err(MapRejectionReason::UnmappedSubcommand);
+        }
+    }
+
+    // 2. Scan options and split positionals across `--`.
+    let mut seen_options: HashSet<&str> = HashSet::new();
+    let mut dynamic_guards: Vec<FormGuard> = Vec::new();
+    let mut pre_dd_pos: Vec<&str> = Vec::new();
+    let mut post_dd_pos: Vec<&str> = Vec::new();
+    let mut saw_double_dash = false;
+    let mut saw_positional = false;
+
+    let mut i = rest_start;
+    while i < argv.len() {
+        let tok = argv[i].as_str();
+        if saw_double_dash {
+            post_dd_pos.push(tok);
+            i += 1;
+            continue;
+        }
+        if tok == "--" {
+            if form.double_dash == DoubleDashPolicy::Forbidden {
+                return Err(MapRejectionReason::DoubleDashDisallowed);
+            }
+            saw_double_dash = true;
+            i += 1;
+            continue;
+        }
+
+        let treat_as_option = tok.starts_with('-')
+            && tok != "-"
+            && (!saw_positional || form.options_after_positionals);
+
+        if !treat_as_option {
+            saw_positional = true;
+            pre_dd_pos.push(tok);
+            i += 1;
+            continue;
+        }
+
+        // Long option `--name` or `--name=val`, or single-dash multi-char option (`-name`, `-type`).
+        if tok.starts_with("--") {
+            if let Some((name, val)) = tok.split_once('=') {
+                let Some(opt) = form.long_options.get(name) else {
+                    return Err(MapRejectionReason::UnlistedOption);
+                };
+                match opt.arity {
+                    OptionArity::Flag => return Err(MapRejectionReason::ArityMismatch),
+                    OptionArity::AttachedOnly
+                    | OptionArity::OptionalAttached
+                    | OptionArity::SeparateOrAttached => {
+                        let Some(ref vk) = opt.value_kind else {
+                            return Err(MapRejectionReason::ArityMismatch);
+                        };
+                        if !host.validate_arg(vk, val) {
+                            return Err(MapRejectionReason::PositionalKindFailed);
+                        }
+                        seen_options.insert(opt.canonical_name.as_str());
+                        dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    }
+                }
+                i += 1;
+                continue;
+            }
+            let Some(opt) = form.long_options.get(tok) else {
+                return Err(MapRejectionReason::UnlistedOption);
+            };
+            match opt.arity {
+                OptionArity::Flag | OptionArity::OptionalAttached => {
+                    seen_options.insert(opt.canonical_name.as_str());
+                    dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    i += 1;
+                }
+                OptionArity::AttachedOnly => return Err(MapRejectionReason::ArityMismatch),
+                OptionArity::SeparateOrAttached => {
+                    let Some(val) = argv.get(i + 1).map(String::as_str) else {
+                        return Err(MapRejectionReason::ArityMismatch);
+                    };
+                    let Some(ref vk) = opt.value_kind else {
+                        return Err(MapRejectionReason::ArityMismatch);
+                    };
+                    if !host.validate_arg(vk, val) {
+                        return Err(MapRejectionReason::PositionalKindFailed);
+                    }
+                    seen_options.insert(opt.canonical_name.as_str());
+                    dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    i += 2;
+                }
+            }
+            continue;
+        }
+
+        // Exact single-dash multi-char option (e.g. `find`'s `-name`, `-maxdepth`, `-type`).
+        if tok.len() > 2 {
+            if let Some(opt) = form.long_options.get(tok) {
+                match opt.arity {
+                    OptionArity::Flag | OptionArity::OptionalAttached => {
+                        seen_options.insert(opt.canonical_name.as_str());
+                        dynamic_guards.extend(opt.adds_guards.iter().copied());
+                        i += 1;
+                    }
+                    OptionArity::AttachedOnly => return Err(MapRejectionReason::ArityMismatch),
+                    OptionArity::SeparateOrAttached => {
+                        let Some(val) = argv.get(i + 1).map(String::as_str) else {
+                            return Err(MapRejectionReason::ArityMismatch);
+                        };
+                        let Some(ref vk) = opt.value_kind else {
+                            return Err(MapRejectionReason::ArityMismatch);
+                        };
+                        if !host.validate_arg(vk, val) {
+                            return Err(MapRejectionReason::PositionalKindFailed);
+                        }
+                        seen_options.insert(opt.canonical_name.as_str());
+                        dynamic_guards.extend(opt.adds_guards.iter().copied());
+                        i += 2;
+                    }
+                }
+                continue;
+            }
+        }
+
+        // Short numeric flag (`-5`, `-20`).
+        let body = &tok[1..];
+        if form.short_numeric_flag && !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+
+        // Single-char short option (`-x`) or short cluster (`-lahtr`, `-n5`, `-s5`, `-uno`).
+        let mut chars = body.char_indices().peekable();
+        let Some((_, first_ch)) = chars.next() else {
+            return Err(MapRejectionReason::UnlistedOption);
+        };
+
+        if body.len() == first_ch.len_utf8() {
+            // Exact single-char short option `-x`.
+            let Some(opt) = form.short_options.get(&first_ch) else {
+                return Err(MapRejectionReason::UnlistedOption);
+            };
+            match opt.arity {
+                OptionArity::Flag | OptionArity::OptionalAttached => {
+                    seen_options.insert(opt.canonical_name.as_str());
+                    dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    i += 1;
+                }
+                OptionArity::AttachedOnly => return Err(MapRejectionReason::ArityMismatch),
+                OptionArity::SeparateOrAttached => {
+                    let Some(val) = argv.get(i + 1).map(String::as_str) else {
+                        return Err(MapRejectionReason::ArityMismatch);
+                    };
+                    let Some(ref vk) = opt.value_kind else {
+                        return Err(MapRejectionReason::ArityMismatch);
+                    };
+                    if !host.validate_arg(vk, val) {
+                        return Err(MapRejectionReason::PositionalKindFailed);
+                    }
+                    seen_options.insert(opt.canonical_name.as_str());
+                    dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    i += 2;
+                }
+            }
+            continue;
+        }
+
+        // Multi-char single-dash token: either attached value on first short option (`-n5`, `-uno`)
+        // or a short-flag cluster (`-lahtr`, `-s5`, `-rn`).
+        if let Some(opt) = form.short_options.get(&first_ch) {
+            if matches!(
+                opt.arity,
+                OptionArity::AttachedOnly
+                    | OptionArity::OptionalAttached
+                    | OptionArity::SeparateOrAttached
+            ) {
+                let attached = &body[first_ch.len_utf8()..];
+                let Some(ref vk) = opt.value_kind else {
+                    return Err(MapRejectionReason::ArityMismatch);
+                };
+                if !host.validate_arg(vk, attached) {
+                    return Err(MapRejectionReason::PositionalKindFailed);
+                }
+                seen_options.insert(opt.canonical_name.as_str());
+                dynamic_guards.extend(opt.adds_guards.iter().copied());
+                i += 1;
+                continue;
+            }
+        }
+
+        if !form.allow_short_clusters {
+            return Err(MapRejectionReason::UnlistedOption);
+        }
+
+        // Walk cluster characters: only `Flag` chars allowed, plus optional trailing numeric run
+        // (when `short_numeric_flag` is true, e.g. `git reflog -s5`) or a single `cluster_tail`
+        // `SeparateOrAttached` option at the end.
+        let mut consumed_next = false;
+        let mut cur_idx = 0usize;
+        while cur_idx < body.len() {
+            let rem = &body[cur_idx..];
+            if cur_idx > 0 && form.short_numeric_flag && rem.bytes().all(|b| b.is_ascii_digit()) {
+                break;
+            }
+            let ch = rem
+                .chars()
+                .next()
+                .ok_or(MapRejectionReason::UnlistedOption)?;
+            let next_idx = cur_idx + ch.len_utf8();
+            let Some(opt) = form.short_options.get(&ch) else {
+                return Err(MapRejectionReason::UnlistedOption);
+            };
+            match opt.arity {
+                OptionArity::Flag => {
+                    seen_options.insert(opt.canonical_name.as_str());
+                    dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    cur_idx = next_idx;
+                }
+                OptionArity::SeparateOrAttached if opt.cluster_tail => {
+                    let tail = &body[next_idx..];
+                    let Some(ref vk) = opt.value_kind else {
+                        return Err(MapRejectionReason::ArityMismatch);
+                    };
+                    if tail.is_empty() {
+                        let Some(val) = argv.get(i + 1).map(String::as_str) else {
+                            return Err(MapRejectionReason::ArityMismatch);
+                        };
+                        if !host.validate_arg(vk, val) {
+                            return Err(MapRejectionReason::PositionalKindFailed);
+                        }
+                        consumed_next = true;
+                    } else if !host.validate_arg(vk, tail) {
+                        return Err(MapRejectionReason::PositionalKindFailed);
+                    }
+                    seen_options.insert(opt.canonical_name.as_str());
+                    dynamic_guards.extend(opt.adds_guards.iter().copied());
+                    break;
+                }
+                _ => return Err(MapRejectionReason::ArityMismatch),
+            }
+        }
+        i += if consumed_next { 2 } else { 1 };
+    }
+
+    if form.double_dash == DoubleDashPolicy::Required && !saw_double_dash {
+        return Err(MapRejectionReason::DoubleDashDisallowed);
+    }
+
+    // 3. Check `required_any_option` and `required_all_options`.
+    if !form.required_any_option.is_empty()
+        && !form
+            .required_any_option
+            .iter()
+            .any(|req| seen_options.contains(req.as_str()))
+    {
+        return Err(MapRejectionReason::MissingRequiredOption);
+    }
+    if !form
+        .required_all_options
+        .iter()
+        .all(|req| seen_options.contains(req.as_str()))
+    {
+        return Err(MapRejectionReason::MissingRequiredOption);
+    }
+
+    // 4. Validate positionals against declared `PositionalsSpec`.
+    let all_pos: Vec<&str> = if !form.positionals.any.is_empty() {
+        let mut combined = Vec::with_capacity(pre_dd_pos.len() + post_dd_pos.len());
+        combined.extend_from_slice(&pre_dd_pos);
+        combined.extend_from_slice(&post_dd_pos);
+        match_positional_slots(&form.positionals.any, &combined, host)?;
+        combined
+    } else {
+        match_positional_slots(&form.positionals.pre_dd, &pre_dd_pos, host)?;
+        match_positional_slots(&form.positionals.post_dd, &post_dd_pos, host)?;
+        let mut combined = Vec::with_capacity(pre_dd_pos.len() + post_dd_pos.len());
+        combined.extend_from_slice(&pre_dd_pos);
+        combined.extend_from_slice(&post_dd_pos);
+        combined
+    };
+
+    // 5. Evaluate form guards (static + option-added).
+    for guard in form.guards.iter().chain(dynamic_guards.iter()) {
+        if !host.check_guard(*guard, argv, &all_pos) {
+            return Err(MapRejectionReason::GuardFailed);
+        }
+    }
+
+    // 6. Evaluate matrix `when` facts on `form.action_id`.
+    if !host.check_action_when(&form.action_id) {
+        return Err(MapRejectionReason::WhenFactFailed);
+    }
+
+    Ok(FormMatchSuccess {
+        form_id: form.id.clone(),
+        action_id: form.action_id.clone(),
+        min_level: form.min_level,
+    })
+}
+
+/// Deterministic, bounded slot matching for positional arguments (`Exact`, `Optional`,
+/// `ZeroOrMore`, `OneOrMore`).
+fn match_positional_slots(
+    slots: &[PositionalSlotSpec],
+    args: &[&str],
+    host: &dyn FormValidationHost,
+) -> Result<(), MapRejectionReason> {
+    if slots.is_empty() {
+        return if args.is_empty() {
+            Ok(())
+        } else {
+            Err(MapRejectionReason::PositionalCountMismatch)
+        };
+    }
+
+    // Fast path for the common single-slot case (O(n), zero backtracking).
+    if slots.len() == 1 {
+        let slot = &slots[0];
+        let count_ok = match slot.repeat {
+            PositionalRepeat::Exact { count } => args.len() == usize::from(count),
+            PositionalRepeat::Optional => args.len() <= 1,
+            PositionalRepeat::ZeroOrMore => true,
+            PositionalRepeat::OneOrMore => !args.is_empty(),
+        };
+        if !count_ok {
+            return Err(MapRejectionReason::PositionalCountMismatch);
+        }
+        for arg in args {
+            if !host.validate_arg(&slot.kind, arg) {
+                return Err(MapRejectionReason::PositionalKindFailed);
+            }
+        }
+        return Ok(());
+    }
+
+    // Precompute minimum required arguments for slots[si + 1..].
+    let mut min_after = vec![0usize; slots.len()];
+    for i in (0..slots.len().saturating_sub(1)).rev() {
+        let next_min = match slots[i + 1].repeat {
+            PositionalRepeat::Exact { count } => usize::from(count),
+            PositionalRepeat::OneOrMore => 1,
+            PositionalRepeat::Optional | PositionalRepeat::ZeroOrMore => 0,
+        };
+        min_after[i] = min_after[i + 1] + next_min;
+    }
+
+    // Multi-slot bounded DP/recursion (forms have at most a handful of slots).
+    fn rec(
+        slots: &[PositionalSlotSpec],
+        min_after: &[usize],
+        args: &[&str],
+        si: usize,
+        ai: usize,
+        host: &dyn FormValidationHost,
+        saw_kind_fail: &mut bool,
+    ) -> bool {
+        if si == slots.len() {
+            return ai == args.len();
+        }
+        let slot = &slots[si];
+        let remaining = args.len() - ai;
+        let after_min = min_after[si];
+        let (min_take, max_take) = match slot.repeat {
+            PositionalRepeat::Exact { count } => {
+                let c = usize::from(count);
+                if remaining < c + after_min {
+                    return false;
+                }
+                (c, c)
+            }
+            PositionalRepeat::Optional => {
+                if remaining < after_min {
+                    return false;
+                }
+                if remaining > after_min {
+                    // Positional order: an optional slot must consume an available argument rather
+                    // than skipping a failing token so a later optional/variadic slot accepts it.
+                    (1, 1)
+                } else {
+                    (0, 0)
+                }
+            }
+            PositionalRepeat::ZeroOrMore => {
+                if remaining < after_min {
+                    return false;
+                }
+                (0, remaining - after_min)
+            }
+            PositionalRepeat::OneOrMore => {
+                if remaining < 1 + after_min {
+                    return false;
+                }
+                (1, remaining - after_min)
+            }
+        };
+
+        // Pre-validate prefix up to max_take (greedy/bounded: stop at first invalid arg for this slot).
+        let mut valid_up_to = 0usize;
+        while valid_up_to < max_take {
+            if host.validate_arg(&slot.kind, args[ai + valid_up_to]) {
+                valid_up_to += 1;
+            } else {
+                *saw_kind_fail = true;
+                break;
+            }
+        }
+        if valid_up_to < min_take {
+            return false;
+        }
+        for take in min_take..=valid_up_to {
+            if rec(
+                slots,
+                min_after,
+                args,
+                si + 1,
+                ai + take,
+                host,
+                saw_kind_fail,
+            ) {
+                return true;
+            }
+        }
+        false
+    }
+
+    let mut saw_kind_fail = false;
+    if rec(slots, &min_after, args, 0, 0, host, &mut saw_kind_fail) {
+        Ok(())
+    } else if saw_kind_fail {
+        Err(MapRejectionReason::PositionalKindFailed)
+    } else {
+        Err(MapRejectionReason::PositionalCountMismatch)
+    }
+}

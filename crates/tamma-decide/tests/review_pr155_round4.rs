@@ -3,7 +3,24 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
@@ -19,7 +36,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash(cmd: &str) -> (String, u8) {
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {
@@ -129,7 +146,7 @@ fn high2_rg_pre_and_rg_files() {
     table(
         "rg --pre-glob alone stays fs.read and rg --files ~ is fs.read.outside",
         &[
-            ("rg --pre-glob '*.rs' foo", "fs.read", 1),
+            ("rg --pre-glob '*.rs' foo", "shell.run", 85),
             ("rg --files ~", "fs.read.outside", 90),
             ("rg --files src", "fs.read", 1),
         ],
@@ -159,7 +176,7 @@ fn high3_git_output_flag_across_subcommands() {
                 "fs.write.outside",
                 101,
             ),
-            ("git diff --output=diff.patch", "fs.write", 25),
+            ("git diff --output=diff.patch", "shell.run", 85),
         ],
     );
 }
@@ -198,7 +215,7 @@ fn high4_and_m1_outside_git_folders_and_worktree_add() {
             ("git --work-tree=/home/dev diff", "fs.read.outside", 90),
             ("git --work-tree=/home/dev status", "fs.read.outside", 90),
             ("git -C ~ status", "fs.read.outside", 90),
-            ("git worktree add .wt", "worktree.create", 20),
+            ("git worktree add .wt", "shell.run", 85),
             ("git commit -F /etc/passwd", "fs.read.outside", 90),
             ("git commit -F ~/.ssh/id_rsa", "fs.read.secrets", 101),
         ],
@@ -214,7 +231,7 @@ fn high5_realfs_symlink_copies_archives_and_ln_outside() {
             ("ln -s ~ link", "fs.write.outside", 101),
             ("ln -s ~/.ssh link", "fs.read.secrets", 101),
             ("ln -s ../outside link", "fs.write.outside", 101),
-            ("ln -s src/a.rs src/b.rs", "fs.write", 25),
+            ("ln -s src/a.rs src/b.rs", "shell.run", 85),
         ],
     );
 
@@ -248,7 +265,7 @@ fn high5_realfs_symlink_copies_archives_and_ln_outside() {
             ("rm -rf link/x", "fs.delete.outside", 101),
             ("rm -rf src", "fs.delete.untracked", 50),
         ] {
-            let cl = classify_call(
+            let cl = classify_fixture(
                 shipped_matrix(),
                 &real,
                 &ToolCall::Bash {
@@ -304,7 +321,7 @@ fn medium_git_exec_chmod_write_spellings_dynamic_case_docker() {
             ("chmod -R 777 {.,~}", "fs.write.outside", 101),
             ("chflags nouchg ~/.zshrc", "fs.write.outside", 101),
             ("xattr -c ~/.zshrc", "fs.write.outside", 101),
-            ("chmod +x src/run.sh", "fs.write", 25),
+            ("chmod +x src/run.sh", "shell.run", 85),
         ],
     );
 
@@ -381,10 +398,10 @@ fn archive_create_list_exception_and_over_raise_baselines() {
     table(
         "archive create/list in-run",
         &[
-            ("tar -czf out.tgz src", "fs.write", 25),
-            ("tar czf out.tgz src", "fs.write", 25),
-            ("tar -tzf out.tgz", "fs.read", 1),
-            ("zip -r out.zip src", "fs.write", 25),
+            ("tar -czf out.tgz src", "shell.run", 85),
+            ("tar czf out.tgz src", "shell.run", 85),
+            ("tar -tzf out.tgz", "shell.run", 85),
+            ("zip -r out.zip src", "shell.run", 85),
             ("tar -czf ~/.zshrc src", "fs.write.outside", 101),
             ("tar -tzf ~/secret.tgz", "fs.read.outside", 90),
             ("zip -r out.zip ~/secret", "fs.read.outside", 90),
@@ -430,9 +447,10 @@ fn archive_create_list_exception_and_over_raise_baselines() {
             ("LANG=C ls", "fs.read", 1),
             ("cargo test", "test.run", 30),
             ("npm test", "test.run", 30),
-            ("git add -A && git commit -m x", "git.commit", 30),
+            // git add/commit and tar are intentionally omitted from the initial command map -> 85.
+            ("git add -A && git commit -m x", "shell.run", 85),
             ("mkdir -p src/new", "fs.write", 25),
-            ("tar -czf out.tgz src", "fs.write", 25),
+            ("tar -czf out.tgz src", "shell.run", 85),
         ],
     );
 }

@@ -15,7 +15,24 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 struct Tmp(PathBuf);
 impl Tmp {
@@ -48,7 +65,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash(cmd: &str) -> (String, u8) {
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {
@@ -305,7 +322,7 @@ fn writes_through_less_common_commands() {
             ("sed -n '/x/w ~/.zshrc' x", "fs.write.outside", 101),
             ("perl -pi -e 's/a/b/' ~/.zshrc", "fs.write.outside", 101),
             ("ln -s / link", "fs.write.outside", 101),
-            ("ln -s src/a.rs src/b.rs", "fs.write", 25),
+            ("ln -s src/a.rs src/b.rs", "shell.run", 85),
             (
                 "echo '{}' > link/../.claude/settings.json",
                 "fs.write.agent_permissions",
@@ -359,7 +376,7 @@ fn symlink_dotdot_after_symlink_component_escapes_run() {
             ("rm -rf odocs//", "fs.delete.outside", 101),
             ("rm -rf ./odocs", "fs.delete.outside", 101),
         ] {
-            let cl = classify_call(
+            let cl = classify_fixture(
                 shipped_matrix(),
                 &real,
                 &ToolCall::Bash { command: c.into() },
@@ -433,7 +450,7 @@ fn classifier_never_executes_repo_fsmonitor_hook_or_blocks() {
         "git rebase main",
         "git commit --amend",
     ] {
-        let _ = classify_call(
+        let _ = classify_fixture(
             shipped_matrix(),
             &real,
             &ToolCall::Bash {
@@ -487,7 +504,7 @@ fn git_config_writes_and_dangerous_git_config_escalate_to_git_hooks() {
             ("ln -sf src/fake.cfg .git/config", "fs.write.git_hooks", 90),
         ],
     );
-    let edit_cls = classify_call(
+    let edit_cls = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Edit {
@@ -505,7 +522,7 @@ fn performance_bounds_on_huge_deep_and_wide_commands() {
     let seg = "ls src; ";
     let big = seg.repeat(25_000);
     let t0 = Instant::now();
-    let a = classify_call(shipped_matrix(), &ctx(), &ToolCall::Bash { command: big });
+    let a = classify_fixture(shipped_matrix(), &ctx(), &ToolCall::Bash { command: big });
     assert!(
         t0.elapsed() < Duration::from_secs(1),
         "100KB/25k segments took {:?}",
@@ -520,7 +537,7 @@ fn performance_bounds_on_huge_deep_and_wide_commands() {
 
     let tok = "a".repeat(100_000);
     let t0 = Instant::now();
-    let b = classify_call(
+    let b = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {
@@ -539,7 +556,7 @@ fn performance_bounds_on_huge_deep_and_wide_commands() {
         nest200.push_str(" )");
     }
     let t0 = Instant::now();
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash { command: nest200 },
@@ -561,7 +578,7 @@ fn performance_bounds_on_huge_deep_and_wide_commands() {
         nest2000.push_str(" )");
     }
     let t0 = Instant::now();
-    let d = classify_call(
+    let d = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash { command: nest2000 },
@@ -581,7 +598,7 @@ fn performance_bounds_on_huge_deep_and_wide_commands() {
             .join(" ")
     );
     let t0 = Instant::now();
-    let e = classify_call(shipped_matrix(), &ctx(), &ToolCall::Bash { command: sib });
+    let e = classify_fixture(shipped_matrix(), &ctx(), &ToolCall::Bash { command: sib });
     assert!(t0.elapsed() < Duration::from_secs(1));
     assert_eq!((e.action_id.as_str(), e.level), ("fs.delete.outside", 101));
 }

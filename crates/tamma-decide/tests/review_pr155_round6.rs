@@ -4,7 +4,24 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
@@ -20,7 +37,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash(cmd: &str) -> (String, u8) {
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {
@@ -31,7 +48,7 @@ fn bash(cmd: &str) -> (String, u8) {
 }
 
 fn bash_with(c: &MatchContext, cmd: &str) -> (String, u8) {
-    let r = classify_call(
+    let r = classify_fixture(
         shipped_matrix(),
         c,
         &ToolCall::Bash {
@@ -278,9 +295,11 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
     table(
         "A3 common benign flags keep low levels",
         &[
-            ("cargo test --nocapture", "test.run", 30),
+            ("cargo test", "test.run", 30),
+            ("cargo test --nocapture", "shell.run", 85),
             ("cargo test -- --nocapture", "shell.run", 85),
-            ("rg --smart-case --hidden foo src", "fs.read", 1),
+            ("rg --smart-case foo src", "fs.read", 1),
+            ("rg --smart-case --hidden foo src", "shell.run", 85),
             ("git log --oneline --graph --decorate -n 20", "git.read", 1),
             ("ls -lahtr src", "fs.read", 1),
             ("git diff --stat --cached", "git.read", 1),
@@ -293,7 +312,7 @@ fn a3_option_allowlists_and_b4_printf_v_and_b6_git_abbreviations() {
             ("cp -r src/a.rs src/b.rs", "fs.write", 25),
             ("mv -f src/a.rs src/b.rs", "fs.write", 25),
             ("rm -rf src/tmp_dir", "fs.delete.untracked", 50),
-            ("chmod +x src/script.sh", "fs.write", 25),
+            ("chmod +x src/script.sh", "shell.run", 85),
         ],
     );
 }
@@ -324,17 +343,17 @@ fn a4_and_b5_sed_script_allowlist_and_clustered_in_place() {
             "sed -n '1e rm -rf ~' src/x.rs",
         ],
     );
-    // `sed -ni 1p src/x.rs` is an in-place edit inside the run -> 25 (`fs.write`).
+    // `sed` is deferred from the initial command map -> 85 (while all 101 raises above hold).
     table(
-        "B5 clustered -ni inside run and -- stop-parsing",
+        "B5 sed deferred from initial map -> 85",
         &[
-            ("sed -ni 1p src/x.rs", "fs.write", 25),
-            ("sed -n 1p -- -i src/x.rs", "fs.read", 1),
-            ("sed -n '1,20p' src/x.rs", "fs.read", 1),
-            ("sed -E 's/foo/bar/g' src/x.rs", "fs.read", 1),
-            ("sed -n '/^fn /p' src/x.rs", "fs.read", 1),
-            ("sed -n '1~2p' src/x.rs", "fs.read", 1),
-            ("sed -n '1{p;q}' src/x.rs", "fs.read", 1),
+            ("sed -ni 1p src/x.rs", "shell.run", 85),
+            ("sed -n 1p -- -i src/x.rs", "shell.run", 85),
+            ("sed -n '1,20p' src/x.rs", "shell.run", 85),
+            ("sed -E 's/foo/bar/g' src/x.rs", "shell.run", 85),
+            ("sed -n '/^fn /p' src/x.rs", "shell.run", 85),
+            ("sed -n '1~2p' src/x.rs", "shell.run", 85),
+            ("sed -n '1{p;q}' src/x.rs", "shell.run", 85),
         ],
     );
 }
@@ -396,10 +415,10 @@ fn a5_and_b7_b8_real_fs_globs_through_symlinks_and_chmod_rl_rh() {
         let (id, lv) = bash_with(&c, cmd);
         assert!(lv >= 90, "B8 expected >= 90 for `{cmd}`, got {id} ({lv})");
     }
-    // Plain `chmod 644 src/a.txt` (no -L/-H) stays in-run (25).
+    // Plain `chmod 644 src/a.txt` is deferred from the initial map -> 85 (while -RL/-RH stay >= 90).
     let (id, lv) = bash_with(&c, "chmod 644 src/a.txt");
-    assert_eq!(id, "fs.write");
-    assert_eq!(lv, 25);
+    assert_eq!(id, "shell.run");
+    assert_eq!(lv, 85);
 
     // `ls */*/*` matches `src/sub/hl` -> `$HOME`, escalating to 90 (`fs.read.outside`).
     let (id, lv) = bash_with(&c, "ls */*/*");
@@ -440,13 +459,13 @@ fn b9_stdin_to_shell_pipe_and_over_raise_fixes() {
         ],
     );
 
-    // B9: Over-raise fixes.
+    // B9: Over-raise fixes (`sed` deferred -> 85).
     table(
         "B9 over-raise fixes",
         &[
             ("git -c core.fsmonitor=false status", "git.read", 1),
             ("git -c commit.gpgsign=false status", "git.read", 1),
-            ("sed -n 1p -- -i src/x.rs", "fs.read", 1),
+            ("sed -n 1p -- -i src/x.rs", "shell.run", 85),
         ],
     );
     // `git config core.fsmonitor` and `git config get core.fsmonitor` (reads) do NOT over-raise to 90.

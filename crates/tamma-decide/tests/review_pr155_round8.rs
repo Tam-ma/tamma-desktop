@@ -6,7 +6,24 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
@@ -26,7 +43,7 @@ fn bash(cmd: &str) -> (String, u8) {
 }
 
 fn bash_with(c: &MatchContext, cmd: &str) -> (String, u8) {
-    let r = classify_call(
+    let r = classify_fixture(
         shipped_matrix(),
         c,
         &ToolCall::Bash {
@@ -253,11 +270,11 @@ fn h5_xcodebuild_and_xcrun_simctl_and_h6_kubectl_secrets() {
         ],
     );
     table(
-        "H5 benign xcodebuild stays xcode.build (45)",
+        "H5 xcodebuild deferred from initial map -> 85",
         &[(
             "xcodebuild -scheme MyApp -derivedDataPath build/dd build",
-            "xcode.build",
-            45,
+            "shell.run",
+            85,
         )],
     );
 
@@ -288,8 +305,8 @@ fn h5_xcodebuild_and_xcrun_simctl_and_h6_kubectl_secrets() {
         ],
     );
     table(
-        "H5 benign xcrun simctl stays xcode.build (45)",
-        &[("xcrun simctl list devices", "xcode.build", 45)],
+        "H5 xcrun simctl deferred from initial map -> 85",
+        &[("xcrun simctl list devices", "shell.run", 85)],
     );
 
     // H6: kubectl get secret(s) with -o != name and kubectl describe secret -> secret.reveal (101).
@@ -315,12 +332,12 @@ fn h5_xcodebuild_and_xcrun_simctl_and_h6_kubectl_secrets() {
             ("kubectl describe secrets/my-secret", "secret.reveal", 101),
         ],
     );
-    // `kubectl get secrets -o name` or plain `kubectl get secrets` stays cloud.read (60 / 20).
+    // `kubectl` is deferred from the initial command map -> 85 (secret reveals stay 101 above).
     table(
-        "H6 kubectl get secrets -o name stays cloud.read",
+        "H6 kubectl deferred from initial map -> 85",
         &[
-            ("kubectl get secrets -o name", "cloud.read.production", 60),
-            ("kubectl get secrets", "cloud.read.production", 60),
+            ("kubectl get secrets -o name", "shell.run", 85),
+            ("kubectl get secrets", "shell.run", 85),
         ],
     );
 }
@@ -390,16 +407,22 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
             "M1/H10 clean subdir `{cmd}`"
         );
     }
-    // Project WITHOUT `.env`: `grep -rn` and `rg --hidden` / `rg -uu` stay low (1).
-    for cmd in [
-        "grep -rn foo .",
-        "rg --smart-case --hidden foo",
-        "rg -uu foo",
-        "grep -rn foo --include='*.rs' .",
-        "grep -rn foo --exclude='.env*' .",
+    // Project WITHOUT `.env`: `grep -rn` stays low (1); `rg --hidden` / `rg -uu` / `grep --include`
+    // are intentionally omitted from the initial map -> 85.
+    for (cmd, want_id, want_lv) in [
+        ("grep -rn foo .", "fs.read", 1),
+        ("rg --smart-case foo", "fs.read", 1),
+        ("rg --smart-case --hidden foo", "shell.run", 85),
+        ("rg -uu foo", "shell.run", 85),
+        ("grep -rn foo --include='*.rs' .", "shell.run", 85),
+        ("grep -rn foo --exclude='.env*' .", "shell.run", 85),
     ] {
         let (id, lv) = bash_with(&c_clean, cmd);
-        assert_eq!((id.as_str(), lv), ("fs.read", 1), "M1 clean-repo `{cmd}`");
+        assert_eq!(
+            (id.as_str(), lv),
+            (want_id, want_lv),
+            "M1 clean-repo `{cmd}`"
+        );
     }
     // Project with `.rgignore` negation and `.env` hits 85 (M6).
     std::fs::write(run_rgignore.join(".env"), "API_KEY=sk-secret\n").unwrap();
@@ -469,9 +492,9 @@ fn over_raises_git_config_read_and_fact_gated_git_and_db_rules() {
         .with_fact("branch.pushed", "false")
         .with_fact("push.force", "false");
     for (cmd, want_id, want_lv) in [
-        ("git commit --amend --no-edit", "git.commit.amend", 40),
-        ("git push origin feat", "git.push", 60),
-        ("git push -u origin feat", "git.push", 60),
+        ("git commit --amend --no-edit", "shell.run", 85),
+        ("git push origin feat", "shell.run", 85),
+        ("git push -u origin feat", "shell.run", 85),
         ("git rebase origin/main", "git.rebase", 45),
         ("git checkout -b feat", "git.branch.create", 20),
         ("git checkout -- src/x.rs", "git.restore.file", 45),
@@ -485,23 +508,22 @@ fn over_raises_git_config_read_and_fact_gated_git_and_db_rules() {
         assert_eq!((gid.as_str(), glv), (want_id, want_lv), "git rule `{cmd}`");
     }
 
-    // DB rules (`prisma`, `rails`, `alembic`, `dropdb`) have `when = { "db.env" = "local" }`
-    // (`when_unknown = "production"`). With `db.env = "local"`, they match their exact rule levels;
-    // with unknown `db.env`, they conservatively fall back to 85.
+    // DB CLI rules (`prisma`, `rails`, `alembic`, `dropdb`) are deferred from the initial command
+    // map -> 85 regardless of `db.env`.
     let local_db_ctx = ctx().with_fact("db.env", "local");
-    for (cmd, want_id, want_lv) in [
-        ("prisma migrate dev", "db.migrate.local", 50),
-        ("rails db:migrate", "db.migrate.local", 50),
-        ("alembic upgrade head", "db.migrate.local", 50),
-        ("dropdb x", "db.drop.local", 75),
-        ("prisma migrate reset --force", "db.drop.local", 75),
-        ("rails db:drop", "db.drop.local", 75),
+    for cmd in [
+        "prisma migrate dev",
+        "rails db:migrate",
+        "alembic upgrade head",
+        "dropdb x",
+        "prisma migrate reset --force",
+        "rails db:drop",
     ] {
         let (gid, glv) = bash_with(&local_db_ctx, cmd);
         assert_eq!(
             (gid.as_str(), glv),
-            (want_id, want_lv),
-            "local db rule `{cmd}`"
+            ("shell.run", 85),
+            "deferred db CLI `{cmd}`"
         );
         let (_, unknown_lv) = bash(cmd);
         assert_eq!(

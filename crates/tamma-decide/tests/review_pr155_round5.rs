@@ -4,7 +4,24 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use tamma_decide::matrix::{classify_call, shipped_matrix, MatchContext, ToolCall};
+use tamma_decide::matrix::command_map_fixtures::everyday_fixture_map;
+use tamma_decide::matrix::{
+    classify_call_with_map, shipped_matrix, CommandMap, MatchContext, ShippedLevels, ToolCall,
+};
+
+fn fixture_map() -> &'static CommandMap {
+    static MAP: std::sync::LazyLock<CommandMap> =
+        std::sync::LazyLock::new(|| everyday_fixture_map(shipped_matrix()));
+    &MAP
+}
+
+fn classify_fixture(
+    matrix: &tamma_decide::matrix::ActionMatrix,
+    ctx: &MatchContext,
+    call: &ToolCall,
+) -> tamma_decide::matrix::Classification {
+    classify_call_with_map(matrix, ctx, call, fixture_map(), &ShippedLevels)
+}
 
 fn ctx() -> MatchContext {
     MatchContext::for_run("/workspace/worktrees/run-1")
@@ -20,7 +37,7 @@ fn ctx() -> MatchContext {
 }
 
 fn bash(cmd: &str) -> (String, u8) {
-    let c = classify_call(
+    let c = classify_fixture(
         shipped_matrix(),
         &ctx(),
         &ToolCall::Bash {
@@ -99,8 +116,8 @@ fn high1_git_exec_path_escalates_while_bare_exec_path_stays_low() {
         ],
     );
     table(
-        "bare git --exec-path stays low",
-        &[("git --exec-path", "git.read", 1)],
+        "bare git --exec-path (deferred from initial map -> 85)",
+        &[("git --exec-path", "shell.run", 85)],
     );
 }
 
@@ -136,7 +153,7 @@ fn high2_git_config_allowlist_for_dash_c_and_git_config_writes() {
             ("git -c color.ui=always diff", "git.read", 1),
             ("git -c core.quotepath=false status", "git.read", 1),
             ("git -c advice.detachedHead=false log", "git.read", 1),
-            ("git -c user.email=a@b.c commit -m msg", "git.commit", 30),
+            ("git -c user.email=a@b.c commit -m msg", "shell.run", 85),
             ("git config user.email a@b.c", "git.config.local", 85),
         ],
     );
@@ -169,8 +186,8 @@ fn high3_git_transport_exec_flags_across_subcommands() {
         "non-upload-pack -u flags stay unaffected",
         &[
             ("git status -u", "git.read", 1),
-            ("git add -u", "git.commit", 30),
-            ("git push -u origin tamma/fix-1", "git.push", 60),
+            ("git add -u", "shell.run", 85),
+            ("git push -u origin tamma/fix-1", "shell.run", 85),
         ],
     );
 }
@@ -207,7 +224,7 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_under_1s_and_returns_1
             .with_log_fallbacks(false);
 
         let t0 = Instant::now();
-        let cl = classify_call(shipped_matrix(), &real, &ToolCall::Bash { command: cmd });
+        let cl = classify_fixture(shipped_matrix(), &real, &ToolCall::Bash { command: cmd });
         let dt = t0.elapsed();
         assert!(
             dt < Duration::from_secs(1),
@@ -225,7 +242,7 @@ fn medium1_brace_bomb_through_deep_symlink_chain_finishes_under_1s_and_returns_1
             sub_cmd.push_str(" c20/{a,b}{c,d}{e,f}{g,h}{i,j}");
         }
         let t1 = Instant::now();
-        let cl_sub = classify_call(
+        let cl_sub = classify_fixture(
             shipped_matrix(),
             &real,
             &ToolCall::Bash { command: sub_cmd },
@@ -282,7 +299,7 @@ fn medium3_symlinked_roots_like_macos_var_private_var_classify_accurately() {
                 ("cp link/.zshrc x", "fs.read.outside", 90),
                 ("echo x > link/.zshrc", "fs.write.outside", 101),
             ] {
-                let cl = classify_call(
+                let cl = classify_fixture(
                     shipped_matrix(),
                     c,
                     &ToolCall::Bash {
@@ -328,7 +345,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
             "rsync -aL src dst",
             "zip -r out.zip src",
         ] {
-            let cl = classify_call(
+            let cl = classify_fixture(
                 shipped_matrix(),
                 &real,
                 &ToolCall::Bash {
@@ -344,7 +361,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
         }
 
         // Plain `grep -r` (no link following) and `zip -r -y` (store symlinks) stay low.
-        let grep_r = classify_call(
+        let grep_r = classify_fixture(
             shipped_matrix(),
             &real,
             &ToolCall::Bash {
@@ -353,14 +370,14 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
         );
         assert_eq!((grep_r.action_id.as_str(), grep_r.level), ("fs.read", 1));
 
-        let zip_y = classify_call(
+        let zip_y = classify_fixture(
             shipped_matrix(),
             &real,
             &ToolCall::Bash {
                 command: "zip -r -y out.zip src".into(),
             },
         );
-        assert_eq!((zip_y.action_id.as_str(), zip_y.level), ("fs.write", 25));
+        assert_eq!((zip_y.action_id.as_str(), zip_y.level), ("shell.run", 85));
 
         // Nested symlink directly to `~/.ssh` escalates to `fs.read.secrets` (101).
         let run2 = t.p().join("run2");
@@ -370,7 +387,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
             .with_project_root(&run2)
             .with_home_dir(&home)
             .with_log_fallbacks(false);
-        let cl_sec = classify_call(
+        let cl_sec = classify_fixture(
             shipped_matrix(),
             &real2,
             &ToolCall::Bash {
@@ -392,7 +409,7 @@ fn medium2_recursive_link_following_commands_catch_nested_escaping_symlinks_and_
             .with_project_root(&run3)
             .with_home_dir(&home)
             .with_log_fallbacks(false);
-        let cl_big = classify_call(
+        let cl_big = classify_fixture(
             shipped_matrix(),
             &real3,
             &ToolCall::Bash {
@@ -437,7 +454,8 @@ fn low_osascript_git_switch_echo_sed_and_quoted_heredocs() {
             ("echo x > /dev/null", "fs.read", 1),
             ("true", "fs.read", 1),
             (":", "fs.read", 1),
-            ("sed -n 1p src/x.rs", "fs.read", 1),
+            // sed is intentionally omitted from the initial command map -> 85; outside still -> 90.
+            ("sed -n 1p src/x.rs", "shell.run", 85),
             ("sed -n 1p ~/.zshrc", "fs.read.outside", 90),
             ("cat <<'EOF' > src/a.rs\nfn main() {}\nEOF", "shell.run", 85),
             (
