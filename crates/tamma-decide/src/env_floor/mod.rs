@@ -426,12 +426,17 @@ pub fn live_command_floor(command: &str, place: Place<'_>) -> Option<(EnvAction,
 fn hits_floor(hits: Vec<EnvHit>, labels: &EnvLabels) -> Option<(EnvAction, Floor)> {
     hits.into_iter()
         .map(|hit| {
-            let (env, ctx) = if hit.target.local {
-                (Environment::Local, FloorContext::default())
+            let floor = if hit.target.local {
+                floor(hit.action, Environment::Local, FloorContext::default())
+            } else if hit.target.name.is_none() {
+                // In scope but not positively identified (not an allowlisted form, or no
+                // target): always a person, who can still allow it.
+                Floor::Human
             } else {
-                labels.resolve(hit.target.kind, hit.target.name.as_deref())
+                let (env, ctx) = labels.resolve(hit.target.kind, hit.target.name.as_deref());
+                floor(hit.action, env, ctx)
             };
-            (hit.action, floor(hit.action, env, ctx))
+            (hit.action, floor)
         })
         .max_by_key(|(_, f)| *f)
 }

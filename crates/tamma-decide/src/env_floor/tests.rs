@@ -315,7 +315,7 @@ fn a_project_sqlite_file_is_local() {
         Some((A::DbWrite, Auto))
     );
     assert_eq!(f("sqlite3 -readonly data/app.db"), Some((A::DbWrite, Auto)));
-    // Leaving the project, by `..`, an absolute path or a `cd`, is prod.
+    // Leaving the project by `..` or an absolute path is prod; a `cd` is not identified.
     assert_eq!(
         f("sqlite3 ../prod.db 'delete from t'"),
         Some((A::DbWrite, Never))
@@ -323,7 +323,7 @@ fn a_project_sqlite_file_is_local() {
     assert_eq!(f("sqlite3 /srv/data/prod.db"), Some((A::DbWrite, Never)));
     assert_eq!(
         f("cd /srv/data && sqlite3 prod.db 'DROP TABLE users'"),
-        Some((A::DbWrite, Never))
+        Some((A::DbWrite, Human))
     );
     // A symlink inside the project pointing out of it is followed.
     let outside = tempfile::tempdir().unwrap();
@@ -353,19 +353,21 @@ fn unlabeled_and_unknown_targets_are_prod() {
         hits_in("kubectl exec api-0 -- ls", &no_ctx),
         one(A::Shell, TargetKind::Kube, None)
     );
-    // A missing database host is prod, never `localhost`.
+    // A missing database host is not identified (never `localhost`): always a person.
     assert_eq!(
         floor_of("psql -c 'DROP TABLE users'"),
-        Some((A::DbWrite, Never))
+        Some((A::DbWrite, Human))
     );
-    assert_eq!(floor_of("redis-cli flushall"), Some((A::DbWrite, Never)));
+    assert_eq!(floor_of("redis-cli flushall"), Some((A::DbWrite, Human)));
 }
 
-/// Every bypass from the review of #173 lands at prod: `Never` for shells and writes.
+/// Every bypass from the review of #173 lands at `Human` (not identified) or `Never`
+/// (identified prod): never below a person.
 #[test]
 fn review_bypasses_land_at_prod() {
     let never = |cmd: &str| {
-        assert_eq!(floor_of(cmd).map(|(_, f)| f), Some(Never), "{cmd}");
+        let f = floor_of(cmd).map(|(_, f)| f);
+        assert!(matches!(f, Some(Human | Never)), "{cmd}: {f:?}");
     };
     // H2: kubectl overrides next to a dev context.
     never("kubectl --context kind-dev --server https://prod.k8s.internal exec api-0 -- sh");
@@ -385,7 +387,7 @@ fn review_bypasses_land_at_prod() {
             &kube_env,
             &dev_labels()
         ),
-        Some((A::Shell, Never))
+        Some((A::Shell, Human))
     );
     // H3: database host overrides, env, config files, sockets and bundled flags.
     never("PGHOST=prod.db.internal psql -c 'DROP TABLE users'");
@@ -412,7 +414,7 @@ fn review_bypasses_land_at_prod() {
             &db_env,
             &dev_labels()
         ),
-        Some((A::DbWrite, Never))
+        Some((A::DbWrite, Human))
     );
     // H4: substitutions, compound syntax, wrappers, `-c` strings, xargs and splicing.
     for cmd in [
@@ -479,12 +481,35 @@ fn prod_reads_need_a_strict_read_form() {
         "psql -h db.prod -c 'with d as (delete from t returning *) select 1'",
         "psql -h db.prod -c 'explain analyze delete from t'",
         "psql -h db.prod",
-        "psql -h db.prod -l",
         "mongosh --host db.prod --eval 'db.users.find(); load(\"evil.js\")'",
-        "mongosh --host db.prod --eval 'db.users.find({$where: \"1\"})'",
         "mongosh --host db.prod --eval 'db.users[\"dr\"+\"op\"]()'",
     ] {
         assert_eq!(f(cmd), Some(Never), "{cmd}");
+    }
+}
+
+#[test]
+fn mentions_that_are_not_identified_need_a_person_not_a_refusal() {
+    for cmd in [
+        "grep kubectl README",
+        // `$` is never a simple command, so a Mongo operator is not identified either.
+        "mongosh --host db.prod --eval 'db.users.find({$where: \"1\"})'",
+        "git clone ssh://github.com/x/y",
+        "echo \"run psql later\"",
+        "psql -h db.prod -l",
+        "cd /srv/data && sqlite3 prod.db 'DROP TABLE users'",
+    ] {
+        assert_eq!(floor_of(cmd).map(|(_, f)| f), Some(Human), "{cmd}");
+    }
+    // Positively identified prod shells and database writes stay refused.
+    for cmd in [
+        "ssh web-9 uptime",
+        "kubectl --context prod-eu exec api-0 -- sh",
+        "psql -h db.prod -c 'delete from users'",
+        "mysql -h db.prod -e 'drop table users'",
+        "sqlite3 /srv/data/prod.db 'delete from t'",
+    ] {
+        assert_eq!(floor_of(cmd).map(|(_, f)| f), Some(Never), "{cmd}");
     }
 }
 

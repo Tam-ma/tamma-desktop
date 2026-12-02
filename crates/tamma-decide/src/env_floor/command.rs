@@ -7,12 +7,14 @@
 //!    `mariadb`, `mongosh`, `redis-cli`, `sqlite3`) as a word *anywhere* (inside quotes,
 //!    `$(…)`, backticks, `-c` strings, after `xargs`…), the command is in scope. Quotes and
 //!    backslashes are also removed before a second scan, so `s''sh` and `s\sh` count.
-//! 2. **Default.** An in-scope command is the riskiest action of each tool it names, against
-//!    an unknown target: **prod**.
-//! 3. **Below prod** only when the whole command is one simple command (no wrappers, env
+//! 2. **Not identified.** An in-scope command that is not an allowlisted form (or names no
+//!    target) is the riskiest action of each tool it names against an unknown target, and the
+//!    floor makes it **always a person** (never automatic, never refused outright): a person can
+//!    still allow `grep kubectl README`, and a disguised `ssh prod` cannot run without one.
+//! 3. **Identified** only when the whole command is one simple command (no wrappers, env
 //!    assignments, substitutions, compound syntax, redirects, pipes, globs or escapes) of an
 //!    exact allowlisted form naming one target, and that is the only tool it names. The target
-//!    then takes its label (still prod when unlabeled).
+//!    then takes its label (prod when unlabeled) and the floor table applies as is.
 //! 4. **Reads.** A database command is a read only when its statement is a trivially
 //!    verifiable single read. Anything else is a write.
 //!
@@ -22,7 +24,8 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{EnvAction, TargetKind};
 
-/// A target a command reaches. `name: None` means it could not be told (so prod). `local`
+/// A target a command reaches. `name: None` means it was not positively identified (always a
+/// person). `local`
 /// marks a target known to be on this computer inside the project (a project `sqlite3` file).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EnvTargetRef {

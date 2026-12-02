@@ -401,6 +401,13 @@ mod tests {
         assert_eq!(d.outcome, DecisionOutcome::Escalate);
         assert_eq!(d.level, ALWAYS_HUMAN);
         assert!(!denied);
+        // Named but not identified: a person decides, it is never refused outright.
+        for cmd in ["git clone ssh://github.com/x/y", "grep kubectl README"] {
+            let (d, denied) = decide("Bash", json!({ "command": cmd }));
+            assert_eq!(d.outcome, DecisionOutcome::Escalate, "{cmd}");
+            assert_eq!(d.level, ALWAYS_HUMAN, "{cmd}");
+            assert!(!denied, "{cmd}");
+        }
         // Everything else keeps today's rules: a read-only command still runs by itself.
         let (d, denied) = decide("Bash", json!({"command": "ls"}));
         assert!(d.is_proceed());
