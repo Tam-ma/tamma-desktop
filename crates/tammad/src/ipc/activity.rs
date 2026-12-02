@@ -22,7 +22,9 @@ use super::rpc::RpcError;
 const DEFAULT_PAGE: usize = 50;
 const MAX_PAGE: usize = 100;
 const MAX_REPLAY_STEPS: usize = 500;
-const MAX_STORE_CACHES: usize = 8;
+// Tests run in parallel, each with its own store; a small cache there lets one test evict
+// another's projection mid-test (seen as a flaky Windows failure).
+const MAX_STORE_CACHES: usize = if cfg!(test) { 1_024 } else { 8 };
 const MAX_PROJECT_CACHES: usize = 64;
 const MAX_ITEMS_PER_PROJECT: usize = 1_000;
 const MAX_RUN_FACETS: usize = 256;

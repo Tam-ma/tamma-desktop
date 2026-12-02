@@ -22,14 +22,15 @@ permissions:
   contents: read
 
 concurrency:
-  group: mobile-ios-${{ github.ref }}
-  cancel-in-progress: true
+  # PRs share a group per PR (superseded runs cancel); every other run gets its own group.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   ios:
     name: Saqr FFI + Swift package (macOS)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

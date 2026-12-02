@@ -2,11 +2,11 @@
 //! navigation guard that keeps remote content out of the privileged webview.
 
 use crate::ipc::{self, BridgeState, MenuAction, ShellEvent};
-use crate::lifecycle::{CloseBehavior, LifecycleEvent};
+use crate::lifecycle::LifecycleEvent;
 #[cfg(target_os = "macos")]
 use tauri::menu::Submenu;
 use tauri::menu::{IsMenuItem, Menu, MenuItem, MenuItemKind, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{App, AppHandle, Manager, RunEvent, Runtime, Window, WindowEvent};
 use url::Url;
 
@@ -138,6 +138,31 @@ fn configure_window_menu<R: Runtime>(app: &App<R>) -> tauri::Result<()> {
     Ok(())
 }
 
+/// macOS keeps the app icon it has always used; elsewhere a small dedicated
+/// image so the tray never depends on which bundle icon became the default.
+fn tray_icon<R: Runtime>(app: &App<R>) -> Option<tauri::image::Image<'_>> {
+    if cfg!(target_os = "macos") {
+        app.default_window_icon().cloned()
+    } else {
+        Some(tauri::include_image!("icons/32x32.png"))
+    }
+}
+
+/// Outside macOS, a left click or double click on the tray icon opens Tamma.
+fn opens_window_on_tray_event(mac: bool, event: &TrayIconEvent) -> bool {
+    !mac && matches!(
+        event,
+        TrayIconEvent::Click {
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+            ..
+        } | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
+        }
+    )
+}
+
 pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Error>> {
     let handle = app.handle().clone();
     app.state::<BridgeState>().load_preferences(&handle);
@@ -158,16 +183,25 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     // Tray status is generic: never prompt/code content (D5-1 AC4).
     let tray_items = tamma_items(app)?;
     let menu = Menu::with_items(app, &as_refs(&tray_items))?;
+    // macOS opens the menu on left click; Windows and Linux follow their own
+    // convention: left click opens Tamma, right click shows the menu.
     let mut tray = TrayIconBuilder::with_id("tamma-tray")
         .tooltip("Tamma")
         .menu(&menu)
-        .show_menu_on_left_click(true);
-    if let Some(icon) = app.default_window_icon().cloned() {
+        .show_menu_on_left_click(cfg!(target_os = "macos"))
+        .on_tray_icon_event(|tray, event| {
+            if opens_window_on_tray_event(cfg!(target_os = "macos"), &event) {
+                ipc::show_main_window(tray.app_handle());
+            }
+        });
+    if let Some(icon) = tray_icon(app) {
         tray = tray.icon(icon);
     }
-    // The in-app actions remain available on desktops without a tray.
-    if let Err(e) = tray.build(app) {
-        eprintln!("tray unavailable on this desktop: {e}");
+    // The in-app actions remain available on desktops without a tray, and
+    // closing the window then quits instead of hiding Tamma out of reach.
+    match tray.build(app) {
+        Ok(_) => app.state::<BridgeState>().set_tray_available(true),
+        Err(e) => eprintln!("tray unavailable on this desktop: {e}"),
     }
     configure_window_menu(app)?;
 
@@ -214,17 +248,13 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
             return;
         };
         api.prevent_close();
-        if background_on_close(cfg!(target_os = "macos"), state.close_behavior()) {
+        if state.background_on_close() {
             let _ = state.apply(app, LifecycleEvent::WindowCloseRequested);
             let _ = window.hide();
         } else {
             tauri::async_runtime::spawn(ipc::request_quit(app.clone(), None));
         }
     }
-}
-
-fn background_on_close(mac: bool, setting: CloseBehavior) -> bool {
-    setting == CloseBehavior::Background || (mac && setting == CloseBehavior::Platform)
 }
 
 pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
@@ -248,14 +278,36 @@ pub fn on_run_event<R: Runtime>(app: &AppHandle<R>, event: RunEvent) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn close_uses_platform_default_or_background_preference() {
-        assert!(background_on_close(true, CloseBehavior::default()));
-        assert!(!background_on_close(false, CloseBehavior::default()));
-        for mac in [false, true] {
-            assert!(background_on_close(mac, CloseBehavior::Background));
-            assert!(!background_on_close(mac, CloseBehavior::Quit));
+    fn click(button: MouseButton, button_state: MouseButtonState) -> TrayIconEvent {
+        TrayIconEvent::Click {
+            id: "tamma-tray".into(),
+            position: tauri::PhysicalPosition::default(),
+            rect: tauri::Rect::default(),
+            button,
+            button_state,
         }
+    }
+
+    #[test]
+    fn left_click_opens_tamma_outside_macos_only() {
+        let left = click(MouseButton::Left, MouseButtonState::Up);
+        assert!(opens_window_on_tray_event(false, &left));
+        assert!(!opens_window_on_tray_event(true, &left));
+        assert!(!opens_window_on_tray_event(
+            false,
+            &click(MouseButton::Left, MouseButtonState::Down)
+        ));
+        assert!(!opens_window_on_tray_event(
+            false,
+            &click(MouseButton::Right, MouseButtonState::Up)
+        ));
+        let double = TrayIconEvent::DoubleClick {
+            id: "tamma-tray".into(),
+            position: tauri::PhysicalPosition::default(),
+            rect: tauri::Rect::default(),
+            button: MouseButton::Left,
+        };
+        assert!(opens_window_on_tray_event(false, &double));
     }
 
     fn u(s: &str) -> Url {
