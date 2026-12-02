@@ -596,7 +596,7 @@ match    = [
             "mcp(tracker:read)",
         ]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "nobody", cost = "none", flags = ["read_only", "network"] }
-aliases  = ["tool:issue_read", "tool:issue.read"]
+aliases  = ["tool:issue_read", "tool:issue.read", "tool:issue.find"]
 
 [[action]]
 id       = "agent.analyze.security"
@@ -2100,7 +2100,7 @@ match    = [
             "mcp(tracker:create)",
         ]
 traits   = { group = "issue-tracking", scope = "team", undo = "easy", affects = "team", cost = "none", flags = ["mutating", "network"] }
-aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create"]
+aliases  = ["effect:git.issue.create", "effect:tracker.work-item.create", "tool:issue.create"]
 
 [[action]]
 id       = "tracker.iteration.create"

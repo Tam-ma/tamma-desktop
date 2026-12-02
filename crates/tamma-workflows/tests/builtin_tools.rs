@@ -379,6 +379,8 @@ fn disable(h: &Harness, action_key: &str) {
 fn issue_create_and_find_are_gated_like_issue_update() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
+    // Dial 0 < tracker.read (3) and tracker.issue.create (65), so both ask until confirmed.
+    dial(&wf, 0);
     let create = json!({"title": TITLE_CANARY, "body": BODY_CANARY, "labels": ["feature"], "command_id": "new-1"});
     // Below the maximum, Tamma is asked to wait for the person; nothing runs.
     for caller in [tamma("proj-a"), person(false)] {

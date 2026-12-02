@@ -2492,9 +2492,9 @@ fn match_redirect_op(rest: &str, at_token_start: bool) -> Option<&str> {
         if digits > 0 && digits <= 3 {
             let after = &rest[digits..];
             for op in [">>&", ">&", "<&", "<>", ">>", ">|", ">", "<"] {
-                if after.starts_with(op) {
+                if let Some(after_op) = after.strip_prefix(op) {
                     if matches!(op, ">&" | "<&") {
-                        let fd_len = after[op.len()..]
+                        let fd_len = after_op
                             .bytes()
                             .take_while(|b| b.is_ascii_digit() || *b == b'-')
                             .count();
