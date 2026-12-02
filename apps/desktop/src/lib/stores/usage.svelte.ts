@@ -10,11 +10,16 @@
  */
 import type { ProviderAccount } from "../ipc/types";
 import { normalizeBudget, normalizeQuotaSnapshot, poolLimits, type LedgerBuckets, type LimitAccount, type ProviderPool } from "../usage/limits";
-import { loadOverrides, sanitizeOverrides, saveOverrides, type PriceOverride } from "../usage/model";
+import { loadOverrides, normalizeOutsideRows, RANGE_MS, sanitizeOverrides, saveOverrides, type PriceOverride, type UsageRecord } from "../usage/model";
 import { normalizeTotals, type TotalsQuery, type TotalsResult } from "../usage/turn-costs";
 import { daemon, type DaemonStore } from "./daemon.svelte";
 
 const MAX_ACTIVE_PROBES = 3;
+/** Per-viewer choice: include Antigravity use from outside Tamma (read on this computer). */
+export const OUTSIDE_ANTIGRAVITY_KEY = "tamma.desktop.usage.antigravityOutside.v1";
+
+/** Off, reading, read, or could not be read here (e.g. outside the desktop app). */
+export type OutsideState = "off" | "reading" | "ready" | "unavailable";
 export const AUTO_CHECK_MS = 5 * 60_000;
 
 /** What Try again found: back, still out, asked too soon (once a minute), or could not ask. */
@@ -67,6 +72,11 @@ export class UsageStore {
   /** Try again in progress, and its last answer, per account. */
   trying = $state<Record<string, boolean>>({});
   tried = $state<Record<string, TryAgainResult>>({});
+  /** Antigravity use outside Tamma: only read after the person turns it on. */
+  includeOutside = $state(false);
+  outside = $state<UsageRecord[]>([]);
+  outsideState = $state<OutsideState>("off");
+  private outsideSequence = 0;
 
   /** Snapshot accounts, or the projected accounts until the first reading lands. */
   accounts: LimitAccount[] = $derived.by(() => this.snapshot ?? this.daemon.state.accounts.map(fromProjected));
@@ -92,6 +102,43 @@ export class UsageStore {
     this.storage = storage;
     this.now = now;
     this.overrides = loadOverrides(storage);
+    try {
+      this.includeOutside = storage?.getItem(OUTSIDE_ANTIGRAVITY_KEY) === "1";
+    } catch {
+      this.includeOutside = false;
+    }
+  }
+
+  /** Turn Antigravity use outside Tamma on (and read it) or off (and forget it). */
+  async setIncludeOutside(on: boolean): Promise<void> {
+    this.includeOutside = on;
+    try {
+      if (on) this.storage?.setItem(OUTSIDE_ANTIGRAVITY_KEY, "1");
+      else this.storage?.removeItem(OUTSIDE_ANTIGRAVITY_KEY);
+    } catch {
+      // Remembered for this session only.
+    }
+    if (on) return this.loadOutside();
+    this.outsideSequence++;
+    this.outside = [];
+    this.outsideState = "off";
+  }
+
+  /** Reads Antigravity use outside Tamma for the longest range, when it is turned on. */
+  async loadOutside(): Promise<void> {
+    if (!this.includeOutside) return;
+    const sequence = ++this.outsideSequence;
+    this.outsideState = "reading";
+    try {
+      const raw = await this.daemon.request("antigravity_usage_outside", { sinceMs: this.now() - RANGE_MS["90d"] });
+      if (sequence !== this.outsideSequence) return;
+      this.outside = normalizeOutsideRows(raw);
+      this.outsideState = "ready";
+    } catch {
+      if (sequence !== this.outsideSequence) return;
+      this.outside = [];
+      this.outsideState = "unavailable";
+    }
   }
 
   /** Check limits; automatic checks are throttled, explicit ones are not. */

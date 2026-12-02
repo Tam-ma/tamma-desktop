@@ -21,10 +21,11 @@
   let now = $state(Date.now());
   $effect(() => {
     void usage.refresh();
+    void usage.loadOutside();
     const t = setInterval(() => (now = Date.now()), 30_000);
     return () => clearInterval(t);
   });
-  const envs = $derived(environmentsOf(daemon.state.usage));
+  const envs = $derived(environmentsOf([...daemon.state.usage, ...usage.outside]));
 
   function editable(t: EventTarget | null): boolean {
     return t instanceof HTMLElement && (t.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName));
@@ -40,7 +41,7 @@
   }
   async function refresh(): Promise<void> {
     now = Date.now();
-    await usage.checkAll({manual: true});
+    await Promise.all([usage.checkAll({manual: true}), usage.loadOutside()]);
   }
 </script>
 

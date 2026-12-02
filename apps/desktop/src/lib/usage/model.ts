@@ -172,6 +172,40 @@ export function filterRecords(
   return records.filter((r) => r.at > since && r.at <= opts.now && (opts.environment === "all" || r.environment === opts.environment));
 }
 
+/**
+ * Rows from `antigravity_usage_outside` (Antigravity use outside Tamma, read on this computer)
+ * → usage records. Anything malformed is dropped.
+ */
+export function normalizeOutsideRows(raw: unknown): UsageRecord[] {
+  if (!Array.isArray(raw)) return [];
+  const out: UsageRecord[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") continue;
+    const o = r as Record<string, unknown>;
+    const n = (k: string) => (typeof o[k] === "number" && Number.isFinite(o[k]) && (o[k] as number) >= 0 ? (o[k] as number) : null);
+    const s = (k: string) => (typeof o[k] === "string" && o[k] !== "" ? (o[k] as string) : null);
+    const id = s("id");
+    const at = n("at");
+    const model = s("model");
+    if (!id || at === null || !model) continue;
+    out.push({
+      id,
+      at,
+      provider: "antigravity",
+      account: s("account") ?? "Outside Tamma",
+      environment: s("environment") ?? "local",
+      model,
+      input: n("input") ?? 0,
+      output: n("output") ?? 0,
+      cacheRead: n("cacheRead") ?? 0,
+      cacheWrite: n("cacheWrite") ?? 0,
+      speed: "standard",
+      session: s("session") ?? id,
+    });
+  }
+  return out;
+}
+
 export function environmentsOf(records: readonly UsageRecord[]): string[] {
   return [...new Set(records.map((r) => r.environment))].sort();
 }

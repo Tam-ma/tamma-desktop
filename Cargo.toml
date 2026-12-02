@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/tamma-agy-usage",
     "crates/tamma-brain-client",
     "crates/tamma-cli",
     "crates/tamma-computer-use",
@@ -32,6 +33,7 @@ publish = false
 tamma-brain-client = { path = "crates/tamma-brain-client" }
 tamma-computer-use = { path = "crates/tamma-computer-use" }
 tamma-connectors = { path = "crates/tamma-connectors" }
+tamma-agy-usage = { path = "crates/tamma-agy-usage" }
 tamma-core = { path = "crates/tamma-core" }
 tamma-decide = { path = "crates/tamma-decide" }
 tamma-git = { path = "crates/tamma-git" }

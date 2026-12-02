@@ -895,6 +895,9 @@ export const en = {
   "usage.empty": "No usage recorded in this range yet. Totals update automatically after each turn.",
   "usage.emptyEnv": "No usage recorded in this range on {env} yet. Totals update automatically after each turn.",
   "usage.ledgerUnavailable": "Usage totals haven't loaded yet — select Refresh to check.",
+  "usage.outsideAntigravity": "Include Antigravity use outside Tamma",
+  "usage.outsideAntigravityHint": "Reads Antigravity's own files on this computer to show its token use. Nothing leaves this computer.",
+  "usage.outsideAntigravityUnavailable": "Antigravity's files couldn't be read here.",
 
   "approval.copy": "Copy",
   "approval.copied": "Copied",

@@ -850,8 +850,8 @@ impl AcpDriver {
         }
     }
 
-    /// Agents that report no per-turn usage over ACP: read the tool's own session log
-    /// (read-only) for this turn's counts and model.
+    /// Agents that report no per-turn usage over ACP (Antigravity, Kimi Code): read the tool's
+    /// own session log (read-only) for this turn's counts and model.
     fn fill_from_session_log(
         &self,
         ctx: &DriverContext,
@@ -859,6 +859,18 @@ impl AcpDriver {
         since_ms: i64,
         outcome: &mut TurnOutcome,
     ) {
+        if self.kind == DriverKind::Antigravity {
+            let logged = antigravity_errors::gemini_home(ctx).and_then(|home| {
+                crate::antigravity_usage::session_turn_usage(&home, session_id, since_ms)
+            });
+            if let Some(logged) = logged {
+                outcome.usage = logged.usage;
+                outcome.usage_reported = Some(logged.reported);
+                outcome.model = logged.model;
+                outcome.usage_from_session_log = true;
+            }
+            return;
+        }
         let DriverKind::AcpRegistry(slug) = &self.kind else {
             return;
         };
