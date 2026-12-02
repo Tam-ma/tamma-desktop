@@ -492,6 +492,29 @@ fn issue_create_and_find_are_gated_like_issue_update() {
 }
 
 #[test]
+fn issue_create_asks_at_dial_64_and_runs_at_default_dial_75() {
+    let h = Harness::new();
+    let (wf, issues) = open_with_issues(&h);
+    let create = json!({"title": "Dial boundary check", "command_id": "dial-64-75"});
+
+    // tracker.issue.create ships at level 65: dial 64 asks, default dial 75 runs.
+    dial(&wf, 64);
+    let out = wf
+        .builtin_tool_call(&tamma("proj-a"), "issue.create", create.clone())
+        .unwrap();
+    assert_eq!(out["status"], "needs_you", "{out}");
+    assert_eq!(out["action_id"], "tool:issue.create");
+    assert!(issues.creates().is_empty());
+
+    dial(&wf, 75);
+    let out = wf
+        .builtin_tool_call(&tamma("proj-a"), "issue.create", create)
+        .unwrap();
+    assert_eq!(out["status"], "completed", "{out}");
+    assert_eq!(issues.creates().len(), 1);
+}
+
+#[test]
 fn issue_find_keeps_every_label_and_converted_alerts_leave_the_list() {
     let h = Harness::new();
     let (wf, issues) = open_with_issues(&h);
