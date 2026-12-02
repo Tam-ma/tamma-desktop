@@ -1355,4 +1355,13 @@ export const ar: Record<MessageKey, string> = {
   "hygiene.secretTrackedWarning": "أُضيف هذا الملف إلى git من قبل. إزالته من git تُبقيه خارج الإيداعات الجديدة، لكن الإيداعات الأقدم ما زالت تحتويه. استبدل هذا السر من الجهة التي أصدرته. لا يعيد Tamma كتابة السجل أبدًا.",
   "hygiene.gaps": "غير متجاهَلة في git: {secret} سرية، {generated} مولَّدة، {local} محلية",
   "hygiene.run": "افحص الآن",
+  "hygiene.showChanges": "عرض التغييرات",
+  "hygiene.hideChanges": "إخفاء التغييرات",
+  "hygiene.gitignoreAdded": "أسطر تُضاف إلى ‎.gitignore",
+  "hygiene.untrackList": "لن يتتبعها git بعد الآن (تبقى الملفات على هذا الحاسوب)",
+  "hygiene.keep": "إبقاؤه متتبَّعًا",
+  "hygiene.noChanges": "لا شيء لتغييره.",
+  "hygiene.replaced": "استبدلته",
+  "hygiene.fixedLine": "أُضيفت {rules} قواعد إلى ‎.gitignore، ولم يعد git يتتبع {files} ملفات. لم يُودَع أي شيء.",
+  "hygiene.loading": "جارٍ التحميل…",
 };

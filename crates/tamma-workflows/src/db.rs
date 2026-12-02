@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 7;
+pub const SCHEMA_VERSION: i64 = 8;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -533,6 +533,43 @@ fn migrate_7(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 8: the repository check's local state. Paths live only here and never in events,
+/// run outputs or anything sent off this computer.
+fn migrate_8(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS repo_hygiene_findings (
+            workflow_id TEXT NOT NULL,
+            path TEXT NOT NULL,
+            category TEXT NOT NULL,
+            tracked INTEGER NOT NULL,
+            PRIMARY KEY (workflow_id, path)
+        );
+        CREATE TABLE IF NOT EXISTS repo_hygiene_proposals (
+            workflow_id TEXT PRIMARY KEY,
+            project_id TEXT NOT NULL,
+            rules TEXT NOT NULL,
+            untrack TEXT NOT NULL,
+            fingerprint TEXT NOT NULL,
+            approved_fingerprint TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS repo_hygiene_keep (
+            project_id TEXT NOT NULL,
+            path_digest TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (project_id, path_digest)
+        );
+        CREATE TABLE IF NOT EXISTS repo_hygiene_secrets (
+            project_id TEXT NOT NULL,
+            path_digest TEXT NOT NULL,
+            untracked_at TEXT NOT NULL,
+            replaced_at TEXT,
+            PRIMARY KEY (project_id, path_digest)
+        );",
+    )?;
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -541,6 +578,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (5, migrate_5),
     (6, migrate_6),
     (7, migrate_7),
+    (8, migrate_8),
 ];
 
 /// Opens (creating if needed) and migrates the database.

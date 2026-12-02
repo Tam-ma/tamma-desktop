@@ -347,7 +347,7 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
             "local:test",
         )
         .unwrap();
-    assert_eq!(checked["outcome"], "needs-you", "{checked}");
+    assert_eq!(checked["outcome"], "fixed", "{checked}");
     drop(wf);
     // The wake was recorded with no host to run it; mark it as cut off mid-turn.
     rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))

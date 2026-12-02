@@ -221,6 +221,98 @@ pub fn classify(path: &Path) -> Option<Category> {
     None
 }
 
+/// The `.gitignore` lines that cover one finding (a repository-relative path, `dir/` for a
+/// folder). Shared rules (`*.pem`, `node_modules/`) are preferred; anything else gets an
+/// anchored, escaped path.
+pub fn gitignore_rules(path: &str) -> Vec<String> {
+    let owned = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+    let norm = path.replace('\\', "/");
+    let is_dir = norm.ends_with('/');
+    let parts: Vec<&str> = norm.split('/').filter(|p| !p.is_empty()).collect();
+    let Some(last) = parts.last().copied() else {
+        return Vec::new();
+    };
+    match classify(Path::new(&norm)) {
+        Some(Category::Secret) => {
+            let lower = last.to_ascii_lowercase();
+            if let Some(dir) = parts
+                .iter()
+                .find(|p| SECRET_DIRS.contains(&p.to_ascii_lowercase().as_str()))
+            {
+                return vec![format!("{}/", escape(dir))];
+            }
+            if is_dir {
+                return vec![anchored(&norm)];
+            }
+            if lower == ".env" {
+                return owned(&[".env"]);
+            }
+            if lower.starts_with(".env.") {
+                return owned(&[".env.*", "!.env.example", "!.env.sample", "!.env.template"]);
+            }
+            if lower.starts_with("service-account") && lower.ends_with(".json") {
+                return owned(&["service-account*.json"]);
+            }
+            for prefix in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] {
+                if lower.starts_with(prefix) {
+                    return vec![format!("{prefix}*"), "!*.pub".to_owned()];
+                }
+            }
+            if SECRET_NAMES.contains(&lower.as_str()) {
+                return vec![escape(last)];
+            }
+            if let Some(suffix) = SECRET_SUFFIXES.iter().find(|s| lower.ends_with(*s)) {
+                return vec![format!("*{suffix}")];
+            }
+            vec![anchored(&norm)]
+        }
+        Some(_) => {
+            for e in ENTRIES {
+                let hit = match e.matches {
+                    Match::Dir(d) => parts[..parts.len() - 1].contains(&d) || (is_dir && last == d),
+                    Match::Name(n) => !is_dir && last.eq_ignore_ascii_case(n),
+                    Match::Suffix(x) => !is_dir && last.to_ascii_lowercase().ends_with(x),
+                };
+                if hit {
+                    return vec![e.gitignore.to_owned()];
+                }
+            }
+            vec![anchored(&norm)]
+        }
+        None => vec![anchored(&norm)],
+    }
+}
+
+/// Escapes glob and comment characters so a name matches only itself.
+fn escape(name: &str) -> String {
+    let mut out = String::new();
+    for (i, c) in name.chars().enumerate() {
+        if matches!(c, '*' | '?' | '[' | ']' | '\\') || (i == 0 && matches!(c, '!' | '#')) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    if out.ends_with(' ') {
+        out.pop();
+        out.push_str("\\ ");
+    }
+    out
+}
+
+/// One exact repository-relative path, anchored at the root.
+fn anchored(path: &str) -> String {
+    let parts: Vec<String> = path
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .map(escape)
+        .collect();
+    let mut out = format!("/{}", parts.join("/"));
+    if path.ends_with('/') {
+        out.push('/');
+    }
+    out
+}
+
 /// For a path inside a generated or local directory, the directory part up to and including
 /// that directory (with a trailing `/`), so a folder is counted once.
 pub fn collapse_root(path: &str) -> Option<String> {

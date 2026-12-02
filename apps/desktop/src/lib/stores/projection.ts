@@ -1180,6 +1180,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(docType ? { documentType: docType } : {}),
         ...(docBody ? { documentBody: docBody } : {}),
         ...(stepTitles ? { stepTitles } : {}),
+        ...(subject && str(subject, "kind") === "repo-hygiene" ? { repoHygiene: true } : existing?.repoHygiene ? { repoHygiene: true } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
       };
       if (existing) Object.assign(existing, d);

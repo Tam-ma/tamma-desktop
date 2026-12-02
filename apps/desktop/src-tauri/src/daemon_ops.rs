@@ -755,6 +755,19 @@ pub enum DaemonOp {
         project_id: String,
         trigger: String,
     },
+    /// The files behind a check's proposal (local only: never on the remote allowlist).
+    RepoHygieneProposal {
+        workflow_id: String,
+    },
+    /// "Keep tracked" for one file of a check.
+    RepoHygieneKeep {
+        workflow_id: String,
+        path: String,
+    },
+    /// The person replaced the secrets that were in git.
+    RepoHygieneReplaced {
+        project_id: String,
+    },
     ThreadList {
         #[serde(default)]
         project_id: Option<String>,
@@ -2594,6 +2607,19 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("trigger".into(), json!(trigger));
             "repo.hygiene.run"
         }
+        DaemonOp::RepoHygieneProposal { workflow_id } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            "repo.hygiene.proposal"
+        }
+        DaemonOp::RepoHygieneKeep { workflow_id, path } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            m.insert("path".into(), json!(text("path", path, 4096)?));
+            "repo.hygiene.keep"
+        }
+        DaemonOp::RepoHygieneReplaced { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "repo.hygiene.replaced"
+        }
         DaemonOp::ThreadList { project_id, limit } => {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             put(&mut m, "limit", limit.map(|l| l.clamp(1, 500)));
@@ -3690,6 +3716,18 @@ mod tests {
             (
                 json!({"op":"repo_hygiene_run","project_id":"p1","trigger":"project-opened"}),
                 "repo.hygiene.run",
+            ),
+            (
+                json!({"op":"repo_hygiene_proposal","workflow_id":"wf-1"}),
+                "repo.hygiene.proposal",
+            ),
+            (
+                json!({"op":"repo_hygiene_keep","workflow_id":"wf-1","path":"a b/.env"}),
+                "repo.hygiene.keep",
+            ),
+            (
+                json!({"op":"repo_hygiene_replaced","project_id":"p1"}),
+                "repo.hygiene.replaced",
             ),
             (
                 json!({"op":"governance_tutorial_status"}),

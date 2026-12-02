@@ -432,6 +432,12 @@ export interface RepoHygieneState {
   generated: number;
   local: number;
   trackedSecret: number;
+  /** Secrets removed from git that the person hasn't marked as replaced yet. */
+  secretToReplace: number;
+  rulesAdded: number;
+  filesUntracked: number;
+  /** The run, while it waits for an OK (for Show changes). */
+  workflowId: string | null;
 }
 
 export interface WorkflowRunState {
@@ -513,6 +519,8 @@ export interface LawhDecision {
   documentId?: string | null;
   /** Document type wire key (e.g. `"plan"`, `"test-plan"`). */
   documentType?: string | null;
+  /** A repository check's suggested fixes (Show changes loads the file list locally). */
+  repoHygiene?: boolean;
   /** Document body rendered directly inside the decision view. */
   documentBody?: Record<string, unknown> | null;
   /** Map of internal plan step IDs to their human-readable titles. */

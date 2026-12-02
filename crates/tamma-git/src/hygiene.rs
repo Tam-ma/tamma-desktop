@@ -13,10 +13,17 @@ use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
-use tamma_sensitive_paths::{classify, collapse_root, Category};
+pub use tamma_sensitive_paths::Category;
+use tamma_sensitive_paths::{classify, collapse_root};
 
-use crate::error::Result;
-use crate::runner::{split_nul, Git};
+use crate::error::{GitError, Result};
+use crate::runner::{split_nul, Git, GitCmd};
+
+/// Every hygiene `git` call. Paths are literal: `routes/[id]/.env` must not match
+/// `routes/i/.env` as a glob.
+fn cmd<'a>(git: &'a Git, repo: &Path) -> GitCmd<'a> {
+    git.cmd(repo).env("GIT_LITERAL_PATHSPECS", "1")
+}
 
 /// Most paths kept per category in [`Findings`]. Counts stay exact.
 pub const MAX_STORED_PATHS: usize = 1000;
@@ -114,7 +121,8 @@ pub struct Findings {
 }
 
 #[derive(Default)]
-struct Acc {
+struct Acc<'a> {
+    skip: Option<&'a dyn Fn(&str) -> bool>,
     counts: Counts,
     tracked_secret: u64,
     stored: Counts,
@@ -122,16 +130,23 @@ struct Acc {
     findings: Findings,
 }
 
-impl Acc {
+impl Acc<'_> {
     fn add(&mut self, path: &str, tracked: bool) {
         let Some(category) = classify(Path::new(path)) else {
             return;
         };
+        if self.skip.is_some_and(|skip| skip(path)) {
+            return;
+        }
         // A folder of build output or editor files counts once, however many files it holds.
         let path = match category {
             Category::Secret => path.to_owned(),
             _ => match collapse_root(path) {
                 Some(root) => {
+                    // "Keep tracked" on a folder is stored for the folder, not its files.
+                    if self.skip.is_some_and(|skip| skip(&root)) {
+                        return;
+                    }
                     if !self.seen_roots.insert(root.clone()) {
                         return;
                     }
@@ -185,16 +200,29 @@ fn is_nested_repo(repo: &Path, dir: &str) -> bool {
 
 /// Scans `repo` (a working tree root) by name only.
 pub fn scan(git: &Git, repo: &Path, scope: Scope) -> Result<(Report, Findings)> {
+    scan_with(git, repo, scope, &|_| false)
+}
+
+/// [`scan`], leaving out paths the person chose to keep (`skip`).
+pub fn scan_with(
+    git: &Git,
+    repo: &Path,
+    scope: Scope,
+    skip: &dyn Fn(&str) -> bool,
+) -> Result<(Report, Findings)> {
     match scope {
-        Scope::Full => scan_full(git, repo),
+        Scope::Full => scan_full(git, repo, skip),
     }
 }
 
-fn scan_full(git: &Git, repo: &Path) -> Result<(Report, Findings)> {
-    let mut acc = Acc::default();
+fn scan_full(git: &Git, repo: &Path, skip: &dyn Fn(&str) -> bool) -> Result<(Report, Findings)> {
+    let mut acc = Acc {
+        skip: Some(skip),
+        ..Acc::default()
+    };
 
     // Tracked: `<mode> <oid> <stage>\t<path>`. Mode 160000 is a submodule.
-    let tracked = git.cmd(repo).args(["ls-files", "-z", "-s"]).run()?.stdout;
+    let tracked = cmd(git, repo).args(["ls-files", "-z", "-s"]).run()?.stdout;
     let mut seen = HashSet::new();
     for rec in split_nul(&tracked) {
         let Some(tab) = rec.iter().position(|b| *b == b'\t') else {
@@ -213,8 +241,7 @@ fn scan_full(git: &Git, repo: &Path) -> Result<(Report, Findings)> {
     }
 
     // Untracked and not ignored, with whole untracked folders collapsed to `dir/`.
-    let others = git
-        .cmd(repo)
+    let others = cmd(git, repo)
         .args([
             "ls-files",
             "-z",
@@ -250,8 +277,7 @@ fn scan_full(git: &Git, repo: &Path) -> Result<(Report, Findings)> {
             chunk.push(dir);
             bytes += dir.len() + 1;
             if bytes >= ARGV_CHUNK_BYTES || i + 1 == expand.len() {
-                let out = git
-                    .cmd(repo)
+                let out = cmd(git, repo)
                     .args(["ls-files", "-z", "--others", "--exclude-standard", "--"])
                     .args(&chunk)
                     .run()?;
@@ -271,4 +297,229 @@ fn scan_full(git: &Git, repo: &Path) -> Result<(Report, Findings)> {
         }
     }
     Ok(acc.finish())
+}
+
+// ---- Proposals: the `.gitignore` block and the untrack list. ----
+
+/// First line of Tamma's block in `.gitignore`.
+pub const BLOCK_START: &str = "# Added by Tamma: keep these out of git";
+/// Last line of Tamma's block in `.gitignore`.
+pub const BLOCK_END: &str = "# End of Tamma section";
+/// `.gitignore` files larger than this are left alone.
+const MAX_GITIGNORE_BYTES: u64 = 1024 * 1024;
+
+/// What a fix would change. Local only (no `Serialize`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Proposal {
+    /// Lines to add to the Tamma block in `.gitignore`.
+    pub rules: Vec<String>,
+    /// Tracked paths to remove from the index (the files stay on disk).
+    pub untrack: Vec<String>,
+}
+
+impl Proposal {
+    pub fn is_empty(&self) -> bool {
+        self.rules.is_empty() && self.untrack.is_empty()
+    }
+}
+
+/// A local digest of one path (for "Keep tracked" choices and secret records). Never sent.
+pub fn path_digest(path: &str) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(path.as_bytes()))
+}
+
+/// Builds the proposal for `findings`: every tracked finding is untracked, and every finding
+/// git does not already ignore gets the shared rule that covers it, unless `.gitignore`
+/// already has that exact line.
+pub fn propose(git: &Git, repo: &Path, findings: &[Finding]) -> Result<Proposal> {
+    let tracked: Vec<&Finding> = findings.iter().filter(|f| f.tracked).collect();
+    // Tracked files can already be ignored (ignore rules don't apply to tracked files).
+    let ignored: HashSet<String> = if tracked.is_empty() {
+        HashSet::new()
+    } else {
+        let mut input = Vec::new();
+        for f in &tracked {
+            input.extend_from_slice(f.path.as_bytes());
+            input.push(0);
+        }
+        let out = cmd(git, repo)
+            // Only the repository's own rules count: a rule in the person's global excludes
+            // file does not keep the file out of anyone else's clone.
+            .args([
+                "-c",
+                "core.excludesFile=",
+                "check-ignore",
+                "--no-index",
+                "-z",
+                "--stdin",
+            ])
+            .stdin(input)
+            .run_allow_fail()?;
+        split_nul(&out.stdout)
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect()
+    };
+    let existing: HashSet<String> = read_gitignore(repo)?
+        .map(|b| {
+            String::from_utf8_lossy(&b)
+                .lines()
+                .map(|l| l.trim().to_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut rules: Vec<String> = Vec::new();
+    for f in findings {
+        if ignored.contains(&f.path) {
+            continue;
+        }
+        for rule in tamma_sensitive_paths::gitignore_rules(&f.path) {
+            if !existing.contains(&rule) && !rules.contains(&rule) {
+                rules.push(rule);
+            }
+        }
+    }
+    let mut untrack: Vec<String> = tracked.iter().map(|f| f.path.clone()).collect();
+    untrack.sort();
+    untrack.dedup();
+    Ok(Proposal { rules, untrack })
+}
+
+/// A local SHA-256 over what the fix touches: the sorted (path, blob id) pairs to untrack, the
+/// rules, and the current `.gitignore`. It changes when any of them changes. Never sent.
+pub fn fingerprint(git: &Git, repo: &Path, p: &Proposal) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    let mut pairs: Vec<Vec<u8>> = Vec::new();
+    for chunk in argv_chunks(&p.untrack) {
+        let out = cmd(git, repo)
+            .args(["ls-files", "-z", "-s", "--"])
+            .args(chunk)
+            .run()?;
+        pairs.extend(split_nul(&out.stdout).map(<[u8]>::to_vec));
+    }
+    pairs.sort();
+    for pair in pairs {
+        h.update(&pair);
+        h.update([0]);
+    }
+    for rule in &p.rules {
+        h.update(rule.as_bytes());
+        h.update([0]);
+    }
+    h.update(read_gitignore(repo)?.unwrap_or_default());
+    Ok(hex::encode(h.finalize()))
+}
+
+/// Reads the root `.gitignore` (`None` when missing). Refuses a symlink or other non-file.
+pub fn read_gitignore(repo: &Path) -> Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let path = repo.join(".gitignore");
+    let meta = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    if !meta.is_file() {
+        return Err(GitError::Conflict(
+            "The repository's .gitignore is not a regular file.".into(),
+        ));
+    }
+    if meta.len() > MAX_GITIGNORE_BYTES {
+        return Err(GitError::Conflict(
+            "The repository's .gitignore is too large to change.".into(),
+        ));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(MAX_GITIGNORE_BYTES)
+        .read_to_end(&mut bytes)?;
+    Ok(Some(bytes))
+}
+
+/// `.gitignore` text with `rules` added to Tamma's block at the end. Only lines inside the
+/// markers change; the person's lines, their order, CRLF/LF and the trailing newline stay.
+pub fn with_rules(existing: &str, rules: &[String]) -> String {
+    let eol = if existing.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let lines: Vec<&str> = existing.split_inclusive('\n').collect();
+    let bare = |l: &str| l.trim_end_matches(['\r', '\n']).to_owned();
+    let start = lines.iter().position(|l| bare(l) == BLOCK_START);
+    let end = start.and_then(|s| {
+        lines[s..]
+            .iter()
+            .position(|l| bare(l) == BLOCK_END)
+            .map(|e| s + e)
+    });
+    if let (Some(start), Some(end)) = (start, end) {
+        let mut inside: Vec<String> = lines[start + 1..end].iter().map(|l| bare(l)).collect();
+        for r in rules {
+            if !inside.contains(r) {
+                inside.push(r.clone());
+            }
+        }
+        let mut out: String = lines[..=start].concat();
+        for l in inside {
+            out.push_str(&l);
+            out.push_str(eol);
+        }
+        out.push_str(&lines[end..].concat());
+        return out;
+    }
+    let mut out = existing.to_owned();
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(eol);
+    }
+    out.push_str(BLOCK_START);
+    out.push_str(eol);
+    for r in rules {
+        out.push_str(r);
+        out.push_str(eol);
+    }
+    out.push_str(BLOCK_END);
+    out.push_str(eol);
+    out
+}
+
+/// Applies a proposal: writes `.gitignore` atomically (refusing a symlink) and removes the
+/// untrack list from the index with `git rm --cached` (working files stay). Never commits.
+pub fn apply(git: &Git, repo: &Path, p: &Proposal) -> Result<()> {
+    if !p.rules.is_empty() {
+        let existing = read_gitignore(repo)?.unwrap_or_default();
+        let text = with_rules(&String::from_utf8_lossy(&existing), &p.rules);
+        let tmp = repo.join(format!(".gitignore.tamma-{}", uuid::Uuid::now_v7()));
+        std::fs::write(&tmp, text.as_bytes())?;
+        if let Err(e) = std::fs::rename(&tmp, repo.join(".gitignore")) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    }
+    for chunk in argv_chunks(&p.untrack) {
+        cmd(git, repo)
+            .args(["rm", "--cached", "-r", "-q", "--ignore-unmatch", "--"])
+            .args(chunk)
+            .run()?;
+    }
+    Ok(())
+}
+
+/// Splits paths into groups whose command line stays under [`ARGV_CHUNK_BYTES`].
+fn argv_chunks(paths: &[String]) -> Vec<&[String]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0, 0);
+    for (i, p) in paths.iter().enumerate() {
+        if bytes > 0 && bytes + p.len() + 1 > ARGV_CHUNK_BYTES {
+            out.push(&paths[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes += p.len() + 1;
+    }
+    if start < paths.len() {
+        out.push(&paths[start..]);
+    }
+    out
 }

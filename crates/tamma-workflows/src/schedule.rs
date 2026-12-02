@@ -480,7 +480,14 @@ impl Workflows {
     }
 
     /// Whether an earlier occurrence of this schedule still has an active workflow.
-    fn overlapping(&self, schedule_id: &str) -> Result<bool> {
+    fn overlapping(&self, s: &Schedule) -> Result<bool> {
+        // A repository check already going for the project (from any trigger) counts too.
+        if s.definition_id == crate::repo_hygiene::DEFINITION_ID
+            && self.hygiene_active(&s.project_id)?.is_some()
+        {
+            return Ok(true);
+        }
+        let schedule_id = &s.schedule_id;
         self.read(|c| {
             let n: i64 = c.query_row(
                 "SELECT COUNT(*) FROM occurrences o JOIN workflows w ON w.workflow_id = o.workflow_id
@@ -534,6 +541,20 @@ impl Workflows {
                 start[k] = v.clone();
             }
         }
+        if s.definition_id == crate::repo_hygiene::DEFINITION_ID {
+            // A removed project is never scanned again: the occurrence ends quietly.
+            let Some(repo) = self.hygiene_folder(&s.project_id)? else {
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE occurrences SET state = 'skipped', updated_at = ?2 WHERE occurrence_id = ?1",
+                        params![occurrence_id, now],
+                    )?;
+                    sched_event(tx, "SCHEDULE.OCCURRENCE.SKIPPED", s, "skipped", json!({"occurrenceId": occurrence_id, "reason": "project-removed"}))
+                })?;
+                return Ok(json!({"occurrence_id": occurrence_id, "state": "skipped"}));
+            };
+            start["repo_path"] = json!(repo.to_string_lossy());
+        }
         let started = match self.workflow_start(start, &format!("schedule:{}", s.schedule_id)) {
             Ok(v) => v,
             Err(e) => {
@@ -577,7 +598,7 @@ impl Workflows {
         detail: Value,
         wait: bool,
     ) -> Result<Value> {
-        let overlap = self.overlapping(&s.schedule_id)?;
+        let overlap = self.overlapping(s)?;
         let state = if !overlap {
             "claimed"
         } else if s.overlap == "queue_one" && !self.has_queued(&s.schedule_id)? {
@@ -862,7 +883,7 @@ impl Workflows {
                 None
             };
             if let Some(queued) = queued {
-                if !self.overlapping(&s.schedule_id)? {
+                if !self.overlapping(&s)? {
                     let now = self.now();
                     self.tx(|tx| {
                         tx.execute("UPDATE occurrences SET state = 'claimed', updated_at = ?2 WHERE occurrence_id = ?1", params![queued, now])?;

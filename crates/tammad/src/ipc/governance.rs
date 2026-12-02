@@ -170,6 +170,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "task.respond" => Some("respond to approval tasks"),
         "orc.approve_start" => Some("approve workflow starts"),
         "repo.hygiene.run" => Some("run a repository check"),
+        "repo.hygiene.proposal" => Some("see a repository check's file list"),
+        "repo.hygiene.keep" | "repo.hygiene.replaced" => Some("change a repository check"),
         "provider.turn.approval.respond" => Some("respond to tool approvals"),
         "thread.respond" => Some("respond to thread approvals"),
         "thread.delegate" if has_confirmed_flag(raw) => Some("confirm a human-gated delegation"),
@@ -620,6 +622,16 @@ mod tests {
 
     #[test]
     fn required_action_covers_all_governance_and_terminal_mutations() {
+        // The repository check changes files and names them: agents and callers without the
+        // app's session are refused.
+        for method in [
+            "repo.hygiene.run",
+            "repo.hygiene.proposal",
+            "repo.hygiene.keep",
+            "repo.hygiene.replaced",
+        ] {
+            assert!(required_action(method, None).is_some(), "{method}");
+        }
         for method in [
             "governance.dial.set",
             "governance.environments.set",
