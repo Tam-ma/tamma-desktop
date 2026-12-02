@@ -394,34 +394,13 @@ fn docker_mounts_outside_the_project_must_ask() {
 }
 
 #[test]
-fn section7_default_dial_behaviours_in_real_git_repo() {
-    use std::process::Command;
-
-    let tmp = TestTempDir::new("sec7-git");
-    let repo = tmp.path();
-    let run_git = |args: &[&str]| {
-        let status = Command::new("git")
-            .args(args)
-            .current_dir(repo)
-            .env("GIT_AUTHOR_NAME", "Test")
-            .env("GIT_AUTHOR_EMAIL", "test@example.com")
-            .env("GIT_COMMITTER_NAME", "Test")
-            .env("GIT_COMMITTER_EMAIL", "test@example.com")
-            .status()
-            .expect("spawn git");
-        assert!(status.success(), "git {args:?} failed");
-    };
-
-    run_git(&["init", "-b", "tamma/issue-42"]);
-    std::fs::create_dir_all(repo.join("src")).expect("mkdir src");
-    std::fs::write(repo.join("src/old.ts"), "export const x = 1;\n").expect("write old.ts");
-    run_git(&["add", "src/old.ts"]);
-    run_git(&["commit", "-m", "init"]);
-
-    let real_ctx = MatchContext::for_run(repo)
-        .with_project_root(repo)
-        .with_home_dir("/home/dev")
-        .with_log_fallbacks(false);
+fn section7_default_dial_behaviours_with_trusted_facts() {
+    // Classification must NEVER spawn `git` inside an agent-controlled repo (core.fsmonitor RCE).
+    // When a trusted caller supplies `path.tracked = true` / `branch.pushed = false` via
+    // `MatchContext`, §7 default-dial behaviours match their exact levels.
+    let trusted_ctx = ctx()
+        .with_fact("path.tracked", "true")
+        .with_fact("branch.pushed", "false");
 
     let rows = [
         ("git push origin tamma/issue-42", "git.push", 60),
@@ -435,7 +414,7 @@ fn section7_default_dial_behaviours_in_real_git_repo() {
     for (cmd, want_id, want_level) in rows {
         let c = classify_call(
             shipped_matrix(),
-            &real_ctx,
+            &trusted_ctx,
             &ToolCall::Bash {
                 command: cmd.into(),
             },
@@ -449,7 +428,7 @@ fn section7_default_dial_behaviours_in_real_git_repo() {
     }
     assert!(
         missed.is_empty(),
-        "[§7 real git repo] {} of {} rows missed:\n{}",
+        "[§7 trusted facts] {} of {} rows missed:\n{}",
         missed.len(),
         rows.len(),
         missed.join("\n")

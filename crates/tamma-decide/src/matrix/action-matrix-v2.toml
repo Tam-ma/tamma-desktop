@@ -91,7 +91,7 @@ unknown    = "cannot be told; treated as the worst case"
 "mcp"            = "mcp.unclassified"
 
 [wrappers]
-strip   = ["timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "env"]   # removed before matching
+strip   = ["timeout", "time", "nice", "nohup", "stdbuf", "command", "builtin", "env", "exec"]   # removed before matching
 elevate = ["sudo", "doas", "runas", "pkexec", "su -c"]   # removed before matching; sets the `elevated` flag
 opaque  = ["sh -c", "bash -c", "eval", "xargs", "npx", "docker exec", "ssh"]   # the part is the Bash fallback at least
 
@@ -2643,8 +2643,17 @@ note     = "Decision 13. Fallback for reads."
 id       = "fs.write.git_hooks"
 level    = 90
 about    = "Edit git hooks."
-examples = ["Edit(.husky/pre-commit)"]
-match    = ["Edit(.git/hooks/**)", "Edit(.husky/**)", "Edit(.githooks/**)"]
+examples = ["Edit(.husky/pre-commit)", "Edit(.git/config)"]
+match    = [
+            "Edit(.git/hooks/**)",
+            "Edit(**/.git/hooks/**)",
+            "Edit(.git/config)",
+            "Edit(.git/config.*)",
+            "Edit(**/.git/config)",
+            "Edit(**/.git/config.*)",
+            "Edit(.husky/**)",
+            "Edit(.githooks/**)",
+        ]
 traits   = { group = "code-write", scope = "project", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "persistent"] }
 note     = "Code that runs silently later."
 
@@ -3164,6 +3173,8 @@ match    = [
             "Read(**/*.pem)",
             "Read(**/*.key)",
             "Read(**/id_rsa*)",
+            "Read(/proc/*/environ)",
+            "Read(/proc/self/environ)",
             "Bash(security find-*)",
             "Bash(printenv*)",
             "Bash(env)",
