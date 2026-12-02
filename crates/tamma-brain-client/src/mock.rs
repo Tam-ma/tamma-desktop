@@ -537,11 +537,19 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         }
         "/v1/workflows/start" => start(ctx, &mut st, &body),
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
-        "/v1/workflows/evaluate" => (
-            200,
-            json!({"protocol_version": PROTOCOL_VERSION, "kind": body["kind"], "verdict": "pass",
-                   "score": 0.9, "proceed_autonomously": true, "findings": []}),
-        ),
+        "/v1/workflows/evaluate" => {
+            // Mirrors `BrainCellBridgeService.EvaluateAsync`: any kind other than `ambiguity`
+            // requires a receipt before the cell looks up the instance.
+            if body["kind"] != "ambiguity" && body.get("receipt").is_none_or(Value::is_null) {
+                err(400, ErrorCode::BadRequest, "receipt_required")
+            } else {
+                (
+                    200,
+                    json!({"protocol_version": PROTOCOL_VERSION, "kind": body["kind"], "verdict": "pass",
+                           "score": 0.9, "proceed_autonomously": true, "findings": []}),
+                )
+            }
+        }
         _ => err(404, ErrorCode::NotFound, "route"),
     }
 }

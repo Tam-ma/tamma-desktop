@@ -387,6 +387,9 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.workflows.clone(),
     )
     .await;
+    if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
+        install_worktree_setup(ws, threads, &store);
+    }
     if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
         service.attach_catalog(catalog);
         if config.decision_engine.is_none() && service.has_consent() {
@@ -524,6 +527,35 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         shutdown,
         task,
     })
+}
+
+/// Runs each project's `project.setup` once in every new managed worktree. The event carries
+/// the result only: no command text, paths or output (those stay in the local setup log).
+fn install_worktree_setup(
+    ws: &Arc<tamma_git::Workspace>,
+    threads: &Arc<tamma_threads::Threads>,
+    store: &Store,
+) {
+    let threads = Arc::downgrade(threads);
+    let store = store.clone();
+    ws.set_setup_hooks(
+        Arc::new(move |root| match threads.upgrade() {
+            Some(t) => t.worktree_setup_plan(root),
+            None => tamma_git::SetupPlan::Skip,
+        }),
+        Arc::new(move |rec, status| {
+            crate::ipc::record_event(
+                &store,
+                "WORKTREE.SETUP.RESULT",
+                serde_json::json!({"worktree_id": rec.worktree_id, "status": status}),
+                &[
+                    ("repoId", rec.repo_id.as_str()),
+                    ("workflowId", rec.workflow_id.as_str()),
+                    ("worktreeId", rec.worktree_id.as_str()),
+                ],
+            );
+        }),
+    );
 }
 
 /// Opens the Git workspace registry and reconciles it with Git (restart recovery). A missing

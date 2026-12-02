@@ -346,6 +346,8 @@ pub enum DaemonOp {
     WorktreeList {
         #[serde(default)]
         repo_path: Option<String>,
+        #[serde(default)]
+        include_status: Option<bool>,
     },
     DiffPage {
         #[serde(default)]
@@ -1805,8 +1807,12 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("seq".into(), json!(seq("seq", at)?));
             "activity.replay_state"
         }
-        DaemonOp::WorktreeList { repo_path } => {
+        DaemonOp::WorktreeList {
+            repo_path,
+            include_status,
+        } => {
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            put(&mut m, "include_status", *include_status);
             "worktree.list"
         }
         DaemonOp::DiffPage {

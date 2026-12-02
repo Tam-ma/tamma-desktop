@@ -5,8 +5,9 @@
 -->
 <script lang="ts">
   import { addProject } from "../../shell/add-project";
+  import { openExternal } from "../../shell/open-external";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { normalizeWorktrees } from "../../inspect/pr";
+  import { formatWorktreeSize, groupWorktreesByProject, normalizeWorktrees, shortWorktreeBranch } from "../../inspect/pr";
   import { daemon } from "../../stores/daemon.svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -32,8 +33,8 @@
     error = notice?.level === "error" ? notice.message : "";
   }
 
-  const worktrees = $derived(daemon.connection.phase === "connected"
-    ? daemon.request("daemon_call", { op: { op: "worktree_list" } }).then(normalizeWorktrees)
+  const worktrees = $derived(show !== "projects" && daemon.connection.phase === "connected"
+    ? daemon.request("daemon_call", { op: { op: "worktree_list", include_status: true } }).then(normalizeWorktrees)
     : Promise.resolve([]));
   const projects = $derived(daemon.state.projects.filter((project) => !project.scratch));
 
@@ -152,13 +153,54 @@
   {/if}
   {#if show !== "projects"}
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Worktrees</h3>{/if}
-    {#await worktrees}<p class="text-[13px] text-muted">Loading worktrees…</p>
+    {#await worktrees}<p class="text-[13px] text-muted">{i18n.t("worktrees.loading")}</p>
     {:then rows}
-      <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Worktrees" data-testid="worktrees-list">
-        {#each rows as row (row.id)}
-          <li class="flex items-center justify-between gap-4 px-4 py-2.5"><span class="min-w-0 truncate font-mono text-xs">{row.branch} · {row.id}</span></li>
-        {:else}<li class="px-4 py-3 text-muted">No registered worktrees.</li>{/each}
-      </ul>
-    {:catch}<p class="text-[13px] text-muted">Worktrees are unavailable.</p>{/await}
+      {@const groups = groupWorktreesByProject(rows, projects, i18n.t("worktrees.unassigned"))}
+      <div class="flex flex-col gap-3" aria-label="Worktrees" data-testid="worktrees-list">
+        {#each groups as group (group.key)}
+          <div class="flex flex-col gap-1.5" data-testid="worktree-group-{group.key}">
+            <h4 class="text-xs font-semibold text-muted">{group.label}</h4>
+            <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label={group.label}>
+              {#each group.rows as row (row.id)}
+                {@const sizeLabel = formatWorktreeSize(row.sizeBytes, row.sizeApproximate)}
+                {@const branchLabel = shortWorktreeBranch(row.branch) || i18n.t("worktrees.detached")}
+                <li class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 px-4 py-2.5" data-testid="worktree-row-{row.id}">
+                  <span class="flex min-w-0 flex-1 items-center gap-2">
+                    {#if row.dirty === true}
+                      <span class="h-2 w-2 shrink-0 rounded-full bg-warn" title={i18n.t("worktrees.dirty")} aria-label={i18n.t("worktrees.dirty")} data-testid="worktree-dirty-dot"></span>
+                    {:else if row.dirty === false}
+                      <span class="h-2 w-2 shrink-0 rounded-full bg-ok/60" title={i18n.t("worktrees.clean")} aria-label={i18n.t("worktrees.clean")} data-testid="worktree-clean-dot"></span>
+                    {/if}
+                    <span class="min-w-0 truncate font-mono text-xs">{branchLabel}</span>
+                  </span>
+                  <span class="flex shrink-0 flex-wrap items-center gap-2 font-mono text-xs text-muted tabular-nums">
+                    {#if row.ahead !== null || row.behind !== null}
+                      <span title={i18n.t("worktrees.aheadBehind", { ahead: row.ahead ?? 0, behind: row.behind ?? 0 })} data-testid="worktree-ahead-behind">↑{row.ahead ?? 0} ↓{row.behind ?? 0}</span>
+                    {/if}
+                    {#if sizeLabel}
+                      <span class="text-faint" data-testid="worktree-size">{sizeLabel}</span>
+                    {/if}
+                    {#if row.runId}
+                      <span class="chip !h-5 text-2xs" data-testid="worktree-run">{i18n.t("worktrees.run", { id: row.runId })}</span>
+                    {:else if row.threadId}
+                      <span class="chip !h-5 text-2xs" data-testid="worktree-thread">{i18n.t("worktrees.thread", { id: row.threadId })}</span>
+                    {/if}
+                    {#if row.prNumber !== null}
+                      {#if row.prUrl && /^https?:\/\//.test(row.prUrl)}
+                        <button type="button" class="chip !h-5 text-2xs text-accent hover:underline" data-testid="worktree-pr" onclick={() => void openExternal(row.prUrl!)}>{i18n.t("worktrees.pr", { number: row.prNumber })}</button>
+                      {:else}
+                        <span class="chip !h-5 text-2xs" data-testid="worktree-pr">{i18n.t("worktrees.pr", { number: row.prNumber })}</span>
+                      {/if}
+                    {/if}
+                  </span>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {:else}
+          <div class="card px-4 py-3 text-[13px] text-muted">{i18n.t("worktrees.empty")}</div>
+        {/each}
+      </div>
+    {:catch}<p class="text-[13px] text-muted">{i18n.t("worktrees.unavailable")}</p>{/await}
   {/if}
 </section>

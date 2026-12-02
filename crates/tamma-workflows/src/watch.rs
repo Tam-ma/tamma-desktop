@@ -476,6 +476,14 @@ impl Workflows {
     /// issue, still follows each watcher's own rules. Returns how many watchers were moved up.
     pub fn github_nudge(&self, project_id: &str) -> Result<usize> {
         stable_id("project_id", project_id)?;
+        // Clean up any stale `tamma:triaging` markers Desktop set for expired cell runs before
+        // watchers re-scan the project, so those issues return to untriaged without starting work.
+        if let Err(e) = self.reconcile_project_triage_markers(
+            project_id,
+            crate::triage_markers::TriageReconcileTrigger::Nudge,
+        ) {
+            tracing::warn!(error = %e, "triage marker reconciliation on nudge failed");
+        }
         let now_ms = self.now_ms();
         self.tx(|tx| {
             let rows: Vec<(String, String)> = {

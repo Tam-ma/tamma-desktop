@@ -1200,6 +1200,63 @@ impl Workflows {
     pub fn workflow_resume(&self, raw: Value, principal: &str) -> Result<Value> {
         let p: WorkflowRef = parse(raw)?;
         let now = self.now();
+        // If this workflow owns a `desktop-triage` `tamma:triaging` marker and the cell run is
+        // gone (expired after 48h retention or unknown), remove Desktop's marker and follow
+        // PR #608's expired-run decision instead of trying to resume dead state.
+        if let Some(marker) = self.triage_marker_for_workflow(&p.workflow_id)? {
+            match self.reconcile_triage_marker(
+                &marker.run_id,
+                crate::triage_markers::TriageReconcileTrigger::Resume,
+            )? {
+                crate::triage_markers::TriageReconcileOutcome::Removed { .. } => {
+                    self.tx(|tx| {
+                        let wf = load_workflow(tx, &p.workflow_id)?;
+                        let esc = json!({
+                            "code": "run_expired",
+                            "marker_removed": true,
+                            "message": "Triage run expired on the server; local tamma:triaging marker removed.",
+                        });
+                        tx.execute(
+                            "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                            params![wf.workflow_id, serde_json::to_string(&esc)?, now],
+                        )?;
+                        wf_event(
+                            tx,
+                            "WORKFLOW.RUN.FAILED",
+                            &wf,
+                            "failed",
+                            json!({"reason": "run_expired", "marker_removed": true, "resumed_by": principal}),
+                        )
+                    })?;
+                    return self.workflow_status(json!({"workflow_id": p.workflow_id}));
+                }
+                crate::triage_markers::TriageReconcileOutcome::RemovalFailed { .. } => {
+                    self.tx(|tx| {
+                        let wf = load_workflow(tx, &p.workflow_id)?;
+                        let esc = json!({
+                            "code": "marker_not_removed",
+                            "marker_removed": false,
+                            "message": "Triage run expired on the server and its tamma:triaging marker could not be removed.",
+                        });
+                        tx.execute(
+                            "UPDATE workflows SET status = 'escalated', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1",
+                            params![wf.workflow_id, serde_json::to_string(&esc)?, now],
+                        )?;
+                        wf_event(
+                            tx,
+                            "WORKFLOW.RUN.ESCALATED",
+                            &wf,
+                            "escalated",
+                            json!({"reason": "marker_not_removed", "resumed_by": principal}),
+                        )
+                    })?;
+                    return self.workflow_status(json!({"workflow_id": p.workflow_id}));
+                }
+                crate::triage_markers::TriageReconcileOutcome::Kept { .. }
+                | crate::triage_markers::TriageReconcileOutcome::SkippedUnknown { .. }
+                | crate::triage_markers::TriageReconcileOutcome::NotOwned => {}
+            }
+        }
         self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
             match wf.status.as_str() {

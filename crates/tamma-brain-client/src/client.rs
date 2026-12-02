@@ -278,13 +278,40 @@ impl RemoteWorkflowBrain {
     }
 
     /// `POST /v1/workflows/start` (server-side playbooks only).
+    ///
+    /// For `desktop-triage`, issue titles, bodies and human labels are stripped before
+    /// serialization so only closed `tamma:` eligibility labels reach the cell.
     pub async fn start_run(&self, req: &StartRunRequest) -> BrainResult<StartRunResponse> {
+        if req.workflow_id == crate::triage::DESKTOP_TRIAGE_WORKFLOW_ID {
+            let safe = StartRunRequest {
+                workflow_id: req.workflow_id.clone(),
+                issue: crate::triage::sanitize_desktop_triage_issue(&req.issue),
+                client_request_id: req.client_request_id.clone(),
+            };
+            validate_start(&safe)?;
+            return self.post(paths::START, &safe, None).await;
+        }
         validate_start(req)?;
         self.post(paths::START, req, None).await
     }
 
     /// `POST /v1/workflows/next-step`.
+    ///
+    /// For `desktop-triage` stages, receipts are filtered through the field and label allowlist
+    /// as defense in depth before leaving this machine.
     pub async fn next_step(&self, req: &NextStepRequest) -> BrainResult<NextStepResponse> {
+        if crate::triage::is_desktop_triage_stage(&req.stage_id) {
+            let safe = NextStepRequest {
+                run_token: req.run_token.clone(),
+                step_seq: req.step_seq,
+                stage_id: req.stage_id.clone(),
+                receipt: crate::triage::sanitize_desktop_triage_receipt(
+                    &req.stage_id,
+                    &req.receipt,
+                ),
+            };
+            return self.post(paths::NEXT_STEP, &safe, None).await;
+        }
         self.post(paths::NEXT_STEP, req, None).await
     }
 

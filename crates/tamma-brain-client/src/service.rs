@@ -24,9 +24,13 @@ use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflow
 use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionStore};
 use crate::driver::{ExactCallExecutor, RemoteRunDriver, RetryPolicy, RunOutcome};
 use crate::error::{BrainClientError, BrainResult};
-use crate::protocol::{IssueContext, SeatTier, StartRunRequest};
+use crate::protocol::{
+    AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext, SeatTier,
+    StartRunRequest,
+};
 use crate::scrub::scrub_request_text;
 use crate::store::{status, BrainStore, RunRecord, RunUpdate, DEFAULT_BRAIN_URL};
+use crate::triage::{sanitize_desktop_triage_issue, CellRunPresence, DESKTOP_TRIAGE_WORKFLOW_ID};
 
 /// Environment variable overriding the Brain origin (operator / dev override).
 pub const BRAIN_URL_ENV: &str = "TAMMA_BRAIN_URL";
@@ -793,21 +797,27 @@ impl BrainService {
         observer: Option<LocalRunObserver>,
     ) -> BrainResult<Value> {
         self.check_can_run()?;
+        let workflow_id = p.workflow_id.trim().to_owned();
+        let raw_issue = IssueContext {
+            title: scrub_request_text(p.issue.title.trim()),
+            summary: scrub_request_text(&p.issue.summary.unwrap_or_default()),
+            labels: p
+                .issue
+                .labels
+                .unwrap_or_default()
+                .iter()
+                .map(|l| scrub_request_text(l))
+                .collect(),
+            language: None,
+        };
+        let issue = if workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID {
+            sanitize_desktop_triage_issue(&raw_issue)
+        } else {
+            raw_issue
+        };
         let req = StartRunRequest {
-            workflow_id: p.workflow_id.trim().to_owned(),
-            // Scrubbed here as well as on the wire, so validation sees what is sent.
-            issue: IssueContext {
-                title: scrub_request_text(p.issue.title.trim()),
-                summary: scrub_request_text(&p.issue.summary.unwrap_or_default()),
-                labels: p
-                    .issue
-                    .labels
-                    .unwrap_or_default()
-                    .iter()
-                    .map(|l| scrub_request_text(l))
-                    .collect(),
-                language: None,
-            },
+            workflow_id,
+            issue,
             client_request_id: p.client_request_id,
         };
         crate::client::validate_start(&req)?;
@@ -928,6 +938,76 @@ impl BrainService {
             None => false,
         };
         Ok(json!({"run_id": r.run_id, "cancelled": cancelled}))
+    }
+
+    /// Checks whether a Brain cell run still exists or has been purged/expired by the cell.
+    ///
+    /// Returns [`CellRunPresence::Missing`] only when the cell explicitly reports `not_found`
+    /// (`ErrorCode::NotFound`) or the run already recorded cell expiry. Gateway token expiry
+    /// (`run_token_expired` / `BRAIN.RUN_TOKEN_EXPIRED`), connectivity errors, offline mode, and
+    /// transient outages return [`CellRunPresence::Unknown`] so callers never strip local markers
+    /// while the cell may still hold the run (e.g. waiting at `ambiguity.ask`).
+    pub async fn cell_run_presence(&self, run_id: &str) -> BrainResult<CellRunPresence> {
+        if self
+            .active
+            .lock()
+            .map(|a| a.contains_key(run_id))
+            .unwrap_or(false)
+        {
+            return Ok(CellRunPresence::Exists);
+        }
+        let Some(record) = self.store.run(run_id)? else {
+            return Ok(CellRunPresence::Unknown);
+        };
+        if matches!(
+            record.escalation_code.as_deref(),
+            Some("run_expired" | "wait_expired")
+        ) || record.last_error_code.as_deref() == Some("BRAIN.NOT_FOUND")
+        {
+            return Ok(CellRunPresence::Missing);
+        }
+        if record.status == status::COMPLETED {
+            return Ok(CellRunPresence::Exists);
+        }
+        let Some(run_token) = record.run_token else {
+            return Ok(CellRunPresence::Unknown);
+        };
+        if self.check_can_run().is_err() {
+            return Ok(CellRunPresence::Unknown);
+        }
+        let client = match self.client() {
+            Ok(c) => c,
+            Err(_) => return Ok(CellRunPresence::Unknown),
+        };
+        // `EvaluateAsync` requires a receipt for every kind except `Ambiguity` before calling
+        // `LoadOwnedAsync`; probing with `Ambiguity` and no issue/receipt reaches the cell lookup.
+        let probe = EvaluateRequest {
+            run_token,
+            kind: EvaluateKind::Ambiguity,
+            autonomy: AutonomyLevel::Supervised,
+            issue: None,
+            receipt: None,
+        };
+        match client.evaluate(&probe).await {
+            Ok(_) => Ok(CellRunPresence::Exists),
+            Err(e) if e.is_run_missing() => {
+                let code = e.stable_code();
+                let _ = self.store.update_run(
+                    run_id,
+                    &RunUpdate {
+                        status: Some(status::HALTED),
+                        escalation: Some(("run_expired", "The cell run is no longer present.")),
+                        last_error_code: Some(&code),
+                        ..Default::default()
+                    },
+                );
+                Ok(CellRunPresence::Missing)
+            }
+            Err(e) if matches!(e.code(), Some(ErrorCode::Conflict | ErrorCode::StaleStep)) => {
+                Ok(CellRunPresence::Exists)
+            }
+            Err(_) => Ok(CellRunPresence::Unknown),
+        }
     }
 }
 

@@ -23,6 +23,37 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// Read-only link between a managed worktree and its owning workflow run (if any).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorktreeWorkflowLink {
+    pub run_id: String,
+    pub project_id: Option<String>,
+    pub pr_number: Option<u64>,
+    pub pr_url: Option<String>,
+}
+
+fn extract_recorded_pr(outputs: &Value) -> (Option<u64>, Option<String>) {
+    let candidates = [
+        outputs.get("merge").and_then(|m| m.get("pr")),
+        outputs.get("pr").and_then(|r| r.get("pr")),
+        outputs.get("pr"),
+    ];
+    for candidate in candidates.into_iter().flatten() {
+        if !candidate.is_object() {
+            continue;
+        }
+        let number = candidate["number"].as_u64().filter(|&n| n > 0);
+        let url = candidate["url"]
+            .as_str()
+            .filter(|u| !u.is_empty())
+            .map(str::to_owned);
+        if number.is_some() || url.is_some() {
+            return (number, url);
+        }
+    }
+    (None, None)
+}
+
 /// Bounded retry/round budgets (structural policy, recorded per lifecycle run).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Limits {
@@ -185,6 +216,17 @@ pub type Kicker = Arc<dyn Fn(String) + Send + Sync>;
 /// Asks the host to wake a receiving project's Tamma for a peer message in the background.
 pub type PeerWaker = Arc<dyn Fn(String, String) + Send + Sync>;
 
+/// Whether a remote cell run still exists on the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRunPresence {
+    /// The cell still has this run (active, waiting, or completed normally).
+    Exists,
+    /// The cell explicitly reported the run is gone (expired after retention or unknown).
+    Missing,
+    /// Could not determine presence (offline or transient outage); leave local markers alone.
+    Unknown,
+}
+
 /// Remote playbook execution through the host. Only the explicitly submitted request
 /// crosses the service boundary. The repository path stays with the local executor.
 pub trait CloudPlanner: Send + Sync {
@@ -193,6 +235,10 @@ pub trait CloudPlanner: Send + Sync {
     fn start(&self, workflow: &crate::engine::WorkflowRow, playbook: &str) -> Result<String>;
     fn status(&self, run_id: &str) -> Result<String>;
     fn cancel(&self, run_id: &str) -> Result<()>;
+    /// Checks whether `run_id` still exists on the remote cell or has expired/been purged.
+    fn cell_run_presence(&self, _run_id: &str) -> Result<CellRunPresence> {
+        Ok(CellRunPresence::Unknown)
+    }
 }
 
 /// The workflow runtime.
@@ -383,6 +429,30 @@ impl Workflows {
                 [],
                 |row| row.get(0),
             )?)
+        })
+    }
+
+    /// Read-only link between a worktree's `workflow_id` and its workflow run, project, and any
+    /// already-recorded pull request (no network calls).
+    pub fn worktree_link(&self, workflow_id: &str) -> Result<Option<WorktreeWorkflowLink>> {
+        self.read(|c| {
+            let row: Option<(String, String, String)> = c
+                .query_row(
+                    "SELECT workflow_id, project_id, outputs FROM workflows WHERE workflow_id = ?1",
+                    [workflow_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            Ok(row.map(|(run_id, project_id, outputs_raw)| {
+                let outputs: Value = serde_json::from_str(&outputs_raw).unwrap_or(Value::Null);
+                let (pr_number, pr_url) = extract_recorded_pr(&outputs);
+                WorktreeWorkflowLink {
+                    run_id,
+                    project_id: (!project_id.is_empty()).then_some(project_id),
+                    pr_number,
+                    pr_url,
+                }
+            }))
         })
     }
 

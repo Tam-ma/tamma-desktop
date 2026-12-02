@@ -35,6 +35,7 @@ pub mod protocol;
 pub mod scrub;
 pub mod service;
 pub mod store;
+pub mod triage;
 
 pub use auth_flow::{
     validate_auth_url, validate_verification_uri, DeviceAuthClient, LoginStatus, LoginView,
@@ -54,3 +55,8 @@ pub use service::{
     MODE_FREE, MODE_PAID,
 };
 pub use store::{BrainSettings, BrainStore, RunRecord, DEFAULT_BRAIN_URL};
+pub use triage::{
+    build_desktop_triage_receipt, is_desktop_triage_stage, sanitize_desktop_triage_issue,
+    sanitize_desktop_triage_receipt, sanitize_desktop_triage_receipt_json, CellRunPresence,
+    TriageReceipt, DESKTOP_TRIAGE_WORKFLOW_ID,
+};

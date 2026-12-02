@@ -38,6 +38,6 @@ pub mod vault;
 pub use error::{ConnectorError, Result};
 pub use events::{null_sink, store_sink, ConnectorEvent, EventSink};
 pub use service::{
-    ConfirmAll, Connectors, ConnectorsConfig, Decision, DocumentSource, Faults, Governance,
-    FAULT_POINTS, METHODS,
+    CachedPrLink, ConfirmAll, Connectors, ConnectorsConfig, Decision, DocumentSource, Faults,
+    Governance, FAULT_POINTS, METHODS,
 };

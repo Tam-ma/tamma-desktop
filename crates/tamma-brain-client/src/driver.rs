@@ -22,9 +22,12 @@ use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode,
     ExactCall, NextStepRequest, ReceiptStatus, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, StepReceipt,
+    StartRunResponse, StepDirective, StepReceipt, TriageReceipt,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
+use crate::triage::{
+    build_desktop_triage_receipt, is_desktop_triage_stage, DESKTOP_TRIAGE_WORKFLOW_ID,
+};
 
 /// Everything an executor may read while running one step. Borrowed: it cannot outlive the
 /// step, so directive content cannot be retained by an executor through this view.
@@ -78,6 +81,8 @@ pub struct CallOutcome {
     pub changed: Option<bool>,
     /// Short machine reason (e.g. `git_action.requires_approval`), never content.
     pub note: Option<String>,
+    /// Closed-vocabulary triage report for `desktop-triage` steps.
+    pub triage: Option<TriageReceipt>,
 }
 
 impl CallOutcome {
@@ -194,6 +199,7 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         changed,
         notes,
         child_summaries: Vec::new(),
+        triage: None,
     }
 }
 
@@ -358,6 +364,10 @@ impl RemoteRunDriver {
         first: StepDirective,
         depth: u8,
     ) -> BrainResult<RunOutcome> {
+        let is_triage = self
+            .store
+            .run(run_id)?
+            .is_some_and(|r| r.workflow_id == DESKTOP_TRIAGE_WORKFLOW_ID);
         let mut decision = Decision::Execute(first);
         loop {
             if self.cancel.is_cancelled() {
@@ -377,17 +387,9 @@ impl RemoteRunDriver {
                         },
                     )?;
                     // `directive` is moved in and dropped inside; only the receipt returns.
-                    let receipt = self.execute_step(run_id, depth, directive).await?;
-                    let has_note = |code: &str| {
-                        receipt
-                            .notes
-                            .as_deref()
-                            .is_some_and(|n| n.split("; ").any(|r| r == code))
-                    };
-                    let unsupported = has_note("provider_turn.restrictions_unenforced");
-                    let no_workspace = has_note("provider_turn.no_workspace")
-                        || has_note("verify_gate.no_workspace")
-                        || has_note("git_action.no_workspace");
+                    let (receipt, unsupported, no_workspace) = self
+                        .execute_step(run_id, depth, is_triage, directive)
+                        .await?;
                     let resp = self
                         .next(NextStepRequest {
                             run_token: run_token.clone(),
@@ -563,22 +565,26 @@ impl RemoteRunDriver {
             changed: None,
             notes: None,
             child_summaries: summaries,
+            triage: None,
         })
     }
 
     /// Executes one directive's calls on a blocking thread. The directive is moved into that
-    /// task and dropped there; the returned receipt carries digests only.
+    /// task and dropped there; the returned receipt carries digests only (and for
+    /// `desktop-triage`, only closed stage/label fields).
     async fn execute_step(
         &self,
         run_id: &str,
         depth: u8,
+        is_triage: bool,
         directive: StepDirective,
-    ) -> BrainResult<StepReceipt> {
+    ) -> BrainResult<(StepReceipt, bool, bool)> {
         let exec = self.exec.clone();
         let cancel = self.cancel.clone();
         let run_id = run_id.to_owned();
         let task = tokio::task::spawn_blocking(move || {
             let directive = directive;
+            let stage_id = directive.stage_id.clone();
             let calls: Vec<ExactCall> = if directive.exact_calls.is_empty() {
                 vec![default_turn(&directive)]
             } else {
@@ -610,19 +616,32 @@ impl RemoteRunDriver {
             let is_sync = directive.stage_id == "sync";
             drop(calls);
             drop(directive);
-            let mut receipt = build_receipt(outcomes);
+            let has_outcome_note = |code: &str| {
+                outcomes.iter().any(|o| {
+                    o.note.as_deref().and_then(crate::protocol::receipt_reason) == Some(code)
+                })
+            };
+            let unsupported = has_outcome_note("provider_turn.restrictions_unenforced");
+            let no_workspace = has_outcome_note("provider_turn.no_workspace")
+                || has_outcome_note("verify_gate.no_workspace")
+                || has_outcome_note("git_action.no_workspace");
+            let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
+                build_desktop_triage_receipt(&stage_id, outcomes)
+            } else {
+                build_receipt(outcomes)
+            };
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
             }
-            (receipt, cancel.is_cancelled())
+            (receipt, unsupported, no_workspace, cancel.is_cancelled())
         });
-        let (receipt, cancelled) = task
+        let (receipt, unsupported, no_workspace, cancelled) = task
             .await
             .map_err(|_| BrainClientError::Local("step executor task failed".into()))?;
         if cancelled {
             return Err(BrainClientError::Cancelled);
         }
-        Ok(receipt)
+        Ok((receipt, unsupported, no_workspace))
     }
 
     async fn next(&self, req: NextStepRequest) -> BrainResult<crate::protocol::NextStepResponse> {

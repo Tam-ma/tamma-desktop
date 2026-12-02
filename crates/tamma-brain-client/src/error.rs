@@ -114,6 +114,22 @@ impl BrainClientError {
     pub fn is_unauthorized(&self) -> bool {
         matches!(self.http_status(), Some(401))
     }
+
+    /// The Brain cell explicitly reported the run is missing (purged under retention or unknown).
+    ///
+    /// Requires structured `ErrorCode::NotFound` so proxy/undeployed-route 404s never drop
+    /// markers. Expired step tokens (`RunTokenExpired`, HTTP 401 from the gateway) and transient
+    /// outages (`CellUnavailable`, `RateLimited`, `Transport`) return `false` because the cell
+    /// may still hold the run.
+    pub fn is_run_missing(&self) -> bool {
+        matches!(
+            self,
+            BrainClientError::Api {
+                code: Some(ErrorCode::NotFound),
+                ..
+            }
+        )
+    }
 }
 
 impl From<rusqlite::Error> for BrainClientError {

@@ -37,6 +37,22 @@ fn key_label(key: &str) -> String {
     }
 }
 
+/// The value a dot path takes in runtime overrides. A row may set the path itself or a
+/// containing table (`project`); later (more specific) rows win, as in the merge.
+fn runtime_value<'a>(runtime: &'a [(String, Value)], path: &str) -> Option<&'a Value> {
+    runtime
+        .iter()
+        .filter_map(|(p, v)| {
+            if p == path {
+                Some(v)
+            } else {
+                let rest = path.strip_prefix(p.as_str())?.strip_prefix('.')?;
+                config::get_path(v, rest)
+            }
+        })
+        .next_back()
+}
+
 /// Runtime overrides for a project (dot path → value).
 pub(crate) fn runtime_overrides(c: &Connection, key: &str) -> Result<Vec<(String, Value)>> {
     let mut stmt = c.prepare_cached(
@@ -308,6 +324,44 @@ impl Threads {
             .map(|(_, value)| value)
             .collect::<Vec<_>>());
         Ok(project)
+    }
+
+    /// The worktree setup plan for a project. `project.setup` and `project.setup_env` are read
+    /// ONLY from Tamma-owned runtime config (`config.set_local` with `scope = "runtime"`),
+    /// never from a file inside the repository: a cloned repo could commit `.tamma/local.toml`.
+    /// A setup that is present but invalid, or an invalid config, is skipped.
+    pub fn worktree_setup_plan(&self, repo: &Path) -> tamma_git::SetupPlan {
+        use tamma_git::SetupPlan;
+        let Ok(inputs) = self.inputs(Some(repo)) else {
+            return SetupPlan::Skip;
+        };
+        let setup = runtime_value(&inputs.runtime, "project.setup");
+        let Some(setup) = setup else {
+            return SetupPlan::NoScript;
+        };
+        let Some(command) = setup.as_str() else {
+            return SetupPlan::Skip;
+        };
+        if config::resolve(&inputs).has_errors() {
+            return SetupPlan::Skip;
+        }
+        let command = command.trim();
+        if command.is_empty() {
+            return SetupPlan::NoScript;
+        }
+        let env = match runtime_value(&inputs.runtime, "project.setup_env") {
+            None => Vec::new(),
+            Some(Value::Array(names)) => names
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(_) => return SetupPlan::Skip,
+        };
+        SetupPlan::Run {
+            command: command.to_owned(),
+            env,
+        }
     }
 
     pub(crate) fn config_resolve(&self, raw: Value) -> Result<Value> {
