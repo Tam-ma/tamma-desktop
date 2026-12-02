@@ -1039,6 +1039,18 @@
       "locked": false
     },
     {
+      "about": "Add lines to the project's .gitignore in a marked Tamma block, after a repository check.",
+      "id": "repo.ignore.add",
+      "level": 80,
+      "locked": false
+    },
+    {
+      "about": "Stop git tracking files a repository check found (git rm --cached). The files stay on disk and nothing is committed.",
+      "id": "repo.untrack",
+      "level": 85,
+      "locked": false
+    },
+    {
       "about": "Deploy to staging.",
       "id": "deploy.staging",
       "level": 85,
