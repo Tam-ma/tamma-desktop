@@ -685,7 +685,33 @@ async fn sent_issue(title: &str, summary: &str, labels: &[String]) -> (serde_jso
         .iter()
         .find_map(|b| b.get("issue").cloned())
         .expect("start request");
+    // Random key material (device keys, signatures, run tokens) is base64 and can spell a short
+    // name like "Jr" by chance, so it is blanked before the leak checks scan the wire text.
+    let mut bodies = serde_json::Value::Array(bodies);
+    blank_random_fields(&mut bodies);
     (issue, serde_json::to_string(&bodies).unwrap())
+}
+
+fn blank_random_fields(v: &mut serde_json::Value) {
+    match v {
+        serde_json::Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                let k = k.to_ascii_lowercase();
+                if val.is_string()
+                    && (k.contains("key")
+                        || k.contains("signature")
+                        || k.contains("token")
+                        || k.contains("nonce"))
+                {
+                    *val = serde_json::Value::String(String::new());
+                } else {
+                    blank_random_fields(val);
+                }
+            }
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(blank_random_fields),
+        _ => {}
+    }
 }
 
 /// Key- and path-shaped values are assembled at runtime so the source holds neither.
