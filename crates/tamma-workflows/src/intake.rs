@@ -325,10 +325,31 @@ struct IntakeRow {
     workflow_id: Option<String>,
     last_status: Option<String>,
     claimed_at_ms: Option<i64>,
+    /// The tracker the issue was found in (`github`, `linear`, `local`).
+    tracker: String,
 }
 
-const INTAKE_COLUMNS: &str =
-    "intake_id, project_id, issue, attempt, state, workflow_id, last_status, claimed_at_ms";
+impl IntakeRow {
+    /// The issue, in the tracker it was stored with: a stored `#7` stays this project's GitHub
+    /// issue even if the project's trackers change, and never becomes another tracker's `#7`.
+    fn issue_ref(&self) -> Option<IssueRef> {
+        let tracker = match self.tracker.as_str() {
+            "github" => crate::issues::Tracker::Github,
+            "linear" => crate::issues::Tracker::Linear,
+            "local" => crate::issues::Tracker::Local,
+            _ => return None,
+        };
+        IssueRef::stored(tracker, &self.issue).ok()
+    }
+
+    /// [`Self::issue_ref`] as a tool argument that parses back to the same issue.
+    fn issue_arg(&self) -> String {
+        self.issue_ref()
+            .map_or_else(|| self.issue.clone(), |r| r.to_arg())
+    }
+}
+
+const INTAKE_COLUMNS: &str = "intake_id, project_id, issue, attempt, state, workflow_id, last_status, claimed_at_ms, tracker";
 
 fn intake_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeRow> {
     Ok(IntakeRow {
@@ -340,6 +361,7 @@ fn intake_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<IntakeRow> {
         workflow_id: r.get(5)?,
         last_status: r.get(6)?,
         claimed_at_ms: r.get(7)?,
+        tracker: r.get(8)?,
     })
 }
 
@@ -432,6 +454,7 @@ pub(crate) fn enqueue_in(
                 workflow_id: None,
                 last_status: None,
                 claimed_at_ms: None,
+                tracker: tracker_name(&reference).to_owned(),
             };
             ev(
                 "ORC.INTAKE.UPDATED",
@@ -725,7 +748,8 @@ impl Workflows {
 
         // 1-2. Read the issue as it was named (governed). The tracker resolves it and refuses
         // a repository other than the project's own before anything else happens.
-        let read = self.builtin_tool_call(caller, "issue.read", json!({"issue": asked}))?;
+        let read =
+            self.builtin_tool_call(caller, "issue.read", json!({"issue": issue.to_arg()}))?;
         match read["status"].as_str() {
             Some("completed") => {}
             Some("needs_you") => {
@@ -917,7 +941,7 @@ impl Workflows {
             );
             let comment = self.intake_comment(
                 caller,
-                &key,
+                &resolved.to_arg(),
                 &comment_text,
                 &format!("{}-{}-verdict", row.intake_id, row.attempt),
                 false,
@@ -1099,7 +1123,7 @@ impl Workflows {
         let rows: Vec<IntakeRow> = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
-                        w.status, i.claimed_at_ms
+                        w.status, i.claimed_at_ms, i.tracker
                  FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                  WHERE i.state = 'running' AND w.status != COALESCE(i.last_status, '')",
             )?;
@@ -1155,7 +1179,7 @@ impl Workflows {
                 let caller = self.tamma_caller(&row.project_id)?;
                 let comment = self.intake_comment(
                     &caller,
-                    &row.issue,
+                    &row.issue_arg(),
                     &text,
                     &format!("{}-{}-{status}-{seq}", row.intake_id, row.attempt),
                     false,
@@ -1237,7 +1261,7 @@ impl Workflows {
         })?;
         let mut settled = 0;
         for row in rows {
-            let Ok(issue) = IssueRef::parse(&row.issue) else {
+            let Some(issue) = row.issue_ref() else {
                 continue;
             };
             let ctx = crate::issues::IssueContext {
@@ -1292,13 +1316,13 @@ impl Workflows {
             let found = tx
                 .query_row(
                     "SELECT i.intake_id, i.project_id, i.issue, i.attempt, i.state, i.workflow_id,
-                            i.last_status, i.claimed_at_ms,
+                            i.last_status, i.claimed_at_ms, i.tracker,
                             json_extract(w.outputs, '$.completion_check.verdict')
                      FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                      WHERE i.workflow_id = ?1 AND i.state IN ('running', 'awaiting_check')
                        AND w.status = 'completed'",
                     [workflow_id],
-                    |r| Ok((intake_row(r)?, r.get::<_, Option<String>>(8)?)),
+                    |r| Ok((intake_row(r)?, r.get::<_, Option<String>>(9)?)),
                 )
                 .optional()?;
             let Some((row, Some(verdict))) = found else {
@@ -1344,7 +1368,7 @@ impl Workflows {
         };
         let comment = self.intake_comment(
             &caller,
-            &row.issue,
+            &row.issue_arg(),
             &text,
             &format!("{}-{}-check-{seq}", row.intake_id, row.attempt),
             close,
@@ -1397,7 +1421,7 @@ impl Workflows {
             match self.builtin_tool_call_claimed(
                 &caller,
                 "issue.work",
-                json!({"issue": issue}),
+                json!({"issue": row.issue_arg()}),
                 Some(&row.intake_id),
             ) {
                 Ok(v) if v["status"] == "completed" => {
@@ -1477,7 +1501,7 @@ impl Workflows {
                  ORDER BY COALESCE(queue_seq, 0), created_at, intake_id"
             ))?;
             let queued = stmt
-                .query_map([], |r| Ok((intake_row(r)?, r.get::<_, i64>(8)?)))?
+                .query_map([], |r| Ok((intake_row(r)?, r.get::<_, i64>(9)?)))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             // The head of each project's queue, then the fairest project with room.
             let mut heads: Vec<(usize, i64, IntakeRow)> = Vec::new();
@@ -1593,7 +1617,7 @@ impl Workflows {
                        AND COALESCE(claimed_at_ms, 0) < ?1"
                 ))?;
                 let rows = stmt
-                    .query_map([cutoff], |r| Ok((intake_row(r)?, r.get::<_, bool>(8)?)))?
+                    .query_map([cutoff], |r| Ok((intake_row(r)?, r.get::<_, bool>(9)?)))?
                     .collect::<rusqlite::Result<_>>()?;
                 rows
             };

@@ -5,7 +5,7 @@
 mod common;
 
 use common::{Fx, GH_TOKEN_A, GH_TOKEN_B};
-use serde_json::json;
+use serde_json::{json, Value};
 use tamma_connectors::Decision;
 
 fn seeded() -> Fx {
@@ -241,7 +241,19 @@ fn reads_linear_issues_from_the_offline_cache() {
     assert_eq!(issue["comments"][0]["author"], "Ada");
 
     let v = fx.call("tracker.issue.search", json!({}));
-    assert_eq!(v["items"].as_array().unwrap().len(), 3);
+    let items = v["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3);
+    let item = |key: &str| items.iter().find(|i| i["key"] == key).unwrap().clone();
+    // The epic has two open sub-issues, so it can never look ready to work on.
+    let epic = item("ENG-1");
+    assert_eq!(epic["title"], "Desktop epic");
+    assert_eq!(epic["open_children"], 2);
+    assert_eq!(epic["milestone"], "Alpha");
+    assert_eq!(epic["parent"], Value::Null);
+    let child = item("ENG-3");
+    assert_eq!(child["open_children"], 0);
+    assert_eq!(child["milestone"], "Beta");
+    assert_eq!(child["parent"], "ENG-1");
 
     let e = fx.err(
         "tracker.issue.update",

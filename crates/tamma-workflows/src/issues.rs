@@ -55,6 +55,10 @@ pub struct IssueRef {
     /// Linear identifier (`ENG-12`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
+    /// Typed as a bare number (`#12`, `12`), naming no tracker: the project decides which one
+    /// (see [`IssueRef::is_bare`]). `github#12` names the project's GitHub repository instead.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bare: bool,
 }
 
 fn valid_repo(repo: &str) -> bool {
@@ -107,6 +111,10 @@ impl IssueRef {
             let number = parse_number(n.trim()).ok_or_else(bad)?;
             return Ok(IssueRef::local(number));
         }
+        if let Some(n) = lower.strip_prefix("github#") {
+            let number = parse_number(n.trim()).ok_or_else(bad)?;
+            return Ok(IssueRef::own_github(number));
+        }
         let s_no_word = lower
             .strip_prefix("issue")
             .map(str::trim_start)
@@ -124,6 +132,7 @@ impl IssueRef {
                         repo: Some(repo),
                         number: Some(n),
                         key: None,
+                        bare: false,
                     });
                 }
             }
@@ -139,6 +148,7 @@ impl IssueRef {
                         repo: None,
                         number: None,
                         key: Some(key),
+                        bare: false,
                     });
                 }
             }
@@ -153,6 +163,7 @@ impl IssueRef {
                     repo: None,
                     number: Some(number),
                     key: None,
+                    bare: true,
                 });
             }
             if !valid_repo(repo) {
@@ -163,6 +174,7 @@ impl IssueRef {
                 repo: Some(repo.to_owned()),
                 number: Some(number),
                 key: None,
+                bare: false,
             });
         }
         if let Some(n) = parse_number(s_no_word.trim_start_matches('#')) {
@@ -171,6 +183,7 @@ impl IssueRef {
                 repo: None,
                 number: Some(n),
                 key: None,
+                bare: true,
             });
         }
         if let Some(key) = linear_key(s) {
@@ -179,6 +192,7 @@ impl IssueRef {
                 repo: None,
                 number: None,
                 key: Some(key),
+                bare: false,
             });
         }
         Err(bad())
@@ -197,12 +211,25 @@ impl IssueRef {
             repo: None,
             number: Some(number),
             key: None,
+            bare: false,
+        }
+    }
+
+    /// Issue `number` of the project's own GitHub repository (`github#12`): unlike a bare
+    /// number, it always means GitHub.
+    pub fn own_github(number: u64) -> IssueRef {
+        IssueRef {
+            tracker: Tracker::Github,
+            repo: None,
+            number: Some(number),
+            key: None,
+            bare: false,
         }
     }
 
     /// A bare number (`#12`, `12`): it names no tracker, so the project decides which one.
     pub fn is_bare(&self) -> bool {
-        self.tracker == Tracker::Github && self.repo.is_none() && self.number.is_some()
+        self.bare && self.tracker == Tracker::Github && self.repo.is_none() && self.number.is_some()
     }
 
     /// Points a bare number at `bare`. A Linear key has a team and never needs this, so a
@@ -210,8 +237,29 @@ impl IssueRef {
     pub fn with_bare_target(mut self, bare: Tracker) -> IssueRef {
         if self.is_bare() && bare == Tracker::Local {
             self.tracker = Tracker::Local;
+            self.bare = false;
         }
         self
+    }
+
+    /// The reference for an issue whose tracker is already known, such as a stored intake
+    /// key (`#7` with tracker `github`): it names that tracker, so it never moves to another.
+    pub fn stored(tracker: Tracker, key: &str) -> Result<IssueRef> {
+        let issue = IssueRef::parse(key)?;
+        Ok(match tracker {
+            Tracker::Github if issue.is_bare() => IssueRef::own_github(issue.number.unwrap_or(0)),
+            Tracker::Local if issue.is_bare() => IssueRef::local(issue.number.unwrap_or(0)),
+            _ => issue,
+        })
+    }
+
+    /// The reference in a form that parses back to this same issue (`github#7` for the
+    /// project's own repository named without a bare number).
+    pub fn to_arg(&self) -> String {
+        match (self.tracker, &self.repo, self.number) {
+            (Tracker::Github, None, Some(n)) if !self.bare => format!("github#{n}"),
+            _ => self.display(),
+        }
     }
 
     /// The plain reference shown to people (`#123`, `owner/repo#123`, `local#12`, `ENG-12`).
@@ -887,6 +935,11 @@ pub trait IssueTracker: Send + Sync + Debug {
     fn serves(&self, _ctx: &IssueContext, _tracker: Tracker) -> bool {
         true
     }
+    /// Whether an account for `tracker` is connected at all, even one that cannot serve this
+    /// project (GitHub connected while the project folder has no GitHub `origin`).
+    fn has_account(&self, ctx: &IssueContext, tracker: Tracker) -> bool {
+        self.serves(ctx, tracker)
+    }
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> std::result::Result<Issue, PortError>;
     /// Applies `change`; `command_id` makes a retry replay instead of acting twice.
     /// `confirmed` is true only when a person at Tamma Desktop confirmed this call, so the
@@ -934,7 +987,9 @@ pub trait IssueTracker: Send + Sync + Debug {
     ) -> std::result::Result<Vec<IssueSummary>, PortError> {
         Err(cannot_yet("list issues for triage"))
     }
-    /// Open security alerts of the project's repository.
+    /// Open security alerts of the project's repository: the whole page fetched. `limit` is a
+    /// hint; the router cuts the list only after filtering out alerts Tamma already handled,
+    /// so handled alerts never hide newer ones.
     fn find_alerts(
         &self,
         _ctx: &IssueContext,
@@ -1107,7 +1162,8 @@ impl RecordingIssues {
             .iter()
             .find(|i| {
                 i.reference == wanted
-                    || (issue.is_bare()
+                    || (issue.tracker == Tracker::Github
+                        && issue.repo.is_none()
                         && i.tracker == Tracker::Github
                         && issue
                             .number
@@ -1127,6 +1183,11 @@ impl RecordingIssues {
 impl IssueTracker for RecordingIssues {
     fn serves(&self, _: &IssueContext, tracker: Tracker) -> bool {
         !lock(&self.unserved).contains(&tracker)
+    }
+
+    /// A fake tracker stands for a connected account, even when it serves no project.
+    fn has_account(&self, _: &IssueContext, _: Tracker) -> bool {
+        true
     }
 
     fn read(&self, ctx: &IssueContext, issue: &IssueRef) -> std::result::Result<Issue, PortError> {
@@ -1297,10 +1358,10 @@ impl IssueTracker for RecordingIssues {
     fn find_alerts(
         &self,
         _: &IssueContext,
-        limit: usize,
+        _limit: usize,
     ) -> std::result::Result<Vec<AlertSummary>, PortError> {
         self.find_failure()?;
-        Ok(lock(&self.alerts).iter().take(limit).cloned().collect())
+        Ok(lock(&self.alerts).clone())
     }
 }
 
@@ -1377,6 +1438,7 @@ mod tests {
             "https://github.com/acme/app/issues/12",
             "ENG-12",
             "local#12",
+            "github#12",
         ] {
             let r = IssueRef::parse(raw).unwrap();
             assert!(!r.is_bare(), "{raw}");
@@ -1390,7 +1452,46 @@ mod tests {
                 r,
                 "{raw}"
             );
+            assert_eq!(
+                IssueRef::parse(&r.to_arg()).unwrap(),
+                r,
+                "{raw} round-trips"
+            );
         }
+        // `github#12` is the project's own GitHub issue, shown to people as `#12`.
+        let own = IssueRef::parse("GitHub#12").unwrap();
+        assert_eq!(
+            (own.tracker, own.repo.as_deref(), own.number),
+            (Tracker::Github, None, Some(12))
+        );
+        assert_eq!(
+            (own.display(), own.to_arg()),
+            ("#12".into(), "github#12".into())
+        );
+        // A stored key keeps the tracker it was stored with.
+        assert_eq!(
+            IssueRef::stored(Tracker::Github, "#7").unwrap(),
+            IssueRef::own_github(7)
+        );
+        assert_eq!(
+            IssueRef::stored(Tracker::Local, "#7").unwrap(),
+            IssueRef::local(7)
+        );
+        assert_eq!(
+            IssueRef::stored(Tracker::Local, "local#7").unwrap(),
+            IssueRef::local(7)
+        );
+        assert_eq!(
+            IssueRef::stored(Tracker::Linear, "ENG-3")
+                .unwrap()
+                .display(),
+            "ENG-3"
+        );
+        assert_eq!(
+            IssueRef::parse("#7").unwrap().to_arg(),
+            "#7",
+            "a bare number stays bare"
+        );
     }
 
     fn summary(labels: &[&str]) -> IssueSummary {

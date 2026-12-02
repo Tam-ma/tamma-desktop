@@ -28,6 +28,8 @@ use tamma_workflows::ports::PortError;
 
 /// Who the connector records as the actor of tool mutations.
 const PRINCIPAL: &str = "tamma:issue-tools";
+/// Most labels the connector adds or removes in one update.
+const MAX_LABELS: usize = 20;
 
 /// The project's issue sources: this backend for GitHub and Linear, and no local tracker yet.
 pub(crate) fn issue_sources(backend: ConnectorIssues) -> IssueSources {
@@ -157,8 +159,9 @@ impl ConnectorIssues {
         }
     }
 
-    /// The Linear account bound to this project. Without a binding there is none: falling
-    /// back to the only connected account would let every project see the same workspace.
+    /// The active Linear account bound to this project. Without a binding there is none:
+    /// falling back to the only connected account would let every project see the same
+    /// workspace. A bound account that was removed or is paused does not count either.
     fn linear_account(&self, ctx: &IssueContext) -> Result<String, PortError> {
         let list = self
             .svc()?
@@ -168,6 +171,12 @@ impl ConnectorIssues {
                 json!({"kind": "linear"}),
             )
             .map_err(port_error)?;
+        let active = |id: &str| {
+            list["accounts"].as_array().is_some_and(|a| {
+                a.iter()
+                    .any(|a| a["account_id"] == id && a["status"] == "active")
+            })
+        };
         list["bindings"]
             .as_array()
             .into_iter()
@@ -178,45 +187,35 @@ impl ConnectorIssues {
                     && b["purpose"] == "linear"
             })
             .and_then(|b| b["account_id"].as_str())
+            .filter(|id| active(id))
             .map(str::to_owned)
             .ok_or_else(|| {
                 invalid("Choose a Linear account for this project in Settings → Connectors to work with its Linear issues.")
             })
     }
 
+    /// The connector selector for a GitHub or Linear issue. The router sends this backend
+    /// only those two (see [`issue_sources`]).
     fn selector(&self, ctx: &IssueContext, issue: &IssueRef) -> Result<Value, PortError> {
-        Ok(match issue.tracker {
-            Tracker::Github => {
-                let repo = self.scoped_repo(ctx, issue.repo.as_deref())?;
-                json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number})
-            }
-            Tracker::Linear => {
-                json!({"account_id": self.linear_account(ctx)?, "key": issue.key})
-            }
-            Tracker::Local => {
-                return Err(invalid(
-                    "Local issues are not available yet. Name a GitHub issue or a Linear key.",
-                ))
-            }
-        })
+        if issue.tracker == Tracker::Linear {
+            return Ok(json!({"account_id": self.linear_account(ctx)?, "key": issue.key}));
+        }
+        let repo = self.scoped_repo(ctx, issue.repo.as_deref())?;
+        Ok(json!({"project_id": ctx.project_id, "repo": repo, "number": issue.number}))
     }
 
-    /// Whether a GitHub account is connected at all (the connector picks which one).
-    fn has_github_account(&self) -> bool {
+    /// Whether an active account of `kind` is connected at all (the connector picks which).
+    fn has_active_account(&self, kind: &str) -> bool {
         let Ok(svc) = self.svc() else {
             return false;
         };
-        svc.call(
-            "connector.account.list",
-            PRINCIPAL,
-            json!({"kind": "github"}),
-        )
-        .ok()
-        .is_some_and(|list| {
-            list["accounts"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|a| a["status"] == "active"))
-        })
+        svc.call("connector.account.list", PRINCIPAL, json!({"kind": kind}))
+            .ok()
+            .is_some_and(|list| {
+                list["accounts"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|a| a["status"] == "active"))
+            })
     }
 
     fn search_raw(&self, params: Value) -> Result<Vec<Value>, PortError> {
@@ -232,9 +231,18 @@ impl IssueTracker for ConnectorIssues {
     fn serves(&self, ctx: &IssueContext, tracker: Tracker) -> bool {
         match tracker {
             Tracker::Github => {
-                self.project_repo(ctx.repo_path.as_deref()).is_ok() && self.has_github_account()
+                self.project_repo(ctx.repo_path.as_deref()).is_ok()
+                    && self.has_active_account("github")
             }
             Tracker::Linear => self.linear_account(ctx).is_ok(),
+            Tracker::Local => false,
+        }
+    }
+
+    fn has_account(&self, _ctx: &IssueContext, tracker: Tracker) -> bool {
+        match tracker {
+            Tracker::Github => self.has_active_account("github"),
+            Tracker::Linear => self.has_active_account("linear"),
             Tracker::Local => false,
         }
     }
@@ -263,13 +271,22 @@ impl IssueTracker for ConnectorIssues {
             return Err(cannot_yet("change an issue's parent"));
         }
         let mut params = self.selector(ctx, issue)?;
-        // GitHub and Linear keep the triaging marker as a label.
+        // GitHub and Linear keep the triaging marker as a label (once, whatever its case).
         let mut labels_add = change.labels_add.clone();
         let mut labels_remove = change.labels_remove.clone();
         match change.triaging {
-            Some(true) => labels_add.push(TRIAGING_LABEL.to_owned()),
-            Some(false) => labels_remove.push(TRIAGING_LABEL.to_owned()),
-            None => {}
+            Some(true) if !has_label(&labels_add, TRIAGING_LABEL) => {
+                labels_add.push(TRIAGING_LABEL.to_owned());
+            }
+            Some(false) if !has_label(&labels_remove, TRIAGING_LABEL) => {
+                labels_remove.push(TRIAGING_LABEL.to_owned());
+            }
+            _ => {}
+        }
+        if labels_add.len() > MAX_LABELS || labels_remove.len() > MAX_LABELS {
+            return Err(invalid(&format!(
+                "At most {MAX_LABELS} labels can change at once, counting the triaging marker."
+            )));
         }
         params["state"] = match change.state {
             Some(IssueState::Open) => json!("open"),
@@ -362,7 +379,7 @@ impl IssueTracker for ConnectorIssues {
                     labels,
                     milestone: i["milestone"].as_str().map(str::to_owned),
                     open: true,
-                    parent: None,
+                    parent: i["parent"].as_str().map(str::to_owned),
                     open_children: i["open_children"]
                         .as_u64()
                         .and_then(|n| u32::try_from(n).ok())
@@ -376,10 +393,11 @@ impl IssueTracker for ConnectorIssues {
             .collect())
     }
 
+    /// The whole page fetched: the router filters out handled alerts before it cuts the list.
     fn find_alerts(
         &self,
         ctx: &IssueContext,
-        limit: usize,
+        _limit: usize,
     ) -> Result<Vec<AlertSummary>, PortError> {
         let repo = self.scoped_repo(ctx, None)?;
         let params = json!({"project_id": ctx.project_id, "repo": repo, "state": "open",
@@ -390,7 +408,8 @@ impl IssueTracker for ConnectorIssues {
             .filter_map(|a| {
                 let number = a["number"]
                     .as_u64()
-                    .or_else(|| a["key"].as_str()?.strip_prefix("alert:")?.parse().ok())?;
+                    .or_else(|| a["key"].as_str()?.strip_prefix("alert:")?.parse().ok())
+                    .filter(|n| *n > 0)?;
                 Some(AlertSummary {
                     alert: AlertRef {
                         source: AlertKind::Dependabot,
@@ -405,7 +424,6 @@ impl IssueTracker for ConnectorIssues {
                     triage: None,
                 })
             })
-            .take(limit)
             .collect())
     }
 }

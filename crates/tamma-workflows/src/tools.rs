@@ -209,11 +209,12 @@ impl Labels {
                     "labels must be 1–100 printable characters",
                 ));
             }
-            if !out.iter().any(|x: &String| x == l) {
+            // Label names are compared without case, as trackers do.
+            if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(l)) {
                 out.push(l.to_owned());
             }
         }
-        if out.len() > 20 {
+        if out.len() > MAX_LABELS {
             return Err(WorkflowError::invalid("at most 20 labels at once"));
         }
         Ok(out)
@@ -280,6 +281,8 @@ struct IssueFindArgs {
     limit: Option<u64>,
 }
 
+/// Most labels one call adds or removes (the trackers' own limit).
+const MAX_LABELS: usize = 20;
 /// Longest issue title and body Tamma files.
 const MAX_NEW_TITLE: usize = 256;
 const MAX_NEW_BODY: usize = 32_000;
@@ -439,10 +442,29 @@ fn plan(tool: &BuiltinTool, args: Value, now_ms: i64) -> Result<Planned> {
                     "give either `parent` or `clear_parent`, not both",
                 ));
             }
+            let labels_add = a.labels_add.list()?;
+            let labels_remove = a.labels_remove.list()?;
+            // The triaging marker is a label on GitHub and Linear: it counts toward the cap.
+            let with_marker = |labels: &[String], marked: bool| {
+                labels.len()
+                    + usize::from(
+                        marked
+                            && !labels
+                                .iter()
+                                .any(|l| l.eq_ignore_ascii_case(crate::issues::TRIAGING_LABEL)),
+                    )
+            };
+            if with_marker(&labels_add, a.triaging == Some(true)) > MAX_LABELS
+                || with_marker(&labels_remove, a.triaging == Some(false)) > MAX_LABELS
+            {
+                return Err(WorkflowError::invalid(
+                    "at most 20 labels at once, counting the triaging marker: add or remove at most 19 with `triaging`",
+                ));
+            }
             let change = IssueChange {
                 state,
-                labels_add: a.labels_add.list()?,
-                labels_remove: a.labels_remove.list()?,
+                labels_add,
+                labels_remove,
                 comment,
                 link_pr,
                 set_parent,
@@ -1031,6 +1053,55 @@ mod tests {
             );
             assert_eq!(t.read_only, d.risk == "read-only", "{}", t.name);
         }
+    }
+
+    #[test]
+    fn the_triaging_marker_counts_toward_the_label_cap() {
+        let update = builtin_tool("issue.update").unwrap();
+        let labels = |n: usize| (0..n).map(|i| format!("l{i}")).collect::<Vec<_>>();
+        let e = plan(
+            update,
+            json!({"issue": "#1", "labels_add": labels(20), "triaging": true}),
+            0,
+        )
+        .unwrap_err();
+        assert!(
+            e.message.contains("counting the triaging marker"),
+            "{}",
+            e.message
+        );
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_remove": labels(20), "triaging": false}),
+            0
+        )
+        .is_err());
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_add": labels(19), "triaging": true}),
+            0
+        )
+        .is_ok());
+        // Naming the marker itself does not count it twice.
+        let mut with_marker = labels(19);
+        with_marker.push("TAMMA:TRIAGING".into());
+        assert!(plan(
+            update,
+            json!({"issue": "#1", "labels_add": with_marker, "triaging": true}),
+            0
+        )
+        .is_ok());
+        // Twenty without the marker is still fine, and names differing only in case are one.
+        assert!(plan(update, json!({"issue": "#1", "labels_add": labels(20)}), 0).is_ok());
+        let Planned::IssueUpdate(_, change, _) = plan(
+            update,
+            json!({"issue": "#1", "labels_add": "Bug, bug, BUG"}),
+            0,
+        )
+        .unwrap() else {
+            panic!()
+        };
+        assert_eq!(change.labels_add, ["Bug"]);
     }
 
     #[test]

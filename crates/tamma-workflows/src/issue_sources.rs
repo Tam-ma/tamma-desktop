@@ -132,12 +132,33 @@ impl IssueSources {
         Ok(self.resolve(ctx, &IssueRef::parse(raw)?))
     }
 
+    /// [`Self::resolve`] for a call. A bare number that lands on a tracker this project does
+    /// not have, while some tracker is connected (say GitHub, but the folder has no GitHub
+    /// `origin`), gets its own answer: "connect a tracker" would ask for what is already done.
+    fn route(
+        &self,
+        ctx: &IssueContext,
+        issue: &IssueRef,
+    ) -> std::result::Result<IssueRef, PortError> {
+        let resolved = self.resolve(ctx, issue);
+        if issue.is_bare()
+            && !self.serves(ctx, resolved.tracker)
+            && self.backends.iter().any(|(t, b)| b.has_account(ctx, *t))
+        {
+            return Err(invalid(&format!(
+                "This project folder has no GitHub origin, so {} can't be looked up. Use the full issue link or key.",
+                issue.display()
+            )));
+        }
+        Ok(resolved)
+    }
+
     pub fn read(
         &self,
         ctx: &IssueContext,
         issue: &IssueRef,
     ) -> std::result::Result<Issue, PortError> {
-        let issue = self.resolve(ctx, issue);
+        let issue = self.route(ctx, issue)?;
         self.backend(issue.tracker).read(ctx, &issue)
     }
 
@@ -149,10 +170,10 @@ impl IssueSources {
         command_id: &str,
         confirmed: bool,
     ) -> std::result::Result<Value, PortError> {
-        let issue = self.resolve(ctx, issue);
+        let issue = self.route(ctx, issue)?;
         let mut change = change.clone();
         if let Some(parent) = &change.set_parent {
-            let parent = self.resolve(ctx, parent);
+            let parent = self.route(ctx, parent)?;
             if parent.tracker != issue.tracker {
                 return Err(invalid(
                     "An issue and its parent must be in the same tracker.",
@@ -175,7 +196,7 @@ impl IssueSources {
         let mut new = new.clone();
         let tracker = match &new.parent {
             Some(parent) => {
-                let parent = self.resolve(ctx, parent);
+                let parent = self.route(ctx, parent)?;
                 let tracker = parent.tracker;
                 new.parent = Some(parent);
                 tracker
@@ -233,6 +254,7 @@ impl IssueSources {
         };
         for tracker in self.connected(ctx) {
             let backend = self.backend(tracker);
+            let mut failed = false;
             match backend.find(ctx, tracker, &query) {
                 Ok(found) => {
                     for summary in found {
@@ -250,7 +272,10 @@ impl IssueSources {
                         }
                     }
                 }
-                Err(e) => note(&mut notes, tracker, e),
+                Err(e) => {
+                    failed = true;
+                    note(&mut notes, tracker, e);
+                }
             }
             // Security alerts come from the GitHub repository and are only ever untriaged
             // work: they are triaged into issues before anything works on them.
@@ -264,11 +289,15 @@ impl IssueSources {
                             }
                         }
                     }
-                    Err(e) => note(&mut notes, tracker, e),
+                    // One note per source: the issue list's failure already says it.
+                    Err(e) if !failed => note(&mut notes, tracker, e),
+                    Err(_) => {}
                 }
             }
         }
-        // Newest first; ties keep the source order. (A pick order that weighs people's labels,
+        // Backends return whole pages; only now, after the rules and Tamma's alert records
+        // have filtered them, is the list cut to the limit. Newest first; ties keep the
+        // source order. (A pick order that weighs people's labels,
         // with `blocked` and `wontfix` lowering priority, comes in a later change.)
         items.sort_by(|a, b| b.updated_at().cmp(a.updated_at()));
         items.truncate(query.limit);
@@ -641,11 +670,88 @@ mod tests {
             &|_| None,
         );
         assert_eq!(refs(&out), ["ENG-1"]);
-        assert!(!out.notes.is_empty());
-        assert!(out
-            .notes
-            .iter()
-            .all(|n| n.tracker == Tracker::Github && n.error.contains("unreachable")));
+        // Issues and alerts both failed: one note for the source, not two.
+        assert_eq!(out.notes.len(), 1, "{:?}", out.notes);
+        assert_eq!(out.notes[0].tracker, Tracker::Github);
+        assert!(out.notes[0].error.contains("unreachable"));
+    }
+
+    fn alert(number: u64, updated_at: &str) -> AlertSummary {
+        AlertSummary {
+            alert: AlertRef {
+                source: AlertKind::Dependabot,
+                repo: "acme/app".into(),
+                number,
+            },
+            title: format!("Alert {number}"),
+            severity: None,
+            open: true,
+            updated_at: updated_at.into(),
+            url: String::new(),
+            triage: None,
+        }
+    }
+
+    #[test]
+    fn handled_alerts_never_hide_newer_untriaged_ones() {
+        let (sources, gh, _lin, _local) = three();
+        // `limit` alerts Tamma already handled, newest first, then one nobody has triaged.
+        for n in 1..=3 {
+            gh.add_alert(alert(n, &format!("2026-11-0{}T00:00:00Z", 9 - n)));
+        }
+        gh.add_alert(alert(4, "2026-11-01T00:00:00Z"));
+        let handled = |a: &AlertRef| match a.number {
+            1 => Some(AlertTriageState::Converted),
+            2 => Some(AlertTriageState::Dismissed),
+            3 => Some(AlertTriageState::Triaging),
+            _ => None,
+        };
+        let out = sources.find(
+            &ctx(),
+            &FindQuery {
+                kind: FindKind::Untriaged,
+                limit: 3,
+            },
+            &handled,
+        );
+        assert_eq!(refs(&out), ["dependabot:acme/app#4"]);
+    }
+
+    #[test]
+    fn a_bare_number_without_a_github_origin_says_so() {
+        let (sources, gh, lin, local) = three();
+        // GitHub is connected but the folder has no GitHub origin, and there is no local
+        // tracker yet: `#12` cannot be looked up, and asking to connect a tracker would be
+        // wrong.
+        gh.set_serves(Tracker::Github, false);
+        local.set_serves(Tracker::Local, false);
+        lin.set_serves(Tracker::Linear, false);
+        let e = sources
+            .read(&ctx(), &IssueRef::parse("#12").unwrap())
+            .unwrap_err();
+        assert!(
+            e.message
+                .contains("no GitHub origin, so #12 can't be looked up"),
+            "{}",
+            e.message
+        );
+        assert!(local.reads().is_empty() && gh.reads().is_empty());
+        // Explicit references still go where they say.
+        gh.add(issue(Tracker::Github, "acme/app#12", &[], "1"));
+        assert!(sources
+            .read(&ctx(), &IssueRef::parse("acme/app#12").unwrap())
+            .is_ok());
+        // With nothing connected at all, the answer is to connect a tracker.
+        let none = IssueSources::single(Arc::new(NoIssueTracker))
+            .with(Tracker::Local, Arc::new(NoIssueTracker));
+        let e = none
+            .read(&ctx(), &IssueRef::parse("#12").unwrap())
+            .unwrap_err();
+        assert!(
+            e.message.contains("Connect GitHub or Linear"),
+            "{}",
+            e.message
+        );
     }
 
     #[test]

@@ -216,6 +216,38 @@ fn gh_linked_prs(api: &Api<'_>, repo: &str, number: u64) -> Result<Vec<Value>> {
     Ok(out)
 }
 
+fn linear_closed(e: &cache::Entity) -> bool {
+    matches!(e.state.as_deref(), Some("completed" | "canceled"))
+}
+
+/// A cached Linear issue's open sub-issues, milestone name and parent key.
+fn linear_relations(
+    c: &rusqlite::Connection,
+    account_id: &str,
+    issue: &cache::Entity,
+) -> Result<(u64, Option<String>, Option<String>)> {
+    let mut open_children = 0u64;
+    for id in cache::sources(c, account_id, &issue.external_id, "parent")? {
+        if cache::get(c, account_id, "issue", &id)?
+            .is_some_and(|child| !child.tombstone && !linear_closed(&child))
+        {
+            open_children += 1;
+        }
+    }
+    let live = |kind: &str, id: &str| -> Result<Option<cache::Entity>> {
+        Ok(cache::get(c, account_id, kind, id)?.filter(|e| !e.tombstone))
+    };
+    let mut milestone = None;
+    if let Some(id) = cache::targets(c, account_id, &issue.external_id, "milestone")?.first() {
+        milestone = live("milestone", id)?.map(|m| m.title);
+    }
+    let mut parent = None;
+    if let Some(id) = cache::targets(c, account_id, &issue.external_id, "parent")?.first() {
+        parent = live("issue", id)?.and_then(|p| p.key);
+    }
+    Ok((open_children, milestone, parent))
+}
+
 impl Connectors {
     pub(super) fn issue_read(&self, raw: Value) -> Result<Value> {
         let p: IssueRefParams = parse(raw)?;
@@ -613,7 +645,7 @@ impl Connectors {
                 let items: Vec<Value> = rows
                     .into_iter()
                     .filter(|e| {
-                        let closed = matches!(e.state.as_deref(), Some("completed" | "canceled"));
+                        let closed = linear_closed(e);
                         match state.as_str() {
                             "open" => !closed,
                             "closed" => closed,
@@ -631,13 +663,22 @@ impl Connectors {
                             .iter()
                             .all(|l| have.iter().any(|h| h.eq_ignore_ascii_case(l)))
                     })
+                    .collect::<Vec<_>>()
+                    .into_iter()
                     .map(|e| {
-                        json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
+                        let (open_children, milestone, parent) =
+                            self.read(|c| linear_relations(c, &acct, &e))?;
+                        Ok(
+                            json!({"key": e.key.clone().unwrap_or(e.external_id.clone()),
                                "title": e.title,
                                "updated_at": e.source_version,
-                               "labels": e.fields["labels"].as_array().cloned().unwrap_or_default()})
+                               "labels": e.fields["labels"].as_array().cloned().unwrap_or_default(),
+                               "open_children": open_children,
+                               "milestone": milestone,
+                               "parent": parent}),
+                        )
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 Ok(json!({"items": items}))
             }
             (None, "security_alerts") => Err(ConnectorError::invalid(
