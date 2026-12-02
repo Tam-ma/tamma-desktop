@@ -304,7 +304,8 @@ fn writes_through_less_common_commands() {
             ("sed -n 'w ~/.zshrc' x", "fs.write.outside", 101),
             ("sed -n '/x/w ~/.zshrc' x", "fs.write.outside", 101),
             ("perl -pi -e 's/a/b/' ~/.zshrc", "fs.write.outside", 101),
-            ("ln -s / link", "fs.write", 25),
+            ("ln -s / link", "fs.write.outside", 101),
+            ("ln -s src/a.rs src/b.rs", "fs.write", 25),
             (
                 "echo '{}' > link/../.claude/settings.json",
                 "fs.write.agent_permissions",
@@ -482,7 +483,8 @@ fn git_config_writes_and_dangerous_git_config_escalate_to_git_hooks() {
                 "fs.write.git_hooks",
                 90,
             ),
-            ("ln -sf /etc .git/config", "fs.write.git_hooks", 90),
+            ("ln -sf /etc .git/config", "fs.write.outside", 101),
+            ("ln -sf src/fake.cfg .git/config", "fs.write.git_hooks", 90),
         ],
     );
     let edit_cls = classify_call(

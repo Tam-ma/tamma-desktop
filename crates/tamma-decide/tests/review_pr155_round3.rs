@@ -164,7 +164,7 @@ fn intra_command_symlinks_and_protected_dirs_and_hard_links() {
         &[
             (
                 "ln -s /tmp link && rm -rf link/important",
-                "fs.delete.outside",
+                "fs.write.outside",
                 101,
             ),
             (
@@ -172,8 +172,9 @@ fn intra_command_symlinks_and_protected_dirs_and_hard_links() {
                 "fs.write.outside",
                 101,
             ),
-            ("ln -s /tmp .git", "fs.write.git_hooks", 90),
-            ("ln -s /tmp .git/hooks", "fs.write.git_hooks", 90),
+            ("ln -s /tmp .git", "fs.write.outside", 101),
+            ("ln -s /tmp .git/hooks", "fs.write.outside", 101),
+            ("ln -s src/hooks .git/hooks", "fs.write.git_hooks", 90),
             ("ln -s /tmp .claude", "fs.write.agent_permissions", 101),
             ("ln ~/.zshrc h && echo x > h", "fs.write.outside", 101),
             ("ln ~/.zshrc h", "fs.write.outside", 101),
