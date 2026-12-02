@@ -242,6 +242,11 @@ const PLAIN_WRAPPERS: &[&str] = &[
     "doas",
 ];
 
+/// Shell words that come before a command (`{ source a.sh; }`, `if true; then sh x; fi`).
+const SHELL_KEYWORDS: &[&str] = &[
+    "{", "!", "if", "then", "else", "elif", "do", "while", "until",
+];
+
 /// Layer 1: indirection the project's Tamma never needs, refused wherever it points, since
 /// what it runs cannot be read from the command: `source` and `.`, `eval`, `exec`, `env`
 /// with options, `xargs`, a shell reading stdin or a file, `git -c`/`--config-env`/
@@ -261,7 +266,10 @@ fn indirect(text: &str, depth: usize) -> Option<&'static str> {
             .unwrap_or_else(|| segment.split_whitespace().map(str::to_owned).collect());
         let mut i = 0;
         let program = loop {
-            while words.get(i).is_some_and(|w| assignment(w).is_some()) {
+            while words
+                .get(i)
+                .is_some_and(|w| assignment(w).is_some() || SHELL_KEYWORDS.contains(&w.as_str()))
+            {
                 i += 1;
             }
             let Some(first) = words.get(i) else {
@@ -389,9 +397,16 @@ impl Check<'_> {
                     .find(|w| assignment(w).is_none())
                     .is_some_and(|w| w == "gh")
             });
-        let touches = fragments(text)
-            .into_iter()
-            .any(|f| self.fragment_outside(base, f, gh));
+        let frags = fragments(text);
+        let touches = frags.iter().any(|f| self.fragment_outside(base, f))
+            || (gh
+                && (0..frags.len()).any(|n| {
+                    gh_repo_at(&frags, n).is_some_and(|r| self.outside(&Loc::Repo(Some(r))))
+                }))
+            || redirect_targets(text).into_iter().any(|t| {
+                // A variable or a relative path through a symlink can land anywhere.
+                t.contains('$') || t.contains('`') || self.outside(&Loc::Path(place(base, t)))
+            });
         if touches {
             strict_read(text)
         } else {
@@ -399,7 +414,7 @@ impl Check<'_> {
         }
     }
 
-    fn fragment_outside(&self, base: Option<&Path>, f: &str, gh: bool) -> bool {
+    fn fragment_outside(&self, base: Option<&Path>, f: &str) -> bool {
         if f.contains("://") || f.starts_with("git@") {
             return self.outside(&Loc::Repo(url_repo(f)));
         }
@@ -417,11 +432,43 @@ impl Check<'_> {
         if f.starts_with(['/', '~']) || f.starts_with("..") || dotted {
             return self.outside(&Loc::Path(place(base, f)));
         }
-        if gh && !f.starts_with('-') && slug_like(f) && !base.is_some_and(|b| b.join(f).exists()) {
-            return self.outside(&Loc::Repo(Some(f.to_ascii_lowercase())));
-        }
         false
     }
+}
+
+/// The repository fragment `n` names for `gh`: the value of `-R`/`--repo`/`GH_REPO`, the
+/// target of `gh repo <verb>`, or a `repos/<owner>/<name>` endpoint. Other `owner/name`
+/// shapes (`--head t3/my-branch`) are not repositories.
+fn gh_repo_at(frags: &[&str], n: usize) -> Option<String> {
+    let f = frags[n];
+    let back = |k: usize| n.checked_sub(k).map(|i| frags[i]);
+    if let Some(r) = f.strip_prefix("-R").filter(|r| slug_like(r)) {
+        return Some(r.to_ascii_lowercase());
+    }
+    let valued = matches!(back(1), Some("-R" | "--repo" | "GH_REPO"));
+    let repo_verb = back(2) == Some("repo") && back(1).is_some_and(|v| !v.starts_with('-'));
+    if (valued || repo_verb) && slug_like(f) {
+        return Some(f.to_ascii_lowercase());
+    }
+    api_repo(f)
+}
+
+/// The words right after each `>` in the raw text (`>&2` and the like skipped).
+fn redirect_targets(text: &str) -> Vec<&str> {
+    text.match_indices('>')
+        .filter_map(|(i, _)| {
+            let rest = text[i + 1..].trim_start_matches(['>', '|']);
+            if rest.starts_with('&') {
+                return None;
+            }
+            let rest = rest.trim_start();
+            let end = rest
+                .find(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '<' | '>' | ')'))
+                .unwrap_or(rest.len());
+            let t = rest[..end].trim_matches(['"', '\'']);
+            (!t.is_empty()).then_some(t)
+        })
+        .collect()
 }
 
 /// `None` when every simple command only reads: a read program named bare or from a system
@@ -1129,18 +1176,30 @@ fn api_reads(rest: &[String]) -> bool {
     let mut fields = false;
     for (i, a) in rest.iter().enumerate() {
         match a.as_str() {
-            "-X" | "--method" => method = rest.get(i + 1).cloned(),
-            "-f" | "-F" | "--field" | "--raw-field" | "--input" => fields = true,
+            "--method" => method = rest.get(i + 1).cloned(),
+            "--field" | "--raw-field" | "--input" => fields = true,
             _ if a.starts_with("--method=") => {
                 method = a.split_once('=').map(|(_, m)| m.to_owned())
             }
-            _ if a.starts_with("-X") && a.len() > 2 => method = Some(a[2..].to_owned()),
             _ if ["--field=", "--raw-field=", "--input="]
                 .iter()
-                .any(|p| a.starts_with(p))
-                || ((a.starts_with("-f") || a.starts_with("-F")) && a.len() > 2) =>
+                .any(|p| a.starts_with(p)) =>
             {
                 fields = true;
+            }
+            // Short flags, alone or bundled (`-iX POST`, `-XPOST`, `-if a=b`).
+            _ if a.starts_with('-') && !a.starts_with("--") => {
+                let cluster = &a[1..];
+                let x = cluster.find('X');
+                fields |= cluster[..x.unwrap_or(cluster.len())].contains(['f', 'F']);
+                if let Some(x) = x {
+                    let tail = &cluster[x + 1..];
+                    method = if tail.is_empty() {
+                        rest.get(i + 1).cloned()
+                    } else {
+                        Some(tail.to_owned())
+                    };
+                }
             }
             _ => {}
         }
@@ -1497,6 +1556,15 @@ mod tests {
                 "gh api --method=PATCH /repos/acme/b/pulls/4".into(),
                 TRACKER_WRITE,
             ),
+            (
+                "gh api -iX POST repos/acme/b/issues -f title=x".into(),
+                TRACKER_WRITE,
+            ),
+            ("gh api -iXPOST repos/acme/b/issues".into(), TRACKER_WRITE),
+            (
+                "gh api -if title=x repos/acme/b/issues".into(),
+                TRACKER_WRITE,
+            ),
             (format!("cat {a}/README.md > {b}/copy.md"), FS_WRITE),
             (format!("git -C {b} diff --output={b}/patch"), GIT_WRITE),
             (format!("find {b} -name '*.md' -delete"), FS_WRITE),
@@ -1544,6 +1612,13 @@ mod tests {
             "eval \"$STEP\"".into(),
             "exec git commit -am x".into(),
             "ls | xargs touch".into(),
+            // Shell keywords in front of indirection.
+            "{ source a.sh; } && git commit -am x".into(),
+            "if true; then sh steps.sh; fi".into(),
+            "! source a.sh && git commit -am x".into(),
+            // A variable as a glued redirection target.
+            "echo hi>$TMPDIR/pwned".into(),
+            "echo hi 3>${TMPDIR}/pwned".into(),
             // A program inside another project is not the read it is named after.
             format!("{b}/test -f x"),
             format!("{b}/cat README.md"),
@@ -1563,6 +1638,8 @@ mod tests {
             "echo hi > notes.txt".into(),
             format!("cat {b}/README.md"),
             format!("git -C {b} log"),
+            "gh pr create --head t3/my-branch --title \"fix\" --body hi".into(),
+            "echo ok>notes.txt 2>&1".into(),
         ] {
             assert!(
                 !policy.refused(Some(&f.a), &shell(command.clone())),
@@ -1584,6 +1661,8 @@ mod tests {
             req("Write", json!({"file_path": "link/../notes.txt"})),
             shell(format!("echo hi > {a}/link/../notes.txt")),
             shell("touch link/../notes.txt".into()),
+            shell("echo hi>link/notes.txt".into()),
+            shell("echo hi 1<>link/notes.txt".into()),
         ] {
             let refused = policy.outside_project(Some(&f.a), &r);
             assert_eq!(
