@@ -471,11 +471,16 @@ fn issue_find_keeps_every_label_and_converted_alerts_leave_the_list() {
     let (wf, issues) = open_with_issues(&h);
     dial(&wf, 100);
     let mut ready = issue("acme/app#20");
-    ready.labels = vec!["Frontend".into(), "tamma-auto".into(), "urgent".into()];
+    ready.labels = vec![
+        "Frontend".into(),
+        "tamma:ui-bug".into(),
+        "tamma:auto".into(),
+        "urgent".into(),
+    ];
     ready.updated_at = "2026-12-01T00:00:00Z".into();
     issues.add(ready);
     let mut held = issue("acme/app#21");
-    held.labels = vec!["tamma-auto".into(), "blocked".into()];
+    held.labels = vec!["tamma:ui-bug".into(), "tamma:auto".into(), "blocked".into()];
     issues.add(held);
     issues.add_alert(tamma_workflows::issues::AlertSummary {
         alert: tamma_workflows::issues::AlertRef {
@@ -501,7 +506,7 @@ fn issue_find_keeps_every_label_and_converted_alerts_leave_the_list() {
     assert_eq!(items[0]["reference"], "acme/app#20");
     assert_eq!(
         items[0]["labels"],
-        json!(["Frontend", "tamma-auto", "urgent"])
+        json!(["Frontend", "tamma:ui-bug", "tamma:auto", "urgent"])
     );
     assert!(
         !out.to_string().contains(BODY_CANARY),

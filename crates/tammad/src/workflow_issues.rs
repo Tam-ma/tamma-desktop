@@ -38,8 +38,9 @@ pub(crate) fn issue_sources(backend: ConnectorIssues) -> IssueSources {
         .with(Tracker::Local, Arc::new(NoIssueTracker))
 }
 
+/// Label names match case-insensitively on the whole name, as on GitHub.
 fn has_label(labels: &[String], wanted: &str) -> bool {
-    labels.iter().any(|l| l.trim().eq_ignore_ascii_case(wanted))
+    labels.iter().any(|l| l.eq_ignore_ascii_case(wanted))
 }
 
 fn strings(v: &Value) -> Vec<String> {
@@ -326,7 +327,7 @@ impl IssueTracker for ConnectorIssues {
         tracker: Tracker,
         query: &FindQuery,
     ) -> Result<Vec<IssueSummary>, PortError> {
-        // Ready issues all carry `tamma-auto`, so only those are listed; the rules still decide.
+        // Ready issues all carry `tamma:auto`, so only those are listed; the rules still decide.
         let labels: Vec<&str> = match query.kind {
             FindKind::Ready => vec![AUTO_LABEL],
             FindKind::Untriaged => vec![],
@@ -366,6 +367,8 @@ impl IssueTracker for ConnectorIssues {
                         .as_u64()
                         .and_then(|n| u32::try_from(n).ok())
                         .unwrap_or(0),
+                    // Blocked-by relations are read in a later change.
+                    blocked: false,
                     updated_at: i["updated_at"].as_str().unwrap_or_default().to_owned(),
                     triage: None,
                 }
@@ -606,7 +609,7 @@ mod tests {
             8,
             "Dark theme",
             "Body text",
-            &["Frontend", AUTO_LABEL],
+            &["Frontend", "tamma:ui-bug", AUTO_LABEL],
         );
         f.fake.gh_add_alert("acme/app", 4);
         assert!(f.issues.serves(&f.ctx, Tracker::Github));
@@ -649,7 +652,7 @@ mod tests {
         );
         assert!(
             !names.contains(&"acme/app#8".to_owned()),
-            "tamma-auto is triaged"
+            "a kind and tamma:auto mean it is triaged"
         );
         let ready = sources.find(
             &f.ctx,
@@ -664,7 +667,7 @@ mod tests {
         };
         assert_eq!(item.reference, "acme/app#8");
         assert_eq!(item.title, "Dark theme");
-        assert_eq!(item.labels, ["Frontend", AUTO_LABEL]);
+        assert_eq!(item.labels, ["Frontend", "tamma:ui-bug", AUTO_LABEL]);
         assert!(!serde_json::to_string(&ready).unwrap().contains("Body text"));
 
         // The triaging marker is a label on GitHub.

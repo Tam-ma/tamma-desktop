@@ -418,55 +418,56 @@ impl NewIssue {
 // Tamma's labels and the shared rules.
 // ---------------------------------------------------------------------------------------------
 
+// Tamma writes only labels in its own `tamma:` namespace, and only those count for the
+// untriaged and ready rules. A person's label is a hint for triage, never a decision: an issue a
+// person labelled (even with a hand-typed `tamma-auto`) still goes through Tamma's triage, and
+// nothing here removes or rewrites people's labels. The older unprefixed names of Tamma's cloud
+// triage (`tamma-auto`, `bug`, `priority-high`, `needs-triage`, …; see
+// `TriageItemCycleHelper.CanonicalLabels` in the Tamma repository) are reference vocabulary
+// only and count for nothing here.
+
+/// The namespace of Tamma's own labels. Names match case-insensitively on the whole name, as
+/// GitHub label names do; a near miss such as `tamma-auto` or `tamma: auto` is not Tamma's.
+pub const TAMMA_PREFIX: &str = "tamma:";
 /// The marker Tamma puts on an issue while it triages it, on GitHub and Linear (the local
-/// tracker keeps a flag instead). It is Tamma's own: never `needs-triage`, nor Linear's Triage
-/// state, which people use for their own purposes.
-pub const TRIAGING_LABEL: &str = "tamma-triaging";
-/// Triage decided Tamma may work on the issue on its own (a person may add it on purpose too).
-pub const AUTO_LABEL: &str = "tamma-auto";
-/// Triage decided Tamma helps a person with the issue rather than doing it alone.
-pub const ASSIST_LABEL: &str = "tamma-assist";
-/// Triage decided a person must do or decide this.
-pub const NEEDS_HUMAN_LABEL: &str = "needs-human";
-/// Labels people use to hold work.
+/// tracker keeps a flag instead). Never `needs-triage`, nor Linear's Triage state, which people
+/// use for their own purposes.
+pub const TRIAGING_LABEL: &str = "tamma:triaging";
+/// Tamma is working on the issue: it is neither untriaged nor ready.
+pub const PROCESSING_LABEL: &str = "tamma:processing";
+/// Tamma's work stopped on an error and waits for a person: neither untriaged nor ready.
+pub const ERROR_LABEL: &str = "tamma:error";
+/// Triage decided Tamma may do the issue on its own.
+pub const AUTO_LABEL: &str = "tamma:auto";
+/// Triage decided Tamma helps a person with it rather than doing it alone.
+pub const ASSIST_LABEL: &str = "tamma:assist";
+/// Triage decided a person must do or decide it.
+pub const NEEDS_HUMAN_LABEL: &str = "tamma:needs-human";
+/// Priorities, most urgent first (`tamma:p0` … `tamma:p3`).
+pub const PRIORITY_LABELS: &[&str] = &["tamma:p0", "tamma:p1", "tamma:p2", "tamma:p3"];
+pub const AUTOMATION_LABELS: &[&str] = &[AUTO_LABEL, ASSIST_LABEL, NEEDS_HUMAN_LABEL];
+/// The kinds triage writes today. The list is still growing: any other well-formed `tamma:`
+/// label outside [`RESERVED_LABELS`] counts as a kind too.
+pub const KNOWN_KINDS: &[&str] = &[
+    "tamma:ui-bug",
+    "tamma:backend-bug",
+    "tamma:design",
+    "tamma:docs",
+];
+/// `tamma:` names that are not kinds.
+pub const RESERVED_LABELS: &[&[&str]] = &[
+    PRIORITY_LABELS,
+    AUTOMATION_LABELS,
+    &[TRIAGING_LABEL, PROCESSING_LABEL, ERROR_LABEL],
+];
+
+/// People's labels that hold work back. They can only stop work, never start it.
 pub const BLOCKED_LABEL: &str = "blocked";
 pub const WONTFIX_LABEL: &str = "wontfix";
-
-// Tamma's triage vocabulary, matching the labels Tamma's cloud triage writes (the canonical
-// label set of its triage cycle, `TriageItemCycleHelper.CanonicalLabels`, and the triaged
-// labels of its platform issue intake, `PlatformIssueIntakeSource`).
-
-/// Issue types triage writes. People use these words too, so they never mark an issue as
-/// triaged on their own (see [`TAMMA_LABELS`]).
-pub const TYPE_LABELS: &[&str] = &["bug", "feature", "chore", "question", "security", "docs"];
-pub const PRIORITY_LABELS: &[&str] = &[
-    "priority-critical",
-    "priority-high",
-    "priority-medium",
-    "priority-low",
-];
-pub const COMPLEXITY_LABELS: &[&str] = &[
-    "complexity-trivial",
-    "complexity-simple",
-    "complexity-medium",
-    "complexity-complex",
-    "complexity-epic",
-];
-pub const AUTOMATION_LABELS: &[&str] = &[AUTO_LABEL, ASSIST_LABEL, NEEDS_HUMAN_LABEL];
-
-/// Tamma's own labels: the priority, complexity and automation labels triage writes, plus the
-/// [`TRIAGING_LABEL`] marker. Only these count for the untriaged and ready rules; every other
-/// label (a person's `bug`, `good first issue`, `urgent`, …) is ignored by the rules, so a
-/// person's label never makes an issue look triaged. Items still carry every label.
-pub const TAMMA_LABELS: &[&[&str]] = &[
-    PRIORITY_LABELS,
-    COMPLEXITY_LABELS,
-    AUTOMATION_LABELS,
-    &[TRIAGING_LABEL],
-];
+pub const HOLD_LABELS: &[&str] = &[BLOCKED_LABEL, WONTFIX_LABEL];
 
 /// Labels that mean "not ready to work on yet", for the question intake asks about an issue a
-/// person named. (The ready rule for `find` holds only on [`HOLD_LABELS`].)
+/// person named (people's labels; not the `find` rules).
 pub const NOT_READY_LABELS: &[&str] = &[
     "needs-info",
     "needs info",
@@ -478,73 +479,117 @@ pub const NOT_READY_LABELS: &[&str] = &[
     "duplicate",
 ];
 
-/// Labels that keep an issue from being ready, whatever else it carries.
-pub const HOLD_LABELS: &[&str] = &[BLOCKED_LABEL, WONTFIX_LABEL, NEEDS_HUMAN_LABEL];
-
-fn norm(label: &str) -> String {
-    label.trim().to_lowercase()
+/// How much of an issue triage decided Tamma may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Automation {
+    Auto,
+    Assist,
+    NeedsHuman,
 }
 
-/// Whether `label` is one of Tamma's own ([`TAMMA_LABELS`]), in any case.
+/// Tamma's own triage of one issue, normalized: GitHub and Linear build it from `tamma:`
+/// labels ([`TammaTriage::from_labels`]), the local tracker from its own fields. The rules run
+/// on this, never on raw label strings.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TammaTriage {
+    /// The kind (`tamma:ui-bug`), lower-case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    /// 0 (most urgent) to 3.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automation: Option<Automation>,
+    #[serde(default)]
+    pub triaging: bool,
+    #[serde(default)]
+    pub processing: bool,
+    #[serde(default)]
+    pub error: bool,
+}
+
+/// The `tamma:` name a label is, lower-case, if it is one: the whole name, in any case.
+fn tamma_name(label: &str) -> Option<String> {
+    let l = label.to_lowercase();
+    let rest = l.strip_prefix(TAMMA_PREFIX)?;
+    let slug = rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-');
+    slug.then_some(l)
+}
+
+/// Whether `label` is one of Tamma's own (`tamma:` and well-formed, in any case).
 pub fn is_tamma_label(label: &str) -> bool {
-    let l = norm(label);
-    TAMMA_LABELS.iter().any(|set| set.contains(&l.as_str()))
+    tamma_name(label).is_some()
 }
 
-/// What the rules read about one issue: Tamma's own labels (or a local issue's triage fields,
-/// as those label names) and a few facts. People's labels are not in it, except the ones that
-/// hold work.
+impl TammaTriage {
+    /// Tamma's triage read from a full label list; every other label is ignored.
+    pub fn from_labels(labels: &[String]) -> Self {
+        let mut t = TammaTriage::default();
+        for name in labels.iter().filter_map(|l| tamma_name(l)) {
+            match name.as_str() {
+                TRIAGING_LABEL => t.triaging = true,
+                PROCESSING_LABEL => t.processing = true,
+                ERROR_LABEL => t.error = true,
+                AUTO_LABEL => t.automation = Some(Automation::Auto),
+                ASSIST_LABEL => t.automation = Some(Automation::Assist),
+                NEEDS_HUMAN_LABEL => t.automation = Some(Automation::NeedsHuman),
+                n => {
+                    if let Some(p) = PRIORITY_LABELS.iter().position(|p| *p == n) {
+                        t.priority = u8::try_from(p).ok();
+                    } else if t.kind.is_none() {
+                        t.kind = Some(name.clone());
+                    }
+                }
+            }
+        }
+        t
+    }
+
+    /// Triage gave it both a kind and an automation level.
+    pub fn is_triaged(&self) -> bool {
+        self.kind.is_some() && self.automation.is_some()
+    }
+
+    /// Tamma is triaging or working on it, or its work stopped on an error.
+    pub fn is_busy(&self) -> bool {
+        self.triaging || self.processing || self.error
+    }
+}
+
+/// Everything the rules read about one issue: Tamma's triage, plus a few facts of the
+/// tracker. People's labels are not in it, except those that hold work back.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TriageFacts {
     pub open: bool,
-    /// Tamma is triaging it now.
-    pub triaging: bool,
-    /// Tamma's own labels on it, lower-case, without the triaging marker.
-    pub tamma_labels: BTreeSet<String>,
-    /// A person marked it `blocked` or `wontfix`.
+    pub tamma: TammaTriage,
+    /// Blocked by another open issue (the tracker's own relation), or a person marked it
+    /// `blocked` or `wontfix`.
     pub held: bool,
     pub open_children: u32,
 }
 
 impl TriageFacts {
-    /// The facts from a full label list (GitHub and Linear).
-    pub fn from_labels(open: bool, triaging: bool, labels: &[String], open_children: u32) -> Self {
-        let mut facts = TriageFacts {
-            open,
-            triaging,
-            open_children,
-            ..TriageFacts::default()
-        };
-        for label in labels {
-            let l = norm(label);
-            if l == TRIAGING_LABEL {
-                facts.triaging = true;
-            } else if is_tamma_label(&l) {
-                facts.tamma_labels.insert(l);
-            } else if l == BLOCKED_LABEL || l == WONTFIX_LABEL {
-                facts.held = true;
-            }
-        }
-        facts
-    }
-
-    fn has(&self, label: &str) -> bool {
-        self.tamma_labels.contains(label)
-    }
-
-    /// Untriaged: open, not being triaged, and none of Tamma's own labels.
+    /// Untriaged: open, not being triaged, worked on or stopped on an error, and without both
+    /// a `tamma:` kind and a `tamma:` automation level. People's labels play no part.
     pub fn is_untriaged(&self) -> bool {
-        self.open && !self.triaging && self.tamma_labels.is_empty()
+        self.open && !self.tamma.is_busy() && !self.tamma.is_triaged()
     }
 
-    /// Ready: open, not being triaged, marked [`AUTO_LABEL`], none of [`HOLD_LABELS`] and no
-    /// open sub-issues. A triaged issue that is not automatic (`tamma-assist`, `needs-human`)
-    /// is neither untriaged nor ready: it waits for a person.
+    /// Ready: open, fully triaged as [`AUTO_LABEL`], not busy, not held and without open
+    /// sub-issues. Triaged as `tamma:assist` or `tamma:needs-human`, an issue is neither
+    /// untriaged nor ready: it waits for a person.
     pub fn is_ready(&self) -> bool {
         self.open
-            && !self.triaging
-            && self.has(AUTO_LABEL)
-            && !self.has(NEEDS_HUMAN_LABEL)
+            && self.tamma.is_triaged()
+            && self.tamma.automation == Some(Automation::Auto)
+            && !self.tamma.is_busy()
             && !self.held
             && self.open_children == 0
     }
@@ -664,11 +709,14 @@ pub struct IssueSummary {
     pub parent: Option<String>,
     #[serde(default)]
     pub open_children: u32,
+    /// Blocked by another open issue, by the tracker's own relation.
+    #[serde(default)]
+    pub blocked: bool,
     pub updated_at: String,
     /// Set by a tracker that keeps triage in fields rather than labels (the local tracker);
-    /// otherwise the facts come from [`IssueSummary::labels`].
+    /// otherwise it is read from the `tamma:` labels in [`IssueSummary::labels`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub triage: Option<TriageFacts>,
+    pub triage: Option<TammaTriage>,
 }
 
 fn yes() -> bool {
@@ -678,9 +726,21 @@ fn yes() -> bool {
 impl IssueSummary {
     /// What the rules read about it.
     pub fn facts(&self) -> TriageFacts {
-        self.triage.clone().unwrap_or_else(|| {
-            TriageFacts::from_labels(self.open, self.triaging, &self.labels, self.open_children)
-        })
+        let mut tamma = self
+            .triage
+            .clone()
+            .unwrap_or_else(|| TammaTriage::from_labels(&self.labels));
+        tamma.triaging |= self.triaging;
+        let held_by_label = self
+            .labels
+            .iter()
+            .any(|l| HOLD_LABELS.iter().any(|h| l.eq_ignore_ascii_case(h)));
+        TriageFacts {
+            open: self.open,
+            tamma,
+            held: self.blocked || held_by_label,
+            open_children: self.open_children,
+        }
     }
 }
 
@@ -1231,6 +1291,7 @@ impl IssueTracker for RecordingIssues {
                 parent: i.parent.clone(),
                 open_children: u32::try_from(i.children.iter().filter(|c| c.open).count())
                     .unwrap_or(u32::MAX),
+                blocked: false,
                 updated_at: i.updated_at.clone(),
                 triage: None,
             })
@@ -1336,244 +1397,193 @@ mod tests {
         }
     }
 
-    fn facts(open: bool, triaging: bool, labels: &[&str], open_children: u32) -> TriageFacts {
-        let labels: Vec<String> = labels.iter().map(|l| (*l).to_owned()).collect();
-        TriageFacts::from_labels(open, triaging, &labels, open_children)
-    }
-
-    #[test]
-    fn the_untriaged_and_ready_rules() {
-        // (case, open, triaging flag, labels, open children, untriaged, ready)
-        type Row = (
-            &'static str,
-            bool,
-            bool,
-            &'static [&'static str],
-            u32,
-            bool,
-            bool,
-        );
-        let table: &[Row] = &[
-            ("no labels", true, false, &[], 0, true, false),
-            (
-                "only a person's label",
-                true,
-                false,
-                &["bug"],
-                0,
-                true,
-                false,
-            ),
-            (
-                "people's labels only",
-                true,
-                false,
-                &["good first issue", "Frontend", "urgent"],
-                0,
-                true,
-                false,
-            ),
-            (
-                "blocked by a person, not triaged",
-                true,
-                false,
-                &["blocked"],
-                0,
-                true,
-                false,
-            ),
-            (
-                "a person's label and tamma-auto",
-                true,
-                false,
-                &["bug", AUTO_LABEL],
-                0,
-                false,
-                true,
-            ),
-            (
-                "tamma-auto in another case",
-                true,
-                false,
-                &["Tamma-Auto"],
-                0,
-                false,
-                true,
-            ),
-            (
-                "tamma-auto only",
-                true,
-                false,
-                &[AUTO_LABEL],
-                0,
-                false,
-                true,
-            ),
-            (
-                "assist waits for a person",
-                true,
-                false,
-                &[ASSIST_LABEL],
-                0,
-                false,
-                false,
-            ),
-            (
-                "needs-human waits for a person",
-                true,
-                false,
-                &[NEEDS_HUMAN_LABEL],
-                0,
-                false,
-                false,
-            ),
-            (
-                "tamma-auto and needs-human",
-                true,
-                false,
-                &[AUTO_LABEL, NEEDS_HUMAN_LABEL],
-                0,
-                false,
-                false,
-            ),
-            (
-                "tamma-auto and blocked",
-                true,
-                false,
-                &[AUTO_LABEL, BLOCKED_LABEL],
-                0,
-                false,
-                false,
-            ),
-            (
-                "tamma-auto and wontfix",
-                true,
-                false,
-                &[AUTO_LABEL, "WontFix"],
-                0,
-                false,
-                false,
-            ),
-            (
-                "tamma-auto with an open child",
-                true,
-                false,
-                &[AUTO_LABEL],
-                1,
-                false,
-                false,
-            ),
-            (
-                "priority only: triaged, not automatic",
-                true,
-                false,
-                &["priority-high"],
-                0,
-                false,
-                false,
-            ),
-            (
-                "complexity only",
-                true,
-                false,
-                &["complexity-simple"],
-                0,
-                false,
-                false,
-            ),
-            (
-                "marker label",
-                true,
-                false,
-                &[TRIAGING_LABEL],
-                0,
-                false,
-                false,
-            ),
-            (
-                "marker label on a ready issue",
-                true,
-                false,
-                &[AUTO_LABEL, TRIAGING_LABEL],
-                0,
-                false,
-                false,
-            ),
-            ("marker flag", true, true, &[], 0, false, false),
-            (
-                "marker flag on a ready issue",
-                true,
-                true,
-                &[AUTO_LABEL],
-                0,
-                false,
-                false,
-            ),
-            (
-                "needs-triage is a person's label",
-                true,
-                false,
-                &["needs-triage"],
-                0,
-                true,
-                false,
-            ),
-            ("closed, no labels", false, false, &[], 0, false, false),
-            (
-                "closed and ready-looking",
-                false,
-                false,
-                &[AUTO_LABEL],
-                0,
-                false,
-                false,
-            ),
-        ];
-        for (case, open, triaging, labels, children, untriaged, ready) in table {
-            let f = facts(*open, *triaging, labels, *children);
-            assert_eq!(f.is_untriaged(), *untriaged, "untriaged: {case}");
-            assert_eq!(f.is_ready(), *ready, "ready: {case}");
-            assert!(!(f.is_untriaged() && f.is_ready()), "never both: {case}");
-        }
-        // The facts hold Tamma's own labels only; the summary keeps every label.
-        let f = facts(true, false, &["bug", "Priority-High", AUTO_LABEL], 0);
-        assert_eq!(
-            f.tamma_labels
-                .iter()
-                .map(String::as_str)
-                .collect::<Vec<_>>(),
-            ["priority-high", AUTO_LABEL]
-        );
-        // Type labels are part of the vocabulary but are words people use too.
-        assert!(TYPE_LABELS.iter().all(|l| !is_tamma_label(l)));
-        assert!(is_tamma_label(TRIAGING_LABEL));
-        // Intake's own question keeps its labels, sharing the hold labels' constants.
-        assert!(
-            NOT_READY_LABELS.contains(&BLOCKED_LABEL) && NOT_READY_LABELS.contains(&WONTFIX_LABEL)
-        );
-    }
-
-    #[test]
-    fn a_local_issue_can_bring_its_own_facts() {
-        let summary = IssueSummary {
-            tracker: Tracker::Local,
-            reference: "local#1".into(),
+    fn summary(labels: &[&str]) -> IssueSummary {
+        IssueSummary {
+            tracker: Tracker::Github,
+            reference: "acme/app#1".into(),
             title: "t".into(),
-            labels: vec!["bug".into()],
+            labels: labels.iter().map(|l| (*l).to_owned()).collect(),
             milestone: None,
             open: true,
             triaging: false,
             parent: None,
             open_children: 0,
+            blocked: false,
             updated_at: String::new(),
-            triage: Some(TriageFacts {
-                open: true,
-                tamma_labels: [AUTO_LABEL.to_owned()].into(),
-                ..TriageFacts::default()
-            }),
-        };
-        assert!(summary.facts().is_ready());
-        assert_eq!(summary.labels, ["bug"]);
+            triage: None,
+        }
+    }
+
+    const KIND: &str = "tamma:ui-bug";
+
+    #[test]
+    fn the_untriaged_and_ready_rules() {
+        // (case, labels, untriaged, ready)
+        let table: &[(&str, &[&str], bool, bool)] = &[
+            ("no labels", &[], true, false),
+            ("only a person's bug", &["bug"], true, false),
+            (
+                "only a person-typed tamma-auto",
+                &["tamma-auto"],
+                true,
+                false,
+            ),
+            (
+                "old unprefixed vocabulary",
+                &["tamma-auto", "bug", "priority-high", "needs-triage"],
+                true,
+                false,
+            ),
+            ("a kind alone (no automation)", &[KIND], true, false),
+            ("tamma:auto alone (no kind)", &[AUTO_LABEL], true, false),
+            ("a priority alone", &["tamma:p1"], true, false),
+            ("kind + auto", &[KIND, AUTO_LABEL], false, true),
+            (
+                "an unlisted kind + auto",
+                &["tamma:infra", AUTO_LABEL],
+                false,
+                true,
+            ),
+            (
+                "kind + auto + people's labels",
+                &["bug", KIND, "urgent", AUTO_LABEL],
+                false,
+                true,
+            ),
+            ("kind + assist", &[KIND, ASSIST_LABEL], false, false),
+            (
+                "kind + needs-human",
+                &[KIND, NEEDS_HUMAN_LABEL],
+                false,
+                false,
+            ),
+            ("triaging", &[TRIAGING_LABEL], false, false),
+            (
+                "triaging a ready pair",
+                &[KIND, AUTO_LABEL, TRIAGING_LABEL],
+                false,
+                false,
+            ),
+            ("processing", &[PROCESSING_LABEL], false, false),
+            (
+                "processing a ready pair",
+                &[KIND, AUTO_LABEL, PROCESSING_LABEL],
+                false,
+                false,
+            ),
+            ("error", &[ERROR_LABEL], false, false),
+            (
+                "error on a ready pair",
+                &[KIND, AUTO_LABEL, ERROR_LABEL],
+                false,
+                false,
+            ),
+            (
+                "a ready pair + blocked",
+                &[KIND, AUTO_LABEL, BLOCKED_LABEL],
+                false,
+                false,
+            ),
+            (
+                "a ready pair + Wontfix",
+                &[KIND, AUTO_LABEL, "Wontfix"],
+                false,
+                false,
+            ),
+            ("a person's blocked alone", &[BLOCKED_LABEL], true, false),
+            (
+                "TAMMA:AUTO casing matches",
+                &["TAMMA:UI-BUG", "TAMMA:AUTO"],
+                false,
+                true,
+            ),
+            (
+                "tamma: auto is not Tamma's",
+                &[KIND, "tamma: auto"],
+                true,
+                false,
+            ),
+            (
+                "tamma-auto is not Tamma's",
+                &[KIND, "tamma-auto"],
+                true,
+                false,
+            ),
+            (
+                "tamma:Auto with a space is not",
+                &[KIND, " tamma:auto"],
+                true,
+                false,
+            ),
+        ];
+        for (case, labels, untriaged, ready) in table {
+            let f = summary(labels).facts();
+            assert_eq!(f.is_untriaged(), *untriaged, "untriaged: {case}");
+            assert_eq!(f.is_ready(), *ready, "ready: {case}");
+            assert!(!(f.is_untriaged() && f.is_ready()), "never both: {case}");
+        }
+
+        // The tracker's own facts.
+        let mut s = summary(&[KIND, AUTO_LABEL]);
+        s.open_children = 1;
+        assert!(!s.facts().is_ready(), "an open child");
+        assert!(!s.facts().is_untriaged());
+        s.open_children = 0;
+        s.blocked = true;
+        assert!(!s.facts().is_ready(), "blocked by another issue");
+        s.blocked = false;
+        s.triaging = true;
+        assert!(
+            !s.facts().is_ready() && !s.facts().is_untriaged(),
+            "the triaging flag"
+        );
+        s.triaging = false;
+        s.open = false;
+        assert!(!s.facts().is_ready() && !s.facts().is_untriaged(), "closed");
+
+        // A ready item keeps every label, in order, and its milestone.
+        let mut s = summary(&["bug", KIND, "urgent", AUTO_LABEL]);
+        s.milestone = Some("v2".into());
+        assert!(s.facts().is_ready());
+        assert_eq!(s.labels, ["bug", KIND, "urgent", AUTO_LABEL]);
+        assert_eq!(s.milestone.as_deref(), Some("v2"));
+
+        // What the normalized triage holds.
+        let t = TammaTriage::from_labels(&[
+            "bug".into(),
+            "Tamma:P0".into(),
+            "tamma:backend-bug".into(),
+            "tamma:needs-human".into(),
+        ]);
+        assert_eq!(t.kind.as_deref(), Some("tamma:backend-bug"));
+        assert_eq!(
+            (t.priority, t.automation),
+            (Some(0), Some(Automation::NeedsHuman))
+        );
+        assert!(KNOWN_KINDS.iter().all(|k| is_tamma_label(k)));
+        assert!(
+            !is_tamma_label("tamma:")
+                && !is_tamma_label("tamma:-x")
+                && !is_tamma_label("tamma:a b")
+        );
+        // Intake's own question keeps people's labels, sharing the hold labels' constants.
+        assert!(HOLD_LABELS.iter().all(|h| NOT_READY_LABELS.contains(h)));
+    }
+
+    #[test]
+    fn a_local_issue_can_bring_its_own_triage() {
+        let mut s = summary(&["bug"]);
+        s.tracker = Tracker::Local;
+        s.triage = Some(TammaTriage {
+            kind: Some("tamma:docs".into()),
+            automation: Some(Automation::Auto),
+            ..TammaTriage::default()
+        });
+        assert!(s.facts().is_ready());
+        assert_eq!(s.labels, ["bug"]);
+        // A person's hold still applies.
+        s.labels.push(BLOCKED_LABEL.into());
+        assert!(!s.facts().is_ready());
     }
 
     #[test]

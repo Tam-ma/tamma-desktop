@@ -558,14 +558,14 @@ mod tests {
         gh.add(issue(
             Tracker::Github,
             "acme/app#2",
-            &[AUTO_LABEL],
+            &["tamma:docs", AUTO_LABEL],
             "2026-11-03T00:00:00Z",
         ));
         lin.add(issue(Tracker::Linear, "ENG-1", &[], "2026-11-02T00:00:00Z"));
         lin.add(issue(
             Tracker::Linear,
             "ENG-2",
-            &["Frontend", AUTO_LABEL],
+            &["Frontend", "tamma:ui-bug", AUTO_LABEL],
             "2026-11-04T00:00:00Z",
         ));
         gh.add_alert(AlertSummary {
@@ -609,7 +609,7 @@ mod tests {
         let WorkItem::Issue(first) = &ready.items[0] else {
             panic!()
         };
-        assert_eq!(first.labels, ["Frontend", AUTO_LABEL]);
+        assert_eq!(first.labels, ["Frontend", "tamma:ui-bug", AUTO_LABEL]);
         // No body text in a summary.
         assert!(!serde_json::to_string(&ready)
             .unwrap()
