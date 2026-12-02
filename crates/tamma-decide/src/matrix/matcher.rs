@@ -2,7 +2,7 @@
 //! wrapper stripping & `elevated`, `[fallback]` table, compound steps (highest wins),
 //! and R3 abstract-only fallback logging.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -109,7 +109,7 @@ struct PathEvalState {
     symlink_walk_cache: HashMap<PathBuf, SymlinkWalkOutcome>,
     git_remotes_cache: HashMap<PathBuf, GitConfigRemotes>,
     git_global_url_rules_cache: Option<GitGlobalUrlRules>,
-    git_packed_refs_cache: HashMap<PathBuf, Option<BTreeSet<String>>>,
+    git_packed_refs_cache: HashMap<PathBuf, Option<Arc<HashSet<String>>>>,
     git_index_check_cache: HashMap<PathBuf, IndexCheckOutcome>,
     total_tree_walk_entries: usize,
     walk_started: Option<std::time::Instant>,
@@ -3065,6 +3065,23 @@ fn parse_simple_word(bytes: &[u8], idx: &mut usize) -> Option<(String, bool)> {
             word.push(b as char);
             i += 1;
             continue;
+        }
+        // Allow literal git reflog/stash index suffix `@{<digits>}` (e.g. `stash@{0}`, `HEAD@{1}`):
+        // contains only digits inside `{...}` (no `,`, no `..`), so bash/zsh/sh never brace-expand
+        // or glob it.
+        if b == b'@' && bytes.get(i + 1) == Some(&b'{') {
+            let mut j = i + 2;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 2 && bytes.get(j) == Some(&b'}') {
+                saw_any = true;
+                for &ch in &bytes[i..=j] {
+                    word.push(ch as char);
+                }
+                i = j + 1;
+                continue;
+            }
         }
         if b.is_ascii_alphanumeric()
             || matches!(
@@ -9137,6 +9154,7 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
                     "--abbrev-commit",
                     "--no-abbrev-commit",
                     "--follow",
+                    "--no-follow",
                     "--color",
                     "--no-color",
                     "--parents",
@@ -9718,19 +9736,20 @@ fn git_subcommand_options_allowlisted(argv: &[String]) -> bool {
             args,
             &OptionSpec::new(
                 "lz",
-                "",
+                "f",
                 &[
                     "--get",
                     "--get-all",
                     "--list",
                     "--local",
+                    "--worktree",
                     "--show-origin",
                     "--show-scope",
                     "--null",
                     "--name-only",
                     "--help",
                 ],
-                &[],
+                &["--file"],
                 &[],
                 false,
             ),
@@ -11078,25 +11097,12 @@ fn walk_recursive_search_targets(
                 existing_dirs
             };
         }
-        // H14: `git diff --no-index <a> <b>` walks directory operands recursively (including dotfiles).
-        "git"
-            if argv.get(1).map(String::as_str) == Some("diff")
-                && argv.iter().skip(2).any(|a| a == "--no-index") =>
-        {
+        // H14 + H26: `git diff --no-index <a> <b>` (explicit or implicit when 2 operands include
+        // a path outside the repo work tree) walks directory operands recursively (including dotfiles).
+        "git" if git_diff_is_effective_no_index(argv, ctx) => {
             is_search_cmd = true;
-            let mut pos = Vec::new();
-            let mut after_dd = false;
-            for a in argv.iter().skip(2) {
-                if !after_dd && a == "--" {
-                    after_dd = true;
-                    continue;
-                }
-                if !after_dd && a.starts_with('-') {
-                    continue;
-                }
-                pos.push(a.clone());
-            }
-            operands = pos;
+            let operands_raw = extract_git_diff_operands(argv);
+            operands = operands_raw.into_iter().map(str::to_owned).collect();
             if operands.is_empty() {
                 return None;
             }
@@ -12373,8 +12379,13 @@ fn classify_bash_segment(
         if let Some(run_root) = eff_ctx.run_root.as_deref() {
             if run_root.exists() {
                 if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
-                    let risk =
-                        evaluate_configured_remote_url_risk(&repo, push.remote, true, eff_ctx);
+                    let risk = evaluate_configured_remote_url_risk(
+                        &repo,
+                        push.remote,
+                        true,
+                        &stripped.env_assignments,
+                        eff_ctx,
+                    );
                     match risk {
                         RemoteUrlRisk::OutsideProject => {
                             options_ok = false;
@@ -12447,12 +12458,22 @@ fn classify_bash_segment(
                 if let Some(repo) = resolve_git_repo_for_dir(run_root, eff_ctx) {
                     let mut worst_risk = RemoteUrlRisk::SafeNetwork;
                     if remotes.is_empty() || has_all_flag {
-                        worst_risk =
-                            evaluate_configured_remote_url_risk(&repo, None, false, eff_ctx);
+                        worst_risk = evaluate_configured_remote_url_risk(
+                            &repo,
+                            None,
+                            false,
+                            &stripped.env_assignments,
+                            eff_ctx,
+                        );
                     }
                     for &r in &remotes {
-                        let risk =
-                            evaluate_configured_remote_url_risk(&repo, Some(r), false, eff_ctx);
+                        let risk = evaluate_configured_remote_url_risk(
+                            &repo,
+                            Some(r),
+                            false,
+                            &stripped.env_assignments,
+                            eff_ctx,
+                        );
                         worst_risk = worse_remote_url_risk(worst_risk, risk);
                     }
                     match worst_risk {
@@ -12802,39 +12823,38 @@ fn classify_bash_segment(
     // `gpg.program`, `diff.*.textconv`, `remote.*.uploadpack`, `alias.*`, `include.*`, etc.)
     // escalates to `fs.write.git_hooks` (90). Read-only queries (`--list`, `--get*`, git 2.46+
     // `git config get/list`, or single-positional `git config <key>` with no mutating flag) map
-    // to `git.read` (1).
+    // H27: `git config` reads vs writes:
+    // - Writing any key outside `is_safe_git_config_key` escalates to `fs.write.git_hooks` (90).
+    // - Read queries stay at `git.read` (1) ONLY for:
+    //   1. `--local` / `--worktree` reads (without `--global`/`--system`/`--show-origin`/`--show-scope`/`--includes`/`--file`),
+    //   2. `-f`/`--file <path>` reads where `<path>` resolves inside the project and is not a secret file,
+    //   3. default-scope single-key reads (no listing, no `--get-all`/`get --all`, no `--show-origin`/
+    //      `--show-scope`/`--includes`) of an explicitly allowlisted safe key (excluding `remote.<name>.url`
+    //      which can embed credentials in global config, and excluding `core.{sshCommand,askPass,hooksPath,fsmonitor}`).
+    // - Default-scope listings (`-l`/`--list`/`list`/`--get-regexp`/`get --all`/`--name-only`),
+    //   `--show-origin`/`--show-scope`/`--includes`, and non-allowlisted keys floor at 85 (while
+    //   `--global`/`--system` stay at `git.config.global` 101).
     let mut is_git_config_readonly = false;
     if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("config") {
-        let is_read_flag = argv.iter().skip(2).any(|a| {
-            matches!(
-                a.as_str(),
-                "-l" | "--list"
-                    | "--get"
-                    | "--get-all"
-                    | "--get-regexp"
-                    | "--get-urlmatch"
-                    | "--get-color"
-                    | "--get-colorbool"
-            )
-        });
-        let has_mut_flag = argv.iter().skip(2).any(|a| {
-            matches!(
-                a.as_str(),
-                "--add"
-                    | "--replace-all"
-                    | "--unset"
-                    | "--unset-all"
-                    | "--rename-section"
-                    | "--remove-section"
-                    | "--edit"
-                    | "-e"
-                    | "--append"
-            )
-        });
+        let mut has_local_or_worktree = false;
+        let mut has_global_or_system = false;
+        let mut has_origin_or_includes = false;
+        let mut is_listing_flag = false;
+        let mut has_get_flag = false;
+        let mut has_get_all_flag = false;
+        let mut has_regexp_flag = false;
+        let mut has_mut_flag = false;
+        let mut file_opt: Option<&str> = None;
         let mut after_dd = false;
         let mut positionals: Vec<&str> = Vec::new();
         let mut skip_next = false;
+        let mut next_is_file = false;
         for arg in argv.iter().skip(2) {
+            if next_is_file {
+                file_opt = Some(arg.as_str());
+                next_is_file = false;
+                continue;
+            }
             if skip_next {
                 skip_next = false;
                 continue;
@@ -12844,15 +12864,56 @@ fn classify_bash_segment(
                 continue;
             }
             if !after_dd && arg.starts_with('-') {
+                let a = arg.as_str();
+                if matches!(a, "--local" | "--worktree") {
+                    has_local_or_worktree = true;
+                }
+                if matches!(a, "--global" | "--system") {
+                    has_global_or_system = true;
+                }
+                if matches!(a, "--show-origin" | "--show-scope" | "--includes") {
+                    has_origin_or_includes = true;
+                }
                 if matches!(
-                    arg.as_str(),
-                    "-f" | "--file"
-                        | "--blob"
-                        | "--default"
-                        | "--type"
-                        | "--comment"
-                        | "--url"
-                        | "--get-urlmatch"
+                    a,
+                    "-l" | "--list" | "--get-regexp" | "--get-urlmatch" | "--name-only"
+                ) {
+                    is_listing_flag = true;
+                }
+                if matches!(a, "--get" | "--get-color" | "--get-colorbool") {
+                    has_get_flag = true;
+                }
+                if matches!(a, "--get-all" | "--all") {
+                    has_get_all_flag = true;
+                }
+                if a == "--regexp" {
+                    has_regexp_flag = true;
+                }
+                if matches!(
+                    a,
+                    "--add"
+                        | "--replace-all"
+                        | "--unset"
+                        | "--unset-all"
+                        | "--rename-section"
+                        | "--remove-section"
+                        | "--edit"
+                        | "-e"
+                        | "--append"
+                ) {
+                    has_mut_flag = true;
+                }
+                if matches!(a, "-f" | "--file") {
+                    next_is_file = true;
+                    continue;
+                }
+                if let Some(fp) = a.strip_prefix("--file=") {
+                    file_opt = Some(fp);
+                    continue;
+                }
+                if matches!(
+                    a,
+                    "--blob" | "--default" | "--type" | "--comment" | "--url" | "--get-urlmatch"
                 ) {
                     skip_next = true;
                 }
@@ -12860,13 +12921,50 @@ fn classify_bash_segment(
             }
             positionals.push(arg.as_str());
         }
-        let is_v2_read_sub = matches!(positionals.first().copied(), Some("get" | "list"));
+        let is_read_flag = is_listing_flag || has_get_flag || has_get_all_flag;
+        let is_v2_list_sub = positionals.first().copied() == Some("list");
+        let is_v2_get_sub = positionals.first().copied() == Some("get");
         let is_single_key_read = !has_mut_flag
-            && positionals.len() == 1
-            && !matches!(positionals[0], "set" | "unset" | "edit");
-        let is_read_query = is_read_flag || is_v2_read_sub || is_single_key_read;
-        if is_read_query && !has_mut_flag && options_ok {
-            is_git_config_readonly = true;
+            && !is_listing_flag
+            && !has_get_all_flag
+            && !has_regexp_flag
+            && ((is_v2_get_sub && positionals.len() == 2)
+                || (!is_v2_list_sub
+                    && !is_v2_get_sub
+                    && positionals.len() == 1
+                    && !matches!(positionals[0], "set" | "unset" | "edit")));
+        let is_read_query = is_read_flag || is_v2_list_sub || is_v2_get_sub || is_single_key_read;
+
+        if is_read_query && !has_mut_flag && options_ok && !has_global_or_system {
+            if let Some(fp) = file_opt {
+                let mut rcls = classify_read(matrix, eff_ctx, fp, resolver);
+                if rcls.level > 1 {
+                    if stripped.elevated {
+                        rcls.elevated = true;
+                        rcls.traits.insert(ActionTrait::Elevated);
+                    }
+                    consider(rcls);
+                } else if !has_origin_or_includes {
+                    is_git_config_readonly = true;
+                }
+            } else if has_local_or_worktree && !has_origin_or_includes {
+                is_git_config_readonly = true;
+            } else if !has_origin_or_includes
+                && !is_listing_flag
+                && !is_v2_list_sub
+                && !has_get_all_flag
+                && !has_regexp_flag
+                && is_single_key_read
+            {
+                let queried_key = if is_v2_get_sub {
+                    positionals.get(1).copied()
+                } else {
+                    positionals.first().copied()
+                };
+                if queried_key.is_some_and(is_safe_global_git_config_read_key) {
+                    is_git_config_readonly = true;
+                }
+            }
         }
         let key_arg = if matches!(positionals.first().copied(), Some("set" | "unset")) {
             positionals.get(1).copied()
@@ -13244,13 +13342,11 @@ fn classify_bash_segment(
     }
 
     // 3. Dedicated path inspection for file-reading commands (including `bat`, `less`, `jq`, `awk`,
-    //    `git diff --no-index`, etc.) with accurate per-command flag arity.
+    //    explicit and implicit H26 `git diff --no-index`, etc.) with accurate per-command flag arity.
     let is_find_delete = cmd0 == "find" && argv.iter().any(|a| a == "-delete");
     let find_not_readonly = is_find_delete || find_has_exec || (cmd0 == "find" && has_write_dests);
-    let is_git_diff_no_index = cmd0 == "git"
-        && argv.get(1).map(String::as_str) == Some("diff")
-        && argv.iter().any(|a| a == "--no-index");
-    if is_file_read_command(cmd0, argv)
+    let is_git_diff_no_index = cmd0 == "git" && git_diff_is_effective_no_index(argv, eff_ctx);
+    if (is_file_read_command(cmd0, argv) || is_git_diff_no_index)
         && !find_not_readonly
         && !sed_opaque
         && !awk_opaque
@@ -13945,18 +14041,27 @@ fn worse_remote_url_risk(a: RemoteUrlRisk, b: RemoteUrlRisk) -> RemoteUrlRisk {
     }
 }
 
-/// Strips unquoted `#`/`;` comments and outer double quotes from a git config value line.
-fn parse_git_config_value(raw: &str) -> String {
+/// Strips unquoted `#`/`;` comments and double quotes from a git config value, interpreting
+/// git's backslash escapes (`\\`, `\"`, `\n`, `\t`, `\b`). Returns `None` on unclosed quotes
+/// or invalid trailing/unknown escapes so callers fail closed (L5).
+fn parse_git_config_value(raw: &str) -> Option<String> {
     let mut out = String::new();
     let mut in_quotes = false;
     let mut escaped = false;
     for ch in raw.trim().chars() {
         if escaped {
-            out.push(ch);
+            match ch {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'b' => out.push('\x08'),
+                _ => return None,
+            }
             escaped = false;
             continue;
         }
-        if ch == '\\' && in_quotes {
+        if ch == '\\' {
             escaped = true;
             continue;
         }
@@ -13969,167 +14074,100 @@ fn parse_git_config_value(raw: &str) -> String {
         }
         out.push(ch);
     }
-    out.trim().to_owned()
+    if in_quotes || escaped {
+        return None;
+    }
+    Some(out.trim().to_owned())
 }
 
-/// H25: Loads and caches `<common_dir>/packed-refs` once per classification (capped at 4 MiB).
-/// Returns `Some(ref_names)` (including both full `refs/...` and short `heads`/`tags`/`remotes`
-/// names) or `None` on I/O error / size overflow so callers fail closed.
-fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<BTreeSet<String>> {
+/// Finds the byte index of the closing unquoted `]` of a git config section header starting at `[`.
+/// Returns `None` on unclosed `[` or unclosed `"` inside the header (L5).
+fn find_git_config_section_close(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1usize;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if in_quotes {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_quotes = true;
+        } else if b == b']' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Parses a quoted subsection string (`"..."`) from a git config section header, unescaping `\\`
+/// and `\"` and rejecting trailing junk or unclosed quotes.
+fn parse_git_config_quoted_subsection(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut chars = raw[1..].chars();
+    let mut closed = false;
+    for ch in chars.by_ref() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            closed = true;
+            break;
+        }
+        out.push(ch);
+    }
+    if !closed || escaped || !chars.as_str().trim().is_empty() {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns true iff `s` is a valid git config key name (`[A-Za-z][A-Za-z0-9-]*`).
+fn is_valid_git_config_key(s: &str) -> bool {
+    let mut bytes = s.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic() && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// H25 + M1: Loads and caches `<common_dir>/packed-refs` once per classification (capped at 4 MiB,
+/// bounded by the 150 ms `walk_started` deadline, stored in an `Arc<HashSet<String>>` so lookups
+/// are O(1) with zero cloning). Returns `None` on I/O error / size overflow / deadline so callers
+/// fail closed.
+fn load_repo_packed_refs(repo: &GitRepoInfo, ctx: &MatchContext) -> Option<Arc<HashSet<String>>> {
     if let Some(hit) = ctx
         .eval_state
         .lock()
         .ok()
         .and_then(|s| s.git_packed_refs_cache.get(&repo.common_dir).cloned())
-    {
-        return hit;
-    }
-
-    let packed_path = repo.common_dir.join("packed-refs");
-    let parsed: Option<BTreeSet<String>> = match std::fs::metadata(&packed_path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(BTreeSet::new()),
-        Err(_) => None,
-        Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
-        Ok(_) => std::fs::read_to_string(&packed_path).ok().map(|content| {
-            let mut refs = BTreeSet::new();
-            for line in content.lines() {
-                let t = line.trim();
-                if t.is_empty() || t.starts_with('#') || t.starts_with('^') {
-                    continue;
-                }
-                if let Some((_, refname)) = t.split_once(char::is_whitespace) {
-                    let r = refname.trim();
-                    if !r.is_empty() {
-                        refs.insert(r.to_owned());
-                        for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
-                            if let Some(short) = r.strip_prefix(prefix) {
-                                refs.insert(short.to_owned());
-                            }
-                        }
-                    }
-                }
-            }
-            refs
-        }),
-    };
-
-    if let Ok(mut s) = ctx.eval_state.lock() {
-        s.git_packed_refs_cache
-            .insert(repo.common_dir.clone(), parsed.clone());
-    }
-    parsed
-}
-
-/// Shared bounded git-config parser for both repo `.git/config` / `config.worktree` and global
-/// `~/.gitconfig` / XDG `git/config`. Fails closed (`failed_closed = true`) on non-`NotFound`
-/// I/O errors, size > `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES`
-/// (10k), `[include]`/`[includeIf]` sections, or exceeding the 150ms walk deadline.
-fn parse_git_config_into(
-    path: &Path,
-    collect_remotes: bool,
-    remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
-    instead_of: &mut Vec<(String, String)>,
-    push_instead_of: &mut Vec<(String, String)>,
-    walk_started: std::time::Instant,
-) -> bool {
-    enum Section {
-        None,
-        Remote(String),
-        Url(String),
-    }
-
-    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
-        return true;
-    }
-    let meta = match std::fs::metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
-        Err(_) => return true,
-        Ok(m) => m,
-    };
-    if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
-        return true;
-    }
-    let Ok(content) = std::fs::read_to_string(path) else {
-        return true;
-    };
-
-    let mut section = Section::None;
-    for (line_idx, line) in content.lines().enumerate() {
-        if (line_idx & 1023) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
-            return true;
-        }
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') || t.starts_with(';') {
-            continue;
-        }
-        if let Some(inner) = t.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-            let inner = inner.trim();
-            section = Section::None;
-            let sec_head = inner
-                .split_once(char::is_whitespace)
-                .map_or(inner, |(s, _)| s);
-            if sec_head.eq_ignore_ascii_case("include")
-                || sec_head.eq_ignore_ascii_case("includeif")
-            {
-                return true;
-            }
-            if let Some((sec, rest)) = inner.split_once(char::is_whitespace) {
-                let rest = rest.trim();
-                if let Some(sub) = rest.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-                    if collect_remotes && sec.eq_ignore_ascii_case("remote") {
-                        remotes.entry(sub.to_owned()).or_default();
-                        section = Section::Remote(sub.to_owned());
-                    } else if sec.eq_ignore_ascii_case("url") {
-                        section = Section::Url(sub.to_owned());
-                    }
-                }
-            }
-            if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES {
-                return true;
-            }
-            continue;
-        }
-        let Some((key, val_raw)) = t.split_once('=') else {
-            continue;
-        };
-        let key = key.trim();
-        let val = parse_git_config_value(val_raw);
-        if val.is_empty() {
-            continue;
-        }
-        match &section {
-            Section::Remote(name) => {
-                let entry = remotes.entry(name.clone()).or_default();
-                if key.eq_ignore_ascii_case("url") {
-                    entry.0.push(val);
-                } else if key.eq_ignore_ascii_case("pushurl") {
-                    entry.1.push(val);
-                }
-            }
-            Section::Url(base) => {
-                if key.eq_ignore_ascii_case("insteadof") {
-                    instead_of.push((val, base.clone()));
-                } else if key.eq_ignore_ascii_case("pushinsteadof") {
-                    push_instead_of.push((val, base.clone()));
-                }
-            }
-            Section::None => {}
-        }
-        if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES {
-            return true;
-        }
-    }
-    false
-}
-
-/// L3 + L4: Loads global `~/.gitconfig` and `$XDG_CONFIG_HOME/git/config` (or
-/// `~/.config/git/config`) for `insteadOf`/`pushInsteadOf` rules, cached once per classification.
-fn load_global_git_url_rules(ctx: &MatchContext) -> GitGlobalUrlRules {
-    if let Some(hit) = ctx
-        .eval_state
-        .lock()
-        .ok()
-        .and_then(|s| s.git_global_url_rules_cache.clone())
     {
         return hit;
     }
@@ -14141,18 +14179,382 @@ fn load_global_git_url_rules(ctx: &MatchContext) -> GitGlobalUrlRules {
         .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
         .unwrap_or_else(std::time::Instant::now);
 
+    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        if let Ok(mut s) = ctx.eval_state.lock() {
+            s.git_packed_refs_cache
+                .insert(repo.common_dir.clone(), None);
+        }
+        return None;
+    }
+
+    let packed_path = repo.common_dir.join("packed-refs");
+    let parsed: Option<Arc<HashSet<String>>> = match std::fs::metadata(&packed_path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Arc::new(HashSet::new())),
+        Err(_) => None,
+        Ok(meta) if !meta.is_file() || meta.len() > MAX_PACKED_REFS_BYTES => None,
+        Ok(_) => std::fs::read_to_string(&packed_path)
+            .ok()
+            .and_then(|content| {
+                let mut refs = HashSet::new();
+                for (line_idx, line) in content.lines().enumerate() {
+                    if (line_idx & 1023) == 0
+                        && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS
+                    {
+                        return None;
+                    }
+                    let t = line.trim();
+                    if t.is_empty() || t.starts_with('#') || t.starts_with('^') {
+                        continue;
+                    }
+                    if let Some((_, refname)) = t.split_once(char::is_whitespace) {
+                        let r = refname.trim();
+                        if !r.is_empty() {
+                            refs.insert(r.to_owned());
+                            for prefix in ["refs/heads/", "refs/tags/", "refs/remotes/"] {
+                                if let Some(short) = r.strip_prefix(prefix) {
+                                    refs.insert(short.to_owned());
+                                }
+                            }
+                        }
+                    }
+                }
+                Some(Arc::new(refs))
+            }),
+    };
+
+    if let Ok(mut s) = ctx.eval_state.lock() {
+        s.git_packed_refs_cache
+            .insert(repo.common_dir.clone(), parsed.clone());
+    }
+    parsed
+}
+
+/// Shared bounded git-config parser for repo `.git/config` / `config.worktree`, system gitconfigs,
+/// and global `~/.gitconfig` / XDG `git/config`.
+/// L5: Handles UTF-8 BOM, `\` line continuation (odd trailing backslashes, bounded at 64 KiB/line),
+/// and inline keys on the same line after `[section]` headers. Fails closed (`true`) on
+/// non-`NotFound` I/O errors (or any `NotFound` when `require_exists` is true), size >
+/// `MAX_GIT_CONFIG_BYTES` (1 MiB), entry count > `MAX_GIT_CONFIG_ENTRIES` (10k),
+/// `[include]`/`[includeIf]` sections, malformed headers/lines, or exceeding the 150ms deadline.
+fn parse_git_config_into(
+    path: &Path,
+    collect_remotes: bool,
+    require_exists: bool,
+    remotes: &mut BTreeMap<String, (Vec<String>, Vec<String>)>,
+    instead_of: &mut Vec<(String, String)>,
+    push_instead_of: &mut Vec<(String, String)>,
+    walk_started: std::time::Instant,
+) -> bool {
+    const MAX_GIT_CONFIG_LINE_BYTES: usize = 64 * 1024;
+
+    enum Section {
+        None,
+        Remote(String),
+        Url(String),
+    }
+
+    if path == Path::new("/dev/null") {
+        return false;
+    }
+    if walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+        return true;
+    }
+    let meta = match std::fs::metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return require_exists,
+        Err(_) => return true,
+        Ok(m) => m,
+    };
+    if !meta.is_file() || meta.len() > MAX_GIT_CONFIG_BYTES {
+        return true;
+    }
+    let Ok(raw_content) = std::fs::read_to_string(path) else {
+        return true;
+    };
+    // L5: Strip leading UTF-8 BOM (`\u{feff}`) before parsing.
+    let content = raw_content.strip_prefix('\u{feff}').unwrap_or(&raw_content);
+
+    // Join `\`-continued physical lines (odd number of trailing backslashes outside pure comments).
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    let mut continuing = false;
+    for (phys_idx, phys) in content.lines().enumerate() {
+        if (phys_idx & 1023) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+            return true;
+        }
+        if !continuing {
+            let trimmed_start = phys.trim_start();
+            if trimmed_start.is_empty()
+                || trimmed_start.starts_with('#')
+                || trimmed_start.starts_with(';')
+            {
+                continue;
+            }
+        }
+        let trailing_bs = phys.bytes().rev().take_while(|&b| b == b'\\').count();
+        if trailing_bs % 2 == 1 {
+            pending.push_str(&phys[..phys.len() - 1]);
+            if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
+                return true;
+            }
+            continuing = true;
+        } else if continuing {
+            pending.push_str(phys);
+            if pending.len() > MAX_GIT_CONFIG_LINE_BYTES {
+                return true;
+            }
+            logical_lines.push(std::mem::take(&mut pending));
+            continuing = false;
+        } else {
+            if phys.len() > MAX_GIT_CONFIG_LINE_BYTES {
+                return true;
+            }
+            logical_lines.push(phys.to_owned());
+        }
+    }
+    if continuing {
+        // Dangling trailing backslash at EOF -> fail closed.
+        return true;
+    }
+
+    let mut section = Section::None;
+    for (line_idx, line) in logical_lines.iter().enumerate() {
+        if (line_idx & 1023) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+            return true;
+        }
+        let mut rem = line.trim();
+        while !rem.is_empty() {
+            if rem.starts_with('#') || rem.starts_with(';') {
+                break;
+            }
+            if rem.starts_with('[') {
+                let Some(close_idx) = find_git_config_section_close(rem) else {
+                    return true;
+                };
+                let inner = rem[1..close_idx].trim();
+                rem = rem[close_idx + 1..].trim();
+                section = Section::None;
+                let head_end = inner
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .unwrap_or(inner.len());
+                let sec_head = &inner[..head_end];
+                if sec_head.is_empty() {
+                    return true;
+                }
+                if sec_head.eq_ignore_ascii_case("include")
+                    || sec_head.eq_ignore_ascii_case("includeif")
+                {
+                    return true;
+                }
+                let rest = &inner[head_end..];
+                let subsection: Option<String> = if rest.is_empty() {
+                    None
+                } else if let Some(dot_sub) = rest.strip_prefix('.') {
+                    if dot_sub.is_empty() {
+                        return true;
+                    }
+                    Some(dot_sub.to_ascii_lowercase())
+                } else if rest.chars().next().is_some_and(char::is_whitespace) {
+                    let r = rest.trim();
+                    if r.is_empty() {
+                        None
+                    } else {
+                        let Some(sub) = parse_git_config_quoted_subsection(r) else {
+                            return true;
+                        };
+                        Some(sub)
+                    }
+                } else {
+                    return true;
+                };
+                if let Some(sub) = subsection {
+                    if collect_remotes && sec_head.eq_ignore_ascii_case("remote") {
+                        remotes.entry(sub.clone()).or_default();
+                        section = Section::Remote(sub);
+                    } else if sec_head.eq_ignore_ascii_case("url") {
+                        section = Section::Url(sub);
+                    }
+                }
+                if remotes.len() + instead_of.len() + push_instead_of.len() > MAX_GIT_CONFIG_ENTRIES
+                {
+                    return true;
+                }
+                continue;
+            }
+
+            // Key/value (or boolean key) on the remainder of the line.
+            if let Some((key_raw, val_raw)) = rem.split_once('=') {
+                let key = key_raw.trim();
+                if !is_valid_git_config_key(key) {
+                    return true;
+                }
+                let Some(val) = parse_git_config_value(val_raw) else {
+                    return true;
+                };
+                if !val.is_empty() {
+                    match &section {
+                        Section::Remote(name) => {
+                            let entry = remotes.entry(name.clone()).or_default();
+                            if key.eq_ignore_ascii_case("url") {
+                                entry.0.push(val);
+                            } else if key.eq_ignore_ascii_case("pushurl") {
+                                entry.1.push(val);
+                            }
+                        }
+                        Section::Url(base) => {
+                            if key.eq_ignore_ascii_case("insteadof") {
+                                instead_of.push((val, base.clone()));
+                            } else if key.eq_ignore_ascii_case("pushinsteadof") {
+                                push_instead_of.push((val, base.clone()));
+                            }
+                        }
+                        Section::None => {}
+                    }
+                    if remotes.len() + instead_of.len() + push_instead_of.len()
+                        > MAX_GIT_CONFIG_ENTRIES
+                    {
+                        return true;
+                    }
+                }
+                break;
+            } else {
+                // Boolean key shorthand (`[core] bare`) — strip optional trailing comment and
+                // validate key name; fail closed on malformed non-key lines.
+                let key_part = rem.split(['#', ';']).next().unwrap_or(rem).trim();
+                if !is_valid_git_config_key(key_part) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    false
+}
+
+/// System gitconfig paths inspected for `url.<base>.insteadOf` / `pushInsteadOf` rewrites (L6).
+const SYSTEM_GIT_CONFIG_PATHS: &[&str] = &[
+    "/etc/gitconfig",
+    "/opt/homebrew/etc/gitconfig",
+    "/usr/local/etc/gitconfig",
+    "/Library/Developer/CommandLineTools/usr/share/git-core/gitconfig",
+    "/Applications/Xcode.app/Contents/Developer/usr/share/git-core/gitconfig",
+];
+
+fn env_override_value(cmd_env: &[(String, String)], key: &str) -> Option<String> {
+    if let Some((_, v)) = cmd_env.iter().rev().find(|(k, _)| k == key) {
+        return Some(v.clone());
+    }
+    std::env::var(key).ok()
+}
+
+fn git_env_bool_is_true(val: &str) -> bool {
+    let v = val.trim();
+    if v.is_empty() {
+        return false;
+    }
+    if v.eq_ignore_ascii_case("false")
+        || v.eq_ignore_ascii_case("no")
+        || v.eq_ignore_ascii_case("off")
+        || v == "0"
+    {
+        return false;
+    }
+    true
+}
+
+/// L3 + L4 + L5 + L6: Loads system gitconfigs, global `~/.gitconfig`, and XDG `git/config` for
+/// `insteadOf`/`pushInsteadOf` rules, honouring `GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_SYSTEM`, and
+/// `GIT_CONFIG_GLOBAL` (from command env prefix or process env). Cached once per classification
+/// when no command-local git config env override is present.
+fn load_global_git_url_rules(
+    cmd_env: &[(String, String)],
+    ctx: &MatchContext,
+) -> GitGlobalUrlRules {
+    let has_cmd_override = cmd_env.iter().any(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "GIT_CONFIG_NOSYSTEM"
+                | "GIT_CONFIG_SYSTEM"
+                | "GIT_CONFIG_GLOBAL"
+                | "XDG_CONFIG_HOME"
+                | "HOME"
+        )
+    });
+    if !has_cmd_override {
+        if let Some(hit) = ctx
+            .eval_state
+            .lock()
+            .ok()
+            .and_then(|s| s.git_global_url_rules_cache.clone())
+        {
+            return hit;
+        }
+    }
+
+    let walk_started = ctx
+        .eval_state
+        .lock()
+        .ok()
+        .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
+        .unwrap_or_else(std::time::Instant::now);
+
     let mut rules = GitGlobalUrlRules::default();
     let mut dummy_remotes = BTreeMap::new();
-    let mut paths: Vec<PathBuf> = Vec::new();
-    if let Some(ref home) = ctx.home_dir {
-        paths.push(home.join(".gitconfig"));
-        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the process's real home (so tests
-        // with an isolated fake `home_dir` read `<fake_home>/.config/git/config` instead of the
-        // developer's ambient XDG config).
+    let mut paths: Vec<(PathBuf, bool)> = Vec::new();
+    let base_dir = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+
+    // 1. System gitconfig(s): `GIT_CONFIG_SYSTEM` overrides `GIT_CONFIG_NOSYSTEM` and default paths.
+    if let Some(sys_val) = env_override_value(cmd_env, "GIT_CONFIG_SYSTEM") {
+        if !sys_val.is_empty() {
+            let rp = resolve_logical_path_for_ctx(&sys_val, base_dir, ctx);
+            if rp.unplaceable {
+                rules.failed_closed = true;
+            } else {
+                paths.push((rp.path, true));
+            }
+        }
+    } else {
+        let no_system = env_override_value(cmd_env, "GIT_CONFIG_NOSYSTEM")
+            .is_some_and(|v| git_env_bool_is_true(&v));
+        if !no_system {
+            for p in SYSTEM_GIT_CONFIG_PATHS {
+                paths.push((PathBuf::from(p), false));
+            }
+        }
+    }
+
+    // 2. Global gitconfig(s): `GIT_CONFIG_GLOBAL` overrides `~/.gitconfig` + XDG `git/config`.
+    if let Some(glob_val) = env_override_value(cmd_env, "GIT_CONFIG_GLOBAL") {
+        if !glob_val.is_empty() {
+            let rp = resolve_logical_path_for_ctx(&glob_val, base_dir, ctx);
+            if rp.unplaceable {
+                rules.failed_closed = true;
+            } else {
+                paths.push((rp.path, true));
+            }
+        }
+    } else if let Some(ref home) = ctx.home_dir {
+        paths.push((home.join(".gitconfig"), false));
+        // Respect `$XDG_CONFIG_HOME` only when `ctx.home_dir` is the process's real home (or when
+        // explicitly set in `cmd_env`), so tests with an isolated fake `home_dir` read
+        // `<fake_home>/.config/git/config` instead of the developer's ambient XDG config.
+        let cmd_xdg = cmd_env
+            .iter()
+            .rev()
+            .find(|(k, _)| k == "XDG_CONFIG_HOME")
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.is_empty());
         let using_real_home = default_home_dir()
             .map(canonicalize_if_exists)
             .is_some_and(|dh| &dh == home);
-        let xdg_path = if using_real_home {
+        let xdg_path = if let Some(xdg) = cmd_xdg {
+            let rp = resolve_logical_path_for_ctx(&xdg, base_dir, ctx);
+            if rp.unplaceable {
+                rules.failed_closed = true;
+                home.join(".config/git/config")
+            } else {
+                rp.path.join("git/config")
+            }
+        } else if using_real_home {
             std::env::var_os("XDG_CONFIG_HOME")
                 .filter(|v| !v.is_empty())
                 .map(|v| PathBuf::from(v).join("git/config"))
@@ -14160,25 +14562,30 @@ fn load_global_git_url_rules(ctx: &MatchContext) -> GitGlobalUrlRules {
         } else {
             home.join(".config/git/config")
         };
-        paths.push(xdg_path);
+        paths.push((xdg_path, false));
     }
 
-    for path in paths {
-        if parse_git_config_into(
-            &path,
-            false,
-            &mut dummy_remotes,
-            &mut rules.instead_of,
-            &mut rules.push_instead_of,
-            walk_started,
-        ) {
-            rules.failed_closed = true;
-            break;
+    if !rules.failed_closed {
+        for (path, require_exists) in paths {
+            if parse_git_config_into(
+                &path,
+                false,
+                require_exists,
+                &mut dummy_remotes,
+                &mut rules.instead_of,
+                &mut rules.push_instead_of,
+                walk_started,
+            ) {
+                rules.failed_closed = true;
+                break;
+            }
         }
     }
 
-    if let Ok(mut s) = ctx.eval_state.lock() {
-        s.git_global_url_rules_cache = Some(rules.clone());
+    if !has_cmd_override {
+        if let Ok(mut s) = ctx.eval_state.lock() {
+            s.git_global_url_rules_cache = Some(rules.clone());
+        }
     }
     rules
 }
@@ -14207,6 +14614,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
     if parse_git_config_into(
         &repo.common_dir.join("config"),
         true,
+        false,
         &mut cfg.remotes,
         &mut cfg.instead_of,
         &mut cfg.push_instead_of,
@@ -14219,6 +14627,7 @@ fn load_repo_git_config_remotes(repo: &GitRepoInfo, ctx: &MatchContext) -> GitCo
         && parse_git_config_into(
             &repo.git_dir.join("config.worktree"),
             true,
+            false,
             &mut cfg.remotes,
             &mut cfg.instead_of,
             &mut cfg.push_instead_of,
@@ -14277,10 +14686,11 @@ fn evaluate_configured_remote_url_risk(
     repo: &GitRepoInfo,
     remote_opt: Option<&str>,
     is_push: bool,
+    cmd_env: &[(String, String)],
     ctx: &MatchContext,
 ) -> RemoteUrlRisk {
     let cfg = load_repo_git_config_remotes(repo, ctx);
-    let global_rules = load_global_git_url_rules(ctx);
+    let global_rules = load_global_git_url_rules(cmd_env, ctx);
     let walk_started = ctx
         .eval_state
         .lock()
@@ -14401,7 +14811,7 @@ fn is_verified_configured_git_remote_for(remote: &str, is_push: bool, ctx: &Matc
     if !cfg.remotes.contains_key(remote) {
         return false;
     }
-    evaluate_configured_remote_url_risk(&repo, Some(remote), is_push, ctx)
+    evaluate_configured_remote_url_risk(&repo, Some(remote), is_push, &[], ctx)
         == RemoteUrlRisk::SafeNetwork
 }
 
@@ -14628,6 +15038,121 @@ enum GitContentPolicy {
     Floor85,
 }
 
+/// H27: Allowlist of git config keys safe to read at default/global scope (level 1).
+/// Excludes `remote.<name>.url` (may contain embedded credentials in global config; allowed at 1
+/// only with `--local`), and keeps `core.{sshCommand,askPass,hooksPath,fsmonitor}` conservative
+/// at 85.
+fn is_safe_global_git_config_read_key(key: &str) -> bool {
+    let k = key.trim().to_ascii_lowercase();
+    if matches!(
+        k.as_str(),
+        "user.name"
+            | "user.email"
+            | "user.signingkey"
+            | "init.defaultbranch"
+            | "pull.rebase"
+            | "push.default"
+            | "diff.tool"
+            | "diff.guitool"
+            | "diff.algorithm"
+            | "merge.tool"
+            | "merge.guitool"
+            | "merge.conflictstyle"
+            | "merge.ff"
+    ) {
+        return true;
+    }
+    if k.starts_with("core.") {
+        return !matches!(
+            k.as_str(),
+            "core.sshcommand" | "core.askpass" | "core.hookspath" | "core.fsmonitor"
+        );
+    }
+    if k.starts_with("color.") && k.len() > "color.".len() {
+        return true;
+    }
+    if let Some(rest) = k.strip_prefix("branch.") {
+        if let Some(mid) = rest
+            .strip_suffix(".remote")
+            .or_else(|| rest.strip_suffix(".merge"))
+        {
+            return !mid.is_empty();
+        }
+    }
+    if let Some(rest) = k.strip_prefix("remote.") {
+        if let Some(mid) = rest.strip_suffix(".fetch") {
+            return !mid.is_empty();
+        }
+    }
+    false
+}
+
+/// Extracts all positional operands (both before and after `--`) from a `git diff` invocation,
+/// skipping space-separated option values (`--output <file>`, `-O <file>`, etc.).
+fn extract_git_diff_operands(argv: &[String]) -> Vec<&str> {
+    let mut ops = Vec::new();
+    let mut after_dd = false;
+    let mut skip_next = false;
+    for arg in argv.iter().skip(2) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let a = arg.as_str();
+        if !after_dd && a == "--" {
+            after_dd = true;
+            continue;
+        }
+        if !after_dd && a.starts_with('-') && a != "-" {
+            if matches!(a, "-O" | "-S" | "-G" | "--output") {
+                skip_next = true;
+            }
+            continue;
+        }
+        ops.push(a);
+    }
+    ops
+}
+
+/// H26: Returns true when `git diff` runs in `--no-index` mode — either explicitly via `--no-index`
+/// OR implicitly per git's `builtin/diff.c` rule (exactly two path operands, counting both before
+/// and after `--`, and either operand resolves outside the run work tree or `cwd` is outside a
+/// git repository).
+fn git_diff_is_effective_no_index(argv: &[String], ctx: &MatchContext) -> bool {
+    if argv.get(1).map(String::as_str) != Some("diff") {
+        return false;
+    }
+    if argv
+        .iter()
+        .skip(2)
+        .take_while(|a| a.as_str() != "--")
+        .any(|a| a == "--no-index")
+    {
+        return true;
+    }
+    let ops = extract_git_diff_operands(argv);
+    if ops.len() != 2 {
+        return false;
+    }
+    let cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    for op in &ops {
+        for r in resolve_logical_paths_ctx(op, cwd, ctx) {
+            if r.unplaceable || infer_path_scope(&r, ctx) != Some("run") {
+                return true;
+            }
+        }
+    }
+    if let Some(run_root) = ctx.run_root.as_deref() {
+        if run_root.exists() {
+            let eff_dir = ctx.cwd.as_deref().unwrap_or(run_root);
+            if resolve_git_repo_for_dir(eff_dir, ctx).is_none() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns true iff `rev` is strictly `HEAD`-relative (`HEAD`, `@`, `HEAD~N`, `HEAD^...`,
 /// `@~N`, `@^...`) with no `:`, `..`, `/`, or `^{...}` dereference that could name a blob/tag/sha.
 fn is_head_relative_rev(rev: &str) -> bool {
@@ -14785,6 +15310,7 @@ fn classify_git_log_option(a: &str) -> Option<(GitOptArity, bool)> {
                 | "--first-parent"
                 | "--reverse"
                 | "--follow"
+                | "--no-follow"
                 | "--color"
                 | "--no-color"
                 | "--abbrev-commit"
@@ -15122,7 +15648,8 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                 .map(String::as_str)
                 .collect();
 
-            if args.contains(&"--no-index") {
+            let explicit_no_index = args.contains(&"--no-index");
+            if explicit_no_index {
                 for a in &args {
                     if !a.starts_with('-') {
                         continue;
@@ -15159,6 +15686,19 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                 }
                 return GitContentPolicy::AllowLow;
             }
+            // H26: Implicit `--no-index` (two operands with at least one outside the work tree,
+            // or cwd outside a git repo) always floors at 85 (and outside/secret operands elevate
+            // further to 90/101 via direct-read and recursive walk checks).
+            if git_diff_is_effective_no_index(argv, ctx) {
+                return GitContentPolicy::Floor85;
+            }
+
+            let walk_started = ctx
+                .eval_state
+                .lock()
+                .ok()
+                .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
+                .unwrap_or_else(std::time::Instant::now);
 
             let mut has_summary_flag = false;
             let mut has_content_display_flag = false;
@@ -15166,6 +15706,9 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
             let mut has_colon_revision = false;
             let mut i = 0usize;
             while i < args.len() {
+                if (i & 63) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+                    return GitContentPolicy::Floor85;
+                }
                 let a = args[i];
                 if !a.starts_with('-') {
                     if !saw_dd && is_unambiguous_existing_worktree_path(a, ctx) {
@@ -15303,9 +15846,20 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
                     .map(String::as_str)
                     .collect();
                 let mut has_summary = false;
+                let mut stash_ref_count = 0usize;
                 for a in args {
                     if !a.starts_with('-') {
-                        // Allow stash ref positional like `stash@{0}`.
+                        let is_stash_ref = a == "stash"
+                            || (!a.is_empty() && a.bytes().all(|b| b.is_ascii_digit()))
+                            || a.strip_prefix("stash@{")
+                                .and_then(|r| r.strip_suffix('}'))
+                                .is_some_and(|d| {
+                                    !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit())
+                                });
+                        if !is_stash_ref || stash_ref_count >= 1 {
+                            return GitContentPolicy::Floor85;
+                        }
+                        stash_ref_count += 1;
                         continue;
                     }
                     let Some((_, is_summary)) = classify_git_stash_show_option(a) else {
@@ -15324,14 +15878,72 @@ fn classify_git_content_policy(argv: &[String], ctx: &MatchContext) -> GitConten
             _ => GitContentPolicy::AllowLow,
         },
 
+        // L7: `git restore --source=<rev>` / `-s <rev>` writes historical file contents from
+        // arbitrary revisions into the work tree -> always floor at 85.
+        Some("restore") => {
+            for arg in argv.iter().skip(2) {
+                let a = arg.as_str();
+                if a == "--" {
+                    break;
+                }
+                if a == "-s"
+                    || a == "--source"
+                    || a.starts_with("--source=")
+                    || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('s'))
+                {
+                    return GitContentPolicy::Floor85;
+                }
+            }
+            GitContentPolicy::AllowLow
+        }
+
+        // L7: `git checkout <rev> -- <paths>` (or `git checkout <rev> <path>` with 2+ pre-`--`
+        // positionals) writes historical file contents from `<rev>` into the work tree -> floor 85.
+        Some("checkout") => {
+            let mut saw_dd = false;
+            let mut pre_dd_positionals = 0usize;
+            let mut i = 2usize;
+            while i < argv.len() {
+                let a = argv[i].as_str();
+                if a == "--" {
+                    saw_dd = true;
+                    break;
+                }
+                if a.starts_with('-') {
+                    if matches!(a, "-b" | "-B" | "--orphan" | "--conflict") {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    continue;
+                }
+                pre_dd_positionals += 1;
+                i += 1;
+            }
+            if (saw_dd && pre_dd_positionals >= 1) || (!saw_dd && pre_dd_positionals >= 2) {
+                GitContentPolicy::Floor85
+            } else {
+                GitContentPolicy::AllowLow
+            }
+        }
+
         // `git blame`: strict H23 explicit-arity allowlist. NO revision allowed; exactly one
         // positional which must be an unambiguous existing work-tree path (or `-- <path>`).
         Some("blame") => {
+            let walk_started = ctx
+                .eval_state
+                .lock()
+                .ok()
+                .map(|mut s| *s.walk_started.get_or_insert_with(std::time::Instant::now))
+                .unwrap_or_else(std::time::Instant::now);
             let mut saw_dd = false;
             let mut pre_dd_positionals: Vec<&str> = Vec::new();
             let mut post_dd_positionals: Vec<&str> = Vec::new();
             let mut i = 2usize;
             while i < argv.len() {
+                if (i & 63) == 0 && walk_started.elapsed().as_millis() >= MAX_WALK_DURATION_MS {
+                    return GitContentPolicy::Floor85;
+                }
                 let a = argv[i].as_str();
                 if !saw_dd && a == "--" {
                     saw_dd = true;

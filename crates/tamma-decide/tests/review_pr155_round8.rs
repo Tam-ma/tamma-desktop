@@ -429,17 +429,23 @@ fn m1_recursive_secret_search_and_m2_ls_lr_and_low_pwd_home_taint() {
 
 #[test]
 fn over_raises_git_config_read_and_fact_gated_git_and_db_rules() {
-    // `git config` read-only queries -> `git.read` (1).
+    // `git config` read-only queries: allowlisted safe keys and `--local` reads -> `git.read` (1);
+    // default-scope listings / non-allowlisted keys read `~/.gitconfig` and floor at 85 (Round 14 H27).
     table(
-        "git config reads -> git.read (1)",
+        "git config safe / --local reads -> git.read (1)",
         &[
             ("git config user.name", "git.read", 1),
             ("git config --get user.name", "git.read", 1),
-            ("git config --get x", "git.read", 1),
             ("git config get user.name", "git.read", 1),
-            ("git config --list", "git.read", 1),
-            ("git config -l", "git.read", 1),
+            ("git config --local --list", "git.read", 1),
+            ("git config --local -l", "git.read", 1),
+            ("git config --local --get x", "git.read", 1),
         ],
+    );
+    floor(
+        "git config default-scope listings & unlisted keys >= 85 (R14 H27)",
+        85,
+        &["git config --get x", "git config --list", "git config -l"],
     );
     // `git config` writes stay at 85 (`git.config.local`) / 90 (`fs.write.git_hooks`) / 101 (`git.config.global`).
     table(
