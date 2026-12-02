@@ -390,3 +390,57 @@ fn an_agent_cannot_message_another_thread_until_the_tutorial_is_finished() {
     assert_eq!(items["messages"], json!([]), "{items}");
     h.end(join);
 }
+
+#[test]
+fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
+    // An agent's message arrived while automation was on (before an upgrade).
+    let h = Harness::new("automated");
+    let target = h.root("p");
+    let (_, token, join) = h.agent();
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+
+    // After the upgrade, nothing starts the target's turn by itself.
+    let (tx, started) = mpsc::channel();
+    let (finish, rx) = mpsc::channel::<()>();
+    let mut cfg = h.fx.config();
+    cfg.providers = Arc::new(Provider {
+        started: tx,
+        finish: Mutex::new(rx),
+    });
+    cfg.governance = Arc::new(TutorialUnfinished);
+    let t = Threads::open(cfg, h.fx.sink()).unwrap();
+    t.drive(&target).unwrap();
+    assert!(
+        started.recv_timeout(Duration::from_millis(300)).is_err(),
+        "no provider turn ran"
+    );
+    let thread = ok(&t, "thread.get", json!({"thread_id": target}))["thread"].clone();
+    assert!(
+        thread["last_error"]
+            .as_str()
+            .is_some_and(|n| n.contains("automation tutorial")),
+        "{thread}"
+    );
+
+    // A person's own message runs it.
+    ok(
+        &t,
+        "thread.queue",
+        json!({"thread_id": target, "text": "go ahead"}),
+    );
+    let t = Arc::new(t);
+    let driver = {
+        let t = t.clone();
+        let target = target.clone();
+        std::thread::spawn(move || t.drive(&target).unwrap())
+    };
+    // The person's message, and the agent's one queued before it, each take a turn.
+    let mut turns = Vec::new();
+    while let Ok(req) = started.recv_timeout(Duration::from_secs(2)) {
+        turns.push(req);
+        finish.send(()).unwrap();
+    }
+    driver.join().unwrap();
+    assert!(!turns.is_empty(), "the person's message ran the thread");
+}

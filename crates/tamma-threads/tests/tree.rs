@@ -1023,3 +1023,75 @@ fn try_again_skips_a_thread_its_rules_now_stop_and_never_resumes_a_cancelled_one
     assert_eq!(blocked.len(), 1);
     assert_eq!(blocked[0]["threadId"], second);
 }
+
+/// Before the automation tutorial is finished.
+#[derive(Debug)]
+struct TutorialUnfinished;
+impl tamma_threads::Governance for TutorialUnfinished {
+    fn decide(&self, _key: &str) -> &'static str {
+        "automated"
+    }
+    fn automation_on(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn a_woken_parent_does_not_run_at_startup_before_the_tutorial() {
+    for automation_on in [false, true] {
+        let fx = Fx::new();
+        let parent;
+        {
+            let t = fx.threads();
+            parent = root(&fx, &t, false);
+            let worker = ok(
+                &t,
+                "thread.delegate",
+                json!({"parent_thread_id": parent, "role": "planner", "task": "Plan sprints"}),
+            )["thread"]["thread_id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            // The person asked the parent something before the restart.
+            ok(
+                &t,
+                "thread.queue",
+                json!({"thread_id": parent, "text": "Then summarise the plan"}),
+            );
+            // The child finishes, but the parent's wake is not processed before the restart.
+            fx.faults.arm("wake.before_process", 1000);
+            ok(&t, "thread.drive", json!({"thread_id": worker}));
+            assert_eq!(state(&t, &parent), "waiting_for_children");
+        }
+        fx.faults.arm("wake.before_process", 0);
+
+        let mut cfg = fx.config();
+        cfg.auto_drive = true;
+        if !automation_on {
+            cfg.governance = std::sync::Arc::new(TutorialUnfinished);
+        }
+        let t = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+        let kicked = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = kicked.clone();
+        t.set_kicker(std::sync::Arc::new(move |id: String| {
+            sink.lock().unwrap().push(id);
+        }));
+        assert_eq!(t.recover().unwrap()["woken_parents"], 1);
+        let kicked = kicked.lock().unwrap().clone();
+        let note = get(&t, &parent)["thread"]["last_error"].clone();
+        if automation_on {
+            assert_eq!(
+                kicked,
+                vec![parent.clone()],
+                "control: the parent carries on"
+            );
+        } else {
+            assert!(kicked.is_empty(), "nothing runs by itself: {kicked:?}");
+            assert!(
+                note.as_str()
+                    .is_some_and(|n| n.contains("automation tutorial")),
+                "{note}"
+            );
+        }
+    }
+}

@@ -84,6 +84,7 @@ struct Script {
     steers: Vec<String>,
     login: Option<LoginScript>,
     models: Option<Result<Vec<String>, ProviderError>>,
+    probe_runs_model: bool,
     auth: Option<AuthStatus>,
     mcp_seen: Vec<Vec<String>>,
 }
@@ -138,6 +139,7 @@ impl ScriptedAccount {
                 steers: Vec::new(),
                 login: None,
                 models: None,
+                probe_runs_model: false,
                 auth: None,
                 mcp_seen: Vec::new(),
             }),
@@ -161,6 +163,11 @@ impl ScriptedAccount {
     /// Sets what quiet usage probes return.
     pub fn set_probe(&self, result: Result<UsageSnapshot, ProviderError>) {
         self.lock().probe = Some(result);
+    }
+
+    /// Makes the usage probe count as starting the model (as Claude Code's does).
+    pub fn set_probe_runs_model(&self, runs_model: bool) {
+        self.lock().probe_runs_model = runs_model;
     }
 
     pub fn set_capabilities(&self, caps: Capabilities) {
@@ -410,6 +417,10 @@ impl ProviderDriver for ScriptedDriver {
             exec.sink.on_event(TurnEvent::TurnFailed(e.clone()));
         }
         result
+    }
+
+    fn probe_runs_model(&self) -> bool {
+        self.account.lock().probe_runs_model
     }
 
     fn probe_usage(&self, ctx: &DriverContext) -> Result<UsageSnapshot, ProviderError> {

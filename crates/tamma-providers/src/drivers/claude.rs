@@ -1298,6 +1298,11 @@ impl ProviderDriver for ClaudeDriver {
         report
     }
 
+    /// The probe starts `claude -p`, which can count against the plan.
+    fn probe_runs_model(&self) -> bool {
+        true
+    }
+
     /// Ask the CLI for the same subscription windows as its usage view. No user frame.
     fn probe_usage(
         &self,

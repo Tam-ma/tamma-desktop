@@ -494,6 +494,35 @@ pub(crate) fn create_task(
     get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
 }
 
+/// Cancels the pending task of one bookmark, if any (its question no longer needs an answer).
+pub(crate) fn cancel_task_for_bookmark(
+    conn: &Connection,
+    bookmark_id: &str,
+    now: &str,
+) -> Result<()> {
+    let Some((task_id, workflow_id)) = conn
+        .query_row(
+            "SELECT task_id, workflow_id FROM tasks WHERE bookmark_id = ?1 AND state = 'pending'",
+            [bookmark_id],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE tasks SET state = 'cancelled', revision = revision + 1, updated_at = ?2 WHERE task_id = ?1",
+        params![task_id, now],
+    )?;
+    ev(
+        "TASK.GATE.CANCELLED",
+        json!({"task_id": task_id, "status": "cancelled", "workflow_id": workflow_id}),
+    )
+    .tag("workflowId", &workflow_id)
+    .emit(conn)?;
+    Ok(())
+}
+
 /// Cancels every pending task of a workflow (cancel / generation bump).
 pub(crate) fn cancel_tasks(conn: &Connection, workflow_id: &str, now: &str) -> Result<usize> {
     let ids: Vec<String> = {

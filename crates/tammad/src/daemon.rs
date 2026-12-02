@@ -214,6 +214,8 @@ pub enum StartError {
 pub struct RunningDaemon {
     #[cfg(test)]
     pub(crate) decision_port: Option<Arc<dyn tamma_decide::DecisionEngine>>,
+    #[cfg(test)]
+    pub(crate) state: Arc<ServerState>,
     pub info: PidInfo,
     user_session_secret: crate::ipc::UserSessionSecret,
     shutdown: CancellationToken,
@@ -468,10 +470,14 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     tracing::info!(pid = info.pid, endpoint = %info.endpoint.display(), store_id = %info.store_id, "tammad ready");
     #[cfg(test)]
     let decision_port = state.providers.as_ref().map(|hub| hub.decisions.clone());
+    #[cfg(test)]
+    let test_state = state.clone();
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,
+        #[cfg(test)]
+        state: test_state,
         info,
         user_session_secret,
         shutdown,
@@ -987,20 +993,43 @@ fn start_limits_background(
                 _ = shutdown.cancelled() => break,
                 _ = interval.tick() => {
                     let state = state.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        // Fresh readings first; then only work waiting on an account that can
-                        // run again resumes (the hub decides, per account).
-                        let Some(hub) = state.providers.clone() else {
-                            return;
-                        };
-                        hub.recheck_stale();
-                        crate::ipc::providers::resume_waiting_work(&state, &hub);
-                    })
-                    .await;
+                    let _ = tokio::task::spawn_blocking(move || limits_tick(&state)).await;
                 }
             }
         }
     });
+}
+
+/// One background limits tick. Fresh readings first; then only work waiting on an account that
+/// can run again resumes (the hub decides, per account).
+///
+/// Until the automation tutorial is finished, only plain account reads run (model lists and
+/// limit reads over HTTP, which show accounts and take no action): a re-check that starts the
+/// model is skipped, and waiting work is not resumed. Finishing the tutorial resumes it.
+pub(crate) fn limits_tick(state: &ServerState) -> LimitsTick {
+    let Some(hub) = state.providers.clone() else {
+        return LimitsTick::NoAccounts;
+    };
+    let automation_on = state
+        .workflows
+        .as_ref()
+        .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false));
+    if !automation_on {
+        hub.recheck_stale_without_model();
+        return LimitsTick::ReadsOnly;
+    }
+    hub.recheck_stale();
+    crate::ipc::providers::resume_waiting_work(state, &hub);
+    LimitsTick::Full
+}
+
+/// What a limits tick did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LimitsTick {
+    NoAccounts,
+    /// The automation tutorial is not finished: plain reads only, nothing resumed.
+    ReadsOnly,
+    Full,
 }
 
 /// The D2-6 watchdog: periodic health checks that heal what is healable.
@@ -1124,6 +1153,41 @@ async fn serve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Until the automation tutorial is finished, the background limits tick only reads
+    /// accounts: it neither starts a model to re-check a limit nor resumes waiting work.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_limits_tick_only_reads_until_the_tutorial_is_finished() {
+        let dir = tempfile::Builder::new().prefix("dl").tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let mut config = DaemonConfig::new(root);
+        config.schedule_tick = None;
+        let daemon = crate::start(config).await.unwrap();
+        let tick = |state: Arc<ServerState>| async move {
+            tokio::task::spawn_blocking(move || limits_tick(&state))
+                .await
+                .unwrap()
+        };
+        assert_eq!(tick(daemon.state.clone()).await, LimitsTick::ReadsOnly);
+        let ticks: Vec<serde_json::Value> = tamma_workflows::tutorial::STATEMENTS
+            .iter()
+            .map(|(screen, statement)| {
+                serde_json::json!({"screen": screen, "statement": statement, "at": "2026-12-01T10:00:00Z"})
+            })
+            .collect();
+        daemon
+            .state
+            .workflows
+            .as_ref()
+            .unwrap()
+            .governance_tutorial_complete(
+                serde_json::json!({"version": tamma_workflows::tutorial::TUTORIAL_VERSION, "level": 75, "ticks": ticks}),
+                "local:test",
+            )
+            .unwrap();
+        assert_eq!(tick(daemon.state.clone()).await, LimitsTick::Full);
+        daemon.shutdown().await;
+    }
 
     #[test]
     fn tamma_cli_resolution_prefers_explicit_then_sibling() {

@@ -1523,12 +1523,39 @@ async fn before_the_tutorial_nothing_runs_by_itself() {
     assert_eq!(s["status"], "waiting", "{s}");
     assert!(fx.agent.calls().is_empty() && fx.forge.performed().is_empty());
 
-    // Finishing the tutorial, then approving the held step, lets the same run carry on.
+    // Finishing the tutorial lets the same run carry on. If the run is driven again (the
+    // restart's background recovery can land after this), the held question closes by itself;
+    // otherwise the person answers it.
     let done = call(&mut c, "governance.tutorial.complete", complete).await;
     assert_eq!(done["status"]["completed"], true, "{done}");
-    let task = first_task(&mut c, &id).await;
-    let r = call(&mut c, "task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "tutorial-accept-1", "response": "accept"})).await;
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut answered = false;
+    let s = loop {
+        let s = settle(&mut c, &id).await;
+        if s["status"] != "waiting" || Instant::now() > deadline {
+            break s;
+        }
+        let task = first_task(&mut c, &id).await;
+        if !answered && !task.is_null() {
+            assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+            match c.call("task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "tutorial-accept-1", "response": "accept"})).await {
+                Ok(r) => assert_ne!(r["workflow"]["status"], "failed", "{r}"),
+                // The background drive closed the question first.
+                Err(e) => {
+                    let rpc = e.rpc().cloned().expect("task.respond: not an RPC error");
+                    assert_eq!(stable(&rpc), Some("TASK.REVISION.CONFLICT"), "{rpc:?}");
+                    assert_eq!(rpc.data.as_ref().unwrap()["state"], "cancelled", "{rpc:?}");
+                }
+            }
+            answered = true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(s["status"], "completed", "{s}");
+    assert!(
+        first_task(&mut c, &id).await.is_null(),
+        "no stale question is left"
+    );
     assert_eq!(fx.forge.performed().len(), 3);
     daemon.shutdown().await;
 }

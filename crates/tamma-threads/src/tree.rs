@@ -1294,7 +1294,14 @@ impl Threads {
                 }
             }
         }
+        // Carrying on once the children finish is work nobody asked for at that moment: it
+        // waits until the automation tutorial is finished (a message from the person runs it).
+        let automation_on = !self.cfg.auto_drive || self.cfg.governance.automation_on();
         for t in kicks {
+            if !automation_on {
+                self.note_resume_blocked(&t, crate::service::TUTORIAL_WAIT)?;
+                continue;
+            }
             self.kick(&t);
         }
         Ok(woken)

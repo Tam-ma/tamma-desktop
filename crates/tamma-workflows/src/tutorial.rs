@@ -138,17 +138,20 @@ pub fn automation_allowed(conn: &Connection) -> Result<bool> {
 /// The state the app needs to decide what to show.
 pub fn status_json(record: Option<&TutorialRecord>) -> Value {
     let done = satisfies(record);
+    // Only a well-formed record counts as finished before. A malformed one is treated as
+    // none: the person sees the full tutorial, and nothing from it (such as its level) is used.
+    let prior = record.filter(|r| well_formed(r));
     json!({
         "version": TUTORIAL_VERSION,
         "required_version": TUTORIAL_REQUIRED_VERSION,
         "completed": done,
         // A finished but outdated tutorial is shown again as a short update.
-        "needs_update": record.is_some() && !done,
-        "completed_version": record.map(|r| r.version),
-        "completed_at": record.map(|r| r.completed_at.clone()),
-        "level": record.map(|r| r.level),
+        "needs_update": prior.is_some() && !done,
+        "completed_version": prior.map(|r| r.version),
+        "completed_at": prior.map(|r| r.completed_at.clone()),
+        "level": prior.map(|r| r.level),
         "automation_paused": !done,
-        "saved_to": if record.is_some_and(|r| r.synced_to_account) { "account" } else { "this_computer" },
+        "saved_to": if prior.is_some_and(|r| r.synced_to_account) { "account" } else { "this_computer" },
     })
 }
 

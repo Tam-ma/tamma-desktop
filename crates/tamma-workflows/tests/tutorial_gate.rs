@@ -193,7 +193,7 @@ fn an_older_required_version_turns_automation_off_until_the_update() {
     let old = TutorialRecord {
         version: tutorial::TUTORIAL_REQUIRED_VERSION - 1,
         level: 75,
-        ticks: vec![],
+        ticks: serde_json::from_value(ticks()).unwrap(),
         completed_at: "2026-11-01T00:00:00.000Z".into(),
         completed_by: "local-uid:501".into(),
         synced_to_account: false,
@@ -203,6 +203,8 @@ fn an_older_required_version_turns_automation_off_until_the_update() {
     assert_eq!(status["completed"], false);
     assert_eq!(status["needs_update"], true);
     assert_eq!(status["automation_paused"], true);
+    // The short update starts on the level the person had.
+    assert_eq!(status["level"], 75);
 
     // Stored on disk, the old record gates decisions just like no record.
     let h = Harness::new();
@@ -466,10 +468,96 @@ fn a_record_with_missing_ticks_or_bad_times_does_not_count() {
     record.ticks.pop();
     put(&conn, &record);
     assert!(!tutorial::automation_allowed(&conn).unwrap());
+    // A malformed record is shown as never finished: the full tutorial, not the short update,
+    // and none of its values are reused.
+    let status = tutorial::status_json(tutorial::record(&conn).unwrap().as_ref());
+    assert_eq!(status["completed"], false, "{status}");
+    assert_eq!(status["needs_update"], false, "{status}");
+    assert!(status["level"].is_null(), "{status}");
+    assert!(status["completed_version"].is_null(), "{status}");
     conn.execute(
         "UPDATE meta SET value = '{not json' WHERE key = 'automation_tutorial'",
         [],
     )
     .unwrap();
     assert!(!tutorial::automation_allowed(&conn).unwrap());
+}
+
+/// Starts a run before the tutorial is finished and approves every question until the run
+/// reaches its done check, which then asks to run. Returns the run and that question.
+fn run_to_completion_hold(
+    h: &Harness,
+    repo: &std::path::Path,
+) -> (tamma_workflows::Workflows, String, Value) {
+    let wf = h.open_before_tutorial();
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true]);
+    let s = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-7", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"], "title": "Add greeting"}), "local:test").unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    for _ in 0..80 {
+        let task = pending_task(&wf, &id);
+        assert!(
+            task.is_object(),
+            "the run stopped without reaching its done check: {}",
+            status(&wf, &id)
+        );
+        if task["subject"]["id"] == "completion" {
+            assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+            assert_eq!(status(&wf, &id)["status"], "waiting");
+            return (wf, id, task);
+        }
+        respond(&wf, &task, "accept", json!({}));
+    }
+    panic!("too many questions");
+}
+
+#[test]
+fn approving_the_done_check_before_the_tutorial_runs_it_and_completes() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, id, task) = run_to_completion_hold(&h, &repo);
+    let r = respond(&wf, &task, "accept", json!({}));
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert!(wf.task_inbox(json!({"workflow_id": id})).unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+}
+
+#[test]
+fn declining_the_done_check_before_the_tutorial_stops_the_run() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, id, task) = run_to_completion_hold(&h, &repo);
+    let runs_before = h.runner.calls().len();
+    let r = respond(&wf, &task, "reject", json!({}));
+    assert_eq!(r["workflow"]["status"], "rejected", "{r}");
+    assert_eq!(status(&wf, &id)["status"], "rejected");
+    assert_eq!(
+        h.runner.calls().len(),
+        runs_before,
+        "no tests ran after the person said no"
+    );
+    assert_eq!(h.events_of("WORKFLOW.RUN.REJECTED").len(), 1);
+}
+
+#[test]
+fn finishing_the_tutorial_lets_a_held_done_check_run_without_a_stale_question() {
+    let (h, repo) = Harness::new().with_git();
+    let (wf, id, _task) = run_to_completion_hold(&h, &repo);
+    wf.governance_tutorial_complete(complete(75), "local-uid:501")
+        .unwrap();
+    let out = wf.drive(&id).unwrap();
+    assert_eq!(status(&wf, &id)["status"], "completed", "{out:?}");
+    assert!(
+        wf.task_inbox(json!({"workflow_id": id})).unwrap()["tasks"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "the held question was closed"
+    );
 }
