@@ -89,6 +89,7 @@ struct RunState {
     last_verify: Option<StepDirective>,
     last_sync: Option<StepDirective>,
     sync_loops: u8,
+    repair_loops: u8,
 }
 
 #[derive(Debug, Default)]
@@ -808,6 +809,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             last_verify,
             last_sync,
             sync_loops: 0,
+            repair_loops: 0,
         },
     );
     let token = mint(st, &run_id);
@@ -891,6 +893,41 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
         )
     };
+    if req.stage_id == "verify" && req.receipt.status == ReceiptStatus::NeedsRevision {
+        if let Some(r) = st.runs.get_mut(&run_id) {
+            if r.repair_loops < 1 {
+                if let Some(mut verify) = r.last_verify.clone() {
+                    r.repair_loops += 1;
+                    let base_seq = req.step_seq;
+                    let repair = directive(
+                        &ctx.marker,
+                        base_seq + 1,
+                        "repair",
+                        Role::Repairer,
+                        vec![
+                            ExactCall::ProviderTurn {
+                                role: Role::Repairer,
+                                tier: ModelTier::Balanced,
+                                allowed_tools: vec![
+                                    "read_file".into(),
+                                    "search".into(),
+                                    "edit_file".into(),
+                                    "run_tests".into(),
+                                ],
+                                max_turns: 40,
+                            },
+                            ExactCall::GitAction {
+                                action_key: "commit".into(),
+                            },
+                        ],
+                    );
+                    verify.step_seq = base_seq + 2;
+                    r.steps.push_front(verify);
+                    r.steps.push_front(repair);
+                }
+            }
+        }
+    }
     if req.stage_id == "sync" {
         if req.receipt.status == ReceiptStatus::Blocked {
             let token = mint(st, &run_id);
@@ -984,6 +1021,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         last_verify: None,
                         last_sync: None,
                         sync_loops: 0,
+                        repair_loops: 0,
                     },
                 );
                 let token = mint(st, &child_id);

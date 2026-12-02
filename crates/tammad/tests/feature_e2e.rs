@@ -982,3 +982,115 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
     );
     daemon.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "SYNC-REPAIR-MARKER";
+    const UPSTREAM_MARKER: &str = "UPSTREAM-ONLY-DIFF-LINE";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    mock.set_playbook("issue-to-pr", sync_playbook(false), MARKER);
+    let home = Home::new();
+    // Passes before sync (when upstream-only.txt is absent), fails after sync until repair updates
+    // change.txt to `v2-repaired`.
+    let verify = "const fs = require('fs');
+                  const val = fs.readFileSync('change.txt','utf8');
+                  const want = fs.existsSync('upstream-only.txt') ? 'v2-repaired' : 'v1-before-sync';
+                  require('node:assert/strict').equal(val, want);";
+    let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    attach_origin_and_push_base_commit(&home, &repo, Some(("upstream-only.txt", UPSTREAM_MARKER)));
+
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## implement","files":{"change.txt":"v1-before-sync"}},
+            {"match":"## repair","files":{"change.txt":"v2-repaired"}},
+            {"match":"## review","reply":{"verdict":"approve","issues":[]}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+
+    let started = call(
+        &mut c,
+        "workflow.start",
+        json!({
+            "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Sync then repair",
+            "wait":false, "test_command":["node","verify.js"]
+        }),
+    )
+    .await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["status"], "completed", "{run}");
+
+    let step_reqs: Vec<_> = mock
+        .request_bodies()
+        .into_iter()
+        .filter(|b| b.get("stage_id").is_some())
+        .collect();
+    let stages: Vec<&str> = step_reqs
+        .iter()
+        .map(|b| b["stage_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        stages,
+        vec![
+            "implement",
+            "verify",
+            "sync",
+            "verify",
+            "repair",
+            "verify",
+            "sync",
+            "review"
+        ]
+    );
+
+    let calls = fake_provider::calls(home.dir.path());
+    let review_call = calls
+        .iter()
+        .find(|t| {
+            t["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("## review"))
+        })
+        .expect("missing cloud review turn");
+    let review_prompt = review_call["prompt"].as_str().unwrap();
+    assert!(
+        review_prompt.contains("v2-repaired") && review_prompt.contains("change.txt"),
+        "review diff must include the run's own changes: {review_prompt}"
+    );
+    assert!(
+        !review_prompt.contains(UPSTREAM_MARKER) && !review_prompt.contains("upstream-only.txt"),
+        "review diff must exclude upstream changes merged during sync: {review_prompt}"
+    );
+    daemon.shutdown().await;
+}

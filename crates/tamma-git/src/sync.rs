@@ -212,23 +212,30 @@ impl Workspace {
                     reason: "remote ref is missing branch name".into(),
                 });
             };
-            self.fetch_remote_branch(wt, remote, remote_branch)?;
+            // Best-effort fetch: if offline, missing credentials, or the remote is unreachable,
+            // fall back to the existing remote-tracking ref and only fail if nothing resolves.
+            let _ = self.fetch_remote_branch(wt, remote, remote_branch);
             return self.resolve_oid(wt, &normalized);
         }
 
         if let Some(local_branch) = normalized.strip_prefix("refs/heads/") {
             if let Some((remote, remote_branch)) = self.remote_for_branch(wt, local_branch)? {
-                self.fetch_remote_branch(wt, &remote, &remote_branch)?;
                 let remote_ref = format!("refs/remotes/{remote}/{remote_branch}");
-                let remote_oid = self.resolve_oid(wt, &remote_ref)?;
-                if let Ok(local_oid) = self.resolve_oid(wt, &normalized) {
-                    if local_oid != remote_oid
-                        && self.git.is_ancestor(wt, &remote_oid, &local_oid)?
-                    {
-                        return Ok(local_oid);
+                let _ = self.fetch_remote_branch(wt, &remote, &remote_branch);
+                let remote_oid = self.resolve_oid(wt, &remote_ref).ok();
+                let local_oid = self.resolve_oid(wt, &normalized).ok();
+                return match (remote_oid, local_oid) {
+                    (Some(r), Some(l)) => {
+                        if l != r && self.git.is_ancestor(wt, &r, &l)? {
+                            Ok(l)
+                        } else {
+                            Ok(r)
+                        }
                     }
-                }
-                return Ok(remote_oid);
+                    (Some(r), None) => Ok(r),
+                    (None, Some(l)) => Ok(l),
+                    (None, None) => self.resolve_oid(wt, &normalized),
+                };
             }
             return self.resolve_oid(wt, &normalized);
         }

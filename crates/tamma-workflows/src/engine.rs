@@ -3127,10 +3127,26 @@ impl Workflows {
             ws.pin_reviewed(&cp, &head).map_err(git_err)?;
             head
         };
+        let previous_base = self.read(|c| {
+            Ok(load_workflow(c, &wf.workflow_id)?
+                .outputs
+                .get("implement")
+                .and_then(|v| v["base_oid"].as_str())
+                .map(str::to_owned))
+        })?;
+        let base_oid = match previous_base {
+            Some(prev)
+                if tamma_git::runner::is_full_oid(&prev)
+                    && ws.git().is_ancestor(&root, &prev, parent).unwrap_or(false) =>
+            {
+                prev
+            }
+            _ => rec.resolved_base_oid.clone(),
+        };
         let change = json!({
             "head": head,
             "tree": snap.tree,
-            "base_oid": rec.resolved_base_oid,
+            "base_oid": base_oid,
             "base_branch": rec.resolved_base_ref,
             "worktree_id": rec.worktree_id,
             "branch": rec.branch
