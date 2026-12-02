@@ -1098,6 +1098,14 @@ impl Workflows {
     /// finishes or stops (once per change of status), and settles closes a restart cut off.
     /// Called by the host's ticker.
     pub fn intake_tick(&self) -> Result<Value> {
+        // Posting progress, closing issues and starting queued work wait for the automation
+        // tutorial; the changes are still there to report once it is finished.
+        if !self.unprompted_work_allowed()? {
+            return Ok(json!({
+                "updated": [], "checked": [], "settled": 0, "recovered": 0, "started": [],
+                "held": "tutorial",
+            }));
+        }
         // Verdicts first: a run whose check is already recorded (say the engine was cut off
         // right after committing it) goes straight to its result, with no "finished" note.
         let checked = self.intake_apply_completion_checks()?;

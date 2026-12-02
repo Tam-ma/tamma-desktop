@@ -240,14 +240,25 @@ export interface Progress {
   /** When each statement was ticked. */
   ticks: Partial<Record<TickScreen, string>>;
   sliderMoved: boolean;
-  practice: { approved: boolean; declined: boolean };
+  /** Screen 7: the answer given on each practice request, by request. */
+  practice: Partial<Record<PracticeId, "approved" | "declined">>;
   /** Screen 8: the warning was opened, then closed without saving. */
   overrideSeen: boolean;
   level: number;
 }
 
 export function freshProgress(defaultLevel = 75): Progress {
-  return { ticks: {}, sliderMoved: false, practice: { approved: false, declined: false }, overrideSeen: false, level: defaultLevel };
+  return { ticks: {}, sliderMoved: false, practice: {}, overrideSeen: false, level: defaultLevel };
+}
+
+/** Screen 7's two practice requests. One must be approved and the other declined. */
+export const PRACTICE_IDS = ["push", "command"] as const;
+export type PracticeId = (typeof PRACTICE_IDS)[number];
+
+/** One request approved and a different one declined. */
+export function practiceDone(answers: Progress["practice"]): boolean {
+  const given = PRACTICE_IDS.map((id) => answers[id]);
+  return given.includes("approved") && given.includes("declined");
 }
 
 /** Whether screen `n` has had its action, so the next one may open. */
@@ -262,7 +273,7 @@ export function canAdvance(n: number, p: Progress): boolean {
     case "slider":
       return p.sliderMoved;
     case "practice":
-      return p.practice.approved && p.practice.declined;
+      return practiceDone(p.practice);
     case "override":
       return p.overrideSeen;
     case "choose":

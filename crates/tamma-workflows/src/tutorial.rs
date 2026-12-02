@@ -12,13 +12,30 @@
 //!
 //! **Where it is saved.** The Tamma AI account has no account-document API yet, so the record
 //! is kept on this computer, in the workflow database (`meta` row [`META_KEY`]). See
-//! [`account_sync_hook`] for the one place account sync plugs in.
+//! [`account_sync_hook`] for the one place account sync plugs in. The record is checked again
+//! every time it is read ([`satisfies`]), so a hand-written or damaged row turns nothing on. It
+//! is not a security boundary: a process running as the same user can already change the
+//! level in the same database. That waits for the sandbox and account sync.
+//!
+//! **Work nobody asked for.** [`Workflows::unprompted_work_allowed`] is the one check every
+//! path that starts work by itself goes through: the background ticks (schedules, watchers,
+//! offline peer messages, issue progress), restart recovery, wake-ups, peer wakes and every
+//! workflow stage. While it says no, that work waits; nothing is dropped or failed.
 //!
 //! **Where the lists come from.** The screens that show what runs and what asks at a level
 //! (4, 5, 11 and 12) and the always-ask list (6) are built from the action matrix's levels,
 //! never written into the app. They read it through one function, [`shipped_matrix`], which
-//! today returns a trimmed v2 fixture (`tutorial-matrix-v2.toml`). When the shipped v2 matrix
-//! lands (`tamma_decide::matrix`), one `use` line at the top of this module switches to it.
+//! today returns a trimmed v2 fixture (`tutorial-matrix-v2.toml`). The app's tests and demo
+//! mode read the same levels from a generated file, `tutorial-levels.json`, which a test keeps
+//! equal to [`levels_json`].
+//!
+//! To switch to the shipped v2 matrix once `tamma_decide::matrix` lands:
+//! 1. Replace the `pub use self::fixture::shipped_matrix;` line below with
+//!    `pub use tamma_decide::matrix::shipped_matrix;`.
+//! 2. Delete the `fixture` module and `tutorial-matrix-v2.toml`.
+//! 3. Run `UPDATE_TUTORIAL_LEVELS=1 cargo test -p tamma-workflows --test tutorial_levels`.
+//!    It rewrites `apps/desktop/src/test/fixtures/tutorial-levels.json` only if the levels
+//!    differ.
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -51,6 +68,12 @@ pub const STATEMENTS: &[(u8, &str)] =
 
 const MAX_TIME_LEN: usize = 40;
 
+/// Whether `at` is an RFC 3339 time of a sensible length.
+fn valid_time(at: &str) -> bool {
+    at.len() <= MAX_TIME_LEN
+        && time::OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).is_ok()
+}
+
 /// One ticked statement.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -81,9 +104,30 @@ pub fn record(conn: &Connection) -> Result<Option<TutorialRecord>> {
     Ok(meta(conn, META_KEY)?.and_then(|raw| serde_json::from_str(&raw).ok()))
 }
 
-/// Whether the record lets automation run.
+/// Whether the record lets automation run: a current enough version, and a complete record.
+/// Anything missing or malformed fails closed.
 pub fn satisfies(record: Option<&TutorialRecord>) -> bool {
-    record.is_some_and(|r| r.version >= TUTORIAL_REQUIRED_VERSION)
+    record.is_some_and(|r| r.version >= TUTORIAL_REQUIRED_VERSION && well_formed(r))
+}
+
+/// Every statement ticked exactly once at a real time (with today's wording for today's
+/// version), a level in range, and when and by whom it was finished.
+fn well_formed(r: &TutorialRecord) -> bool {
+    r.level <= 100
+        && valid_time(&r.completed_at)
+        && !r.completed_by.trim().is_empty()
+        && r.ticks.len() == STATEMENTS.len()
+        && STATEMENTS.iter().all(|(screen, statement)| {
+            let mut on_screen = r.ticks.iter().filter(|t| t.screen == *screen);
+            match (on_screen.next(), on_screen.next()) {
+                (Some(t), None) => {
+                    valid_time(&t.at)
+                        && !t.statement.is_empty()
+                        && (r.version != TUTORIAL_VERSION || t.statement == *statement)
+                }
+                _ => false,
+            }
+        })
 }
 
 /// Whether anything may run by itself on this computer.
@@ -153,13 +197,10 @@ pub(crate) fn validate(p: &CompleteParams) -> Result<()> {
             );
         }
     }
-    if p.ticks
-        .iter()
-        .any(|t| t.at.trim().is_empty() || t.at.len() > MAX_TIME_LEN)
-    {
+    if p.ticks.iter().any(|t| !valid_time(&t.at)) {
         return refuse(
             "TUTORIAL.TICKS",
-            "each tick needs the time it was made".into(),
+            "each tick needs the time it was made, as an RFC 3339 time".into(),
         );
     }
     Ok(())
@@ -181,6 +222,55 @@ pub(crate) fn store(conn: &Connection, record: &TutorialRecord) -> Result<()> {
 /// `synced_to_account`, and on start pull it so a second device does not repeat the
 /// tutorial. No such endpoint exists today, so the record stays on this computer.
 pub(crate) fn account_sync_hook(_record: &TutorialRecord) {}
+
+impl crate::service::Workflows {
+    /// The one gate for work nobody asked for: model turns, network actions and remote polls
+    /// that start by themselves (ticks, recovery, wake-ups, peer wakes, workflow stages). It
+    /// says no until the automation tutorial is finished; callers leave that work waiting.
+    pub fn unprompted_work_allowed(&self) -> Result<bool> {
+        self.read(automation_allowed)
+    }
+}
+
+/// The wording the app sends with an unfinished-tutorial refusal.
+pub const REQUIRED_MESSAGE: &str =
+    "Finish the automation tutorial in Tamma Desktop first. Until then, Tamma asks before everything it does.";
+
+/// Test support: records the tutorial as finished in the workflow database under `dir`
+/// (`TAMMA_HOME/workflows`), with a complete record at level 75, as the app would. Test
+/// harnesses use it because most tests are about what runs. Like any process running as the
+/// same user, it can write this row; see the module notes.
+#[doc(hidden)]
+pub mod testing {
+    use std::path::Path;
+
+    /// Writes a complete finished-tutorial record. Creates the `meta` table if the database is
+    /// new; the workflow database's migrations create the rest on first open.
+    pub fn seed_finished(dir: &Path) -> crate::Result<()> {
+        std::fs::create_dir_all(dir).map_err(|e| crate::WorkflowError::internal(e.to_string()))?;
+        let conn = rusqlite::Connection::open(dir.join("workflows.sqlite"))?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let at = "2026-11-28T00:00:00.000Z";
+        let record = super::TutorialRecord {
+            version: super::TUTORIAL_VERSION,
+            level: 75,
+            ticks: super::STATEMENTS
+                .iter()
+                .map(|(screen, statement)| super::TutorialTick {
+                    screen: *screen,
+                    statement: (*statement).to_owned(),
+                    at: at.to_owned(),
+                })
+                .collect(),
+            completed_at: at.to_owned(),
+            completed_by: "local:test".to_owned(),
+            synced_to_account: false,
+        };
+        super::store(&conn, &record)
+    }
+}
 
 /// The v2 matrix as the tutorial reads it: the levels, descriptions and locks from the
 /// shipped matrix (or, until it lands, the fixture). The app builds every list from this.

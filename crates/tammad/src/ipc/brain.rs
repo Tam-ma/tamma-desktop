@@ -96,6 +96,19 @@ pub(crate) async fn dispatch(
         "brain.device.revoke" => brain.revoke_device(params(raw)?).await,
         "brain.run.start" => {
             let p = params(raw)?;
+            // Until the automation tutorial is finished, nothing is sent to Tamma AI and no run
+            // starts: its steps could only be refused one by one. Say so up front instead.
+            if !state
+                .workflows
+                .as_ref()
+                .is_some_and(|w| w.unprompted_work_allowed().unwrap_or(false))
+            {
+                return Err(RpcError::new(
+                    ErrorCode::Conflict,
+                    tamma_workflows::tutorial::REQUIRED_MESSAGE,
+                )
+                .with_data(json!({"code": "TUTORIAL.REQUIRED"})));
+            }
             // Tamma AI's own checks first; then its steps run on the accounts, as the roles a
             // `tamma-ai.*` workflow also needs ranked.
             brain.check_can_run().map_err(rpc_error)?;

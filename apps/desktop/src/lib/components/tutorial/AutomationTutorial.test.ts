@@ -45,9 +45,9 @@ async function setup(levels?: unknown) {
   return { daemon, tutorial };
 }
 
-const step = () => Number(screen.getByTestId("automation-tutorial").dataset.screen);
+const step = () => Number(screen.getByTestId("automation-tutorial").dataset["screen"]);
 const cont = () => screen.getByTestId("tutorial-continue");
-const ids = (list: HTMLElement) => within(list).queryAllByRole("listitem").map((li) => li.dataset.action).filter(Boolean);
+const ids = (list: HTMLElement) => within(list).queryAllByRole("listitem").map((li) => li.dataset["action"]).filter(Boolean);
 
 async function advance(): Promise<void> {
   const before = step();
@@ -164,6 +164,35 @@ describe("AutomationTutorial", () => {
     expect(within(lists).getByText("Deploying to QA")).toBeInTheDocument();
   });
 
+  it("needs two different practice requests on screen 7, and keeps the answers when going back", async () => {
+    const { tutorial } = await setup();
+    tutorial.index = 6;
+    const push = await screen.findByTestId("practice-push");
+    await fireEvent.click(within(push).getByRole("button", { name: /approve/i }));
+    await fireEvent.click(within(push).getByRole("button", { name: /decline/i }));
+    // One card approved then declined is still one card.
+    expect(cont()).toBeDisabled();
+    await fireEvent.click(within(screen.getByTestId("practice-command")).getByRole("button", { name: /approve/i }));
+    expect(cont()).toBeEnabled();
+    await fireEvent.click(screen.getByTestId("tutorial-back"));
+    await waitFor(() => expect(step()).toBe(6));
+    await advance();
+    expect(screen.getByTestId("practice-push").dataset["answer"]).toBe("declined");
+    expect(screen.getByTestId("practice-command").dataset["answer"]).toBe("approved");
+    expect(cont()).toBeEnabled();
+  });
+
+  it("starts an update on the person's own level, not the default", async () => {
+    const daemon = fakeDaemon();
+    const base = daemon.call;
+    daemon.call = (async (op: DaemonOp) => (op.op === "governance_tutorial_status" ? { ...PAUSED, needs_update: true, completed_version: 0, level: 40 } : base(op))) as typeof daemon.call;
+    const tutorial = new AutomationTutorial(daemon, { view: "orc", openView() {} });
+    await tutorial.refresh();
+    tutorial.open();
+    await waitFor(() => expect(tutorial.matrix).not.toBeNull());
+    expect(tutorial.progress.level).toBe(40);
+  });
+
   it("shows the summary for the level chosen on screen 11", async () => {
     const { tutorial } = await setup();
     tutorial.index = 10;
@@ -171,7 +200,7 @@ describe("AutomationTutorial", () => {
     expect(tutorial.progress.level).toBe(50);
     tutorial.index = 11;
     const summary = await screen.findByTestId("tutorial-summary");
-    expect(summary.dataset.level).toBe("50");
+    expect(summary.dataset["level"]).toBe("50");
     expect(screen.getByTestId("tutorial-chosen")).toHaveTextContent("You chose 50.");
     const expected = partition(parseTutorialMatrix(tutorialLevelsReply()), 50);
     expect(ids(screen.getByTestId("tutorial-summary-runs-list"))).toEqual(expected.runs.map((r) => r.id));
@@ -201,7 +230,7 @@ describe("AutomationTutorial", () => {
     tutorial.index = 11;
     await screen.findByTestId("tutorial-summary");
     expect(screen.queryByTestId("tutorial-turn-on")).toBeNull();
-    expect(screen.getByTestId("tutorial-summary").dataset.level).toBe("50");
+    expect(screen.getByTestId("tutorial-summary").dataset["level"]).toBe("50");
     expect(daemon.calls.some((c) => c.op === "governance_tutorial_complete")).toBe(false);
   });
 

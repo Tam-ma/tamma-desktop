@@ -5,9 +5,13 @@
 
 mod common;
 
-use common::Harness;
+use std::sync::{Arc, Mutex};
+
+use common::{pending_task, respond, status, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::governance::shipped_catalog;
+use tamma_workflows::ports::ImplementPhase;
+use tamma_workflows::tools::ToolCaller;
 use tamma_workflows::tutorial::{self, TutorialRecord, STATEMENTS, TUTORIAL_VERSION};
 
 fn ticks() -> Value {
@@ -247,4 +251,225 @@ fn scheduled_work_waits_instead_of_being_dropped() {
         "{tick}"
     );
     assert_eq!(tick["fired"][0]["state"], "dispatched", "{tick}");
+}
+
+/// Removes the finished-tutorial record, as an upgrade to a version that needs it does.
+fn unfinish(h: &Harness) {
+    rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite"))
+        .unwrap()
+        .execute("DELETE FROM meta WHERE key = 'automation_tutorial'", [])
+        .unwrap();
+}
+
+fn trigger_states(h: &Harness) -> Vec<(String, String)> {
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let mut stmt = conn
+        .prepare(
+            "SELECT message_id, state FROM orc_messages WHERE channel = 'trigger' ORDER BY seq",
+        )
+        .unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn recording_waker(wf: &tamma_workflows::Workflows) -> Arc<Mutex<Vec<(String, String)>>> {
+    let woken = Arc::new(Mutex::new(Vec::new()));
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |project: String, message: String| {
+        sink.lock().unwrap().push((project, message));
+    }));
+    woken
+}
+
+#[test]
+fn wake_ups_wait_until_the_tutorial_is_finished_then_run() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let tamma = ToolCaller::Tamma {
+        project_id: "proj-a".into(),
+        orc_id: "orc-test".into(),
+    };
+    wf.builtin_tool_call(&tamma, "wake.schedule", json!({"cron": "*/5 * * * *"}))
+        .unwrap();
+    h.clock.advance(6 * 60_000);
+    // No host to wake: the wake-up is recorded and waits.
+    assert_eq!(
+        wf.watch_tick().unwrap()["fired"].as_array().unwrap().len(),
+        1
+    );
+    drop(wf);
+
+    // The person upgrades to a version whose tutorial they have not done.
+    unfinish(&h);
+    let wf = h.open_before_tutorial();
+    let woken = recording_waker(&wf);
+    assert_eq!(wf.recover().unwrap()["wakes_redelivered"], 0);
+    assert!(
+        woken.lock().unwrap().is_empty(),
+        "nothing is woken at restart"
+    );
+    // A due watcher does not fire.
+    h.clock.advance(6 * 60_000);
+    let tick = wf.watch_tick().unwrap();
+    assert_eq!(tick["fired"], json!([]), "{tick}");
+    assert_eq!(tick["held"], "tutorial");
+    // Waking the project by hand still holds, and the wake-up keeps waiting.
+    let (message_id, state) = trigger_states(&h)[0].clone();
+    assert_eq!(state, "recorded");
+    let out = wf.orc_wake("proj-a", &message_id).unwrap();
+    assert_eq!(out["held"], "tutorial", "{out}");
+    assert_eq!(trigger_states(&h)[0].1, "recorded");
+    assert!(
+        h.chat.calls().is_empty(),
+        "no model runs before the tutorial"
+    );
+
+    // Finishing the tutorial delivers the waiting wake-up.
+    wf.governance_tutorial_complete(complete(100), "local-uid:501")
+        .unwrap();
+    let delivered = woken.lock().unwrap().clone();
+    assert_eq!(delivered, vec![("proj-a".to_owned(), message_id.clone())]);
+    let out = wf.orc_wake("proj-a", &message_id).unwrap();
+    assert!(out["reply"].as_str().is_some(), "{out}");
+    assert_eq!(h.chat.calls().len(), 1);
+}
+
+#[test]
+fn peer_retries_and_issue_checks_wait_until_the_tutorial_is_finished() {
+    let h = Harness::new();
+    let wf = h.open_before_tutorial();
+    let retry = wf.orc_peer_retry_offline(Value::Null).unwrap();
+    assert_eq!(retry["held"], "tutorial", "{retry}");
+    assert_eq!(retry["delivered"], 0);
+    let intake = wf.intake_tick().unwrap();
+    assert_eq!(intake["held"], "tutorial", "{intake}");
+    assert_eq!(intake["started"], json!([]));
+
+    wf.governance_tutorial_complete(complete(75), "local-uid:501")
+        .unwrap();
+    assert!(wf.orc_peer_retry_offline(Value::Null).unwrap()["held"].is_null());
+    assert!(wf.intake_tick().unwrap()["held"].is_null());
+}
+
+#[test]
+fn a_running_workflow_waits_in_needs_you_instead_of_failing() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[(
+            "tests/greeting.rs",
+            "#[test] fn greets() { assert_eq!(greet(), \"hi\"); }\n",
+        )],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    h.runner.outcomes(&[false, true]);
+    // The background service stops part-way through, after the push is sent.
+    h.faults.arm("effect.after_dispatch", 1);
+    wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-42", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"], "title": "Add greeting"}), "local:test")
+        .unwrap_err();
+    drop(wf);
+
+    // It restarts on a version whose tutorial the person has not finished.
+    unfinish(&h);
+    let wf = h.open_before_tutorial();
+    let report = wf.recover().unwrap();
+    let id = report["resumed"][0]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(report["resumed"][0]["status"], "waiting", "{report}");
+    let task = pending_task(&wf, &id);
+    assert_eq!(task["kind"], "action", "{task}");
+    assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+
+    // Approving runs that one step; the next one asks again until the tutorial is finished.
+    let r = respond(&wf, &task, "accept", json!({}));
+    assert_ne!(r["workflow"]["status"], "failed", "{r}");
+    wf.governance_tutorial_complete(complete(90), "local-uid:501")
+        .unwrap();
+    let mut st = status(&wf, &id);
+    for _ in 0..10 {
+        if st["status"] != "waiting" {
+            break;
+        }
+        let task = pending_task(&wf, &id);
+        if task["action_key"] == "effect:forge.pr.merge" {
+            break;
+        }
+        respond(&wf, &task, "accept", json!({}));
+        st = status(&wf, &id);
+    }
+    assert_eq!(
+        pending_task(&wf, &id)["action_key"],
+        "effect:forge.pr.merge",
+        "{st}"
+    );
+}
+
+fn put(conn: &rusqlite::Connection, record: &TutorialRecord) {
+    conn.execute(
+        "INSERT OR REPLACE INTO meta (key, value) VALUES ('automation_tutorial', ?1)",
+        [serde_json::to_string(record).unwrap()],
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_record_with_missing_ticks_or_bad_times_does_not_count() {
+    let h = Harness::new();
+    let wf = h.open_before_tutorial();
+    for bad in [
+        json!([]),
+        json!([{"screen": 2, "statement": STATEMENTS[0].1, "at": "yesterday"}, {"screen": 5, "statement": STATEMENTS[1].1, "at": "2026-11-28T00:01:00Z"}, {"screen": 12, "statement": STATEMENTS[2].1, "at": "2026-11-28T00:01:00Z"}]),
+    ] {
+        let err = wf
+            .governance_tutorial_complete(
+                json!({"version": TUTORIAL_VERSION, "level": 75, "ticks": bad}),
+                "local-uid:501",
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("tick") || err.to_string().contains("time"),
+            "{err}"
+        );
+    }
+    drop(wf);
+    // A stored record is checked again when read: a bad time turns automation off.
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let mut record = TutorialRecord {
+        version: TUTORIAL_VERSION,
+        level: 75,
+        ticks: serde_json::from_value(ticks()).unwrap(),
+        completed_at: "2026-11-28T00:02:00Z".into(),
+        completed_by: "local-uid:501".into(),
+        synced_to_account: false,
+    };
+    put(&conn, &record);
+    assert!(tutorial::automation_allowed(&conn).unwrap());
+    record.ticks[1].at = "not a time".into();
+    put(&conn, &record);
+    assert!(!tutorial::automation_allowed(&conn).unwrap());
+    record.ticks[1].at = "2026-11-28T00:01:00Z".into();
+    record.ticks.pop();
+    put(&conn, &record);
+    assert!(!tutorial::automation_allowed(&conn).unwrap());
+    conn.execute(
+        "UPDATE meta SET value = '{not json' WHERE key = 'automation_tutorial'",
+        [],
+    )
+    .unwrap();
+    assert!(!tutorial::automation_allowed(&conn).unwrap());
 }

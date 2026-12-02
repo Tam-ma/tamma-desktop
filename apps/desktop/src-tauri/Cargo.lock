@@ -5113,7 +5113,6 @@ dependencies = [
  "libc",
  "notify-rust",
  "open",
- "rusqlite",
  "rustix",
  "serde",
  "serde_json",

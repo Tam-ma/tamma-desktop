@@ -1351,7 +1351,7 @@ impl Threads {
     }
 
     /// A parked thread may not resume on its own any more: say why on the thread, once.
-    fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
+    pub(crate) fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             let note = clip(&format!("waiting: {why}"), 300);
@@ -1521,6 +1521,32 @@ impl Threads {
             let repo = self.read(|c| load_thread(c, thread_id))?.repo_path;
             self.resolve_for(repo.as_deref())?
         };
+        // A turn started by another agent's message is work nobody asked for: it waits until
+        // the automation tutorial is finished. A person's own message always runs.
+        let automation_on = self.cfg.governance.automation_on();
+        let agent_head = !automation_on
+            && self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT sender_kind FROM thread_messages WHERE thread_id = ?1 AND (state = 'queued' OR (state='pending' AND sender_kind='agent'))
+                     ORDER BY CASE WHEN mode='restart' THEN 0 WHEN state='queued' THEN 1 ELSE 2 END, ordinal LIMIT 1",
+                    [thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+            })?
+            .is_some_and(|kind| kind == "agent")
+            // A person's queued message means a person asked: the thread runs.
+            && !self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state = 'queued' AND sender_kind = 'user')",
+                    [thread_id],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+        if agent_head {
+            self.note_resume_blocked(thread_id, crate::service::TUTORIAL_WAIT)?;
+            return Ok(None);
+        }
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             if is_terminal(&row.work_state) || row.cancel_fenced || row.workspace_state == "pending" {

@@ -52,6 +52,11 @@ impl ChatModel for Turns {
     }
 }
 
+/// These tests are about what the decision gate lets through, so automation is on.
+fn finished_tutorial(root: &StateRoot) {
+    tamma_workflows::tutorial::testing::seed_finished(&root.path().join("workflows")).unwrap();
+}
+
 #[tokio::test]
 async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
     for (consent, has_key, reason) in [
@@ -60,6 +65,7 @@ async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
     ] {
         let dir = tempfile::Builder::new().prefix("dj").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
+        finished_tutorial(&root);
         let mut config = DaemonConfig::new(root.clone());
         let vault = Arc::new(MemoryVault::default());
         if has_key {
@@ -154,6 +160,7 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
 
     let dir = tempfile::Builder::new().prefix("dj").tempdir().unwrap();
     let root = StateRoot::open(dir.path()).unwrap();
+    finished_tutorial(&root);
     let mut config = DaemonConfig::new(root.clone());
     let vault = Arc::new(MemoryVault::default());
     vault

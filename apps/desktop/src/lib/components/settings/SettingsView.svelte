@@ -245,9 +245,13 @@
           <section class="card flex flex-wrap items-center justify-between gap-x-6 gap-y-3 p-4" data-testid="settings-tutorial">
             <div class="min-w-0 flex-1 basis-64">
               <p class="text-[13px] font-medium">{i18n.t("tutorial.settings.title")}</p>
-              <p class="mt-0.5 text-xs leading-relaxed text-muted">{i18n.t(tutorial.paused ? "tutorial.settings.paused" : "tutorial.settings.done")}</p>
+              {#if tutorial.status}
+                <p class="mt-0.5 text-xs leading-relaxed text-muted">{i18n.t(tutorial.status.completed ? "tutorial.settings.done" : "tutorial.settings.paused")}</p>
+              {:else}
+                <p class="mt-0.5 text-xs leading-relaxed text-muted" role="status">{i18n.t("tutorial.settings.loading")}</p>
+              {/if}
             </div>
-            <button type="button" class="btn btn-sm" data-testid="settings-tutorial-open" onclick={() => tutorial.open()}>
+            <button type="button" class="btn btn-sm" data-testid="settings-tutorial-open" disabled={!tutorial.status} onclick={() => tutorial.open()}>
               <Icon name="shield" size={13} />{i18n.t(tutorial.status?.completed ? "tutorial.settings.review" : "tutorial.settings.start")}
             </button>
           </section>

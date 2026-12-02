@@ -18,6 +18,8 @@ impl Home {
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("tc").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
+        // Most tests are about what runs: start with the automation tutorial finished.
+        tamma_workflows::tutorial::testing::seed_finished(&root.path().join("workflows")).unwrap();
         Home { dir, root }
     }
 

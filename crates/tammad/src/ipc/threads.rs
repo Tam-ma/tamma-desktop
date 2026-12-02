@@ -36,6 +36,13 @@ pub(crate) fn handles(method: &str) -> bool {
 pub(crate) struct ThreadGovernance(pub Weak<tamma_workflows::Workflows>);
 
 impl tamma_threads::Governance for ThreadGovernance {
+    fn automation_on(&self) -> bool {
+        // Fail closed: without the workflow service nothing may start by itself.
+        self.0
+            .upgrade()
+            .is_some_and(|wf| wf.unprompted_work_allowed().unwrap_or(false))
+    }
+
     fn decide(&self, action_key: &str) -> &'static str {
         let Some(wf) = self.0.upgrade() else {
             return "human";

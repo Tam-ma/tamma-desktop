@@ -472,6 +472,11 @@ impl Workflows {
 
     /// Evaluates every active watcher once. Fires wake only the watcher's own project.
     pub fn watch_tick(&self) -> Result<Value> {
+        // Until the automation tutorial is finished, no watcher fires or polls anything: wake-ups
+        // stay due and fire (once, late) after it is finished.
+        if !self.unprompted_work_allowed()? {
+            return Ok(json!({"fired": [], "held": "tutorial"}));
+        }
         let now_ms = self.now_ms();
         let watchers = self.read(|c| {
             let mut stmt = c.prepare(&format!(
@@ -848,6 +853,30 @@ impl Workflows {
                 .emit(tx)?;
             }
             let mut stmt = tx.prepare(
+                "SELECT message_id, project_id FROM orc_messages WHERE channel = 'trigger' AND state = 'recorded' ORDER BY seq",
+            )?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })?;
+        // Recorded triggers wait for the automation tutorial; finishing it starts them.
+        if !self.unprompted_work_allowed()? {
+            return Ok(0);
+        }
+        for (message_id, project_id) in &pending {
+            self.dispatch_wake(project_id, message_id);
+        }
+        Ok(pending.len())
+    }
+
+    /// Starts the wake-ups that were recorded while the automation tutorial was unfinished.
+    pub(crate) fn redeliver_recorded_triggers(&self) -> Result<usize> {
+        if !self.unprompted_work_allowed()? {
+            return Ok(0);
+        }
+        let pending: Vec<(String, String)> = self.read(|c| {
+            let mut stmt = c.prepare(
                 "SELECT message_id, project_id FROM orc_messages WHERE channel = 'trigger' AND state = 'recorded' ORDER BY seq",
             )?;
             let rows = stmt

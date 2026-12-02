@@ -46,6 +46,18 @@ impl Governance for Policy {
     }
 }
 
+/// Before the automation tutorial is finished.
+#[derive(Debug)]
+struct TutorialUnfinished;
+impl Governance for TutorialUnfinished {
+    fn decide(&self, _key: &str) -> &'static str {
+        "automated"
+    }
+    fn automation_on(&self) -> bool {
+        false
+    }
+}
+
 struct Harness {
     fx: Fx,
     t: Arc<Threads>,
@@ -54,6 +66,9 @@ struct Harness {
 }
 impl Harness {
     fn new(decision: &'static str) -> Self {
+        Self::with(Arc::new(Policy(decision)))
+    }
+    fn with(governance: Arc<dyn Governance>) -> Self {
         let fx = Fx::new();
         let (tx, started) = mpsc::channel();
         let (finish, rx) = mpsc::channel();
@@ -62,7 +77,7 @@ impl Harness {
             started: tx,
             finish: Mutex::new(rx),
         });
-        cfg.governance = Arc::new(Policy(decision));
+        cfg.governance = governance;
         let t = Arc::new(Threads::open(cfg, fx.sink()).unwrap());
         Self {
             fx,
@@ -359,4 +374,19 @@ fn migration_upgrades_existing_message() {
     assert_eq!(m["sender_kind"], "user");
     assert_eq!(m["hop"], 0);
     assert!(m["sender_thread_id"].is_null());
+}
+
+#[test]
+fn an_agent_cannot_message_another_thread_until_the_tutorial_is_finished() {
+    let h = Harness::with(Arc::new(TutorialUnfinished));
+    let target = h.root("p");
+    // A person still starts the sender's turn by hand.
+    let (_, token, join) = h.agent();
+    assert_eq!(
+        common::err_code(&h.t, "thread.send", message(&target, &token)),
+        "AGENT_MESSAGE_NEEDS_APPROVAL"
+    );
+    let items = ok(&h.t, "thread.messages", json!({"thread_id":target}));
+    assert_eq!(items["messages"], json!([]), "{items}");
+    h.end(join);
 }

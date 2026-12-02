@@ -240,6 +240,14 @@ impl Threads {
                 ));
             }
         }
+        // Same project or not, one agent waking another is work nobody asked for: refused until
+        // the automation tutorial is finished.
+        if !self.cfg.governance.automation_on() {
+            return Err(ThreadsError::conflict(
+                codes::AGENT_MESSAGE_NEEDS_APPROVAL,
+                "automation is off until the automation tutorial is finished",
+            ));
+        }
         sender.title = Some(from.title);
         sender.hop += 1;
         if sender.hop > 8 {

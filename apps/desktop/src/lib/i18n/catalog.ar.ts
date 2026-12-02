@@ -1214,6 +1214,7 @@ export const ar: Record<MessageKey, string> = {
   "tutorial.settings.done": "Finished. Automation follows your level.",
   "tutorial.settings.paused": "Not finished yet, so automation is off and Tamma asks you before everything.",
   "tutorial.settings.review": "Review the tutorial",
+  "tutorial.settings.loading": "Checking whether the tutorial is finished…",
   "tutorial.settings.start": "Start the tutorial",
   "tutorial.dial.paused": "Automation is off until you finish the automation tutorial.",
   "tutorial.action.fs.read": "Reading files in the project",

@@ -2118,6 +2118,22 @@ impl Workflows {
     fn drive_step(&self, wf: &WorkflowRow) -> Result<Option<String>> {
         let now = self.now();
         let Some(stage) = wf.graph.get(wf.stage_index).cloned() else {
+            // The completion check runs tests and a model check: it waits for the tutorial too.
+            if let Some(Step::Waiting { bookmark_id, kind }) =
+                self.tutorial_hold(wf, "completion")?
+            {
+                self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'waiting', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'running'",
+                        params![wf.workflow_id, now],
+                    )?;
+                    if changed == 1 {
+                        wf_event(tx, "WORKFLOW.RUN.WAITING", wf, "waiting", json!({"stage_id": "completion", "bookmark_id": bookmark_id, "gate": kind}))?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(Some("waiting".into()));
+            }
             let assessment = self.completion(wf)?;
             let status = self.tx(|tx| {
                 let cur = load_workflow(tx, &wf.workflow_id)?;
@@ -2303,6 +2319,13 @@ impl Workflows {
                     "Prepare the interface design",
                 )?,
             _ => None,
+        };
+        // Until the automation tutorial is finished, no stage starts by itself: the run waits
+        // in Needs you for a person's OK. Restart recovery, limits waits and every next stage
+        // come through here.
+        let gated = match gated {
+            None => self.tutorial_hold(wf, stage.id())?,
+            held => held,
         };
         let step = if let Some(step) = gated {
             step
@@ -3170,6 +3193,22 @@ impl Workflows {
             Some(summary),
             Some(subject),
             true,
+        )
+    }
+
+    /// While the automation tutorial is unfinished, asks a person before `stage_id` runs.
+    /// `None` once the tutorial is finished, or once a person has said yes to this step.
+    fn tutorial_hold(&self, wf: &WorkflowRow, stage_id: &str) -> Result<Option<Step>> {
+        if self.unprompted_work_allowed()? {
+            return Ok(None);
+        }
+        self.action_gate_human_required(
+            wf,
+            &format!("{stage_id}.tutorial"),
+            "effect:model.turn.run",
+            "Run the next step",
+            "Automation is off until you finish the automation tutorial. Approve to run this step now.",
+            json!({"kind": "action", "id": stage_id, "action_key": "effect:model.turn.run", "reason": "tutorial"}),
         )
     }
 

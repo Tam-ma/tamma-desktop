@@ -16,7 +16,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { tutorial as defaultTutorial } from "../../stores/tutorial.svelte";
   import type { AutomationTutorial } from "../../tutorial/tutorial.svelte";
-  import { alwaysAsk, EXAMPLE_IDS, listed, OVERRIDE_SAMPLE_ID, plainAbout, partition, presetAdds, presets, SCREENS, SLIDER_IDS, type ListedAction, type TickScreen } from "../../tutorial/model";
+  import { alwaysAsk, EXAMPLE_IDS, listed, OVERRIDE_SAMPLE_ID, plainAbout, partition, presetAdds, presets, SCREENS, SLIDER_IDS, type ListedAction, type PracticeId, type TickScreen } from "../../tutorial/model";
   import Icon from "../primitives/Icon.svelte";
 
   let { tutorial = defaultTutorial }: { tutorial?: AutomationTutorial } = $props();
@@ -33,7 +33,6 @@
   // Screen 4: a practice level only. It never changes the real one.
   let practiceLevel = $state(0);
   let overrideOpen = $state(false);
-  let practiceAnswers = $state<Record<string, "approved" | "declined">>({});
 
   let heading = $state<HTMLHeadingElement | null>(null);
   $effect(() => {
@@ -59,13 +58,6 @@
   const reviewLevel = $derived(tutorial.status?.level ?? defaultLevel);
   const chosenLevel = $derived(review ? reviewLevel : tutorial.progress.level);
 
-  function onPractice(id: string, answer: "approved" | "declined"): void {
-    practiceAnswers = { ...practiceAnswers, [id]: answer };
-    const values = Object.values(practiceAnswers);
-    if (values.includes("approved")) tutorial.answerPractice("approved");
-    if (values.includes("declined")) tutorial.answerPractice("declined");
-  }
-
   function onOverrideOpenChange(open: boolean): void {
     overrideOpen = open;
     // Every way of closing (the button, Esc, the overlay) closes without saving.
@@ -84,9 +76,9 @@
     await tutorial.finish();
   }
 
-  const PRACTICE = [
-    { id: "push", key: "tutorial.s7.sample.push" as const, level: "git.push" },
-    { id: "command", key: "tutorial.s7.sample.command" as const, level: "shell.run" },
+  const PRACTICE: { id: PracticeId; key: MessageKey; level: string }[] = [
+    { id: "push", key: "tutorial.s7.sample.push", level: "git.push" },
+    { id: "command", key: "tutorial.s7.sample.command", level: "shell.run" },
   ];
   const levelOf = (id: string) => matrix?.actions.find((a) => a.id === id)?.level;
 </script>
@@ -256,7 +248,7 @@
         <p class="text-xs text-muted">{t("tutorial.s7.try")}</p>
         <ul class="flex flex-col gap-2" data-testid="tutorial-practice">
           {#each PRACTICE as sample (sample.id)}
-            {@const answer = practiceAnswers[sample.id]}
+            {@const answer = tutorial.progress.practice[sample.id]}
             {@const level = levelOf(sample.level)}
             <li class="rounded-lg border border-line p-3" data-testid="practice-{sample.id}" data-answer={answer ?? ""}>
               <div class="flex items-center gap-2">
@@ -265,8 +257,8 @@
               </div>
               <p class="mt-1.5 text-[13px] font-medium" id="practice-{sample.id}-label">{t(sample.key)}</p>
               <div class="mt-2 flex gap-2" role="group" aria-labelledby="practice-{sample.id}-label">
-                <button type="button" class="btn btn-sm" aria-pressed={answer === "approved"} onclick={() => onPractice(sample.id, "approved")}><Icon name="check" size={13} />{t("tutorial.s7.approve")}</button>
-                <button type="button" class="btn btn-sm btn-ghost" aria-pressed={answer === "declined"} onclick={() => onPractice(sample.id, "declined")}><Icon name="x" size={13} />{t("tutorial.s7.decline")}</button>
+                <button type="button" class="btn btn-sm" aria-pressed={answer === "approved"} onclick={() => tutorial.answerPractice(sample.id, "approved")}><Icon name="check" size={13} />{t("tutorial.s7.approve")}</button>
+                <button type="button" class="btn btn-sm btn-ghost" aria-pressed={answer === "declined"} onclick={() => tutorial.answerPractice(sample.id, "declined")}><Icon name="x" size={13} />{t("tutorial.s7.decline")}</button>
               </div>
               {#if answer}<p class="mt-1.5 text-xs text-muted" role="status">{t(answer === "approved" ? "tutorial.s7.approved" : "tutorial.s7.declined")}</p>{/if}
             </li>

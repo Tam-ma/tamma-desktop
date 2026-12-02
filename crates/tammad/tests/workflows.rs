@@ -38,8 +38,17 @@ struct Fx {
 
 impl Fx {
     fn new() -> Fx {
+        Fx::with_home(Home::new())
+    }
+
+    /// A person who has not finished the automation tutorial yet.
+    fn before_tutorial() -> Fx {
+        Fx::with_home(Home::before_tutorial())
+    }
+
+    fn with_home(home: Home) -> Fx {
         Fx {
-            home: Home::new(),
+            home,
             agent: ScriptedAgent::new(),
             implementer: ScriptedImplementer::new(),
             runner: ScriptedRunner::new(),
@@ -1433,5 +1442,93 @@ async fn only_the_desktop_session_answers_an_agents_question() {
     assert_eq!(answered["state"], "answered", "{answered}");
     assert_eq!(answered["answer"]["choice"], "option_2");
     assert_eq!(answered["answer"]["writer"], "user");
+    daemon.shutdown().await;
+}
+
+fn test_repo(home: &Home) -> std::path::PathBuf {
+    let repo = home.dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "commit.gpgsign", "false"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("README.md"), "hi\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "init"]);
+    repo
+}
+
+/// Until the automation tutorial is finished, nothing runs by itself: only Tamma Desktop can
+/// finish it, Tamma AI runs are refused up front, and a workflow waits in Needs you (across a
+/// restart) instead of failing. Finishing it lets the same run carry on.
+#[tokio::test]
+async fn before_the_tutorial_nothing_runs_by_itself() {
+    let fx = Fx::before_tutorial();
+    let repo = test_repo(&fx.home);
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+
+    // Only the Desktop session can finish it; anyone can read whether it is finished.
+    let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    let status = call(&mut raw, "governance.tutorial.status", json!({})).await;
+    assert_eq!(status["completed"], false, "{status}");
+    assert_eq!(status["automation_paused"], true, "{status}");
+    let ticks = json!([
+        {"screen": 2, "statement": "ai-mistakes/1", "at": "2026-12-01T10:00:00.000Z"},
+        {"screen": 5, "statement": "default-75/1", "at": "2026-12-01T10:02:00.000Z"},
+        {"screen": 12, "statement": "turn-on/1", "at": "2026-12-01T10:05:00.000Z"},
+    ]);
+    let complete = json!({"version": 1, "level": 100, "ticks": ticks});
+    let e = call_err(&mut raw, "governance.tutorial.complete", complete.clone()).await;
+    assert_eq!(
+        stable(&e),
+        Some(tammad::CODE_USER_SESSION_REQUIRED),
+        "{e:?}"
+    );
+
+    // A stored level is kept but does not apply yet.
+    call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    let dial = call(&mut c, "governance.dial.get", json!({})).await;
+    assert_eq!(dial["effective_value"], 0, "{dial}");
+
+    // Tamma AI runs are refused before anything is sent.
+    let e = call_err(
+        &mut c,
+        "brain.run.start",
+        json!({"workflow_id": "feature.v1", "issue": {"title": "t", "summary": "s"}, "wait": false}),
+    )
+    .await;
+    assert_eq!(stable(&e), Some("TUTORIAL.REQUIRED"), "{e:?}");
+
+    // A workflow waits at its first step instead of running.
+    fx.implementer.on(
+        ImplementPhase::Green,
+        &[("src/greet.rs", "pub fn greet() {}\n")],
+    );
+    fx.runner.outcomes(&[false, true]);
+    let s = call(&mut c, "workflow.start", json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-9", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"})).await;
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    let task = first_task(&mut c, &id).await;
+    assert_eq!(task["action_key"], "effect:model.turn.run", "{task}");
+    assert!(fx.agent.calls().is_empty() && fx.implementer.calls().is_empty());
+    daemon.shutdown().await;
+
+    // After a restart it is still waiting, not failed, and nothing ran.
+    let daemon = fx.start().await;
+    let mut c = client(&daemon).await;
+    let s = settle(&mut c, &id).await;
+    assert_eq!(s["status"], "waiting", "{s}");
+    assert!(fx.agent.calls().is_empty() && fx.forge.performed().is_empty());
+
+    // Finishing the tutorial, then approving the held step, lets the same run carry on.
+    let done = call(&mut c, "governance.tutorial.complete", complete).await;
+    assert_eq!(done["status"]["completed"], true, "{done}");
+    let task = first_task(&mut c, &id).await;
+    let r = call(&mut c, "task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "tutorial-accept-1", "response": "accept"})).await;
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(fx.forge.performed().len(), 3);
     daemon.shutdown().await;
 }

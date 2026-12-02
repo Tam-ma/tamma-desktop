@@ -466,23 +466,5 @@ async fn empty_model_usage_event_and_budget_totals_reported_on_real_daemon() {
 /// set (nothing runs by itself until it is). The workflow database's migrations create every
 /// other table on first start.
 fn seed_finished_tutorial(home: &std::path::Path) {
-    let dir = home.join("workflows");
-    std::fs::create_dir_all(&dir).unwrap();
-    let conn = rusqlite::Connection::open(dir.join("workflows.sqlite")).unwrap();
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-    )
-    .unwrap();
-    let record = json!({
-        "version": tamma_workflows::tutorial::TUTORIAL_VERSION,
-        "level": 75,
-        "ticks": [],
-        "completed_at": "2026-11-28T00:00:00.000Z",
-        "completed_by": "local:test",
-    });
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        rusqlite::params![tamma_workflows::tutorial::META_KEY, record.to_string()],
-    )
-    .unwrap();
+    tamma_workflows::tutorial::testing::seed_finished(&home.join("workflows")).unwrap();
 }

@@ -23,7 +23,17 @@ use crate::providers::{NoProviders, ProviderPort};
 /// `automated`, `human` or `denied`.
 pub trait Governance: Send + Sync + std::fmt::Debug {
     fn decide(&self, action_key: &str) -> &'static str;
+
+    /// Whether work may start without a person asking (the automation tutorial is finished).
+    /// While it is not, restart recovery and agent-to-agent messages leave threads waiting.
+    fn automation_on(&self) -> bool {
+        true
+    }
 }
+
+/// Why a thread waits while the automation tutorial is unfinished (shown on the thread).
+pub(crate) const TUTORIAL_WAIT: &str =
+    "automation is off until you finish the automation tutorial; send a message to continue";
 
 /// Default: only the catalog's own governance floors apply.
 #[derive(Debug, Default, Clone, Copy)]
@@ -343,7 +353,13 @@ impl Threads {
         let woken = self.process_wakes()?;
         self.flush();
         if self.cfg.auto_drive {
+            let automation_on = self.cfg.governance.automation_on();
             for t in requeue {
+                // Resuming after a restart is work nobody asked for at that moment.
+                if !automation_on {
+                    self.note_resume_blocked(&t, TUTORIAL_WAIT)?;
+                    continue;
+                }
                 self.kick(&t);
             }
         }

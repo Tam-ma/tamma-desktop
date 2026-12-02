@@ -35,26 +35,8 @@ impl Home {
     /// sets (most tests are about what runs). The workflow database's migrations create every
     /// other table on first start.
     pub fn seed_finished_tutorial(&self) {
-        let dir = self.dir.path().join("workflows");
-        std::fs::create_dir_all(&dir).unwrap();
-        let conn = rusqlite::Connection::open(dir.join("workflows.sqlite")).unwrap();
-        let record = json!({
-            "version": tamma_workflows::tutorial::TUTORIAL_VERSION,
-            "level": 75,
-            "ticks": [],
-            "completed_at": "2026-11-28T00:00:00.000Z",
-            "completed_by": "local:test",
-        });
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);",
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            rusqlite::params![tamma_workflows::tutorial::META_KEY, record.to_string()],
-        )
-        .unwrap();
+        tamma_workflows::tutorial::testing::seed_finished(&self.root.path().join("workflows"))
+            .unwrap();
     }
 
     pub fn config(&self) -> DaemonConfig {

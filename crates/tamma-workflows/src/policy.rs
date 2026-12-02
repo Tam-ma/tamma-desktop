@@ -639,6 +639,11 @@ impl Workflows {
             Ok(record)
         })?;
         crate::tutorial::account_sync_hook(&record);
+        // Wake-ups recorded while the tutorial was unfinished start now; schedules and limits
+        // waits pick up on the next tick.
+        if let Err(e) = self.redeliver_recorded_triggers() {
+            tracing::warn!(error = %e, "starting held wake-ups failed");
+        }
         Ok(json!({
             "value": level,
             "status": crate::tutorial::status_json(Some(&record)),

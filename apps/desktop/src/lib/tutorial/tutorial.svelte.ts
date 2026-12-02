@@ -14,6 +14,7 @@ import {
   ticksToRecord,
   TUTORIAL_VERSION,
   UPDATE_SCREENS,
+  type PracticeId,
   type Progress,
   type TickScreen,
   type TutorialMatrix,
@@ -95,7 +96,7 @@ export class AutomationTutorial {
     try {
       this.matrix = await loadTutorialMatrix(this.daemon);
       this.matrixError = null;
-      if (this.mode !== "review" && !this.started()) this.progress = freshProgress(this.matrix.dial.default);
+      if (this.mode !== "review" && !this.started()) this.progress = freshProgress(this.startingLevel(this.mode));
     } catch (e) {
       this.matrixError = errorText(e);
     }
@@ -108,7 +109,7 @@ export class AutomationTutorial {
       this.mode = mode;
       this.index = 0;
       this.finishedNow = false;
-      this.progress = freshProgress(mode === "review" ? (this.status?.level ?? this.matrix?.dial.default ?? 75) : (this.matrix?.dial.default ?? 75));
+      this.progress = freshProgress(this.startingLevel(mode));
     }
     this.error = null;
     void this.loadMatrix();
@@ -134,8 +135,9 @@ export class AutomationTutorial {
     if (!this.progress.sliderMoved) this.progress = { ...this.progress, sliderMoved: true };
   }
 
-  answerPractice(answer: "approved" | "declined"): void {
-    this.progress = { ...this.progress, practice: { ...this.progress.practice, [answer]: true } };
+  /** Screen 7: the answer on one practice request (a new answer replaces the old one). */
+  answerPractice(id: PracticeId, answer: "approved" | "declined"): void {
+    this.progress = { ...this.progress, practice: { ...this.progress.practice, [id]: answer } };
   }
 
   overrideClosed(): void {
@@ -181,8 +183,17 @@ export class AutomationTutorial {
     }
   }
 
+  /**
+   * The level screen 11 starts on: the default the first time, and the person's own level when
+   * reviewing or confirming an update (an update never raises it by itself).
+   */
+  private startingLevel(mode: TutorialMode): number {
+    const fallback = this.matrix?.dial.default ?? 75;
+    return mode === "full" ? fallback : (this.status?.level ?? fallback);
+  }
+
   private started(): boolean {
     const p = this.progress;
-    return this.index > 0 || Object.keys(p.ticks).length > 0 || p.sliderMoved || p.overrideSeen || p.practice.approved || p.practice.declined;
+    return this.index > 0 || Object.keys(p.ticks).length > 0 || p.sliderMoved || p.overrideSeen || Object.keys(p.practice).length > 0;
   }
 }

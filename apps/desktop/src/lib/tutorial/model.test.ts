@@ -98,9 +98,14 @@ describe("automation tutorial model", () => {
     p.ticks[2] = "t";
     p.sliderMoved = true;
     p.ticks[5] = "t";
-    p.practice = { approved: true, declined: false };
+    p.practice = { push: "approved" };
     expect(canAdvance(7, p)).toBe(false);
-    p.practice.declined = true;
+    // Changing the same request's answer is still one request.
+    p.practice = { push: "declined" };
+    expect(canAdvance(7, p)).toBe(false);
+    p.practice = { push: "approved", command: "approved" };
+    expect(canAdvance(7, p)).toBe(false);
+    p.practice = { push: "approved", command: "declined" };
     p.overrideSeen = true;
     expect(ticksToRecord(p)).toBeNull();
     p.ticks[12] = "t";
