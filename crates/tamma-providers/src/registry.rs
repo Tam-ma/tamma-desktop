@@ -86,6 +86,10 @@ pub struct ProviderInstance {
     /// Explicit non-secret environment overrides (validated against the deny list).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// The agent's secret variables (API keys): names and where each value is kept in the
+    /// system keychain. Never the value.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secret_env: BTreeMap<String, crate::env_secrets::SecretEnvRef>,
     #[serde(default)]
     pub credential: Option<CredentialBinding>,
     /// User-configured Tier-3 plan caps.
@@ -126,6 +130,24 @@ impl ProviderInstance {
     /// Whether routing may admit new work on this instance.
     pub fn admissible(&self) -> bool {
         self.enabled && self.state == InstanceState::Active && self.driver.is_known()
+    }
+
+    /// The keychain address of one of this account's secret variables.
+    pub fn secret_key(&self, var: &str, generation: u64) -> crate::env_secrets::EnvSecretKey {
+        crate::env_secrets::EnvSecretKey {
+            account: self.instance_id.fold_key(),
+            nonce: self.instance_nonce.clone(),
+            var: var.to_owned(),
+            generation,
+        }
+    }
+
+    /// Keychain addresses of every secret variable this account has saved.
+    pub fn secret_keys(&self) -> Vec<crate::env_secrets::EnvSecretKey> {
+        self.secret_env
+            .iter()
+            .map(|(var, r)| self.secret_key(var, r.generation))
+            .collect()
     }
 
     /// The signed-in identity hash, if it was seen for the current credentials.
@@ -302,6 +324,7 @@ impl Registry {
             models: spec.models,
             config: spec.config.unwrap_or(Value::Null),
             env: spec.env,
+            secret_env: BTreeMap::new(),
             credential: None,
             plan_limits: spec.plan_limits,
             config_generation: first_generation,
@@ -647,6 +670,46 @@ mod tests {
         let again = back.get("future").unwrap();
         assert_eq!(again.driver.wire(), "quantumAgent");
         assert_eq!(again.config["opaque"]["nested"][1], 2);
+    }
+
+    #[test]
+    fn secret_variables_round_trip_as_names_only() {
+        let mut r = Registry::default();
+        r.create(spec("glm", "acpRegistry:glm-acp-agent"), 1)
+            .unwrap();
+        let inst = r.get_mut("glm").unwrap();
+        inst.secret_env.insert(
+            "Z_AI_API_KEY".into(),
+            crate::env_secrets::SecretEnvRef {
+                backend: "os-keychain".into(),
+                generation: 2,
+            },
+        );
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            json["instances"]["glm"]["secret_env"],
+            serde_json::json!({"Z_AI_API_KEY": {"backend": "os-keychain", "generation": 2}})
+        );
+        let back: Registry = serde_json::from_value(json.clone()).unwrap();
+        let again = back.get("glm").unwrap();
+        assert_eq!(again.secret_env["Z_AI_API_KEY"].generation, 2);
+        let key = again.secret_key("Z_AI_API_KEY", 2);
+        assert_eq!(key.account, "glm");
+        assert_eq!(key.nonce, again.instance_nonce);
+        // Saved before this field existed: no secret variables.
+        let mut old = json;
+        old["instances"]["glm"]
+            .as_object_mut()
+            .unwrap()
+            .remove("secret_env");
+        let legacy: Registry = serde_json::from_value(old).unwrap();
+        assert!(legacy.get("glm").unwrap().secret_env.is_empty());
+        // An account without any is saved without the field.
+        let mut plain = Registry::default();
+        plain.create(spec("other", "codex"), 1).unwrap();
+        assert!(!serde_json::to_string(&plain)
+            .unwrap()
+            .contains("secret_env"));
     }
 
     #[test]

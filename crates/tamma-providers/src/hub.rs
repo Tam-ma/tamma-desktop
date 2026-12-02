@@ -7,6 +7,8 @@
 //! fence, so a stale callback can never mutate a workflow that has moved on. Every state change
 //! emits `PROVIDER.*` events through the [`EventSink`] in commit order.
 
+#[cfg(test)]
+mod env_tests;
 mod model_size;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +68,8 @@ pub struct HubConfig {
     /// per-session config (e.g. the `tamma mcp` control-plane bridge resolved by `tammad`).
     /// A per-turn server with the same name wins.
     pub default_mcp_servers: Vec<McpServerSpec>,
+    /// Where accounts' secret variables are kept (the OS keychain in `tammad`).
+    pub env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
 }
 
 impl HubConfig {
@@ -76,6 +80,7 @@ impl HubConfig {
             clock: Arc::new(SystemClock),
             ambient: AmbientEnv::Process,
             default_mcp_servers: Vec::new(),
+            env_secrets: Arc::new(crate::env_secrets::NoKeychain),
         }
     }
 
@@ -232,6 +237,10 @@ struct HubState {
     /// Ids of removed accounts whose profile folder still has to be deleted.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pending_purges: std::collections::BTreeSet<String>,
+    /// Keychain entries (addresses only) of removed or replaced secret variables that could
+    /// not be deleted yet; retried on start and on every account change.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pending_secret_deletes: std::collections::BTreeSet<crate::env_secrets::EnvSecretKey>,
 }
 
 #[derive(Debug)]
@@ -279,6 +288,41 @@ impl std::fmt::Debug for CredentialSpec {
             CredentialSpec::Env { var } => write!(f, "Env({var})"),
         }
     }
+}
+
+/// `provider.account.env.set`: one of an account's agent variables, plain or secret.
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvSetSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub name: String,
+    pub value: String,
+    /// Kept in the system keychain and never shown again.
+    #[serde(default)]
+    pub secret: bool,
+}
+
+impl std::fmt::Debug for EnvSetSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvSetSpec")
+            .field("instance_id", &self.instance_id)
+            .field("name", &self.name)
+            .field("secret", &self.secret)
+            .field("value", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
+}
+
+/// `provider.account.env.remove`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvRemoveSpec {
+    pub instance_id: String,
+    #[serde(default)]
+    pub expected_generation: Option<u64>,
+    pub name: String,
 }
 
 /// Prepared PTY launch spec for running an instance's official CLI login in a terminal.
@@ -2066,6 +2110,11 @@ pub struct ProviderHub {
     identity_salt: [u8; 32],
     /// API list prices for per-turn equivalent cost (shipped table + this install's overrides).
     pricing: crate::pricing::Pricing,
+    /// Accounts' secret variables (the OS keychain in `tammad`).
+    env_secrets: Arc<dyn crate::env_secrets::EnvSecretStore>,
+    /// Secret values already read this run, by keychain entry name (each name includes the
+    /// generation, so a replaced value is never served from here). Never persisted.
+    env_secret_cache: Mutex<BTreeMap<String, String>>,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -2183,6 +2232,8 @@ impl ProviderHub {
             logins: LoginRegistry::default(),
             identity_salt,
             pricing,
+            env_secrets: config.env_secrets,
+            env_secret_cache: Mutex::new(BTreeMap::new()),
         };
         {
             let mut inner = hub.lock();
@@ -2204,6 +2255,7 @@ impl ProviderHub {
             }
             // ...and by earlier removals.
             hub.retry_purges(&mut inner);
+            hub.retry_secret_deletes(&mut inner);
             let mut setup = migrated;
             setup.extend(Self::set_up_roles(&mut inner.state.chains));
             hub.save(&inner)?;
@@ -2319,6 +2371,7 @@ impl ProviderHub {
             "discovery_error": inst.discovery_error,
             "config": inst.config,
             "env_keys": inst.env.keys().collect::<Vec<_>>(),
+            "environment": Self::environment_view(inst),
             "credential": credential,
             "account_home": inst.account_home,
             "profile_env": inst.driver.profile_env_var(),
@@ -2348,6 +2401,21 @@ impl ProviderHub {
 
     /// Builds the verified driver context (isolated profile, restricted env, resolved secret).
     fn context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, true)
+    }
+
+    /// The same context without any secret: the keychain is never read, and no API key or
+    /// secret variable is in the environment. For anything that may run a program the request
+    /// names (detection) or that only signs in (the sign-in terminal).
+    fn context_without_secrets(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        self.build_context(inst, false)
+    }
+
+    fn build_context(
+        &self,
+        inst: &ProviderInstance,
+        with_secrets: bool,
+    ) -> Result<DriverContext, HubError> {
         if let crate::registry::AccountHome::Custom(path) = &inst.account_home {
             crate::account_folder::check_custom_path(path)?;
             if !path.is_dir() {
@@ -2364,7 +2432,7 @@ impl ProviderHub {
         };
         folders.check_host_folder(&inst.account_home, &inst.driver)?;
         folders.prepare_codex(&inst.account_home, &inst.driver, &inst.instance_id)?;
-        let secret = match &inst.credential {
+        let secret = match inst.credential.as_ref().filter(|_| with_secrets) {
             Some(CredentialBinding::Vault { reference }) => {
                 Some(self.layout.resolve_secret(&inst.instance_id, reference)?)
             }
@@ -2382,6 +2450,11 @@ impl ProviderHub {
             ),
             None => None,
         };
+        let account_secrets = if with_secrets {
+            self.account_secrets(inst)?
+        } else {
+            Vec::new()
+        };
         // Resolve the installation against the host even for a separate login.
         // Pass the resolved program through the same override used by driver runs.
         let mut runtime = inst.clone();
@@ -2397,7 +2470,13 @@ impl ProviderHub {
             let program = agent.program(configured)?;
             // Reconstruct at launch, including accounts persisted by older builds.
             runtime.config = json!({"binary":program,"args":agent.args});
-            runtime.env.clone_from(&agent.env);
+            // The reviewed recipe's variables, then the account's own plain ones from Settings.
+            let mut env = agent.env.clone();
+            for (k, v) in &inst.env {
+                env.retain(|existing, _| !existing.eq_ignore_ascii_case(k));
+                env.insert(k.clone(), v.clone());
+            }
+            runtime.env = env;
             Some(program)
         } else {
             configured
@@ -2416,8 +2495,15 @@ impl ProviderHub {
                 runtime.config["binary"] = json!(path);
             }
         }
+        let env = LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref())
+            .with_account_secrets(&account_secrets);
+        let env = if with_secrets {
+            env
+        } else {
+            env.without_secrets(inst.secret_env.keys())
+        };
         Ok(DriverContext {
-            env: LaunchEnv::build(&runtime, &profile, &ambient, secret.as_deref()),
+            env,
             instance: runtime,
             profile_root: profile.root,
             cwd: None,
@@ -2479,6 +2565,7 @@ impl ProviderHub {
         }
         let mut inner = self.lock();
         let (mut instance_spec, credential) = spec.split();
+        self.retry_secret_deletes(&mut inner);
         // A removed account's folder must be gone before its id is used again.
         let parsed_id = ProviderInstanceId::parse(&instance_spec.instance_id)?;
         if inner.state.registry.live(parsed_id.as_str()).is_err() {
@@ -2740,6 +2827,11 @@ impl ProviderHub {
         inner.probing.remove(&fold);
         inner.catalog_locks.remove(&fold);
         inner.state.history.record_removed(&inst, now);
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(inst.secret_keys());
+        self.retry_secret_deletes(&mut inner);
         let purged = self.layout.purge(&inst.instance_id).is_ok();
         if !purged {
             inner
@@ -2902,6 +2994,300 @@ impl ProviderHub {
             inner.state.account_event(ev::QUOTA_UPDATED, &updated, now, json!({})),
         ]);
         Ok(self.instance_view(&updated))
+    }
+
+    /// The account's variables for Settings: plain ones with their values, secret ones only as
+    /// "set". Never a secret value.
+    fn environment_view(inst: &ProviderInstance) -> Value {
+        let mut rows: Vec<Value> = inst
+            .env
+            .iter()
+            .map(|(name, value)| json!({"name": name, "secret": false, "value": value}))
+            .chain(
+                inst.secret_env
+                    .keys()
+                    .map(|name| json!({"name": name, "secret": true, "set": true})),
+            )
+            .collect();
+        rows.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+        Value::Array(rows)
+    }
+
+    /// Reads the account's secret variables for one launch. A value missing from the keychain
+    /// stops the launch with a plain message (the account never silently runs without it).
+    fn account_secrets(&self, inst: &ProviderInstance) -> Result<Vec<(String, String)>, HubError> {
+        let mut out = Vec::with_capacity(inst.secret_env.len());
+        for (name, reference) in &inst.secret_env {
+            let key = inst.secret_key(name, reference.generation);
+            let entry = key.entry_name();
+            let cached = self
+                .env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(&entry)
+                .cloned();
+            let value = match cached {
+                Some(v) => v,
+                None => {
+                    let v = self.env_secrets.get(&key)?.ok_or_else(|| {
+                        HubError::not_found(format!(
+                            "The saved value of {name} for {} is missing from the system keychain. Set it again in Settings.",
+                            inst.display_name
+                        ))
+                    })?;
+                    self.env_secret_cache
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .insert(entry, v.clone());
+                    v
+                }
+            };
+            out.push((name.clone(), value));
+        }
+        Ok(out)
+    }
+
+    /// Deletes keychain entries owed by removed accounts and replaced values. Failures stay
+    /// queued for the next try.
+    fn retry_secret_deletes(&self, inner: &mut Inner) {
+        let pending: Vec<_> = inner.state.pending_secret_deletes.iter().cloned().collect();
+        for key in pending {
+            self.env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&key.entry_name());
+            if self.env_secrets.delete(&key).is_ok() {
+                inner.state.pending_secret_deletes.remove(&key);
+            }
+        }
+    }
+
+    /// `provider.account.env.set`: sets one of an account's agent variables. A secret value is
+    /// saved in the system keychain first (under a new credential generation); only then does
+    /// the account point at it, and the value it replaces is deleted. Plain values are kept in
+    /// the account settings. Answers with the account view, which never includes a secret.
+    pub fn set_env(&self, spec: EnvSetSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?.clone();
+        let name = spec.name.trim().to_owned();
+        crate::env_secrets::check_name(&name, spec.secret)?;
+        let value = if spec.secret {
+            spec.value.trim().to_owned()
+        } else {
+            spec.value.clone()
+        };
+        crate::env_secrets::check_value(&name, &value, spec.secret)?;
+        let same = |k: &String| k.eq_ignore_ascii_case(&name);
+        let count = old
+            .env
+            .keys()
+            .chain(old.secret_env.keys())
+            .filter(|k| !same(k))
+            .count();
+        if count >= crate::env_secrets::MAX_ACCOUNT_VARS {
+            return Err(HubError::invalid(format!(
+                "An account can have at most {} variables.",
+                crate::env_secrets::MAX_ACCOUNT_VARS
+            )));
+        }
+        self.retry_secret_deletes(&mut inner);
+        let replaced: Vec<_> = old
+            .secret_env
+            .iter()
+            .filter(|(k, _)| same(k))
+            .map(|(k, r)| old.secret_key(k, r.generation))
+            .collect();
+        let credentials_change = spec.secret || !replaced.is_empty();
+        let next_gen = old.credential_generation + 1;
+        let staged = if spec.secret {
+            let key = old.secret_key(&name, next_gen);
+            self.env_secrets.set(&key, &value)?;
+            Some(key)
+        } else {
+            None
+        };
+        let updated = {
+            let i = inner.state.registry.live_mut(&spec.instance_id)?;
+            i.env.retain(|k, _| !same(k));
+            i.secret_env.retain(|k, _| !same(k));
+            match &staged {
+                Some(_) => {
+                    i.secret_env.insert(
+                        name.clone(),
+                        crate::env_secrets::SecretEnvRef {
+                            backend: self.env_secrets.backend().into(),
+                            generation: next_gen,
+                        },
+                    );
+                }
+                None => {
+                    i.env.insert(name.clone(), value.clone());
+                }
+            }
+            if credentials_change {
+                i.credential_generation = next_gen;
+                if i.state == InstanceState::AuthRequired {
+                    i.state = InstanceState::Active;
+                }
+            }
+            i.config_generation += 1;
+            i.clone()
+        };
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
+        if let Err(e) = self.save(&inner) {
+            // Nothing points at the new value: take it back out and keep the old settings.
+            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
+                *i = old;
+            }
+            for key in &replaced {
+                inner.state.pending_secret_deletes.remove(key);
+            }
+            if let Some(key) = &staged {
+                if self.env_secrets.delete(key).is_err() {
+                    inner.state.pending_secret_deletes.insert(key.clone());
+                }
+            }
+            return Err(e);
+        }
+        if let Some(key) = &staged {
+            self.env_secret_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(key.entry_name(), value);
+        }
+        self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// `provider.account.env.remove`: removes one of an account's agent variables (a secret
+    /// one's keychain entry too).
+    pub fn remove_env(&self, spec: EnvRemoveSpec) -> Result<Value, HubError> {
+        let now = self.now();
+        let mut inner = self.lock();
+        inner
+            .state
+            .registry
+            .check_generation(&spec.instance_id, spec.expected_generation)?;
+        let old = inner.state.registry.live(&spec.instance_id)?.clone();
+        let name = spec.name.trim();
+        let same = |k: &String| k.eq_ignore_ascii_case(name);
+        let replaced: Vec<_> = old
+            .secret_env
+            .iter()
+            .filter(|(k, _)| same(k))
+            .map(|(k, r)| old.secret_key(k, r.generation))
+            .collect();
+        if replaced.is_empty() && !old.env.keys().any(same) {
+            return Err(HubError::not_found(format!(
+                "{} has no variable with that name.",
+                old.display_name
+            )));
+        }
+        let credentials_change = !replaced.is_empty();
+        let updated = {
+            let i = inner.state.registry.live_mut(&spec.instance_id)?;
+            i.env.retain(|k, _| !same(k));
+            i.secret_env.retain(|k, _| !same(k));
+            if credentials_change {
+                i.credential_generation += 1;
+            }
+            i.config_generation += 1;
+            i.clone()
+        };
+        // Saved (with the entries to delete queued) before anything is deleted: if saving
+        // fails, the account keeps its value and the keychain entry is untouched.
+        self.save_or_roll_back(&mut inner, old, &replaced)?;
+        self.finish_env_change(&mut inner, &updated, replaced, credentials_change, now)
+    }
+
+    /// Saves an account's changed variables with the replaced keychain entries queued for
+    /// deletion. If saving fails, the account goes back to `old` and nothing stays queued.
+    fn save_or_roll_back(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        old: ProviderInstance,
+        replaced: &[crate::env_secrets::EnvSecretKey],
+    ) -> Result<(), HubError> {
+        inner
+            .state
+            .pending_secret_deletes
+            .extend(replaced.iter().cloned());
+        if let Err(e) = self.save(inner) {
+            if let Some(i) = inner.state.registry.get_mut(old.instance_id.as_str()) {
+                *i = old;
+            }
+            for key in replaced {
+                inner.state.pending_secret_deletes.remove(key);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// After an account's variables changed: queue and delete replaced keychain entries, stop
+    /// work still running with the old credentials, save and tell listeners (names only).
+    fn finish_env_change(
+        &self,
+        inner: &mut MutexGuard<'_, Inner>,
+        updated: &ProviderInstance,
+        replaced: Vec<crate::env_secrets::EnvSecretKey>,
+        credentials_change: bool,
+        now: i64,
+    ) -> Result<Value, HubError> {
+        inner.state.pending_secret_deletes.extend(replaced);
+        self.retry_secret_deletes(inner);
+        let mut fenced = Vec::new();
+        if credentials_change {
+            fenced = Self::fence_instance(inner, updated.instance_id.as_str());
+            inner
+                .state
+                .usage_mut(updated)
+                .reauth(updated.credential_generation);
+        } else {
+            inner.state.usage_mut(updated).probe_supported = None;
+        }
+        self.save(inner)?;
+        let status = inner.state.account_status(updated, now);
+        let mut events = vec![ProviderEvent::new(
+            ev::ACCOUNT_UPDATED,
+            json!({
+                "provider_instance_id": updated.instance_id,
+                "status": status,
+                "accountId": updated.instance_id,
+                "displayName": updated.display_name,
+                "accentColor": updated.accent_color,
+                "enabled": updated.enabled,
+                "configGeneration": updated.config_generation,
+            }),
+        )
+        .tag(ev::TAG_INSTANCE, updated.instance_id.as_str())];
+        if credentials_change {
+            events.push(
+                ProviderEvent::new(
+                    ev::CREDENTIAL_REPLACED,
+                    json!({"provider_instance_id": updated.instance_id, "status": status, "accountId": updated.instance_id, "credentialGeneration": updated.credential_generation, "fencedWorkflows": fenced}),
+                )
+                .tag(ev::TAG_INSTANCE, updated.instance_id.as_str()),
+            );
+        }
+        events.push(
+            inner
+                .state
+                .account_event(ev::QUOTA_UPDATED, updated, now, json!({})),
+        );
+        self.emit(events);
+        let mut view = self.instance_view(updated);
+        if let Some(o) = view.as_object_mut() {
+            o.insert("status".into(), json!(status));
+        }
+        Ok(view)
     }
 
     /// Signs one account out: close admission, fence its attempts, clear credentials and the
@@ -5460,6 +5846,17 @@ impl ProviderHub {
         Ok((inst, ctx))
     }
 
+    /// [`Self::live_context`] without any secret (see [`Self::context_without_secrets`]).
+    fn live_context_without_secrets(
+        &self,
+        id: &str,
+    ) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.context_without_secrets(&inst)?;
+        Ok((inst, ctx))
+    }
+
     fn acp_verified(&self, ctx: &DriverContext) -> bool {
         ctx.instance.state == InstanceState::Active
             && AcpLoginIdentity::from_context(ctx).is_some_and(|key| {
@@ -6073,7 +6470,8 @@ impl ProviderHub {
     pub fn detect(self: &Arc<Self>, spec: DetectSpec) -> Result<Value, HubError> {
         let now = self.now();
         if let Some(id) = spec.instance_id.as_deref() {
-            let (inst, ctx) = self.live_context(id)?;
+            // Detection may run a program the request names: it never gets a secret.
+            let (inst, ctx) = self.live_context_without_secrets(id)?;
             let override_bin = spec
                 .binary
                 .as_deref()
@@ -6160,7 +6558,8 @@ impl ProviderHub {
         &self,
         id: &str,
     ) -> Result<Option<LoginTerminalLaunch>, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        // A sign-in terminal never gets a secret, and a locked keychain never blocks sign-in.
+        let (inst, ctx) = self.live_context_without_secrets(id)?;
         let mut env_vars: Vec<(String, String)> = ctx
             .env
             .vars()

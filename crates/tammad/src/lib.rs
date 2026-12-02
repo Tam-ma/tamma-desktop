@@ -32,3 +32,4 @@ pub use ipc::{
 pub use tamma_providers::limits::capture_local_offset;
 
 mod decisions;
+mod provider_keychain;

@@ -6,6 +6,7 @@ import { i18n } from "../../../i18n/i18n.svelte";
  */
 import { arr, b, n, obj, s, sOrNull } from "../../../ipc/daemon-ops";
 import { canonicalDriverKind, registryLabel, getDriverMeta, isSupportedCliDriver } from "./providerDriverMeta";
+import { normalizeEnvironment, type AccountEnvRow } from "./accountEnvironment";
 
 /** `cannot_run`: the account's setup can't run with the installed tool (see `authReason`). */
 export type ProviderAuthState = "authenticated" | "required" | "not_needed" | "unknown" | "cannot_run";
@@ -50,6 +51,8 @@ export interface ProviderInstance {
   readonly customModels?: readonly string[];
   readonly state: string;
   readonly generation: number | null;
+  /** The agent's variables: plain values, and secret ones only as names (never a value). */
+  readonly environment?: readonly AccountEnvRow[];
 }
 
 export const PROVIDER_STATUS_DOT_CLASS: Record<ProviderStatusKey, string> = {
@@ -143,6 +146,7 @@ export function normalizeProviderInstance(raw: unknown): ProviderInstance | null
     ...(Array.isArray(o["custom_models"]) ? { customModels: o["custom_models"].filter((m): m is string => typeof m === "string" && models.includes(m)) } : {}),
     state: s(o["state"], "active"),
     generation,
+    ...(Array.isArray(o["environment"]) ? { environment: normalizeEnvironment(o["environment"]) } : {}),
   };
 }
 

@@ -55,9 +55,16 @@ pub fn validate_servers(specs: &[McpServerSpec]) -> Result<(), ProviderError> {
             )));
         }
         for (k, v) in &s.env {
+            // Tamma's own server may pass its own settings (`TAMMA_HOME`, ...), never a name
+            // the launcher owns or a credential other than its agent token.
+            let tamma_setting = s.name == "tamma"
+                && k.to_ascii_uppercase().starts_with("TAMMA_")
+                && !crate::launch_env::is_launcher_name(k)
+                && !crate::launch_env::looks_like_credential(k);
             if (crate::launch_env::is_forbidden_override(k)
                 && !(s.name == "tamma"
-                    && (k == "TAMMA_AGENT_TOKEN" || k == tamma_core::AGENT_SESSION_ENV)))
+                    && (k == "TAMMA_AGENT_TOKEN" || k == tamma_core::AGENT_SESSION_ENV))
+                && !tamma_setting)
                 || k.is_empty()
                 || bad(k)
             {
@@ -215,6 +222,19 @@ mod tests {
         assert!(validate_servers(&[McpServerSpec::new("bad name", "x")]).is_err());
         assert!(validate_servers(&[McpServerSpec::new("ok", "x").env("API_TOKEN", "v")]).is_err());
         assert!(validate_servers(&[McpServerSpec::new("ok", "")]).is_err());
+        // Only Tamma's own server passes its own settings, never the launcher's names.
+        let tamma = |k: &str| validate_servers(&[McpServerSpec::new("tamma", "tamma").env(k, "v")]);
+        assert!(tamma("TAMMA_HOME").is_ok());
+        assert!(tamma("TAMMA_AGENT_TOKEN").is_ok());
+        for k in [
+            "TAMMA_USER_SESSION_SECRET",
+            "TAMMA_CONSENT_EXECUTABLE",
+            "TAMMA_OTHER_SECRET",
+            "HOME",
+        ] {
+            assert!(tamma(k).is_err(), "{k}");
+        }
+        assert!(validate_servers(&[McpServerSpec::new("ok", "x").env("TAMMA_HOME", "v")]).is_err());
         let a = McpServerSpec::new("t", "a");
         let b = McpServerSpec::new("t", "b");
         let merged = merge_servers(&[a], &[b]);

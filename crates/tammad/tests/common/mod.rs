@@ -52,6 +52,9 @@ impl Home {
         ambient.push(("HOME".into(), home.clone()));
         ambient.push(("USERPROFILE".into(), home));
         config.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
+        // Tests never touch the real system keychain.
+        config.providers.env_secrets =
+            std::sync::Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
         config
     }
 

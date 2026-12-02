@@ -207,6 +207,8 @@ export class DemoOps {
       case "provider_account_register":
       case "provider_account_remove":
       case "provider_account_credential_set":
+      case "provider_account_env_set":
+      case "provider_account_env_remove":
       case "provider_account_signout":
       case "provider_setup_check":
       case "provider_login_start":

@@ -161,7 +161,8 @@ export class ProviderSettingsStore {
   save(): void {
     try {
       const payload: PersistedProvidersSettings = {
-        instances: this.instances.map((i) => ({
+        // The account's variables always come fresh from Tamma; they are not kept here.
+        instances: this.instances.map(({ environment: _environment, ...i }) => ({
           ...i,
           accentColor: normalizeAccentColor(i.accentColor),
         })),

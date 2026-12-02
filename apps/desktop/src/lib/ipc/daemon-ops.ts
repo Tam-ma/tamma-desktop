@@ -139,6 +139,8 @@ export type DaemonOp =
   | { op: "provider_login_terminal_start"; instance_id: string; rows?: number; cols?: number }
   | { op: "provider_account_remove"; instance_id: string; expected_generation?: number }
   | { op: "provider_account_credential_set"; instance_id: string; expected_generation?: number; credential: ProviderCredentialWire }
+  | { op: "provider_account_env_set"; instance_id: string; expected_generation?: number; name: string; value: string; secret: boolean }
+  | { op: "provider_account_env_remove"; instance_id: string; expected_generation?: number; name: string }
   | { op: "provider_account_signout"; instance_id: string; expected_generation?: number }
   | { op: "provider_setup_check"; instance_id: string }
   | { op: "provider_login_start"; instance_id: string }

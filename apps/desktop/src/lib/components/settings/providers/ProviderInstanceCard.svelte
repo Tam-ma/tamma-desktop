@@ -1,7 +1,8 @@
 <!--
   Provider instance card supporting master-list row (`mode="list"`) and detail
   editor (`mode="editor"`), modeled on T3 Code's ProviderInstanceCard.
-  CLI subscriptions only — no API-key fields or credential-vault controls.
+  Sign-in uses each tool's own login; the Environment section can give the account's agent its
+  own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
   import { toTransportError } from "../../../ipc/transport";
@@ -12,6 +13,7 @@
   import Icon from "../../primitives/Icon.svelte";
   import ProviderAccentColorPicker from "./ProviderAccentColorPicker.svelte";
   import ProviderAuthenticationSection from "./ProviderAuthenticationSection.svelte";
+  import ProviderEnvironmentSection from "./ProviderEnvironmentSection.svelte";
   import ProviderModelsSection from "./ProviderModelsSection.svelte";
   import { getDriverMeta } from "./providerDriverMeta";
   import {
@@ -511,6 +513,8 @@
 
 
     </div>
+
+    <ProviderEnvironmentSection {instance} {daemonOffline} />
 
     {:else}
     <!-- Models -->

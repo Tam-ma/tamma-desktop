@@ -44,6 +44,7 @@ pub mod credits;
 pub mod detect;
 pub mod driver;
 pub mod drivers;
+pub mod env_secrets;
 pub mod error;
 pub mod events;
 pub mod handoff;
