@@ -40,6 +40,7 @@ fn weekly(pct: f64, at: i64, credits: Vec<ResetCredit>) -> UsageSnapshot {
             resets_at_ms: Some(at + 86_400_000),
             window_duration_mins: Some(10_080),
             model_scope: None,
+            group: None,
             provenance: Provenance::UpstreamProbe,
         }],
         reset_credits: credits,

@@ -30,6 +30,7 @@ use tamma_providers::handoff::{ContextHandoff, HandoffStatus, HandoffStrategy};
 use tamma_providers::launch_env::LaunchEnv;
 use tamma_providers::profiles::ProfileLayout;
 use tamma_providers::registry::{InstanceSpec, Registry};
+use tamma_providers::usage::WindowKind;
 use tamma_providers::DriverKind;
 
 const WAIT: Duration = Duration::from_secs(10);
@@ -2023,6 +2024,243 @@ fn a_separate_antigravity_account_never_runs_on_an_agy_that_shares_one_sign_in()
     }
 }
 
+/// A fake `agy` for limits: `--version` prints `version`, `usage` runs `usage` (shell), and
+/// `models` lists three models. Every call is logged to `<HOME>/agy-calls`.
+#[cfg(unix)]
+fn fake_agy_limits(f: &Fixture, version: &str, usage: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let home = std::path::Path::new(f.ctx.env.get("HOME").unwrap()).to_path_buf();
+    let bin = home.join(".local/bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let agy = bin.join("agy");
+    std::fs::write(
+        &agy,
+        format!(
+            "#!/bin/sh\necho \"$*\" >> '{log}'\n\
+             case \"$1\" in\n\
+             --version) echo '{version}'; exit 0;;\n\
+             usage) {usage};;\n\
+             models) printf 'Fetching available models...\\n\
+             gemini-4-neon-high\\tGemini 4 Neon (High)\\n\
+             gemini-4-flash\\tGemini 4 Flash\\n\
+             claude-opus-5-5-low\\tClaude Opus 5.5 (Low)\\n'; exit 0;;\n\
+             esac\nexit 1\n",
+            log = home.join("agy-calls").display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&agy, std::fs::Permissions::from_mode(0o700)).unwrap();
+    agy
+}
+
+#[cfg(unix)]
+fn agy_calls(f: &Fixture, what: &str) -> usize {
+    std::fs::read_to_string(f.root.join("agy-calls"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| l.starts_with(what))
+        .count()
+}
+
+/// The recorded `agy usage --json` answer (account details replaced), with reset times moved
+/// to just after now so the windows are current.
+#[cfg(unix)]
+fn recorded_usage(f: &Fixture) -> String {
+    recorded_usage_resetting_in(f, 2 * 3_600_000)
+}
+
+/// [`recorded_usage`] with the Gemini 5-hour window resetting `in_ms` from now.
+#[cfg(unix)]
+fn recorded_usage_resetting_in(f: &Fixture, in_ms: i64) -> String {
+    let now = tamma_providers::clock::Clock::now_ms(&tamma_providers::clock::SystemClock);
+    let text = include_str!("fixtures/agy-usage.json")
+        .replace(
+            "2026-12-02T15:30:00Z",
+            &tamma_providers::clock::rfc3339(now + in_ms),
+        )
+        .replace(
+            "2026-12-08T00:00:00Z",
+            &tamma_providers::clock::rfc3339(now + 100 * 3_600_000),
+        );
+    let path = f.root.join("usage.json");
+    std::fs::write(&path, text).unwrap();
+    format!("cat '{}'; exit 0", path.display())
+}
+
+/// The normal sign-in on agy 1.5.22: limits come from `agy usage --json`, per model group, with
+/// the group's models matched to the account's model ids. One read serves every caller for a
+/// while, and callers at the same moment wait for that one read.
+#[cfg(unix)]
+#[test]
+fn antigravity_limits_come_from_agy_usage_one_read_at_a_time() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &format!("sleep 0.3; {usage}"));
+    let driver = Arc::new(AcpDriver::new(DriverKind::Antigravity));
+    let ctx = Arc::new(f.ctx.clone());
+    let readers: Vec<_> = (0..4)
+        .map(|_| {
+            let (driver, ctx) = (driver.clone(), ctx.clone());
+            std::thread::spawn(move || driver.probe_usage(&ctx).unwrap())
+        })
+        .collect();
+    let snaps: Vec<_> = readers.into_iter().map(|r| r.join().unwrap()).collect();
+    assert!(snaps.windows(2).all(|p| p[0] == p[1]));
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        1,
+        "one read for every caller"
+    );
+    assert_eq!(agy_calls(&f, "models"), 1);
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 1, "answered from the cache");
+
+    let snap = &snaps[0];
+    assert_eq!(snap.windows.len(), 4);
+    let five = snap
+        .windows
+        .iter()
+        .find(|w| w.id == "agy:gemini-5h")
+        .unwrap();
+    assert_eq!(five.kind, WindowKind::Session);
+    assert_eq!(five.used_percent, 100.0);
+    assert!(five.resets_at_ms.is_some());
+    let gemini = five.group.as_ref().unwrap();
+    assert_eq!(gemini.name, "Gemini Models");
+    assert_eq!(gemini.models, ["gemini-4-neon-high", "gemini-4-flash"]);
+    let weekly = snap
+        .windows
+        .iter()
+        .find(|w| w.id == "agy:3p-weekly")
+        .unwrap();
+    assert_eq!(weekly.kind, WindowKind::Weekly);
+    assert_eq!(weekly.used_percent, 0.0);
+    assert_eq!(weekly.resets_at_ms, None, "the epoch: no reset pending");
+    assert_eq!(
+        weekly.group.as_ref().unwrap().models,
+        ["claude-opus-5-5-low"]
+    );
+}
+
+/// A cached reading is never served past a reset it reports, and Try again always asks agy.
+#[cfg(unix)]
+#[test]
+fn a_cached_agy_reading_ends_at_a_reset_and_try_again_reads_afresh() {
+    let f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage_resetting_in(&f, 1_500);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    driver.probe_usage(&f.ctx).unwrap();
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "usage --json"), 1, "cached");
+    driver.probe_usage_fresh(&f.ctx).unwrap();
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        2,
+        "Try again skips the cache"
+    );
+    // The Gemini 5-hour window resets: the cached reading is read again, not served.
+    std::thread::sleep(Duration::from_millis(1_700));
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        3,
+        "never served past a reset"
+    );
+}
+
+/// A model the account gained since `agy models` was read has the list read once more, so it
+/// can join its group; until it does, it is held to every group's limits.
+#[cfg(unix)]
+#[test]
+fn a_new_account_model_has_the_model_list_read_once_more() {
+    let mut f = fixture_at(
+        "antigravity",
+        json!({}),
+        tamma_providers::registry::AccountHome::System,
+    );
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let driver = AcpDriver::new(DriverKind::Antigravity);
+    f.ctx.instance.models = vec!["gemini-4-flash".into()];
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 1);
+    f.ctx.instance.models = vec!["gemini-4-flash".into(), "gemini-5-preview".into()];
+    let snap = driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 2, "read again for the new model");
+    assert_eq!(
+        agy_calls(&f, "usage --json"),
+        1,
+        "the limits themselves stay cached"
+    );
+    assert!(snap.windows.iter().all(|w| !w
+        .group
+        .as_ref()
+        .unwrap()
+        .models
+        .contains(&"gemini-5-preview".into())));
+    driver.probe_usage(&f.ctx).unwrap();
+    assert_eq!(agy_calls(&f, "models"), 2, "only once for that model");
+}
+
+/// A separate account on agy 1.5.22 can't run, so `agy usage` never runs for it: it would
+/// report this computer's account.
+#[cfg(unix)]
+#[test]
+fn a_refused_antigravity_account_never_runs_agy_usage() {
+    let f = fixture("antigravity", json!({}));
+    let usage = recorded_usage(&f);
+    fake_agy_limits(&f, "1.5.22", &usage);
+    let e = AcpDriver::new(DriverKind::Antigravity)
+        .probe_usage(&f.ctx)
+        .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::CannotRun);
+    assert_eq!(agy_calls(&f, "usage"), 0);
+    assert_eq!(agy_calls(&f, "models"), 0);
+}
+
+/// An agy without `usage` leaves limits to what turns report (#157's "out until"); a signed-out
+/// or failing one is a failed read, not an answer.
+#[cfg(unix)]
+#[test]
+fn agy_usage_that_is_missing_or_fails_falls_back() {
+    let cases = [
+        (
+            "echo 'Error: unknown command \"usage\" for \"agy\"' >&2; exit 1",
+            ErrorKind::Unsupported,
+        ),
+        (
+            "echo 'Please sign in to view account usage.' >&2; exit 1",
+            ErrorKind::Unavailable,
+        ),
+        ("echo 'boom' >&2; exit 2", ErrorKind::Unavailable),
+        (
+            "echo '{\"status\":\"SUCCESS\",\"command\":{\"name\":\"usage\"}}'; exit 0",
+            ErrorKind::Unsupported,
+        ),
+    ];
+    for (usage, kind) in cases {
+        // A separate account on agy 1.5.21 still runs, with its own folder and sign-in.
+        let f = fixture("antigravity", json!({}));
+        fake_agy_limits(&f, "1.5.21", usage);
+        let e = AcpDriver::new(DriverKind::Antigravity)
+            .probe_usage(&f.ctx)
+            .unwrap_err();
+        assert_eq!(e.kind, kind, "{usage}");
+        assert_eq!(agy_calls(&f, "usage --json"), 1, "{usage}");
+        assert_eq!(agy_calls(&f, "models"), 0, "{usage}");
+        assert!(!e.message.contains("boom"), "{}", e.message);
+    }
+}
+
 /// agy 1.5.21 still keeps a separate account's sign-in and sessions under its own
 /// `GEMINI_HOME`: it runs, and its usage comes from `<GEMINI_HOME>/antigravity-acp`.
 #[cfg(unix)]
@@ -2062,7 +2300,7 @@ fn a_normal_sign_in_account_keeps_its_sessions_apart_on_agy_1_5_22() {
     );
     // The arguments: only on 1.5.22 and later, and never over the person's own `config.args`.
     let launcher = MockLauncher::with(Vec::new());
-    let _ = acp(DriverKind::Antigravity, &launcher).probe_usage(&f.ctx);
+    let _ = acp(DriverKind::Antigravity, &launcher).run_turn(&f.ctx, &turn("", "hi"));
     let launch = launcher.launches();
     assert_eq!(launch[0].program, agy.to_string_lossy());
     assert_eq!(launch[0].args, ["acp", "--app-data-dir", "antigravity-acp"]);

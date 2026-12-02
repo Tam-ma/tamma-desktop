@@ -63,6 +63,8 @@ export const ar: Record<MessageKey, string> = {
   "limits.left": "{window} · المتبقي {percent}٪",
   "limits.reset": "يتجدد في {time}",
   "limits.noReset": "وقت التجديد غير متاح",
+  "limits.group.left": "المتبقي {percent}٪",
+  "limits.group.noResetPending": "لا يوجد تجديد منتظر",
   "limits.checked": "آخر تحقق {time}",
   "limits.used": "مُستخدم {percent}٪",
   "limits.usedResets": "مُستخدم {percent}٪ · يتجدد {time}",

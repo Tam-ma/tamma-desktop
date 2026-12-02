@@ -3623,7 +3623,7 @@ impl ProviderHub {
         };
         let account = inst.instance_id.to_string();
         if quiet {
-            let v = self.probe(&account)?;
+            let v = self.probe_with(&account, true)?;
             // The read turned out to be unsupported: fall through to the next way to check.
             if v["usage"]["probe_supported"] != false {
                 // A read that could not be made (network, sign-in, another check in flight)
@@ -3848,6 +3848,11 @@ impl ProviderHub {
     /// `provider.quota.probe`: one quiet Tier-1 probe, reduced and projected. A verified
     /// recovery switches idle fallback workflows back at this safe boundary.
     pub fn probe(&self, id: &str) -> Result<Value, HubError> {
+        self.probe_with(id, false)
+    }
+
+    /// [`Self::probe`]; `fresh` (Try again) skips any reading the tool cached.
+    fn probe_with(&self, id: &str, fresh: bool) -> Result<Value, HubError> {
         let (inst, ctx) = {
             let mut inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
@@ -3865,17 +3870,19 @@ impl ProviderHub {
         // quota error seen meanwhile. Date it no later than the probe's start, so a reading
         // older than that error can never clear the block it caused.
         let probe_started_at = self.now();
-        let result = self
-            .factory
-            .driver(&inst)
-            .probe_usage(&ctx)
-            .map(|mut snap| {
-                snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
-                if snap.renewal.is_none() {
-                    snap.renewal = self.plan_renewal(&inst, self.now());
-                }
-                snap
-            });
+        let driver = self.factory.driver(&inst);
+        let result = if fresh {
+            driver.probe_usage_fresh(&ctx)
+        } else {
+            driver.probe_usage(&ctx)
+        }
+        .map(|mut snap| {
+            snap.checked_at_ms = snap.checked_at_ms.min(probe_started_at);
+            if snap.renewal.is_none() {
+                snap.renewal = self.plan_renewal(&inst, self.now());
+            }
+            snap
+        });
         let now = self.now();
         let mut inner = self.lock();
         let inner = &mut *inner;

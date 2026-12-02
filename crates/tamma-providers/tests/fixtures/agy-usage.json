@@ -1,0 +1,54 @@
+{
+  "conversation_id": "00000000-0000-0000-0000-000000000000",
+  "status": "SUCCESS",
+  "response": "Usage\n",
+  "usage": {},
+  "command": {
+    "name": "usage",
+    "data": {
+      "description": "Plan usage",
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "description": "Models within this group: Gemini 4 Neon, Gemini 4 Flash, Orchestrator (Neon)",
+          "buckets": [
+            {
+              "id": "gemini-weekly",
+              "name": "Weekly limit",
+              "window": "weekly",
+              "remaining_fraction": 0.75,
+              "reset_time": "2026-12-08T00:00:00Z"
+            },
+            {
+              "id": "gemini-5h",
+              "name": "5 hour limit",
+              "window": "5h",
+              "remaining_fraction": 0,
+              "reset_time": "2026-12-02T15:30:00Z"
+            }
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "description": "Models within this group: Claude Opus 5.5, GPT-6",
+          "buckets": [
+            {
+              "id": "3p-weekly",
+              "name": "Weekly limit",
+              "window": "weekly",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            },
+            {
+              "id": "3p-5h",
+              "name": "5 hour limit",
+              "window": "5h",
+              "remaining_fraction": 1,
+              "reset_time": "1970-01-01T00:00:00Z"
+            }
+          ]
+        }
+      ]
+    }
+  }
+}

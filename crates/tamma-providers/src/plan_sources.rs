@@ -94,6 +94,7 @@ fn window(
         resets_at_ms: resets,
         window_duration_mins: mins,
         model_scope: None,
+        group: None,
         provenance: Provenance::UpstreamProbe,
     }
 }
