@@ -15,6 +15,7 @@
   import LineageView from "../lineage/LineageView.svelte";
   import SettingsView from "../settings/SettingsView.svelte";
   import ActivityView from "../../activity/ActivityView.svelte";
+  import AutomationTutorial from "../tutorial/AutomationTutorial.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
 
   const META: Record<Exclude<GlobalView, "orc">, { title: string; subtitle: string; icon: IconName }> = $derived({
@@ -28,6 +29,7 @@
     lineage: { title: i18n.t("view.lineage.title"), subtitle: i18n.t("view.lineage.subtitle"), icon: "layers" },
     preferences: { title: "Settings", subtitle: "Providers, appearance, projects, shortcuts and connections.", icon: "settings" },
     activity: { title: i18n.t("view.activity.title"), subtitle: i18n.t("view.activity.subtitle"), icon: "activity" },
+    tutorial: { title: i18n.t("view.tutorial.title"), subtitle: i18n.t("view.tutorial.subtitle"), icon: "shield" },
   });
   const view = $derived(ui.view === "orc" ? null : ui.view);
   const meta = $derived(view ? META[view] : null);
@@ -69,6 +71,8 @@
         <KeybindingsEditor />
       {:else if view === "welcome"}
         <WelcomeView />
+      {:else if view === "tutorial"}
+        <AutomationTutorial />
       {:else if view === "connectors"}
         <div class="mx-auto flex max-w-md flex-col items-center gap-3 p-8 text-center text-xs text-muted">
           <p>{i18n.t("connectors.emptyBody")}</p>

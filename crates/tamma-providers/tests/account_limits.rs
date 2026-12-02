@@ -726,3 +726,31 @@ fn a_quiet_read_that_cannot_be_made_is_not_an_answer() {
     let r = rig.hub.limit_try_again("a").unwrap();
     assert_eq!(r["status"], "failed", "{r}");
 }
+
+#[test]
+fn a_re_check_without_the_model_skips_probes_that_start_it() {
+    let rig = Rig::new(&["a", "b"]);
+    for id in ["a", "b"] {
+        rig.reads(id, 50.0, T0 + 5 * HOUR);
+        rig.hub.probe(id).unwrap();
+        rig.factory
+            .account(id)
+            .fail_next_turn(out_of_usage(Some(T0 + 3 * HOUR)));
+    }
+    rig.factory.account("a").set_probe_runs_model(true);
+    rig.turn("wf-1", false);
+    rig.turn("wf-2", false);
+    // Both readings are now stale.
+    rig.clock.advance(12 * MIN);
+    let (a, b) = (rig.probes("a"), rig.probes("b"));
+    rig.hub.recheck_stale_without_model();
+    assert_eq!(
+        rig.probes("a"),
+        a,
+        "the probe that starts the model is skipped"
+    );
+    assert_eq!(rig.probes("b"), b + 1, "a plain account read still runs");
+    // The full re-check (once the tutorial is finished) runs it.
+    rig.hub.recheck_stale();
+    assert_eq!(rig.probes("a"), a + 1);
+}

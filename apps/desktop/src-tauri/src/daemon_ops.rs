@@ -44,6 +44,15 @@ pub struct ReviewComment {
     pub body: String,
 }
 
+/// One statement ticked in the automation tutorial.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TutorialTick {
+    pub screen: u8,
+    pub statement: String,
+    pub at: String,
+}
+
 /// An operator's answer to an interactive tool approval.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -568,6 +577,17 @@ pub enum DaemonOp {
     GovernanceDialSet {
         value: u8,
         surface: Option<String>,
+    },
+    /// Whether the automation tutorial is finished (nothing runs by itself until it is).
+    GovernanceTutorialStatus,
+    /// The action levels the tutorial builds its lists from.
+    GovernanceTutorialLevels,
+    /// The person finished the automation tutorial: the ticks, the tutorial version and the
+    /// starting level they chose.
+    GovernanceTutorialComplete {
+        version: u32,
+        level: u8,
+        ticks: Vec<TutorialTick>,
     },
     RoutingOrderGet {
         role: String,
@@ -2212,6 +2232,32 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "surface", opt_id("surface", surface)?);
             "governance.dial.set"
         }
+        DaemonOp::GovernanceTutorialStatus => "governance.tutorial.status",
+        DaemonOp::GovernanceTutorialLevels => "governance.tutorial.levels",
+        DaemonOp::GovernanceTutorialComplete {
+            version,
+            level,
+            ticks,
+        } => {
+            if !(0..=100).contains(level) {
+                return Err(bad("the starting level must be between 0 and 100"));
+            }
+            if ticks.is_empty() || ticks.len() > 8 {
+                return Err(bad("the tutorial needs its ticked statements"));
+            }
+            let mut checked = Vec::with_capacity(ticks.len());
+            for t in ticks {
+                checked.push(json!({
+                    "screen": t.screen,
+                    "statement": id("statement", &t.statement)?,
+                    "at": id("at", &t.at)?,
+                }));
+            }
+            m.insert("version".into(), json!(version));
+            m.insert("level".into(), json!(level));
+            m.insert("ticks".into(), Value::Array(checked));
+            "governance.tutorial.complete"
+        }
         DaemonOp::RoutingOrderGet { role, project_id } => {
             m.insert("role".into(), json!(id("role", role)?));
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
@@ -3389,6 +3435,14 @@ mod tests {
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
+            (
+                json!({"op":"governance_tutorial_status"}),
+                "governance.tutorial.status",
+            ),
+            (
+                json!({"op":"governance_tutorial_levels"}),
+                "governance.tutorial.levels",
+            ),
             (
                 json!({"op":"governance_dial_set","value":0}),
                 "governance.dial.set",

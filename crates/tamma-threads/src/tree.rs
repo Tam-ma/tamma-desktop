@@ -924,7 +924,9 @@ impl Threads {
         if requested == "auto" {
             out["requested_mode"] = json!("auto");
         }
-        if out["mode"] == "queue" {
+        // A steer joins the next turn. When nothing is driving the thread, start that turn, so
+        // the message is never left waiting for a drive that is not coming.
+        if out["mode"] == "queue" || (out["mode"] == "steer" && !running) {
             self.kick(&p.thread_id);
         }
         Ok(out)
@@ -1294,7 +1296,14 @@ impl Threads {
                 }
             }
         }
+        // Carrying on once the children finish is work nobody asked for at that moment: it
+        // waits until the automation tutorial is finished (a message from the person runs it).
+        let automation_on = !self.cfg.auto_drive || self.cfg.governance.automation_on();
         for t in kicks {
+            if !automation_on {
+                self.park_for_tutorial(&t)?;
+                continue;
+            }
             self.kick(&t);
         }
         Ok(woken)
@@ -1351,7 +1360,21 @@ impl Threads {
     }
 
     /// A parked thread may not resume on its own any more: say why on the thread, once.
-    fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
+    /// Holds a thread until the automation tutorial is finished: nothing is driving it, so it
+    /// shows as idle (like a limit wait) with a note, and the person's next message (sent in
+    /// any mode) queues and starts a turn.
+    pub(crate) fn park_for_tutorial(&self, thread_id: &str) -> Result<()> {
+        self.tx(|tx| {
+            let mut row = load_thread(tx, thread_id)?;
+            if row.work_state == "working" {
+                set_state(tx, &mut row, "idle")?;
+            }
+            Ok(())
+        })?;
+        self.note_resume_blocked(thread_id, crate::service::TUTORIAL_WAIT)
+    }
+
+    pub(crate) fn note_resume_blocked(&self, thread_id: &str, why: &str) -> Result<()> {
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             let note = clip(&format!("waiting: {why}"), 300);
@@ -1521,6 +1544,33 @@ impl Threads {
             let repo = self.read(|c| load_thread(c, thread_id))?.repo_path;
             self.resolve_for(repo.as_deref())?
         };
+        // A turn started by another agent's message is work nobody asked for: it waits until
+        // the automation tutorial is finished. A person's own message always runs.
+        let automation_on = self.cfg.governance.automation_on();
+        let agent_head = !automation_on
+            && self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT sender_kind FROM thread_messages WHERE thread_id = ?1 AND (state = 'queued' OR (state='pending' AND sender_kind='agent'))
+                     ORDER BY CASE WHEN mode='restart' THEN 0 WHEN state='queued' THEN 1 ELSE 2 END, ordinal LIMIT 1",
+                    [thread_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()?)
+            })?
+            .is_some_and(|kind| kind == "agent")
+            // A person's waiting message (queued, or a steer for the next turn) means a person
+            // asked: the thread runs.
+            && !self.read(|c| {
+                Ok(c.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM thread_messages WHERE thread_id = ?1 AND state IN ('queued', 'pending') AND sender_kind = 'user')",
+                    [thread_id],
+                    |r| r.get::<_, bool>(0),
+                )?)
+            })?;
+        if agent_head {
+            self.park_for_tutorial(thread_id)?;
+            return Ok(None);
+        }
         self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             if is_terminal(&row.work_state) || row.cancel_fenced || row.workspace_state == "pending" {

@@ -6,6 +6,7 @@ import { en, type MessageKey } from "./catalog.en";
 import { CATALOGS, directionOf, format, I18nStore, i18n, LOCALE_STORAGE_KEY, LOCALES, placeholders } from "./i18n.svelte";
 
 // These newly introduced keys use the approved English copy in the experimental locale.
+// The automation tutorial (`tutorial.*`) ships in English first; see the regex below.
 const englishFallback = new Set([
   "tammaAi.requestLength",
   "tammaAi.acceptRegister",
@@ -115,7 +116,7 @@ describe("EN / AR catalog parity (D6-6)", () => {
   });
 
   it("Arabic strings are actually translated (not English copies), product names aside", () => {
-    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\./.test(k) && !PRODUCT_NAME_KEYS.has(k) && !englishFallback.has(k));
+    const copied = keys.filter((k) => en[k] !== "" && en[k] === ar[k] && /[a-z]{4,}/.test(format(en[k], Object.fromEntries(placeholders(en[k]).map((p) => [p, ""])))) && !/^connectors\.kind\.|^prefs\.lang\.|^tutorial\.|^view\.tutorial\.|^palette\.tutorial$/.test(k) && !PRODUCT_NAME_KEYS.has(k) && !englishFallback.has(k));
     expect(copied).toEqual([]);
   });
 

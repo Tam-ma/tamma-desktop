@@ -947,7 +947,7 @@ fn open_real(
     cfg.ports.forge = Arc::new(LocalMerge);
     cfg.ports.chat = review.clone();
     let events = h.events.clone();
-    let wf = Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(e.clone());

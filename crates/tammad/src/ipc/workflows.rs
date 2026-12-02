@@ -15,6 +15,7 @@
 //! | `orc.agent.request` / `orc.agent.reply` | Agent channel: sub-agent help requests to their project's Tamma, bound to the caller's live turn |
 //! | `orc.tool.<name>` | Tamma's built-in tools (issues, watchers, wake-ups): an agent's token binds the call to its own project; a person calls from Tamma Desktop |
 //! | `governance.dial.get` / `dial.set` / `policy.check` | D4-5 autonomy dial and Action Catalog |
+//! | `governance.tutorial.status` / `tutorial.levels` / `tutorial.complete` | The automation tutorial: nothing runs by itself until it is finished |
 //! | `task.inbox` / `respond` | D4-5 revisioned Task View (first completion wins) |
 //! | `schedule.create` / `list` / `pause` / `resume` / `run_now` / `history` / `trigger` | D4-6 schedule ledger |
 
@@ -83,6 +84,9 @@ pub(super) fn call(
         "governance.dial.set" => wf.governance_dial_set(raw, principal),
         "governance.dial.request" => wf.governance_dial_request(raw, principal, false),
         "governance.policy.check" => wf.governance_policy_check(raw),
+        "governance.tutorial.status" => wf.governance_tutorial_status(),
+        "governance.tutorial.levels" => wf.governance_tutorial_levels(),
+        "governance.tutorial.complete" => wf.governance_tutorial_complete(raw, principal),
         "task.inbox" => wf.task_inbox(raw),
         "task.respond" => wf.task_respond(raw, principal),
         "schedule.create" => wf.schedule_create(raw, principal),

@@ -244,7 +244,7 @@ fn worktree_boundary_and_fix_budget_are_enforced() {
     let mut cfg = h.config();
     cfg.ports.implementer = Arc::new(EscapingImplementer);
     let events = h.events.clone();
-    let wf = tamma_workflows::Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             events.lock().unwrap().push(e.clone());

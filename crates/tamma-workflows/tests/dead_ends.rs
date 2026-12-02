@@ -11,7 +11,6 @@ use std::sync::{Arc, Mutex};
 use common::{git, pending_task, Harness};
 use serde_json::{json, Value};
 use tamma_workflows::ports::{EffectRequest, Forge, ImplementPhase, PortError};
-use tamma_workflows::Workflows;
 
 #[test]
 fn task_respond_with_wait_false_kicks_workflow_out_of_waiting() {
@@ -261,7 +260,7 @@ fn reconciled_pr_merge_after_restart_cleans_up_worktree_and_branch() {
         let mut cfg = h.config();
         cfg.ports.forge = forge.clone();
         let events = h.events.clone();
-        Workflows::open(
+        common::open_after_tutorial(
             cfg,
             Arc::new(move |ev| {
                 events.lock().unwrap().push(ev.clone());

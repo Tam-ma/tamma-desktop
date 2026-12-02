@@ -1457,6 +1457,11 @@ impl Workflows {
     }
 
     fn wake_one_peer_message(&self, project_id: &str, message_id: &str) -> Result<Option<Value>> {
+        // Until the automation tutorial is finished, an inbound message stays acknowledged and
+        // nothing answers it (no model turn, no reply over the network).
+        if !self.unprompted_work_allowed()? {
+            return Ok(None);
+        }
         let now_ms = self.cfg.clock.now_ms();
         let Some((row_id, state, rec)) = self.read(|c| load_inbound(c, project_id, message_id))?
         else {
@@ -1743,6 +1748,13 @@ impl Workflows {
         } else {
             parse(raw)?
         };
+        // Queued messages are not sent until the automation tutorial is finished.
+        if !self.unprompted_work_allowed()? {
+            return Ok(json!({
+                "delivered": 0, "still_offline": 0, "timed_out": 0, "refused": 0,
+                "stopped_early": false, "held": "tutorial",
+            }));
+        }
         let limit = p.limit.unwrap_or(MAX_RETRY_BATCH).clamp(1, 100);
         let limit_i64 = i64::try_from(limit).unwrap_or(100);
         let force_flag: i64 = if p.force { 1 } else { 0 };

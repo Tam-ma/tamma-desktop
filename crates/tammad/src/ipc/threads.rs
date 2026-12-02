@@ -36,6 +36,13 @@ pub(crate) fn handles(method: &str) -> bool {
 pub(crate) struct ThreadGovernance(pub Weak<tamma_workflows::Workflows>);
 
 impl tamma_threads::Governance for ThreadGovernance {
+    fn automation_on(&self) -> bool {
+        // Fail closed: without the workflow service nothing may start by itself.
+        self.0
+            .upgrade()
+            .is_some_and(|wf| wf.unprompted_work_allowed().unwrap_or(false))
+    }
+
     fn decide(&self, action_key: &str) -> &'static str {
         let Some(wf) = self.0.upgrade() else {
             return "human";
@@ -147,14 +154,17 @@ mod settings_tests {
         let requests: serde_json::Value =
             serde_json::from_str(include_str!("../../tests/fixtures/desktop-settings.json"))
                 .unwrap();
-        let request = &requests["dial"];
-        client
-            .call(
-                request["method"].as_str().unwrap(),
-                request["params"].clone(),
-            )
-            .await
-            .unwrap();
+        // Nothing runs by itself until the person has finished the automation tutorial.
+        for name in ["tutorial", "dial"] {
+            let request = &requests[name];
+            client
+                .call(
+                    request["method"].as_str().unwrap(),
+                    request["params"].clone(),
+                )
+                .await
+                .unwrap();
+        }
         daemon.shutdown().await;
 
         let policies = Arc::new(

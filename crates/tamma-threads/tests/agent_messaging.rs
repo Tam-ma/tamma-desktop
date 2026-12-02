@@ -46,6 +46,18 @@ impl Governance for Policy {
     }
 }
 
+/// Before the automation tutorial is finished.
+#[derive(Debug)]
+struct TutorialUnfinished;
+impl Governance for TutorialUnfinished {
+    fn decide(&self, _key: &str) -> &'static str {
+        "automated"
+    }
+    fn automation_on(&self) -> bool {
+        false
+    }
+}
+
 struct Harness {
     fx: Fx,
     t: Arc<Threads>,
@@ -54,6 +66,9 @@ struct Harness {
 }
 impl Harness {
     fn new(decision: &'static str) -> Self {
+        Self::with(Arc::new(Policy(decision)))
+    }
+    fn with(governance: Arc<dyn Governance>) -> Self {
         let fx = Fx::new();
         let (tx, started) = mpsc::channel();
         let (finish, rx) = mpsc::channel();
@@ -62,7 +77,7 @@ impl Harness {
             started: tx,
             finish: Mutex::new(rx),
         });
-        cfg.governance = Arc::new(Policy(decision));
+        cfg.governance = governance;
         let t = Arc::new(Threads::open(cfg, fx.sink()).unwrap());
         Self {
             fx,
@@ -359,4 +374,76 @@ fn migration_upgrades_existing_message() {
     assert_eq!(m["sender_kind"], "user");
     assert_eq!(m["hop"], 0);
     assert!(m["sender_thread_id"].is_null());
+}
+
+#[test]
+fn an_agent_cannot_message_another_thread_until_the_tutorial_is_finished() {
+    let h = Harness::with(Arc::new(TutorialUnfinished));
+    let target = h.root("p");
+    // A person still starts the sender's turn by hand.
+    let (_, token, join) = h.agent();
+    assert_eq!(
+        common::err_code(&h.t, "thread.send", message(&target, &token)),
+        "AGENT_MESSAGE_NEEDS_APPROVAL"
+    );
+    let items = ok(&h.t, "thread.messages", json!({"thread_id":target}));
+    assert_eq!(items["messages"], json!([]), "{items}");
+    h.end(join);
+}
+
+#[test]
+fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
+    // An agent's message arrived while automation was on (before an upgrade).
+    let h = Harness::new("automated");
+    let target = h.root("p");
+    let (_, token, join) = h.agent();
+    ok(&h.t, "thread.send", message(&target, &token));
+    h.end(join);
+
+    // After the upgrade, nothing starts the target's turn by itself.
+    let (tx, started) = mpsc::channel();
+    let (finish, rx) = mpsc::channel::<()>();
+    let mut cfg = h.fx.config();
+    cfg.providers = Arc::new(Provider {
+        started: tx,
+        finish: Mutex::new(rx),
+    });
+    cfg.governance = Arc::new(TutorialUnfinished);
+    let t = Threads::open(cfg, h.fx.sink()).unwrap();
+    t.drive(&target).unwrap();
+    assert!(
+        started.recv_timeout(Duration::from_millis(300)).is_err(),
+        "no provider turn ran"
+    );
+    let thread = ok(&t, "thread.get", json!({"thread_id": target}))["thread"].clone();
+    assert!(
+        thread["last_error"]
+            .as_str()
+            .is_some_and(|n| n.contains("automation tutorial")),
+        "{thread}"
+    );
+
+    assert_eq!(thread["work_state"], "idle", "held, not shown as working");
+    // A person's own message, sent with no mode, queues (not a steer for a turn nobody
+    // runs) and runs it.
+    let sent = ok(
+        &t,
+        "thread.send",
+        json!({"thread_id": target, "text": "go ahead"}),
+    );
+    assert_eq!(sent["mode"], "queue", "{sent}");
+    let t = Arc::new(t);
+    let driver = {
+        let t = t.clone();
+        let target = target.clone();
+        std::thread::spawn(move || t.drive(&target).unwrap())
+    };
+    // The person's message, and the agent's one queued before it, each take a turn.
+    let mut turns = Vec::new();
+    while let Ok(req) = started.recv_timeout(Duration::from_secs(2)) {
+        turns.push(req);
+        finish.send(()).unwrap();
+    }
+    driver.join().unwrap();
+    assert!(!turns.is_empty(), "the person's message ran the thread");
 }

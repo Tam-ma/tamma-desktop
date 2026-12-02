@@ -11,6 +11,7 @@
   import { settingsSections } from "../../settings/pages";
   import { VERBOSITIES, announcer } from "../../a11y/announcer.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
+  import { tutorial } from "../../stores/tutorial.svelte";
   import { reversible } from "../../reversible/actions.svelte";
 
   import { requestQuit, newWorkflow } from "../../shell/quit";
@@ -66,6 +67,7 @@
       ...(daemon.activeProject ? [{ id: "activity", group: "Views", label: i18n.t("view.activity.title"), run: () => ui.openView("activity") }] : []),
       { id: "orc", group: "Views", label: "Back to chat", run: () => ui.closeView() },
       { id: "welcome", group: "Views", label: i18n.t("palette.welcome"), run: () => ui.openView("welcome") },
+      { id: "tutorial", group: "Views", label: i18n.t("palette.tutorial"), run: () => tutorial.open() },
       { id: "lineage", group: "Views", label: i18n.t("palette.lineage"), run: () => ui.openView("lineage") },
       { id: "dial", group: "Settings", label: i18n.t("palette.dial"), hint: key("openDial"), run: () => (ui.dialOpen = true) },
       { id: "history", group: "Settings", label: i18n.t("palette.history"), run: () => (reversible.historyOpen = true) },

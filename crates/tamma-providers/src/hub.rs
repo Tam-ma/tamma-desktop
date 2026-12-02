@@ -3291,6 +3291,17 @@ impl ProviderHub {
     /// [`crate::limits::RECHECK_MIN_GAP_MS`] per account. Accounts with no quiet read are
     /// re-checked by routing's recovery trial instead. Returns the accounts that came back.
     pub fn recheck_stale(&self) -> Vec<String> {
+        self.recheck_stale_where(true)
+    }
+
+    /// [`Self::recheck_stale`] using only plain account reads: an account whose usage probe
+    /// starts the model (and may spend quota) is left for later. For background re-checks
+    /// before the person has finished the automation tutorial.
+    pub fn recheck_stale_without_model(&self) -> Vec<String> {
+        self.recheck_stale_where(false)
+    }
+
+    fn recheck_stale_where(&self, model_probes: bool) -> Vec<String> {
         let due: Vec<String> = {
             let mut guard = self.lock();
             let inner = &mut *guard;
@@ -3307,6 +3318,7 @@ impl ProviderHub {
                 if u.probe_supported != Some(false)
                     && !inner.probing.contains(&key)
                     && crate::limits::recheck_due(u, &inst.plan_limits, now)
+                    && (model_probes || !self.factory.driver(inst).probe_runs_model())
                 {
                     due.push((key, inst.instance_id.to_string()));
                 }

@@ -752,6 +752,13 @@ pub trait ProviderDriver: Send + Sync + Debug {
         ))
     }
 
+    /// True when [`Self::probe_usage`] starts the provider's model (it may spend quota), not
+    /// a plain account read. Background re-checks skip such probes until the person has
+    /// finished the automation tutorial.
+    fn probe_runs_model(&self) -> bool {
+        false
+    }
+
     /// True for a driver that lists static CLI aliases instead of querying the account.
     fn catalog_is_builtin(&self) -> bool {
         false

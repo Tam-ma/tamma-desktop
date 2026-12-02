@@ -11,6 +11,8 @@ export interface DiffCursorWire {
   row: number;
 }
 
+/** One statement ticked in the automation tutorial, with when it was ticked. */
+export interface TutorialTickWire { screen: number; statement: string; at: string }
 export interface SettingsEntry { instance_id: string; model: string }
 /** The account and model a chat turn is pinned to (an empty `model` is the account's default). */
 export interface ChatModelPick { instance_id: string; model: string; options?: TurnOptions }
@@ -28,6 +30,10 @@ export interface DecisionPointPolicyWire {
 export type DaemonOp =
   | { op: "governance_dial_get" }
   | { op: "governance_dial_set"; value: number; surface?: string }
+  // The automation tutorial: nothing runs by itself until it is finished.
+  | { op: "governance_tutorial_status" }
+  | { op: "governance_tutorial_levels" }
+  | { op: "governance_tutorial_complete"; version: number; level: number; ticks: TutorialTickWire[] }
   | { op: "routing_order_get"; role: string; project_id?: string }
   // Settings → Providers → Roles: each kind of work and its ranked accounts and models.
   | { op: "roles_get"; project_id?: string }

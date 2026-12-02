@@ -19,7 +19,24 @@ impl Home {
     pub fn new() -> Self {
         let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
         let root = StateRoot::open(dir.path()).unwrap();
+        let home = Home { dir, root };
+        home.seed_finished_tutorial();
+        home
+    }
+
+    /// A home whose person has not finished the automation tutorial yet.
+    pub fn before_tutorial() -> Self {
+        let dir = tempfile::Builder::new().prefix("td").tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
         Home { dir, root }
+    }
+
+    /// Records the automation tutorial as finished, so automation follows the level the test
+    /// sets (most tests are about what runs). The workflow database's migrations create every
+    /// other table on first start.
+    pub fn seed_finished_tutorial(&self) {
+        tamma_workflows::tutorial::testing::seed_finished(&self.root.path().join("workflows"))
+            .unwrap();
     }
 
     pub fn config(&self) -> DaemonConfig {

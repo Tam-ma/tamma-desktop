@@ -22,8 +22,39 @@ use crate::governance::{
 use crate::service::{receipt_lookup, receipt_store, Workflows};
 use crate::tasks::{create_task, open_bookmark, Gate, NewTask};
 
-/// The current policy (the shipped default until the first write).
+/// The policy every routing decision uses: the stored policy, made to act as automation level
+/// 0 until the automation tutorial is finished ([`crate::tutorial`], owner decision 19).
+///
+/// While the tutorial is unfinished, the level is 0, per-document levels are dropped and
+/// per-action and per-group levels fall back to the shipped ones, so nothing runs by itself and
+/// every action that can wait for a person waits in Needs you. The stored choice is kept, and
+/// applies again once the tutorial is done.
 pub(crate) fn load_policy(conn: &Connection) -> Result<AutonomyPolicy> {
+    let policy = load_stored_policy(conn)?;
+    if crate::tutorial::automation_allowed(conn)? {
+        return Ok(policy);
+    }
+    Ok(tutorial_gated(policy))
+}
+
+/// `policy` as it applies before the tutorial is finished.
+pub fn tutorial_gated(mut policy: AutonomyPolicy) -> AutonomyPolicy {
+    policy.global_dial = DIAL_MIN;
+    for o in &mut policy.document_overrides {
+        o.autonomy = None;
+    }
+    for a in &mut policy.action_assignments {
+        a.min_autonomy = None;
+    }
+    for g in &mut policy.group_assignments {
+        g.min_autonomy = None;
+    }
+    policy
+}
+
+/// The stored policy as the person set it (the shipped default until the first write). Only
+/// the dial controls read and write this; routing decisions use [`load_policy`].
+pub(crate) fn load_stored_policy(conn: &Connection) -> Result<AutonomyPolicy> {
     let body: Option<String> = conn
         .query_row("SELECT body FROM policy WHERE id = 1", [], |r| r.get(0))
         .optional()?;
@@ -91,6 +122,8 @@ pub enum PolicySurface {
     Cli,
     #[serde(rename = "tui")]
     Tui,
+    #[serde(rename = "tutorial")]
+    Tutorial,
 }
 
 impl PolicySurface {
@@ -102,6 +135,7 @@ impl PolicySurface {
             PolicySurface::Settings => "settings",
             PolicySurface::Cli => "cli",
             PolicySurface::Tui => "tui",
+            PolicySurface::Tutorial => "tutorial",
         }
     }
 }
@@ -139,7 +173,7 @@ pub(crate) fn apply_requested_dial_tx(
         })?),
         None => None,
     };
-    let current = load_policy(tx)?;
+    let current = load_stored_policy(tx)?;
     let mut next = current.clone();
     if let Some(doc_type) = req.document_type.as_deref() {
         let Some(d) = dial else {
@@ -267,9 +301,17 @@ fn explain(r: &ResolvedThreshold) -> String {
 impl Workflows {
     /// `governance.dial.get`.
     pub fn governance_dial_get(&self) -> Result<Value> {
-        let policy = self.read(load_policy)?;
+        let (policy, tutorial) = self.read(|c| {
+            Ok((
+                load_stored_policy(c)?,
+                crate::tutorial::automation_allowed(c)?,
+            ))
+        })?;
         Ok(json!({
             "value": policy.global_dial,
+            // Until the tutorial is finished, every decision is made at level 0.
+            "effective_value": if tutorial { policy.global_dial } else { DIAL_MIN },
+            "automation_paused_for_tutorial": !tutorial,
             "min": DIAL_MIN,
             "max": DIAL_MAX,
             "policy_generation": policy.policy_generation,
@@ -308,7 +350,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let current = load_policy(tx)?;
+            let current = load_stored_policy(tx)?;
             if let Some(expected) = p.expected_generation {
                 if expected != current.policy_generation {
                     return Err(WorkflowError::conflict("the policy changed since it was read").with_data(json!({
@@ -407,7 +449,7 @@ impl Workflows {
             if let Some((_, (_, Some(previous)))) = &receipt {
                 return Ok(previous.clone());
             }
-            let current = load_policy(tx)?;
+            let current = load_stored_policy(tx)?;
             // Dedupe & cap pending `governance_change` cards to at most 1: a new CLI dial
             // request supersedes any existing pending `governance_change` card instead of
             // flooding the Desktop approval inbox.
@@ -517,10 +559,106 @@ impl Workflows {
         })
     }
 
+    /// `governance.tutorial.status`: whether the automation tutorial is finished, and whether
+    /// automation is paused until it is.
+    pub fn governance_tutorial_status(&self) -> Result<Value> {
+        let record = self.read(crate::tutorial::record)?;
+        Ok(crate::tutorial::status_json(record.as_ref()))
+    }
+
+    /// `governance.tutorial.levels`: the action matrix's levels, which the tutorial builds its
+    /// lists from.
+    pub fn governance_tutorial_levels(&self) -> Result<Value> {
+        Ok(crate::tutorial::levels_json())
+    }
+
+    /// `governance.tutorial.complete`: a person finished the automation tutorial in Tamma
+    /// Desktop. Records the ticks, the version and the time, and sets the automation level to
+    /// the starting level they chose, in one transaction. Only the Desktop session may call it.
+    pub fn governance_tutorial_complete(&self, raw: Value, principal: &str) -> Result<Value> {
+        let p: crate::tutorial::CompleteParams = parse(raw)?;
+        crate::tutorial::validate(&p)?;
+        let level = validate_dial(p.level).map_err(|code| {
+            WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidParams,
+                "POLICY.DIAL.OUT_OF_RANGE",
+                format!("level {} is outside [{DIAL_MIN}, {DIAL_MAX}]", p.level),
+            )
+            .with_data(json!({"code": "POLICY.DIAL.OUT_OF_RANGE", "violation": code}))
+        })?;
+        let now = self.now();
+        let record = self.tx(|tx| {
+            let current = load_stored_policy(tx)?;
+            let mut next = current.clone();
+            next.global_dial = level;
+            next.policy_generation = current.policy_generation + 1;
+            let next = with_shipped_floors(next);
+            let violations = validate_policy(&next);
+            if !violations.is_empty() {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    "POLICY.INVALID",
+                    "the policy failed validation",
+                )
+                .with_data(json!({"code": "POLICY.INVALID", "violations": violations})));
+            }
+            store_policy(tx, &next, &now)?;
+            ev(
+                "POLICY.AUTONOMY.CHANGED",
+                json!({
+                    "value": next.global_dial,
+                    "previous": current.global_dial,
+                    "surface": PolicySurface::Tutorial.as_str(),
+                    "policyGeneration": next.policy_generation,
+                    "documentOverrides": next.document_overrides.len(),
+                    "changedBy": principal,
+                }),
+            )
+            .tag("policy", "autonomy")
+            .emit(tx)?;
+            let record = crate::tutorial::TutorialRecord {
+                version: p.version,
+                level,
+                ticks: p.ticks.clone(),
+                completed_at: now.clone(),
+                completed_by: principal.to_owned(),
+                synced_to_account: false,
+            };
+            crate::tutorial::store(tx, &record)?;
+            ev(
+                "POLICY.TUTORIAL.COMPLETED",
+                json!({
+                    "version": record.version,
+                    "level": record.level,
+                    "completedAt": record.completed_at,
+                    "changedBy": principal,
+                }),
+            )
+            .tag("policy", "tutorial")
+            .emit(tx)?;
+            Ok(record)
+        })?;
+        crate::tutorial::account_sync_hook(&record);
+        // Wake-ups recorded while the tutorial was unfinished start now; schedules and limits
+        // waits pick up on the next tick.
+        if let Err(e) = self.redeliver_recorded_triggers() {
+            tracing::warn!(error = %e, "starting held wake-ups failed");
+        }
+        Ok(json!({
+            "value": level,
+            "status": crate::tutorial::status_json(Some(&record)),
+        }))
+    }
+
     /// `governance.policy.check`: explainable, side-effect-free routing decision.
     pub fn governance_policy_check(&self, raw: Value) -> Result<Value> {
         let p: CheckParams = parse(raw)?;
-        let mut policy = self.read(load_policy)?;
+        // A what-if check shows what the level would do once automation is on.
+        let mut policy = if p.dial.is_some() {
+            self.read(load_stored_policy)?
+        } else {
+            self.read(load_policy)?
+        };
         if let Some(d) = p.dial {
             policy.global_dial = validate_dial(d).map_err(|_| {
                 WorkflowError::invalid(format!("dial {d} is outside [{DIAL_MIN}, {DIAL_MAX}]"))

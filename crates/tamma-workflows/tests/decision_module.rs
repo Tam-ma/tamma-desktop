@@ -231,7 +231,7 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
         fail: false,
     });
     let evs = h.events.clone();
-    let wf = tamma_workflows::Workflows::open(
+    let wf = common::open_after_tutorial(
         cfg,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             evs.lock().unwrap().push(e.clone());
@@ -274,7 +274,7 @@ fn route_acceptance_uses_acting_jev_to_tighten_and_falls_back_on_error() {
         fail: true,
     });
     let evs2 = h2.events.clone();
-    let wf2 = tamma_workflows::Workflows::open(
+    let wf2 = common::open_after_tutorial(
         cfg2,
         Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
             evs2.lock().unwrap().push(e.clone());
@@ -434,7 +434,7 @@ fn route_acceptance_discards_stale_jev_when_policy_acceptor_flips_mid_call() {
     cfg.ports.decisions = engine.clone();
     let evs = h.events.clone();
     let wf = Arc::new(
-        tamma_workflows::Workflows::open(
+        common::open_after_tutorial(
             cfg,
             Arc::new(move |e: &tamma_workflows::WorkflowEvent| {
                 evs.lock().unwrap().push(e.clone());

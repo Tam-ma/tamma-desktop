@@ -1520,6 +1520,13 @@ impl Workflows {
     /// the message moves `recorded → waking → handled`; a wake already claimed is skipped.
     pub fn orc_wake(&self, project_id: &str, message_id: &str) -> Result<Value> {
         stable_id("project_id", project_id)?;
+        // A wake-up is work nobody asked for at that moment: until the automation tutorial is
+        // finished it stays `recorded`, and finishing the tutorial starts it.
+        if !self.unprompted_work_allowed()? {
+            return Ok(
+                json!({"project_id": project_id, "message_id": message_id, "state": "recorded", "held": "tutorial"}),
+            );
+        }
         // A start-work trigger runs intake (deterministic, no model) instead of a Tamma turn.
         let start_work = self
             .read(|c| {
