@@ -4,9 +4,21 @@
 //! Settings shows the installed version, a hint when a newer one is listed, and an **Update agy**
 //! button that runs `agy update` ([`run_update`]).
 //!
-//! The hint comes from one place, [`latest_listed`]: today the public changelog
-//! ([`CHANGELOG_URL`], the first `### [vX.Y.Z]` under `## Antigravity CLI`). Tamma never asks
-//! `agy`'s own update service. The changelog can lag behind releases, so the hint is only a hint.
+//! The hint comes from one place, [`latest_listed`]:
+//!
+//! 1. **The updater service `agy` itself reads** ([`UPDATER_BASE`]): one plain `GET
+//!    {UPDATER_BASE}/manifests/{os}_{arch}.json` (Go's names: `darwin_arm64`, `linux_amd64`,
+//!    `windows_amd64`, …), the same file `agy`'s own check fetches. Its answer is public release
+//!    metadata: `{"version": "1.5.22", "url": "<public download>", "sha512": "…"}`; only
+//!    `version` is read, and only as `X.Y.Z`. The request carries nothing of the person's:
+//!    no credential, cookie, account or environment value (not even a proxy setting), only a
+//!    generic `User-Agent`. https to that one host, no redirects, 10 seconds at most.
+//! 2. **The public changelog** ([`CHANGELOG_URL`], the first `### [vX.Y.Z]` under
+//!    `## Antigravity CLI`), when the service can't be reached, answers anything unexpected, or
+//!    this platform has no file there. It can lag behind releases.
+//!
+//! Either way it is only a hint: nothing is downloaded or installed. Installing happens only
+//! through **Update agy** (`agy update`).
 
 use std::io::Read;
 use std::sync::Mutex;
@@ -38,16 +50,78 @@ const MAX_CHANGELOG_BYTES: u64 = 2 * 1024 * 1024;
 /// How long `agy update` may run.
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
-/// The newest `agy` version listed, as `X.Y.Z`. The one place the hint comes from: changing
-/// where it comes from changes only this function. It may fetch, so it never runs while the
-/// person waits for the installed version ([`cached_listed`] does).
+/// The base address of the updater service `agy` reads (its `release_base_url` default).
+pub const UPDATER_BASE: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app";
+
+/// The `User-Agent` of the updater request: generic, nothing about the person or machine.
+const UPDATER_USER_AGENT: &str = "Tamma";
+
+/// The most of the updater's answer Tamma reads.
+const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
+
+/// Where a hint came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HintSource {
+    /// The updater service `agy` itself reads.
+    Updater,
+    /// The public changelog (the fallback).
+    Changelog,
+}
+
+/// A newer version listed, and where it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub version: String,
+    pub source: HintSource,
+}
+
+/// The newest `agy` version listed, as `X.Y.Z`. See [`latest_hint`].
 pub fn latest_listed() -> Option<String> {
-    cached(|| fetch_text(CHANGELOG_URL).and_then(|text| parse_changelog(&text)))
+    latest_hint().map(|l| l.version)
+}
+
+/// The newest `agy` version listed, and where it came from: the updater service, else the
+/// changelog. The one place the hint comes from. It may fetch, so it never runs while the
+/// person waits for the installed version ([`cached_hint`] does).
+pub fn latest_hint() -> Option<Listed> {
+    cached(|| {
+        hint_from(
+            || {
+                platform_file(std::env::consts::OS, std::env::consts::ARCH)
+                    .and_then(|file| read_updater(UPDATER_BASE, &file, HINT_TIMEOUT))
+            },
+            || fetch_text(CHANGELOG_URL).and_then(|text| parse_changelog(&text)),
+        )
+    })
+}
+
+/// The updater's answer when there is one, else the changelog's (asked only then).
+fn hint_from(
+    updater: impl FnOnce() -> Option<String>,
+    changelog: impl FnOnce() -> Option<String>,
+) -> Option<Listed> {
+    if let Some(version) = updater() {
+        return Some(Listed {
+            version,
+            source: HintSource::Updater,
+        });
+    }
+    changelog().map(|version| Listed {
+        version,
+        source: HintSource::Changelog,
+    })
+}
+
+/// The newest version listed from the last reading, when it is still fresh. Never fetches.
+pub fn cached_listed() -> Option<Option<String>> {
+    cached_hint().map(|l| l.map(|l| l.version))
 }
 
 /// The hint from the last reading, when it is still fresh. Never fetches. `None` when there is
 /// no fresh reading; `Some(None)` when the last reading found nothing.
-pub fn cached_listed() -> Option<Option<String>> {
+pub fn cached_hint() -> Option<Option<Listed>> {
     CACHE
         .lock()
         .ok()?
@@ -56,9 +130,9 @@ pub fn cached_listed() -> Option<Option<String>> {
         .map(|(_, value)| value.clone())
 }
 
-static CACHE: Mutex<Option<(Instant, Option<String>)>> = Mutex::new(None);
+static CACHE: Mutex<Option<(Instant, Option<Listed>)>> = Mutex::new(None);
 
-fn ttl(value: &Option<String>) -> Duration {
+fn ttl(value: &Option<Listed>) -> Duration {
     if value.is_some() {
         HINT_TTL
     } else {
@@ -66,8 +140,8 @@ fn ttl(value: &Option<String>) -> Duration {
     }
 }
 
-fn cached(read: impl FnOnce() -> Option<String>) -> Option<String> {
-    if let Some(value) = cached_listed() {
+fn cached(read: impl FnOnce() -> Option<Listed>) -> Option<Listed> {
+    if let Some(value) = cached_hint() {
         return value;
     }
     let value = read();
@@ -75,6 +149,67 @@ fn cached(read: impl FnOnce() -> Option<String>) -> Option<String> {
         *g = Some((Instant::now(), value.clone()));
     }
     value
+}
+
+/// The updater's file for this platform, by Go's names (`darwin_arm64.json`). `None` for a
+/// platform the service has no file for: the changelog is read instead.
+pub fn platform_file(os: &str, arch: &str) -> Option<String> {
+    let os = match os {
+        "macos" => "darwin",
+        "linux" => "linux",
+        "windows" => "windows",
+        _ => return None,
+    };
+    let arch = match arch {
+        "aarch64" => "arm64",
+        "x86_64" => "amd64",
+        _ => return None,
+    };
+    Some(format!("{os}_{arch}.json"))
+}
+
+/// Whether `text` is a plain `X.Y.Z` version: three groups of ASCII digits.
+fn plain_version(text: &str) -> bool {
+    let parts: Vec<&str> = text.split('.').collect();
+    parts.len() == 3
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 9 && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// The `version` the updater lists for `file`, read with one plain `GET {base}/manifests/{file}`:
+/// no credential, cookie, proxy or redirect, a generic `User-Agent`, at most `timeout`. `None`
+/// for anything but a success whose body is a JSON object with a `version` of `X.Y.Z`.
+fn read_updater(base: &str, file: &str, timeout: Duration) -> Option<String> {
+    let url = format!("{base}/manifests/{file}");
+    let client = reqwest::blocking::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .https_only(base.starts_with("https://"))
+        .user_agent(UPDATER_USER_AGENT)
+        .build()
+        .ok()?;
+    let resp = client.get(url).send().ok()?;
+    if resp.status() != reqwest::StatusCode::OK {
+        return None;
+    }
+    let mut body = Vec::new();
+    resp.take(MAX_MANIFEST_BYTES + 1)
+        .read_to_end(&mut body)
+        .ok()?;
+    if body.len() as u64 > MAX_MANIFEST_BYTES {
+        return None;
+    }
+    parse_manifest(&body)
+}
+
+/// The `version` of the updater's answer, when it is a JSON object whose `version` is `X.Y.Z`.
+pub fn parse_manifest(body: &[u8]) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let version = value.as_object()?.get("version")?.as_str()?;
+    plain_version(version).then(|| version.to_owned())
 }
 
 /// Whether a redirect from `from` may be followed to `to`: https only, to the same host or
@@ -219,10 +354,14 @@ mod tests {
             None,
             "nothing read yet: never fetched here"
         );
+        let listed = |source| Listed {
+            version: "1.5.30".to_owned(),
+            source,
+        };
         let mut calls = 0;
         let first = cached(|| {
             calls += 1;
-            Some("1.5.30".to_owned())
+            Some(listed(HintSource::Updater))
         });
         let second = cached(|| {
             calls += 1;
@@ -231,6 +370,7 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(calls, 1);
         assert_eq!(cached_listed(), Some(Some("1.5.30".to_owned())));
+        assert_eq!(cached_hint(), Some(Some(listed(HintSource::Updater))));
 
         // A failed reading is kept for minutes, not hours.
         let old = Instant::now()
@@ -238,9 +378,221 @@ mod tests {
             .unwrap();
         *CACHE.lock().unwrap() = Some((old, None));
         assert_eq!(cached_listed(), None);
-        *CACHE.lock().unwrap() = Some((old, Some("1.5.30".to_owned())));
+        *CACHE.lock().unwrap() = Some((old, Some(listed(HintSource::Changelog))));
         assert_eq!(cached_listed(), Some(Some("1.5.30".to_owned())));
         *CACHE.lock().unwrap() = None;
+    }
+
+    /// What the updater answered for `darwin_arm64.json` (public release metadata).
+    const MANIFEST: &str = r#"{
+  "version": "1.5.22",
+  "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.22-5241614164164608/darwin-arm/cli_mac_arm64.tar.gz",
+  "sha512": "0c48778d90b3e30b90d037e5049b359f4b74c90b63bf080d68f3362808a948aaf09e5476ad114b962c0135a5a6c91a1490228266bf406d5b5d3d0aee423e2f80"
+}"#;
+
+    /// A one-request HTTP server: answers with `response` after `delay`, and returns the
+    /// request it got (head only).
+    fn fake_updater(
+        response: String,
+        delay: Duration,
+    ) -> (String, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+                head.push_str(&line);
+            }
+            std::thread::sleep(delay);
+            let mut stream = stream;
+            let _ = stream.write_all(response.as_bytes());
+            head
+        });
+        (base, handle)
+    }
+
+    fn reply(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    #[test]
+    fn the_updater_answer_gives_the_version() {
+        let (base, server) = fake_updater(
+            reply("200 OK", "Content-Type: application/json\r\n", MANIFEST),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            read_updater(&base, "darwin_arm64.json", Duration::from_secs(5)).as_deref(),
+            Some("1.5.22")
+        );
+        let head = server.join().unwrap();
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            head.starts_with("GET /manifests/darwin_arm64.json HTTP/1.1\r\n"),
+            "{head}"
+        );
+        // Version only: nothing of the person's goes with it.
+        for name in [
+            "authorization",
+            "cookie",
+            "proxy-authorization",
+            "x-goog",
+            "x-api-key",
+        ] {
+            assert!(!lower.contains(name), "{name} in {head}");
+        }
+        assert!(lower.contains("user-agent: tamma\r\n"), "{head}");
+        let names: Vec<&str> = lower
+            .lines()
+            .skip(1)
+            .filter_map(|l| l.split(':').next())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| ["host", "user-agent", "accept", "accept-encoding"].contains(n)),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn anything_unexpected_from_the_updater_is_no_answer() {
+        for body in [
+            r#"{"version": "1.5"}"#,
+            r#"{"version": "v1.5.30"}"#,
+            r#"{"version": "1.5.30-beta"}"#,
+            r#"{"version": "1.5.30 "}"#,
+            r#"{"version": 1}"#,
+            r#"{"latest": "1.5.30"}"#,
+            r#"["1.5.30"]"#,
+            "1.5.30",
+            "<html>oops</html>",
+            "",
+        ] {
+            let (base, server) = fake_updater(reply("200 OK", "", body), Duration::ZERO);
+            assert_eq!(
+                read_updater(&base, "darwin_arm64.json", Duration::from_secs(5)),
+                None,
+                "{body}"
+            );
+            server.join().unwrap();
+        }
+        let (base, server) = fake_updater(reply("404 Not Found", "", "{}"), Duration::ZERO);
+        assert_eq!(
+            read_updater(&base, "plan9_mips.json", Duration::from_secs(5)),
+            None
+        );
+        server.join().unwrap();
+        // Too big to be the manifest.
+        let big = format!(
+            r#"{{"version": "1.5.30", "pad": "{}"}}"#,
+            "x".repeat(70_000)
+        );
+        let (base, server) = fake_updater(reply("200 OK", "", &big), Duration::ZERO);
+        assert_eq!(
+            read_updater(&base, "darwin_arm64.json", Duration::from_secs(5)),
+            None
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_or_redirected_updater_is_no_answer() {
+        let (base, server) =
+            fake_updater(reply("200 OK", "", MANIFEST), Duration::from_millis(1500));
+        let started = Instant::now();
+        assert_eq!(
+            read_updater(&base, "darwin_arm64.json", Duration::from_millis(300)),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+        server.join().unwrap();
+
+        // A redirect is never followed, to another host or anywhere else.
+        let (elsewhere, other) = fake_updater(reply("200 OK", "", MANIFEST), Duration::ZERO);
+        let (base, server) = fake_updater(
+            reply(
+                "302 Found",
+                &format!("Location: {elsewhere}/manifests/darwin_arm64.json\r\n"),
+                "",
+            ),
+            Duration::ZERO,
+        );
+        assert_eq!(
+            read_updater(&base, "darwin_arm64.json", Duration::from_secs(5)),
+            None
+        );
+        server.join().unwrap();
+        assert!(!other.is_finished(), "the other host was never asked");
+    }
+
+    #[test]
+    fn the_changelog_is_asked_only_without_an_updater_answer() {
+        let mut asked = false;
+        assert_eq!(
+            hint_from(
+                || Some("1.5.30".to_owned()),
+                || {
+                    asked = true;
+                    Some("1.5.16".to_owned())
+                }
+            ),
+            Some(Listed {
+                version: "1.5.30".to_owned(),
+                source: HintSource::Updater
+            })
+        );
+        assert!(!asked);
+        assert_eq!(
+            hint_from(|| None, || Some("1.5.16".to_owned())),
+            Some(Listed {
+                version: "1.5.16".to_owned(),
+                source: HintSource::Changelog
+            })
+        );
+        assert_eq!(hint_from(|| None, || None), None);
+    }
+
+    #[test]
+    fn each_platform_has_go_s_name_or_none() {
+        assert_eq!(
+            platform_file("macos", "aarch64").as_deref(),
+            Some("darwin_arm64.json")
+        );
+        assert_eq!(
+            platform_file("macos", "x86_64").as_deref(),
+            Some("darwin_amd64.json")
+        );
+        assert_eq!(
+            platform_file("linux", "x86_64").as_deref(),
+            Some("linux_amd64.json")
+        );
+        assert_eq!(
+            platform_file("linux", "aarch64").as_deref(),
+            Some("linux_arm64.json")
+        );
+        assert_eq!(
+            platform_file("windows", "x86_64").as_deref(),
+            Some("windows_amd64.json")
+        );
+        assert_eq!(platform_file("freebsd", "x86_64"), None);
+        assert_eq!(platform_file("linux", "riscv64"), None);
+        assert_eq!(
+            parse_manifest(MANIFEST.as_bytes()).as_deref(),
+            Some("1.5.22")
+        );
+        // The real service is never asked in tests.
+        assert!(UPDATER_BASE.starts_with("https://antigravity-cli-auto-updater-"));
     }
 
     #[test]

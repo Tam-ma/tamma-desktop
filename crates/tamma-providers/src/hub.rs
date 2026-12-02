@@ -6297,27 +6297,33 @@ impl ProviderHub {
     pub fn agy_version(&self, id: &str) -> Result<Value, HubError> {
         let (program, env) = self.agy_program(id)?;
         let installed = Self::agy_installed_version(&program, &env);
-        let listed = crate::drivers::agy_updates::cached_listed();
+        let listed = crate::drivers::agy_updates::cached_hint();
         Ok(Self::agy_hint_json(installed, listed))
     }
 
     /// `provider.account.agy.hint`: like `provider.account.agy.version`, reading the newest
-    /// listed version when no recent reading is kept
-    /// ([`crate::drivers::agy_updates::latest_listed`]).
+    /// listed version when no recent reading is kept: from the updater service `agy` reads,
+    /// else the public changelog ([`crate::drivers::agy_updates::latest_hint`]).
     pub fn agy_hint(&self, id: &str) -> Result<Value, HubError> {
         let (program, env) = self.agy_program(id)?;
         let installed = Self::agy_installed_version(&program, &env);
-        let listed = crate::drivers::agy_updates::latest_listed();
+        let listed = crate::drivers::agy_updates::latest_hint();
         Ok(Self::agy_hint_json(installed, Some(listed)))
     }
 
-    /// `listed`: `None` when the newest listed version hasn't been read yet.
-    fn agy_hint_json(installed: Option<String>, listed: Option<Option<String>>) -> Value {
-        let newer = matches!((&installed, &listed), (Some(i), Some(Some(l)))
-            if crate::drivers::agy_updates::is_newer(i, l));
+    /// `listed`: `None` when the newest listed version hasn't been read yet. `listed_source`
+    /// says where it was read: `updater` (the service `agy` reads) or `changelog`.
+    fn agy_hint_json(
+        installed: Option<String>,
+        listed: Option<Option<crate::drivers::agy_updates::Listed>>,
+    ) -> Value {
+        let found = listed.clone().flatten();
+        let newer = matches!((&installed, &found), (Some(i), Some(l))
+            if crate::drivers::agy_updates::is_newer(i, &l.version));
         json!({
             "installed": installed,
-            "latest_listed": listed.clone().flatten(),
+            "latest_listed": found.as_ref().map(|l| l.version.clone()),
+            "listed_source": found.as_ref().map(|l| l.source),
             "hint_read": listed.is_some(),
             "newer_listed": newer,
         })
