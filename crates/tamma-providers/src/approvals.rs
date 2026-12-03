@@ -1294,7 +1294,6 @@ fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOp
 impl ApprovalReview {
     pub fn evaluate(
         engine: &dyn DecisionEngine,
-        turn_id: &str,
         req: &ApprovalRequest,
         baseline: Disposition,
         autonomy_level: u8,
@@ -1317,8 +1316,9 @@ impl ApprovalReview {
         if point.mode == DecisionMode::Off {
             return review;
         }
-        point.correlation_id =
-            Some(uuid::Uuid::parse_str(turn_id).unwrap_or_else(|_| uuid::Uuid::now_v7()));
+        // Every tool call gets its own id, never the turn's: calls in one turn often share
+        // their (closed-enum) inputs, and the run record must mark only the call that changed.
+        point.correlation_id = Some(uuid::Uuid::now_v7());
         let options = [
             ("run", "Safe to run"),
             ("ask", "Needs the user's judgement"),

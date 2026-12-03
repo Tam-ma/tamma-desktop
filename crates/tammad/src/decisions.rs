@@ -55,7 +55,8 @@ const MAX_BENCHMARK_RUNS: usize = 64;
 
 #[derive(Debug, Default)]
 struct BenchmarkRuns {
-    /// The run the fixed points' calls belong to: the last one started.
+    /// The run the fixed points' calls belong to: the benchmark run of the latest
+    /// orchestrator chat. A chat for any other run (or none) clears it.
     active: Option<String>,
     runs: VecDeque<(String, RunJev)>,
 }
@@ -163,16 +164,16 @@ impl DecisionService {
     pub fn has_consent(&self) -> bool {
         self.consented().is_some()
     }
-    /// The benchmark run `run_id` names (or the last one started), in a benchmark folder only.
+    /// The benchmark run `run_id` names, or with no id the active one, in a benchmark folder
+    /// only. A named run that was not started with Jev settings has none: it never borrows
+    /// the active run's.
     fn benchmark_run(&self, run_id: Option<&str>) -> Option<(String, RunJev)> {
         if !self.benchmark {
             return None;
         }
         let runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
-        let find = |id: &str| runs.runs.iter().rev().find(|(r, _)| r == id).cloned();
-        run_id
-            .and_then(find)
-            .or_else(|| runs.active.as_deref().and_then(find))
+        let id = run_id.or(runs.active.as_deref())?;
+        runs.runs.iter().rev().find(|(r, _)| r == id).cloned()
     }
     /// The policy a point runs under: in a benchmark run, act with the run's thresholds
     /// (keeping the configured deadline, retry budget and model pairs); otherwise the
@@ -553,6 +554,13 @@ impl DecisionEngine for DecisionService {
     }
     fn start_run(&self, run_id: &str, jev: &RunJev) -> Result<(), RunJevError> {
         self.start_benchmark_run(run_id, jev)
+    }
+    fn enter_run(&self, run_id: Option<&str>) {
+        let mut runs = self.runs.lock().unwrap_or_else(|p| p.into_inner());
+        let active = run_id
+            .filter(|id| runs.runs.iter().any(|(r, _)| r == id))
+            .map(str::to_owned);
+        runs.active = active;
     }
     fn outcome_changed(&self, correlation_id: uuid::Uuid, inputs_hash: &str) {
         if self.benchmark_run(None).is_none() {
@@ -1414,14 +1422,7 @@ retry_budget = 1
             tool_use_id: None,
             suggestions: None,
         };
-        tamma_providers::approvals::ApprovalReview::evaluate(
-            engine,
-            &uuid::Uuid::now_v7().to_string(),
-            &req,
-            baseline,
-            75,
-        )
-        .disposition
+        tamma_providers::approvals::ApprovalReview::evaluate(engine, &req, baseline, 75).disposition
     }
 
     #[test]
@@ -1530,6 +1531,100 @@ retry_budget = 1
         assert!(!text.contains("cargo test"));
         // Another run's record is empty.
         assert_eq!(f.service.jev_calls("bench-2").unwrap()["calls"], json!([]));
+    }
+
+    #[test]
+    fn two_approvals_in_one_turn_mark_only_the_one_that_tightened() {
+        use tamma_providers::approvals::Disposition::*;
+        let f = fixture(true);
+        f.service
+            .start_run(
+                "bench-1",
+                &run_settings(json!({"thresholds": {"P4": {"ask": 0.5}}})),
+            )
+            .unwrap();
+        // The same tool call twice: identical abstract inputs, so the same inputs hash.
+        f.wire.on("POST", "/systemone", p4_reply(0.1, 0.9, 0.0));
+        assert_eq!(review(f.service.as_ref(), Run), Ask);
+        f.wire.on("POST", "/systemone", p4_reply(0.9, 0.1, 0.0));
+        assert_eq!(review(f.service.as_ref(), Run), Run);
+        let record = f.service.jev_calls("bench-1").unwrap();
+        let calls = record["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["inputs_hash"], calls[1]["inputs_hash"]);
+        assert_eq!(calls[0]["changed_outcome"], true);
+        assert_eq!(calls[1]["changed_outcome"], false);
+        assert_eq!(record["totals"]["changed"], 1);
+    }
+
+    #[test]
+    fn a_benchmark_run_never_leaks_into_another_run() {
+        use tamma_providers::approvals::Disposition::*;
+        let f = fixture(true);
+        f.service
+            .start_run(
+                "bench-1",
+                &run_settings(json!({"context_mode": "abstract",
+                    "thresholds": {"P4": {"ask": 0.5}, "jev": {"answer": 0.8}}})),
+            )
+            .unwrap();
+        f.wire.on("POST", "/systemone", p4_reply(0.1, 0.9, 0.0));
+        assert_eq!(review(f.service.as_ref(), Run), Ask);
+        // A later chat of the same run (no `jev` param) keeps its settings.
+        f.service.enter_run(Some("bench-1"));
+        assert_eq!(f.service.context_mode(None), ContextMode::Abstract);
+
+        // A second run with its own id and no Jev settings: today's behaviour.
+        assert_eq!(
+            f.service.context_mode(Some("plain-2")),
+            ContextMode::Full,
+            "a named run never borrows the active run's settings"
+        );
+        f.service.enter_run(Some("plain-2"));
+        assert_eq!(f.service.context_mode(None), ContextMode::Full);
+        let mut point = DecisionPoint::new("P4");
+        f.service.configure(&mut point);
+        assert_eq!(point.mode, DecisionMode::Observe, "no act mode");
+        f.wire.on("POST", "/systemone", p4_reply(0.1, 0.9, 0.0));
+        assert_eq!(
+            review(f.service.as_ref(), Run),
+            Run,
+            "observe never tightens"
+        );
+        assert_eq!(f.wire.requests().len(), 2, "observe still asks Jev");
+        // Its `jev.decide` calls use the configured mode, not the earlier run's threshold.
+        let request =
+            ReasoningRequest::parse(json!({"question": "Retry?"}), ContextMode::Full).unwrap();
+        f.wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({"answers": {"answer": {"type": "noul", "noul": 0.6}},
+                    "model": "jev-1.14.0", "usage": {"input_tokens": 10}}),
+            ),
+        );
+        let scope = tamma_decide::UsageScope {
+            project_id: None,
+            run_id: Some("plain-2".into()),
+        };
+        assert_eq!(f.service.reason(&request, &scope).unwrap().yes, Some(0.6));
+        let plain = f.service.jev_calls("plain-2").unwrap();
+        assert_eq!(plain["settings"], Value::Null);
+        let calls = plain["calls"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["point"], "jev");
+        assert_eq!(calls[0]["mode"], "recommend");
+        assert_eq!(calls[0]["context_mode"], "full");
+        // None of the second run's calls are recorded against the first run.
+        let bench = f.service.jev_calls("bench-1").unwrap();
+        assert_eq!(bench["calls"].as_array().unwrap().len(), 1);
+        // A chat with no run id clears it too.
+        f.service.enter_run(Some("bench-1"));
+        f.service.enter_run(None);
+        let mut point = DecisionPoint::new("P4");
+        f.service.configure(&mut point);
+        assert_eq!(point.mode, DecisionMode::Observe);
     }
 
     #[test]

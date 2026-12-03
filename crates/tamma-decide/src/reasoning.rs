@@ -219,18 +219,45 @@ pub fn check_abstract(text: &str) -> Result<(), ReasoningError> {
 /// `full` mode: refuses credential values and anything naming a secret file (the paths
 /// `fs.read.secrets` covers), then redacts known credential shapes.
 fn check_sensitive(text: &str) -> Result<String, ReasoningError> {
-    if credential_value(text) || text.contains("-----BEGIN ") {
+    static TYPESAFE_KEY: OnceLock<Regex> = OnceLock::new();
+    let typesafe_key =
+        TYPESAFE_KEY.get_or_init(|| Regex::new(r"\bts_[A-Za-z0-9_]{8,}").expect("static regex"));
+    if credential_value(text) || text.contains("-----BEGIN ") || typesafe_key.is_match(text) {
         return Err(ReasoningError::Sensitive("credential"));
     }
     let names_secret = text
         .split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;|=".contains(c))
-        .map(|w| w.trim_end_matches(['.', ':', '!', '?']))
-        .filter(|w| w.contains(['/', '\\', '.']))
-        .any(|w| tamma_sensitive_paths::is_secret_path(std::path::Path::new(w)));
+        .map(|w| path_candidate(w.trim_end_matches(['.', ':', '!', '?'])))
+        .filter(|w| {
+            w.contains(['/', '.']) || BARE_SECRET_NAMES.contains(&w.to_ascii_lowercase().as_str())
+        })
+        .any(|w| tamma_sensitive_paths::is_secret_path(std::path::Path::new(&w)));
     if names_secret {
         return Err(ReasoningError::Sensitive("secret file"));
     }
     Ok(tamma_core::redact::redact_known_tokens(text))
+}
+
+/// Secret file names that have no dot or slash, so they would not look like a path.
+const BARE_SECRET_NAMES: [&str; 5] = ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "kubeconfig"];
+
+/// A word as the path it may name: `\` separators become `/`, a `:line[:col]` suffix and a
+/// `ref:` prefix (`HEAD:.env`) are dropped, and a drive letter (`C:/…`) is kept.
+fn path_candidate(word: &str) -> String {
+    let mut w = word.replace('\\', "/");
+    while let Some((head, tail)) = w.rsplit_once(':') {
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            break;
+        }
+        w = head.to_owned();
+    }
+    if let Some((head, tail)) = w.rsplit_once(':') {
+        let drive = head.len() == 1 && head.bytes().all(|b| b.is_ascii_alphabetic());
+        if !(drive && tail.starts_with('/')) {
+            w = tail.to_owned();
+        }
+    }
+    w
 }
 
 fn bounded(
@@ -615,6 +642,7 @@ mod tests {
         assert!(instructions.contains("[REDACTED]"));
         // Credential values and secret files (`fs.read.secrets`) are refused; rows by index.
         let pem = format!("-----BEGIN {} KEY-----", "RSA PRIVATE");
+        let typesafe = format!("The call got 401 with {}_{}.", "ts", "live_abcd1234567890");
         for (n, text) in [
             "password=hunter2",
             pem.as_str(),
@@ -622,6 +650,17 @@ mod tests {
             "Read ~/.ssh/id_rsa first?",
             "Copy /home/sam/.aws/credentials over?",
             "Is server.pem still valid?",
+            typesafe.as_str(),
+            "Line .env:12 sets the port; keep it?",
+            "Is server.pem:4 the bad line?",
+            "Compare HEAD:.env.local with the working copy?",
+            r"Open C:\Users\sam\.ssh\config first?",
+            r"Copy C:\app\.env.local over?",
+            "Is id_rsa still the key in use?",
+            "Is id_ed25519 still the key in use?",
+            "Is id_ecdsa still the key in use?",
+            "Is id_dsa still the key in use?",
+            "Should kubeconfig point at staging?",
         ]
         .into_iter()
         .enumerate()
@@ -637,5 +676,20 @@ mod tests {
         // Templates and public keys are not secret.
         assert!(full(json!({"question": "Copy .env.example to start?"})).is_ok());
         assert!(full(json!({"question": "Add id_ed25519.pub to the list?"})).is_ok());
+        // Ordinary paths with lines, refs and drive letters still pass; rows by index.
+        for (n, text) in [
+            "Fix src/cart.rs:42 first?",
+            "Compare HEAD:src/cart.rs with main?",
+            r"Open C:\app\src\main.rs first?",
+            "Keep the parts_list_builder helper?",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(
+                full(json!({"question": "Go on?", "context": text})).is_ok(),
+                "row #{n}"
+            );
+        }
     }
 }

@@ -24,18 +24,24 @@ struct FakeJev {
     mode: ContextMode,
     /// `Some` in a benchmark folder: the runs started there.
     runs: Option<Mutex<Vec<(String, RunJev)>>>,
+    /// The active benchmark run, kept like `DecisionService` keeps it.
+    active: Mutex<Option<String>>,
 }
 
 impl DecisionEngine for FakeJev {
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
         RulesEngine.evaluate(point, state)
     }
+    // Same rules as `DecisionService`: a named run uses only its own settings, no id uses
+    // the active run's.
     fn context_mode(&self, run_id: Option<&str>) -> ContextMode {
+        let active = self.active.lock().unwrap().clone();
         let started = self.runs.as_ref().and_then(|runs| {
+            let id = run_id.or(active.as_deref())?;
             let runs = runs.lock().unwrap();
             runs.iter()
                 .rev()
-                .find(|(r, _)| Some(r.as_str()) == run_id)
+                .find(|(r, _)| r == id)
                 .map(|(_, jev)| jev.context_mode)
         });
         started.unwrap_or(self.mode)
@@ -44,7 +50,16 @@ impl DecisionEngine for FakeJev {
         let runs = self.runs.as_ref().ok_or(RunJevError::NotBenchmark)?;
         jev.validate()?;
         runs.lock().unwrap().push((run_id.to_owned(), jev.clone()));
+        *self.active.lock().unwrap() = Some(run_id.to_owned());
         Ok(())
+    }
+    fn enter_run(&self, run_id: Option<&str>) {
+        let started = |id: &&str| {
+            self.runs
+                .as_ref()
+                .is_some_and(|runs| runs.lock().unwrap().iter().any(|(r, _)| r == id))
+        };
+        *self.active.lock().unwrap() = run_id.filter(started).map(str::to_owned);
     }
     fn reason(
         &self,
@@ -303,10 +318,43 @@ fn a_benchmark_run_sets_its_jev_context_mode_only_in_a_benchmark_folder() {
         json!({"question": "Should I edit /home/sam/shop/src/cart.rs first?"}),
         chat,
     );
-    // The run's abstract mode applies to its `jev.decide` calls.
+    // The run's abstract mode applies to its `jev.decide` calls, and the model is told so.
     assert_eq!(r["error"], "jev.not_abstract");
-    let runs = jev.runs.as_ref().unwrap().lock().unwrap();
-    assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].0, "bench-5-run-1");
-    assert_eq!(runs[0].1.thresholds["P4"]["ask"], 0.7);
+    assert!(last_prompt(&h).contains("an abstract question"));
+    {
+        let runs = jev.runs.as_ref().unwrap().lock().unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].0, "bench-5-run-1");
+        assert_eq!(runs[0].1.thresholds["P4"]["ask"], 0.7);
+    }
+    // A later turn of the same run (no `jev` param) keeps the run's settings.
+    let follow_up = json!({"project_id": "shop", "text": "Go on.", "run_id": "bench-5-run-1"});
+    let r = ask_in(
+        &h,
+        &repo,
+        &wf,
+        json!({"question": "Should I edit /home/sam/shop/src/cart.rs first?"}),
+        follow_up,
+    );
+    assert_eq!(r["error"], "jev.not_abstract");
+    assert!(last_prompt(&h).contains("an abstract question"));
+    assert_eq!(jev.active.lock().unwrap().as_deref(), Some("bench-5-run-1"));
+    // A run without Jev settings gets today's behaviour: full context, in the prompt too,
+    // and the benchmark run is no longer active.
+    let other = json!({"project_id": "shop", "text": "Go.", "run_id": "plain-6"});
+    let r = ask_in(
+        &h,
+        &repo,
+        &wf,
+        json!({"question": "Should I edit /home/sam/shop/src/cart.rs first?"}),
+        other,
+    );
+    assert_eq!(r["status"], "completed", "{r}");
+    assert!(last_prompt(&h).contains("real code and text"));
+    assert_eq!(*jev.active.lock().unwrap(), None);
+    assert_eq!(jev.context_mode(None), ContextMode::Full);
+    let asked = jev.asked.lock().unwrap();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].1.run_id.as_deref(), Some("plain-6"));
+    assert_eq!(asked[0].0.mode(), ContextMode::Full);
 }

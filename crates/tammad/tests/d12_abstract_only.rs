@@ -231,13 +231,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         tool_use_id: None,
         suggestions: None,
     };
-    ApprovalReview::evaluate(
-        jev.as_ref(),
-        "00000000-0000-7000-8000-000000000001",
-        &bash_req,
-        Disposition::Ask,
-        75,
-    );
+    ApprovalReview::evaluate(jev.as_ref(), &bash_req, Disposition::Ask, 75);
 
     let mcp_req = ApprovalRequest {
         request_id: format!("req-mcp-{MARKER}"),
@@ -246,13 +240,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         tool_use_id: None,
         suggestions: None,
     };
-    ApprovalReview::evaluate(
-        jev.as_ref(),
-        "00000000-0000-7000-8000-000000000002",
-        &mcp_req,
-        Disposition::Ask,
-        75,
-    );
+    ApprovalReview::evaluate(jev.as_ref(), &mcp_req, Disposition::Ask, 75);
 
     let custom_req = ApprovalRequest {
         request_id: format!("req-custom-{MARKER}"),
@@ -261,13 +249,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         tool_use_id: None,
         suggestions: None,
     };
-    ApprovalReview::evaluate(
-        jev.as_ref(),
-        "00000000-0000-7000-8000-000000000003",
-        &custom_req,
-        Disposition::Ask,
-        75,
-    );
+    ApprovalReview::evaluate(jev.as_ref(), &custom_req, Disposition::Ask, 75);
     assert_eq!(
         wire.requests().len(),
         4,

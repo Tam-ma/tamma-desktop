@@ -207,6 +207,10 @@ pub trait DecisionEngine: Debug + Send + Sync {
     fn start_run(&self, _run_id: &str, _jev: &RunJev) -> Result<(), RunJevError> {
         Err(RunJevError::NotBenchmark)
     }
+    /// An orchestrator chat for `run_id` started without Jev settings. The fixed points'
+    /// calls belong to that run from now on: a benchmark run started earlier with that id
+    /// keeps acting, and any other run (or none) ends the earlier benchmark run's act mode.
+    fn enter_run(&self, _run_id: Option<&str>) {}
     /// The caller applied a Jev answer (the evaluation with this correlation id and
     /// `inputs_hash`) and it changed the outcome compared with the normal rule. Marks the call
     /// in the per-run Jev record.

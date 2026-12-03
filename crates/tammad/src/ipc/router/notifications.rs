@@ -109,8 +109,8 @@ fn evaluate(
         (DecisionMode::Act, "notify", _) => "notify",
         _ => "baseline",
     };
-    if action != "baseline" {
-        // Jev's answer replaced Desktop's own notification rule.
+    // Desktop's own rule always notifies, so only a quiet answer changes what happens.
+    if action == "quiet" {
         engine.outcome_changed(correlation, &result.inputs_hash);
     }
     action

@@ -804,6 +804,7 @@ impl Workflows {
         speaker: &str,
         root: Option<&(String, String)>,
         hint: intent::FlowHint,
+        run_id: Option<&str>,
     ) -> Result<(String, tamma_providers::approvals::ReadPolicy)> {
         let checks = root
             .map(|(_, path)| suggested_checks(Path::new(path)))
@@ -818,7 +819,8 @@ impl Workflows {
         repos.extend(root.map(|(_, path)| std::path::PathBuf::from(path)));
         let own_scope = Some(tamma_providers::own_scope::OwnScope { repos });
         let jev_description = (configured[JEV_REASONING_KEY] == true).then(|| {
-            match self.cfg.ports.decisions.context_mode(None) {
+            // The mode `jev.decide` enforces for this run (`orc_jev_decide`).
+            match self.cfg.ports.decisions.context_mode(run_id) {
                 tamma_decide::ContextMode::Full => JEV_DECIDE_FULL_DESCRIPTION,
                 tamma_decide::ContextMode::Abstract => JEV_DECIDE_DESCRIPTION,
             }
@@ -1327,6 +1329,10 @@ impl Workflows {
                 .decisions
                 .start_run(run_id, jev)
                 .map_err(|e| WorkflowError::invalid(format!("{}: {e}", e.code())))?;
+        } else {
+            // A chat without Jev settings: a later turn of the same benchmark run keeps its
+            // settings; any other run ends the earlier benchmark run's act mode.
+            self.cfg.ports.decisions.enter_run(p.run_id.as_deref());
         }
         let root = match root {
             Some(root) => Some(root),
@@ -1566,12 +1572,14 @@ impl Workflows {
                 .map(|c| c.enabled())
                 .transpose()?
                 .unwrap_or(false);
+        let run_id = self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?;
         let (mut prompt, approval_policy) = self.orc_prompt(
             &project,
             &text,
             t.speaker,
             root.as_ref(),
             hint.unwrap_or(intent::FlowHint::Baseline),
+            run_id.as_deref(),
         )?;
         if cloud_enabled {
             prompt.push_str("\nPlanning uses Tamma AI. When calling workflow.start include a playbook argument: issue-to-pr for ordinary work, bugfix-fast for a focused repair, or parallel-feature for independent feature tasks. Keep the normal approval rules.");
@@ -1587,7 +1595,7 @@ impl Workflows {
             text: text.clone(),
             allowed_tools: None,
             workflow_id: None,
-            run_id: self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?,
+            run_id,
             model: t.model.clone(),
             options: t.options.clone(),
         };
