@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-pick-tool-binary"
+description = "Enables the pick_tool_binary command without any pre-configured scope."
+commands.allow = ["pick_tool_binary"]
+
+[[permission]]
+identifier = "deny-pick-tool-binary"
+description = "Denies the pick_tool_binary command without any pre-configured scope."
+commands.deny = ["pick_tool_binary"]

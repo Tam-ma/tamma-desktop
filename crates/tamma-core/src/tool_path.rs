@@ -1,0 +1,813 @@
+//! Where a person's command-line tools are when Tamma was started from the Dock or Finder.
+//!
+//! An app started from the GUI on macOS gets launchd's bare `PATH`
+//! (`/usr/bin:/bin:/usr/sbin:/sbin`): no Homebrew, no `~/.local/bin` (where Claude Code's
+//! installer puts `claude`), no npm, pnpm, Bun or Volta global folders and no nvm. Tamma then
+//! can't find the coding tools, and the project checks it runs can't find `node` or `npm`.
+//!
+//! [`Resolver`] builds the `PATH` the daemon, and everything it starts, uses: the person's
+//! login-shell `PATH` (with a timeout, keeping only that one value), then the `PATH` Tamma was
+//! started with, then the fixed install folders ([`known_tool_dirs`]) that exist.
+//! [`ToolPathCache`] keeps the latest one and reads it again when asked (Settings, the window
+//! coming back to the front, a missing tool, a change in an install folder), at most every few
+//! seconds, so a tool installed or moved later is found without restarting Tamma. Every entry is absolute, and none is inside Tamma's data folder, a `node_modules`
+//! folder or a folder anyone can write to ([`usable_entry`]): a program planted in a project or
+//! a worktree is never picked up.
+
+use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
+
+/// How long the login shell may take to print its `PATH`.
+pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Output kept from the login shell; a `PATH` is far smaller.
+const SHELL_OUTPUT_LIMIT: u64 = 64 * 1024;
+
+const BEGIN: &str = "__TAMMA_PATH_BEGIN__";
+const END: &str = "__TAMMA_PATH_END__";
+
+/// What reading the login shell's `PATH` gave. Never holds anything but the `PATH` value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoginShell {
+    /// The shell printed its `PATH`.
+    Found(String),
+    /// Not read: `PATH` was not the bare GUI one, or this system doesn't need it.
+    Skipped,
+    /// The shell didn't finish within the timeout; it was stopped.
+    TimedOut,
+    /// No usable shell, it failed, or it printed no `PATH`. The reason holds no values.
+    Failed(&'static str),
+}
+
+impl LoginShell {
+    /// A short word for the log.
+    pub fn outcome(&self) -> &'static str {
+        match self {
+            LoginShell::Found(_) => "found",
+            LoginShell::Skipped => "skipped",
+            LoginShell::TimedOut => "timed_out",
+            LoginShell::Failed(_) => "failed",
+        }
+    }
+}
+
+/// The `PATH` built for this process, and how.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ToolPath {
+    pub entries: Vec<PathBuf>,
+    pub login_shell: LoginShell,
+}
+
+impl ToolPath {
+    /// The entries joined as a `PATH` value.
+    pub fn joined(&self) -> Option<String> {
+        std::env::join_paths(&self.entries)
+            .ok()
+            .and_then(|s| s.into_string().ok())
+    }
+}
+
+/// The fixed folders tools are installed in on macOS and Linux, in the order they are searched.
+/// Only these, built from the home folder (and `NPM_CONFIG_PREFIX`, the person's npm global
+/// folder): never a folder from a project. Includes nvm's default Node (`~/.nvm/alias/default`).
+pub fn known_tool_dirs(home: Option<&Path>, npm_prefix: Option<&str>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = npm_prefix.map(str::trim).filter(|p| !p.is_empty()) {
+        dirs.push(PathBuf::from(prefix).join("bin"));
+    }
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    if let Some(home) = home {
+        for rel in [
+            ".local/bin",
+            ".claude/local",
+            ".npm-global/bin",
+            if cfg!(target_os = "macos") {
+                "Library/pnpm"
+            } else {
+                ".local/share/pnpm"
+            },
+            ".bun/bin",
+            ".volta/bin",
+            ".cargo/bin",
+            ".opencode/bin",
+            ".kimi-code/bin",
+            ".nvm/current/bin",
+        ] {
+            dirs.push(home.join(rel));
+        }
+        if let Some(node) = nvm_default_bin(home) {
+            dirs.push(node);
+        }
+    }
+    dirs
+}
+
+/// The `bin` folder of nvm's default Node (`~/.nvm/alias/default`: `v22.1.0`, `22`, `lts/*`, …),
+/// else the newest installed one. nvm keeps no `current` link unless asked to.
+pub fn nvm_default_bin(home: &Path) -> Option<PathBuf> {
+    let nvm = home.join(".nvm");
+    let versions = nvm.join("versions").join("node");
+    let mut installed: Vec<(Vec<u64>, String)> = std::fs::read_dir(&versions)
+        .ok()?
+        .filter_map(|e| {
+            let name = e.ok()?.file_name().into_string().ok()?;
+            Some((parse_version(&name)?, name))
+        })
+        .collect();
+    installed.sort();
+    let alias = read_alias(&nvm, "default").map(|a| {
+        // `lts/iron` names another alias file; follow it once.
+        if parse_version(&a).is_none() && a.contains('/') {
+            read_alias(&nvm, &a).unwrap_or(a)
+        } else {
+            a
+        }
+    });
+    let wanted = alias.as_deref().and_then(parse_version);
+    let pick = wanted
+        .and_then(|w| {
+            installed
+                .iter()
+                .rev()
+                .find(|(v, _)| v.starts_with(&w))
+                .map(|(_, n)| n.clone())
+        })
+        .or_else(|| installed.last().map(|(_, n)| n.clone()))?;
+    let bin = versions.join(pick).join("bin");
+    bin.is_dir().then_some(bin)
+}
+
+/// `v22.1.0` / `22.1` / `22` as numbers; anything else is not a version.
+fn parse_version(raw: &str) -> Option<Vec<u64>> {
+    let digits = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+    let parts: Option<Vec<u64>> = digits.split('.').map(|p| p.parse().ok()).collect();
+    parts.filter(|p| !p.is_empty() && p.len() <= 3)
+}
+
+/// One nvm alias file: a short line naming a version or another alias.
+fn read_alias(nvm: &Path, name: &str) -> Option<String> {
+    let safe = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != ".." && !p.contains('\\'));
+    if !safe {
+        return None;
+    }
+    use std::io::Read;
+    let mut raw = String::new();
+    std::fs::File::open(nvm.join("alias").join(name))
+        .ok()?
+        .take(128)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let line = raw.lines().next()?.trim();
+    (!line.is_empty()).then(|| line.to_owned())
+}
+
+/// Whether a `PATH` entry may be searched for tools: absolute, not under any of `excluded`
+/// (Tamma's data folder with its worktrees), no `node_modules` folder (a project's own
+/// programs), and not a folder anyone can write to (such as `/tmp`).
+pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
+    entry.is_absolute()
+        && !entry
+            .components()
+            .any(|c| matches!(c, Component::Normal(n) if n == "node_modules"))
+        && !entry
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && !excluded.iter().any(|x| entry.starts_with(x))
+        && !anyone_can_write(entry)
+}
+
+#[cfg(unix)]
+fn anyone_can_write(dir: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
+}
+
+#[cfg(not(unix))]
+fn anyone_can_write(_dir: &Path) -> bool {
+    false
+}
+
+/// Splits a `PATH` value into its entries (empty ones dropped).
+pub fn split(path: &str) -> Vec<PathBuf> {
+    std::env::split_paths(path)
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect()
+}
+
+/// The merged `PATH`: the login shell's entries first (the person's own order), then the
+/// inherited ones, then the known folders that exist. Each entry once, and only
+/// [`usable_entry`] ones.
+pub fn merge(
+    login: Option<&str>,
+    inherited: Option<&str>,
+    known: &[PathBuf],
+    excluded: &[PathBuf],
+) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut add = |p: PathBuf| {
+        if usable_entry(&p, excluded) && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    for p in login.map(split).unwrap_or_default() {
+        add(p);
+    }
+    for p in inherited.map(split).unwrap_or_default() {
+        add(p);
+    }
+    for p in known {
+        if p.is_dir() {
+            add(p.clone());
+        }
+    }
+    out
+}
+
+/// Whether `PATH` holds only the system's own folders, as a GUI launch on macOS gives.
+pub fn looks_like_gui_launch(path: Option<&str>) -> bool {
+    path.map(split).unwrap_or_default().iter().all(|p| {
+        let s = p.to_string_lossy();
+        matches!(
+            s.as_ref(),
+            "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin" | "/usr/libexec"
+        ) || [
+            "/System/",
+            "/Library/Apple/",
+            "/var/run/com.apple",
+            "/private/var/run/",
+        ]
+        .iter()
+        .any(|pre| s.starts_with(pre))
+    })
+}
+
+/// Reads `PATH` from the person's login shell: `shell -l -c` printing only `PATH` between
+/// markers, run from the home folder with a minimal environment, stdin closed and stderr
+/// dropped. Stopped (with everything it started) after `timeout`. Only the `PATH` value is
+/// kept; nothing else the shell prints is.
+#[cfg(unix)]
+pub fn login_shell_path(
+    shell: &Path,
+    home: &Path,
+    base_env: &[(&str, String)],
+    timeout: Duration,
+) -> LoginShell {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    if !shell.is_absolute() || !shell.is_file() {
+        return LoginShell::Failed("no usable login shell");
+    }
+    let script = format!("printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'");
+    let mut cmd = Command::new(shell);
+    cmd.args(["-l", "-c", &script])
+        .env_clear()
+        .envs(base_env.iter().map(|(k, v)| (*k, v.as_str())))
+        .env("HOME", home)
+        .env("SHELL", shell)
+        .env("TERM", "dumb")
+        // Anything Tamma's own commands see from this shell is not the person.
+        .env(crate::AGENT_SESSION_ENV, "1")
+        .current_dir(home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    let Ok(mut child) = cmd.spawn() else {
+        return LoginShell::Failed("the login shell could not start");
+    };
+    let (send, recv) = std::sync::mpsc::channel();
+    if let Some(stdout) = child.stdout.take() {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.take(SHELL_OUTPUT_LIMIT).read_to_end(&mut buf);
+            let _ = send.send(buf);
+        });
+    }
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            _ => break None,
+        }
+    };
+    let Some(status) = status else {
+        stop_group(&mut child);
+        return LoginShell::TimedOut;
+    };
+    // The shell has exited; a program it left running may still hold the pipe.
+    let out = recv
+        .recv_timeout(Duration::from_millis(200))
+        .unwrap_or_default();
+    stop_group(&mut child);
+    if !status.success() {
+        return LoginShell::Failed("the login shell exited with an error");
+    }
+    match parse_marked_path(&String::from_utf8_lossy(&out)) {
+        Some(path) => LoginShell::Found(path),
+        None => LoginShell::Failed("the login shell printed no PATH"),
+    }
+}
+
+#[cfg(unix)]
+fn stop_group(child: &mut std::process::Child) {
+    use nix::sys::signal::{killpg, Signal};
+    use nix::unistd::Pid;
+    if let Ok(pid) = i32::try_from(child.id()) {
+        let _ = killpg(Pid::from_raw(pid), Signal::SIGKILL);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+/// The `PATH` between the markers (the last pair, so a profile that prints first can't fake it).
+fn parse_marked_path(out: &str) -> Option<String> {
+    let start = out.rfind(BEGIN)? + BEGIN.len();
+    let len = out[start..].find(END)?;
+    let path = out[start..start + len].trim();
+    (!path.is_empty() && !path.contains('\0') && !path.contains('\n')).then(|| path.to_owned())
+}
+
+/// How long a resolved `PATH` is reused before the login shell is read again, so a burst of
+/// checks (Settings checks every tool at once) reads it once.
+pub const CACHE_AGE: Duration = Duration::from_secs(5);
+
+/// The shortest time between two login-shell reads, even when asked to read it again now.
+const MIN_REREAD: Duration = Duration::from_secs(1);
+
+/// What a `PATH` is built from. [`Resolver::from_process`] on macOS; tests build their own.
+#[derive(Debug, Clone)]
+pub struct Resolver {
+    /// The `PATH` Tamma was started with.
+    pub inherited: Option<String>,
+    pub home: Option<PathBuf>,
+    /// The login shell, when the inherited `PATH` is launchd's bare one; else it is not read.
+    pub shell: Option<PathBuf>,
+    pub npm_prefix: Option<String>,
+    /// Folders no entry may be in (Tamma's data folder, with its worktrees).
+    pub excluded: Vec<PathBuf>,
+    pub shell_env: Vec<(&'static str, String)>,
+    pub timeout: Duration,
+}
+
+impl Resolver {
+    /// For this process on macOS. `None` elsewhere: Linux and Windows keep the `PATH` they
+    /// were started with (detection still searches the known folders there).
+    pub fn from_process(excluded: &[PathBuf]) -> Option<Resolver> {
+        if !cfg!(target_os = "macos") {
+            return None;
+        }
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let inherited = var("PATH");
+        let shell = looks_like_gui_launch(inherited.as_deref())
+            .then(|| PathBuf::from(var("SHELL").unwrap_or_else(|| "/bin/zsh".to_owned())));
+        Some(Resolver {
+            home: var("HOME").map(PathBuf::from),
+            shell,
+            npm_prefix: var("NPM_CONFIG_PREFIX"),
+            excluded: excluded.to_vec(),
+            shell_env: ["USER", "LOGNAME", "LANG", "TMPDIR", "PATH"]
+                .into_iter()
+                .filter_map(|k| Some((k, var(k)?)))
+                .collect(),
+            inherited,
+            timeout: LOGIN_SHELL_TIMEOUT,
+        })
+    }
+
+    /// The known install folders for this home.
+    pub fn known_dirs(&self) -> Vec<PathBuf> {
+        known_tool_dirs(self.home.as_deref(), self.npm_prefix.as_deref())
+    }
+
+    /// Reads the login shell (when there is one to read) and merges.
+    pub fn resolve(&self) -> ToolPath {
+        let login_shell = match (&self.shell, &self.home) {
+            (Some(shell), Some(home)) => {
+                read_login_shell(shell, home, &self.shell_env, self.timeout)
+            }
+            (Some(_), None) => LoginShell::Failed("no home folder"),
+            (None, _) => LoginShell::Skipped,
+        };
+        let login = match &login_shell {
+            LoginShell::Found(p) => Some(p.as_str()),
+            _ => None,
+        };
+        ToolPath {
+            entries: merge(
+                login,
+                self.inherited.as_deref(),
+                &self.known_dirs(),
+                &self.excluded,
+            ),
+            login_shell,
+        }
+    }
+}
+
+#[cfg(unix)]
+fn read_login_shell(
+    shell: &Path,
+    home: &Path,
+    env: &[(&str, String)],
+    timeout: Duration,
+) -> LoginShell {
+    login_shell_path(shell, home, env, timeout)
+}
+
+#[cfg(not(unix))]
+fn read_login_shell(_: &Path, _: &Path, _: &[(&str, String)], _: Duration) -> LoginShell {
+    LoginShell::Skipped
+}
+
+/// The latest resolved `PATH`, read again when asked and older than the given age.
+#[derive(Debug)]
+pub struct ToolPathCache {
+    resolver: Resolver,
+    // Held while resolving, so two callers never read the login shell at once.
+    last: std::sync::Mutex<Option<(std::time::Instant, ToolPath)>>,
+    current: std::sync::RwLock<Option<String>>,
+}
+
+/// One refresh's result.
+#[derive(Debug, Clone)]
+pub struct Refreshed {
+    pub path: ToolPath,
+    /// Whether the `PATH` differs from the one before (false the first time).
+    pub changed: bool,
+    /// Whether this call read it (false when the cached one was young enough).
+    pub fresh: bool,
+}
+
+impl ToolPathCache {
+    pub fn new(resolver: Resolver) -> Self {
+        ToolPathCache {
+            resolver,
+            last: std::sync::Mutex::new(None),
+            current: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn resolver(&self) -> &Resolver {
+        &self.resolver
+    }
+
+    /// The `PATH` processes started now get.
+    pub fn current(&self) -> Option<String> {
+        self.current
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Reads the `PATH` again unless the last read is younger than `max_age` (never more than
+    /// once a second).
+    pub fn refresh(&self, max_age: Duration) -> Refreshed {
+        let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((at, path)) = last.as_ref() {
+            if at.elapsed() < max_age.max(MIN_REREAD) {
+                return Refreshed {
+                    path: path.clone(),
+                    changed: false,
+                    fresh: false,
+                };
+            }
+        }
+        let path = self.resolver.resolve();
+        let changed = last
+            .as_ref()
+            .is_some_and(|(_, old)| old.entries != path.entries);
+        if let Some(joined) = path.joined() {
+            *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(joined);
+        }
+        *last = Some((std::time::Instant::now(), path.clone()));
+        Refreshed {
+            path,
+            changed,
+            fresh: true,
+        }
+    }
+
+    /// The known install folders that exist now: the ones watched for new tools.
+    pub fn watched_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = Vec::new();
+        for d in self.resolver.known_dirs() {
+            if d.is_dir() && usable_entry(&d, &self.resolver.excluded) && !dirs.contains(&d) {
+                dirs.push(d);
+            }
+        }
+        dirs
+    }
+}
+
+static GLOBAL: std::sync::OnceLock<ToolPathCache> = std::sync::OnceLock::new();
+
+/// Makes `cache` this process's tool `PATH` (the daemon, once at start). Later calls are ignored.
+pub fn install(cache: ToolPathCache) -> &'static ToolPathCache {
+    GLOBAL.get_or_init(|| cache)
+}
+
+/// This process's tool `PATH` cache, when one was installed.
+pub fn global() -> Option<&'static ToolPathCache> {
+    GLOBAL.get()
+}
+
+/// Refreshes the installed cache (see [`ToolPathCache::refresh`]); `None` when there is none.
+pub fn refresh(max_age: Duration) -> Option<Refreshed> {
+    global().map(|c| c.refresh(max_age))
+}
+
+/// An inherited variable for a process Tamma starts: `PATH` is the latest resolved one, when
+/// there is one; anything else is this process's own.
+pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
+    if key.eq_ignore_ascii_case("PATH") {
+        if let Some(path) = global().and_then(ToolPathCache::current) {
+            return Some(path.into());
+        }
+    }
+    std::env::var_os(key)
+}
+
+/// Replaces `PATH` in an inherited environment with the latest resolved one, when there is one.
+pub fn apply_to_vars(vars: &mut Vec<(String, String)>) {
+    if let Some(path) = global().and_then(ToolPathCache::current) {
+        vars.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
+        vars.push(("PATH".to_owned(), path));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn write_exec(path: &Path, body: &str) {
+        let dir = path.parent().expect("a parent folder");
+        std::fs::create_dir_all(dir).expect("create the folder");
+        std::fs::write(path, body).expect("write the program");
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755))
+            .expect("make it runnable");
+    }
+
+    #[test]
+    fn merge_puts_login_first_then_inherited_then_existing_known_dirs_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let known_a = tmp.path().join("known-a");
+        let missing = tmp.path().join("missing");
+        std::fs::create_dir_all(&known_a).unwrap();
+        let merged = merge(
+            Some("/home/dev/.nvm/versions/node/v22.1.0/bin:/opt/homebrew/bin:/usr/bin"),
+            Some("/usr/bin:/bin:/usr/sbin:/sbin"),
+            &[known_a.clone(), missing, PathBuf::from("/opt/homebrew/bin")],
+            &[],
+        );
+        assert_eq!(
+            merged,
+            vec![
+                PathBuf::from("/home/dev/.nvm/versions/node/v22.1.0/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+                known_a,
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_drops_relative_project_and_tamma_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let open = tmp.path().join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let tamma = PathBuf::from("/home/dev/.tamma");
+        let login = format!(
+            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/.tamma/worktrees/x/bin:/home/dev/../dev/bin:{}:/usr/bin",
+            open.display()
+        );
+        let merged = merge(Some(&login), None, &[], &[tamma]);
+        assert_eq!(merged, vec![PathBuf::from("/usr/bin")]);
+    }
+
+    #[test]
+    fn known_dirs_cover_every_install_location() {
+        let home = Path::new("/home/dev");
+        let dirs = known_tool_dirs(Some(home), Some("/home/dev/.npm-prefix"));
+        for want in [
+            "/home/dev/.npm-prefix/bin",
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/home/dev/.local/bin",
+            "/home/dev/.claude/local",
+            "/home/dev/.npm-global/bin",
+            "/home/dev/.bun/bin",
+            "/home/dev/.volta/bin",
+            "/home/dev/.opencode/bin",
+            "/home/dev/.kimi-code/bin",
+            "/home/dev/.nvm/current/bin",
+        ] {
+            assert!(dirs.contains(&PathBuf::from(want)), "{want} not probed");
+        }
+        let pnpm = if cfg!(target_os = "macos") {
+            "/home/dev/Library/pnpm"
+        } else {
+            "/home/dev/.local/share/pnpm"
+        };
+        assert!(dirs.contains(&PathBuf::from(pnpm)));
+        // Nothing relative, nothing from a working folder.
+        assert!(dirs.iter().all(|d| d.is_absolute()));
+        assert_eq!(known_tool_dirs(None, None).len(), 2);
+    }
+
+    #[test]
+    fn nvm_default_alias_picks_the_matching_installed_node() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let versions = home.join(".nvm/versions/node");
+        for v in ["v20.11.0", "v22.1.0", "v22.3.0", "v25.2.1"] {
+            std::fs::create_dir_all(versions.join(v).join("bin")).unwrap();
+        }
+        // No alias: the newest.
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v25.2.1/bin")));
+        std::fs::create_dir_all(home.join(".nvm/alias/lts")).unwrap();
+        std::fs::write(home.join(".nvm/alias/default"), "22\n").unwrap();
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v22.3.0/bin")));
+        std::fs::write(home.join(".nvm/alias/default"), "v20.11.0").unwrap();
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v20.11.0/bin")));
+        std::fs::write(home.join(".nvm/alias/default"), "lts/iron").unwrap();
+        std::fs::write(home.join(".nvm/alias/lts/iron"), "v20.11.0").unwrap();
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v20.11.0/bin")));
+        // An alias can't leave nvm's folder.
+        std::fs::write(home.join(".nvm/alias/default"), "../../../etc/x").unwrap();
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v25.2.1/bin")));
+        assert!(known_tool_dirs(Some(home), None).contains(&versions.join("v25.2.1/bin")));
+    }
+
+    #[test]
+    fn gui_launch_path_is_only_system_folders() {
+        assert!(looks_like_gui_launch(Some("/usr/bin:/bin:/usr/sbin:/sbin")));
+        assert!(looks_like_gui_launch(None));
+        assert!(looks_like_gui_launch(Some(
+            "/usr/bin:/bin:/System/Cryptexes/App/usr/bin"
+        )));
+        assert!(!looks_like_gui_launch(Some("/opt/homebrew/bin:/usr/bin")));
+        assert!(!looks_like_gui_launch(Some(
+            "/home/dev/.local/bin:/usr/bin"
+        )));
+    }
+
+    #[test]
+    fn marked_path_ignores_what_profiles_print() {
+        let out = format!("welcome!\n{BEGIN}fake{END}\nnoise\n{BEGIN}/a:/b{END}\n");
+        assert_eq!(parse_marked_path(&out).as_deref(), Some("/a:/b"));
+        assert_eq!(parse_marked_path("no markers"), None);
+        assert_eq!(parse_marked_path(&format!("{BEGIN}{END}")), None);
+    }
+
+    #[test]
+    fn login_shell_path_reads_only_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("fake-shell");
+        // A stand-in for `$SHELL -l -c <script>`: a profile that prints, then the script.
+        write_exec(
+            &shell,
+            "#!/bin/sh\necho 'profile says hi'\nPATH=/home/dev/.local/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+        );
+        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_secs(5));
+        assert_eq!(
+            got,
+            LoginShell::Found("/home/dev/.local/bin:/usr/bin".into())
+        );
+    }
+
+    #[test]
+    fn login_shell_that_hangs_is_stopped_at_the_timeout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("slow-shell");
+        write_exec(&shell, "#!/bin/sh\n/bin/sleep 30 &\n/bin/sleep 30\n");
+        let started = std::time::Instant::now();
+        let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_millis(300));
+        assert_eq!(got, LoginShell::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn login_shell_failure_falls_back_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let failing = tmp.path().join("failing-shell");
+        write_exec(&failing, "#!/bin/sh\nexit 3\n");
+        assert!(matches!(
+            login_shell_path(&failing, tmp.path(), &[], Duration::from_secs(5)),
+            LoginShell::Failed(_)
+        ));
+        let silent = tmp.path().join("silent-shell");
+        write_exec(&silent, "#!/bin/sh\necho nothing useful\n");
+        assert!(matches!(
+            login_shell_path(&silent, tmp.path(), &[], Duration::from_secs(5)),
+            LoginShell::Failed(_)
+        ));
+        assert!(matches!(
+            login_shell_path(
+                Path::new("relative-shell"),
+                tmp.path(),
+                &[],
+                LOGIN_SHELL_TIMEOUT
+            ),
+            LoginShell::Failed(_)
+        ));
+        assert!(matches!(
+            login_shell_path(
+                &tmp.path().join("nope"),
+                tmp.path(),
+                &[],
+                LOGIN_SHELL_TIMEOUT
+            ),
+            LoginShell::Failed(_)
+        ));
+        // With nothing from the shell, the inherited PATH and known folders still make a PATH.
+        let known = tmp.path().join("known");
+        std::fs::create_dir_all(&known).unwrap();
+        assert_eq!(
+            merge(None, Some("/usr/bin:/bin"), std::slice::from_ref(&known), &[]),
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin"), known]
+        );
+    }
+
+    fn test_resolver(home: &Path, shell: Option<PathBuf>) -> Resolver {
+        Resolver {
+            inherited: Some("/usr/bin:/bin".into()),
+            home: Some(home.to_path_buf()),
+            shell,
+            npm_prefix: None,
+            excluded: vec![],
+            shell_env: vec![],
+            timeout: Duration::from_secs(5),
+        }
+    }
+
+    #[test]
+    fn a_tool_folder_created_after_start_joins_the_path_on_refresh() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = ToolPathCache::new(test_resolver(tmp.path(), None));
+        let first = cache.refresh(Duration::ZERO);
+        let bun = tmp.path().join(".bun/bin");
+        assert!(!first.path.entries.contains(&bun));
+        assert!(!cache.watched_dirs().contains(&bun));
+        std::fs::create_dir_all(&bun).unwrap();
+        // Within the cache age: the same PATH.
+        assert!(!cache.refresh(Duration::from_secs(60)).fresh);
+        std::thread::sleep(MIN_REREAD);
+        let again = cache.refresh(Duration::ZERO);
+        assert!(again.fresh && again.changed);
+        assert!(again.path.entries.contains(&bun));
+        assert!(cache.current().unwrap().contains(&*bun.to_string_lossy()));
+        assert!(cache.watched_dirs().contains(&bun));
+    }
+
+    #[test]
+    fn a_changed_login_shell_path_is_picked_up_when_checked_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("fake-shell");
+        let set = |dir: &str| {
+            write_exec(
+                &shell,
+                &format!("#!/bin/sh\nPATH={dir}:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n"),
+            )
+        };
+        set("/home/dev/old/bin");
+        let cache = ToolPathCache::new(test_resolver(tmp.path(), Some(shell.clone())));
+        let first = cache.refresh(CACHE_AGE);
+        assert_eq!(first.path.login_shell.outcome(), "found");
+        assert!(first
+            .path
+            .entries
+            .contains(&PathBuf::from("/home/dev/old/bin")));
+        set("/home/dev/new/bin");
+        // A burst of checks shares one read.
+        assert!(!cache.refresh(CACHE_AGE).fresh);
+        // "Check again" asks for a fresh read.
+        std::thread::sleep(MIN_REREAD);
+        let again = cache.refresh(Duration::ZERO);
+        assert!(again.changed);
+        assert_eq!(
+            again.path.entries[0],
+            PathBuf::from("/home/dev/new/bin"),
+            "the login shell's order comes first"
+        );
+        assert!(!again
+            .path
+            .entries
+            .contains(&PathBuf::from("/home/dev/old/bin")));
+    }
+}

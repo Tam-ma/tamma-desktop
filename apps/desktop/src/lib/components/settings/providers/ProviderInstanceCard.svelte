@@ -5,6 +5,7 @@
   own variables (API keys are kept in the system keychain and never shown again).
 -->
 <script lang="ts">
+  import { invoke } from "@tauri-apps/api/core";
   import { toTransportError } from "../../../ipc/transport";
   import AccountFolder from "./AccountFolder.svelte";
   import { chosenHome, existingSignIns, sameHome, signInsFor } from "./existingSignIns.svelte";
@@ -161,6 +162,20 @@
       sectionError = e instanceof Error ? e.message : String(e);
     } finally {
       busy = null;
+    }
+  }
+
+  /** "Choose the file…": the person picks the program; it is saved like a typed path. */
+  async function chooseBinaryFile(): Promise<void> {
+    sectionError = null;
+    try {
+      const path = await invoke<string | null>("pick_tool_binary");
+      if (!path) return;
+      binaryPathDraft = path;
+      await commitBinaryPath(path);
+      await onRefreshDetection();
+    } catch (e) {
+      sectionError = toTransportError(e).message;
     }
   }
 
@@ -465,6 +480,8 @@
           <p class="text-xs text-muted">
             {#if detection?.installed && detection.binaryPath}
               Detected at <code class="font-mono text-fg">{detection.binaryPath}</code>
+            {:else if detection && !detection.installed}
+              <span class="font-medium text-warn" data-testid="provider-binary-not-found">{t("provider.tool.notFound")}: <code class="font-mono">{detection.binaryName}</code></span>
             {:else}
               Leave blank to auto-detect <code class="font-mono text-fg">{detection?.binaryName ?? meta?.defaultBinary ?? instance.displayName}</code> on PATH.
             {/if}
@@ -480,6 +497,30 @@
           <Icon name="refresh" size={12} />Detect
         </button>
       </div>
+
+      {#if detection && !detection.installed}
+        <div class="flex flex-col gap-1.5" data-testid="provider-binary-searched">
+          {#if detection.searched?.length}
+            <p class="text-xs text-muted">{t("provider.tool.lookedIn")}</p>
+            <ul class="max-h-32 overflow-auto rounded border border-line px-2 py-1 font-mono text-2xs text-muted">
+              {#each detection.searched as dir (dir)}
+                <li class="truncate" title={dir}>{dir}</li>
+              {/each}
+            </ul>
+          {/if}
+          <div>
+            <button
+              type="button"
+              class="btn btn-sm !h-8 text-xs"
+              disabled={daemonOffline || busy === "binary"}
+              data-testid="provider-binary-choose"
+              onclick={() => void chooseBinaryFile()}
+            >
+              {t("provider.tool.chooseFile")}
+            </button>
+          </div>
+        </div>
+      {/if}
 
       <form
         class="flex flex-wrap items-center gap-2"

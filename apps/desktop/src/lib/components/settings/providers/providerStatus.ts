@@ -30,6 +30,8 @@ export interface ProviderDetection {
   /** Not signed in, but the account's Environment has a saved API key its turns use. */
   readonly usesApiKey?: boolean;
   readonly loginCommand: readonly string[] | null;
+  /** Where the tool was looked for, when it wasn't found. */
+  readonly searched?: readonly string[];
   readonly checkedAtMs: number;
 }
 
@@ -115,6 +117,7 @@ export function normalizeDetection(raw: unknown): ProviderDetection | null {
     usesApiKey: authState === "required" && o["uses_api_key"] === true,
     // An account that can't run must never be offered a sign-in command.
     loginCommand: loginRaw.length > 0 && authState !== "cannot_run" ? loginRaw : null,
+    searched: arr(o["searched"]).filter((x): x is string => typeof x === "string" && x.length > 0),
     checkedAtMs: n(o["checked_at_ms"], Date.now()),
   };
 }

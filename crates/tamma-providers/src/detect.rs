@@ -53,6 +53,9 @@ pub struct DriverDetection {
     /// account on `agy` 1.5.22+, which pastes the code from the Google page in Settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub login_flow: Option<String>,
+    /// Where the program was looked for, when it wasn't found.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub searched: Vec<String>,
     pub checked_at_ms: i64,
 }
 
@@ -238,16 +241,12 @@ pub fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<Path
             dirs.push(home.join(".cargo").join("bin"));
         }
     } else {
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-        if let Some(home) = home_from_env(env, false) {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".npm-global").join("bin"));
-            dirs.push(home.join(".bun").join("bin"));
-            dirs.push(home.join(".volta").join("bin"));
-            dirs.push(home.join(".cargo").join("bin"));
-            dirs.push(home.join(".nvm").join("current").join("bin"));
-        }
+        // `known_tool_dirs` adds the npm prefix and `~/.opencode/bin` itself.
+        dirs.clear();
+        dirs.extend(tamma_core::tool_path::known_tool_dirs(
+            home_from_env(env, false).as_deref(),
+            env_lookup(env, "NPM_CONFIG_PREFIX"),
+        ));
     }
     dirs
 }
@@ -296,6 +295,10 @@ pub fn resolve_executable_in_env(
 
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('~') {
         let expanded = expand_home_path(trimmed, home.as_deref());
+        // A relative path would resolve against whatever folder Tamma runs in.
+        if !expanded.is_absolute() {
+            return None;
+        }
         if is_executable_file(&expanded, is_windows, &pathext) {
             return Some(expanded);
         }
@@ -313,23 +316,7 @@ pub fn resolve_executable_in_env(
     }
 
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
-    let delim = if is_windows { ';' } else { ':' };
-    let mut search_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(path_val) = env_lookup(env, "PATH") {
-        for raw_entry in path_val.split(delim) {
-            let entry = raw_entry.trim().trim_matches('"');
-            if !entry.is_empty() {
-                search_dirs.push(PathBuf::from(entry));
-            }
-        }
-    }
-    for extra in extra_search_dirs(env, is_windows) {
-        if !search_dirs.iter().any(|d| d == &extra) {
-            search_dirs.push(extra);
-        }
-    }
-
-    for dir in search_dirs {
+    for dir in search_dirs(env, is_windows) {
         for name in &candidates {
             let candidate = dir.join(name);
             if is_executable_file(&candidate, is_windows, &pathext) {
@@ -338,6 +325,83 @@ pub fn resolve_executable_in_env(
         }
     }
     None
+}
+
+/// The folders a bare program name is looked for in, in order: `PATH`, then the standard
+/// install folders ([`extra_search_dirs`]). Only absolute folders that aren't a project's own
+/// (`node_modules`) or writable by anyone: a relative entry (`.`, `bin`) would resolve against
+/// whatever folder Tamma runs in, so a program planted in a project or worktree is never found.
+pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let delim = if is_windows { ';' } else { ':' };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let path_entries = env_lookup(env, "PATH")
+        .into_iter()
+        .flat_map(|v| v.split(delim))
+        .map(|raw| raw.trim().trim_matches('"'))
+        .filter(|e| !e.is_empty())
+        .map(PathBuf::from);
+    for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
+        if tamma_core::tool_path::usable_entry(&dir, &[]) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// Logs where a tool was found, or that it wasn't and every folder looked in, once per change
+/// (detection runs each time Settings opens). Only the program's name, its path and the
+/// folders searched: no other variable, no email, nothing read from a file.
+pub fn log_lookup(tool: &str, driver: &str, found: Option<&Path>, searched: &[PathBuf]) {
+    static LAST: std::sync::Mutex<BTreeMap<String, String>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let key = match found {
+        Some(p) => format!("found:{}", p.display()),
+        None => format!("missing:{}", join_dirs(searched)),
+    };
+    {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = format!("{driver}/{tool}");
+        if last.get(&slot) == Some(&key) {
+            return;
+        }
+        last.insert(slot, key);
+    }
+    match found {
+        Some(path) => tracing::info!(tool, driver, path = %path.display(), "tool found"),
+        None => {
+            tracing::warn!(tool, driver, searched = %join_dirs(searched), "tool not found");
+        }
+    }
+}
+
+fn join_dirs(dirs: &[PathBuf]) -> String {
+    dirs.iter()
+        .map(|d| d.display().to_string())
+        .collect::<Vec<_>>()
+        .join(if cfg!(windows) { ";" } else { ":" })
+}
+
+/// Tools Tamma runs: the coding tools, and what a project's own checks need.
+pub const LOGGED_TOOLS: &[&str] = &[
+    "claude",
+    "codex",
+    "gemini",
+    "agy",
+    "cursor-agent",
+    "opencode",
+    "kimi",
+    "git",
+    "node",
+    "npm",
+];
+
+/// Looks up each of [`LOGGED_TOOLS`] in `env` and logs the result ([`log_lookup`]).
+pub fn log_tool_lookup(env: &[(String, String)]) {
+    let searched = search_dirs(env, cfg!(windows));
+    for tool in LOGGED_TOOLS {
+        let found = resolve_executable_in_env(tool, env, cfg!(windows));
+        log_lookup(tool, "", found.as_deref(), &searched);
+    }
 }
 
 /// Returns whether a path is a Windows batch/cmd shim (`.cmd` or `.bat`).
@@ -678,11 +742,25 @@ pub fn detect_account(
         Some(cmd)
     });
 
+    let driver_wire = driver.wire();
     let Some(resolved) = resolved_path else {
+        // A path set by hand is looked for there only; a name, in every search folder.
+        let searched: Vec<PathBuf> = match override_clean {
+            Some(ov) if ov.contains('/') || ov.contains('\\') || ov.starts_with('~') => {
+                vec![expand_home_path(
+                    ov,
+                    home_from_env(env, cfg!(windows)).as_deref(),
+                )]
+            }
+            _ => search_dirs(env, cfg!(windows)),
+        };
+        log_lookup(&binary_name, &driver_wire, None, &searched);
         let detail = if binary_name.is_empty() {
             "No CLI binary configured for this driver.".to_owned()
+        } else if override_clean.is_some() && searched.len() == 1 {
+            format!("`{binary_name}` was not found.")
         } else {
-            format!("`{binary_name}` was not found on PATH.")
+            format!("`{binary_name}` was not found in any of the folders Tamma looked in.")
         };
         return DriverDetection {
             driver: driver.wire(),
@@ -697,10 +775,12 @@ pub fn detect_account(
             auth_reason: None,
             login_command,
             login_flow: None,
+            searched: searched.iter().map(|d| d.display().to_string()).collect(),
             checked_at_ms: now_ms,
         };
     };
 
+    log_lookup(&binary_name, &driver_wire, Some(&resolved), &[]);
     let resolved_str = resolved.to_string_lossy().into_owned();
     let version_out = run_probe_command(
         &resolved_str,
@@ -748,6 +828,7 @@ pub fn detect_account(
             auth_reason: None,
             login_command,
             login_flow: None,
+            searched: Vec::new(),
             checked_at_ms: now_ms,
         };
     }
@@ -781,6 +862,7 @@ pub fn detect_account(
             auth_reason: None,
             login_command: None,
             login_flow: Some("code".to_owned()),
+            searched: Vec::new(),
             checked_at_ms: now_ms,
         };
     }
@@ -841,6 +923,7 @@ pub fn detect_account(
         auth_reason: auth.code,
         login_command,
         login_flow: None,
+        searched: Vec::new(),
         checked_at_ms: now_ms,
     }
 }
@@ -927,6 +1010,99 @@ example   small-model  16K      4K       no        no";
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "[one two][three]"
+        );
+    }
+
+    /// A program planted in a project or worktree (its folder, `bin`, `node_modules/.bin`, a
+    /// relative `PATH` entry or a relative path set by hand) is never what Tamma runs.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_planted_in_the_project_is_never_found() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap().join("project");
+        for rel in ["claude", "bin/claude", "node_modules/.bin/claude"] {
+            let p = project.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "#!/bin/sh\necho 9.9.9\n").unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = format!(
+            ".:bin:node_modules/.bin:{}",
+            project.join("node_modules/.bin").display()
+        );
+        let env = vec![("PATH".to_owned(), path)];
+        let dirs = search_dirs(&env, false);
+        assert!(dirs.iter().all(|d| d.is_absolute()), "{dirs:?}");
+        assert!(!dirs.iter().any(|d| d.starts_with(&project)), "{dirs:?}");
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let found = detect_driver(
+            &DriverKind::ClaudeAgent,
+            None,
+            &env,
+            Some(&project),
+            0,
+            &pids,
+        );
+        assert!(!found.installed, "{found:?}");
+        assert!(found.binary_path.is_none());
+        // A relative path set by hand would resolve against wherever Tamma runs.
+        for rel in ["./claude", "bin/claude"] {
+            assert_eq!(resolve_executable_in_env(rel, &env, false), None, "{rel}");
+        }
+        // The same program in a folder the person owns is found.
+        let own = tmp.path().canonicalize().unwrap().join("own-bin");
+        std::fs::create_dir_all(&own).unwrap();
+        std::fs::copy(project.join("claude"), own.join("claude")).unwrap();
+        let env = vec![("PATH".to_owned(), own.display().to_string())];
+        assert_eq!(
+            resolve_executable_in_env("claude", &env, false),
+            Some(own.join("claude"))
+        );
+    }
+
+    /// A tool not found logs every folder looked in, once per change.
+    #[test]
+    fn not_found_is_logged_with_the_folders_looked_in_once() {
+        use std::sync::{Arc, Mutex};
+        #[derive(Clone, Default)]
+        struct Buf(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Buf {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buf = Buf::default();
+        let writer = buf.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .finish();
+        let searched = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/home/dev/.local/bin"),
+        ];
+        tracing::subscriber::with_default(subscriber, || {
+            log_lookup("not-a-real-tool", "claudeAgent", None, &searched);
+            log_lookup("not-a-real-tool", "claudeAgent", None, &searched);
+            log_lookup(
+                "not-a-real-tool",
+                "claudeAgent",
+                Some(Path::new("/home/dev/.local/bin/not-a-real-tool")),
+                &[],
+            );
+        });
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(out.matches("tool not found").count(), 1, "{out}");
+        assert!(out.contains("/usr/bin:/home/dev/.local/bin"), "{out}");
+        assert!(out.contains("tool found"), "{out}");
+        assert!(
+            out.contains("path=/home/dev/.local/bin/not-a-real-tool"),
+            "{out}"
         );
     }
 

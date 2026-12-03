@@ -19,6 +19,7 @@ pub mod ipc;
 pub mod lock;
 pub mod logging;
 pub mod telemetry;
+pub mod tool_path;
 #[cfg(windows)]
 pub mod win_short_path;
 mod workflow_forge;

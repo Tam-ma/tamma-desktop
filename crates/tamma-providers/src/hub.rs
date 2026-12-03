@@ -14,6 +14,10 @@ mod model_size;
 #[cfg(unix)]
 mod quiet_check_tests;
 
+#[cfg(test)]
+#[cfg(unix)]
+mod tool_lookup_tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
@@ -2702,13 +2706,36 @@ impl ProviderHub {
         match &self.ambient {
             // "Normal sign-in" is the tool's default folder however Tamma was launched.
             // Started by launchd or Finder, `USER` or `HOME` can be missing.
-            AmbientEnv::Process => crate::launch_env::with_user_and_home(
-                tamma_core::tool_folders::without_tool_folder_vars(
-                    std::env::vars_os()
-                        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))),
-                ),
-            ),
+            AmbientEnv::Process => {
+                let mut vars = crate::launch_env::with_user_and_home(
+                    tamma_core::tool_folders::without_tool_folder_vars(
+                        std::env::vars_os().filter_map(|(k, v)| {
+                            Some((k.into_string().ok()?, v.into_string().ok()?))
+                        }),
+                    ),
+                );
+                // The latest tool PATH (the login shell's, on a Mac started from the Dock).
+                tamma_core::tool_path::apply_to_vars(&mut vars);
+                vars
+            }
             AmbientEnv::Fixed(v) => tamma_core::tool_folders::without_tool_folder_vars(v.clone()),
+        }
+    }
+
+    /// [`Self::ambient_vars`], read again with a fresh tool `PATH` when none of `names` is found
+    /// in it: a tool installed or moved since the last read is found before a run or a check,
+    /// without restarting Tamma.
+    fn ambient_finding(&self, names: &[&str]) -> Vec<(String, String)> {
+        let ambient = self.ambient_vars();
+        let found = names.iter().any(|n| {
+            crate::detect::resolve_executable_in_env(n, &ambient, cfg!(windows)).is_some()
+        });
+        if found || names.is_empty() || !matches!(self.ambient, AmbientEnv::Process) {
+            return ambient;
+        }
+        match tamma_core::tool_path::refresh(tamma_core::tool_path::CACHE_AGE) {
+            Some(r) if r.fresh => self.ambient_vars(),
+            _ => ambient,
         }
     }
 
@@ -2845,7 +2872,10 @@ impl ProviderHub {
             }
         }
         let profile = self.layout.ensure(&inst.instance_id, &inst.driver)?;
-        let ambient = self.ambient_vars();
+        let ambient = match inst.config.get("binary").and_then(Value::as_str) {
+            Some(own) => self.ambient_finding(&[own]),
+            None => self.ambient_finding(crate::detect::driver_binary_candidates(&inst.driver)),
+        };
         let folders = crate::account_folder::AccountFolders {
             layout: &self.layout,
             ambient: &ambient,
@@ -7506,6 +7536,11 @@ impl ProviderHub {
     /// `driver` against the daemon's host environment.
     pub fn detect(self: &Arc<Self>, spec: DetectSpec) -> Result<Value, HubError> {
         let now = self.now();
+        // Settings checks each tool when it opens: read the tool PATH again (once for the
+        // whole burst), so a tool installed since is found without restarting Tamma.
+        if matches!(self.ambient, AmbientEnv::Process) {
+            tamma_core::tool_path::refresh(tamma_core::tool_path::CACHE_AGE);
+        }
         if let Some(id) = spec.instance_id.as_deref() {
             // Detection may run a program the request names: it never gets a secret.
             let (inst, ctx) = self.live_context_without_secrets(id)?;

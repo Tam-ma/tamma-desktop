@@ -60,6 +60,9 @@ pub struct ProviderDetection {
     pub auth_detail: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub login_command: Option<Vec<String>>,
+    /// Where the program was looked for, when it wasn't found.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub searched: Vec<String>,
     pub checked_at_ms: i64,
 }
 
@@ -225,16 +228,13 @@ fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf>
             dirs.push(home.join(".cargo").join("bin"));
         }
     } else {
-        dirs.push(PathBuf::from("/opt/homebrew/bin"));
-        dirs.push(PathBuf::from("/usr/local/bin"));
-        if let Some(home) = home_from_env(env, false) {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".npm-global").join("bin"));
-            dirs.push(home.join(".bun").join("bin"));
-            dirs.push(home.join(".volta").join("bin"));
-            dirs.push(home.join(".cargo").join("bin"));
-            dirs.push(home.join(".nvm").join("current").join("bin"));
-        }
+        // The same fixed folders the daemon searches (`known_tool_dirs` adds the npm prefix
+        // and `~/.opencode/bin` itself).
+        dirs.clear();
+        dirs.extend(tamma_core::tool_path::known_tool_dirs(
+            home_from_env(env, false).as_deref(),
+            env_lookup(env, "NPM_CONFIG_PREFIX"),
+        ));
     }
     dirs
 }
@@ -282,6 +282,10 @@ pub fn resolve_executable_in_env(
 
     if trimmed.contains('/') || trimmed.contains('\\') || trimmed.starts_with('~') {
         let expanded = expand_home_path(trimmed, home.as_deref());
+        // A relative path would resolve against whatever folder Tamma runs in.
+        if !expanded.is_absolute() {
+            return None;
+        }
         if is_executable_file(&expanded, is_windows, &pathext) {
             return Some(expanded);
         }
@@ -299,22 +303,7 @@ pub fn resolve_executable_in_env(
     }
 
     let candidates = candidate_filenames(trimmed, &pathext, is_windows);
-    let delim = if is_windows { ';' } else { ':' };
-    let mut dirs = Vec::new();
-    if let Some(path_val) = env_lookup(env, "PATH") {
-        for raw_entry in path_val.split(delim) {
-            let entry = raw_entry.trim().trim_matches('"');
-            if !entry.is_empty() {
-                dirs.push(PathBuf::from(entry));
-            }
-        }
-    }
-    for extra in extra_search_dirs(env, is_windows) {
-        if !dirs.iter().any(|d| d == &extra) {
-            dirs.push(extra);
-        }
-    }
-    for dir in dirs {
+    for dir in search_dirs(env, is_windows) {
         for name in &candidates {
             let candidate = dir.join(name);
             if is_executable_file(&candidate, is_windows, &pathext) {
@@ -323,6 +312,26 @@ pub fn resolve_executable_in_env(
         }
     }
     None
+}
+
+/// The folders a bare program name is looked for in: `PATH`, then the standard install
+/// folders. Only absolute folders that aren't a project's own (`node_modules`) or writable by
+/// anyone, so a program planted in a project is never found.
+pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
+    let delim = if is_windows { ';' } else { ':' };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let path_entries = env_lookup(env, "PATH")
+        .into_iter()
+        .flat_map(|v| v.split(delim))
+        .map(|raw| raw.trim().trim_matches('"'))
+        .filter(|e| !e.is_empty())
+        .map(PathBuf::from);
+    for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
+        if tamma_core::tool_path::usable_entry(&dir, &[]) && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 pub fn is_windows_batch_shim(path: &Path) -> bool {
@@ -612,8 +621,21 @@ pub fn detect_driver_in_env(
             auth_state: AuthState::Unknown,
             auth_method: None,
             auth_email: None,
-            auth_detail: format!("`{binary_name}` was not found on PATH."),
+            auth_detail: format!("`{binary_name}` was not found."),
             login_command,
+            searched: match override_clean {
+                Some(ov) if ov.contains('/') || ov.contains('\\') || ov.starts_with('~') => {
+                    vec![
+                        expand_home_path(ov, home_from_env(env, cfg!(windows)).as_deref())
+                            .display()
+                            .to_string(),
+                    ]
+                }
+                _ => search_dirs(env, cfg!(windows))
+                    .iter()
+                    .map(|d| d.display().to_string())
+                    .collect(),
+            },
             checked_at_ms,
         };
     };
@@ -656,6 +678,7 @@ pub fn detect_driver_in_env(
             auth_email: None,
             auth_detail: version_err.unwrap_or_else(|| "CLI not found.".into()),
             login_command,
+            searched: Vec::new(),
             checked_at_ms,
         };
     }
@@ -695,6 +718,7 @@ pub fn detect_driver_in_env(
         auth_email,
         auth_detail,
         login_command,
+        searched: Vec::new(),
         checked_at_ms,
     }
 }
