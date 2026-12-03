@@ -1578,6 +1578,16 @@ impl Workflows {
             retryable: data["retryable"] == true,
             outcome_unknown: data["outcome_unknown"] == true,
         });
+        // In `full` mode the failure and the end of its log go along, as untrusted data.
+        let log = ["output_tail", "log", "stderr", "tail"]
+            .into_iter()
+            .find_map(|key| data[key].as_str())
+            .unwrap_or_default();
+        point.context = tamma_decide::point_context::PointContext::p6(
+            self.cfg.ports.decisions.context_mode(None),
+            &format!("{code}: {}", error.message),
+            log,
+        );
         let evaluation = self.cfg.ports.decisions.evaluate(&point, &state);
         if point.mode != tamma_decide::DecisionMode::Act {
             return Ok(None);

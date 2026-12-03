@@ -1349,8 +1349,14 @@ impl ApprovalReview {
         );
         point.map_action = Some(|_, answers| candidate(answers));
         // Classify tool name and shell command locally into closed abstract enums.
-        // MCP tools (`mcp__<server>__<tool>`) collapse to `ExternalTool`, and literal
-        // command arguments or paths never leave the device.
+        // MCP tools (`mcp__<server>__<tool>`) collapse to `ExternalTool`.
+        // In `full` mode the tool name and its command or arguments also go along, as
+        // untrusted data. They can only inform a stricter answer: `apply` never loosens.
+        point.context = tamma_decide::point_context::PointContext::p4(
+            engine.context_mode(None),
+            &req.tool_name,
+            &req.input,
+        );
         let tool_kind = ToolKind::classify(&req.tool_name);
         let operation = classify_tool_operation(tool_kind, req);
         let policy_baseline = match baseline {

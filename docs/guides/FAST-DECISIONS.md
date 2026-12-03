@@ -43,24 +43,32 @@ Every request uses the pinned model **`jev-1.14.0`** over HTTPS to `https://api.
 
 `decisions.context_mode` decides how much context each request carries:
 
-- **`full` (the default).** Each decision sends the real context it needs: code, commands, issue, review and log text. Known credential shapes (provider keys, forge tokens, JWTs, PEM private keys) are replaced with `[REDACTED]` before anything leaves your computer, and a request that names a secret file or carries a credential value is refused and never sent. Content from secret paths (what the `fs.read.secrets` rule covers: `.env` files, `~/.ssh`, `~/.aws`, key files and similar) is never sent.
+- **`full` (the default).** Each decision sends the real context it needs: code, commands, issue, review and log text. Known credential shapes (provider keys, forge tokens, JWTs, PEM private keys) are replaced with `[REDACTED]` before anything leaves your computer. Text that names a secret file or carries a credential value is never sent: a decision point leaves that piece out, and a `jev.decide` request carrying it is refused. Content from secret paths (what the `fs.read.secrets` rule covers: `.env` files, `~/.ssh`, `~/.aws`, key files and similar) is never sent.
 - **`abstract` (opt-in privacy mode).** Requests carry only abstract wording, closed categories and counts. Turn it on with **Send only abstract categories (privacy mode)** in **Setup & consent**. Decisions may be less accurate.
 
 `decisions.context_mode` is read **only** from Tamma's own runtime settings (what Settings writes), never from a repository's `.tamma/` files or any other file a project could commit.
 
-Today the fixed decision points send typed state; the per-point real-context builders arrive in a follow-up release. The orchestrator's reasoning step (`jev.decide`, see below) already follows the context mode.
+Every decision sends its typed state. In `full` mode it also sends its own real context, as **untrusted data** in a separate `untrusted` field of the request, never inside the question Jev is asked:
 
-| Point | Typed state sent today |
-|---|---|
-| Model size per task (P3) | `role` category, coarse `task_size` bucket, `line_count_bucket` |
-| Tool safety hints (P4) | `tool_kind` (all MCP tools collapse to `external_tool`), `operation` category, local `baseline` disposition, `autonomy_level` |
-| Review feedback (P5) | `verdict`, `reviewer_kind` (`agent` / `human`), issue severity & category tags, counts, `file_kinds_touched` (`src` / `test` / `config` / `ci` / `docs` / `other`) |
-| Failure recovery (P6) | `failure_class` (`compile` / `test` / `lint` / `timeout` / `tool_error` / `network` / `other`), `attempt_count`, `stage` category, `touched_file_kinds`, `duration` bucket, `retryable`, `outcome_unknown` |
-| Notifications (P7) | `event_class` (`finished` / `failure` / `approval`) |
+| Point | Typed state (both modes) | Real context (`full` mode only) |
+|---|---|---|
+| Model size per task (P3) | `role` category, coarse `task_size` bucket, `line_count_bucket` | the task text |
+| Tool safety hints (P4) | `tool_kind` (all MCP tools collapse to `external_tool`), `operation` category, local `baseline` disposition, `autonomy_level` | the tool name, and its command or arguments |
+| Review feedback (P5) | `verdict`, `reviewer_kind` (`agent` / `human`), issue severity & category tags, counts, `file_kinds_touched` (`src` / `test` / `config` / `ci` / `docs` / `other`) | the review summary, each issue's text, and the earlier blockers |
+| Failure recovery (P6) | `failure_class` (`compile` / `test` / `lint` / `timeout` / `tool_error` / `network` / `other`), `attempt_count`, `stage` category, `touched_file_kinds`, `duration` bucket, `retryable`, `outcome_unknown` | the failure (code and message) and the end of its log |
+| Notifications (P7) | `event_class` (`finished` / `failure` / `approval`) | a short summary of the event |
+
+Each piece of real context is kept short (every field has its own size cap), and:
+
+- known credential shapes are replaced with `[REDACTED]` first;
+- a piece that names or quotes a secret file, or carries a credential value, is left out whole;
+- outside text (issue, review, comment and log text) can never unlock anything. The options Jev chooses from are written by Tamma, Tool safety hints still only tighten, and hard caps and the matrix floor always apply.
+
+In `abstract` mode, and in a benchmark run started with `"context_mode": "abstract"`, no real context is sent.
 
 ### Jev as a reasoning step (`jev.decide`)
 
-When a project turns on `project.jev_reasoning` (runtime settings only), the orchestrator may ask Jev a question with optional context and options. In `full` mode the question, context and options are real text, redacted as above; in `abstract` mode a request that names a path, file, link, issue or person, or carries anything shaped like a credential, is refused and never sent.
+When a project turns on `project.jev_reasoning` (runtime settings only), the orchestrator may ask Jev a question with optional context and options. In `full` mode the question, context and options are real text, redacted as above, and the context travels in the same `untrusted` field as the decision points' real context; in `abstract` mode a request that names a path, file, link, issue or person, or carries anything shaped like a credential, is refused and never sent.
 
 ### What is never sent or stored
 
@@ -75,11 +83,11 @@ You control each of the five active decision points independently in **Settings 
 
 | Point | Plain-English label | What it evaluates |
 |---|---|---|
-| P3 | Model size per task | Role category and coarse size buckets to choose between your configured smaller and larger models per role |
-| P4 | Tool safety hints | Risk hints on abstract tool action categories (run / ask / refuse) |
-| P5 | Review feedback | Abstract severity/category tags, counts, and touched file kinds |
-| P6 | Failure recovery | Abstract failure class, attempt count, stage, touched file kinds, and duration bucket |
-| P7 | Notifications | Abstract event class (`finished`, `failure`, `approval`) |
+| P3 | Model size per task | Role category and coarse size buckets (and, in `full` mode, the task text) to choose between your configured smaller and larger models per role |
+| P4 | Tool safety hints | Risk hints on tool action categories (run / ask / refuse) (and, in `full` mode, the tool and its command) |
+| P5 | Review feedback | Severity/category tags, counts, and touched file kinds (and, in `full` mode, the review text) |
+| P6 | Failure recovery | Failure class, attempt count, stage, touched file kinds, and duration bucket (and, in `full` mode, the failure and its log) |
+| P7 | Notifications | Event class (`finished`, `failure`, `approval`) (and, in `full` mode, a short summary) |
 
 Each point can be set to:
 

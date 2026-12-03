@@ -62,8 +62,9 @@ impl StateBuilder for AbstractState {
 #[derive(Debug, Default)]
 pub struct InterimFullState;
 
-/// Field that carries outside text in `full` mode.
-pub const UNTRUSTED_FIELD: &str = "untrusted";
+/// Field that carries outside text in `full` mode: the same field production uses
+/// (`tamma_decide::point_context`).
+pub use tamma_decide::point_context::UNTRUSTED_FIELD;
 
 impl StateBuilder for InterimFullState {
     fn build(&self, case: &Case) -> Option<Value> {

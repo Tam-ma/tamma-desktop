@@ -1,8 +1,9 @@
 //! Strictly typed abstract decision states.
 //!
-//! Every field serialized into a TypeSafe Jev request is a closed enum, boolean,
-//! or count — never free text, code, commands, file paths, issue text, review
-//! comments, failure logs, or user messages.
+//! Every field of these states is a closed enum, boolean, or count — never free text, code,
+//! commands, file paths, issue text, review comments, failure logs, or user messages. In
+//! `full` context mode a point's real text travels beside its state, as untrusted data
+//! (`crate::point_context`), never inside it.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
