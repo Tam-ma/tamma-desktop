@@ -301,7 +301,9 @@ pub(crate) async fn enforce_if_required(
     raw: Option<&Value>,
 ) -> Result<(), RpcError> {
     let action = required_action(method, raw);
-    let is_request_only = method == "governance.dial.request";
+    // Open to any non-agent local peer, but never to an agent: filing a dial request, and
+    // storing a seat sign-in (`tamma ai login --token-stdin`, `tamma unattended signin`).
+    let is_request_only = matches!(method, "governance.dial.request" | "brain.auth.set_session");
     if action.is_none() && !is_request_only {
         return Ok(());
     }
@@ -342,6 +344,9 @@ pub(crate) async fn enforce_if_required(
     let Some(action) = action else {
         return Ok(());
     };
+    if unattended_open(state) && unattended_setup(method, raw) {
+        return Ok(());
+    }
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
         UserSessionKind::None if unattended_answer_allowed(state, method) => Ok(()),
@@ -349,14 +354,38 @@ pub(crate) async fn enforce_if_required(
     }
 }
 
-/// UNATTENDED HOOK (#196): whether a plain local client, already known not to be an agent
-/// process, may answer a Tamma AI question without Tamma Desktop. Allowed only in an
-/// unattended data folder (the benchmark kit). Until `tamma_core::unattended` from #196 is on
-/// main, this refuses, so answering needs Tamma Desktop.
-fn unattended_answer_allowed(_state: &ServerState, method: &str) -> bool {
-    // TODO(#196): `method == "brain.run.respond" && <state root is an unattended data folder>`.
-    let _ = method;
-    false
+/// Whether unattended setup is still open: the folder was unattended at start, and no agent
+/// process has run since (once one has, the folder is sealed for good).
+fn unattended_open(state: &ServerState) -> bool {
+    state.unattended
+        && !state.agent_pids.ever_registered()
+        && state.extra_agent_pids_snapshot().is_empty()
+        && !tamma_core::unattended::is_sealed(state.state_root.path())
+}
+
+/// The Desktop-only calls a non-agent local client may make in an unattended data folder
+/// (`tamma unattended`): store and check the Fast-decisions key, and turn Fast-decisions
+/// consent on for this data folder (never a repository's file). Nothing else is opened.
+fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
+    let field = |k: &str| raw.and_then(|v| v.get(k)).filter(|v| !v.is_null());
+    match method {
+        "decision.key.set" | "decision.key.verify" => true,
+        "config.set_local" => {
+            field("path").and_then(Value::as_str) == Some("decisions.consent")
+                && field("value") == Some(&Value::Bool(true))
+                && field("repo_path").is_none()
+                && field("scope").is_none_or(|s| s.as_str() == Some("runtime"))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a plain local client, already known not to be an agent process (checked above),
+/// may answer a Tamma AI question without Tamma Desktop (#207): only when this daemon started
+/// in a data folder of unattended origin (the benchmark kit, before or after its runs
+/// started). Decided at start ([`ServerState::unattended_origin`]), never from files now.
+fn unattended_answer_allowed(state: &ServerState, method: &str) -> bool {
+    method == "brain.run.respond" && state.unattended_origin
 }
 
 fn user_session_required(action: &str) -> RpcError {

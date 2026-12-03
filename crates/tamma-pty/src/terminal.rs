@@ -225,6 +225,10 @@ impl Terminal {
         cmd.env_remove("TAMMA_USER_SESSION_SECRET");
         cmd.env_remove("TAMMA_USER_SESSION");
         cmd.env_remove("TAMMA_CONSENT_EXECUTABLE");
+        // Nor the setup secrets a kit may have handed `tamma unattended` / `tamma ai login`.
+        for var in tamma_core::unattended::SECRET_ENV {
+            cmd.env_remove(var);
+        }
         cmd.cwd(&spec.cwd);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
@@ -238,7 +242,8 @@ impl Terminal {
             if matches!(
                 ku.as_str(),
                 "TAMMA_USER_SESSION_SECRET" | "TAMMA_USER_SESSION" | "TAMMA_CONSENT_EXECUTABLE"
-            ) || (!spec.user_opened && ku == tamma_core::AGENT_SESSION_ENV)
+            ) || tamma_core::unattended::SECRET_ENV.contains(&ku.as_str())
+                || (!spec.user_opened && ku == tamma_core::AGENT_SESSION_ENV)
             {
                 continue;
             }
@@ -261,6 +266,11 @@ impl Terminal {
         } else {
             None
         };
+        // Seal an unattended data folder before anything runs (whether or not the terminal
+        // reports a PID); refuse when that fails.
+        ctx.agent_pids
+            .ensure_sealed()
+            .map_err(|e| PtyError::Spawn(format!("cannot close unattended setup: {e}")))?;
         let mut child = pair
             .slave
             .spawn_command(cmd)

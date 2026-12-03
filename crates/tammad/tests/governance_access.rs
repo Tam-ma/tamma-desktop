@@ -351,11 +351,13 @@ async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets()
                 argv: Some(vec![
                     "/bin/sh".into(),
                     "-c".into(),
-                    "printf 'MARKER=%s SECRET=%s\\n' \"$TAMMA_AGENT_SESSION\" \"$TAMMA_USER_SESSION_SECRET\"".into(),
+                    "printf 'MARKER=%s SECRET=%s%s%s\\n' \"$TAMMA_AGENT_SESSION\" \"$TAMMA_USER_SESSION_SECRET\" \"$TAMMA_JEV_KEY\" \"$TAMMA_SEAT_JWT\"".into(),
                 ]),
                 env: vec![
                     ("TAMMA_AGENT_SESSION".into(), String::new()),
                     ("TAMMA_USER_SESSION_SECRET".into(), "leaked-secret".into()),
+                    ("TAMMA_JEV_KEY".into(), "leaked-jev-key".into()),
+                    ("TAMMA_SEAT_JWT".into(), "leaked-seat".into()),
                 ],
                 size: None,
                 workflow_id: None,
@@ -378,10 +380,40 @@ async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets()
         output.contains("MARKER=1 SECRET="),
         "expected TAMMA_AGENT_SESSION=1 and stripped secret, got: {output:?}"
     );
-    assert!(
-        !output.contains("leaked-secret"),
-        "secret leaked: {output:?}"
-    );
+    assert!(!output.contains("leaked-"), "secret leaked: {output:?}");
+    sup.shutdown();
+}
+
+/// A terminal never starts when the pre-launch seal of an unattended folder fails.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_seal_refuses_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    pids.set_seal_hook(|| Err(std::io::Error::other("read-only folder")));
+    let sup = tamma_pty::PtySupervisor::new(tamma_pty::SupervisorConfig::default(), pids.clone());
+    let marker = dir.path().join("started");
+    let err = sup
+        .spawn(
+            dir.path().to_path_buf(),
+            tamma_pty::SpawnRequest {
+                argv: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("touch '{}'", marker.display()),
+                ]),
+                env: vec![],
+                size: None,
+                workflow_id: None,
+                worktree_id: None,
+                user_opened: false,
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("unattended setup"), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!marker.exists(), "the terminal must not have started");
+    assert!(pids.ever_registered() && pids.snapshot().is_empty());
     sup.shutdown();
 }
 

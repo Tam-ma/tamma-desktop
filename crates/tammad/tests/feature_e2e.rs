@@ -148,6 +148,8 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
             ),
         ],
     );
+    // The person works on another branch, so landing on `main` moves only its ref.
+    git(&repo, &["checkout", "-q", "-b", "side"]);
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
     fake_provider::register_pair(
@@ -168,7 +170,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     let started = call(
         &mut c,
         "workflow.start",
-        json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false,
+        json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false,"base_ref":"main",
                "test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}),
     )
     .await;
@@ -255,6 +257,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         git(&repo, &["rev-parse", "main"]),
         result["outputs"]["implement"]["head"]
     );
+    git(&repo, &["checkout", "-q", "main"]);
     // The subject names the whole change (the plan summary), not its first task.
     assert_eq!(
         git(&repo, &["log", "-1", "--format=%an <%ae>%n%s"]),
@@ -409,6 +412,8 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
                   require('node:assert/strict').equal(value,'PRIVATE-BRIEF-CODE-OUTPUT');
                   console.log(value);";
     let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    // The person works on another branch, so landing on `main` moves only its ref.
+    git(&repo, &["checkout", "-q", "-b", "side"]);
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
@@ -440,7 +445,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
-        "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+        "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
     })).await;
     let workflow = started["workflow_id"].as_str().unwrap();
     let mut approved_merge = false;
@@ -499,6 +504,7 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     let verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'CLOUD-REVIEW-ISSUES-MARKER');";
     let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
+    // `main` stays checked out: an open review comment is reported, not the merge.
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();

@@ -120,6 +120,86 @@ pub enum Command {
     },
     /// Serve governed control-plane tools over MCP stdio using the running daemon.
     Mcp(McpArgs),
+    /// Set up a new, empty data folder without Tamma Desktop (benchmark kits, CI): seat
+    /// sign-in, the Fast-decisions key and Fast-decisions consent. Only in a folder marked by
+    /// `tamma unattended init`; never the default ~/.tamma.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Unattended {
+        #[command(subcommand)]
+        action: UnattendedAction,
+    },
+}
+
+/// What a parse error of `tamma unattended …` says instead of clap's message (which quotes
+/// the offending argument, possibly a secret: `--token-stdin=<secret>`).
+pub const UNATTENDED_PARSE_ERROR: &str = "invalid arguments for `tamma unattended`; secrets are \
+     never accepted on the command line (see `tamma unattended --help`)";
+
+/// Whether a parse error must be replaced by [`UNATTENDED_PARSE_ERROR`]: any real error (not
+/// `--help` / `--version`) in an invocation that names `unattended`.
+pub fn hides_parse_errors(args: &[std::ffi::OsString], e: &clap::Error) -> bool {
+    use clap::error::ErrorKind;
+    !matches!(
+        e.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) && args.iter().skip(1).any(|a| a == "unattended")
+}
+
+/// Exit codes of `tamma unattended …` (shown in its `--help`).
+pub const UNATTENDED_EXIT_CODES: &str = "\
+Secrets are read from a file (--*-file PATH) or stdin (--*-stdin), the Fast-decisions key also
+from TAMMA_JEV_KEY; never from the command line. They go to the daemon, which stores them where
+Tamma Desktop does; they are never printed or logged.
+
+Exit codes:
+  0   success
+  9   refused: not an unattended data folder (or the default ~/.tamma)
+  4   bad seat token or Fast-decisions key
+  13  network error (the key could not be checked)
+  14  OS keychain unavailable
+  2   usage error, including a secret given on the command line
+  5   daemon unavailable";
+
+#[derive(Debug, Subcommand)]
+pub enum UnattendedAction {
+    /// Mark the data folder (--home or TAMMA_HOME) unattended. It must be new or empty and
+    /// must not be the default ~/.tamma.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Init,
+    /// Sign in with a seat token (free or paid seat).
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Signin {
+        /// Read the seat token from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "token_stdin")]
+        token_file: Option<PathBuf>,
+        /// Read the seat token from stdin.
+        #[arg(long)]
+        token_stdin: bool,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Store the Fast-decisions (Jev) API key in the OS keychain and check it.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    DecisionsKey {
+        /// Read the key from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "key_stdin")]
+        key_file: Option<PathBuf>,
+        /// Read the key from stdin. Without either flag the key comes from TAMMA_JEV_KEY.
+        #[arg(long)]
+        key_stdin: bool,
+        /// Store the key without checking it against the Fast-decisions service.
+        #[arg(long)]
+        no_verify: bool,
+        /// Refused: a secret is never accepted on the command line.
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        argv_secret: Vec<String>,
+    },
+    /// Give Fast-decisions consent.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    DecisionsConsent,
 }
 
 #[derive(Debug, Args)]

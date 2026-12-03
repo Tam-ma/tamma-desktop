@@ -17,6 +17,7 @@ import {
   type CompletionNextAction,
   type CompletionNextStep,
   type CompletionVerdict,
+  type ReadyToMerge,
   type DecisionOption,
   type FailoverReason,
   type LawhDecision,
@@ -1641,7 +1642,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
     }
     case "WORKFLOW.COMPLETION.CHECKED": {
       const workflowId = str(p, "workflow_id");
-      const verdict = oneOf<CompletionVerdict>(p["verdict"], ["all_done", "not_finished"] as const);
+      const verdict = oneOf<CompletionVerdict>(p["verdict"], [
+        "all_done",
+        "not_finished",
+        "ready_to_merge",
+      ] as const);
       if (!workflowId || !verdict) return;
       const checks: CompletionCheck[] = Array.isArray(p["checks"])
         ? (p["checks"] as unknown[]).flatMap((raw): CompletionCheck[] => {
@@ -1678,8 +1683,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
           "address_review",
           "continue",
           "answer_decision",
+          "merge_branch",
         ] as const);
-        if (label && action) nextStep = { label, action };
+        const command = str(ns, "command");
+        if (label && action) nextStep = command ? { label, action, command } : { label, action };
+      }
+      let readyToMerge: ReadyToMerge | null = null;
+      if (p["ready_to_merge"] && typeof p["ready_to_merge"] === "object" && !Array.isArray(p["ready_to_merge"])) {
+        const r = p["ready_to_merge"] as Payload;
+        const branch = str(r, "branch");
+        const command = str(r, "command");
+        if (branch && command) readyToMerge = { branch, command, message: str(r, "message") ?? "" };
       }
       const projectId =
         str(p, "projectId") ??
@@ -1708,6 +1722,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         missingItems,
         summary,
         nextStep,
+        readyToMerge,
         at: at(ev),
       };
       state.completions[workflowId] = item;

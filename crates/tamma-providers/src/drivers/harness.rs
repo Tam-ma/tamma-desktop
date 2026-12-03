@@ -142,6 +142,8 @@ pub(crate) fn run_bounded(
     } else {
         cmd.current_dir(&ctx.profile_root);
     }
+    // Seal an unattended data folder before anything runs; refuse when that fails.
+    ctx.agent_pids.ensure_sealed()?;
     let mut child = cmd.spawn()?;
     let _pid_guard = ctx.agent_pids.register(child.id());
     let out = child.stdout.take().map(read_bounded);

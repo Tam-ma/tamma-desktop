@@ -52,7 +52,16 @@ fn state(t: &tamma_threads::Threads, id: &str) -> String {
 fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
     let fx = Fx::new();
     let t = fx.threads();
-    let parent = root(&fx, &t, true);
+    // A parent that works in the person's own checkout (a root thread otherwise gets its own
+    // worktree).
+    let parent = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Ship payments", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str(), "workspace_mode": "shared"}),
+    )["thread_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
 
     let d = ok(
         &t,
@@ -95,6 +104,13 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
         .unwrap()
         .iter()
         .any(|f| f == "ledger.rs"));
+    // The parent is the person's own checkout on that branch: it is never written.
+    assert_eq!(m["diff"]["landing"], "ready_to_merge", "{m}");
+    assert!(m["diff"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Your work is on branch tamma/"));
+    assert!(!fx.repo.join("ledger.rs").exists());
     let again = ok(&t, "thread.merge_back", json!({"thread_id": child}));
     assert_eq!(again["replayed"], true);
     assert_eq!(again["transfer_id"], m["transfer_id"]);

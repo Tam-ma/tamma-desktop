@@ -32,6 +32,42 @@ pub struct WorktreeSize {
     pub approximate: bool,
 }
 
+/// How work reached a local branch. Tamma never writes in a checkout it does not manage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Landing {
+    /// The branch now contains the work.
+    Merged,
+    /// The branch is checked out somewhere, so the work stays on its `tamma/` branch.
+    ReadyToMerge,
+}
+
+impl Landing {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Landing::Merged => "merged",
+            Landing::ReadyToMerge => "ready_to_merge",
+        }
+    }
+}
+
+/// What to tell the person when work waits on its branch.
+pub fn ready_to_merge_message(branch: &str, base: &str) -> String {
+    let branch = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let base = base.strip_prefix("refs/heads/").unwrap_or(base);
+    format!("Your work is on branch {branch}. Merge it into {base} when ready: git merge {branch}")
+}
+
+/// The result of [`Workspace::merge_back`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeBack {
+    /// The child's committed head.
+    pub commit: String,
+    pub landing: Landing,
+    /// Set when the work waits on its branch.
+    pub message: Option<String>,
+}
+
 /// Live per-worktree status computed for `worktree.list`. Every field is optional so a single
 /// failing git or filesystem check degrades to `None` rather than failing the list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,6 +145,55 @@ impl Workspace {
     ) -> Result<WorktreeRecord> {
         let (rec, _) = self.create_checkout(req)?;
         self.start_setup(rec, setup_root)
+    }
+
+    /// Lands `new` on the local branch `base` without writing in any checkout. When no working
+    /// tree has `base` checked out, the ref fast-forwards with a compare-and-swap; otherwise it
+    /// is left alone and the work waits on its own branch.
+    pub fn land_local(&self, repo: &Path, base: &str, new: &str) -> Result<Landing> {
+        let short = base.strip_prefix("refs/heads/").unwrap_or(base);
+        let full = format!("refs/heads/{short}");
+        if self.git_worktrees(repo)?.iter().any(|e| {
+            e.branch.as_deref() == Some(full.as_str())
+                || (e.detached && !e.bare && self.paused_on(&e.path, short, &full))
+        }) {
+            return Ok(Landing::ReadyToMerge);
+        }
+        let old = self.git.resolve_commit(repo, &full)?.oid;
+        if !self.git.is_ancestor(repo, &old, new)? {
+            return Err(GitError::Conflict(format!(
+                "{short} moved on and cannot fast-forward to this work"
+            )));
+        }
+        if old != new {
+            self.git
+                .cmd(repo)
+                .args(["update-ref", "--end-of-options", &full, new, &old])
+                .run()?;
+        }
+        Ok(Landing::Merged)
+    }
+
+    /// True when the checkout at `path` is mid-rebase or mid-bisect on the branch: its HEAD is
+    /// detached, but Git writes the branch back when the operation ends.
+    fn paused_on(&self, path: &Path, short: &str, full: &str) -> bool {
+        let Some(dir) = self
+            .git
+            .cmd(path)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| PathBuf::from(o.text()))
+        else {
+            return false;
+        };
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap_or_default();
+        let bisect = read("BISECT_START");
+        ["rebase-merge/head-name", "rebase-apply/head-name"]
+            .iter()
+            .any(|f| read(f).trim() == full)
+            || [short, full].contains(&bisect.trim())
     }
 
     fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {
@@ -723,13 +808,15 @@ impl Workspace {
         })
     }
 
-    /// Commit a managed child and merge its head into the original parent checkout.
+    /// Commit a managed child and merge its head into the parent checkout. A parent Tamma does
+    /// not manage (the person's own checkout) is never written: its branch is fast-forwarded
+    /// only when nothing has it checked out, else the work waits on the child's branch.
     pub fn merge_back(
         &self,
         id: &str,
         parent: &Path,
         expected_branch: Option<&str>,
-    ) -> Result<String> {
+    ) -> Result<MergeBack> {
         let rec = self.active(id)?;
         let _guard = self.lock_record(&rec);
         let child = rec.worktree_path.as_path();
@@ -760,17 +847,22 @@ impl Workspace {
                 "Checkout branch changed since the fork".into(),
             ));
         }
-
-        if !self
-            .git
-            .cmd(parent)
-            .args(["status", "--porcelain=v1", "--untracked-files=no"])
-            .run()?
-            .stdout
-            .is_empty()
+        let managed_parent = self.read(|m| {
+            m.worktrees.iter().any(|w| {
+                w.ownership_state == crate::Ownership::Active && same_path(&w.worktree_path, parent)
+            })
+        });
+        if managed_parent
+            && !self
+                .git
+                .cmd(parent)
+                .args(["status", "--porcelain=v1", "--untracked-files=no"])
+                .run()?
+                .stdout
+                .is_empty()
         {
             return Err(GitError::Conflict(
-                "Commit or stash the parent checkout changes before merging".into(),
+                "The parent checkout has uncommitted changes. Commit them, then merge again".into(),
             ));
         }
         if self.is_dirty(child)? {
@@ -782,6 +874,22 @@ impl Workspace {
                 .run()?;
         }
         let oid = self.git.resolve_commit(child, "HEAD")?.oid;
+        if !managed_parent {
+            let target = expected_branch.unwrap_or(&parent_branch);
+            if target.is_empty() {
+                return Err(GitError::Conflict(
+                    "The parent checkout is not on a branch to merge into".into(),
+                ));
+            }
+            let landing = self.land_local(parent, target, &oid)?;
+            let message = (landing == Landing::ReadyToMerge)
+                .then(|| ready_to_merge_message(rec.branch.as_deref().unwrap_or_default(), target));
+            return Ok(MergeBack {
+                commit: oid,
+                landing,
+                message,
+            });
+        }
         let out = self
             .git
             .cmd(parent)
@@ -803,7 +911,11 @@ impl Workspace {
             }
             return Err(GitError::Conflict(format!("Merge failed: {}", out.stderr)));
         }
-        Ok(oid)
+        Ok(MergeBack {
+            commit: oid,
+            landing: Landing::Merged,
+            message: None,
+        })
     }
 
     /// Moves a clean, detached managed worktree to the freshly fetched remote default branch.
