@@ -857,6 +857,8 @@ export type DaemonEvent =
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { kind: "shell.deep_link_rejected"; code: string; message: string }
   | { kind: "shell.quit_prompt"; count: number }
+  /** The window went to the background: the quit prompt is no longer wanted. */
+  | { kind: "shell.quit_prompt_closed" }
   | { kind: "shell.thread"; id: string }
   | { kind: "shell.project_drop"; tokens: string[] }
   | { kind: "shell.menu"; action: MenuAction }

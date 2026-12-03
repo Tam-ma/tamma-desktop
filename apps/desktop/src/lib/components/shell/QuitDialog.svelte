@@ -6,6 +6,11 @@
   import { updates } from "../../stores/updates.svelte";
   const updating = $derived(ui.quitCount === null && updates.phase === "confirm");
   const count = $derived(updating ? updates.working : ui.quitCount ?? 0);
+  /** Quit or Keep running: the dialog closes here, so it never also sends a cancel. */
+  function choose(choice: "quit" | "background") {
+    ui.quitCount = null;
+    void requestQuit(choice);
+  }
   function dismiss() {
     if (updating) updates.phase = "ready";
     else {
@@ -27,8 +32,8 @@
       </AlertDialog.Description>
       <div class="mt-6 flex flex-wrap justify-end gap-2">
         <AlertDialog.Cancel class="btn">{i18n.t(updating ? "updates.later" : "common.cancel")}</AlertDialog.Cancel>
-        {#if !updating}<AlertDialog.Action class="btn" onclick={() => void requestQuit("background")}>{i18n.t("app.background")}</AlertDialog.Action>{/if}
-        <AlertDialog.Action class="btn btn-danger" onclick={() => updating ? void updates.install() : void requestQuit("quit")}>{i18n.t(updating ? "updates.update" : "app.confirm")}</AlertDialog.Action>
+        {#if !updating}<AlertDialog.Action class="btn" onclick={() => choose("background")}>{i18n.t("app.background")}</AlertDialog.Action>{/if}
+        <AlertDialog.Action class="btn btn-danger" onclick={() => updating ? void updates.install() : choose("quit")}>{i18n.t(updating ? "updates.update" : "app.confirm")}</AlertDialog.Action>
       </div>
     </AlertDialog.Content>
   </AlertDialog.Portal>

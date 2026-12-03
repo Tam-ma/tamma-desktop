@@ -81,6 +81,9 @@ pub enum ShellEvent {
     DeepLinkRejected { code: String, message: String },
     #[serde(rename = "shell.quit_prompt")]
     QuitPrompt { count: i64 },
+    /// The quit prompt is no longer wanted (the window went to the background).
+    #[serde(rename = "shell.quit_prompt_closed")]
+    QuitPromptClosed,
     #[serde(rename = "shell.thread")]
     Thread { id: String },
     #[serde(rename = "shell.project_drop")]

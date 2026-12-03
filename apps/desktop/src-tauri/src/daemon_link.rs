@@ -430,8 +430,6 @@ struct Inner {
     last_error_folder: Option<String>,
     exiting: bool,
     restarting: bool,
-    /// An automatic restart is planned or running ([`DaemonLink::recover`]).
-    restart_pending: bool,
     restart_policy: RestartPolicy,
     child: Option<std::process::Child>,
     /// Kept with `child` for as long as this app runs (see [`ParentLink`]).
@@ -484,6 +482,25 @@ pub struct DaemonLink {
     quit_requested: std::sync::atomic::AtomicBool,
     /// The app decided to exit: nothing starts the service again.
     exit_decided: std::sync::atomic::AtomicBool,
+    /// An automatic restart is planned or running ([`Self::recover`]).
+    restart_pending: std::sync::atomic::AtomicBool,
+    /// Bumped whenever the person (Retry, Reconnect, Restart) or Quit takes over: a planned
+    /// automatic restart from an earlier generation is dropped.
+    restart_generation: std::sync::atomic::AtomicU64,
+    /// Wakes a waiting automatic restart so it can see it was dropped.
+    restart_cancel: tokio::sync::Notify,
+    #[cfg(test)]
+    seam: TestSeam,
+}
+
+/// Lets tests point the link at a temporary data folder and a fake service, never the
+/// person's own.
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct TestSeam {
+    root: Option<PathBuf>,
+    /// A fake `tammad`; automatic starts are off without one.
+    tammad: Option<PathBuf>,
 }
 
 /// Raises a flag for as long as it lives.
@@ -704,10 +721,6 @@ fn spawn_tammad_bin(
     Ok((child, tail, link))
 }
 
-fn autospawn_allowed() -> bool {
-    !cfg!(test) && std::env::var_os("TAMMA_NO_AUTOSPAWN").is_none()
-}
-
 fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<DaemonInfo> {
     let ack = client.ack()?;
     Some(DaemonInfo {
@@ -757,7 +770,11 @@ impl DaemonLink {
         let live = g.client.as_ref().filter(|c| !c.is_closed());
         let phase = if live.is_some() {
             LinkPhase::Connected
-        } else if g.restart_pending || self.dialing.load(std::sync::atomic::Ordering::SeqCst) {
+        } else if self
+            .restart_pending
+            .load(std::sync::atomic::Ordering::SeqCst)
+            || self.dialing.load(std::sync::atomic::Ordering::SeqCst)
+        {
             LinkPhase::Starting
         } else if g.last_error_code == Some(start_code::STOPPED) {
             LinkPhase::Stopped
@@ -803,13 +820,74 @@ impl DaemonLink {
         self.quit_requested.load(Ordering::SeqCst) || self.exit_decided.load(Ordering::SeqCst)
     }
 
-    /// The person closed the quit prompt without quitting (Cancel, or Keep running in
-    /// background): automatic restarts may happen again.
+    /// The person closed the quit prompt without quitting (Cancel, Keep running in background,
+    /// closing the window to the background) or acted in a way that means they are not quitting
+    /// (Retry, Reconnect, Restart): automatic restarts may happen again. Never once the app
+    /// decided to exit.
     pub fn quit_dismissed(&self) {
-        if !self.exit_decided.load(std::sync::atomic::Ordering::SeqCst) {
+        if !self.exit_decided() {
             self.quit_requested
                 .store(false, std::sync::atomic::Ordering::SeqCst);
         }
+    }
+
+    fn exit_decided(&self) -> bool {
+        self.exit_decided.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Resolves once Quit was asked for or the exit decided.
+    async fn until_quit(&self) {
+        while !self.quit_blocked() {
+            tokio::time::sleep(AUTOSPAWN_POLL).await;
+        }
+    }
+
+    /// Drop any planned automatic restart: the person or Quit took over. Lock-free, so Quit
+    /// never waits on a connection attempt to do it.
+    fn cancel_recovery(&self) {
+        use std::sync::atomic::Ordering;
+        self.restart_generation.fetch_add(1, Ordering::SeqCst);
+        self.restart_pending.store(false, Ordering::SeqCst);
+        self.restart_cancel.notify_waiters();
+    }
+
+    /// The person started or restarted Tamma themselves: they are not quitting, and automatic
+    /// restarts count from zero.
+    fn person_took_over(&self, g: &mut Inner) {
+        self.quit_dismissed();
+        g.restart_policy.reset();
+        self.cancel_recovery();
+    }
+
+    /// The data folder (and the home folder, for redacting it).
+    fn resolve_root(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let home = user_home();
+        #[cfg(test)]
+        if let Some(root) = &self.seam.root {
+            return (home, Some(root.clone()));
+        }
+        let env = std::env::var("TAMMA_HOME").ok();
+        let root = ipc::tamma_home(env.as_deref(), home.as_deref());
+        (home, root)
+    }
+
+    fn autospawn_allowed(&self) -> bool {
+        #[cfg(test)]
+        return self.seam.tammad.is_some();
+        #[cfg(not(test))]
+        std::env::var_os("TAMMA_NO_AUTOSPAWN").is_none()
+    }
+
+    fn spawn_service(
+        &self,
+        root: &std::path::Path,
+        secret: &UserSessionSecret,
+    ) -> Result<(std::process::Child, StderrTail, ParentLink), SpawnError> {
+        #[cfg(test)]
+        if let Some(bin) = &self.seam.tammad {
+            return spawn_tammad_bin(bin, root, secret);
+        }
+        spawn_tammad(root, secret)
     }
 
     /// Try once to discover and dial `tammad` under `root`.
@@ -846,29 +924,34 @@ impl DaemonLink {
     /// of automatic restarts over. Status polling uses [`Self::current`].
     pub async fn ensure_connected<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
         let _attempt = self.connecting.lock().await;
-        self.inner.lock().await.restart_policy.reset();
+        self.person_took_over(&mut *self.inner.lock().await);
         self.connect_locked(app).await
     }
 
     /// [`Self::ensure_connected`] with the `connecting` lock already held.
     async fn connect_locked<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> LinkStatus {
-        let _dialing = Raised::start(&self.dialing);
+        let dialing = Raised::start(&self.dialing);
+        self.connect_attempt(app).await;
+        // Reported after the attempt, so a failure never reads as "starting".
+        drop(dialing);
+        self.status().await
+    }
+
+    async fn connect_attempt<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) {
         let (exiting, existing_secret) = {
             let g = self.inner.lock().await;
             (g.exiting, g.user_session_secret.clone())
         };
-        if exiting || self.client().await.is_some() {
-            return self.status().await;
+        if exiting || self.exit_decided() || self.client().await.is_some() {
+            return;
         }
-        let home = user_home();
-        let env = std::env::var("TAMMA_HOME").ok();
-        let Some(root) = ipc::tamma_home(env.as_deref(), home.as_deref()) else {
+        let (home, root) = self.resolve_root();
+        let Some(root) = root else {
             let mut g = self.inner.lock().await;
             g.last_error = Some("TAMMA_HOME is not an absolute path".into());
             g.last_error_code = Some(start_code::BAD_HOME);
             g.last_error_folder = None;
-            drop(g);
-            return self.status().await;
+            return;
         };
 
         let mut attempt = Self::try_dial_once(
@@ -893,7 +976,7 @@ impl DaemonLink {
         // owns right now, and never when this app could not start its own in its place. One
         // budget bounds the replacement and the wait for its lock together.
         let budget = tokio::time::Instant::now() + daemon_service::ATTACH_BUDGET;
-        if g.child.is_none() && autospawn_allowed() {
+        if g.child.is_none() && self.autospawn_allowed() && !self.quit_blocked() {
             if let Ok((_, client, _)) = &attempt {
                 let verified = client.ack().is_some_and(|a| a.user_session_verified);
                 if !verified {
@@ -941,14 +1024,28 @@ impl DaemonLink {
         if attempt.as_ref().is_ok_and(|(_, c, _)| c.is_closed()) {
             attempt = Err((None, ClientError::Closed));
         }
-        if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
+        if attempt.is_err() && g.child.is_none() && self.autospawn_allowed() {
             // A service that is still draining (e.g. the previous app's, after an update) keeps
-            // the state root lock: a new one started now would only find it held.
+            // the state root lock: a new one started now would only find it held. Quit ends
+            // the wait.
             if !daemon_service::lock_released(&root) {
-                daemon_service::wait_lock_released(&root, budget).await;
+                tokio::select! {
+                    _ = daemon_service::wait_lock_released(&root, budget) => {}
+                    () = self.until_quit() => {}
+                }
             }
             let secret = UserSessionSecret::generate();
-            match spawn_tammad(&root, &secret) {
+            // Quit asked for while this attempt dialed or waited: start nothing.
+            let quitting = g.exiting || self.quit_blocked();
+            let spawned_service = if quitting {
+                Err(SpawnError {
+                    code: start_code::NOT_RUNNING,
+                    message: "Tamma is quitting".to_owned(),
+                })
+            } else {
+                self.spawn_service(&root, &secret)
+            };
+            match spawned_service {
                 Ok((child, tail, link)) => {
                     spawned = true;
                     g.child = Some(child);
@@ -956,6 +1053,10 @@ impl DaemonLink {
                     g.user_session_secret = Some(secret.clone());
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
+                        // Quit takes over the service from here.
+                        if self.quit_blocked() {
+                            break;
+                        }
                         tokio::time::sleep(AUTOSPAWN_POLL).await;
                         attempt =
                             Self::try_dial_once(&root, CONNECT_TIMEOUT, Some(secret.as_str()))
@@ -1047,7 +1148,6 @@ impl DaemonLink {
                 drop(g);
             }
         }
-        self.status().await
     }
 
     /// Serialize quit with startup. Only the connection proven to belong to
@@ -1063,8 +1163,13 @@ impl DaemonLink {
 
     async fn quit_within(&self, confirmed: bool, budget: Duration) -> Option<i64> {
         use std::sync::atomic::Ordering;
-        // From here until the person cancels, nothing restarts the service on its own.
+        // From here until the person cancels, nothing restarts the service on its own. A
+        // confirmed Quit always exits: closing the prompt meanwhile can't lift that.
         self.quit_requested.store(true, Ordering::SeqCst);
+        if confirmed {
+            self.exit_decided.store(true, Ordering::SeqCst);
+        }
+        self.cancel_recovery();
         let deadline = tokio::time::Instant::now() + budget;
         let stop = async {
             let _attempt = self.connecting.lock().await;
@@ -1157,12 +1262,8 @@ impl DaemonLink {
             if require_clean && closed.is_err() {
                 return Err(());
             }
-        } else if !confirmed
-            && g.child
-                .as_mut()
-                .is_some_and(|c| matches!(c.try_wait(), Ok(None)))
-        {
-            // Not connected, but the service this app launched is still running: it may have
+        } else if !confirmed && Self::unreachable_service_may_run(g) {
+            // Not connected, but a service this app launched may still be running: it may have
             // work Tamma can't see.
             return Ok(Some(-1));
         }
@@ -1198,6 +1299,28 @@ impl DaemonLink {
             }
         }
         Ok(None)
+    }
+
+    /// Whether a service this app launched may still run although it can't be reached. Only
+    /// proof counts as gone: the child's exit status, and for a service this app recorded as
+    /// its own (possibly launched by an earlier run) the released state lock.
+    fn unreachable_service_may_run(g: &mut Inner) -> bool {
+        if let Some(child) = g.child.as_mut() {
+            if !matches!(child.try_wait(), Ok(Some(_))) {
+                return true;
+            }
+        }
+        if g.owned_instance.is_none() {
+            return false;
+        }
+        match g
+            .publication
+            .as_ref()
+            .and_then(|(path, _)| path.parent().map(std::path::Path::to_path_buf))
+        {
+            Some(root) => !daemon_service::lock_released(&root),
+            None => true,
+        }
     }
 
     /// Checks active work and gracefully stops the currently connected daemon (even if it was
@@ -1280,15 +1403,15 @@ impl DaemonLink {
         confirmed: bool,
     ) -> Result<RestartOutcome, CommandError> {
         let _attempt = self.connecting.lock().await;
-        let home = user_home();
-        let env = std::env::var("TAMMA_HOME").ok();
-        let root = ipc::tamma_home(env.as_deref(), home.as_deref())
-            .ok_or_else(|| err("DAEMON.BAD_HOME", "TAMMA_HOME is not an absolute path"))?;
+        let (home, root) = self.resolve_root();
+        let root =
+            root.ok_or_else(|| err("DAEMON.BAD_HOME", "TAMMA_HOME is not an absolute path"))?;
 
         let mut g = self.inner.lock().await;
-        if g.exiting {
+        if g.exiting || self.exit_decided() {
             return Err(err("DAEMON.EXITING", "Tamma is shutting down"));
         }
+        self.person_took_over(&mut g);
         if let Some(refusal) = Self::restart_refusal(&g) {
             return Err(refusal);
         }
@@ -1297,8 +1420,13 @@ impl DaemonLink {
             return Ok(RestartOutcome::NeedsConfirm { active_count });
         }
 
+        // Quit was asked for while the old service stopped: start nothing.
+        if self.quit_blocked() {
+            g.restarting = false;
+            return Err(err("DAEMON.EXITING", "Tamma is shutting down"));
+        }
         let secret = UserSessionSecret::generate();
-        let (child, tail, link) = match spawn_tammad(&root, &secret) {
+        let (child, tail, link) = match self.spawn_service(&root, &secret) {
             Ok(c) => c,
             Err(e) => {
                 g.restarting = false;
@@ -1425,16 +1553,23 @@ impl DaemonLink {
             );
             // Only a service this app launched is started again; one started from the command
             // line is the person's to restart.
-            if owned_lost && autospawn_allowed() {
+            if owned_lost && link.autospawn_allowed() {
                 link.recover(app).await;
             }
         });
     }
 
-    /// Decide what follows the loss of this app's service at `now`. Never a restart while Quit
-    /// is pending (`quit_blocked`) or the app is exiting.
-    fn plan_restart(g: &mut Inner, quit_blocked: bool, now: std::time::Instant) -> RestartPlan {
-        if g.exiting || quit_blocked || g.restart_pending || g.restarting {
+    /// Decide what follows the loss of this app's service at `now`, for the recovery started in
+    /// `generation`. Never a restart while Quit is pending or the app is exiting, nor for a
+    /// generation the person or Quit already took over.
+    fn plan_restart(&self, g: &mut Inner, generation: u64, now: std::time::Instant) -> RestartPlan {
+        use std::sync::atomic::Ordering;
+        if g.exiting
+            || self.quit_blocked()
+            || g.restarting
+            || self.restart_generation.load(Ordering::SeqCst) != generation
+            || self.restart_pending.load(Ordering::SeqCst)
+        {
             return RestartPlan::Skip;
         }
         if g.client.as_ref().is_some_and(|c| !c.is_closed()) {
@@ -1442,7 +1577,7 @@ impl DaemonLink {
         }
         match g.restart_policy.next(now) {
             Some(delay) => {
-                g.restart_pending = true;
+                self.restart_pending.store(true, Ordering::SeqCst);
                 RestartPlan::After(delay)
             }
             None => {
@@ -1458,12 +1593,20 @@ impl DaemonLink {
     }
 
     /// After this app's service was lost: start it again with backoff, up to the limit, then
-    /// stay stopped and say so (the person can start it again from Reconnect or Retry).
+    /// stay stopped and say so (the person can start it again from Reconnect or Retry). Ends
+    /// early, touching nothing, once the person or Quit takes over ([`Self::cancel_recovery`]).
     async fn recover<R: Runtime>(self: &Arc<Self>, app: AppHandle<R>) {
+        let generation = self
+            .restart_generation
+            .load(std::sync::atomic::Ordering::SeqCst);
         loop {
+            // Listening before planning, so a takeover right after the plan still wakes us.
+            let cancelled = self.restart_cancel.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
             let plan = {
                 let mut g = self.inner.lock().await;
-                Self::plan_restart(&mut g, self.quit_blocked(), std::time::Instant::now())
+                self.plan_restart(&mut g, generation, std::time::Instant::now())
             };
             match plan {
                 RestartPlan::Skip => return,
@@ -1483,8 +1626,12 @@ impl DaemonLink {
                     return;
                 }
                 RestartPlan::After(delay) => {
-                    tokio::time::sleep(delay).await;
-                    if !self.restart_after_loss(&app).await {
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        // Taken over: `cancel_recovery` already cleared what this planned.
+                        () = &mut cancelled => return,
+                    }
+                    if !self.restart_after_loss(&app, generation).await {
                         return;
                     }
                 }
@@ -1492,12 +1639,22 @@ impl DaemonLink {
         }
     }
 
-    /// One automatic restart. Returns whether it should be tried again (it ran and failed).
-    async fn restart_after_loss<R: Runtime>(self: &Arc<Self>, app: &AppHandle<R>) -> bool {
+    /// One automatic restart for `generation`. Returns whether it should be tried again (it ran
+    /// and failed).
+    async fn restart_after_loss<R: Runtime>(
+        self: &Arc<Self>,
+        app: &AppHandle<R>,
+        generation: u64,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
         let _attempt = self.connecting.lock().await;
         {
-            let mut g = self.inner.lock().await;
-            g.restart_pending = false;
+            let g = self.inner.lock().await;
+            // Taken over while waiting for the link: that generation's state is not ours.
+            if self.restart_generation.load(Ordering::SeqCst) != generation {
+                return false;
+            }
+            self.restart_pending.store(false, Ordering::SeqCst);
             // Quit, an update or the person's own Retry got here first.
             if g.exiting
                 || self.quit_blocked()
@@ -1549,6 +1706,8 @@ impl DaemonLink {
     /// Start forwarding the event stream. Called by the UI after its single
     /// `listen()` is registered, so no event can be emitted into the void.
     pub async fn attach<R: Runtime>(&self, app: AppHandle<R>) -> Result<DaemonInfo, CommandError> {
+        // A fresh page has no quit prompt open (one shown before it loaded is gone).
+        self.quit_dismissed();
         let mut g = self.inner.lock().await;
         let client = g
             .client
@@ -2454,23 +2613,24 @@ exit 0
 
     #[tokio::test]
     async fn a_lost_service_restarts_with_backoff_then_shows_stopped() {
+        use std::sync::atomic::Ordering;
         let link = DaemonLink::default();
         let t0 = std::time::Instant::now();
         let mut g = link.inner.lock().await;
         for (at, delay) in [(0, 1), (5, 5), (40, 30)] {
             assert_eq!(
-                DaemonLink::plan_restart(&mut g, false, t0 + Duration::from_secs(at)),
+                link.plan_restart(&mut g, 0, t0 + Duration::from_secs(at)),
                 RestartPlan::After(Duration::from_secs(delay))
             );
             // Only one restart is planned at a time.
             assert_eq!(
-                DaemonLink::plan_restart(&mut g, false, t0 + Duration::from_secs(at)),
+                link.plan_restart(&mut g, 0, t0 + Duration::from_secs(at)),
                 RestartPlan::Skip
             );
-            g.restart_pending = false;
+            link.restart_pending.store(false, Ordering::SeqCst);
         }
         assert_eq!(
-            DaemonLink::plan_restart(&mut g, false, t0 + Duration::from_secs(90)),
+            link.plan_restart(&mut g, 0, t0 + Duration::from_secs(90)),
             RestartPlan::Stop
         );
         drop(g);
@@ -2482,23 +2642,34 @@ exit 0
 
     #[tokio::test]
     async fn nothing_restarts_while_quitting() {
+        use std::sync::atomic::Ordering;
         let link = DaemonLink::default();
         let now = std::time::Instant::now();
         let mut g = link.inner.lock().await;
+        link.quit_requested.store(true, Ordering::SeqCst);
         assert_eq!(
-            DaemonLink::plan_restart(&mut g, true, now),
+            link.plan_restart(&mut g, 0, now),
             RestartPlan::Skip,
             "quit prompt open"
         );
+        link.quit_requested.store(false, Ordering::SeqCst);
         g.exiting = true;
         assert_eq!(
-            DaemonLink::plan_restart(&mut g, false, now),
+            link.plan_restart(&mut g, 0, now),
             RestartPlan::Skip,
             "exiting"
         );
-        // Neither counted toward the limit.
+        g.exiting = false;
+        // A recovery the person or Quit already took over plans nothing.
+        link.cancel_recovery();
+        assert_eq!(
+            link.plan_restart(&mut g, 0, now),
+            RestartPlan::Skip,
+            "stale generation"
+        );
+        // None of these counted toward the limit.
         assert!(g.restart_policy.recent.is_empty());
-        assert!(!g.restart_pending);
+        assert!(!link.restart_pending.load(Ordering::SeqCst));
     }
 
     /// The quit prompt blocks automatic restarts until the person cancels it; a decided exit
@@ -2523,8 +2694,11 @@ exit 0
         {
             let mut g = link.inner.lock().await;
             assert!(!g.exiting);
+            let generation = link
+                .restart_generation
+                .load(std::sync::atomic::Ordering::SeqCst);
             assert_eq!(
-                DaemonLink::plan_restart(&mut g, link.quit_blocked(), std::time::Instant::now()),
+                link.plan_restart(&mut g, generation, std::time::Instant::now()),
                 RestartPlan::Skip
             );
         }
@@ -2547,14 +2721,10 @@ exit 0
         let dir = tempfile::tempdir().unwrap();
         let pid_file = dir.path().join("daemon.pid");
         std::fs::write(&pid_file, b"stale").unwrap();
-        let mut done = std::process::Command::new("true").spawn().unwrap();
-        while done.try_wait().unwrap().is_none() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
         let link = DaemonLink::default();
         {
             let mut g = link.inner.lock().await;
-            g.child = Some(done);
+            g.child = Some(exited_process().await);
             g.owned_instance = Some("lost".into());
             g.publication = Some((pid_file, b"stale".to_vec()));
         }
@@ -2566,6 +2736,64 @@ exit 0
             started.elapsed()
         );
         assert!(link.inner.lock().await.exiting);
+    }
+
+    /// A connection that already closed counts as no connection: with the launched service gone
+    /// too, Quit exits without asking.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_with_a_closed_connection_and_an_exited_service_exits() {
+        let service = daemon_client::tests::mock::spawn("quit-closed").await;
+        std::fs::write(service.root.join("desktop-service"), "current").unwrap();
+        let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
+            .await
+            .unwrap();
+        let status = client.status().await.unwrap();
+        let pid_file = service.root.join("daemon.pid");
+        let link = DaemonLink::default();
+        {
+            let mut g = link.inner.lock().await;
+            g.owned_instance = owned_instance(&service.root, &status, None);
+            assert!(g.owned_instance.is_some());
+            g.publication = Some((pid_file.clone(), std::fs::read(&pid_file).unwrap()));
+            g.client = Some(client.clone());
+            g.child = Some(exited_process().await);
+        }
+        assert!(client.shutdown().await.unwrap());
+        client.closed().await;
+        service
+            .shutdown_seen
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        let started = std::time::Instant::now();
+        assert_eq!(link.quit_within(false, Duration::from_secs(5)).await, None);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    /// A service an earlier run of this app launched, now unreachable, still holds its lock:
+    /// it may be running work, so Quit asks. Once its lock is released, Quit exits.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_asks_while_an_unreachable_owned_service_may_still_run() {
+        use rustix::fs::{flock, FlockOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("daemon.pid");
+        std::fs::write(&pid_file, b"earlier").unwrap();
+        let lock = std::fs::File::create(dir.path().join("daemon.lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let link = DaemonLink::default();
+        {
+            let mut g = link.inner.lock().await;
+            g.owned_instance = Some("earlier".into());
+            g.publication = Some((pid_file, b"earlier".to_vec()));
+        }
+        assert_eq!(
+            link.quit_within(false, Duration::from_secs(2)).await,
+            Some(-1)
+        );
+        flock(&lock, FlockOperation::Unlock).unwrap();
+        link.quit_dismissed();
+        assert_eq!(link.quit_within(false, Duration::from_secs(2)).await, None);
     }
 
     /// The status bar's heartbeat path only reports: it never dials or starts a service, even
@@ -2586,7 +2814,8 @@ exit 0
             assert!(g.child.is_none(), "never started a service");
             assert!(g.restart_policy.recent.is_empty());
         }
-        link.inner.lock().await.restart_pending = true;
+        link.restart_pending
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(link.current().await.phase, LinkPhase::Starting);
         // A live connection reads as connected.
         let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
@@ -2597,6 +2826,182 @@ exit 0
         assert!(status.connected);
         assert_eq!(status.phase, LinkPhase::Connected);
         let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    /// A process that has already exited, standing in for a service that stopped.
+    #[cfg(unix)]
+    async fn exited_process() -> std::process::Child {
+        let mut done = std::process::Command::new("true").spawn().unwrap();
+        while done.try_wait().unwrap().is_none() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        done
+    }
+
+    /// A temporary data folder and a fake `tammad` that records each start in `<root>/spawns`
+    /// and exits at once (so a start fails fast). Never the person's own folder or service.
+    #[cfg(unix)]
+    fn fake_service(dir: &std::path::Path) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let root = dir.join("data");
+        let bin = dir.join("tammad");
+        // argv: run --desktop-child --user-session-stdin --home <root> …
+        std::fs::write(&bin, "#!/bin/sh\necho started >> \"$5/spawns\"\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // A freshly written script can briefly be "text file busy" while other tests fork: run
+        // it once first, so the link's own starts never fail for that reason.
+        let preflight = dir.join("preflight");
+        std::fs::create_dir_all(&preflight).unwrap();
+        for _ in 0..50 {
+            let ran = std::process::Command::new(&bin)
+                .args(["run", "--desktop-child", "--user-session-stdin", "--home"])
+                .arg(&preflight)
+                .status();
+            if ran.is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        (root, bin)
+    }
+
+    #[cfg(unix)]
+    fn starts(root: &std::path::Path) -> usize {
+        std::fs::read_to_string(root.join("spawns"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    }
+
+    #[cfg(unix)]
+    fn test_link(root: &std::path::Path, bin: &std::path::Path) -> Arc<DaemonLink> {
+        Arc::new(DaemonLink {
+            seam: TestSeam {
+                root: Some(root.to_path_buf()),
+                tammad: Some(bin.to_path_buf()),
+            },
+            ..DaemonLink::default()
+        })
+    }
+
+    /// The person's Reconnect while an automatic restart waits: the waiting restart is dropped
+    /// (no extra start, no stale "starting"), and the next loss is planned afresh.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn reconnect_drops_a_planned_automatic_restart() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        let link = test_link(&root, &bin);
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+        let recovering = {
+            let (link, handle) = (link.clone(), handle.clone());
+            tokio::spawn(async move { link.recover(handle).await })
+        };
+        while !link.restart_pending.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(link.current().await.phase, LinkPhase::Starting);
+
+        let status = link.ensure_connected(&handle).await;
+        assert!(!status.connected);
+        assert_eq!(
+            status.phase,
+            LinkPhase::Disconnected,
+            "a failed attempt never reads as starting"
+        );
+        tokio::time::timeout(Duration::from_millis(500), recovering)
+            .await
+            .expect("the planned restart was dropped")
+            .unwrap();
+        assert!(!link.restart_pending.load(Ordering::SeqCst));
+        // Past the planned restart's wait: only the person's Reconnect started the service.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(starts(&root), 1);
+
+        // The next loss is planned from a fresh count, not skipped.
+        let generation = link.restart_generation.load(Ordering::SeqCst);
+        let mut g = link.inner.lock().await;
+        assert_eq!(
+            link.plan_restart(&mut g, generation, std::time::Instant::now()),
+            RestartPlan::After(Duration::from_secs(1))
+        );
+    }
+
+    /// While the quit prompt is open nothing restarts on its own, the person's Retry still works
+    /// (and means they aren't quitting), and once the exit is decided nothing starts at all.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn nothing_starts_the_service_once_quit_or_exit_is_decided() {
+        use std::sync::atomic::Ordering;
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        let link = test_link(&root, &bin);
+        let app = tauri::test::mock_app();
+        let handle = app.handle().clone();
+
+        link.quit_requested.store(true, Ordering::SeqCst);
+        let generation = link.restart_generation.load(Ordering::SeqCst);
+        assert!(!link.restart_after_loss(&handle, generation).await);
+        tokio::time::timeout(Duration::from_secs(1), link.recover(handle.clone()))
+            .await
+            .expect("nothing planned while quitting");
+        assert_eq!(starts(&root), 0);
+
+        // Retry with a prompt left open: the person is not quitting.
+        let _ = link.ensure_connected(&handle).await;
+        assert!(!link.quit_blocked());
+        assert_eq!(starts(&root), 1);
+
+        // A decided exit: neither Retry nor Restart starts anything, and Cancel can't lift it.
+        link.exit_decided.store(true, Ordering::SeqCst);
+        let status = link.ensure_connected(&handle).await;
+        assert!(!status.connected);
+        assert_eq!(
+            link.restart_owned(&handle, true).await.unwrap_err().code,
+            "DAEMON.EXITING"
+        );
+        let generation = link.restart_generation.load(Ordering::SeqCst);
+        assert!(!link.restart_after_loss(&handle, generation).await);
+        link.quit_dismissed();
+        assert!(link.quit_blocked());
+        assert_eq!(starts(&root), 1);
+    }
+
+    /// `daemon_status` report-only (the heartbeat) never starts the service; without it (app
+    /// start, Retry) it does.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn daemon_status_starts_the_service_only_when_not_report_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        let link = test_link(&root, &bin);
+        let app = tauri::test::mock_app();
+        app.manage(BridgeState::default());
+        app.manage(link);
+        let handle = app.handle().clone();
+        for _ in 0..3 {
+            let status = ipc::daemon_status(
+                handle.clone(),
+                app.state::<BridgeState>(),
+                app.state::<Arc<DaemonLink>>(),
+                Some(true),
+            )
+            .await
+            .unwrap();
+            assert!(!status.connected);
+        }
+        assert_eq!(starts(&root), 0);
+        let status = ipc::daemon_status(
+            handle.clone(),
+            app.state::<BridgeState>(),
+            app.state::<Arc<DaemonLink>>(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(!status.connected);
+        assert_eq!(starts(&root), 1);
     }
 
     /// Opt-in smoke test against a REAL running `tammad`:
