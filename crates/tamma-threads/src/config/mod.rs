@@ -15,6 +15,7 @@
 
 pub mod builtin;
 pub(crate) mod commands;
+pub mod role_prompts;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

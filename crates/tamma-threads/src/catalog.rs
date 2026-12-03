@@ -156,7 +156,7 @@ struct MountsParams {
     role: Option<String>,
 }
 
-fn repo_of(raw: Option<&String>) -> Result<Option<PathBuf>> {
+pub(crate) fn repo_of(raw: Option<&String>) -> Result<Option<PathBuf>> {
     raw.map(|r| canonical_dir(r, "repo_path")).transpose()
 }
 
@@ -297,7 +297,7 @@ struct Edit {
 }
 
 impl Threads {
-    fn inputs(&self, repo: Option<&Path>) -> Result<Inputs> {
+    pub(crate) fn inputs(&self, repo: Option<&Path>) -> Result<Inputs> {
         let key = project_key(repo);
         Ok(Inputs {
             global_dir: self.cfg.global_dir.clone(),

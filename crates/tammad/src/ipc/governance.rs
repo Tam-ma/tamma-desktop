@@ -186,6 +186,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "config.set_local" | "config.reset_section" => {
             Some("change configuration or consent settings")
         }
+        // An agent must never rewrite the prompts other agents run with.
+        "config.prompt_set" | "config.prompt_reset" => Some("change agent prompts"),
         "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {
             Some("manage or verify Fast-decisions credentials")
         }

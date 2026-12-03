@@ -83,6 +83,10 @@ pub(crate) struct StageCtx {
     pub inputs: Vec<StoredDocument>,
     /// Extra brief lines (clarification answers, failure evidence, …).
     pub brief_extra: Vec<String>,
+    /// The project folder whose config layers resolve role+action prompts.
+    pub repo_path: Option<std::path::PathBuf>,
+    /// The issue is a bug (implementation uses `implement-fix`).
+    pub issue_is_bug: bool,
 }
 
 /// What a stage run reached.
@@ -673,6 +677,11 @@ impl Workflows {
             subject: spec.subject.clone(),
             attempt: run.repair_attempt,
             round: run.round,
+            role_prompt: self.stage_role_prompt(
+                ctx.repo_path.as_deref(),
+                &spec.stage_id,
+                ctx.issue_is_bug,
+            )?,
         };
         let output = if let Some(body) = user_code_review(ctx, spec, &run) {
             // The person is the code reviewer: no AI turn. Their accept / reject at the
@@ -982,6 +991,7 @@ impl Workflows {
                 subject: Some(subject.clone()),
                 attempt: 0,
                 round: run.round,
+                role_prompt: None,
             };
             let role = req.role.clone();
             let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;

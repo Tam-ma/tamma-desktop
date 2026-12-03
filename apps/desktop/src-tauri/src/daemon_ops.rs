@@ -814,6 +814,26 @@ pub enum DaemonOp {
         #[serde(default)]
         repo_path: Option<String>,
     },
+    /// Settings → Agents → Prompts: every SaaS role+action prompt and where it comes from.
+    ConfigPrompts {
+        #[serde(default)]
+        repo_path: Option<String>,
+    },
+    /// Writes a role+action prompt override to the user layer.
+    ConfigPromptSet {
+        role: String,
+        action: String,
+        body: String,
+        #[serde(default)]
+        repo_path: Option<String>,
+    },
+    /// Removes the user-layer override of a role+action prompt.
+    ConfigPromptReset {
+        role: String,
+        action: String,
+        #[serde(default)]
+        repo_path: Option<String>,
+    },
     ConfigSetLocal {
         path: String,
         value: Value,
@@ -1505,6 +1525,22 @@ fn abs_path(field: &str, v: &str) -> Result<String, CommandError> {
         )));
     }
     Ok(p)
+}
+
+/// A SaaS prompt role or action name (`senior_developer`, `code-review`, `_system`).
+fn prompt_name(field: &str, v: &str) -> Result<String, CommandError> {
+    let t = v.trim();
+    let ok = !t.is_empty()
+        && t.len() <= 64
+        && !t.starts_with('-')
+        && t.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_');
+    if !ok {
+        return Err(bad(format!(
+            "{field} must be a lower-case prompt name (letters, digits, `-`, `_`)"
+        )));
+    }
+    Ok(t.to_owned())
 }
 
 fn opt_path(field: &str, v: &Option<String>) -> Result<Option<String>, CommandError> {
@@ -2732,6 +2768,32 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("path".into(), json!(p));
             put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
             "config.provenance"
+        }
+        DaemonOp::ConfigPrompts { repo_path } => {
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "config.prompts"
+        }
+        DaemonOp::ConfigPromptSet {
+            role,
+            action,
+            body,
+            repo_path,
+        } => {
+            m.insert("role".into(), json!(prompt_name("role", role)?));
+            m.insert("action".into(), json!(prompt_name("action", action)?));
+            m.insert("body".into(), json!(text("body", body, MAX_CONFIG)?));
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "config.prompt_set"
+        }
+        DaemonOp::ConfigPromptReset {
+            role,
+            action,
+            repo_path,
+        } => {
+            m.insert("role".into(), json!(prompt_name("role", role)?));
+            m.insert("action".into(), json!(prompt_name("action", action)?));
+            put(&mut m, "repo_path", opt_path("repo_path", repo_path)?);
+            "config.prompt_reset"
         }
         DaemonOp::ConfigSetLocal {
             path,
@@ -4054,6 +4116,15 @@ mod tests {
                 json!({"op": "config_set_local", "path": "agents.messaging.enabled", "value": false}),
                 "config.set_local",
             ),
+            (json!({"op": "config_prompts"}), "config.prompts"),
+            (
+                json!({"op": "config_prompt_set", "role": "senior_developer", "action": "code-review", "body": "Review it."}),
+                "config.prompt_set",
+            ),
+            (
+                json!({"op": "config_prompt_reset", "role": "tester", "action": "_system"}),
+                "config.prompt_reset",
+            ),
             (
                 json!({"op": "import_legacy", "archive_path": "/tmp/export.tar", "dry_run": true}),
                 "import.legacy_v1",
@@ -4427,6 +4498,16 @@ mod tests {
         let rows =
             op(json!({"op": "diff_page", "checkpoint_id": "c", "max_rows": 999999})).unwrap();
         assert_eq!(plan(&rows).unwrap().1["max_rows"], json!(2000));
+        for bad_prompt in [
+            json!({"op": "config_prompt_set", "role": "../x", "action": "code-review", "body": "b"}),
+            json!({"op": "config_prompt_set", "role": "Tester", "action": "write-tests", "body": "b"}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "a/b", "body": "b"}),
+            json!({"op": "config_prompt_reset", "role": "tester", "action": ""}),
+            json!({"op": "config_prompt_set", "role": "tester", "action": "write-tests", "body": "a\u{0}b"}),
+        ] {
+            let o = op(bad_prompt.clone()).unwrap();
+            assert!(plan(&o).is_err(), "{bad_prompt}");
+        }
     }
 
     #[test]

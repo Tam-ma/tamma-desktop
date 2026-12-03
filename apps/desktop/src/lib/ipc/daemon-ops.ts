@@ -185,6 +185,10 @@ export type DaemonOp =
   | { op: "config_layers"; repo_path?: string }
   | { op: "config_validate"; content: string; json?: boolean; repo_path?: string }
   | { op: "config_provenance"; path: string; repo_path?: string }
+  // Settings → Agents → Prompts: role+action prompts, their source, edit (your layer) and reset.
+  | { op: "config_prompts"; repo_path?: string }
+  | { op: "config_prompt_set"; role: string; action: string; body: string; repo_path?: string }
+  | { op: "config_prompt_reset"; role: string; action: string; repo_path?: string }
   | { op: "config_set_local"; path: string; value: boolean | number | string | import("../config/studio").StudioConfig | DecisionPointPolicyWire; repo_path?: string; scope?: string; expected_generation?: number }
   | { op: "import_legacy"; archive_path: string; dry_run?: boolean }
   | { op: "import_status"; import_id?: string }

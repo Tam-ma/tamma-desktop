@@ -203,6 +203,10 @@ pub fn document() -> Value {
             )),
         );
     }
+    // The SaaS role+action prompt store, front matter included.
+    for (key, body) in super::role_prompts::builtin_entries() {
+        prompts.insert(key, prompt(body.to_owned()));
+    }
     prompts.insert(
         "tasks/brief".into(),
         prompt("Task brief for {{role}}:\n{{task}}\n\nContext:\n{{context}}\n".into()),

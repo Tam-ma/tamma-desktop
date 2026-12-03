@@ -173,6 +173,9 @@ pub const METHODS: &[&str] = &[
     "config.reset_section",
     "config.provenance",
     "config.mounts",
+    "config.prompts",
+    "config.prompt_set",
+    "config.prompt_reset",
 ];
 
 pub(crate) type LiveSteer = (String, std::sync::mpsc::Sender<()>);
@@ -303,6 +306,9 @@ impl Threads {
             "config.reset_section" => self.config_reset_section(raw),
             "config.provenance" => self.config_provenance(raw),
             "config.mounts" => self.config_mounts(raw),
+            "config.prompts" => self.config_prompts(raw),
+            "config.prompt_set" => self.config_prompt_set(raw),
+            "config.prompt_reset" => self.config_prompt_reset(raw),
             other => Err(ThreadsError::new(
                 ErrorCode::MethodNotFound,
                 format!("unknown method `{other}`"),

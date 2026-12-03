@@ -460,6 +460,16 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         wf.set_project_host(Arc::new(crate::handoff_host::ThreadsHost {
             threads: threads.clone(),
         }));
+        let prompts = threads.clone();
+        wf.set_role_prompts(Arc::new(move |repo, role, action| {
+            prompts.role_prompt(repo, role, action).map_err(|e| {
+                tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::Internal,
+                    tamma_threads::error::codes::PROMPT_NOT_FOUND,
+                    e.message,
+                )
+            })
+        }));
         let threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
             threads

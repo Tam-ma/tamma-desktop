@@ -48,6 +48,8 @@ pub mod codes {
     pub const CONFIG_STALE: &str = "CONFIG.STALE_GENERATION";
     pub const CONFIG_FLOOR: &str = "CONFIG.GOVERNANCE_FLOOR";
     pub const CONFIG_SECRET: &str = "CONFIG.SECRET_FORBIDDEN";
+    pub const PROMPT_NOT_FOUND: &str = "PROMPT.NOT_FOUND";
+    pub const PROMPT_UNKNOWN: &str = "PROMPT.UNKNOWN_ROLE_ACTION";
     pub const IMPORT_FORMAT: &str = "IMPORT.UNSUPPORTED_FORMAT";
     pub const IMPORT_ARCHIVE: &str = "IMPORT.ARCHIVE_UNSAFE";
     pub const IMPORT_SIGNATURE: &str = "IMPORT.SIGNATURE_INVALID";
