@@ -3185,6 +3185,11 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 if resp != "accept" || answers.is_empty() || answers.len() > 128 {
                     return Err(bad("answers must be 1 to 128 answers, only with accept"));
                 }
+                // Well inside the daemon's 1 MiB frame, with room for the rest of the request.
+                const MAX_ANSWERS_BYTES: usize = 512 * 1024;
+                if answers.iter().map(|a| a.answer.len()).sum::<usize>() > MAX_ANSWERS_BYTES {
+                    return Err(bad("the answers are too long together; shorten some"));
+                }
                 let mut out = Vec::with_capacity(answers.len());
                 for a in answers {
                     if a.answer.chars().count() > 4000 {
@@ -5478,6 +5483,16 @@ mod tests {
         };
         assert!(plan(&respond(128)).is_ok());
         assert!(plan(&respond(129)).is_err());
+        // Answers that pass one by one but together would not fit the daemon's frame.
+        let big: Vec<Value> = (0..128)
+            .map(|i| json!({"questionId": format!("q{i}"), "answer": "\u{1F600}".repeat(3000)}))
+            .collect();
+        let req = op(
+            json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                            "response": "accept", "answers": big}),
+        )
+        .unwrap();
+        assert!(plan(&req).is_err());
     }
 
     #[test]

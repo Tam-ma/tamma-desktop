@@ -433,30 +433,44 @@ fn approve_minor_only(review: &mut Value, prior_blockers: &HashSet<String>) {
 
 /// An earlier blocking or major issue that comes back under the same id keeps that severity
 /// in the stored review: a later round cannot downgrade it to minor and then approve on it.
+/// A review that approves with such an issue asks for changes instead.
 fn keep_prior_severity(review: &mut Value, prior: &HashMap<String, String>) {
+    let mut restored = false;
     for issue in review["issues"].as_array_mut().into_iter().flatten() {
         let Some(severity) = issue["id"].as_str().and_then(|id| prior.get(id)) else {
             continue;
         };
         if matches!(issue["severity"].as_str(), Some("minor" | "nit")) {
             issue["severity"] = json!(severity);
+            restored = true;
         }
+    }
+    if restored && review["verdict"] == "approve" {
+        review["verdict"] = json!("request_changes");
     }
 }
 
-/// A panel member's issue id in the stored review, `r<n>-<id>`, cut to the 128 characters an
-/// id may have so a plan revision can name it in addressedComments.
-fn panel_issue_id(reviewer: usize, id: &str) -> String {
-    const MAX_ID: usize = 128;
-    let mut out = format!("r{reviewer}-{id}");
-    if out.len() > MAX_ID {
-        let mut cut = MAX_ID;
-        while !out.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        out.truncate(cut);
+/// The 128 characters an issue id may have.
+const MAX_ISSUE_ID: usize = 128;
+
+/// A panel member's issue id without its `r<n>-` prefix, short enough that the prefixed id
+/// fits [`MAX_ISSUE_ID`]: a longer one keeps its start and a hash of the whole id, so two
+/// long ids never merge. The same id always gives the same result.
+fn panel_issue_suffix(reviewer: usize, id: &str) -> String {
+    use sha2::Digest;
+    let room = MAX_ISSUE_ID - format!("r{reviewer}-").len();
+    if id.len() <= room {
+        return id.to_owned();
     }
-    out
+    let hash = hex::encode(&sha2::Sha256::digest(id.as_bytes())[..6]);
+    // Ids are ASCII (the schema's pattern), so any byte is a boundary.
+    format!("{}-{hash}", &id[..room - hash.len() - 1])
+}
+
+/// A panel member's issue id in the stored review, `r<n>-<id>`, within [`MAX_ISSUE_ID`] so a
+/// plan revision can name it in addressedComments.
+fn panel_issue_id(reviewer: usize, id: &str) -> String {
+    format!("r{reviewer}-{}", panel_issue_suffix(reviewer, id))
 }
 
 /// One reviewer's issues from a stored review: all of them, or for a panel member those
@@ -1342,6 +1356,15 @@ impl Workflows {
             });
             match body {
                 Some(mut b) if valid => {
+                    // A panel member's ids are compared as they are stored (a long one is
+                    // shortened there), so a repeated long id is still recognized.
+                    if spec.reviewers > 1 {
+                        for issue in b["issues"].as_array_mut().into_iter().flatten() {
+                            if let Some(id) = issue["id"].as_str() {
+                                issue["id"] = json!(panel_issue_suffix(i as usize + 1, id));
+                            }
+                        }
+                    }
                     keep_prior_severity(&mut b, &prior_severity);
                     approve_minor_only(&mut b, &prior_blockers);
                     let blocking = b["issues"]
@@ -2507,6 +2530,26 @@ mod tests {
         assert!(id.starts_with("r2-AAA"));
         assert!(crate::documents::schemas::STABLE_ID_RE.is_match(&id));
         assert_eq!(panel_issue_id(1, "SHORT"), "r1-SHORT");
+        // Two long ids with the same start stay apart; the same id gives the same result,
+        // also when it is shortened again.
+        let other = format!("{}B", "A".repeat(127));
+        assert_ne!(panel_issue_id(2, &long), panel_issue_id(2, &other));
+        assert_eq!(panel_issue_id(2, &long), id);
+        assert_eq!(panel_issue_id(2, &panel_issue_suffix(2, &long)), id);
+    }
+
+    #[test]
+    fn an_approval_that_downgrades_an_earlier_blocker_asks_for_changes() {
+        let prior: HashMap<String, String> = [("STALE".to_owned(), "major".to_owned())].into();
+        let mut review =
+            json!({"verdict": "approve", "issues": [{"id": "STALE", "severity": "minor"}]});
+        keep_prior_severity(&mut review, &prior);
+        assert_eq!(review["verdict"], "request_changes");
+        assert_eq!(review["issues"][0]["severity"], "major");
+        let mut review =
+            json!({"verdict": "approve", "issues": [{"id": "OTHER", "severity": "minor"}]});
+        keep_prior_severity(&mut review, &prior);
+        assert_eq!(review["verdict"], "approve");
     }
 
     fn v(s: &str) -> Option<(String, bool)> {
