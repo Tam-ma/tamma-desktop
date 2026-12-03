@@ -115,12 +115,14 @@ async fn daemon_lock_and_restart() {
     assert!(!endpoint.exists());
     assert!(!home.root.pid_path().exists());
 
-    // Structured logs were written and carry no raw secrets or personal paths beyond root.
+    // Structured logs were written and carry no raw secrets or personal details.
     let log = std::fs::read_to_string(home.root.log_path()).unwrap();
     assert!(log.lines().count() >= 2);
     for line in log.lines() {
         serde_json::from_str::<Value>(line).expect("one JSON object per line");
         assert!(line.len() < 64 * 1024);
+        // Already scrubbed of emails, home folder names and pairing codes.
+        assert_eq!(tamma_core::redact::redact_personal(line), line);
     }
     std::fs::remove_file(&alias).unwrap();
 }

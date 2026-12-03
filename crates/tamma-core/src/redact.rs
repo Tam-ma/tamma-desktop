@@ -237,6 +237,157 @@ pub fn redact_known_tokens(input: &str) -> String {
     out
 }
 
+/// Replacement for an email address in [`redact_personal`].
+pub const EMAIL_REDACTED: &str = "[EMAIL]";
+
+/// Replacement for a home folder (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`).
+pub const HOME_REDACTED: &str = "~";
+
+fn email_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"[A-Za-z0-9._%+\-]+@([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,})")
+            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    })
+}
+
+fn unix_home_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"/(?:Users|home)/[^/\\"'\s<>|:*?,;()\[\]{}]+"#)
+            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    })
+}
+
+fn windows_home_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // One or two backslashes per separator: JSON log lines escape them.
+        Regex::new(r#"(?i)[a-z]:(?:\\{1,2}|/)users(?:\\{1,2}|/)[^/\\"'\s<>|:*?,;()\[\]{}]+"#)
+            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    })
+}
+
+fn pairing_code_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        // `TM-` + two groups of five Crockford base32 characters (no I, L, O, U).
+        Regex::new(r"(?i)TM-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}")
+            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+    })
+}
+
+/// Number of bytes at `start` that belong to a JSON or Rust string escape begun by a backslash
+/// just before it (`\n`, `\"`, `\u00e9`), or 0. A match must not swallow them, or the line
+/// would stop being valid JSON.
+fn escape_tail(text: &str, start: usize) -> usize {
+    let slashes = text.as_bytes()[..start]
+        .iter()
+        .rev()
+        .take_while(|b| **b == b'\\')
+        .count();
+    if slashes % 2 == 0 {
+        return 0;
+    }
+    let rest = &text.as_bytes()[start..];
+    if rest.first() == Some(&b'u')
+        && rest.len() >= 5
+        && rest[1..5].iter().all(u8::is_ascii_hexdigit)
+    {
+        5
+    } else {
+        usize::from(!rest.is_empty())
+    }
+}
+
+/// Whether the character before `at` makes `at` the middle of a word or path, ignoring the
+/// letter of an escape such as the `n` of `\n` or the last digit of `\u00e9`.
+fn joined_before(text: &str, at: usize) -> bool {
+    let Some(prev) = text[..at].chars().next_back() else {
+        return false;
+    };
+    if !(prev.is_alphanumeric() || matches!(prev, '.' | '_' | '-' | '~')) {
+        return false;
+    }
+    let prev_at = at - prev.len_utf8();
+    if escape_tail(text, prev_at) != 0 {
+        return false;
+    }
+    let unicode_escape = prev_at >= 5 && {
+        let u = prev_at - 4;
+        text.as_bytes()[u] == b'u' && escape_tail(text, u) == 5
+    };
+    !unicode_escape
+}
+
+fn replace_matches(
+    input: &str,
+    re: &Regex,
+    mut accept: impl FnMut(&str, usize, &regex::Captures<'_>) -> Option<usize>,
+    replacement: &str,
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut last = 0;
+    for caps in re.captures_iter(input) {
+        let Some(m) = caps.get(0) else { continue };
+        let Some(start) = accept(input, m.start(), &caps) else {
+            continue;
+        };
+        if start >= m.end() || start < last {
+            continue;
+        }
+        out.push_str(&input[last..start]);
+        out.push_str(replacement);
+        last = m.end();
+    }
+    out.push_str(&input[last..]);
+    out
+}
+
+/// Scrubs personal details from a log line: email addresses, home folder names and Tamma
+/// pairing codes. Code, JSON keys and escapes are left as they are.
+///
+/// - An email becomes [`EMAIL_REDACTED`]. `git@host` (an SSH remote, not a person) and image
+///   scale names such as `icon@2x.png` stay.
+/// - `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` become [`HOME_REDACTED`], so
+///   `/Users/sam/Code/app` logs as `~/Code/app`. A URL path such as `site.com/home/about` stays.
+/// - A pairing code (`TM-XXXXX-XXXXX`) becomes [`REDACTED`].
+pub fn redact_personal(input: &str) -> String {
+    let out = replace_matches(
+        input,
+        email_pattern(),
+        |text, start, caps| {
+            let start = start + escape_tail(text, start);
+            let at = caps.get(0)?.as_str().find('@')? + caps.get(0)?.start();
+            let local = text.get(start..at)?;
+            let domain = caps.get(1)?.as_str();
+            let image_scale = domain.split_once('.').is_some_and(|(scale, _)| {
+                scale.len() >= 2
+                    && scale.ends_with('x')
+                    && scale[..scale.len() - 1].bytes().all(|b| b.is_ascii_digit())
+            });
+            (!local.is_empty() && local != "git" && !image_scale).then_some(start)
+        },
+        EMAIL_REDACTED,
+    );
+    // Windows first, so `C:/Users/<name>` is taken whole rather than from its `/Users`.
+    let out = replace_matches(
+        &out,
+        windows_home_pattern(),
+        |_, start, _| Some(start),
+        HOME_REDACTED,
+    );
+    let out = replace_matches(
+        &out,
+        unix_home_pattern(),
+        |text, start, _| (!joined_before(text, start)).then_some(start),
+        HOME_REDACTED,
+    );
+    pairing_code_pattern()
+        .replace_all(&out, REDACTED)
+        .into_owned()
+}
+
 /// Clips `input` to at most `budget` bytes on a char boundary, appending a marker when cut.
 pub fn truncate_to_budget(input: &str, budget: usize) -> std::borrow::Cow<'_, str> {
     if input.len() <= budget {
@@ -408,6 +559,75 @@ mod tests {
         // Below the cap, kebab-case names are still words.
         let short = ["sk-a-".repeat(20), "end".into()].concat();
         assert_eq!(redact(&short), short);
+    }
+
+    #[test]
+    fn personal_details_are_scrubbed() {
+        let email = ["sam.lee+tamma", "example.org"].join("@");
+        let line = format!("signed in as {email}, home /Users/sam/Code/app");
+        assert_eq!(
+            redact_personal(&line),
+            "signed in as [EMAIL], home ~/Code/app"
+        );
+        assert_eq!(redact_personal("cwd=/home/sam"), "cwd=~");
+        assert_eq!(
+            redact_personal(r"opened C:\Users\Sam\proj"),
+            r"opened ~\proj"
+        );
+        assert_eq!(redact_personal("d:/users/sam/x"), "~/x");
+        assert_eq!(
+            redact_personal("pair with TM-7K3QX-M9P2R now"),
+            format!("pair with {REDACTED} now")
+        );
+        assert_eq!(
+            redact_personal("code tm-7k3qx-m9p2r"),
+            format!("code {REDACTED}")
+        );
+    }
+
+    #[test]
+    fn personal_scrub_leaves_code_and_urls() {
+        for kept in [
+            "git@github.com:tam-ma/tamma-desktop.git",
+            "assets/icon@2x.png and logo@3x.webp",
+            "react@18.3.1 and @types/node",
+            "https://example.com/home/about",
+            "src/home/mod.rs and ./Users/list.tsx",
+            "Item-ABCDE-FGHJK and TM-ABCD-EFGHJ",
+            "user@localhost",
+            "{\"email_count\":3,\"path\":\"~/Code\"}",
+        ] {
+            assert_eq!(redact_personal(kept), kept);
+        }
+    }
+
+    #[test]
+    fn personal_scrub_keeps_json_valid() {
+        let email = ["sam", "example.org"].join("@");
+        let value = serde_json::json!({
+            "fields": {
+                "message": format!("line\n{email}\t/Users/sam/x\nC:\\Users\\Sam\\y \u{e9}{email}"),
+                "nested": format!("{{\"cwd\":\"/home/sam/w\",\"who\":\"{email}\"}}"),
+            }
+        });
+        let line = value.to_string();
+        let out = redact_personal(&line);
+        let parsed: serde_json::Value =
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{out}"));
+        assert!(!out.contains("sam"), "{out}");
+        assert!(!out.contains("Sam"), "{out}");
+        assert_eq!(
+            parsed["fields"]["message"],
+            "line\n[EMAIL]\t~/x\n~\\y \u{e9}[EMAIL]"
+        );
+        let nested: serde_json::Value =
+            serde_json::from_str(parsed["fields"]["nested"].as_str().unwrap()).unwrap();
+        assert_eq!(nested["cwd"], "~/w");
+        assert_eq!(nested["who"], "[EMAIL]");
+        // An escape such as `\u00e9` right before an address is kept whole.
+        let escaped = format!(r#"{{"m":"\u00e9{email}"}}"#);
+        let out = redact_personal(&escaped);
+        assert_eq!(out, r#"{"m":"\u00e9[EMAIL]"}"#);
     }
 
     #[test]

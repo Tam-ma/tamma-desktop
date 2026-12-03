@@ -2,8 +2,9 @@
 //!
 //! `tracing-subscriber`'s JSON formatter renders each event into one buffer and writes it
 //! through a writer obtained from [`MakeWriter`]. [`RedactingMakeWriter`] hands out a per-event
-//! buffer that, when dropped, scrubs secrets ([`tamma_core::redact`]) and enforces the byte
-//! budget *before* anything reaches the log file. A line that is still too large is replaced by
+//! buffer that, when dropped, scrubs secrets and personal details (emails, home folder names,
+//! pairing codes; [`tamma_core::redact`]) and enforces the byte budget *before* anything
+//! reaches the log file. A line that is still too large is replaced by
 //! a valid JSON stub carrying a redacted prefix, so the file stays one JSON object per line.
 
 use std::fs::{File, OpenOptions};
@@ -77,9 +78,9 @@ impl Write for RedactingLine {
     }
 }
 
-/// Redacts one rendered log line and fits it into `budget` bytes (including the newline).
+/// Redacts secrets and personal details in one rendered log line and fits it into `budget` bytes (including the newline).
 pub fn sanitize_line(raw: &str, budget: usize) -> String {
-    let line = redact::redact(raw.trim_end_matches('\n'));
+    let line = redact::redact_personal(&redact::redact(raw.trim_end_matches('\n')));
     if line.len() < budget {
         return line;
     }
@@ -213,6 +214,27 @@ mod tests {
         assert!(!line.contains("xxxx-xxxx-xxxx"), "{line}");
         assert!(line.contains("[REDACTED]"));
         serde_json::from_str::<serde_json::Value>(line).expect("still valid JSON");
+    }
+
+    #[test]
+    fn log_lines_carry_no_email_home_path_or_pairing_code() {
+        let email = ["sam", "example.org"].join("@");
+        let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
+            tracing::info!(
+                account = %email,
+                repo = "/Users/sam/Code/app",
+                win = r"C:\Users\Sam\app",
+                "paired with code TM-7K3QX-M9P2R for {email}"
+            );
+        });
+        assert_eq!(lines.len(), 1);
+        let line = &lines[0];
+        for leaked in ["sam", "Sam", "7K3QX"] {
+            assert!(!line.contains(leaked), "{line}");
+        }
+        let v: serde_json::Value = serde_json::from_str(line).expect("still valid JSON");
+        assert_eq!(v["fields"]["repo"], "~/Code/app");
+        assert_eq!(v["fields"]["account"], "[EMAIL]");
     }
 
     #[test]
