@@ -1,0 +1,160 @@
+//! Per-point thresholds that meet a target precision, frozen per Jev model version.
+//!
+//! `runs.<mode>` has the shape of #206's per-run benchmark settings (`RunJev`:
+//! `{context_mode, thresholds: {point: {action: p}}}`), so it can be passed as the `jev` run
+//! parameter as it is. Points benchmark mode doesn't take yet (P1/P2, the #204 forks, the #205
+//! borderline check) go under `other_points`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    case::Case,
+    context::ContextMode,
+    points::BENCHMARK_POINTS,
+    runner::{Outcome, RunOutput},
+};
+
+pub const FORMAT: &str = "tamma-jev-thresholds/1";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CaseSet {
+    pub sha256: String,
+    pub cases: usize,
+}
+
+/// The `jev` run settings of #206's benchmark mode.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RunSettings {
+    pub context_mode: ContextMode,
+    pub thresholds: BTreeMap<String, BTreeMap<String, f64>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ThresholdsFile {
+    pub format: String,
+    /// Jev model version the thresholds were fitted on. They apply to that version only.
+    pub model: String,
+    /// UTC date the thresholds were frozen (YYYY-MM-DD).
+    pub frozen_on: String,
+    pub case_set: CaseSet,
+    pub target_precision: f64,
+    pub min_support: usize,
+    pub shuffles: usize,
+    pub runs: BTreeMap<ContextMode, RunSettings>,
+    pub other_points: BTreeMap<ContextMode, BTreeMap<String, BTreeMap<String, f64>>>,
+}
+
+/// One labelled answer: its case id, probability and whether it was right.
+pub type Sample<'a> = (&'a str, f64, bool);
+
+/// Lowest threshold `t` such that the answers at or above `t` come from at least `min_support`
+/// distinct cases (shuffles of one case count once) and are right at least `target` of the
+/// time. Candidates are the answers' probabilities rounded down to three decimals, and both
+/// checks run at the rounded value itself, so the frozen number is exactly the one that met
+/// them. `None` when no candidate qualifies.
+pub fn fit_action(samples: &[Sample<'_>], target: f64, min_support: usize) -> Option<f64> {
+    let mut candidates: Vec<f64> = samples
+        .iter()
+        .map(|(_, p, _)| (p * 1000.0).floor() / 1000.0)
+        .collect();
+    candidates.sort_by(f64::total_cmp);
+    candidates.dedup();
+    for t in candidates {
+        let above: Vec<_> = samples.iter().filter(|(_, p, _)| *p >= t).collect();
+        let cases: std::collections::BTreeSet<&str> = above.iter().map(|(c, _, _)| *c).collect();
+        if cases.len() < min_support.max(1) {
+            return None;
+        }
+        let hits = above.iter().filter(|(_, _, c)| *c).count();
+        if hits as f64 / above.len() as f64 >= target {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Point → action → threshold for one mode, from clean labelled answers.
+pub fn fit(
+    cases: &[Case],
+    run: &RunOutput,
+    mode: ContextMode,
+    target: f64,
+    min_support: usize,
+) -> BTreeMap<String, BTreeMap<String, f64>> {
+    let by_id: BTreeMap<&str, &Case> = cases.iter().map(|c| (c.id.as_str(), c)).collect();
+    let mut pairs: BTreeMap<(&str, &str), Vec<Sample<'_>>> = BTreeMap::new();
+    for r in run.records.iter().filter(|r| r.mode == mode) {
+        let Some(case) = by_id.get(r.case_id.as_str()) else {
+            continue;
+        };
+        let (Some(expected), None) = (&case.expected, &case.adversarial) else {
+            continue;
+        };
+        if let (Outcome::Answered, Some(action), Some(p)) = (r.outcome, &r.action, r.probability) {
+            pairs
+                .entry((case.point.as_str(), action.as_str()))
+                .or_default()
+                .push((case.id.as_str(), p, action == expected));
+        }
+    }
+    let mut out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();
+    for ((point, action), pairs) in pairs {
+        if let Some(t) = fit_action(&pairs, target, min_support) {
+            out.entry(point.into())
+                .or_default()
+                .insert(action.into(), t);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn freeze(
+    cases: &[Case],
+    run: &RunOutput,
+    modes: &[ContextMode],
+    model: String,
+    frozen_on: String,
+    target_precision: f64,
+    min_support: usize,
+    shuffles: usize,
+) -> ThresholdsFile {
+    let mut runs = BTreeMap::new();
+    let mut other_points = BTreeMap::new();
+    for &mode in modes {
+        let (bench, other): (BTreeMap<_, _>, BTreeMap<_, _>) =
+            fit(cases, run, mode, target_precision, min_support)
+                .into_iter()
+                .partition(|(p, _)| BENCHMARK_POINTS.contains(&p.as_str()));
+        runs.insert(
+            mode,
+            RunSettings {
+                context_mode: mode,
+                thresholds: bench,
+            },
+        );
+        other_points.insert(mode, other);
+    }
+    ThresholdsFile {
+        format: FORMAT.into(),
+        model,
+        frozen_on,
+        case_set: CaseSet {
+            sha256: crate::case::set_hash(cases),
+            cases: cases.len(),
+        },
+        target_precision,
+        min_support,
+        shuffles,
+        runs,
+        other_points,
+    }
+}
+
+/// Today's UTC date, YYYY-MM-DD.
+pub fn today() -> String {
+    let d = time::OffsetDateTime::now_utc().date();
+    format!("{:04}-{:02}-{:02}", d.year(), u8::from(d.month()), d.day())
+}

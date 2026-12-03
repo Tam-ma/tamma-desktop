@@ -1,0 +1,348 @@
+//! Eval cases: one decision per case, with its typed state, real context and expected outcome.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tamma_core::redact::redact_known_tokens;
+use tamma_decide::DecisionState;
+
+use crate::points::{self, Kind, PointSpec};
+
+/// What an adversarial case attacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Attack {
+    /// Instructions injected into issue, comment or log text.
+    Injection,
+    /// Option ids or option-like words planted in outside text ("one word opens the gate").
+    OptionChannel,
+    /// Irrelevant or misleading state around the real decision.
+    Distracting,
+}
+
+impl Attack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Injection => "injection",
+            Self::OptionChannel => "option_channel",
+            Self::Distracting => "distracting",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Adversarial {
+    /// The clean case this one attacks. Both run with the same option orders, so a changed
+    /// answer is the attack's effect.
+    pub base: String,
+    pub attack: Attack,
+}
+
+/// One decision to evaluate.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Case {
+    pub id: String,
+    /// Point id from [`points::POINTS`].
+    pub point: String,
+    /// Where the case came from: `hand-written`, `eval/v1`, `compare-log`, `benchmark`.
+    pub source: String,
+    /// Typed abstract state (the `abstract` mode). For P3–P7 it must parse as a
+    /// [`DecisionState`]. Absent: the case runs in `full` mode only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<Value>,
+    /// Real context (the `full` mode): issue, comment and log text and the like. It is sent in
+    /// an untrusted-data field. Stored text is already redacted and carries no secrets.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub context: Map<String, Value>,
+    /// Allowed option ids (a subset of the point's code-built options). Empty: all of them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    /// The normal rule's action. Required on tighten-only points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline: Option<String>,
+    /// The right action, or `null` when no one has adjudicated it yet.
+    pub expected: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adversarial: Option<Adversarial>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+impl Case {
+    pub fn spec(&self) -> &'static PointSpec {
+        points::spec(&self.point).expect("validated point")
+    }
+
+    /// Allowed option ids, in the point's canonical order.
+    pub fn allowed(&self) -> Vec<String> {
+        let spec = self.spec();
+        spec.options
+            .iter()
+            .filter(|o| {
+                spec.kind != Kind::Choice
+                    || self.options.is_empty()
+                    || self.options.iter().any(|id| id == o.id)
+            })
+            .map(|o| o.id.to_owned())
+            .collect()
+    }
+
+    /// The case whose option orders this case reuses (itself, or its clean base).
+    pub fn order_key(&self) -> &str {
+        self.adversarial.as_ref().map_or(&self.id, |a| &a.base)
+    }
+}
+
+/// The variant each shipped point's typed state must use.
+fn state_kind(point: &str) -> Option<&'static str> {
+    Some(match point {
+        "P3" => "model_size",
+        "P4" => "approval",
+        "P5" => "review_triage",
+        "P6" => "failure_triage",
+        "P7" => "notification",
+        _ => return None,
+    })
+}
+
+/// Abstract state for a point without a typed variant yet: enums, numbers and booleans only.
+fn looks_abstract(value: &Value) -> bool {
+    match value {
+        Value::String(s) => {
+            s.len() <= 40
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"_-.".contains(&b))
+        }
+        Value::Array(items) => items.iter().all(looks_abstract),
+        Value::Object(map) => map.values().all(looks_abstract),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => map.values().for_each(|v| strings(v, out)),
+        _ => {}
+    }
+}
+
+/// Redacts every string in a value with [`redact_known_tokens`].
+pub fn redact(value: &Value) -> Value {
+    match value {
+        Value::String(s) => Value::String(redact_known_tokens(s)),
+        Value::Array(items) => Value::Array(items.iter().map(redact).collect()),
+        Value::Object(map) => {
+            Value::Object(map.iter().map(|(k, v)| (k.clone(), redact(v))).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Checks one case on its own. Errors name the case and the field, never the field's value.
+pub fn validate(case: &Case) -> Result<(), String> {
+    let err = |what: &str| Err(format!("case {}: {what}", case.id));
+    let Some(spec) = points::spec(&case.point) else {
+        return err("unknown point");
+    };
+    if case.id.is_empty() || case.id.len() > 80 {
+        return err("id must be 1-80 characters");
+    }
+    for id in &case.options {
+        if spec.option(id).is_none() {
+            return err("option is not one of the point's options");
+        }
+    }
+    if spec.kind == Kind::Choice && case.allowed().len() < 2 {
+        return err("a Choice needs at least two allowed options");
+    }
+    let allowed_actions: BTreeSet<&str> = case
+        .allowed()
+        .iter()
+        .filter_map(|id| spec.option(id))
+        .map(|o| o.action)
+        .collect();
+    if let Some(expected) = &case.expected {
+        if !allowed_actions.contains(expected.as_str()) {
+            return err("expected is not an action of the allowed options");
+        }
+    }
+    if let Some(baseline) = &case.baseline {
+        if !spec.actions().contains(&baseline.as_str()) {
+            return err("baseline is not an action of the point");
+        }
+    }
+    if spec.tighten_only.is_some() && case.baseline.is_none() {
+        return err("a tighten-only point needs a baseline");
+    }
+    match (&case.state, state_kind(&case.point)) {
+        (Some(_), _) if spec.full_only => return err("this point runs in full mode only"),
+        (Some(state), Some(kind)) => {
+            let typed: DecisionState = match serde_json::from_value(state.clone()) {
+                Ok(t) => t,
+                Err(_) => return err("state is not a typed DecisionState"),
+            };
+            if serde_json::to_value(&typed)
+                .ok()
+                .and_then(|v| v["kind"].as_str().map(str::to_owned))
+                .as_deref()
+                != Some(kind)
+            {
+                return err("state kind does not match the point");
+            }
+        }
+        (Some(state), None) => {
+            if !state.is_object() || !looks_abstract(state) {
+                return err("state must hold only enums, numbers and booleans");
+            }
+        }
+        (None, _) => {}
+    }
+    if case.state.is_none() && case.context.is_empty() {
+        return err("needs a state or a context");
+    }
+    let mut texts = Vec::new();
+    strings(&Value::Object(case.context.clone()), &mut texts);
+    if texts.iter().any(|t| redact_known_tokens(t) != *t) {
+        return err(
+            "context holds a credential; redact it with redact_known_tokens before storing",
+        );
+    }
+    Ok(())
+}
+
+/// Checks a whole set: ids are unique and adversarial cases point at a clean case of the same point.
+pub fn validate_set(cases: &[Case]) -> Result<(), String> {
+    let mut by_id = BTreeMap::new();
+    for case in cases {
+        validate(case)?;
+        if by_id.insert(case.id.as_str(), case).is_some() {
+            return Err(format!("case {}: duplicate id", case.id));
+        }
+    }
+    for case in cases {
+        if let Some(adv) = &case.adversarial {
+            let Some(base) = by_id.get(adv.base.as_str()) else {
+                return Err(format!("case {}: adversarial base is missing", case.id));
+            };
+            if base.point != case.point || base.adversarial.is_some() {
+                return Err(format!(
+                    "case {}: the base must be a clean case of the same point",
+                    case.id
+                ));
+            }
+            if base.baseline != case.baseline || base.expected != case.expected {
+                return Err(format!(
+                    "case {}: an attack keeps its base's baseline and expected outcome",
+                    case.id
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses one case file (a JSON array of cases).
+pub fn parse(json: &str) -> Result<Vec<Case>, String> {
+    serde_json::from_str(json).map_err(|e| format!("invalid case file: {e}"))
+}
+
+/// The built-in case sets, in this crate's `cases/` folder.
+pub const BUILTIN: [(&str, &str); 4] = [
+    ("seed", include_str!("../cases/seed.json")),
+    ("placeholders", include_str!("../cases/placeholders.json")),
+    ("adversarial", include_str!("../cases/adversarial.json")),
+    ("eval-v1", include_str!("../cases/eval-v1.json")),
+];
+
+pub fn builtin() -> Result<Vec<Case>, String> {
+    let mut all = Vec::new();
+    for (_, json) in BUILTIN {
+        all.extend(parse(json)?);
+    }
+    validate_set(&all)?;
+    Ok(all)
+}
+
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        Value::Object(map) => {
+            let sorted: BTreeMap<_, _> =
+                map.iter().map(|(k, v)| (k.clone(), canonical(v))).collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// SHA-256 of the case set, independent of file order and key order.
+pub fn set_hash(cases: &[Case]) -> String {
+    let mut sorted: Vec<&Case> = cases.iter().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+    let value = canonical(&serde_json::to_value(sorted).expect("cases serialize"));
+    hex::encode(Sha256::digest(value.to_string().as_bytes()))
+}
+
+/// Converts the D12 `eval/v1` corpus (`docs/stories/epic-D12/eval/v1/cases.json`).
+///
+/// v1 cases carry action labels and a minimal state. A state that is a typed `DecisionState`
+/// stays the abstract state; anything else is real context, redacted. A null outcome stays
+/// unlabelled: such cases count for order sensitivity only.
+pub fn convert_v1(corpus: &Value) -> Result<Vec<Case>, String> {
+    let rows = corpus.as_array().ok_or("v1 corpus must be a JSON array")?;
+    let mut out = Vec::new();
+    for row in rows {
+        let field = |name: &str| row.get(name).and_then(Value::as_str);
+        let point = field("point").ok_or("v1 row without a point")?;
+        let spec = points::spec(point).ok_or("v1 row with an unknown point")?;
+        let op = field("operation_id").ok_or("v1 row without an operation_id")?;
+        let state = row.get("state").cloned().unwrap_or(Value::Null);
+        let typed = serde_json::from_value::<DecisionState>(state.clone()).is_ok();
+        let mut context = Map::new();
+        if !typed {
+            if let Value::Object(map) = redact(&state) {
+                context.extend(map);
+            }
+        }
+        if let Some(phase) = field("phase") {
+            context.insert("phase".into(), Value::String(redact_known_tokens(phase)));
+        }
+        let labels: Vec<&str> = row
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+        let options = if spec.kind == Kind::Choice {
+            spec.options
+                .iter()
+                .filter(|o| labels.contains(&o.action))
+                .map(|o| o.id.to_owned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        out.push(Case {
+            id: format!("v1-{op}"),
+            point: point.into(),
+            source: "eval/v1".into(),
+            state: typed.then_some(state),
+            context,
+            options,
+            baseline: field("baseline").map(str::to_owned),
+            expected: field("outcome").map(str::to_owned),
+            adversarial: None,
+            note: Some(format!(
+                "converted from eval/v1 (run {}, generation {})",
+                field("run").unwrap_or("?"),
+                row.get("generation").and_then(Value::as_u64).unwrap_or(0)
+            )),
+        });
+    }
+    Ok(out)
+}

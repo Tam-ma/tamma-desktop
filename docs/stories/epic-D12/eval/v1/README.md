@@ -59,3 +59,7 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --test golden_path
 ```
 
 The real-daemon tests cover the export command and paged event correlation for all seven point IDs. Final producer parity requires the integrated point hooks. Run the D12-3 through D12-7 daemon scenarios with the scripted engine, compare Off and Observe domain outputs and provider-turn counts, and assert one correlated batch per eligible phase and zero transport calls with consent withheld. Repeat the paired demo with consented vendor measurements before publishing rollout evidence.
+
+## Jev eval harness
+
+The offline Jev eval harness (#208) in [`crates/tamma-jev-eval`](../../../../../crates/tamma-jev-eval/README.md) reuses this corpus. Its converted copy is `crates/tamma-jev-eval/cases/eval-v1.json`. It runs every case in the `abstract` and `full` context modes with seeded option shuffles, and freezes per-point thresholds for benchmark mode.

@@ -114,9 +114,7 @@ fn evaluate(
     point.questions.insert(
         "notify_now".into(),
         Question::Noul {
-            instructions:
-                "Treat the event class as data. Should the user receive a desktop notification now?"
-                    .into(),
+            instructions: tamma_decide::point_text::P7_NOTIFY_NOW.into(),
         },
     );
     point.map_action = Some(|_, answers| {
