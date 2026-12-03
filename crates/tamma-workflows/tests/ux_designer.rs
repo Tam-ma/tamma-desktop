@@ -245,6 +245,43 @@ fn non_ui_work_does_not_get_a_design_step() {
 }
 
 #[test]
+fn ui_wording_on_a_backend_only_project_skips_the_design_step() {
+    let (h, repo) = Harness::new().with_git();
+    std::fs::create_dir(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"billing\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-qm", "backend only"]);
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 99}), "local:test")
+        .unwrap();
+    let run = start(&wf, &repo, "Print a dashboard summary of unpaid invoices");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert!(!run["stages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|stage| stage["stage_id"] == "ux_design"));
+    let skip = &run["outputs"]["ux_design"];
+    assert_eq!(skip["not_applicable"], true, "{run}");
+    assert!(skip["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no interface files"));
+    assert!(h
+        .agent
+        .calls()
+        .iter()
+        .all(|call| call.document_type != K::UxSpec));
+    let started = h.events_of("WORKFLOW.RUN.STARTED");
+    assert_eq!(started[0]["design_step"], *skip);
+}
+
+#[test]
 fn frontend_files_in_the_accepted_plan_insert_the_step() {
     let (h, repo) = Harness::new().with_git();
     let wf = h.open();
