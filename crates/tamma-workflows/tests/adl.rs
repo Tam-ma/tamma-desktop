@@ -361,38 +361,103 @@ fn missing_test_command_explains_how_to_resume_work() {
     }
 }
 
-#[test]
-fn rejected_and_exhausted_diff_reviews_block_publication() {
+fn push_reviews(h: &Harness, verdicts: &[&str]) {
     use tamma_workflows::ports::Scripted;
-    for (verdict, revisions) in [("reject", 0), ("request_changes", 2)] {
+    // The plan receives the first review. All subsequent reviews target code.
+    for verdict in std::iter::once(&"approve").chain(verdicts) {
+        let issues = if *verdict == "approve" {
+            vec![]
+        } else {
+            vec![
+                json!({"id": "overflow", "severity": "major", "category": "correctness", "description": "The invoice total can overflow.", "proposedAction": "Use checked addition."}),
+            ]
+        };
+        h.agent.push(
+            K::Review,
+            Scripted::Review {
+                verdict: (*verdict).into(),
+                issues,
+            },
+        );
+    }
+}
+
+fn fixes(h: &Harness) -> Vec<ImplementRequest> {
+    h.implementer
+        .calls()
+        .into_iter()
+        .filter(|r| r.phase == ImplementPhase::Fix)
+        .collect()
+}
+
+#[test]
+fn a_rejected_diff_gets_a_fix_round_with_the_review_findings() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    push_reviews(&h, &["reject", "approve"]);
+    let run = adl(&wf, &repo, false);
+    assert_eq!(run["status"], "completed", "{run}");
+    let fixes = fixes(&h);
+    assert_eq!(fixes.len(), 1);
+    let review = fixes[0].diagnosis.as_ref().unwrap();
+    assert_eq!(review["verdict"], "reject");
+    assert_eq!(review["issues"][0]["id"], "overflow");
+}
+
+#[test]
+fn exhausted_diff_reviews_ask_the_person_instead_of_ending_the_run() {
+    for verdict in ["reject", "request_changes"] {
         let (h, repo) = Harness::new().with_git();
         let wf = h.open();
         wf.governance_dial_set(json!({"value":100}), "local:test")
             .unwrap();
-        // The plan receives the first review. All subsequent reviews target code.
-        for decision in
-            std::iter::once("approve").chain(std::iter::repeat_n(verdict, revisions + 1))
-        {
-            h.agent.push(
-                K::Review,
-                Scripted::Review {
-                    verdict: decision.into(),
-                    issues: vec![],
-                },
-            );
-        }
+        // max_rounds is 2: the first review and two fix rounds all want changes.
+        push_reviews(&h, &[verdict, verdict, verdict, "approve"]);
         let run = adl(&wf, &repo, false);
-        assert_eq!(run["status"], "rejected", "{run}");
-        assert_eq!(
-            h.implementer
-                .calls()
-                .iter()
-                .filter(|r| r.phase == ImplementPhase::Fix)
-                .count(),
-            revisions
-        );
+        let id = run["workflow_id"].as_str().unwrap();
+        assert_eq!(run["status"], "waiting", "{verdict}: {run}");
+        assert_eq!(fixes(&h).len(), 2, "{verdict}");
         assert!(h.forge.performed().is_empty());
+        let task = pending_task(&wf, id);
+        assert_eq!(task["kind"], "escalation", "{task}");
+        assert!(!h.events_of("WORKFLOW.LIFECYCLE.ESCALATED").is_empty());
+
+        // The person grants one more round; the next review approves and the run completes.
+        respond(
+            &wf,
+            &task,
+            "request_revision",
+            json!({"feedback": "Keep the invoice output unchanged."}),
+        );
+        let run = status(&wf, id);
+        assert_eq!(run["status"], "completed", "{verdict}: {run}");
+        let fixes = fixes(&h);
+        assert_eq!(fixes.len(), 3, "{verdict}");
+        let review = fixes[2].diagnosis.as_ref().unwrap();
+        assert_eq!(
+            review["personFeedback"],
+            "Keep the invoice output unchanged."
+        );
+        assert_eq!(review["issues"][0]["id"], "overflow");
     }
+}
+
+#[test]
+fn the_person_can_stop_work_the_reviewer_keeps_rejecting() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value":100}), "local:test")
+        .unwrap();
+    push_reviews(&h, &["reject", "reject", "reject"]);
+    let run = adl(&wf, &repo, false);
+    let id = run["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation", "{task}");
+    respond(&wf, &task, "reject", json!({}));
+    assert_eq!(status(&wf, id)["status"], "rejected");
+    assert!(h.forge.performed().is_empty());
 }
 
 #[test]
