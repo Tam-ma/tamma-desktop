@@ -522,11 +522,16 @@ fn approving_the_done_check_before_the_tutorial_runs_it_and_completes() {
     let (h, repo) = Harness::new().with_git();
     let (wf, id, task) = run_to_completion_hold(&h, &repo);
     let r = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
+    // At most the not-done question remains, never the tutorial's.
     assert!(wf.task_inbox(json!({"workflow_id": id})).unwrap()["tasks"]
         .as_array()
         .unwrap()
-        .is_empty());
+        .iter()
+        .all(|t| t["subject"]["kind"] == "not_done"));
 }
 
 #[test]
@@ -551,13 +556,14 @@ fn finishing_the_tutorial_lets_a_held_done_check_run_without_a_stale_question() 
     let (wf, id, _task) = run_to_completion_hold(&h, &repo);
     wf.governance_tutorial_complete(complete(75), "local-uid:501")
         .unwrap();
-    let out = wf.drive(&id).unwrap();
-    assert_eq!(status(&wf, &id)["status"], "completed", "{out:?}");
+    wf.drive(&id).unwrap();
+    common::assert_ended(&status(&wf, &id));
     assert!(
         wf.task_inbox(json!({"workflow_id": id})).unwrap()["tasks"]
             .as_array()
             .unwrap()
-            .is_empty(),
+            .iter()
+            .all(|t| t["subject"]["kind"] == "not_done"),
         "the held question was closed"
     );
 }
@@ -634,10 +640,10 @@ fn an_escalated_done_check_waits_for_its_answer() {
         // Answering it decides.
         let esc = pending_task(&wf, &id);
         let r = respond(&wf, &esc, "accept", json!({}));
-        assert_eq!(
-            r["workflow"]["status"], "completed",
-            "finish_first={finish_first}: {r}"
-        );
+        common::assert_ended(&common::status(
+            &wf,
+            r["workflow"]["workflow_id"].as_str().unwrap(),
+        ));
     }
 }
 

@@ -155,7 +155,7 @@ fn failures_in_a_row(tx: &Connection, project: &str) -> Result<i64> {
            AND seq > COALESCE((SELECT MAX(seq) FROM orc_messages
                                WHERE project_id = ?1
                                  AND ((channel = 'chat' AND kind = 'user')
-                                      OR (channel = 'run' AND kind = 'run.completed'))), 0)",
+                                      OR (channel = 'run' AND kind IN ('run.completed', 'run.not_done')))), 0)",
         [project],
         |r| r.get(0),
     )?)
@@ -192,6 +192,67 @@ pub(crate) fn run_completed(
         [id],
     )?;
     Ok(())
+}
+
+/// Records, in the transaction that holds a run as not done, that it is not done: a noted
+/// message for the Orchestrator (so its next turn cannot report the run as finished) and a
+/// Tamma message in the project's thread. `message` names failed check ids only.
+pub(crate) fn run_not_done(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    message: &str,
+    now: &str,
+) -> Result<()> {
+    // The thread hears it whoever started the run; the Orchestrator only about its own runs.
+    if orc_run(wf) {
+        let id = record_message(
+            tx,
+            &OrcMessage {
+                channel: "run",
+                direction: "inbound",
+                project_id: &wf.project_id,
+                kind: "run.not_done",
+                body: json!({
+                    "text": format!(
+                        "Run {} is not done. Its own checks failed ({message}); it waits for the person. Do not report it as done or completed.",
+                        wf.workflow_id
+                    ),
+                    "workflow_id": wf.workflow_id,
+                }),
+                correlation_id: Some(&wf.workflow_id),
+                causation_id: Some(&wf.workflow_id),
+            },
+            now,
+        )?;
+        tx.execute(
+            "UPDATE orc_messages SET state = 'noted' WHERE message_id = ?1",
+            [id],
+        )?;
+    }
+    let text = format!(
+        "{message}. This run is not done: Tamma's own checks failed, and it is waiting for you."
+    );
+    let note = record_message(
+        tx,
+        &OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id: &wf.project_id,
+            kind: "run.not_done",
+            body: json!({"text": text, "workflow_id": wf.workflow_id}),
+            correlation_id: Some(&wf.workflow_id),
+            causation_id: Some(&wf.workflow_id),
+        },
+        now,
+    )?;
+    crate::events::ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": wf.project_id, "text": text, "author": "orc", "messageId": note,
+            "kind": "run.not_done", "workflowId": wf.workflow_id}),
+    )
+    .tag("projectId", &wf.project_id)
+    .tag("workflowId", &wf.workflow_id)
+    .emit(tx)
 }
 
 /// Records a wake-up for the Orchestrator when a run it is responsible for fails (#255), in the
@@ -1078,7 +1139,15 @@ impl Workflows {
                 out.push_str(&format!("[{tag}] {line}\n"));
             }
             let mut run_stmt = c.prepare(
-                "SELECT workflow_id, definition_id, status, stage_index, graph, params, updated_at
+                "SELECT workflow_id, definition_id,
+                   CASE WHEN json_extract(escalation, '$.code') = 'not_done'
+                          OR (status = 'completed'
+                              AND json_extract(outputs, '$.completion_check.verdict') != 'all_done')
+                        THEN 'not_done'
+                        WHEN status = 'completed'
+                          AND json_extract(outputs, '$.completion_check.verdict') IS NULL
+                        THEN 'unverified' ELSE status END,
+                   stage_index, graph, params, updated_at
                  FROM workflows
                  WHERE project_id = ?1
                  ORDER BY updated_at DESC, created_at DESC, workflow_id DESC
@@ -1107,7 +1176,10 @@ impl Workflows {
                             Some(s) => format!("active ({status}, stage: {s})"),
                             None => format!("active ({status})"),
                         },
-                        "completed" | "dry_run_completed" => "completed".to_owned(),
+                        "completed" => "completed".to_owned(),
+                        "dry_run_completed" => "dry run finished (nothing landed; not done)".to_owned(),
+                        "unverified" => "finished, but not verified as done".to_owned(),
+                        "not_done" => "NOT done (its own completion checks failed; never report it as done)".to_owned(),
                         "failed" => "failed".to_owned(),
                         "rejected" => "failed (rejected)".to_owned(),
                         "cancelled" => "cancelled".to_owned(),

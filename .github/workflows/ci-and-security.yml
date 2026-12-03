@@ -245,6 +245,8 @@ jobs:
       - run: cargo clippy --locked -p tamma-core -p tammad --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
+      # A Desktop-launched daemon stops with its app on Windows (real binary, real parent).
+      - run: cargo test --locked -p tammad --test process_windows
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and

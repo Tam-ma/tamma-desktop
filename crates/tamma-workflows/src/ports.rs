@@ -51,6 +51,9 @@ pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
 pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
+/// A step that stopped because the daemon is stopping: the run is not failed, it goes on
+/// after the restart.
+pub const DAEMON_STOPPING: &str = "WORKFLOW.DAEMON_STOPPING";
 /// Marks the wait details (JSON) at the end of a [`WAITING_FOR_LIMITS`] message, so they
 /// survive the message prefixes stages add.
 const LIMITS_WAIT_MARKER: &str = " limits-wait:";
@@ -1082,7 +1085,7 @@ impl ProcessRunner {
             "GOPATH",
             "GOCACHE",
         ] {
-            if let Some(value) = std::env::var_os(key) {
+            if let Some(value) = tamma_core::tool_path::var_os(key) {
                 cmd.env(key, value);
             }
         }
@@ -1199,9 +1202,9 @@ impl CommandRunner for ScriptedRunner {
             exit_code: Some(if pass { 0 } else { 1 }),
             timed_out: false,
             output_tail: if pass {
-                "test result: ok".into()
+                "test result: ok. 1 passed; 0 failed".into()
             } else {
-                "test result: FAILED (1 failed)".into()
+                "test result: FAILED. 0 passed; 1 failed".into()
             },
         }
     }

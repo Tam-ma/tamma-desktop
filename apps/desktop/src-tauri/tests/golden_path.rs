@@ -337,8 +337,16 @@ async fn verify_completion(
     )
     .unwrap();
     std::fs::write(repo.join("lint.js"), "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');").unwrap();
-    let mut regression_test =
-        String::from("require('node:assert/strict').equal(require('./page')(25,10),3);");
+    // The project's test command runs every `*.test.js` file, as a real project's runner does:
+    // the change adds a test file, never edits the command Tamma's own check runs.
+    std::fs::write(
+        repo.join("test.js"),
+        "global.test = (name, fn) => fn();\nfor (const f of require('fs').readdirSync('.').filter((f) => f.endsWith('.test.js'))) require('./' + f);\n",
+    )
+    .unwrap();
+    let mut regression_test = String::from(
+        "test('pageCount(25,10) returns three pages', () => {\n  require('node:assert/strict').equal(require('./page')(25,10),3);\n});\n",
+    );
     if failure == Some("tests_on_base") {
         regression_test.push_str("if(require('child_process').execSync('git rev-parse --abbrev-ref HEAD').toString().trim()==='HEAD') process.exit(1);");
     }
@@ -413,7 +421,7 @@ async fn verify_completion(
         call(&mut c, "governance.dial.set", json!({"value": 24})).await;
     }
     for (path, file) in [
-        ("project.test_command", "regression.test.js"),
+        ("project.test_command", "test.js"),
         ("project.lint_command", "lint.js"),
     ] {
         call(
@@ -426,9 +434,9 @@ async fn verify_completion(
     progress("registering provider fixtures");
     fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"missing_request": failure == Some("ask_completed"), "diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
         {"match":"Use the tool results above","reply":{"message":if dial.is_some() {"Work started."} else {"Ready for approval."}}},
-        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}}},
+        {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":regression_test}},
-        {"match":"Implement the plan and make","approval":"Bash","command":"node regression.test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
+        {"match":"Implement the plan and make","approval":"Bash","command":"node test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
         {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
@@ -662,8 +670,10 @@ async fn verify_completion(
     if !remote && !dirty_root {
         // The merge is allowed (by the dial, or by the person's approval) and the person's
         // checkout is clean and on `main`: Tamma fast-forwards it with `git merge --ff-only`
-        // (#217).
-        assert_eq!(result["status"], "completed", "{result}");
+        // (#217). A run whose own checks then fail is held as not done (checked below).
+        if failure.is_none() {
+            assert_eq!(result["status"], "completed", "{result}");
+        }
         assert_eq!(
             result["outputs"]["merge"]["root_fast_forward"],
             json!({"fast_forwarded": true}),
@@ -677,8 +687,12 @@ async fn verify_completion(
         assert_eq!(git(&repo, &["status", "--porcelain=v1", "-uno"]), "");
     } else if !remote {
         // The person's checkout has uncommitted changes, so Tamma does not write it: the run is
-        // ready to merge, says why, and the checkout is untouched.
-        assert_eq!(result["status"], "completed", "{result}");
+        // ready to merge, says why, and the checkout is untouched. Its work has not landed, so
+        // it is held as not done (never `completed`) until the person merges it.
+        assert_eq!(result["status"], "escalated", "{result}");
+        assert_eq!(result["escalation"]["code"], "not_done", "{result}");
+        // Its not-done question is the person's second card, after the merge approval.
+        expected_cards.push(result["escalation"]["task_id"].clone());
         let check = &result["completion_check"];
         assert_eq!(check["verdict"], "ready_to_merge", "{check}");
         assert_eq!(
@@ -722,8 +736,15 @@ async fn verify_completion(
         };
     }
     let check = &result["completion_check"];
-    assert_eq!(result["status"], "completed", "{result}");
     if let Some(failed) = failure {
+        // Not done: held for the person with the failed checks, never `completed`.
+        assert_eq!(result["status"], "escalated", "{result}");
+        assert_eq!(result["escalation"]["code"], "not_done", "{result}");
+        assert_eq!(
+            result["escalation"]["message"],
+            format!("Not done: {failed}"),
+            "{result}"
+        );
         assert_eq!(check["verdict"], "not_finished", "{check}");
         let failures: Vec<_> = check["checks"]
             .as_array()
@@ -749,7 +770,9 @@ async fn verify_completion(
     }
     assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(check["verdict"], "all_done", "{check}");
-    assert_eq!(check["checks"].as_array().unwrap().len(), 7);
+    // The seven landing checks and the four done gates (tests kept, test count, acceptance
+    // criteria, named run commands).
+    assert_eq!(check["checks"].as_array().unwrap().len(), 11);
     assert!(result["escalation"].is_null());
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
@@ -891,7 +914,7 @@ async fn verify_completion(
     if !remote {
         assert_eq!(git(&repo, &["rev-parse", "main"]), state["head"]);
         assert!(Command::new("node")
-            .arg("regression.test.js")
+            .arg("test.js")
             .current_dir(&repo)
             .status()
             .unwrap()

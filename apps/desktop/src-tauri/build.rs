@@ -25,6 +25,7 @@ fn main() {
             "task_focus",
             "daemon_call",
             "pick_account_folder",
+            "pick_tool_binary",
             "inherited_account_folders",
             "gh_cli_status",
             "connector_connect_gh_cli",

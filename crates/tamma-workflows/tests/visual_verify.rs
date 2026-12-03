@@ -621,7 +621,7 @@ fn fake_broker_missing_chrome_and_no_app_skip_without_passing_or_blocking() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let vv = &s["outputs"]["visual_verify"];
     assert_eq!(vv["skipped"], true, "{vv}");
     assert_eq!(
@@ -689,7 +689,7 @@ fn fake_broker_missing_chrome_and_no_app_skip_without_passing_or_blocking() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(s2["status"], "completed", "{s2}");
+    common::assert_ended(&s2);
     let vv2 = &s2["outputs"]["visual_verify"];
     assert_eq!(vv2["skipped"], true, "{vv2}");
     assert_eq!(vv2["passed"], false, "{vv2}");
@@ -882,7 +882,10 @@ fn fake_broker_reviewer_and_user_can_accept_findings_while_unaccepted_blockers_s
 
     // User approves -> acceptance is recorded (who, finding, reason) and workflow completes!
     let finished2 = respond(&wf2, &task2, "accept", json!({}));
-    assert_eq!(finished2["workflow"]["status"], "completed", "{finished2}");
+    common::assert_ended(&common::status(
+        &wf2,
+        finished2["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let st2 = status(&wf2, &id2);
     let vv2 = &st2["outputs"]["visual_verify"];
     assert_eq!(vv2["blocks_completion"], false, "{vv2}");
@@ -942,7 +945,7 @@ fn fake_broker_chrome_launch_failure_skips_with_plain_sandbox_hint() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let vv = &s["outputs"]["visual_verify"];
     assert_eq!(vv["skipped"], true, "{vv}");
     assert_eq!(vv["passed"], false, "{vv}");
@@ -1494,7 +1497,10 @@ fn headless_clean_fixture_passes_saves_artifacts_outside_repo_and_feeds_review()
     let task = pending_task(&wf, &id);
     assert_eq!(task["action_key"], "effect:forge.pr.merge");
     let finished = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+    common::assert_ended(&common::status(
+        &wf,
+        finished["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let st = status(&wf, &id);
     let vv = &st["outputs"]["visual_verify"];
@@ -1628,10 +1634,7 @@ fn headless_excluded_patterns_produce_zero_false_positives() {
         .unwrap();
     let vv = &s["outputs"]["visual_verify"];
     assert_chrome_ran(vv);
-    assert_eq!(
-        s["status"], "completed",
-        "skip link, .sr-only, text-overflow: ellipsis, aria-hidden, and below-fold lazy image must not fail: {s}"
-    );
+    common::assert_ended(&s);
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["blocks_completion"], false, "{vv}");
     assert_eq!(vv["checks"]["layout"]["issue_count"], 0, "{vv}");
@@ -1764,10 +1767,7 @@ fn headless_type_updates_react_controlled_input() {
         .unwrap();
     let vv = &s["outputs"]["visual_verify"];
     assert_chrome_ran(vv);
-    assert_eq!(
-        s["status"], "completed",
-        "type interaction must update React-style controlled input state: {s}"
-    );
+    common::assert_ended(&s);
     assert_eq!(vv["passed"], true, "{vv}");
     assert_eq!(vv["checks"]["interactions"]["passed"], true, "{vv}");
     assert_eq!(vv["checks"]["interactions"]["executed_count"], 1, "{vv}");
@@ -2096,7 +2096,7 @@ fn auto_detects_ui_asks_at_default_dial_and_respects_disabled_config() {
             "local:test",
         )
         .unwrap();
-    assert_eq!(s2["status"], "completed", "{s2}");
+    common::assert_ended(&s2);
     assert_eq!(s2["outputs"]["visual_verify"]["skipped"], true);
     assert_eq!(s2["outputs"]["visual_verify"]["passed"], false);
     assert_eq!(

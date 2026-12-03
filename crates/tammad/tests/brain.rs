@@ -813,8 +813,8 @@ async fn chat_approval_starts_a_cloud_playbook_in_the_project_dock() {
         loop {
             let s = c.call("workflow.status", query.clone()).await.unwrap();
             if s["status"] != "running" {
-                assert_eq!(s["status"], "completed", "{s}");
                 assert_eq!(s["completion_check"]["verdict"], "not_finished");
+                common::assert_ended(&s);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

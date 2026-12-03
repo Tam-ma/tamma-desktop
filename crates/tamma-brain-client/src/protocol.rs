@@ -531,6 +531,12 @@ pub struct StepReceipt {
     /// `desktop-requirements` stages: the verdict, the questions, whether new ones came up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requirements: Option<RequirementsReceipt>,
+    /// `desktop-debug` stages: closed values, opaque hypothesis ids and check counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<crate::devruns::DebugReceipt>,
+    /// `desktop-coding` stages: Desktop's own test counts, the red tests' hash, the checks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding: Option<crate::devruns::CodingReceipt>,
 }
 
 /// `desktop-requirements` step results: `assess` reports `verdict`, `ask` reports
@@ -818,6 +824,15 @@ pub struct RunSummary {
     /// `desktop-requirements`: the stage the run completed at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stage_id: Option<String>,
+    /// `desktop-debug`: the fix's patch digest.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix: Option<DocumentSummary>,
+    /// `desktop-debug`: the regression test's digest (absent without a reproduction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub regression_test: Option<DocumentSummary>,
+    /// `desktop-coding`: the run's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding: Option<crate::devruns::CodingSummary>,
 }
 
 /// Explicit terminal outcome of a completed run.

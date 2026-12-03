@@ -24,7 +24,7 @@ use tamma_workflows::{Result, WorkflowError};
 /// A Brain failure in the runtime's terms: its stable code and a fixed message. The server's
 /// own text never reaches the run, the thread or the logs (it could hold anything, an email
 /// included).
-fn remote_error(e: BrainClientError) -> WorkflowError {
+pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
     let code = e.stable_code().replacen("BRAIN.", "TAMMA_AI.", 1);
     let message = match e {
         BrainClientError::NotSignedIn => "Sign in to Tamma AI to continue.",
@@ -157,6 +157,8 @@ pub(crate) fn wire_receipt(r: &ReqReceipt) -> StepReceipt {
             new_questions: r.new_questions,
             cause_unknown: r.cause_unknown,
         }),
+        debug: None,
+        coding: None,
     }
 }
 
@@ -177,7 +179,7 @@ fn kind_str<T: serde::Serialize>(kind: &T) -> String {
         .unwrap_or_else(|| "question".into())
 }
 
-fn wait(a: &AwaitHumanDirective) -> ReqWait {
+pub(crate) fn wait(a: &AwaitHumanDirective) -> ReqWait {
     ReqWait {
         wait_id: a.wait_id.clone(),
         stage_id: a.stage_id.clone(),
@@ -251,7 +253,7 @@ fn advance(r: NextStepResponse) -> Advance {
     }
 }
 
-fn active(r: &WireActiveRun) -> ActiveRun {
+pub(crate) fn active(r: &WireActiveRun) -> ActiveRun {
     ActiveRun {
         remote_run_id: r.run_id.clone(),
         workflow_id: r.workflow_id.clone(),

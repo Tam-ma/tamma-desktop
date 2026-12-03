@@ -24,6 +24,7 @@
 pub mod auth_flow;
 pub mod client;
 pub mod device;
+pub mod devruns;
 pub mod driver;
 pub mod engine;
 pub mod error;
@@ -47,8 +48,9 @@ pub use auth_flow::{
 pub use client::{validate_brain_url, HttpSettings, RemoteWorkflowBrain};
 pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
-    build_receipt, derive_action_outcome, Artifact, CallOutcome, CallStatus, ExactCallExecutor,
-    HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, StepContext,
+    build_receipt, derive_action_outcome, Artifact, CallOutcome, CallStatus, ChildRun,
+    ExactCallExecutor, HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy,
+    RunOutcome, StepContext,
 };
 pub use engine::{token_engine, Engine, Route};
 pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};

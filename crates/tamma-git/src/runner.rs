@@ -336,6 +336,10 @@ impl<'a> GitCmd<'a> {
     fn build(&self) -> Command {
         let mut cmd = Command::new(&self.git.binary);
         cmd.current_dir(&self.cwd);
+        // The latest tool PATH (refreshed since start when a tool moved).
+        if let Some(path) = tamma_core::tool_path::current_path() {
+            cmd.env("PATH", path);
+        }
         for key in SCRUBBED_ENV {
             cmd.env_remove(key);
         }

@@ -251,8 +251,8 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     );
     accept(&mut c, &merge, "accept-merge").await;
     let result = settled(&mut c, &id).await;
-    assert_eq!(result["status"], "completed", "{result}");
     assert_eq!(result["completion_check"]["verdict"], "not_finished");
+    common::assert_ended(&result);
     assert_eq!(
         git(&repo, &["rev-parse", "main"]),
         result["outputs"]["implement"]["head"]
@@ -476,7 +476,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
         "merge gate never opened: {run} {:?}",
         mock.receipts()
     );
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     let receipts = mock.receipts();
     assert_eq!(receipts.len(), 5);
     assert!(
@@ -545,7 +545,13 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     let run = tokio::time::timeout(Duration::from_secs(45), async {
         loop {
             let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
-            if let Some(task) = inbox["tasks"].as_array().unwrap().first() {
+            // The not-done question waits for the person; it cannot be accepted.
+            if let Some(task) = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["kind"] != "not_done")
+            {
                 accept(
                     &mut c,
                     task,
@@ -573,7 +579,7 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
         json!({"id":"minor-1","severity":"minor","description":"Clarify error message."}),
     )
     .await;
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     let check = &run["completion_check"];
     assert_eq!(check["verdict"], "not_finished", "{check}");
     assert_eq!(check["summary"], "1 review comment still needs a response.");
@@ -604,7 +610,7 @@ async fn cloud_review_approved_with_a_nit_reaches_all_done() {
         json!({"id":"ISSUE-1","severity":"nit","description":"Optional polish."}),
     )
     .await;
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     assert_eq!(run["outputs"]["cloud_review"]["open_comments"], 0, "{run}");
     let check = &run["completion_check"];
     assert_eq!(check["verdict"], "all_done", "{check}");
@@ -773,7 +779,7 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     })
     .await
     .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
 
     let step_reqs: Vec<_> = mock
         .request_bodies()
@@ -874,7 +880,7 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     })
     .await
     .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
 
     let step_reqs: Vec<_> = mock
         .request_bodies()
@@ -1077,7 +1083,7 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     })
     .await
     .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
 
     let step_reqs: Vec<_> = mock
         .request_bodies()
