@@ -11,6 +11,7 @@ pub mod connectors;
 pub mod daemon_client;
 pub mod daemon_link;
 pub mod daemon_ops;
+pub mod daemon_service;
 pub mod deep_link;
 pub mod external;
 pub mod ipc;
@@ -54,6 +55,7 @@ pub fn run() {
             ipc::set_close_behavior,
             daemon_link::daemon_attach,
             daemon_link::daemon_restart,
+            daemon_link::daemon_service_info,
             daemon_link::set_project_completed,
             daemon_link::task_focus,
             daemon_ops::daemon_call,

@@ -80,6 +80,21 @@ export interface DaemonInfo {
   userSessionVerified?: boolean;
 }
 
+/** The background service as Settings shows it (mirrors `daemon_service::ServiceInfo`), from the live connection only. No paths or accounts. */
+export interface ServiceInfo {
+  /** This app is connected to a service that answers. */
+  connected: boolean;
+  /** This app holds its user session. */
+  sessionLive: boolean;
+  /** Tamma Desktop launched it (false: the command line); null when unknown. */
+  launchedByApp: boolean | null;
+  version: string | null;
+  appVersion: string;
+  /** Same version and build as this app; null when no service answered. */
+  matchesApp: boolean | null;
+  uptimeMs: number | null;
+}
+
 export type RestartDaemonOutcome =
   | { outcome: "needs_confirm"; activeCount: number }
   | { outcome: "restarted"; daemon: DaemonInfo };
@@ -904,6 +919,7 @@ export interface CommandMap {
   // Live tammad bridge (src-tauri/src/daemon_link.rs)
   daemon_attach: { args: NoArgs; result: DaemonInfo };
   daemon_restart: { args: { confirmed: boolean }; result: RestartDaemonOutcome };
+  daemon_service_info: { args: NoArgs; result: ServiceInfo };
   // tammad commands: each submits ONE typed DCB event live
   set_project_completed: { args: { projectId: string; completed: boolean }; result: Receipt };
   task_focus: { args: { taskId: string; projectId: string }; result: Receipt };
@@ -930,6 +946,7 @@ export const SHELL_COMMANDS = [
   "cli_install",
   "daemon_attach",
   "daemon_restart",
+  "daemon_service_info",
 ] as const satisfies readonly CommandName[];
 
 export type ShellCommand = (typeof SHELL_COMMANDS)[number];

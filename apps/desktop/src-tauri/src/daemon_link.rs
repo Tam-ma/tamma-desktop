@@ -14,6 +14,7 @@
 use crate::daemon_client::{
     self, ClientError, DaemonClient, Endpoint, EndpointSource, NewEvent, Notification, Tag,
 };
+use crate::daemon_service;
 use crate::ipc::{self, BridgeState, CommandError, EVENT_CHANNEL};
 use crate::lifecycle::LifecycleEvent;
 use serde::Serialize;
@@ -471,6 +472,9 @@ fn spawn_tammad_bin(
     }
     // "Normal sign-in" is each tool's default folder, however Tamma itself was launched.
     crate::account_env::scrub(&mut cmd);
+    // Lets the service tell that this app is gone even if it exits while the service starts
+    // (`tammad::parent_watch`). An older `tammad` ignores it.
+    cmd.env("TAMMA_DESKTOP_PID", std::process::id().to_string());
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         // Kept (bounded) so an immediate exit can be explained; see `classify_early_exit`.
@@ -642,7 +646,65 @@ impl DaemonLink {
                 g.user_session_secret = None;
             }
         }
+        // A service another app launched, that this app holds no session for and whose app is
+        // gone, is replaced rather than attached to (see `daemon_service`). Never one this app
+        // owns right now, and never when this app could not start its own in its place. One
+        // budget bounds the replacement and the wait for its lock together.
+        let budget = tokio::time::Instant::now() + daemon_service::ATTACH_BUDGET;
+        if g.child.is_none() && autospawn_allowed() {
+            if let Ok((_, client, _)) = &attempt {
+                let verified = client.ack().is_some_and(|a| a.user_session_verified);
+                if !verified {
+                    match client.status().await {
+                        Ok(status) => {
+                            let recorded = owned_instance(&root, &status, None).is_some();
+                            let legacy_gone =
+                                status.get("desktop_child").is_none() && recorded && {
+                                    let status = status.clone();
+                                    tokio::task::spawn_blocking(move || {
+                                        daemon_service::legacy_app_gone(&status)
+                                    })
+                                    .await
+                                    .unwrap_or(false)
+                                };
+                            let stale = daemon_service::stale_service(
+                                &status,
+                                verified,
+                                recorded,
+                                legacy_gone,
+                                daemon_service::APP_VERSION,
+                                daemon_service::APP_BUILD,
+                            );
+                            if let Some(why) = stale {
+                                eprintln!("Tamma: replacing the background service ({why:?})");
+                                if daemon_service::retire(&root, client, &status, budget).await {
+                                    attempt = Err((None, ClientError::Closed));
+                                } else {
+                                    eprintln!(
+                                        "Tamma: the previous background service did not stop"
+                                    );
+                                    attempt =
+                                        Self::try_dial_once(&root, CONNECT_TIMEOUT, None).await;
+                                }
+                            }
+                        }
+                        // It answered hello but is going away (its app just exited and it
+                        // drains): wait for it below and start this app's own.
+                        Err(_) => attempt = Err((None, ClientError::Closed)),
+                    }
+                }
+            }
+        }
+        // A connection that closed while attaching is not one to publish.
+        if attempt.as_ref().is_ok_and(|(_, c, _)| c.is_closed()) {
+            attempt = Err((None, ClientError::Closed));
+        }
         if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
+            // A service that is still draining (e.g. the previous app's, after an update) keeps
+            // the state root lock: a new one started now would only find it held.
+            if !daemon_service::lock_released(&root) {
+                daemon_service::wait_lock_released(&root, budget).await;
+            }
             let secret = UserSessionSecret::generate();
             match spawn_tammad(&root, &secret) {
                 Ok((child, tail)) => {
@@ -1095,6 +1157,17 @@ impl DaemonLink {
         Ok(info)
     }
 
+    /// The background service for Settings: version, whether this app is connected to it and
+    /// holds its session, and its uptime. From the live connection only; never a path.
+    pub async fn service_info(&self) -> daemon_service::ServiceInfo {
+        let Some(client) = self.client().await else {
+            return daemon_service::ServiceInfo::from_status(None, false);
+        };
+        let verified = client.ack().is_some_and(|a| a.user_session_verified);
+        let status = client.status().await.ok();
+        daemon_service::ServiceInfo::from_status(status.as_ref(), verified)
+    }
+
     /// Submit one validated event and translate the outcome into a receipt.
     pub async fn submit(&self, event: NewEvent) -> Result<Receipt, CommandError> {
         let client = self
@@ -1359,6 +1432,14 @@ pub async fn daemon_restart<R: Runtime>(
     confirmed: bool,
 ) -> Result<RestartOutcome, CommandError> {
     link.inner().restart_owned(&app, confirmed).await
+}
+
+/// The background service's version, state and uptime for Settings.
+#[tauri::command]
+pub async fn daemon_service_info(
+    link: Link<'_>,
+) -> Result<daemon_service::ServiceInfo, CommandError> {
+    Ok(link.service_info().await)
 }
 
 #[tauri::command]
