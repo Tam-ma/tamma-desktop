@@ -69,7 +69,7 @@ class WakeNotifier(
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
         val n = NotificationCompat.Builder(context, NotificationChannels.WAKE)
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_tamma)
             .setContentTitle(WakeCopy.TITLE)
             .setContentText(WakeCopy.BODY)
             .setContentIntent(open)
@@ -102,7 +102,7 @@ object LiveUpdateNotifier {
 
     fun show(context: Context, progressPercent: Int?) {
         val n = NotificationCompat.Builder(context, NotificationChannels.LIVE)
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_tamma)
             .setContentTitle(context.getString(R.string.live_update_title))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
@@ -140,7 +140,7 @@ object LiveUpdateNotifier {
             style.addLine("$subject · $status")
         }
         val n = NotificationCompat.Builder(context, NotificationChannels.LIVE)
-            .setSmallIcon(R.drawable.ic_launcher)
+            .setSmallIcon(R.drawable.ic_stat_tamma)
             .setContentTitle(title)
             .setContentText(statusLines.firstOrNull()?.let { "${it.first} · ${it.second}" } ?: title)
             .setStyle(style)
