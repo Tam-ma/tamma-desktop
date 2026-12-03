@@ -567,27 +567,60 @@ pub fn destination(root: &Path, name: &str) -> Result<PathBuf, CommandError> {
     Ok(dest)
 }
 
-/// A folder's identity, read without following a link: device and inode on Unix, an open
-/// handle (volume and file id) on Windows.
+/// A folder held open for as long as Tamma compares against it, so its identity can't be
+/// reused by a folder made in its place: an `O_DIRECTORY | O_NOFOLLOW` descriptor and its
+/// device and inode on Unix, an open handle (volume and file id) on Windows.
 #[cfg(unix)]
-type FolderId = (u64, u64);
+#[derive(Debug)]
+struct Held {
+    _dir: std::fs::File,
+    id: (u64, u64),
+}
 #[cfg(not(unix))]
-type FolderId = same_file::Handle;
+type Held = same_file::Handle;
 
-/// The identity of the folder at `path`; `None` for a link, a junction or anything else.
-fn folder_id(path: &Path) -> Option<FolderId> {
+/// The device and inode of the folder at `path`; `None` for a link or anything else.
+#[cfg(unix)]
+fn lstat_id(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.is_dir() || meta.file_type().is_symlink() {
-        return None;
-    }
+    (meta.is_dir() && !meta.file_type().is_symlink()).then(|| (meta.dev(), meta.ino()))
+}
+
+/// Opens the folder at `path`; `None` for a link, a junction or anything else.
+fn hold(path: &Path) -> Option<Held> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
-        Some((meta.dev(), meta.ino()))
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let dir = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(path)
+            .ok()?;
+        let meta = dir.metadata().ok()?;
+        let id = (meta.dev(), meta.ino());
+        // The path still names the folder just opened.
+        (lstat_id(path) == Some(id)).then_some(Held { _dir: dir, id })
     }
     #[cfg(not(unix))]
     {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.is_dir() || meta.file_type().is_symlink() {
+            return None;
+        }
         same_file::Handle::from_path(path).ok()
+    }
+}
+
+/// Whether `path` names the held folder now (and isn't a link).
+fn names(held: &Held, path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        lstat_id(path) == Some(held.id)
+    }
+    #[cfg(not(unix))]
+    {
+        hold(path).as_ref() == Some(held)
     }
 }
 
@@ -611,23 +644,23 @@ fn plain_root(root: &Path) -> Option<PathBuf> {
     })
 }
 
-/// The folder [`reserve`] made, with its and the root's identities from when it was made.
+/// The folder [`reserve`] made and the root, both held open (see [`Held`]) while it lives.
 #[derive(Debug)]
 struct Made {
     root: PathBuf,
     path: PathBuf,
-    id: FolderId,
-    root_id: FolderId,
+    held: Held,
+    root_held: Held,
 }
 
 impl Made {
     /// Whether the folder is still the one made, directly in the same root: neither has been
     /// swapped for a link or another folder.
     fn intact(&self) -> bool {
-        folder_id(&self.root).as_ref() == Some(&self.root_id)
-            && folder_id(&self.path).as_ref() == Some(&self.id)
+        names(&self.root_held, &self.root)
+            && names(&self.held, &self.path)
             // The physical parent (`..` of the folder itself, not of the path's text).
-            && (cfg!(not(unix)) || folder_id(&self.path.join("..")).as_ref() == Some(&self.root_id))
+            && (cfg!(not(unix)) || names(&self.root_held, &self.path.join("..")))
     }
 
     /// Removes the folder only while it is intact, checked just before; otherwise nothing is
@@ -645,7 +678,7 @@ fn root_invalid() -> CommandError {
 }
 
 /// Makes the project's empty folder (and the root, if needed) under the root's real path, which
-/// every later step uses, and records both folders' identities. `create_dir` fails when the
+/// every later step uses, and holds both folders open. `create_dir` fails when the
 /// folder appeared in the meantime, so an existing folder is never reused. The root is checked
 /// again with its links resolved, before and after, and the new folder must be a plain folder
 /// directly in it; otherwise it is removed.
@@ -660,7 +693,7 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<Made, C
     std::fs::create_dir_all(root).map_err(|_| unavailable())?;
     let real_root = plain_root(root).ok_or_else(unavailable)?;
     validate_root(&real_root, tamma_home)?;
-    let root_id = folder_id(&real_root).ok_or_else(root_invalid)?;
+    let root_held = hold(&real_root).ok_or_else(root_invalid)?;
     let dest = destination(&real_root, name)?;
     match std::fs::create_dir(&dest) {
         Ok(()) => {}
@@ -677,14 +710,14 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<Made, C
             ))
         }
     }
-    let Some(id) = folder_id(&dest) else {
+    let Some(held) = hold(&dest) else {
         return Err(root_invalid());
     };
     let made = Made {
         root: real_root,
         path: dest,
-        id,
-        root_id,
+        held,
+        root_held,
     };
     if made.intact()
         && validate_root(root, tamma_home).is_ok()
@@ -693,7 +726,7 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<Made, C
         return Ok(made);
     }
     // Only the empty folder just made, and only while it is still that folder.
-    if folder_id(&made.path).as_ref() == Some(&made.id) {
+    if names(&made.held, &made.path) {
         let _ = std::fs::remove_dir(&made.path);
     }
     Err(root_invalid())
