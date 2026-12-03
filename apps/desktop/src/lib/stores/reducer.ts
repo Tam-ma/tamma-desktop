@@ -75,7 +75,7 @@ export type Effect =
   | { type: "limits.read" }
   | { type: "limits.check"; id: string }
   | { type: "attention"; tab: RightTab }
-  | { type: "quit_prompt"; count: number }
+  | { type: "quit_prompt"; count: number | null }
   | { type: "thread"; id: string }
   | { type: "project-drop"; tokens: string[] }
   | { type: "clone-progress"; requestId: string; phase: ClonePhase; percent: number | null }
@@ -793,6 +793,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       return;
     case "shell.quit_prompt":
       effects.push({type: "quit_prompt", count: event.count});
+      break;
+    case "shell.quit_prompt_closed":
+      effects.push({type: "quit_prompt", count: null});
       break;
     case "shell.thread":
       effects.push({type: "thread", id: event.id});
