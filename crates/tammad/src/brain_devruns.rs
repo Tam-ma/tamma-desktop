@@ -18,7 +18,7 @@ use tamma_workflows::devruns::{DevAdvance, DevBackend, DevDecision, Kind, StartS
 use tamma_workflows::requirements::{ActiveRun, RunContext};
 use tamma_workflows::{Result, WorkflowError};
 
-use crate::brain_requirements::{active, remote_error, wait};
+use crate::brain_requirements::{active, cancel_answer, remote_error, wait};
 
 /// `desktop-debug` or `desktop-coding` through the signed-in seat.
 pub(crate) struct BrainDev {
@@ -255,7 +255,11 @@ impl DevBackend for BrainDev {
         match self.block(self.service.devrun_cancel(token)) {
             // The run's end: `halt` for this cancel, or how it had already ended (a repeat
             // cancel, or a run that finished first). Either way nothing is left to end there.
-            Ok(r) => Ok(advance(r)),
+            // Any other answer is an error: the token stays for the next resume.
+            Ok(mut r) => {
+                r.decision = cancel_answer(r.decision)?;
+                Ok(advance(r))
+            }
             Err(e) => cancel_refused(token, e),
         }
     }
@@ -407,6 +411,24 @@ mod tests {
         }
     }
 
+    #[test]
+    fn only_an_end_answers_a_cancel() {
+        let ended = [
+            json!({"kind": "halt", "body": {"code": "cancelled", "message": "m"}}),
+            json!({"kind": "escalate", "body": {"stage_id": "s", "reason_code": "r", "message": "m"}}),
+        ];
+        for d in ended {
+            let d: Decision = serde_json::from_value(d).unwrap();
+            assert!(cancel_answer(d).is_ok());
+        }
+        let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
+            "wait_id": "w1", "step_seq": 4, "stage_id": "green", "kind": "escalation",
+            "question": "Q", "options": [], "expires_at_ms": 9}}))
+        .unwrap();
+        let e = cancel_answer(d).unwrap_err();
+        assert_eq!(e.stable_code(), Some("TAMMA_AI.CANCEL.NOT_ENDED"));
+    }
+
     /// How the test executor ends the `desktop-coding` child it is handed, through Desktop's
     /// own backend.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -533,6 +555,7 @@ mod tests {
         svc.configure(ConfigureParams {
             tamma_ai_enabled: Some(true),
             brain_url: Some(mock.url()),
+            engine: None,
         })
         .unwrap();
         svc.accept_workflow_consent().unwrap();

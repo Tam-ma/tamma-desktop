@@ -23,9 +23,8 @@ use crate::docs::parse;
 use crate::engine::load_workflow;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
-use crate::requirements::driver::{
-    is_agent_principal, project_thread, salt, wire_id, InFlight, MAX_CANCEL_SENDS,
-};
+use crate::remote_cancel::send_cancel;
+use crate::requirements::driver::{is_agent_principal, project_thread, salt, wire_id};
 use crate::requirements::policy::question_key;
 use crate::requirements::{ReqQuestion, RunContext};
 use crate::service::{lock, new_id, receipt_lookup, receipt_store, Workflows};
@@ -1598,21 +1597,7 @@ impl Workflows {
                 }
             }
             After::CancelRemote(run_id, kind, engine, _token) => {
-                // A cancelled run keeps its token until the server confirms the end (its
-                // `halt`, or how the run had already ended), so a cancel that did not reach the
-                // server is sent again on the next resume. One sender per run at a time, as for
-                // requirements runs: an overlapping request (a resume, a child's stop, or a
-                // reply that brought a newer token) only marks the run, and the sender goes
-                // round again with whatever token is stored then.
-                {
-                    let mut in_flight = lock(&self.devrun_cancels_in_flight);
-                    if let Some(again) = in_flight.get_mut(&run_id) {
-                        *again = true;
-                        return;
-                    }
-                    in_flight.insert(run_id.clone(), false);
-                }
-                let _in_flight = InFlight(&self.devrun_cancels_in_flight, &run_id);
+                // See `remote_cancel`: one sender per run, until the server confirms the end.
                 let unconfirmed = || {
                     self.read(|c| store::load(c, &run_id)).ok().and_then(|row| {
                         (row.status != status::ACTIVE)
@@ -1620,39 +1605,29 @@ impl Workflows {
                             .flatten()
                     })
                 };
-                for _ in 0..MAX_CANCEL_SENDS {
-                    let pending = unconfirmed();
-                    if let Some(token) = &pending {
-                        match self
-                            .dev_backend(kind, &engine)
-                            .and_then(|b| b.cancel(token))
-                        {
-                            Ok(_) => {
-                                if let Err(e) =
-                                    self.tx(|tx| store::forget_token(tx, &run_id, token))
-                                {
-                                    tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
-                                }
+                let send = |token: &str| {
+                    match self
+                        .dev_backend(kind, &engine)
+                        .and_then(|b| b.cancel(token))
+                    {
+                        // The run's end: `halt` for this cancel, or how it had already ended.
+                        Ok(a) if a.decision.is_terminal() => {
+                            if let Err(e) = self.tx(|tx| store::forget_token(tx, &run_id, token)) {
+                                tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
                             }
-                            Err(e) => tracing::warn!(
-                                run_id = %run_id,
-                                code = e.stable_code().unwrap_or("unknown"),
-                                "could not end a cancelled run on the server; trying again on resume"
-                            ),
                         }
+                        Ok(_) => tracing::warn!(
+                            run_id = %run_id,
+                            "the server did not end a cancelled run; trying again on resume"
+                        ),
+                        Err(e) => tracing::warn!(
+                            run_id = %run_id,
+                            code = e.stable_code().unwrap_or("unknown"),
+                            "could not end a cancelled run on the server; trying again on resume"
+                        ),
                     }
-                    // Go round again while a token is still unconfirmed and either it is newer
-                    // than the one just sent, or someone asked for the cancel meanwhile.
-                    let now = unconfirmed();
-                    let mut in_flight = lock(&self.devrun_cancels_in_flight);
-                    let asked_again = in_flight.get(&run_id).copied().unwrap_or(false);
-                    if now.is_some() && (now != pending || asked_again) {
-                        in_flight.insert(run_id.clone(), false);
-                        continue;
-                    }
-                    in_flight.remove(&run_id);
-                    break;
-                }
+                };
+                send_cancel(&self.devrun_cancels_in_flight, &run_id, unconfirmed, send);
             }
         }
     }

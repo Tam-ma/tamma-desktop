@@ -488,6 +488,9 @@ impl ExactCallExecutor for CancelExec {
                 let parent_token = self.mock.cycle_token(parent).unwrap();
                 let p = cancel(&parent_token)?;
                 seen.push(format!("parent:{}", kind_of(&p.decision)));
+                // A repeat with the token held before the cancel (its answer was lost).
+                let again = cancel(&parent_token)?;
+                seen.push(format!("parent_again:{}", kind_of(&again.decision)));
                 let state = self.mock.dev_runs()[0].3.clone().unwrap_or_default();
                 seen.push(format!("child_state:{state}"));
                 let c = cancel(&token)?;
@@ -530,6 +533,7 @@ async fn cycle_with(end: EndChild) -> (Value, Vec<String>, Arc<MockBrain>) {
     svc.configure(ConfigureParams {
         tamma_ai_enabled: Some(true),
         brain_url: Some(mock.url()),
+        engine: None,
     })
     .unwrap();
     svc.accept_workflow_consent().unwrap();
@@ -585,7 +589,15 @@ async fn a_cancel_of_a_child_that_already_finished_answers_how_it_ended() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parent_cancel_ends_its_coding_child_too() {
     let (v, seen, mock) = cycle_with(EndChild::CancelParent).await;
-    assert_eq!(seen, ["parent:halt", "child_state:halted", "child:halt"]);
+    assert_eq!(
+        seen,
+        [
+            "parent:halt",
+            "parent_again:halt",
+            "child_state:halted",
+            "child:halt"
+        ]
+    );
     assert_eq!(mock.dev_runs()[0].3.as_deref(), Some("halted"));
     assert_ne!(v["status"], "completed", "{v}");
 }

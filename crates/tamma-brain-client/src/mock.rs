@@ -121,9 +121,11 @@ struct RunState {
     child_human: u8,
     /// `coding-child.v1`: the fan-out is one `desktop-coding` child with these labels.
     coding_child: Option<Vec<String>>,
-    /// The run's terminal decision once it ended (completed, cancelled, or a fan-in that
-    /// escalated). A later cancel answers with it.
+    /// The run's terminal decision once it ended (completed, cancelled, or escalated). A
+    /// later cancel answers with it.
     ended: Option<Value>,
+    /// Tokens the run held before its current one (see [`DevRun::spent`]).
+    spent: Vec<String>,
 }
 
 impl RunState {
@@ -926,6 +928,9 @@ fn directive(
 
 fn mint(st: &mut State, run_id: &str) -> String {
     if let Some(r) = st.runs.get_mut(run_id) {
+        if !r.token.is_empty() {
+            r.spent.push(std::mem::take(&mut r.token));
+        }
         r.counter += 1;
         r.token = format!("tok.{run_id}.{}", r.counter);
         return r.token.clone();
@@ -1215,6 +1220,9 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 reason_code: "blocked".into(),
                 message: "The sync step reported it is blocked.".into(),
             });
+            if let Some(r) = st.runs.get_mut(&run_id) {
+                r.ended = serde_json::to_value(&d).ok();
+            }
             return (
                 200,
                 json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
@@ -1587,6 +1595,10 @@ struct ReqRun {
     /// `assess` reported a bug whose cause is unknown: `complete` names `desktop-debug`.
     cause_unknown: bool,
     finished: bool,
+    /// The run's terminal decision once it ended. A later cancel answers with it.
+    ended: Option<Value>,
+    /// Tokens the run held before its current one (see [`DevRun::spent`]).
+    spent: Vec<String>,
     started_at_ms: u64,
     updated_at_ms: u64,
 }
@@ -1600,6 +1612,9 @@ fn req_run_of(st: &State, body: &Value) -> Option<String> {
 }
 
 fn req_mint(r: &mut ReqRun, run_id: &str) -> String {
+    if !r.token.is_empty() {
+        r.spent.push(std::mem::take(&mut r.token));
+    }
     r.counter += 1;
     r.token = format!("rtok.{run_id}.{}", r.counter);
     r.updated_at_ms = now_ms();
@@ -1743,6 +1758,7 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     reason_code: "requirements.unclear".into(),
                     message: "The request needs a person.".into(),
                 });
+                r.ended = Some(json!(d));
                 req_ok(token, json!(d))
             }
             _ if r.round >= REQUIREMENTS_MAX_ROUNDS || (r.round > 0 && !r.new_questions) => {
@@ -1838,6 +1854,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 regression_test: None,
                 coding: None,
             });
+            r.ended = Some(json!(d));
             req_ok(token, json!(d))
         }
         ("ask", "escalate") => {
@@ -1848,6 +1865,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
                 reason_code: "requirements.escalated".into(),
                 message: "The person asked for help.".into(),
             });
+            r.ended = Some(json!(d));
             req_ok(token, json!(d))
         }
         _ => {
@@ -1901,23 +1919,29 @@ fn requirements_active(st: &State, body: &Value) -> (u16, Value) {
     )
 }
 
+/// Idempotent like [`dev_cancel`]: a run that already ended (its token, or one it held before)
+/// answers with its terminal decision.
 fn requirements_cancel(st: &mut State, body: &Value) -> (u16, Value) {
-    let Some(run_id) = req_run_of(st, body) else {
+    let token = body["run_token"].as_str().unwrap_or_default();
+    let run_id = req_run_of(st, body).or_else(|| {
+        st.req_runs
+            .iter()
+            .find(|(_, r)| r.finished && r.spent.iter().any(|t| t == token))
+            .map(|(id, _)| id.clone())
+    });
+    let Some(r) = run_id.as_ref().and_then(|id| st.req_runs.get_mut(id)) else {
         return err(401, ErrorCode::InvalidRunToken, "invalid run token");
     };
-    let Some(r) = st.req_runs.get_mut(&run_id) else {
-        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
-    };
+    let run_id = run_id.unwrap_or_default();
     if r.finished {
-        return err(409, ErrorCode::InstanceFinished, "run finished");
+        let ended = r.ended.clone().unwrap_or_else(cancelled_wire);
+        return req_ok(r.token.clone(), ended);
     }
     r.finished = true;
     r.waiting = None;
+    r.ended = Some(cancelled_wire());
     let token = req_mint(r, &run_id);
-    req_ok(
-        token,
-        json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}}),
-    )
+    req_ok(token, cancelled_wire())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2297,6 +2321,11 @@ fn cycle_run_of(st: &State, body: &Value) -> Option<String> {
     st.runs
         .iter()
         .find(|(_, r)| !r.token.is_empty() && r.token == token)
+        .or_else(|| {
+            st.runs
+                .iter()
+                .find(|(_, r)| r.ended.is_some() && r.spent.iter().any(|t| t == token))
+        })
         .map(|(id, _)| id.clone())
 }
 
