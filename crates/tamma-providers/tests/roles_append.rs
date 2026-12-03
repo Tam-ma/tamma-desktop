@@ -337,3 +337,81 @@ fn removing_an_account_drops_it_from_every_ranking() {
         "{view}"
     );
 }
+
+/// The reviewer never gets the developer's own account and model, however it is spelled: an
+/// empty model is the account's default, and an alias is the model it names.
+#[test]
+fn the_reviewer_never_gets_the_developers_account_and_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let (hub, events) = open_with(dir.path(), factory.clone());
+    add(&factory, &hub, "codex", "codex", &["gpt-6.2-astra"]);
+    hub.set_roles(spec(json!({"roles": [{"role": "reviewer", "entries": [
+        {"instance_id": "codex", "model": "gpt-6.2-astra"}
+    ]}]})))
+    .unwrap();
+
+    // Claude arrives; its default is Opus, and the developer is saved on Opus by its full id.
+    add(&factory, &hub, "claude", "claude", &["opus", "sonnet"]);
+    hub.update(spec(
+        json!({"instance_id": "claude", "default_model": "opus"}),
+    ))
+    .unwrap();
+    hub.set_roles(spec(json!({"roles": [{"role": "developer", "entries": [
+        {"instance_id": "claude", "model": "claude-opus-5-5"}
+    ]}]})))
+    .unwrap();
+
+    let view = hub.roles(spec(json!({})));
+    // Claude on "" (its default, Opus) would be the developer itself: not appended.
+    assert_eq!(
+        ranking(&view, "reviewer"),
+        [pair("codex", "gpt-6.2-astra")],
+        "{view}"
+    );
+    assert!(!events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(t, p)| t == "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED"
+            && p["accountId"] == "claude"
+            && p.to_string().contains("reviewer")));
+}
+
+/// Saving Roles while an account is not signed in yet does not count as leaving it out: once
+/// it signs in, it is appended.
+#[test]
+fn an_account_not_signed_in_when_roles_were_saved_is_appended_once_it_signs_in() {
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let (hub, _events) = open_with(dir.path(), factory.clone());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
+    add(&factory, &hub, "claude-2", "claude", &["opus", "sonnet"]);
+    factory
+        .account("claude-2")
+        .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
+    // The Roles page reads the view (checking sign-ins), then the person saves.
+    let _ = hub.roles(spec(json!({})));
+    save_all(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        &[],
+    );
+    let view = hub.roles(spec(json!({})));
+    for role in ROLES {
+        assert_eq!(ranking(&view, role), [pair("claude-1", "opus")], "{role}");
+    }
+
+    factory
+        .account("claude-2")
+        .set_auth(AuthStatus::new(AuthState::Authenticated, "signed in"));
+    let view = hub.roles(spec(json!({})));
+    for role in ROLES {
+        assert_eq!(
+            ranking(&view, role),
+            [pair("claude-1", "opus"), pair("claude-2", "opus")],
+            "{role}: {view}"
+        );
+    }
+}

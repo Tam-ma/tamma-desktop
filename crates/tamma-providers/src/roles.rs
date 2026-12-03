@@ -394,6 +394,23 @@ fn offered_model(
     }
 }
 
+/// Whether `inst` on `model` would review as the developer's first entry, `developer_model`
+/// on the same account: an empty model is the account's default, aliases are the model they
+/// name, and the review-identity rule ([`class_of`]) decides what counts as the same model.
+fn is_developers_own(
+    pricing: &crate::pricing::Pricing,
+    inst: &ProviderInstance,
+    model: &str,
+    developer_model: &str,
+) -> bool {
+    let author = [Author {
+        account: inst,
+        model: crate::suggestions::canonical(pricing, inst, developer_model),
+    }];
+    crate::suggestions::canonical(pricing, inst, model) == author[0].model
+        || class_of(inst, model, &author) == ReviewerIndependence::FreshSession
+}
+
 /// Appends each signed-in account to the END of every saved kind of work that was never
 /// offered it, on [`offered_model`]. A role whose allow / deny rules exclude it is skipped; the
 /// reviewer never gets the developer's first account and model. Either way the role now
@@ -406,6 +423,7 @@ pub fn offer_accounts(
     chains: &mut ChainConfig,
     known: &[ProviderInstance],
     signed_in: &[ProviderInstance],
+    pricing: &crate::pricing::Pricing,
     label: impl Fn(&ProviderInstance) -> String,
 ) -> Vec<crate::chains::RolesAppended> {
     let mut appended = Vec::new();
@@ -449,7 +467,7 @@ pub fn offer_accounts(
                 if developer.is_some_and(|d| {
                     d.instance_id
                         .eq_ignore_ascii_case(inst.instance_id.as_str())
-                        && d.model == model
+                        && is_developers_own(pricing, inst, &model, &d.model)
                 }) {
                     continue;
                 }
