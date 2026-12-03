@@ -77,6 +77,8 @@ CREATE TABLE IF NOT EXISTS github_seat_bindings (
 pub mod status {
     pub const RUNNING: &str = "running";
     pub const AWAITING_CHILDREN: &str = "awaiting_children";
+    /// Paused on an `await_human` decision until the person answers (or the wait expires).
+    pub const AWAITING_HUMAN: &str = "awaiting_human";
     pub const COMPLETED: &str = "completed";
     pub const ESCALATED: &str = "escalated";
     pub const HALTED: &str = "halted";
@@ -92,7 +94,7 @@ pub mod status {
     pub const INTERRUPTED: &str = "interrupted";
 
     pub fn is_terminal(s: &str) -> bool {
-        !matches!(s, RUNNING | AWAITING_CHILDREN)
+        !matches!(s, RUNNING | AWAITING_CHILDREN | AWAITING_HUMAN)
     }
 }
 
@@ -371,12 +373,13 @@ impl BrainStore {
     /// Marks runs that were live when the process stopped as `interrupted` (restart recovery).
     pub fn interrupt_live_runs(&self) -> BrainResult<usize> {
         Ok(self.lock()?.execute(
-            "UPDATE brain_runs SET status = ?1, updated_at = ?2 WHERE status IN (?3, ?4)",
+            "UPDATE brain_runs SET status = ?1, updated_at = ?2 WHERE status IN (?3, ?4, ?5)",
             params![
                 status::INTERRUPTED,
                 now(),
                 status::RUNNING,
-                status::AWAITING_CHILDREN
+                status::AWAITING_CHILDREN,
+                status::AWAITING_HUMAN
             ],
         )?)
     }

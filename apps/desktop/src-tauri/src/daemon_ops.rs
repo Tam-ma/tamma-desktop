@@ -1053,6 +1053,19 @@ pub enum DaemonOp {
     BrainRunCancel {
         run_id: String,
     },
+    /// Questions and approvals paused Tamma AI runs wait on (one run, or all when omitted).
+    BrainRunPending {
+        #[serde(default)]
+        run_id: Option<String>,
+    },
+    /// Answers one wait: ids plus optional answer text, sent to Tamma AI's respond only.
+    BrainRunRespond {
+        run_id: String,
+        wait_id: String,
+        choice: String,
+        #[serde(default)]
+        answer: Option<BrainAnswerInput>,
+    },
     // -- Wave 16B one-click browser sign-in --------------------------------------
     // Only an optional label / login id crosses the WebView. tammad holds the device code,
     // seat value and refresh value; responses carry the user code and verification link only.
@@ -1142,6 +1155,17 @@ pub struct DecisionKeyInput(String);
 impl std::fmt::Debug for DecisionKeyInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("DecisionKey([REDACTED])")
+    }
+}
+
+/// The person's answer to a paused Tamma AI run. `Debug` never prints it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct BrainAnswerInput(String);
+
+impl std::fmt::Debug for BrainAnswerInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrainAnswer([REDACTED])")
     }
 }
 
@@ -3319,6 +3343,32 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("run_id".into(), json!(id("run_id", run_id)?));
             "brain.run.cancel"
         }
+        DaemonOp::BrainRunPending { run_id } => {
+            put(&mut m, "run_id", opt_id("run_id", run_id)?);
+            "brain.run.pending"
+        }
+        DaemonOp::BrainRunRespond {
+            run_id,
+            wait_id,
+            choice,
+            answer,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
+            m.insert("choice".into(), json!(id("choice", choice)?));
+            if let Some(a) = answer
+                .as_ref()
+                .map(|a| a.0.trim())
+                .filter(|a| !a.is_empty())
+            {
+                if a.chars().count() > 4_000 || a.contains('\0') {
+                    return Err(bad("answer must be at most 4000 characters"));
+                }
+                m.insert("answer".into(), json!(a));
+            }
+            m.insert("answered_by".into(), json!("user"));
+            "brain.run.respond"
+        }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
         DaemonOp::RemoteStatus {} => "remote.status",
@@ -4140,6 +4190,11 @@ mod tests {
                 json!({"op": "brain_run_cancel", "run_id": "run-1"}),
                 "brain.run.cancel",
             ),
+            (json!({"op": "brain_run_pending"}), "brain.run.pending"),
+            (
+                json!({"op": "brain_run_respond", "run_id": "run-1", "wait_id": "wait-1", "choice": "approve"}),
+                "brain.run.respond",
+            ),
         ];
         for (raw, method) in cases {
             let parsed = op(raw.clone()).unwrap();
@@ -4158,6 +4213,23 @@ mod tests {
         // No credential-carrying op exists, and credentials / custom workflows are refused by
         // shape.
         assert!(op(json!({"op": "brain_auth_set_session", "seat_jwt": "x"})).is_err());
+        // An answer reaches tammad as typed and is never printed by `Debug`.
+        let answer = "ANSWER-CANARY ship it";
+        let respond = op(
+            json!({"op": "brain_run_respond", "run_id": "run-1", "wait_id": "wait-1",
+            "choice": "approve", "answer": answer}),
+        )
+        .unwrap();
+        assert!(!format!("{respond:?}").contains("ANSWER-CANARY"));
+        let (_, params) = plan(&respond).unwrap();
+        assert_eq!(params["answer"], answer);
+        assert_eq!(params["answered_by"], "user");
+        let long = op(
+            json!({"op": "brain_run_respond", "run_id": "r", "wait_id": "w",
+            "choice": "c", "answer": "x".repeat(4_001)}),
+        )
+        .unwrap();
+        assert!(plan(&long).is_err());
         assert!(op(json!({"op": "brain_configure", "seat_jwt": "x"})).is_err());
         assert!(op(
             json!({"op": "brain_run_start", "workflow_id": "w", "title": "t", "definition": {}})

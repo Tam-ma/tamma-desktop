@@ -43,6 +43,10 @@ pub enum BrainClientError {
     RestrictionsUnenforced,
     #[error("Choose a project folder before running this Tamma AI step.")]
     NoWorkspace,
+    /// A sub-workflow's question was not answered in time. The child has no final token to
+    /// prove completion with, so it fails instead of reporting a halt.
+    #[error("nobody answered a sub-workflow's question before it expired")]
+    WaitExpired,
     #[error("cancelled")]
     Cancelled,
 }
@@ -71,6 +75,7 @@ impl BrainClientError {
             BrainClientError::Local(_) => "BRAIN.LOCAL_STATE".to_owned(),
             BrainClientError::RestrictionsUnenforced => "BRAIN.RESTRICTIONS_UNENFORCED".to_owned(),
             BrainClientError::NoWorkspace => "BRAIN.NO_WORKSPACE".to_owned(),
+            BrainClientError::WaitExpired => "BRAIN.WAIT_EXPIRED".to_owned(),
             BrainClientError::Cancelled => "BRAIN.CANCELLED".to_owned(),
         }
     }

@@ -241,6 +241,8 @@ export type DaemonOp =
   | { op: "brain_run_status"; run_id: string }
   | { op: "brain_run_list"; limit?: number }
   | { op: "brain_run_cancel"; run_id: string }
+  | { op: "brain_run_pending"; run_id?: string }
+  | { op: "brain_run_respond"; run_id: string; wait_id: string; choice: string; answer?: string }
   // Wave 16B one-click browser sign-in (RFC 8628 device flow run inside tammad). Only a label
   // or login id goes out; replies carry the user code and verification link, never a device
   // code, seat value or refresh value.
