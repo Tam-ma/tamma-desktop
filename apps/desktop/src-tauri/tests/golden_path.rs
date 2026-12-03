@@ -15,6 +15,11 @@ use tamma_desktop_lib::{
 };
 use tammad::Client;
 
+/// How long one whole golden path may take. It only stops a hung test: the tests in this file
+/// run in parallel, each with its own daemon and fake providers, and on a loaded Windows runner
+/// a healthy run has taken close to a minute (#237).
+const RUN_LIMIT: Duration = Duration::from_secs(240);
+
 async fn host(client: &DaemonClient, op: Value) -> Value {
     execute_with_client(client, &serde_json::from_value(op).unwrap())
         .await
@@ -50,38 +55,35 @@ fn git(dir: &std::path::Path, args: &[&str]) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn composer_request_to_reviewed_local_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(true, false, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(true, false, None))
         .await
         .expect("chat-to-merge timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn four_decisions_for_a_local_change() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, None))
         .await
         .expect("local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bound_account_publishes_the_reviewed_commit() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, true, None))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, true, None))
         .await
         .expect("publish timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn full_autonomy_merges_without_a_human_decision() {
-    tokio::time::timeout(
-        Duration::from_secs(59),
-        golden_path(false, false, Some(100)),
-    )
-    .await
-    .expect("autonomous local workflow timed out");
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, Some(100)))
+        .await
+        .expect("autonomous local workflow timed out");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_94_asks_only_for_merge() {
-    tokio::time::timeout(Duration::from_secs(59), golden_path(false, false, Some(94)))
+    tokio::time::timeout(RUN_LIMIT, golden_path(false, false, Some(94)))
         .await
         .expect("merge approval timed out");
 }
@@ -89,7 +91,7 @@ async fn dial_94_asks_only_for_merge() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_75_an_approved_merge_lands_in_a_clean_root() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(75), None, false),
     )
     .await
@@ -99,7 +101,7 @@ async fn dial_75_an_approved_merge_lands_in_a_clean_root() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dial_75_an_approved_merge_into_a_dirty_root_waits() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(75), None, true),
     )
     .await
@@ -295,7 +297,7 @@ async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn green_worktree_with_failing_base_test_is_unfinished() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(100), Some("tests_on_base"), false),
     )
     .await
@@ -305,7 +307,7 @@ async fn green_worktree_with_failing_base_test_is_unfinished() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partially_fulfilled_request_is_unfinished() {
     tokio::time::timeout(
-        Duration::from_secs(59),
+        RUN_LIMIT,
         verify_completion(false, false, Some(100), Some("ask_completed"), false),
     )
     .await

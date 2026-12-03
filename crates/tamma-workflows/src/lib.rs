@@ -55,6 +55,7 @@ pub mod tools;
 pub mod triage_markers;
 pub mod tutorial;
 pub(crate) mod ux_design;
+mod ux_markup;
 pub mod visual_verify;
 pub mod watch;
 
