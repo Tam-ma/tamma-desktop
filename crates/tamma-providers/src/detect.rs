@@ -1083,7 +1083,10 @@ example   small-model  16K      4K       no        no";
             0,
             &pids,
         );
-        assert!(!found.installed, "{found:?}");
+        assert!(
+            !found.installed,
+            "a planted program must not count as installed"
+        );
         assert!(found.binary_path.is_none());
         // A relative path set by hand would resolve against wherever Tamma runs.
         for rel in ["./claude", "bin/claude"] {
@@ -1136,7 +1139,7 @@ example   small-model  16K      4K       no        no";
         ] {
             assert_eq!(driver_binary_candidates(&driver)[0], name);
             let found = detect_driver(&driver, None, &env, None, 0, &pids);
-            assert!(found.installed, "{name}: {found:?}");
+            assert!(found.installed, "{name} should be found in ~/.local/bin");
             assert_eq!(found.binary_name, name);
             assert_eq!(
                 found.binary_path.as_deref(),
