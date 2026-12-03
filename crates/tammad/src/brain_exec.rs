@@ -81,22 +81,39 @@ impl DaemonExecutor {
     }
 
     fn allowed(&self, ctx: &StepContext<'_>, action: &str, title: &str) -> bool {
+        self.allowed_until(ctx.cancel, action, title)
+    }
+
+    fn allowed_until(
+        &self,
+        cancel: &tokio_util::sync::CancellationToken,
+        action: &str,
+        title: &str,
+    ) -> bool {
         self.workflows.upgrade().is_some_and(|w| {
             w.authorize_cloud_action(self.workflow.as_ref(), action, title, || {
-                ctx.cancel.is_cancelled()
+                cancel.is_cancelled()
             })
             .unwrap_or(false)
         })
     }
 
     fn ensure_worktree(&self, ctx: &StepContext<'_>) -> bool {
+        self.ensure_worktree_until(ctx.cancel)
+    }
+
+    fn ensure_worktree_until(&self, cancel: &tokio_util::sync::CancellationToken) -> bool {
         if self.worktree.get().is_some() {
             return true;
         }
         let Some(wf) = self.workflow.as_ref() else {
             return false;
         };
-        if !self.allowed(ctx, "effect:worktree.create", "Create a project worktree?") {
+        if !self.allowed_until(
+            cancel,
+            "effect:worktree.create",
+            "Create a project worktree?",
+        ) {
             return false;
         }
         let Some(path) = self
@@ -677,7 +694,127 @@ Return a JSON object with:
     }
 }
 
+impl DaemonExecutor {
+    /// A confirmed project command for a check family (`tests`, `lint`): the work run's own
+    /// command, or the fixed table's, and only when the person confirmed it.
+    fn confirmed_command(&self, root: &Path, family: &str, key: &str) -> Option<Vec<String>> {
+        let confirmed = self.commands();
+        self.workflow
+            .as_ref()
+            .and_then(|wf| serde_json::from_value::<Vec<String>>(wf.params[key].clone()).ok())
+            .or_else(|| check_command(root, family).map(|(_, argv)| argv))
+            .filter(|argv| confirmed.contains(argv))
+    }
+
+    /// Drives an issue cycle's `desktop-coding` child through the coding driver here.
+    fn run_coding_child(
+        &self,
+        child: tamma_brain_client::protocol::SubWorkflowSpawn,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
+        use tamma_brain_client::protocol::ChildOutcome;
+        use tamma_brain_client::BrainClientError;
+        let (Some(w), Some(work)) = (self.workflows.upgrade(), self.workflow.as_ref()) else {
+            return Err(BrainClientError::NoWorkspace);
+        };
+        if !self.allowed_until(cancel, "tool:test_run", "Run the project checks?")
+            || !self.ensure_worktree_until(cancel)
+        {
+            return Err(BrainClientError::NoWorkspace);
+        }
+        let Some(root) = self.worktree.get().cloned() else {
+            return Err(BrainClientError::NoWorkspace);
+        };
+        let request = w
+            .requirements_brief(work)
+            .ok()
+            .flatten()
+            .or_else(|| work.params["brief"].as_str().map(str::to_owned))
+            .or_else(|| work.params["title"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        let start = tamma_workflows::devruns::DevStart {
+            kind: tamma_workflows::devruns::Kind::Coding,
+            project_id: work.project_id.clone(),
+            thread_id: None,
+            work_workflow_id: work.workflow_id.clone(),
+            work_stage: String::new(),
+            parent_run_id: None,
+            request,
+            labels: tamma_workflows::devruns::labels_of(&work.params),
+            worktree: root.clone(),
+            origin: "issue".into(),
+            request_id: Some(work.workflow_id.clone()),
+            test_command: self.confirmed_command(&root, "tests", "test_command"),
+            lint_command: self.confirmed_command(&root, "lint", "lint_command"),
+            base_oid: None,
+        };
+        let directive = child.directive;
+        // The issue cycle stops (cancelled, or the work run ended): the child stops with it,
+        // even before its row exists.
+        let watcher = tokio::runtime::Handle::try_current().ok().map(|h| {
+            let (cancel, weak) = (cancel.clone(), self.workflows.clone());
+            let (work_id, remote) = (work.workflow_id.clone(), child.child_run_id.clone());
+            h.spawn(async move {
+                cancel.cancelled().await;
+                if let Some(w) = weak.upgrade() {
+                    let stopped =
+                        tokio::task::spawn_blocking(move || w.devrun_stop_child(&work_id, &remote))
+                            .await;
+                    if let Ok(Err(e)) = stopped {
+                        tracing::warn!(error = %e, "could not stop the coding child");
+                    }
+                }
+            })
+        });
+        let stopped = || cancel.is_cancelled();
+        let ran = w.devrun_run_child(
+            tamma_workflows::devruns::DevChild {
+                start,
+                remote_run_id: child.child_run_id,
+                token: child.child_run_token,
+                stage_id: directive.stage_id.clone(),
+                step_seq: directive.step_seq,
+                brief: directive.compiled_brief.clone(),
+            },
+            &stopped,
+        );
+        if let Some(h) = watcher {
+            h.abort();
+        }
+        drop(directive);
+        let (status, token) = ran.map_err(|e| {
+            BrainClientError::Protocol(format!(
+                "coding child: {}",
+                e.stable_code().unwrap_or("DEVRUN.CHILD.FAILED")
+            ))
+        })?;
+        let outcome = match status.as_str() {
+            "completed" => ChildOutcome::Completed,
+            "escalated" => ChildOutcome::Escalated,
+            _ => ChildOutcome::Halted,
+        };
+        Ok(tamma_brain_client::ChildRun {
+            outcome,
+            completion_proof: token,
+        })
+    }
+}
+
 impl ExactCallExecutor for DaemonExecutor {
+    fn takes_child(&self, workflow_id: &str) -> bool {
+        workflow_id == tamma_brain_client::devruns::DESKTOP_CODING_WORKFLOW_ID
+            && self.workflows.upgrade().is_some_and(|w| w.devruns_ready())
+    }
+
+    fn run_child(
+        &self,
+        _parent_run_id: &str,
+        child: tamma_brain_client::protocol::SubWorkflowSpawn,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> tamma_brain_client::BrainResult<tamma_brain_client::ChildRun> {
+        self.run_coding_child(child, cancel)
+    }
+
     // Every Tamma AI step names a role, never an account. Each role turn routes locally
     // through that role's ranking on this computer (Settings → Agents → Roles).
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
@@ -967,6 +1104,83 @@ pub(crate) struct ChatPlanner {
     pub hub: Option<Arc<ProviderHub>>,
     pub runtime: tokio::runtime::Handle,
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// Cancelled when the daemon stops: a wait for an approval ends with it.
+    pub shutdown: tokio_util::sync::CancellationToken,
+}
+
+impl ChatPlanner {
+    /// Starts the debug run for work whose requirements named `desktop-debug`. The run uses
+    /// the work's managed checkout and the project's confirmed test and lint commands.
+    fn start_debug(
+        &self,
+        w: &Workflows,
+        workflow: &tamma_workflows::engine::WorkflowRow,
+    ) -> tamma_workflows::Result<String> {
+        use tamma_workflows::devruns::{labels_of, DevStart, Kind};
+        if !w.devruns_ready() {
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                "DEVRUN.UNAVAILABLE",
+                "Debug runs are off on this computer. Turn them on to hunt this bug.",
+            ));
+        }
+        let exec = DaemonExecutor::new(
+            self.hub.clone(),
+            workflow.params["repo_path"].as_str().map(PathBuf::from),
+            self.workflows.clone(),
+            Some(workflow.clone()),
+            self.agent_pids.clone(),
+        );
+        // The same `effect:worktree.create` check as every other Tamma AI step: the person
+        // approves the checkout (or policy allows it) before the hunt touches the project. The
+        // check gives up when the work run stops or the daemon does.
+        if !exec.ensure_worktree_until(&self.shutdown) {
+            // The daemon stopped while the approval was open: the work run is not failed; it
+            // asks again after the restart.
+            if self.shutdown.is_cancelled() {
+                return Err(tamma_workflows::WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    tamma_workflows::ports::DAEMON_STOPPING,
+                    "Tamma is stopping.",
+                ));
+            }
+            return Err(tamma_workflows::WorkflowError::coded(
+                tamma_core::ErrorCode::InvalidRequest,
+                "DEVRUN.WORKTREE_DECLINED",
+                "The debug run needs a project worktree, and it was not created.",
+            ));
+        }
+        let root = exec.worktree.get().cloned().ok_or_else(|| {
+            tamma_workflows::WorkflowError::conflict("Project worktree unavailable.")
+        })?;
+        let request = w
+            .requirements_brief(workflow)?
+            .or_else(|| workflow.params["brief"].as_str().map(str::to_owned))
+            .unwrap_or_default();
+        // The same run context as the requirements run that named `desktop-debug`.
+        let source = w.requirements_source(workflow)?;
+        let id = w.devrun_start(&DevStart {
+            kind: Kind::Debug,
+            project_id: workflow.project_id.clone(),
+            thread_id: source.as_ref().map(|s| s.thread_id.clone()),
+            work_workflow_id: workflow.workflow_id.clone(),
+            work_stage: "cloud/debug".into(),
+            parent_run_id: None,
+            request,
+            labels: labels_of(&workflow.params),
+            worktree: root.clone(),
+            origin: source
+                .as_ref()
+                .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
+            request_id: Some(source.map_or_else(|| workflow.workflow_id.clone(), |s| s.request_id)),
+            test_command: exec.confirmed_command(&root, "tests", "test_command"),
+            lint_command: exec.confirmed_command(&root, "lint", "lint_command"),
+            base_oid: None,
+        })?;
+        // Driven in the background; the cloud stage watches its status.
+        w.devrun_kick(&id);
+        Ok(id)
+    }
 }
 
 pub(crate) fn workflow_error(
@@ -1030,6 +1244,13 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
             Some(w) => w.requirements_handoff(workflow)?,
             None => None,
         };
+        // A bug whose cause is unknown: the debug hunt runs here as a debug run (its steps and
+        // trusted values on this computer, its decisions on Tamma AI), not as a generic cycle.
+        if let (Some(w), Some(h)) = (&workflows, &handoff) {
+            if h.next_workflow_id == tamma_brain_client::devruns::DESKTOP_DEBUG_WORKFLOW_ID {
+                return self.start_debug(w, workflow);
+            }
+        }
         let (title, summary) = if settled {
             (
                 tamma_brain_client::requirements::REQUEST_TITLE.to_owned(),
@@ -1081,6 +1302,24 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     }
 
     fn status(&self, run_id: &str) -> tamma_workflows::Result<String> {
+        if let Some(w) = self.workflows.upgrade() {
+            if let Some((status, code)) = w.devrun_status(run_id)? {
+                return match status.as_str() {
+                    "active" => Ok("running".into()),
+                    // An escalated hunt escalates the work run (`Step::CloudEscalated`), so the
+                    // person sees it in the inbox instead of a failed stage.
+                    "completed" | "escalated" => Ok(status),
+                    _ => Err(tamma_workflows::WorkflowError::coded(
+                        tamma_core::ErrorCode::InvalidRequest,
+                        "DEVRUN.NOT_COMPLETED",
+                        format!(
+                            "The debug run ended without a fix ({}).",
+                            code.as_deref().unwrap_or(&status)
+                        ),
+                    )),
+                };
+            }
+        }
         let run = self
             .service
             .run_status(tamma_brain_client::RunIdParams {
@@ -1097,6 +1336,11 @@ impl tamma_workflows::service::CloudPlanner for ChatPlanner {
     }
 
     fn cancel(&self, run_id: &str) -> tamma_workflows::Result<()> {
+        if let Some(w) = self.workflows.upgrade() {
+            if w.devrun_status(run_id)?.is_some() {
+                return w.devrun_stop(run_id);
+            }
+        }
         self.service
             .run_cancel(tamma_brain_client::RunIdParams {
                 run_id: run_id.into(),

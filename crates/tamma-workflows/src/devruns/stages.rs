@@ -237,6 +237,23 @@ pub fn prompt_cell(kind: Kind, stage: &str, brief: &str, is_bug: bool) -> Option
     })
 }
 
+/// The local policy's brief for a stage: what a Tamma AI run's step uses when its brief (kept
+/// in memory only) is gone after a restart.
+pub fn default_brief(kind: Kind, stage: &str, labels: &[String]) -> String {
+    match kind {
+        Kind::Debug => {
+            let mut s = debug::State::initial(debug::DEFAULT_WAIT_SECS);
+            s.stage = stage.to_owned();
+            s.brief()
+        }
+        Kind::Coding => {
+            let mut s = coding::State::initial(labels, debug::DEFAULT_WAIT_SECS);
+            s.stage = stage.to_owned();
+            s.brief()
+        }
+    }
+}
+
 /// What a stage's prompt carries besides the brief (all of it stays on this computer).
 #[derive(Debug, Clone, Default)]
 pub struct PromptInputs {

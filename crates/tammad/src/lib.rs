@@ -10,6 +10,7 @@
 
 #![deny(unsafe_code)]
 
+mod brain_devruns;
 mod brain_exec;
 mod brain_requirements;
 pub mod client;

@@ -1515,6 +1515,9 @@ impl Workflows {
                 Ok(Some(status)) => return Ok(status),
                 Ok(None) => self.cfg.faults.hit("workflow.stage.after_commit")?,
                 Err(e) if e.stable_code() == Some("FAULT.INJECTED") => return Err(e),
+                // The daemon is stopping mid-step: the run stays as it is and goes on after
+                // the restart.
+                Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => return Err(e),
                 Err(e) if e.stable_code() == Some(crate::ports::WAITING_FOR_LIMITS) => {
                     // Every account for this step is out of usage: wait for a reset, never fail.
                     match self.wait_for_limits(&wf, &e)? {
@@ -4372,10 +4375,13 @@ impl Workflows {
                         "\n\nThe review asked for these changes; make them:\n{review}"
                     ));
                 }
+                // The same thread, request and origin as the work's requirements: the server
+                // sees the same run context.
+                let source = self.requirements_source(wf)?;
                 let id = self.devrun_start(&crate::devruns::DevStart {
                     kind,
                     project_id: wf.project_id.clone(),
-                    thread_id: None,
+                    thread_id: source.as_ref().map(|s| s.thread_id.clone()),
                     work_workflow_id: wf.workflow_id.clone(),
                     // The stage and the attempt: a retry reuses the run this names.
                     work_stage: format!("{stage_id}/{key}"),
@@ -4383,11 +4389,12 @@ impl Workflows {
                     request,
                     labels,
                     worktree: root.to_path_buf(),
-                    origin: wf.params["requirements"]["origin"]
-                        .as_str()
-                        .unwrap_or("issue")
-                        .to_owned(),
-                    request_id: Some(wf.workflow_id.clone()),
+                    origin: source
+                        .as_ref()
+                        .map_or_else(|| "issue".to_owned(), |s| s.origin.clone()),
+                    request_id: Some(
+                        source.map_or_else(|| wf.workflow_id.clone(), |s| s.request_id),
+                    ),
                     test_command: Some(argv.to_vec()),
                     lint_command: lint.cloned(),
                     base_oid: state["base_oid"].as_str().map(str::to_owned),

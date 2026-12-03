@@ -363,6 +363,14 @@ pub(crate) fn approved_requirements(
     }))
 }
 
+/// The thread, request and origin a work run's requirements ran with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementsSource {
+    pub thread_id: String,
+    pub request_id: String,
+    pub origin: String,
+}
+
 /// What the work run of an accepted server requirements run starts next on the server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RequirementsHandoff {
@@ -397,6 +405,23 @@ impl Workflows {
             Ok(Some(RequirementsHandoff {
                 next_workflow_id: next.to_owned(),
                 context: wire_context(c, &row)?,
+            }))
+        })
+    }
+
+    /// Where a work run's requirements came from: its thread, request and origin. The run that
+    /// follows (a debug or coding run) starts with them, so the server sees the same run
+    /// context. `None` when the work gathered no requirements.
+    pub fn requirements_source(&self, work: &WorkflowRow) -> Result<Option<RequirementsSource>> {
+        let Some(run_id) = work.params["requirements"]["run_id"].as_str() else {
+            return Ok(None);
+        };
+        self.read(|c| {
+            let row = store::load(c, run_id)?;
+            Ok(Some(RequirementsSource {
+                request_id: row.request_id.clone().unwrap_or_else(|| row.run_id.clone()),
+                thread_id: row.thread_id,
+                origin: row.origin,
             }))
         })
     }

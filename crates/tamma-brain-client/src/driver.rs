@@ -36,7 +36,7 @@ use crate::protocol::{
     ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode, ExactCall,
     HaltCode, HaltReason, HumanWaitKind, NextStepRequest, NextStepResponse, ReceiptStatus,
     RespondRequest, RunEventsRequest, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
-    StepDirective, StepReceipt, TriageReceipt, WaitOption,
+    StepDirective, StepReceipt, SubWorkflowSpawn, TriageReceipt, WaitOption,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -126,6 +126,32 @@ impl CallOutcome {
 /// log `ctx.directive` content.
 pub trait ExactCallExecutor: Send + Sync + 'static {
     fn execute(&self, ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome;
+
+    /// Whether this executor drives a whole child run of `workflow_id` itself
+    /// (`desktop-coding` under an issue cycle: Desktop measures what the flow trusts).
+    fn takes_child(&self, _workflow_id: &str) -> bool {
+        false
+    }
+
+    /// Drives a child run it takes to its end (blocking) and returns how it ended with its
+    /// final token as the completion proof. The directive is moved in and dropped there.
+    fn run_child(
+        &self,
+        _parent_run_id: &str,
+        _child: SubWorkflowSpawn,
+        _cancel: &CancellationToken,
+    ) -> BrainResult<ChildRun> {
+        Err(BrainClientError::Protocol(
+            "child runs are driven here".into(),
+        ))
+    }
+}
+
+/// How a child run an executor drove ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRun {
+    pub outcome: ChildOutcome,
+    pub completion_proof: String,
 }
 
 /// The call executed when a directive carries no `exact_calls`: one role turn.
@@ -241,6 +267,8 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         action_outcome: None,
         action_key: None,
         requirements: None,
+        debug: None,
+        coding: None,
     }
 }
 
@@ -819,7 +847,37 @@ impl RemoteRunDriver {
                 step_seq: child.directive.step_seq,
                 run_token: &child.child_run_token,
             })?;
-            let child_id = child.child_run_id;
+            let child_id = child.child_run_id.clone();
+            if self.exec.takes_child(&child.workflow_id) {
+                let exec = self.exec.clone();
+                let cancel = self.cancel.clone();
+                let parent = parent_id.to_owned();
+                let ran =
+                    tokio::task::spawn_blocking(move || exec.run_child(&parent, child, &cancel))
+                        .await
+                        .map_err(|_| {
+                            BrainClientError::Protocol("the child run stopped".into())
+                        })??;
+                let st = match ran.outcome {
+                    ChildOutcome::Completed => status::COMPLETED,
+                    ChildOutcome::Escalated => status::ESCALATED,
+                    ChildOutcome::Halted => status::HALTED,
+                };
+                self.store.update_run(
+                    &child_id,
+                    &RunUpdate {
+                        status: Some(st),
+                        run_token: Some(&ran.completion_proof),
+                        ..Default::default()
+                    },
+                )?;
+                summaries.push(ChildRunSummary {
+                    child_run_id: child_id,
+                    outcome: ran.outcome,
+                    completion_proof: ran.completion_proof,
+                });
+                continue;
+            }
             let outcome = self
                 .drive(
                     child_id.clone(),
@@ -875,6 +933,8 @@ impl RemoteRunDriver {
             action_outcome: None,
             action_key: None,
             requirements: None,
+            debug: None,
+            coding: None,
         })
     }
 
