@@ -20,7 +20,7 @@ interface Caller {
   call(op: DaemonOp): Promise<unknown>;
 }
 interface Navigator {
-  showSettings(section: "providers", page?: string): void;
+  showSettings(section: "agents", page?: string): void;
   notice: { level: "info" | "error"; message: string } | null;
 }
 
@@ -40,8 +40,8 @@ function storage(): Seen | null {
   }
 }
 
-/** The Settings page id of Providers → Roles. */
-export const ROLES_PAGE = "work-roles";
+/** The Settings page id of Agents → Roles. */
+export const ROLES_PAGE = "roles";
 
 export class RolesPrompt {
   open = $state(false);
@@ -140,9 +140,9 @@ export class RolesPrompt {
     }
   }
 
-  /** Opens Settings → Providers → Roles; the run waits for the person to start it again. */
+  /** Opens Settings → Agents → Roles; the run waits for the person to start it again. */
   chooseInSettings(): void {
-    this.ui.showSettings("providers", ROLES_PAGE);
+    this.ui.showSettings("agents", ROLES_PAGE);
     this.finish(false);
   }
 

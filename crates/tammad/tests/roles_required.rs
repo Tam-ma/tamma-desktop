@@ -1,7 +1,7 @@
 //! Work never starts on accounts the person did not choose: every entry point that starts
 //! Chat or workflow work refuses with `ROLES.NEEDS_RANKING` (naming the project and the
 //! missing roles) until the Roles page has a ranking. The Desktop turns that into the Roles
-//! question; the CLI into an error that names Settings → Providers → Roles.
+//! question; the CLI into an error that names Settings → Agents → Roles.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 mod common;
@@ -15,7 +15,7 @@ fn needs_ranking(e: ClientError) -> Value {
         panic!("{e:?}")
     };
     assert!(
-        e.message.contains("Settings → Providers → Roles"),
+        e.message.contains("Settings → Agents → Roles"),
         "{}",
         e.message
     );

@@ -54,6 +54,12 @@
     devices: "max-w-3xl",
     keybindings: "max-w-2xl",
   };
+  /** Pages whose own layout is wider or narrower than the rest of their section. */
+  const PAGE_WIDTH: Partial<Record<string, string>> = {
+    "agents/fast-decisions": "max-w-3xl",
+    "agents/roles": "max-w-5xl",
+    "advanced/cli": "max-w-[44rem]",
+  };
   const GROUPS = ["Work", "App", "Advanced"] as const;
 
   let query = $state("");
@@ -63,15 +69,7 @@
   const page = $derived(section.pages.find((p) => p.id === ui.settingsPage) ?? section.pages[0]!);
   const key = $derived(`${section.id}/${page.id}`);
   const studioPage = $derived(key in STUDIO_PAGES ? STUDIO_PAGES[key as StudioKey] : undefined);
-  const width = $derived(
-    studioPage
-      ? "max-w-5xl"
-      : key === "agents/fast-decisions"
-        ? "max-w-3xl"
-        : key === "advanced/cli"
-          ? "max-w-[44rem]"
-          : (WIDTH[section.id] ?? "max-w-[44rem]"),
-  );
+  const width = $derived(studioPage ? "max-w-5xl" : (PAGE_WIDTH[key] ?? WIDTH[section.id] ?? "max-w-[44rem]"));
   const hits = $derived(searchSettings(query, i18n.experimental));
 
   function go(target: { section: SettingsSectionId; page?: string }): void {
@@ -229,7 +227,7 @@
         <FastDecisionsPanel />
       {:else if key === "providers/accounts"}
         <ProvidersSettingsPanel />
-      {:else if key === "providers/work-roles"}
+      {:else if key === "agents/roles"}
         <RolesPanel />
       {:else if section.id === "git"}
         <ProjectsSection show={page.id === "worktrees" ? "worktrees" : "projects"} />

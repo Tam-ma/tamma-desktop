@@ -41,7 +41,7 @@ export type DaemonOp =
   | { op: "governance_tutorial_levels" }
   | { op: "governance_tutorial_complete"; version: number; level: number; ticks: TutorialTickWire[] }
   | { op: "routing_order_get"; role: string; project_id?: string }
-  // Settings → Providers → Roles: each kind of work and its ranked accounts and models.
+  // Settings → Agents → Roles: each kind of work and its ranked accounts and models.
   | { op: "roles_get"; project_id?: string }
   // `rules` replaces the role's allow / deny rules (omitted: kept).
   | { op: "roles_set"; roles: { role: string; entries: SettingsEntry[]; rules?: RoleRules }[]; expected_revision?: number }

@@ -209,7 +209,7 @@ fn chat_options(options: &Option<ChatTurnOptions>) -> Result<Option<Value>, Comm
         .transpose()
 }
 
-/// One kind of work's ranking (Settings → Providers → Roles).
+/// One kind of work's ranking (Settings → Agents → Roles).
 #[derive(Debug, Clone, Deserialize, serde::Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct RoleRanking {

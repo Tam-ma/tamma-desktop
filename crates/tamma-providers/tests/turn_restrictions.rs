@@ -82,7 +82,7 @@ fn turns_without_a_saved_ranking_ask_and_never_run() {
     );
     assert_eq!(data["roles"], json!(["chat"]), "{data}");
     assert!(
-        error.message.contains("Settings → Providers → Roles"),
+        error.message.contains("Settings → Agents → Roles"),
         "{error:?}"
     );
     assert_eq!(factory.account("only").counters().turns, 0);

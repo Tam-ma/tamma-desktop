@@ -9,6 +9,7 @@
  */
 import { en } from "../i18n/catalog.en";
 import type { IconName } from "../components/primitives/Icon.svelte";
+import { roleNameKey, WORK_ROLE_IDS } from "./roles";
 
 export type SettingsSectionId =
   | "providers"
@@ -45,6 +46,11 @@ export interface SettingsSectionDef {
   pages: readonly SettingsPageDef[];
 }
 
+/** The names of the kinds of work on the Roles page (display labels), so search finds a role card by its name. */
+const ROLE_NAMES = WORK_ROLE_IDS.map((id) => en[roleNameKey(id)])
+  .join(" ")
+  .toLowerCase();
+
 export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
   {
     id: "providers",
@@ -53,7 +59,6 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
     group: "Work",
     pages: [
       { id: "accounts", label: "Accounts", summary: "The AI accounts Tamma works through, their sign-in and their models.", keywords: "subscriptions claude code codex gemini cursor opencode cli sign in login models account provider" },
-      { id: "work-roles", label: en["roles.page.label"], summary: en["roles.page.summary"], keywords: "roles ranking order rank developer tester qa architect reviewer writer ux designer lead chat accounts models fallback first next drag rules allow deny policy task" },
       { id: "fallback", label: "When one runs out", summary: "What Tamma switches to when an account hits its limit, and when it switches back.", keywords: "fallback failover routing switch order next limit quota exhausted recovery threshold simulate" },
     ],
   },
@@ -88,6 +93,13 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         summary: en["fastDecisions.summary"],
         keywords: "fast decisions typesafe jev consent key api model size clarity intent triage notifications",
         badge: en["fastDecisions.badge"],
+      },
+      {
+        id: "roles",
+        label: en["roles.page.label"],
+        summary: en["roles.page.summary"],
+        keywords:
+          `roles routing ranking order rank orch orchestrator chat qa accounts models model picker default providers fallback first next drag rules allow deny policy task ${ROLE_NAMES}`,
       },
       { id: "messaging", label: "Messaging", summary: "Whether agents may message other threads.", keywords: "agents messaging threads cross project send wait" },
       {
@@ -180,6 +192,11 @@ const LEGACY_TARGETS: Readonly<Record<string, { section: SettingsSectionId; page
 
 export type LegacySettingsSection = "general" | "projects" | "routing";
 
+/** Pages that moved to another section; their old `section/page` deep links still land on the new place. */
+const MOVED_PAGES: Readonly<Record<string, SettingsTarget>> = {
+  "providers/work-roles": { section: "agents", page: "roles" },
+};
+
 export interface SettingsTarget {
   section: SettingsSectionId;
   page: string;
@@ -214,6 +231,8 @@ export function resolveSettingsTarget(
   experimental: readonly string[] = [],
 ): SettingsTarget {
   const sections = settingsSections(experimental);
+  const moved = MOVED_PAGES[`${section}/${page}`];
+  if (moved) return moved;
   const legacy = section ? LEGACY_TARGETS[section] : undefined;
   const def = sections.find((s) => s.id === (legacy?.section ?? section)) ?? sections[0]!;
   const wanted = page ?? legacy?.page;

@@ -22,8 +22,12 @@ const BANNED = /acpRegistry:|tammad|daemon|orchestrat|brain|tammaai|lawh|saqr|\b
 /** The same names as they were rendered in Arabic. `لوح` is allowed inside `لوحة` (panel, keyboard). */
 const BANNED_AR = /لوح(?!ة)|صقر|منسّق|منسق|عقل|الخادم|محرّك|محرك/;
 
-/** Text that may keep a banned word: literal commands people type, and names of other products. */
-const ALLOWED: readonly RegExp[] = [];
+/**
+ * Text that may keep a banned word: literal commands people type, names of other products, and
+ * the name of the Roles card for the agent people talk to (`roles.chat`), which the owner chose
+ * to be "Orchestrator" so the card says what it is. Only that exact label is allowed.
+ */
+const ALLOWED: readonly RegExp[] = [/^\s*Orchestrator\s*$/, /^\s*المنسّق\s*$/];
 
 const offends = (text: string, arabic = false): boolean => {
   // `{expr}` in markup is code (e.g. {lastFailover.to}), not text people read.

@@ -1,6 +1,6 @@
 //! Workflows name roles, never accounts. A source guard: no workflow stage, delegated child
 //! or Tamma AI step chooses a provider account itself — each resolves through its role's
-//! ranking (Settings → Providers → Roles).
+//! ranking (Settings → Agents → Roles).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;

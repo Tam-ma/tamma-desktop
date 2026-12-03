@@ -458,7 +458,7 @@ fn panels_and_turns_without_a_ranking_ask_instead_of_choosing() {
     assert!(
         thread["last_error"]
             .as_str()
-            .is_some_and(|e| e.contains("Settings → Providers → Roles")),
+            .is_some_and(|e| e.contains("Settings → Agents → Roles")),
         "{thread}"
     );
     // Restarting it, or sending it a message that would start a turn, is refused at once.
@@ -702,7 +702,7 @@ fn admission_enforces_depth_scope_autonomy_governance_and_local_launch() {
     assert!(
         old_pin["notice"]
             .as_str()
-            .is_some_and(|n| n.contains("Settings → Providers → Roles")),
+            .is_some_and(|n| n.contains("Settings → Agents → Roles")),
         "{old_pin}"
     );
     assert!(

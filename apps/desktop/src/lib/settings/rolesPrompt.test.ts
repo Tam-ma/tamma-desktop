@@ -28,7 +28,7 @@ function setup(roles: () => Promise<unknown>) {
   return { ops, showSettings, prompt: new RolesPrompt({ call }, { showSettings, notice: null }) };
 }
 
-const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → Providers → Roles.");
+const refusal = () => new TransportError(NEEDS_RANKING, "Choose which accounts do each kind of work in Settings → Agents → Roles.");
 
 beforeEach(() => i18n.setLocale("en"));
 
@@ -63,7 +63,7 @@ describe("The Roles question before work starts", () => {
     await prompt.useSuggested();
     expect(prompt.open).toBe(true);
     prompt.chooseInSettings();
-    expect(showSettings).toHaveBeenCalledWith("providers", ROLES_PAGE);
+    expect(showSettings).toHaveBeenCalledWith("agents", ROLES_PAGE);
     expect(await go).toBe(false);
   });
 

@@ -229,7 +229,7 @@ async fn tamma_ai_free_and_paid_flows() {
     assert_ne!(code(&unranked), 0);
     let said = String::from_utf8_lossy(&unranked.stderr);
     assert!(
-        said.contains("Settings → Providers → Roles") && said.contains("missing: chat"),
+        said.contains("Settings → Agents → Roles") && said.contains("missing: chat"),
         "{said}"
     );
     assert_eq!(mock.request_count(), before_ranking);

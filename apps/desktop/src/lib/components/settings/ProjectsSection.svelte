@@ -110,7 +110,7 @@
             {#if project.registered && choices.length}
               <select class="field max-w-[14rem] text-xs" aria-label="Model Tamma uses in {project.name}" data-testid="project-tamma-model"
                 value={chosen[project.id] ?? ""} onchange={(e) => void chooseModel(project.id, e.currentTarget.value)}>
-                <option value="">Same as Chat (Tamma) in Settings</option>
+                <option value="">Same as {i18n.t("roles.chat")} in Agents → Roles</option>
                 {#each choices as c (c.key)}
                   <option value={keyOf(c)}>{c.accountLabel} · {c.model || "Default model"}</option>
                 {/each}
