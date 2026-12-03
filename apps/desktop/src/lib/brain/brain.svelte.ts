@@ -14,7 +14,7 @@ import { toTransportError } from "../ipc/transport";
 import { daemon } from "../stores/daemon.svelte";
 import { rolesPrompt } from "../stores/rolesPrompt.svelte";
 import { ui } from "../stores/ui.svelte";
-import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus } from "./tamma-ai";
+import { guidanceFor, normalizeBrainLogin, normalizeBrainRun, normalizeBrainStatus, normalizeBrainWaits, type BrainGuidance, type BrainLogin, type BrainRun, type BrainStatus, type BrainWait } from "./tamma-ai";
 
 /** Label sent with a sign-in started from the Desktop. */
 const DESKTOP_LABEL = "Tamma Desktop";
@@ -38,6 +38,10 @@ class TammaAiStore {
   lastRun = $state<BrainRun | null>(null);
   /** The current (or last finished) browser sign-in. */
   login = $state<BrainLogin | null>(null);
+  /** Questions and approvals paused runs wait on (read from tammad; never stored). */
+  waits = $state<BrainWait[]>([]);
+  /** Interval between pending-question checks (local IPC only; tests shorten it). */
+  waitPollMs = 3000;
   /** Interval between sign-in status polls (tests shorten it). */
   pollMs = 1500;
   private timer: ReturnType<typeof setTimeout> | null = null;
@@ -141,6 +145,56 @@ class TammaAiStore {
     return out?.cancelled === true;
   }
 
+  /** Reads every open question or approval of paused runs (`brain_run_pending`). */
+  async loadWaits(): Promise<BrainWait[]> {
+    try {
+      this.waits = normalizeBrainWaits(await this.call({ op: "brain_run_pending" }));
+    } catch {
+      this.waits = [];
+    }
+    return this.waits;
+  }
+
+  /**
+   * Answers one wait. The answer text goes to tammad, which sends it to Tamma AI's respond and
+   * nowhere else. Returns whether it was accepted.
+   */
+  async respond(wait: BrainWait, choice: string, answer?: string): Promise<boolean> {
+    const text = answer?.trim();
+    try {
+      await this.call({
+        op: "brain_run_respond",
+        run_id: wait.runId,
+        wait_id: wait.waitId,
+        choice,
+        ...(text ? { answer: text } : {}),
+      });
+      this.waits = this.waits.filter((w) => w.runId !== wait.runId || w.waitId !== wait.waitId);
+      if (this.lastRun) void this.refreshRun(this.lastRun.runId);
+      return true;
+    } catch (e) {
+      this.fail(e);
+      return false;
+    }
+  }
+
+  /** Keeps `waits` current while Tamma AI is on. Returns a stop function. */
+  watchWaits(): () => void {
+    let stopped = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const tick = async () => {
+      if (stopped) return;
+      if (this.status?.enabled) await this.loadWaits();
+      else this.waits = [];
+      if (!stopped) timer = setTimeout(() => void tick(), this.waitPollMs);
+    };
+    void tick();
+    return () => {
+      stopped = true;
+      clearTimeout(timer);
+    };
+  }
+
   private stopPolling(): void {
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
@@ -232,6 +286,7 @@ class TammaAiStore {
     this.busy = false;
     this.lastRun = null;
     this.login = null;
+    this.waits = [];
     this.pollMs = 1500;
   }
 }

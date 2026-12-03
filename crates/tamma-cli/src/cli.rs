@@ -707,6 +707,42 @@ pub enum AiRunAction {
     },
     /// Cancel a live run.
     Cancel { run_id: String },
+    /// Questions and approvals a run (or one of its child runs) is waiting on; every paused
+    /// run's when no run id is given.
+    Pending { run_id: Option<String> },
+    /// Answer one waiting question or approval. Only ids go on the command line: any answer
+    /// text comes from `--answer-file` or `--answer-stdin` and is sent to Tamma AI only.
+    Respond {
+        /// The run (or child run) that is waiting.
+        run_id: String,
+        /// The wait id shown by `tamma ai run pending`.
+        wait_id: String,
+        /// The chosen option id.
+        choice: String,
+        /// Read the answer text from this file.
+        #[arg(long, value_name = "PATH", conflicts_with = "answer_stdin")]
+        answer_file: Option<PathBuf>,
+        /// Read the answer text from stdin.
+        #[arg(long)]
+        answer_stdin: bool,
+        /// Record the answer as given by an automation (`auto`) instead of a person (`user`).
+        #[arg(long, value_enum, default_value_t = AnsweredByArg::User)]
+        answered_by: AnsweredByArg,
+    },
+    /// A run's events from Tamma AI (ids and outcomes only).
+    Events {
+        run_id: String,
+        /// Only events after this sequence number.
+        #[arg(long, value_name = "SEQ")]
+        after: Option<u32>,
+    },
+}
+
+/// Who answered a waiting run (recorded by Tamma AI for audit only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AnsweredByArg {
+    User,
+    Auto,
 }
 
 #[derive(Debug, Subcommand)]

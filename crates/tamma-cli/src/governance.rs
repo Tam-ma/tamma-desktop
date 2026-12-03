@@ -51,6 +51,18 @@ pub fn ensure_interactive_request() -> Result<(), CliError> {
     Ok(())
 }
 
+/// Refuses an approval answer from inside an agent session before anything is sent (the
+/// daemon refuses agent processes too).
+pub fn refuse_agent_session(action: &str) -> Result<(), CliError> {
+    if is_agent_session() {
+        return Err(governance_err(
+            CODE_AGENT_FORBIDDEN,
+            format!("agent sessions cannot {action}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Refuses direct governance/approval/trust mutations from the CLI and directs the user to
 /// confirm them in Tamma Desktop.
 pub fn require_desktop_app(action: &str) -> Result<(), CliError> {

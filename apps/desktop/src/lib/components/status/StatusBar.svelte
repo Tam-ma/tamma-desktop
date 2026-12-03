@@ -126,6 +126,9 @@
       onclick={() => ui.showSettings("tamma-ai")}
     >
       <Icon name="sparkles" size={13} />{aiPaid ? i18n.t("tammaAi.pill.paid") : i18n.t("tammaAi.pill.free")}
+      {#if aiPaid && tammaAi.waits.length > 0}
+        <span class="ms-1 font-medium text-warn" data-testid="tamma-ai-waits-count">{i18n.t("tammaAi.wait.pillCount", { count: tammaAi.waits.length })}</span>
+      {/if}
     </button>
   {/if}
 

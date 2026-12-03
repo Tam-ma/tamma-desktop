@@ -2,27 +2,41 @@
 //! `Complete` / `Escalate` / `Halt` / cancellation / error, recursing into child
 //! sub-workflows.
 //!
+//! **Human waits (protocol v2).** An `await_human` decision pauses the run: its question or
+//! approval goes into [`HumanWaits`] (memory only) where the Desktop, the daemon IPC or the
+//! CLI read it and answer it. The answer is sent with `POST /v1/workflows/respond` and the run
+//! carries on with the decision that comes back. While it waits, the driver reads the run's
+//! events (`POST /v1/workflows/events`) so a wait the cell closed on its own (its timer
+//! expired, or the run finished) stops the local wait too. The answer text is sent to
+//! `respond` only: it is never stored, logged or put in a receipt.
+//!
 //! **Volatile-only directives.** A `StepDirective` lives in exactly one place: it is *moved*
 //! into the blocking task that executes its `ExactCall`s, and dropped there as soon as the
 //! compact [`StepReceipt`] is built — before the next `next-step` request is even sent. Only
 //! opaque metadata (`run_id`, stage, step sequence, the AEAD `run_token`, status codes) is
 //! written to [`BrainStore`]. Nothing here logs directive content.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use serde::Serialize;
+use tokio::sync::oneshot;
 
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
 
 use crate::client::RemoteWorkflowBrain;
-use crate::device::sha256_hex;
+use crate::device::{now_ms, sha256_hex};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    limits, ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode,
-    ExactCall, NextStepRequest, ReceiptStatus, SpawnSubWorkflows, StartRunRequest,
-    StartRunResponse, StepDirective, StepReceipt, TriageReceipt,
+    event_kind, is_delivery_action, limits, ActionOutcome, AnsweredBy, AwaitHumanDirective,
+    ChildOutcome, ChildRunSummary, Decision, DocumentKind, DocumentSummary, ErrorCode, ExactCall,
+    HaltCode, HaltReason, HumanWaitKind, NextStepRequest, NextStepResponse, ReceiptStatus,
+    RespondRequest, RunEventsRequest, SpawnSubWorkflows, StartRunRequest, StartRunResponse,
+    StepDirective, StepReceipt, TriageReceipt, WaitOption,
 };
 use crate::store::{status, BrainStore, NewRun, RunUpdate};
 use crate::triage::{
@@ -83,6 +97,10 @@ pub struct CallOutcome {
     pub note: Option<String>,
     /// Closed-vocabulary triage report for `desktop-triage` steps.
     pub triage: Option<TriageReceipt>,
+    /// Delivery actions (`push`, `open_pull_request`, `merge`): what happened to the action.
+    /// When unset, the driver derives it from `status` and `note` (see
+    /// [`derive_action_outcome`]).
+    pub action_outcome: Option<ActionOutcome>,
 }
 
 impl CallOutcome {
@@ -137,6 +155,26 @@ fn or_flag(acc: Option<bool>, next: Option<bool>) -> Option<bool> {
         (None, n) => n,
         (a, None) => a,
         (Some(a), Some(b)) => Some(a || b),
+    }
+}
+
+/// The outcome a delivery action reports when its executor did not set one: ran → `done`,
+/// waiting for approval → `needs_approval`, refused → `denied`. A failed or unfinished action
+/// reports none (the receipt status says it failed).
+pub fn derive_action_outcome(o: &CallOutcome) -> Option<ActionOutcome> {
+    if let Some(a) = o.action_outcome {
+        return Some(a);
+    }
+    match o.status {
+        CallStatus::Succeeded => Some(ActionOutcome::Done),
+        CallStatus::Blocked
+            if o.note.as_deref().and_then(crate::protocol::receipt_reason)
+                == Some("git_action.requires_approval") =>
+        {
+            Some(ActionOutcome::NeedsApproval)
+        }
+        CallStatus::Blocked => Some(ActionOutcome::Denied),
+        CallStatus::NeedsRevision | CallStatus::Failed => None,
     }
 }
 
@@ -200,6 +238,8 @@ pub fn build_receipt(outcomes: Vec<CallOutcome>) -> StepReceipt {
         notes,
         child_summaries: Vec::new(),
         triage: None,
+        action_outcome: None,
+        action_key: None,
     }
 }
 
@@ -267,6 +307,227 @@ pub fn status_for_error(e: &BrainClientError) -> &'static str {
 
 type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// Extra time after a wait's `expires_at_ms` before the driver gives up on it locally (the
+/// cell's own timer normally closes it first and the events say so).
+const WAIT_GRACE_MS: u64 = 5_000;
+
+/// How often a paused run reads its events by default.
+pub const DEFAULT_EVENT_POLL: Duration = Duration::from_secs(15);
+
+/// Wire ids (`wait_id`, option ids, stage ids, codes): 1-128 of `A-Z a-z 0-9 - _ . :`.
+pub(crate) fn is_wire_id(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= limits::MAX_ID_CHARS
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn clip_text(s: &str, max: usize) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || *c == '\n')
+        .take(max)
+        .collect()
+}
+
+/// A question or approval a paused run waits on, as shown to the person. Held in memory only.
+#[derive(Clone, PartialEq, Eq, Serialize)]
+pub struct PendingHuman {
+    pub run_id: String,
+    pub wait_id: String,
+    pub step_seq: u32,
+    pub stage_id: String,
+    pub kind: HumanWaitKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    pub question: String,
+    pub options: Vec<WaitOption>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+impl std::fmt::Debug for PendingHuman {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingHuman")
+            .field("run_id", &self.run_id)
+            .field("wait_id", &self.wait_id)
+            .field("stage_id", &self.stage_id)
+            .field("kind", &self.kind)
+            .field("options", &self.options.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PendingHuman {
+    /// Bounds every field: ids must look like ids, text is clipped, only delivery action keys
+    /// are kept.
+    pub fn from_directive(run_id: &str, d: AwaitHumanDirective) -> Self {
+        PendingHuman {
+            run_id: run_id.to_owned(),
+            wait_id: d.wait_id,
+            step_seq: d.step_seq,
+            stage_id: clip(&d.stage_id, limits::MAX_ID_CHARS),
+            kind: d.kind,
+            reason_code: d.reason_code.filter(|r| is_wire_id(r)),
+            question: clip_text(&d.question, limits::MAX_QUESTION_CHARS),
+            options: d
+                .options
+                .into_iter()
+                .filter(|o| is_wire_id(&o.id))
+                .take(limits::MAX_WAIT_OPTIONS)
+                .map(|o| WaitOption {
+                    label: clip(&o.label, limits::MAX_WAIT_OPTION_LABEL_CHARS),
+                    id: o.id,
+                })
+                .collect(),
+            action_key: d.action_key.filter(|k| is_delivery_action(k)),
+            expires_at_ms: d.expires_at_ms,
+        }
+    }
+}
+
+/// The person's (or the benchmark kit's) answer to one wait. `Debug` never prints the text.
+pub struct HumanAnswer {
+    pub wait_id: String,
+    pub choice: String,
+    pub answer: Option<Zeroizing<String>>,
+    pub answered_by: AnsweredBy,
+}
+
+impl std::fmt::Debug for HumanAnswer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HumanAnswer")
+            .field("wait_id", &self.wait_id)
+            .field("choice", &self.choice)
+            .field("has_answer", &self.answer.is_some())
+            .field("answered_by", &self.answered_by)
+            .finish()
+    }
+}
+
+type Delivered = oneshot::Sender<BrainResult<()>>;
+
+struct WaitSlot {
+    pending: PendingHuman,
+    tx: oneshot::Sender<(HumanAnswer, Delivered)>,
+}
+
+/// Every wait paused runs hold right now, keyed by run id (memory only; a restart marks the
+/// run `interrupted`).
+#[derive(Clone, Default)]
+pub struct HumanWaits(Arc<Mutex<HashMap<String, WaitSlot>>>);
+
+impl std::fmt::Debug for HumanWaits {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let n = self.0.lock().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("HumanWaits").field("pending", &n).finish()
+    }
+}
+
+impl HumanWaits {
+    /// The waits of the given runs.
+    pub fn pending(&self, run_ids: &[&str]) -> Vec<PendingHuman> {
+        let Ok(g) = self.0.lock() else {
+            return Vec::new();
+        };
+        run_ids
+            .iter()
+            .filter_map(|id| g.get(*id).map(|s| s.pending.clone()))
+            .collect()
+    }
+
+    /// Every open wait, oldest deadline first.
+    pub fn all(&self) -> Vec<PendingHuman> {
+        let Ok(g) = self.0.lock() else {
+            return Vec::new();
+        };
+        let mut v: Vec<PendingHuman> = g.values().map(|s| s.pending.clone()).collect();
+        v.sort_by(|a, b| (a.expires_at_ms, &a.run_id).cmp(&(b.expires_at_ms, &b.run_id)));
+        v
+    }
+
+    /// Hands the answer to the paused run and waits until `respond` was sent (or failed).
+    pub async fn answer(&self, run_id: &str, answer: HumanAnswer) -> BrainResult<()> {
+        if answer
+            .answer
+            .as_ref()
+            .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+        {
+            return Err(BrainClientError::Invalid(format!(
+                "the answer must be at most {} characters",
+                limits::MAX_ANSWER_CHARS
+            )));
+        }
+        let slot = {
+            let mut g = self
+                .0
+                .lock()
+                .map_err(|_| BrainClientError::Local("human waits lock poisoned".into()))?;
+            let Some(slot) = g.get(run_id) else {
+                return Err(BrainClientError::NotFound(format!(
+                    "no question is waiting on run `{run_id}`"
+                )));
+            };
+            if slot.pending.wait_id != answer.wait_id {
+                return Err(BrainClientError::NotFound(format!(
+                    "wait `{}` is not open on run `{run_id}`",
+                    answer.wait_id
+                )));
+            }
+            if !slot.pending.options.is_empty()
+                && !slot.pending.options.iter().any(|o| o.id == answer.choice)
+            {
+                return Err(BrainClientError::Invalid(format!(
+                    "`{}` is not one of this wait's options",
+                    answer.choice
+                )));
+            }
+            g.remove(run_id)
+        };
+        let Some(slot) = slot else {
+            return Err(BrainClientError::NotFound(format!(
+                "no question is waiting on run `{run_id}`"
+            )));
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        slot.tx
+            .send((answer, done_tx))
+            .map_err(|_| BrainClientError::Local("the run stopped waiting".into()))?;
+        done_rx
+            .await
+            .unwrap_or_else(|_| Err(BrainClientError::Local("the run stopped waiting".into())))
+    }
+
+    fn register(&self, pending: PendingHuman) -> oneshot::Receiver<(HumanAnswer, Delivered)> {
+        let (tx, rx) = oneshot::channel();
+        if let Ok(mut g) = self.0.lock() {
+            g.insert(pending.run_id.clone(), WaitSlot { pending, tx });
+        }
+        rx
+    }
+
+    fn close(&self, run_id: &str, wait_id: &str) {
+        if let Ok(mut g) = self.0.lock() {
+            if g.get(run_id).is_some_and(|s| s.pending.wait_id == wait_id) {
+                g.remove(run_id);
+            }
+        }
+    }
+}
+
+/// Removes a run's wait when the driver stops waiting, however it stops.
+struct WaitGuard<'a> {
+    waits: &'a HumanWaits,
+    run_id: &'a str,
+    wait_id: String,
+}
+
+impl Drop for WaitGuard<'_> {
+    fn drop(&mut self) {
+        self.waits.close(self.run_id, &self.wait_id);
+    }
+}
+
 #[derive(Clone)]
 pub struct RemoteRunDriver {
     brain: RemoteWorkflowBrain,
@@ -274,6 +535,8 @@ pub struct RemoteRunDriver {
     exec: Arc<dyn ExactCallExecutor>,
     cancel: CancellationToken,
     retry: RetryPolicy,
+    waits: HumanWaits,
+    event_poll: Duration,
 }
 
 impl std::fmt::Debug for RemoteRunDriver {
@@ -297,7 +560,21 @@ impl RemoteRunDriver {
             exec,
             cancel,
             retry: RetryPolicy::default(),
+            waits: HumanWaits::default(),
+            event_poll: DEFAULT_EVENT_POLL,
         }
+    }
+
+    /// Shares the registry the daemon reads pending questions from and answers them through.
+    pub fn with_human_waits(mut self, waits: HumanWaits) -> Self {
+        self.waits = waits;
+        self
+    }
+
+    /// How often a paused run reads its events.
+    pub fn with_event_poll(mut self, every: Duration) -> Self {
+        self.event_poll = every.max(Duration::from_millis(1));
+        self
     }
 
     pub fn with_retry(mut self, retry: RetryPolicy) -> Self {
@@ -431,6 +708,31 @@ impl RemoteRunDriver {
                     run_token = resp.run_token;
                     resp.decision
                 }
+                Decision::AwaitHuman(wait) => {
+                    self.store.update_run(
+                        run_id,
+                        &RunUpdate {
+                            status: Some(status::AWAITING_HUMAN),
+                            stage_id: Some(&wait.stage_id),
+                            step_seq: Some(wait.step_seq),
+                            run_token: Some(&run_token),
+                            ..Default::default()
+                        },
+                    )?;
+                    match self.await_human(run_id, &run_token, wait).await? {
+                        Some(resp) => {
+                            run_token = resp.run_token;
+                            resp.decision
+                        }
+                        // A child needs a server-signed final token as its completion proof;
+                        // the paused token is not one, so the child fails instead.
+                        None if depth > 0 => return Err(BrainClientError::WaitExpired),
+                        None => Decision::Halt(HaltReason {
+                            code: HaltCode::WaitExpired,
+                            message: "Nobody answered before the wait expired.".into(),
+                        }),
+                    }
+                }
                 Decision::Complete(summary) => {
                     self.store.update_run(
                         run_id,
@@ -537,6 +839,9 @@ impl RemoteRunDriver {
                     if code == BrainClientError::NoWorkspace.stable_code() {
                         return Err(BrainClientError::NoWorkspace);
                     }
+                    if code == BrainClientError::WaitExpired.stable_code() {
+                        return Err(BrainClientError::WaitExpired);
+                    }
                     return Err(BrainClientError::Protocol(format!(
                         "child run failed ({code})"
                     )));
@@ -566,6 +871,8 @@ impl RemoteRunDriver {
             notes: None,
             child_summaries: summaries,
             triage: None,
+            action_outcome: None,
+            action_key: None,
         })
     }
 
@@ -602,11 +909,28 @@ impl RemoteRunDriver {
                 cancel: &cancel,
             };
             let mut outcomes = Vec::with_capacity(calls.len());
+            let mut action: Option<(String, ActionOutcome)> = None;
             for call in &calls {
                 if cancel.is_cancelled() {
                     break;
                 }
                 let o = exec.execute(&ctx, call);
+                // One delivery action per stage: a `git_action` naming it, or an executor that
+                // reported an outcome on a stage named after it.
+                let key = match call {
+                    ExactCall::GitAction { action_key } if is_delivery_action(action_key) => {
+                        Some(action_key.as_str())
+                    }
+                    _ if o.action_outcome.is_some() && is_delivery_action(&stage_id) => {
+                        Some(stage_id.as_str())
+                    }
+                    _ => None,
+                };
+                if let Some(key) = key {
+                    if let Some(out) = derive_action_outcome(&o) {
+                        action = Some((key.to_owned(), out));
+                    }
+                }
                 let stop = o.status != CallStatus::Succeeded || o.review_approved == Some(false);
                 outcomes.push(o);
                 if stop {
@@ -628,7 +952,12 @@ impl RemoteRunDriver {
             let mut receipt = if is_triage || is_desktop_triage_stage(&stage_id) {
                 build_desktop_triage_receipt(&stage_id, outcomes)
             } else {
-                build_receipt(outcomes)
+                let mut r = build_receipt(outcomes);
+                if let Some((key, out)) = action {
+                    r.action_key = Some(key);
+                    r.action_outcome = Some(out);
+                }
+                r
             };
             if is_sync && receipt.changed.is_none() {
                 receipt.changed = Some(false);
@@ -644,8 +973,111 @@ impl RemoteRunDriver {
         Ok((receipt, unsupported, no_workspace))
     }
 
-    async fn next(&self, req: NextStepRequest) -> BrainResult<crate::protocol::NextStepResponse> {
+    async fn next(&self, req: NextStepRequest) -> BrainResult<NextStepResponse> {
         self.with_retries(|| self.brain.next_step(&req)).await
+    }
+
+    /// Holds the run on its wait until it is answered (`Some(next decision)`), expires or is
+    /// closed by the cell (`None`), or the run is cancelled.
+    async fn await_human(
+        &self,
+        run_id: &str,
+        run_token: &str,
+        wait: AwaitHumanDirective,
+    ) -> BrainResult<Option<NextStepResponse>> {
+        if !is_wire_id(&wait.wait_id) {
+            return Err(BrainClientError::Protocol(
+                "await_human carries an invalid wait_id".into(),
+            ));
+        }
+        let pending = PendingHuman::from_directive(run_id, wait);
+        let wait_id = pending.wait_id.clone();
+        let deadline = pending.expires_at_ms.saturating_add(WAIT_GRACE_MS);
+        let mut rx = self.waits.register(pending);
+        let _guard = WaitGuard {
+            waits: &self.waits,
+            run_id,
+            wait_id: wait_id.clone(),
+        };
+        tracing::debug!(run_id = %run_id, wait_id = %wait_id, "brain run waiting for an answer");
+        let mut after_seq = 0u32;
+        loop {
+            let left = deadline.saturating_sub(now_ms());
+            if left == 0 {
+                return Ok(None);
+            }
+            let tick = self.event_poll.min(Duration::from_millis(left));
+            tokio::select! {
+                _ = self.cancel.cancelled() => return Err(BrainClientError::Cancelled),
+                got = &mut rx => {
+                    let Ok((answer, delivered)) = got else {
+                        return Err(BrainClientError::Local("the wait was closed".into()));
+                    };
+                    let res = self.send_answer(run_id, run_token, answer).await;
+                    let _ = delivered.send(res.as_ref().map(|_| ()).map_err(Clone::clone));
+                    return res.map(Some);
+                }
+                _ = tokio::time::sleep(tick) => {
+                    if self.wait_closed_by_cell(run_token, &wait_id, &mut after_seq).await {
+                        return Ok(None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// `POST /v1/workflows/respond` with the answer; its text is wiped from memory afterwards.
+    async fn send_answer(
+        &self,
+        run_id: &str,
+        run_token: &str,
+        answer: HumanAnswer,
+    ) -> BrainResult<NextStepResponse> {
+        // Retries of the same answer replay instead of answering twice.
+        let cid = sha256_hex(format!("respond\0{run_id}\0{}", answer.wait_id).as_bytes());
+        let mut req = RespondRequest {
+            run_token: run_token.to_owned(),
+            wait_id: Some(answer.wait_id.clone()),
+            choice: Some(answer.choice.clone()),
+            answer: answer.answer.as_ref().map(|a| a.as_str().to_owned()),
+            answered_by: Some(answer.answered_by),
+            resume_state: None,
+            client_request_id: Some(format!("respond-{}", &cid[..32])),
+        };
+        drop(answer);
+        let res = self.with_retries(|| self.brain.respond(&req)).await;
+        if let Some(a) = req.answer.as_mut() {
+            zeroize::Zeroize::zeroize(a);
+        }
+        res
+    }
+
+    /// Reads the run's new events; `true` once the cell closed this wait itself (its timer
+    /// expired it, or the run finished). A failed read just waits for the next tick.
+    async fn wait_closed_by_cell(
+        &self,
+        run_token: &str,
+        wait_id: &str,
+        after_seq: &mut u32,
+    ) -> bool {
+        let req = RunEventsRequest {
+            run_token: run_token.to_owned(),
+            after_seq: *after_seq,
+        };
+        let Ok(resp) = self.cancellable(self.brain.run_events(&req)).await else {
+            return false;
+        };
+        let mut closed = false;
+        for e in resp.events.iter().take(limits::MAX_RUN_EVENTS) {
+            *after_seq = (*after_seq).max(e.seq);
+            let this_wait = e.wait_id.as_deref().is_none_or(|w| w == wait_id);
+            if (e.kind == event_kind::RUN_HUMAN_WAIT_EXPIRED && this_wait)
+                || e.kind == event_kind::RUN_FINISHED
+            {
+                closed = true;
+            }
+        }
+        closed
     }
 
     async fn cancellable<T, F>(&self, fut: F) -> BrainResult<T>
@@ -778,6 +1210,106 @@ mod tests {
         let non_sync = build_receipt(vec![CallOutcome::default()]);
         let non_sync_json = serde_json::to_value(&non_sync).unwrap();
         assert!(non_sync_json.get("changed").is_none());
+    }
+
+    #[test]
+    fn delivery_outcomes_derive_from_status_and_reason() {
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::default()),
+            Some(ActionOutcome::Done)
+        );
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::blocked("git_action.requires_approval")),
+            Some(ActionOutcome::NeedsApproval)
+        );
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::blocked("governance.denied")),
+            Some(ActionOutcome::Denied)
+        );
+        assert_eq!(
+            derive_action_outcome(&CallOutcome::failed("git_action.failed")),
+            None
+        );
+        let explicit = CallOutcome {
+            action_outcome: Some(ActionOutcome::Denied),
+            ..Default::default()
+        };
+        assert_eq!(
+            derive_action_outcome(&explicit),
+            Some(ActionOutcome::Denied)
+        );
+    }
+
+    #[tokio::test]
+    async fn answers_are_checked_against_the_open_wait() {
+        let waits = HumanWaits::default();
+        let pending = PendingHuman::from_directive(
+            "run-1",
+            AwaitHumanDirective {
+                wait_id: "w1".into(),
+                step_seq: 2,
+                stage_id: "merge".into(),
+                kind: HumanWaitKind::ActionApproval,
+                reason_code: Some("/home/alice".into()),
+                question: "Merge?\u{7}".into(),
+                options: vec![
+                    WaitOption {
+                        id: "approve".into(),
+                        label: "Approve".into(),
+                    },
+                    WaitOption {
+                        id: "not an id".into(),
+                        label: "x".into(),
+                    },
+                ],
+                action_key: Some("merge".into()),
+                expires_at_ms: 1,
+            },
+        );
+        assert_eq!(pending.question, "Merge?");
+        assert!(pending.reason_code.is_none());
+        assert_eq!(pending.options.len(), 1);
+        let rx = waits.register(pending);
+        let answer = |wait: &str, choice: &str, text: Option<&str>| HumanAnswer {
+            wait_id: wait.into(),
+            choice: choice.into(),
+            answer: text.map(|t| Zeroizing::new(t.to_owned())),
+            answered_by: AnsweredBy::User,
+        };
+        assert!(matches!(
+            waits.answer("run-2", answer("w1", "approve", None)).await,
+            Err(BrainClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            waits.answer("run-1", answer("w2", "approve", None)).await,
+            Err(BrainClientError::NotFound(_))
+        ));
+        assert!(matches!(
+            waits.answer("run-1", answer("w1", "nope", None)).await,
+            Err(BrainClientError::Invalid(_))
+        ));
+        let long = "x".repeat(limits::MAX_ANSWER_CHARS + 1);
+        assert!(matches!(
+            waits
+                .answer("run-1", answer("w1", "approve", Some(&long)))
+                .await,
+            Err(BrainClientError::Invalid(_))
+        ));
+        assert_eq!(waits.all().len(), 1);
+        let shown = format!("{:?}", answer("w1", "approve", Some("SECRET-NOTE")));
+        assert!(!shown.contains("SECRET-NOTE"));
+        // The run side answers once it sent `respond`.
+        let run = tokio::spawn(async move {
+            let (got, delivered) = rx.await.unwrap();
+            assert_eq!(got.answer.as_deref().map(|a| a.as_str()), Some("ok"));
+            delivered.send(Ok(())).unwrap();
+        });
+        waits
+            .answer("run-1", answer("w1", "approve", Some("ok")))
+            .await
+            .unwrap();
+        run.await.unwrap();
+        assert!(waits.all().is_empty());
     }
 
     #[test]

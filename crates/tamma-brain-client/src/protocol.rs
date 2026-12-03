@@ -13,6 +13,14 @@ use serde::{Deserialize, Serialize};
 
 /// Protocol version string echoed in every response.
 pub const PROTOCOL_VERSION: &str = "v1";
+/// Protocol v2 adds the non-terminal `await_human` decision, the delivery stages (`push`,
+/// `open_pull_request`, `merge`), `halt(wait_expired)`, the `not_delivered` run outcome and
+/// `POST /v1/workflows/respond`. The Desktop asks for it on every run it starts, through
+/// [`PROTOCOL_VERSION_HEADER`] (never the start body: a v1-only server rejects unknown body
+/// fields but ignores the header, and runs the v1 cycle).
+pub const PROTOCOL_VERSION_V2: &str = "v2";
+/// Request header negotiating the protocol version on `POST /v1/workflows/start`.
+pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -29,6 +37,8 @@ pub mod paths {
     pub const START: &str = "/v1/workflows/start";
     pub const NEXT_STEP: &str = "/v1/workflows/next-step";
     pub const EVALUATE: &str = "/v1/workflows/evaluate";
+    pub const RESPOND: &str = "/v1/workflows/respond";
+    pub const EVENTS: &str = "/v1/workflows/events";
     pub const HEALTHZ: &str = "/healthz";
 }
 
@@ -45,6 +55,11 @@ pub mod limits {
     pub const MAX_BODY_BYTES: usize = 256 * 1024;
     pub const MAX_CHILD_SUMMARIES: usize = 8;
     pub const MAX_EXACT_CALLS: usize = 16;
+    pub const MAX_WAIT_OPTIONS: usize = 8;
+    pub const MAX_WAIT_OPTION_LABEL_CHARS: usize = 128;
+    pub const MAX_QUESTION_CHARS: usize = 1_000;
+    pub const MAX_ANSWER_CHARS: usize = 4_000;
+    pub const MAX_RUN_EVENTS: usize = 256;
     /// Root runs have depth 0; a child may be spawned only while
     /// `child_depth <= MAX_WORKFLOW_DEPTH`.
     pub const MAX_WORKFLOW_DEPTH: u8 = 3;
@@ -379,6 +394,50 @@ fn omit_notes(notes: &Option<String>) -> bool {
 
 pub use crate::triage::TriageReceipt;
 
+/// The delivery action keys a v2 workflow requests (one action per stage).
+pub const DELIVERY_ACTION_KEYS: [&str; 3] = ["push", "open_pull_request", "merge"];
+
+/// Whether `key` is one of [`DELIVERY_ACTION_KEYS`].
+pub fn is_delivery_action(key: &str) -> bool {
+    DELIVERY_ACTION_KEYS.contains(&key)
+}
+
+/// What happened to a requested delivery action once the person's autonomy setting was applied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionOutcome {
+    /// Allowed (or already approved) and run.
+    Done,
+    /// Needs the person's approval first; the workflow waits for it.
+    NeedsApproval,
+    /// Refused; the workflow takes its fallback (not a run failure).
+    Denied,
+}
+
+impl ActionOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            ActionOutcome::Done => "done",
+            ActionOutcome::NeedsApproval => "needs_approval",
+            ActionOutcome::Denied => "denied",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "done" => Some(ActionOutcome::Done),
+            "needs_approval" => Some(ActionOutcome::NeedsApproval),
+            "denied" => Some(ActionOutcome::Denied),
+            _ => None,
+        }
+    }
+}
+
+/// Only the three delivery action keys ever leave this machine.
+fn omit_action_key(key: &Option<String>) -> bool {
+    key.as_deref().is_none_or(|k| !is_delivery_action(k))
+}
+
 fn omit_triage(triage: &Option<TriageReceipt>) -> bool {
     triage.as_ref().and_then(TriageReceipt::sanitize).is_none()
 }
@@ -404,6 +463,12 @@ pub struct StepReceipt {
     pub child_summaries: Vec<ChildRunSummary>,
     #[serde(default, skip_serializing_if = "omit_triage")]
     pub triage: Option<TriageReceipt>,
+    /// v2 delivery stages: what happened to the requested action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_outcome: Option<ActionOutcome>,
+    /// The delivery action `action_outcome` is about (`push`, `open_pull_request`, `merge`).
+    #[serde(default, skip_serializing_if = "omit_action_key")]
+    pub action_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -457,6 +522,160 @@ pub enum Decision {
     Escalate(EscalationDirective),
     Halt(HaltReason),
     SpawnSubWorkflows(SpawnSubWorkflows),
+    /// v2, non-terminal: the run waits for the person's answer via `POST /v1/workflows/respond`.
+    AwaitHuman(AwaitHumanDirective),
+}
+
+/// Kind of answer a paused run waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HumanWaitKind {
+    Question,
+    PlanDecision,
+    ActionApproval,
+    Escalation,
+}
+
+/// One choice offered by an [`AwaitHumanDirective`]; `id` is what goes back in
+/// [`RespondRequest::choice`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitOption {
+    pub id: String,
+    pub label: String,
+}
+
+/// The question or approval a paused run waits on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AwaitHumanDirective {
+    pub wait_id: String,
+    pub step_seq: u32,
+    pub stage_id: String,
+    pub kind: HumanWaitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<WaitOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    pub expires_at_ms: u64,
+}
+
+/// Who answered a paused run (audit only; the workflow treats both the same).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnsweredBy {
+    Auto,
+    User,
+}
+
+/// Pause state when resuming a suspended or interrupted run that has no `wait_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResumeState {
+    Suspended,
+    Interrupted,
+}
+
+/// `POST /v1/workflows/respond`: answers an `await_human` wait. The answer text goes only
+/// here: `Debug` never prints it.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RespondRequest {
+    pub run_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    /// The person's note. On the wire it goes through [`crate::scrub`] like the issue text:
+    /// pasted credentials and home folders (the computer's user name) never leave.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "scrub_answer"
+    )]
+    pub answer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resume_state: Option<ResumeState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_request_id: Option<String>,
+}
+
+fn scrub_answer<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(a) => s.serialize_some(&crate::scrub::scrub_clipped(a, limits::MAX_ANSWER_CHARS)),
+        None => s.serialize_none(),
+    }
+}
+
+impl std::fmt::Debug for RespondRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RespondRequest")
+            .field("wait_id", &self.wait_id)
+            .field("choice", &self.choice)
+            .field("has_answer", &self.answer.is_some())
+            .field("answered_by", &self.answered_by)
+            .field("resume_state", &self.resume_state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// One run or stage event recorded by the cell: ids and outcome codes only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEvent {
+    pub seq: u32,
+    pub at_ms: u64,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_stage: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub choice: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+}
+
+/// Run event kinds recorded by the cell.
+pub mod event_kind {
+    pub const RUN_STARTED: &str = "run.started";
+    pub const STAGE_CHANGED: &str = "stage.changed";
+    pub const ACTION_OUTCOME: &str = "action.outcome";
+    pub const RUN_AWAITING_HUMAN: &str = "run.awaiting_human";
+    pub const RUN_RESUMED: &str = "run.resumed";
+    pub const RUN_HUMAN_WAIT_EXPIRED: &str = "run.human_wait_expired";
+    pub const RUN_FINISHED: &str = "run.finished";
+}
+
+/// `POST /v1/workflows/events`: events with `seq > after_seq` of a run this seat owns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventsRequest {
+    pub run_token: String,
+    #[serde(default)]
+    pub after_seq: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunEventsResponse {
+    pub protocol_version: String,
+    pub run_id: String,
+    pub workflow_version: String,
+    pub events: Vec<RunEvent>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -484,6 +703,21 @@ pub struct RunSummary {
     pub parent_run_id: Option<String>,
     pub steps_executed: u32,
     pub receipt_chain_hash: String,
+    /// Terminal outcome (v2 runs: `succeeded` or `not_delivered`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<RunOutcome>,
+}
+
+/// Explicit terminal outcome of a completed run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOutcome {
+    Succeeded,
+    /// Verified, but every delivery action was denied: the change stays on the local branch.
+    NotDelivered,
+    Escalated,
+    Halted,
+    WaitExpired,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -499,6 +733,8 @@ pub enum HaltCode {
     StepBudgetExhausted,
     RunExpired,
     PolicyViolation,
+    /// v2: a human wait or a client suspension ran past its window.
+    WaitExpired,
 }
 
 impl HaltCode {
@@ -507,6 +743,7 @@ impl HaltCode {
             HaltCode::StepBudgetExhausted => "step_budget_exhausted",
             HaltCode::RunExpired => "run_expired",
             HaltCode::PolicyViolation => "policy_violation",
+            HaltCode::WaitExpired => "wait_expired",
         }
     }
 }
@@ -725,6 +962,87 @@ mod tests {
             action_key: String::new(),
         });
         assert_eq!(call.kind(), "git_action");
+    }
+
+    #[test]
+    fn v2_shapes_match_the_brain_contract() {
+        let d: Decision = serde_json::from_value(json!({"kind": "await_human", "body": {
+            "wait_id": "w1", "step_seq": 4, "stage_id": "push", "kind": "action_approval",
+            "question": "Push?", "options": [{"id": "approve", "label": "Approve"}],
+            "action_key": "push", "expires_at_ms": 9
+        }}))
+        .unwrap();
+        let Decision::AwaitHuman(w) = d else {
+            panic!("await_human");
+        };
+        assert_eq!(w.kind, HumanWaitKind::ActionApproval);
+        let halt: Decision = serde_json::from_value(
+            json!({"kind": "halt", "body": {"code": "wait_expired", "message": "m"}}),
+        )
+        .unwrap();
+        assert!(matches!(
+            halt,
+            Decision::Halt(HaltReason {
+                code: HaltCode::WaitExpired,
+                ..
+            })
+        ));
+        let done: Decision = serde_json::from_value(json!({"kind": "complete", "body": {
+            "run_id": "r", "steps_executed": 3, "receipt_chain_hash": "h", "outcome": "not_delivered"
+        }}))
+        .unwrap();
+        assert!(matches!(
+            done,
+            Decision::Complete(RunSummary {
+                outcome: Some(RunOutcome::NotDelivered),
+                ..
+            })
+        ));
+
+        // Only delivery action keys leave the machine.
+        let mut receipt: StepReceipt =
+            serde_json::from_value(json!({"status": "succeeded"})).unwrap();
+        receipt.action_outcome = Some(ActionOutcome::NeedsApproval);
+        receipt.action_key = Some("open_pull_request".into());
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert_eq!(v["action_outcome"], "needs_approval");
+        assert_eq!(v["action_key"], "open_pull_request");
+        receipt.action_key = Some("/home/alice/repo".into());
+        let v = serde_json::to_value(&receipt).unwrap();
+        assert!(v.get("action_key").is_none());
+
+        let req = RespondRequest {
+            run_token: "t".into(),
+            wait_id: Some("w1".into()),
+            choice: Some("approve".into()),
+            answer: Some("ANSWER-MARKER".into()),
+            answered_by: Some(AnsweredBy::User),
+            resume_state: None,
+            client_request_id: None,
+        };
+        assert!(!format!("{req:?}").contains("ANSWER-MARKER"));
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["answered_by"], "user");
+        assert!(v.get("resume_state").is_none());
+
+        // The answer is scrubbed and clipped on the wire: a home folder keeps `~` only, a
+        // pasted key is redacted.
+        let key = ["sk", "ant", "api03"].join("-") + "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9";
+        let req = RespondRequest {
+            answer: Some(format!(
+                "see /home/answerprobe/acme/notes.md and use {key} {}",
+                "x".repeat(limits::MAX_ANSWER_CHARS)
+            )),
+            ..req
+        };
+        let sent = serde_json::to_value(&req).unwrap()["answer"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!sent.contains("answerprobe"), "{sent}");
+        assert!(!sent.contains("Zq9Zq9"), "{sent}");
+        assert!(sent.contains("~/") && sent.contains("[REDACTED]"), "{sent}");
+        assert!(sent.chars().count() <= limits::MAX_ANSWER_CHARS);
     }
 
     #[test]
