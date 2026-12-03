@@ -126,7 +126,7 @@ fn concrete_requests_never_reach_jev_and_abstract_ones_are_answered() {
     );
     assert_eq!(r["status"], "failed");
     assert_eq!(r["error"], "jev.not_abstract");
-    let fake_secret = format!("sk-ant-{}", "fake0".repeat(8));
+    let fake_secret = format!("{}-ant-{}", "sk", "fake0".repeat(8));
     let r = ask(
         &h,
         &repo,

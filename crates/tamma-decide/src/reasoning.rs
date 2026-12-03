@@ -351,7 +351,7 @@ mod tests {
         let pem = format!("-----BEGIN {} KEY-----", "RSA PRIVATE");
         let lower_key = format!("sk_live_{}", "0123456789abcdef");
         let gh = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2");
-        let lin = format!("lin_api_{}", "0123456789abcdef");
+        let lin = format!("{}_api_{}", "lin", "0123456789abcdef");
         for (text, what) in [
             (ts_key.as_str(), "credential"),
             (&basic, "credential"),
