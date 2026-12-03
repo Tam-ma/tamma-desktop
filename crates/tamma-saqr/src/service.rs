@@ -293,6 +293,12 @@ impl InFlight {
     }
 }
 
+/// Whether two request digests are equal, compared in constant time.
+fn same_digest(a: &str, b: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    a.as_bytes().ct_eq(b.as_bytes()).into()
+}
+
 /// SHA-256 (base64url) of a command's method and canonical params: object keys sorted at every
 /// level, no whitespace. Stored with each receipt so a reused command id can be told apart
 /// from a retry of the same command.
@@ -2332,6 +2338,28 @@ impl Saqr {
                         ));
                     }
                 }
+                // Every method, reads included, goes through the receipt check: a command id
+                // names one request for good.
+                let existing: Option<(String, Option<String>)> = conn
+                    .query_row(
+                        "SELECT receipt, request_digest FROM receipts WHERE device_id = ?1 AND command_id = ?2",
+                        params![command.device_id, command.command_id],
+                        |r| Ok((r.get(0)?, r.get(1)?)),
+                    )
+                    .optional()?;
+                if let Some((stored, stored_digest)) = existing {
+                    // A row written before digests were stored can't show it is the same
+                    // request, so it fails closed like a different one.
+                    if !stored_digest.is_some_and(|d| same_digest(&d, &digest)) {
+                        return Err(SaqrError::conflict(
+                            codes::COMMAND_ID_REUSED,
+                            "this command id was already used for a different command",
+                        ));
+                    }
+                    let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                    receipt["duplicate"] = json!(true);
+                    return Ok(receipt);
+                }
                 let read_result = match command.method.as_str() {
                     "device.list" => Some(self.device_list_locked(&conn)?),
                     "command.status" => {
@@ -2355,25 +2383,6 @@ impl Saqr {
                     return Ok(
                         json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
                     );
-                }
-                let existing: Option<(String, Option<String>)> = conn
-                    .query_row(
-                        "SELECT receipt, request_digest FROM receipts WHERE device_id = ?1 AND command_id = ?2",
-                        params![command.device_id, command.command_id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?;
-                if let Some((stored, stored_digest)) = existing {
-                    // Rows written before digests were stored have none and can't be compared.
-                    if stored_digest.is_some_and(|d| d != digest) {
-                        return Err(SaqrError::conflict(
-                            codes::COMMAND_ID_REUSED,
-                            "this command id was already used for a different command",
-                        ));
-                    }
-                    let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-                    receipt["duplicate"] = json!(true);
-                    return Ok(receipt);
                 }
                 let key = (command.device_id.clone(), command.command_id.clone());
                 let mut table = self.in_flight.lock().map_err(|_| poisoned())?;

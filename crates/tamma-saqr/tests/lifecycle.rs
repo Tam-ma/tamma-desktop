@@ -202,7 +202,17 @@ impl Host {
         command_id: &str,
         text: &str,
     ) -> tamma_saqr::Result<Value> {
-        let wire = s.command(method, json!({"text": text}), command_id, self.now())?;
+        self.send_params(s, method, command_id, json!({"text": text}))
+    }
+
+    fn send_params(
+        &self,
+        s: &mut SessionClient,
+        method: &str,
+        command_id: &str,
+        params: Value,
+    ) -> tamma_saqr::Result<Value> {
+        let wire = s.command(method, params, command_id, self.now())?;
         let r = self.call(
             "remote.frame",
             json!({"sessionId": s.session_id, "records": b64url(&wire)}),
@@ -915,6 +925,59 @@ fn a_duplicate_arriving_mid_run_waits_and_never_runs_twice() {
         1,
         "at-most-once execution"
     );
+}
+
+#[test]
+fn a_receipt_without_a_digest_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    // As a receipt written before digests were stored.
+    let db = rusqlite::Connection::open(dir.path().join("saqr.sqlite")).unwrap();
+    db.execute("UPDATE receipts SET request_digest = NULL", [])
+        .unwrap();
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &id, "ship it")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    assert_eq!(h.recorder.commands.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn reads_cannot_reuse_a_command_id_either() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    h.send_text(&mut s, "orc.prompt", &id, "ship it").unwrap();
+    for (method, params) in [
+        ("device.list", json!({})),
+        ("command.status", json!({"commandId": id})),
+    ] {
+        assert_eq!(
+            h.send_params(&mut s, method, &id, params)
+                .err()
+                .map(|e| e.code),
+            Some(codes::COMMAND_ID_REUSED),
+            "{method}"
+        );
+    }
+    // With fresh ids they answer.
+    let status = h
+        .send_params(&mut s, "command.status", &cid(), json!({"commandId": id}))
+        .unwrap();
+    assert_eq!(status["result"]["receipt"]["commandId"], json!(id));
+    assert!(h
+        .send_params(&mut s, "device.list", &cid(), json!({}))
+        .is_ok());
 }
 
 #[test]
