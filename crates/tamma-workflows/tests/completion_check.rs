@@ -1514,3 +1514,125 @@ fn an_approved_reviews_minor_issue_still_blocks_beside_an_accepted_nit() {
         assert_eq!(reasons[id], "Skipped until earlier checks pass.", "{check}");
     }
 }
+
+/// Jev P5 acting: it classifies the first issue of a review as blocking and asks for another
+/// round, even when the review approved with that issue as a nit. Every other point gets the
+/// normal rule.
+#[derive(Debug)]
+struct EscalateNitP5;
+
+impl DecisionEngine for EscalateNitP5 {
+    fn configure(&self, point: &mut DecisionPoint) {
+        if point.id == "P5" {
+            point.mode = tamma_decide::DecisionMode::Act;
+        }
+    }
+
+    fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+        let mut e = tamma_decide::RulesEngine.evaluate(point, state);
+        if point.id == "P5" && point.questions.contains_key("severity_0") {
+            e.answers.insert(
+                "severity_0".into(),
+                Answer::Choice {
+                    choice: "blocking".into(),
+                    confidence: 0.95,
+                    probabilities: BTreeMap::from([("blocking".into(), 0.95)]),
+                },
+            );
+            e.chosen_action = "review_again".into();
+        }
+        e
+    }
+}
+
+/// The scripted implementer, whose fix summary answers review comments as `<id> - <reply>`
+/// lines when given one.
+#[derive(Debug)]
+struct AnsweringImplementer {
+    inner: Arc<tamma_workflows::ports::ScriptedImplementer>,
+    answer: Option<&'static str>,
+}
+
+impl tamma_workflows::ports::Implementer for AnsweringImplementer {
+    fn implement(
+        &self,
+        req: &tamma_workflows::ports::ImplementRequest,
+    ) -> Result<tamma_workflows::ports::ImplementReport, PortError> {
+        let mut report = self.inner.implement(req)?;
+        if req.phase == ImplementPhase::Fix {
+            if let Some(answer) = self.answer {
+                report.summary = format!("{}\n{answer}", report.summary);
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// An approved diff review with one nit that Jev P5 escalated to blocking: the run went back
+/// for a fix round, and the stored review still says `approve` / `nit`. The nit is not
+/// accepted: it needs the fix's answer.
+fn run_with_escalated_nit(answer: Option<&'static str>) -> Value {
+    let (h, repo) = Harness::new().with_git();
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.decisions = Arc::new(EscalateNitP5);
+    cfg.ports.chat = CompletionChat::all_done();
+    cfg.ports.implementer = Arc::new(AnsweringImplementer {
+        inner: h.implementer.clone(),
+        answer,
+    });
+    let wf = common::open_after_tutorial(cfg, Arc::new(|_: &WorkflowEvent| Ok(()))).unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.implementer.on(
+        ImplementPhase::Fix,
+        &[("src/lib.rs", "pub fn ok() { /* tidied */ }\n")],
+    );
+    h.runner.outcomes(&[false, true]);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![review_issue("n-1", "nit")],
+        },
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![],
+        },
+    );
+    let st = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(st["status"], "completed", "{st}");
+    let fixes = st["outputs"]["implement"]["fixes"].as_array().unwrap();
+    assert_eq!(fixes.len(), 1, "P5 sent the approved review back: {st}");
+    assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
+    st
+}
+
+#[test]
+fn an_escalated_nit_left_unanswered_blocks_completion() {
+    let st = run_with_escalated_nit(None);
+    let check = &st["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(check["summary"], "1 review comment still needs a response.");
+    assert_eq!(check["next_step"]["action"], "address_review");
+}
+
+#[test]
+fn an_escalated_nit_answered_by_the_fix_reaches_all_done() {
+    let st = run_with_escalated_nit(Some("n-1 - Tidied the helper as suggested."));
+    let check = &st["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(failed_check_ids(check), Vec::<String>::new(), "{check}");
+}

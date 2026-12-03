@@ -206,10 +206,20 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
 
 /// A `nit` on a review that approved: the reviewer accepted the work with it as optional
 /// polish, and the lifecycle moved on without a revision that could answer it. Every other
-/// issue still needs a response: any issue on a review that did not approve, and a
-/// `blocking`, `major` or `minor` issue even on one that did.
+/// issue still needs a response:
+/// - any issue on a review that did not approve;
+/// - a `blocking`, `major` or `minor` issue, even on one that did;
+/// - every issue on a review that sent the work back for another round (review triage can
+///   escalate a nit on an approving review), or that has a blocking issue.
 fn accepted_nit(review: &Value, issue: &Value) -> bool {
-    review["verdict"] == "approve" && issue["severity"] == "nit"
+    review["verdict"] == "approve"
+        && review["revision_requested"] != true
+        && !review["issues"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|i| i["severity"] == "blocking")
+        && issue["severity"] == "nit"
 }
 
 fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
@@ -1999,5 +2009,15 @@ mod tests {
             );
         }
         assert!(!accepted_nit(&review("approve"), &json!({"id": "c-1"})));
+        // An approving review that sent the work back for a round, or that has a blocking
+        // issue, has no accepted nits.
+        let escalated = json!({"verdict": "approve", "revision_requested": true});
+        assert!(!accepted_nit(&escalated, &issue("nit")));
+        let with_blocker = json!({"verdict": "approve",
+            "issues": [{"id": "c-1", "severity": "nit"}, {"id": "c-2", "severity": "blocking"}]});
+        assert!(!accepted_nit(&with_blocker, &issue("nit")));
+        let plain = json!({"verdict": "approve", "revision_requested": false,
+            "issues": [{"id": "c-1", "severity": "nit"}]});
+        assert!(accepted_nit(&plain, &issue("nit")));
     }
 }

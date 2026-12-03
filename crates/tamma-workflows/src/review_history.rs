@@ -400,6 +400,10 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         }
         let mut responses = Value::Null;
         let mut changes = Vec::new();
+        // A diff review that sent the work back for another round. Review triage can escalate
+        // a nit on a review that approved (the stored document still says `approve`), so this
+        // comes from the run's own fix record, not from the verdict.
+        let mut revision_requested = false;
         if let Some(plan) = plan {
             if let Some(next) = docs.iter().find(|d| {
                 d.lineage_id == plan.lineage_id && d.input_ids.contains(&review.document_id)
@@ -412,15 +416,24 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
                     }
                 }
             }
-        } else if review.body["verdict"] == "request_changes" {
-            let fix = wf
-                .outputs
-                .get("implement")
+        } else {
+            let implement = wf.outputs.get("implement");
+            // The fix made for this review, whatever its verdict. A fix recorded without a
+            // review id (older runs) is matched by position, to `request_changes` reviews only.
+            let fix = implement
                 .and_then(|s| s["fixes"].as_array())
                 .into_iter()
                 .flatten()
                 .find(|f| f["review_id"] == review.document_id)
-                .or_else(|| legacy_fixes.next());
+                .or_else(|| {
+                    if review.body["verdict"] == "request_changes" {
+                        legacy_fixes.next()
+                    } else {
+                        None
+                    }
+                });
+            revision_requested = fix.is_some()
+                || implement.is_some_and(|s| s["pending_review_id"] == review.document_id);
             if let Some(fix) = fix {
                 responses = humanize_responses(&fix["addressedComments"], &step_titles);
                 if responses
@@ -440,7 +453,8 @@ pub(crate) fn read(conn: &Connection, wf: &WorkflowRow) -> Result<Value> {
         let issues = humanize_issues(&review.body["issues"], &step_titles);
         history.push(json!({"kind":if plan.is_some() {"plan"} else {"diff"}, "document_id":review.document_id,
             "subject_id":subject["id"],"verdict":review.body["verdict"],"summary":summary,"issues":issues,
-            "reviewers":reviewers,"responses":responses,"changes":changes}));
+            "reviewers":reviewers,"responses":responses,"changes":changes,
+            "revision_requested":revision_requested}));
     }
     Ok(json!(history))
 }
