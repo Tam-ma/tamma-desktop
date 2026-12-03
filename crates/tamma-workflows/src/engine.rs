@@ -1658,10 +1658,12 @@ impl Workflows {
         if let (Some(cloud), Some(id)) = (self.cloud.get(), cloud_id) {
             cloud.cancel(&id)?;
         }
-        self.cfg.ports.agent.cancel(&p.workflow_id);
-        self.cancel_cleanup(&p.workflow_id);
+        // The runs working for it end first, so a turn the cancel stops is never taken for an
+        // interruption and run again in the worktree the cleanup removes.
         self.requirements_cancel_for_work(&p.workflow_id);
         self.devruns_cancel_for_work(&p.workflow_id);
+        self.cfg.ports.agent.cancel(&p.workflow_id);
+        self.cancel_cleanup(&p.workflow_id);
         Ok(result)
     }
 

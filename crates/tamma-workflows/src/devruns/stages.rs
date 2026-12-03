@@ -59,6 +59,10 @@ pub trait DevAgent: Send + Sync + std::fmt::Debug {
     fn turn(&self, turn: &DevTurn) -> Result<DevReply, PortError>;
     /// Stops the running turns of a work run's debug or coding runs (a cancelled run).
     fn cancel_turns(&self, _workflow_id: &str, _kind: Kind) {}
+    /// The daemon is stopping: no step starts (no turn, no test run) until the restart.
+    fn is_stopping(&self) -> bool {
+        false
+    }
 }
 
 /// No agent is bound: debug and coding runs do not start (the implement stage keeps its
@@ -92,6 +96,7 @@ pub struct ScriptedDevAgent {
     cancelled: Mutex<Vec<(String, Kind)>>,
     /// Stages whose next turn waits for `release`, and whether one is waiting now.
     held: Mutex<(Vec<String>, bool, bool)>,
+    stopping: std::sync::atomic::AtomicBool,
     released: std::sync::Condvar,
 }
 
@@ -109,6 +114,12 @@ impl ScriptedDevAgent {
     /// Whether a held turn is waiting now.
     pub fn holding(&self) -> bool {
         lock(&self.held).1
+    }
+
+    /// The daemon starts stopping (as `cancel_all` does for the provider turns).
+    pub fn set_stopping(&self) {
+        self.stopping
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Lets held turns go on.
@@ -158,6 +169,10 @@ impl ScriptedDevAgent {
 }
 
 impl DevAgent for ScriptedDevAgent {
+    fn is_stopping(&self) -> bool {
+        self.stopping.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     fn cancel_turns(&self, workflow_id: &str, kind: Kind) {
         lock(&self.cancelled).push((workflow_id.to_owned(), kind));
     }

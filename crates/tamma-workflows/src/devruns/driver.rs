@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -276,6 +276,22 @@ fn tail(text: &str) -> String {
         start += 1;
     }
     text[start..].to_owned()
+}
+
+/// Whether the work run a dev run works for was cancelled (a failed work run can be resumed,
+/// and its runs with it). A run with no local work run never counts as ended here.
+fn work_ended(conn: &Connection, row: &DevRunRow) -> Result<bool> {
+    let Some(work) = row.work_workflow_id.as_deref() else {
+        return Ok(false);
+    };
+    let status: Option<String> = conn
+        .query_row(
+            "SELECT status FROM workflows WHERE workflow_id = ?1",
+            params![work],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(status.as_deref() == Some("cancelled"))
 }
 
 fn kind_of(row: &DevRunRow) -> Kind {
@@ -731,7 +747,11 @@ impl Workflows {
         loop {
             let result = self.devrun_pass(run_id);
             let mut driving = lock(&self.driving);
-            if result.is_ok() && driving.get_mut(run_id).is_some_and(std::mem::take) {
+            // A stopping daemon starts no further pass.
+            if result.is_ok()
+                && driving.get_mut(run_id).is_some_and(std::mem::take)
+                && !self.devrun_stopping()
+            {
                 continue;
             }
             driving.remove(run_id);
@@ -754,6 +774,17 @@ impl Workflows {
             let row = self.read(|c| store::load(c, run_id))?;
             if row.status != status::ACTIVE {
                 return Ok(row.status);
+            }
+            // The daemon is stopping: no call, turn or test run starts; the step stays for
+            // the restart.
+            if self.devrun_stopping() {
+                return Ok(row.status);
+            }
+            // The work run it works for ended (a cancel that has not reached this run yet):
+            // it ends too instead of starting another turn.
+            if self.read(|c| work_ended(c, &row))? {
+                self.devrun_cancel_run(&row.run_id, "work", false, false)?;
+                continue;
             }
             let kind = kind_of(&row);
             let backend = match self.dev_backend(kind, &row.engine) {
@@ -1451,11 +1482,21 @@ impl Workflows {
         })
     }
 
-    /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted.
+    /// Whether the daemon is stopping (the dev agent's provider turns are being stopped).
+    fn devrun_stopping(&self) -> bool {
+        self.cfg
+            .ports
+            .dev_agent
+            .as_ref()
+            .is_some_and(|a| a.is_stopping())
+    }
+
+    /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted (a
+    /// run that ended, or whose work run ended, is not counted: the next pass stops it).
     fn devrun_turn_interrupted(&self, row: &DevRunRow) -> Result<bool> {
         let again = self.tx(|tx| {
             let r = store::load(tx, &row.run_id)?;
-            if r.status != status::ACTIVE || r.step_seq != row.step_seq {
+            if r.status != status::ACTIVE || r.step_seq != row.step_seq || work_ended(tx, &r)? {
                 return Ok(true);
             }
             let mut facts = store::data(tx, &row.run_id)?.facts;

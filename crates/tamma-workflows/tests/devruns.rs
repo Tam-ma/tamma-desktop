@@ -2075,3 +2075,102 @@ fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() 
     assert!(!prompts[1].contains("## Revision"));
     assert_ne!(get(&wf, &id)["stage"], "design");
 }
+
+#[test]
+fn no_step_starts_once_tamma_is_stopping() {
+    let f = fx();
+    let wf = f.open();
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    f.agent.set_stopping();
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    assert!(f.agent.calls().is_empty());
+    assert!(f.runner.calls.lock().unwrap().is_empty());
+    // Nothing was recorded: the run starts its first step after the restart.
+    let r = get(&wf, &id);
+    assert_eq!(
+        (&r["status"], &r["step_seq"]),
+        (&json!("active"), &json!(0)),
+        "{r}"
+    );
+}
+
+/// A work run that waits for a person (nothing of it runs on its own).
+fn waiting_work(f: &Fx, wf: &Workflows) -> String {
+    wf.governance_dial_set(json!({"value": 0}), "local:test")
+        .unwrap();
+    let work = f.start(wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let status = wf.workflow_status(json!({"workflow_id": work})).unwrap()["status"].clone();
+    assert_eq!(status, "waiting", "the work run should wait for a person");
+    assert!(devruns(wf).is_empty());
+    work
+}
+
+/// Starts a coding run for `work` whose design turn is held, and drives it on a thread.
+fn held_coding_run(
+    f: &Fx,
+    wf: &Arc<Workflows>,
+    work: &str,
+) -> (
+    String,
+    std::thread::JoinHandle<tamma_workflows::Result<String>>,
+) {
+    f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    design_ok(&f.agent);
+    f.agent.hold(coding::DESIGN);
+    let id = wf
+        .devrun_start(&DevStart {
+            work_workflow_id: work.to_owned(),
+            ..start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()]))
+        })
+        .unwrap();
+    let driver = {
+        let (wf, id) = (wf.clone(), id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    (id, driver)
+}
+
+#[test]
+fn cancelling_the_work_run_ends_its_coding_run_without_running_the_stopped_step_again() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let work = waiting_work(&f, &wf);
+    let (id, driver) = held_coding_run(&f, &wf, &work);
+    wf.workflow_cancel(json!({"workflow_id": work}), "local:test")
+        .unwrap();
+    // The cancel stopped the step's turn: it ends as stopped.
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn a_step_stopped_after_its_work_run_ended_is_not_run_again() {
+    // The window the work run's cancel leaves: the work run has ended, its coding run is
+    // still active, and the step's turn comes back stopped.
+    let f = fx();
+    let wf = Arc::new(f.open());
+    let work = waiting_work(&f, &wf);
+    let (id, driver) = held_coding_run(&f, &wf, &work);
+    let conn =
+        rusqlite::Connection::open(f.h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    conn.execute(
+        "UPDATE workflows SET status = 'cancelled' WHERE workflow_id = ?1",
+        [&work],
+    )
+    .unwrap();
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}

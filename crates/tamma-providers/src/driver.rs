@@ -1216,12 +1216,24 @@ impl PersonWaitClock {
     /// The person-wait time up to `now`: answered waits and the ones still open, overlaps
     /// counted once.
     pub fn waited(&self, now: Instant) -> Duration {
+        self.waited_between(None, now)
+    }
+
+    /// The person-wait time inside `[since, now]` (`None`: from the first wait). Each wait is
+    /// clamped to the window, so a wait answered for an earlier attempt of the turn (another
+    /// account after a failover, which restarts its own clock) never counts for a later one.
+    pub fn waited_between(&self, since: Option<Instant>, now: Instant) -> Duration {
         let st = self.lock();
         let mut spans: Vec<(Instant, Instant)> = st
             .answered
             .iter()
             .copied()
-            .chain(st.open.values().map(|s| (*s, now.max(*s))))
+            .chain(st.open.values().map(|s| (*s, now)))
+            .filter_map(|(start, end)| {
+                let start = since.map_or(start, |f| start.max(f));
+                let end = end.min(now);
+                (end > start).then_some((start, end))
+            })
             .collect();
         drop(st);
         spans.sort();
@@ -1231,14 +1243,14 @@ impl PersonWaitClock {
             match current {
                 Some((s, e)) if start <= e => current = Some((s, e.max(end))),
                 Some((s, e)) => {
-                    total += e - s;
+                    total += e.saturating_duration_since(s);
                     current = Some((start, end));
                 }
                 None => current = Some((start, end)),
             }
         }
         if let Some((s, e)) = current {
-            total += e - s;
+            total += e.saturating_duration_since(s);
         }
         total
     }
@@ -1409,7 +1421,10 @@ impl TurnExecutionContext {
     /// The turn's time since `started`, less the time it waited for a person (at most
     /// [`MAX_PERSON_WAIT_CREDIT`]): what the turn's time limit counts.
     pub fn working_time(&self, now: Instant, started: Instant) -> Duration {
-        let credit = self.person_wait.waited(now).min(MAX_PERSON_WAIT_CREDIT);
+        let credit = self
+            .person_wait
+            .waited_between(Some(started), now)
+            .min(MAX_PERSON_WAIT_CREDIT);
         now.saturating_duration_since(started)
             .saturating_sub(credit)
     }
@@ -1480,6 +1495,29 @@ mod streaming_tests {
         // A later, separate answered ask adds its own span.
         clock.begin_at(t0 + secs(40)).answered_at(t0 + secs(45));
         assert_eq!(clock.waited(t0 + secs(60)), secs(25));
+    }
+
+    #[test]
+    fn waits_for_an_earlier_attempt_do_not_count_for_the_next_one() {
+        let exec = TurnExecutionContext::default();
+        let t0 = Instant::now();
+        let mins = |m: u64| Duration::from_secs(m * 60);
+        // The first account's attempt waited 2 h for an answer, then failed over.
+        exec.person_wait().begin_at(t0).answered_at(t0 + mins(120));
+        let retry = t0 + mins(121);
+        // The next attempt counts only its own time: none of the earlier wait is left out.
+        assert_eq!(exec.working_time(retry + mins(40), retry), mins(40));
+        // A wait that started before the retry and ends inside it counts only its own part.
+        exec.person_wait()
+            .begin_at(retry - mins(5))
+            .answered_at(retry + mins(10));
+        assert_eq!(exec.working_time(retry + mins(40), retry), mins(30));
+        // Spans are clamped to `now`: an answer recorded after `now` counts up to `now`.
+        assert_eq!(
+            exec.person_wait()
+                .waited_between(Some(retry), retry + mins(5)),
+            mins(5)
+        );
     }
 
     #[test]

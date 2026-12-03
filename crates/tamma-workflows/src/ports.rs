@@ -381,11 +381,24 @@ impl HubAgent {
     ) -> Self {
         HubAgent { hub, turns }
     }
+    /// A turn that ends (or is refused) while the daemon stops was stopped by the shutdown:
+    /// its error says [`DAEMON_STOPPING`], so the step stays as it is for the restart.
     fn run_owned(
         &self,
         spec: tamma_providers::hub::TurnSpec,
         sub_thread_id: &str,
     ) -> Result<Value, PortError> {
+        let stopping = |e: PortError| {
+            if self.turns.is_stopping() {
+                PortError {
+                    reason: Some(DAEMON_STOPPING.into()),
+                    retryable: false,
+                    ..e
+                }
+            } else {
+                e
+            }
+        };
         let v = self
             .turns
             .run_owned(&self.hub, spec, Some(sub_thread_id), None)
@@ -396,9 +409,10 @@ impl HubAgent {
                     .and_then(|data| data["reason"].as_str())
                     .map(str::to_owned),
                 ..PortError::retryable(e.message)
-            })?;
+            })
+            .map_err(stopping)?;
         if v["status"] != "completed" {
-            return Err(crate::engine::provider_failure(&v));
+            return Err(stopping(crate::engine::provider_failure(&v)));
         }
         Ok(v)
     }
@@ -542,6 +556,10 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
 /// routed by the stage (`implementer` for stages that edit), under the work run's approval
 /// policy. The prompt and the reply stay on this computer.
 impl crate::devruns::stages::DevAgent for HubAgent {
+    fn is_stopping(&self) -> bool {
+        self.turns.is_stopping()
+    }
+
     fn cancel_turns(&self, workflow_id: &str, kind: crate::devruns::Kind) {
         self.turns
             .cancel_sub_thread(workflow_id, &format!("{workflow_id}:{}", kind.as_str()));
@@ -565,19 +583,7 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
-        // A turn that ends (or is refused) while the daemon stops was stopped by the
-        // shutdown: the step stays as it is and runs after the restart.
-        let v = self.run_owned(spec, &sub).map_err(|e| {
-            if self.turns.is_stopping() {
-                PortError {
-                    reason: Some(DAEMON_STOPPING.into()),
-                    retryable: false,
-                    ..e
-                }
-            } else {
-                e
-            }
-        })?;
+        let v = self.run_owned(spec, &sub)?;
         Ok(crate::devruns::stages::DevReply {
             raw: v["output"].as_str().unwrap_or_default().to_owned(),
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
