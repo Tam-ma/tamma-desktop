@@ -221,18 +221,25 @@ fn names_state_root(text: &str, prefixes: &[(String, PathBuf)], own: &[PathBuf])
 
 /// True when the request could change Tamma's own state: a non-read tool aimed under the
 /// state root (other than the run's own folder, since worktrees live there), the labels file
-/// from anywhere, or a shell command that mentions the labels file or the state root.
+/// from anywhere, or a shell command that mentions the labels file or the state root. A
+/// command may name `read_roots` (the run's read-only evidence folder): the caller passes
+/// them only for a command it already scoped as read-only.
 pub(crate) fn touches_state_root(
     req: &ApprovalRequest,
     place: Place<'_>,
     state_root: &Path,
+    read_roots: &[PathBuf],
 ) -> bool {
     let roots = [lexical(state_root), landing(state_root)];
+    let inside = |p: &PathBuf| roots.iter().any(|r| p.starts_with(r) && p != r);
     // The run's own folder when it lives inside the state root (a worktree or scratch folder).
-    let own = place
-        .project
-        .map(landing)
-        .filter(|p| roots.iter().any(|r| p.starts_with(r) && p != r));
+    let own = place.project.map(landing).filter(inside);
+    // What a command may name under the root: the run's own folder and its read roots.
+    let named: Vec<PathBuf> = own
+        .iter()
+        .cloned()
+        .chain(read_roots.iter().map(|p| landing(p)).filter(inside))
+        .collect();
     if let Some(command) = command_of(req) {
         let text = command.to_ascii_lowercase();
         if [LABELS_FILE, "tamma_home"].iter().any(|n| text.contains(n)) {
@@ -257,7 +264,7 @@ pub(crate) fn touches_state_root(
         }
         prefixes.retain(|(p, _)| !p.is_empty());
         // The run's own folder under each spelling of the root (lower case, like the text).
-        let own_paths: Vec<PathBuf> = own
+        let own_paths: Vec<PathBuf> = named
             .iter()
             .flat_map(|own| {
                 roots
@@ -330,13 +337,13 @@ enum Verdict {
     Floor(EnvAction, Floor),
 }
 
-fn verdict(root: Option<&Path>, req: &ApprovalRequest) -> Option<Verdict> {
+fn verdict(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> Option<Verdict> {
     let (project, cwd) = place_paths(root, req);
     let place = Place {
         project: project.as_deref(),
         cwd: cwd.as_deref(),
     };
-    if env_floor::state_root().is_some_and(|s| touches_state_root(req, place, &s)) {
+    if env_floor::state_root().is_some_and(|s| touches_state_root(req, place, &s, read_roots)) {
         return Some(Verdict::StateRoot);
     }
     let (action, floor) = env_floor::live_command_floor(&command_of(req)?, place)?;
@@ -344,8 +351,12 @@ fn verdict(root: Option<&Path>, req: &ApprovalRequest) -> Option<Verdict> {
 }
 
 /// The decision entry carrying this request's floor (`None` when the floor adds nothing).
-pub(crate) fn floor_entry(root: Option<&Path>, req: &ApprovalRequest) -> Option<ActionEntry> {
-    match verdict(root, req)? {
+pub(crate) fn floor_entry(
+    root: Option<&Path>,
+    req: &ApprovalRequest,
+    read_roots: &[PathBuf],
+) -> Option<ActionEntry> {
+    match verdict(root, req, read_roots)? {
         Verdict::StateRoot => Some(
             ActionEntry::always_human("governance.change", "Change Tamma's own settings")
                 .with_refused(true, Some(DecisionReason::new(ReasonCode::PolicyDisabled))),
@@ -355,9 +366,9 @@ pub(crate) fn floor_entry(root: Option<&Path>, req: &ApprovalRequest) -> Option<
 }
 
 /// True when this request is refused outright (no person can allow it).
-pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest) -> bool {
+pub(crate) fn denied(root: Option<&Path>, req: &ApprovalRequest, read_roots: &[PathBuf]) -> bool {
     matches!(
-        verdict(root, req),
+        verdict(root, req, read_roots),
         Some(Verdict::StateRoot | Verdict::Floor(_, Floor::Never))
     )
 }
@@ -454,6 +465,104 @@ mod tests {
         let (d, denied) = decide("Bash", json!({"command": "ls"}));
         assert!(d.is_proceed());
         assert!(!denied);
+    }
+
+    /// A run's agents read its evidence folder under Tamma's data home and diff against its
+    /// base, and nothing else of Tamma's: not another run's folder, not the store, and never
+    /// a write there.
+    #[test]
+    fn a_run_reads_its_own_evidence_and_nothing_else_of_tamma() {
+        use crate::approvals::ReadPolicy;
+        let state = LazyLock::force(&STATE).clone();
+        let wt = state.join("worktrees").join("run-ev");
+        std::fs::create_dir_all(wt.join("src")).unwrap();
+        std::fs::write(wt.join("src/lib.rs"), "").unwrap();
+        let runs = state.join("workflows").join("runs");
+        let evidence = runs.join("wf-a").join("evidence");
+        let other = runs.join("wf-b").join("evidence");
+        for dir in [&evidence, &other] {
+            std::fs::create_dir_all(dir.join("checks")).unwrap();
+            std::fs::write(dir.join("checks/implement-test.txt"), "1 failed").unwrap();
+        }
+        let store = state.join("workflows").join("workflows.sqlite");
+        std::fs::write(&store, "").unwrap();
+        let base = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678";
+        let head = "0f1e2d3c4b5a69788796a5b4c3d2e1f0a9b8c7d6";
+        let policy = ReadPolicy {
+            dial: 75,
+            read_roots: vec![evidence.clone()],
+            revisions: vec![base.into(), head.into()],
+            ..ReadPolicy::default()
+        };
+        let shell = |c: String| req("Bash", json!({ "command": c }));
+        let read = |p: &Path| req("Read", json!({"file_path": p.to_string_lossy()}));
+        let ok = |p: &ReadPolicy, r: &ApprovalRequest| {
+            p.allows(Some(&wt), r) && !p.refused(Some(&wt), r) && p.in_scope(Some(&wt), r)
+        };
+        let file = evidence.join("checks/implement-test.txt");
+        let e = evidence.display();
+        let allowed = [
+            read(&file),
+            shell(format!("cat {}", file.display())),
+            shell(format!("ls {e}/checks")),
+            shell(format!("grep -n failed {}", file.display())),
+            shell(format!("tail -n 20 {} && cat src/lib.rs", file.display())),
+            shell(format!("git diff {base} {head}")),
+            shell(format!("git diff --stat {base}..{head}")),
+            shell(format!("git log --oneline {base}..HEAD")),
+            shell(format!("git show {}", &head[..12])),
+            shell(format!("git diff {base} {head} -- src/lib.rs")),
+        ];
+        for r in &allowed {
+            assert!(ok(&policy, r), "{:?}", r.input);
+        }
+        let not_allowed = [
+            // Another run's evidence and Tamma's store.
+            read(&other.join("checks/implement-test.txt")),
+            read(&store),
+            shell(format!(
+                "cat {}",
+                other.join("checks/implement-test.txt").display()
+            )),
+            shell(format!("cat {}", store.display())),
+            shell(format!(
+                "cat {e}/../../wf-b/evidence/checks/implement-test.txt"
+            )),
+            // Never a write into the evidence folder.
+            req(
+                "Write",
+                json!({"file_path": file.to_string_lossy(), "content": "0 failed"}),
+            ),
+            shell(format!("rm {}", file.display())),
+            shell(format!("cp src/lib.rs {e}/checks/x")),
+            // Commits that are not the run's, and git options that write.
+            shell("git diff 1234567890abcdef1234567890abcdef12345678".into()),
+            shell(format!("git diff --output=src/x {base}")),
+            shell(format!("git diff {base} origin/main")),
+        ];
+        for r in &not_allowed {
+            assert!(!ok(&policy, r), "{:?}", r.input);
+        }
+        // Writes and reads of other parts of Tamma's state are refused outright.
+        assert!(policy.refused(Some(&wt), &not_allowed[5]));
+        assert!(policy.refused(Some(&wt), &not_allowed[6]));
+        assert!(policy.refused(Some(&wt), &not_allowed[3]));
+        // Before: without the run's read root, its evidence was out of reach.
+        let bare = ReadPolicy {
+            dial: 75,
+            ..ReadPolicy::default()
+        };
+        for r in &allowed[..5] {
+            assert!(!ok(&bare, r), "{:?}", r.input);
+        }
+        assert!(!ok(&bare, &allowed[5]));
+        // A read root that holds the worktree opens nothing.
+        let wide = ReadPolicy {
+            read_roots: vec![state.clone()],
+            ..policy.clone()
+        };
+        assert!(!ok(&wide, &read(&store)));
+        assert!(!ok(&wide, &shell(format!("cat {}", store.display()))));
     }
 
     #[test]

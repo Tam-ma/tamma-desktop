@@ -29,6 +29,7 @@ pub(crate) mod done_gates;
 pub mod engine;
 pub mod error;
 pub mod events;
+pub mod evidence;
 pub mod governance;
 pub mod handoff;
 pub mod intake;

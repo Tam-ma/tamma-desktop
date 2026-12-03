@@ -3,7 +3,7 @@ use crate::driver::ApprovalRequest;
 use crate::project_checks::{CheckChange, ProjectChecks, Verdict};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use tamma_decide::{
@@ -144,6 +144,15 @@ pub struct ReadPolicy {
     /// where project checks are expected: the implement and fix turns and the Orchestrator's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declared_checks: bool,
+    /// Folders the turn may read but never write, besides its root: the run's own evidence
+    /// folder under Tamma's data home (the checks Tamma ran, the run's reports). A folder that
+    /// holds the turn's root is ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_roots: Vec<PathBuf>,
+    /// Commits `git diff`, `git log` and `git show` may name besides `HEAD`: the run's base
+    /// and the change under review (full ids; an abbreviation of 7 or more hex digits works).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revisions: Vec<String>,
 }
 
 impl ReadPolicy {
@@ -240,7 +249,23 @@ impl ReadPolicy {
                     }
                     _ => raw_path.to_owned(),
                 };
-                let cls = classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg });
+                // A read inside one of the run's read roots is the run's own (like its scratch
+                // folder); anything else keeps the project and outside levels.
+                let read_root = canonical_root.as_ref().and_then(|r| {
+                    self.readable_roots(r)
+                        .into_iter()
+                        .find(|rr| Path::new(&resolved_arg).starts_with(rr))
+                });
+                let cls = match read_root {
+                    Some(rr) => classify_call(
+                        matrix,
+                        &match_ctx.clone().with_scratch_root(rr),
+                        &ToolCall::Read { path: resolved_arg },
+                    ),
+                    None => {
+                        classify_call(matrix, &match_ctx, &ToolCall::Read { path: resolved_arg })
+                    }
+                };
                 let mut abs = AbstractContext::from_classification(&cls);
                 // Outside-project reads (90) and toolchain reads (20) are governed by their
                 // own v2 levels (Decision 13 & v2-3), while missing root still fails closed.
@@ -404,7 +429,7 @@ impl ReadPolicy {
         };
 
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(root, req);
+        let floor = crate::env_access::floor_entry(root, req, self.floor_roots(root, req));
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level.max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
@@ -459,7 +484,7 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::denied(root, req)
+        crate::env_access::denied(root, req, self.floor_roots(root, req))
     }
 
     /// The refused entry when a project's Tamma aims a write outside its own project.
@@ -531,9 +556,10 @@ impl ReadPolicy {
                 }
             }
             "Read" => {
+                let roots = self.readable_roots(&root);
                 if req.input["file_path"]
                     .as_str()
-                    .is_some_and(|s| contained(&root, &cwd, s))
+                    .is_some_and(|s| readable(&root, &roots, &cwd, s))
                 {
                     ScopeKind::ReadOnly
                 } else {
@@ -576,6 +602,11 @@ impl ReadPolicy {
     fn classify_shell(&self, root: &Path, cwd: &Path, command: &str, posix: bool) -> ScopeKind {
         let Some(list) = command_list(command, posix) else {
             return ScopeKind::OutOfScope;
+        };
+        let roots = self.readable_roots(root);
+        let extra = Readable {
+            roots: &roots,
+            revisions: &self.revisions,
         };
         let compound = list.len() > 1;
         // Keep the possible directories for each exit status separately. A failed
@@ -643,7 +674,9 @@ impl ReadPolicy {
                 if configured {
                     used_configured = true;
                 } else if !(posix && piped && pipeline_filter(&words))
-                    && !active.iter().all(|dir| read_command(&words, root, dir))
+                    && !active
+                        .iter()
+                        .all(|dir| read_command(&words, root, dir, &extra))
                 {
                     return ScopeKind::OutOfScope;
                 }
@@ -698,6 +731,25 @@ impl ReadPolicy {
         }
         review.confirmed = confirmable.then_some(pin);
         Some(review)
+    }
+
+    /// The read roots that exist, canonical, leaving out any that holds the turn's root.
+    fn readable_roots(&self, root: &Path) -> Vec<PathBuf> {
+        self.read_roots
+            .iter()
+            .filter_map(|r| tamma_core::paths::canonicalize(r).ok())
+            .filter(|r| r.is_dir() && !root.starts_with(r))
+            .collect()
+    }
+
+    /// The read roots the state-root floor lets a command name: only for a command already
+    /// scoped as read-only, which names nothing outside the turn's root and these.
+    fn floor_roots(&self, root: Option<&Path>, req: &ApprovalRequest) -> &[PathBuf] {
+        if !self.read_roots.is_empty() && self.scope_kind(root, req) == ScopeKind::ReadOnly {
+            &self.read_roots
+        } else {
+            &[]
+        }
     }
 
     fn configured_command(root: &Path, words: &[&str]) -> bool {
@@ -1278,6 +1330,42 @@ fn contained(root: &Path, cwd: &Path, arg: &str) -> bool {
     scoped_path(root, cwd, arg).is_some()
 }
 
+/// Inside the turn's root or one of its (canonical) read roots.
+fn readable(root: &Path, roots: &[PathBuf], cwd: &Path, arg: &str) -> bool {
+    contained(root, cwd, arg) || roots.iter().any(|r| scoped_path(r, cwd, arg).is_some())
+}
+
+/// What a read-only command may name besides paths inside the turn's root.
+struct Readable<'a> {
+    /// Canonical read roots.
+    roots: &'a [PathBuf],
+    revisions: &'a [String],
+}
+
+impl Readable<'_> {
+    fn path(&self, root: &Path, cwd: &Path, arg: &str) -> bool {
+        readable(root, self.roots, cwd, arg)
+    }
+
+    /// `HEAD`, one of the run's commits, or a range of those (`a..b`, `a...b`).
+    fn revision(&self, arg: &str) -> bool {
+        let one = |r: &str| {
+            r == "HEAD"
+                || ((7..=64).contains(&r.len())
+                    && r.bytes().all(|b| b.is_ascii_hexdigit())
+                    && self.revisions.iter().any(|k| {
+                        k.len() >= r.len()
+                            && k.bytes().all(|b| b.is_ascii_hexdigit())
+                            && k[..r.len()].eq_ignore_ascii_case(r)
+                    }))
+        };
+        match arg.split_once("...").or_else(|| arg.split_once("..")) {
+            Some((a, b)) => one(a) && one(b),
+            None => one(arg),
+        }
+    }
+}
+
 fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf> {
     let path = cwd.join(arg);
     if (cfg!(windows) && !tamma_core::paths::simplified(&path).starts_with(root))
@@ -1290,7 +1378,7 @@ fn scoped_path(root: &Path, cwd: &Path, arg: &str) -> Option<std::path::PathBuf>
         .filter(|path| path.starts_with(root))
 }
 
-fn read_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
+fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -> bool {
     let Some((&program, args)) = words.split_first() else {
         return false;
     };
@@ -1344,7 +1432,33 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         "git" => match args {
             ["show" | "log" | "diff", "HEAD"] => return true,
             ["log", "-n", n] if n.parse::<u32>().is_ok() => return true,
-            ["status" | "diff" | "log" | "show", rest @ ..] => (
+            // The run's own commits: a reviewer reads the change against its base.
+            ["show" | "log" | "diff", rest @ ..] => {
+                let mut paths = false;
+                return rest.iter().all(|a| {
+                    if *a == "--" {
+                        paths = true;
+                        return true;
+                    }
+                    if paths {
+                        return !a.starts_with('-') && contained(root, cwd, a);
+                    }
+                    matches!(
+                        *a,
+                        "--stat"
+                            | "--oneline"
+                            | "--name-only"
+                            | "--name-status"
+                            | "--no-ext-diff"
+                            | "--no-textconv"
+                            | "--cached"
+                            | "--staged"
+                            | "--short"
+                    ) || extra.revision(a)
+                        || (!a.starts_with('-') && contained(root, cwd, a))
+                });
+            }
+            ["status", rest @ ..] => (
                 rest,
                 &[
                     "--short",
@@ -1362,7 +1476,7 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         _ => return false,
     };
     args.iter()
-        .all(|a| flags.contains(a) || (!a.starts_with('-') && contained(root, cwd, a)))
+        .all(|a| flags.contains(a) || (!a.starts_with('-') && extra.path(root, cwd, a)))
 }
 
 #[derive(Clone, Copy, Debug, Serialize, PartialEq)]

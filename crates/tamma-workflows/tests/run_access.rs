@@ -1,0 +1,184 @@
+//! What a run's agents may read: the run's worktree, the run's evidence folder under Tamma's
+//! data home (the checks Tamma ran, the reports, the done evidence), and for reviewers the
+//! diff against the base. Nothing else outside the worktree: not another run's folder, not
+//! Tamma's store, and never a write into the evidence folder.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use common::{pending_task, Harness};
+use serde_json::json;
+use tamma_providers::approvals::ReadPolicy;
+use tamma_providers::driver::ApprovalRequest;
+use tamma_workflows::documents::DocumentTypeKey as K;
+use tamma_workflows::ports::ImplementPhase;
+
+fn req(tool: &str, input: serde_json::Value) -> ApprovalRequest {
+    serde_json::from_value(json!({"request_id": "r", "tool_name": tool, "input": input})).unwrap()
+}
+
+fn read(p: &Path) -> ApprovalRequest {
+    req("Read", json!({"file_path": p.to_string_lossy()}))
+}
+
+fn shell(command: String) -> ApprovalRequest {
+    req("Bash", json!({ "command": command }))
+}
+
+#[test]
+fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.implementer.on(
+        ImplementPhase::Red,
+        &[(
+            "tests/greeting.rs",
+            "#[test] fn greets() { assert_eq!(greet(), \"hi\"); }\n",
+        )],
+    );
+    h.implementer.on(
+        ImplementPhase::Green,
+        &[(
+            "src/greeting.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    // Red fails, green passes.
+    h.runner.outcomes(&[false, true]);
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-7", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["cargo", "test"], "title": "Add greeting"}),
+            "local:test",
+        )
+        .unwrap();
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    // Merge waits for a person: every agent turn has run.
+    assert_eq!(
+        pending_task(&wf, &id)["action_key"],
+        "effect:forge.pr.merge"
+    );
+    let st = wf.workflow_status(json!({ "workflow_id": id })).unwrap();
+    let implement = &st["outputs"]["implement"];
+    let (base, head) = (
+        implement["base_oid"].as_str().unwrap().to_owned(),
+        implement["head"].as_str().unwrap().to_owned(),
+    );
+    let wt = h
+        .workspace
+        .as_ref()
+        .unwrap()
+        .get(implement["worktree_id"].as_str().unwrap())
+        .unwrap()
+        .worktree_path;
+    let workflows_dir = h.base.join("state").join("workflows");
+    let dir = workflows_dir.join("runs").join(&id).join("evidence");
+
+    // The reviewer's turn: the folder and the run's commits, and its brief says where.
+    let calls = h.agent.calls();
+    let reviewer = calls
+        .iter()
+        .find(|c| c.document_type == K::Review && c.brief.contains("Review the exact commit"))
+        .unwrap();
+    let policy = &reviewer.approval_policy;
+    let only_dir = std::slice::from_ref(&dir);
+    assert_eq!(policy.read_roots, only_dir);
+    assert!(policy.revisions.contains(&base) && policy.revisions.contains(&head));
+    assert!(reviewer.brief.contains(&dir.display().to_string()));
+    // Every other stage turn has the same folder.
+    for c in &calls {
+        assert_eq!(
+            c.approval_policy.read_roots, only_dir,
+            "{:?}",
+            c.document_type
+        );
+    }
+    let implementer = h.implementer.calls();
+    assert!(implementer
+        .iter()
+        .all(|c| c.approval_policy.read_roots == only_dir));
+    assert!(implementer[0]
+        .render_prompt()
+        .contains(&dir.display().to_string()));
+
+    // What Tamma ran itself is there.
+    let checks: Vec<PathBuf> = std::fs::read_dir(dir.join("checks"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let file = checks
+        .iter()
+        .find(|p| {
+            std::fs::read_to_string(p)
+                .unwrap()
+                .contains("test result: ok")
+        })
+        .unwrap_or_else(|| panic!("{checks:?}"))
+        .clone();
+
+    // Both directions, at the dial a run usually works at.
+    let at = |p: &ReadPolicy, edits: bool| ReadPolicy {
+        dial: 75,
+        worktree_edits: edits,
+        ..p.clone()
+    };
+    let reviewer_at_75 = at(policy, false);
+    for r in [
+        read(&file),
+        shell(format!("cat {}", file.display())),
+        shell(format!("ls {}", dir.display())),
+        shell(format!("git diff {base} {head}")),
+        shell(format!("git diff --stat {base}..{head}")),
+        shell(format!("git log --oneline {base}..{head}")),
+    ] {
+        assert!(reviewer_at_75.allows(Some(&wt), &r), "{:?}", r.input);
+    }
+    let other = workflows_dir.join("runs").join("wf-other").join("evidence");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("README.txt"), "another run").unwrap();
+    let store = std::fs::read_dir(&workflows_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_file())
+        .expect("the workflow store");
+    for r in [
+        read(&other.join("README.txt")),
+        shell(format!("cat {}", other.join("README.txt").display())),
+        read(&store),
+        shell(format!("cat {}", store.display())),
+        shell(format!("git diff {base} main")),
+        shell("git diff 1234567890abcdef1234567890abcdef12345678".into()),
+    ] {
+        assert!(!reviewer_at_75.allows(Some(&wt), &r), "{:?}", r.input);
+        assert!(
+            !reviewer_at_75.in_scope(Some(&wt), &r) || r.tool_name == "Read",
+            "{:?}",
+            r.input
+        );
+    }
+    // The implementer writes in its worktree, never in the evidence folder.
+    let implementer_at_75 = at(&implementer[0].approval_policy, true);
+    let write = |p: &Path| {
+        req(
+            "Write",
+            json!({"file_path": p.to_string_lossy(), "content": "x"}),
+        )
+    };
+    assert!(implementer_at_75.in_scope(Some(&wt), &write(&wt.join("src/new.rs"))));
+    assert!(!implementer_at_75.in_scope(Some(&wt), &write(&file)));
+    assert!(!implementer_at_75.allows(Some(&wt), &write(&file)));
+
+    // Nothing that leaves this computer names the folder.
+    for e in h.events.lock().unwrap().iter() {
+        let raw = serde_json::to_string(&e.payload).unwrap();
+        assert!(
+            !raw.contains(&dir.display().to_string()),
+            "{}: {raw}",
+            e.event_type
+        );
+        assert!(!raw.contains("/runs/"), "{}: {raw}", e.event_type);
+    }
+}
