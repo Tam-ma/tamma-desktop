@@ -304,6 +304,9 @@ pub struct Workflows {
     pub(crate) requirements_cancels_in_flight: Mutex<HashMap<String, bool>>,
     /// The Brain's `desktop-debug` and `desktop-coding` backends (installed when signed in).
     pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
+    /// Debug and coding runs whose server-side cancel is being sent right now → "asked again
+    /// meanwhile" (see `requirements_cancels_in_flight`).
+    pub(crate) devrun_cancels_in_flight: Mutex<HashMap<String, bool>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -350,6 +353,7 @@ impl Workflows {
             requirements_brain: Mutex::new(None),
             requirements_cancels_in_flight: Mutex::new(HashMap::new()),
             dev_brain: Mutex::new(Vec::new()),
+            devrun_cancels_in_flight: Mutex::new(HashMap::new()),
         })
     }
 

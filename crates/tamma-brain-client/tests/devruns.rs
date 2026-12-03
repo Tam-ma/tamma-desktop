@@ -396,3 +396,203 @@ async fn an_issue_cycles_coding_child_is_driven_by_the_executor() {
     );
     assert!(mock.fan_in_verified());
 }
+
+/// How a [`CancelExec`] ends the `desktop-coding` child it is handed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndChild {
+    /// Desktop's cleanup cancels the child, then cancels it again (with the new token, and
+    /// with the token whose answer was "lost").
+    Cancel,
+    /// The child completes, then a cancel arrives for it.
+    FinishThenCancel,
+    /// The parent is cancelled; then the child's own cancel arrives.
+    CancelParent,
+    /// A gateway that cannot cancel a child yet.
+    OldGateway,
+}
+
+struct CancelExec {
+    service: OnceLock<Arc<BrainService>>,
+    mock: Arc<MockBrain>,
+    end: EndChild,
+    seen: Mutex<Vec<String>>,
+}
+
+fn kind_of(d: &Decision) -> &'static str {
+    match d {
+        Decision::Execute(_) => "execute",
+        Decision::AwaitHuman(_) => "await_human",
+        Decision::Complete(_) => "complete",
+        Decision::Escalate(_) => "escalate",
+        Decision::Halt(_) => "halt",
+        Decision::SpawnSubWorkflows(_) => "spawn",
+    }
+}
+
+impl ExactCallExecutor for CancelExec {
+    fn execute(&self, _: &StepContext<'_>, _: &ExactCall) -> CallOutcome {
+        CallOutcome::default()
+    }
+
+    fn takes_child(&self, workflow_id: &str) -> bool {
+        workflow_id == DESKTOP_CODING_WORKFLOW_ID
+    }
+
+    fn run_child(
+        &self,
+        parent: &str,
+        child: SubWorkflowSpawn,
+        _cancel: &CancellationToken,
+    ) -> BrainResult<ChildRun> {
+        let svc = self.service.get().unwrap().clone();
+        let rt = tokio::runtime::Handle::current();
+        let cancel = |t: &str| rt.block_on(svc.devrun_cancel(t));
+        let step = |t: &str| {
+            rt.block_on(svc.devrun_next_step(&NextStepRequest {
+                run_token: t.to_owned(),
+                step_seq: child.directive.step_seq,
+                stage_id: child.directive.stage_id.clone(),
+                receipt: coding_receipt(),
+            }))
+        };
+        let mut seen = self.seen.lock().unwrap();
+        let token = child.child_run_token.clone();
+        let halted = |proof: String| ChildRun {
+            outcome: ChildOutcome::Halted,
+            completion_proof: proof,
+        };
+        match self.end {
+            EndChild::Cancel => {
+                let first = cancel(&token)?;
+                seen.push(format!("first:{}", kind_of(&first.decision)));
+                let again = cancel(&first.run_token)?;
+                seen.push(format!("again:{}", kind_of(&again.decision)));
+                let lost = cancel(&token)?;
+                seen.push(format!("lost:{}", kind_of(&lost.decision)));
+                let e = step(&again.run_token).unwrap_err();
+                seen.push(format!("step:{:?}", e.code()));
+                Ok(halted(again.run_token))
+            }
+            EndChild::FinishThenCancel => {
+                let done = step(&token)?;
+                seen.push(format!("done:{}", kind_of(&done.decision)));
+                let after = cancel(&done.run_token)?;
+                seen.push(format!("cancel:{}", kind_of(&after.decision)));
+                Ok(ChildRun {
+                    outcome: ChildOutcome::Completed,
+                    completion_proof: after.run_token,
+                })
+            }
+            EndChild::CancelParent => {
+                let parent_token = self.mock.cycle_token(parent).unwrap();
+                let p = cancel(&parent_token)?;
+                seen.push(format!("parent:{}", kind_of(&p.decision)));
+                let state = self.mock.dev_runs()[0].3.clone().unwrap_or_default();
+                seen.push(format!("child_state:{state}"));
+                let c = cancel(&token)?;
+                seen.push(format!("child:{}", kind_of(&c.decision)));
+                Ok(halted(c.run_token))
+            }
+            EndChild::OldGateway => {
+                self.mock.inject(
+                    "/v1/workflows/cancel",
+                    409,
+                    tamma_brain_client::protocol::ErrorCode::NotARoot,
+                );
+                let e = cancel(&token).unwrap_err();
+                seen.push(format!("refused:{:?}", e.code()));
+                Ok(halted(token))
+            }
+        }
+    }
+}
+
+/// Runs `coding-child.v1` with a child that `end` ends; returns the run's status and what the
+/// child saw.
+async fn cycle_with(end: EndChild) -> (Value, Vec<String>, Arc<MockBrain>) {
+    let mock = Arc::new(MockBrain::start(SEAT, MARKER).await.unwrap());
+    mock.set_dev_policy(Arc::new(Policy));
+    let dir = tempfile::tempdir().unwrap();
+    let exec = Arc::new(CancelExec {
+        service: OnceLock::new(),
+        mock: mock.clone(),
+        end,
+        seen: Mutex::new(Vec::new()),
+    });
+    let mut cfg = BrainConfig::new(dir.path().join("brain"));
+    cfg.retry = RetryPolicy {
+        attempts: 2,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(10),
+    };
+    let svc = Arc::new(BrainService::open(cfg, exec.clone()).unwrap());
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(serde_json::from_value::<SetSessionParams>(json!({"seat_jwt": SEAT})).unwrap())
+        .await
+        .unwrap();
+    svc.register_device(RegisterParams { label: None })
+        .await
+        .unwrap();
+    let _ = exec.service.set(svc.clone());
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "coding-child.v1",
+        "issue": {"title": "Greet the admin", "labels": ["tamma:revision"]},
+        "wait": true,
+    }))
+    .unwrap();
+    let v = svc
+        .run_start(params)
+        .await
+        .unwrap_or_else(|e| json!({"error": e.to_string()}));
+    let seen = exec.seen.lock().unwrap().clone();
+    (v, seen, mock)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_seat_cancels_a_coding_child_and_a_repeat_cancel_answers_halt_again() {
+    let (v, seen, mock) = cycle_with(EndChild::Cancel).await;
+    assert_eq!(
+        seen,
+        [
+            "first:halt",
+            "again:halt",
+            "lost:halt",
+            "step:Some(InstanceFinished)"
+        ]
+    );
+    assert_eq!(mock.dev_runs()[0].3.as_deref(), Some("halted"));
+    // The parent's fan-in sees the child did not complete.
+    assert_eq!(v["status"], "escalated", "{v}");
+    assert!(!mock.fan_in_verified());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancel_of_a_child_that_already_finished_answers_how_it_ended() {
+    let (v, seen, mock) = cycle_with(EndChild::FinishThenCancel).await;
+    assert_eq!(seen, ["done:complete", "cancel:complete"]);
+    assert_eq!(mock.dev_runs()[0].3.as_deref(), Some("completed"));
+    // The token the cancel answered with is still the child's completion proof.
+    assert_eq!(v["status"], "completed", "{v}");
+    assert!(mock.fan_in_verified());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parent_cancel_ends_its_coding_child_too() {
+    let (v, seen, mock) = cycle_with(EndChild::CancelParent).await;
+    assert_eq!(seen, ["parent:halt", "child_state:halted", "child:halt"]);
+    assert_eq!(mock.dev_runs()[0].3.as_deref(), Some("halted"));
+    assert_ne!(v["status"], "completed", "{v}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_that_cannot_cancel_a_child_yet_answers_not_a_root() {
+    let (_, seen, mock) = cycle_with(EndChild::OldGateway).await;
+    assert_eq!(seen, ["refused:Some(NotARoot)"]);
+    // The child is left to expire there.
+    assert_eq!(mock.dev_runs()[0].3, None);
+}

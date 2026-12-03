@@ -986,6 +986,10 @@ struct FakeBrain {
     sent: Arc<Mutex<Vec<String>>>,
     /// What the next `next_step` answers instead of the local policy.
     inject: Mutex<Option<Inject>>,
+    /// The tokens every cancel was sent with.
+    cancels: Mutex<Vec<String>>,
+    /// The next cancel fails (the server is unreachable).
+    cancel_fails: Mutex<bool>,
 }
 
 #[derive(Debug)]
@@ -1007,6 +1011,8 @@ impl FakeBrain {
                 },
                 sent: sent.clone(),
                 inject: Mutex::new(None),
+                cancels: Mutex::new(Vec::new()),
+                cancel_fails: Mutex::new(false),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1110,6 +1116,12 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .map(Self::mark)
     }
     fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.cancels.lock().unwrap().push(token.to_owned());
+        if std::mem::take(&mut *self.cancel_fails.lock().unwrap()) {
+            return Err(tamma_workflows::WorkflowError::conflict(
+                "Tamma AI unreachable",
+            ));
+        }
         self.local.cancel(token).map(Self::mark)
     }
 }
@@ -1459,6 +1471,34 @@ fn a_coding_child_stops_with_its_cycle_and_a_restart_ends_an_orphan_instead_of_d
     assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "active");
     wf.devrun_stop_child("wf-none", "run-1-coding-3").unwrap();
     assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "cancelled");
+}
+
+#[test]
+fn a_stopped_coding_child_is_cancelled_on_tamma_ai_until_the_server_confirms_its_end() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Fail).unwrap_err();
+    assert!(brains[1].cancels.lock().unwrap().is_empty());
+
+    // Its cycle stops: the child is cancelled on Tamma AI with its own token, like a root.
+    // The first send does not get through, so the token is kept for the next resume.
+    *brains[1].cancel_fails.lock().unwrap() = true;
+    wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
+    assert_eq!(child_run(&wf, "run-1-coding-2")["status"], "cancelled");
+    let sent = brains[1].cancels.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+
+    // A resume sends the same cancel again; its end confirmed, the token is forgotten and
+    // later resumes send nothing.
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    let again = brains[1].cancels.lock().unwrap().clone();
+    assert_eq!(again, [sent[0].clone(), sent[0].clone()]);
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
+    // A cancel of a run that already ended changes nothing and sends nothing.
+    wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
 }
 
 #[test]

@@ -1865,12 +1865,12 @@ pub(crate) fn new_run_id() -> String {
 }
 
 /// How many times one sender sends a run's cancel before leaving the rest to the next resume.
-const MAX_CANCEL_SENDS: usize = 4;
+pub(crate) const MAX_CANCEL_SENDS: usize = 4;
 
 /// Clears a run from the in-flight cancels when its sender stops, however it stops.
-struct InFlight<'a>(
-    &'a std::sync::Mutex<std::collections::HashMap<String, bool>>,
-    &'a str,
+pub(crate) struct InFlight<'a>(
+    pub(crate) &'a std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    pub(crate) &'a str,
 );
 
 impl Drop for InFlight<'_> {
