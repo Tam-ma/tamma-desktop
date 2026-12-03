@@ -437,18 +437,22 @@ mod tests {
             );
         }
         let quoted = format!("{{\"client_secret\": \"{}\"}}", "hunter");
-        for secret in [
+        // Rows are named by position in failure messages, never by value.
+        for (n, secret) in [
             "token: abc123",
             "password: hunter2",
             "Authorization: Basic dXNlcjpwYXNz",
             "token AbCdEfGhIjKlMn",
             "secret=hunter",
             quoted.as_str(),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             assert_eq!(
                 ReasoningRequest::parse(json!({ "question": format!("Is {secret} fine?") })),
                 Err(ReasoningError::NotAbstract("credential")),
-                "{secret}"
+                "credential row #{n}"
             );
         }
         // Option ids are checked too, and kept short.
