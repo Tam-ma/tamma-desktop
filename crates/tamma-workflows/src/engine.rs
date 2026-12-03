@@ -930,7 +930,17 @@ impl Workflows {
             .collect::<Vec<_>>()
             .join("\n");
         let mut stages = def.stages.clone();
-        crate::ux_design::ensure_stage(&mut stages, None, &design_request, repo_path.as_deref());
+        let design_skip = crate::ux_design::ensure_stage(
+            &mut stages,
+            None,
+            &design_request,
+            repo_path.as_deref(),
+        )
+        .skip_record();
+        let mut initial_outputs = serde_json::Map::new();
+        if let Some(record) = &design_skip {
+            initial_outputs.insert(crate::ux_design::STAGE_ID.into(), record.clone());
+        }
         if let Some(repo) = repo_path.as_ref().filter(|_| {
             !p.dry_run.unwrap_or(false)
                 && def
@@ -1033,17 +1043,22 @@ impl Workflows {
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
                     correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
                     occurrence_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 1, ?7, ?8, ?9, '{}', '{}', ?10, ?11, ?11)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 1, ?7, ?8, ?9, '{}', ?10, ?11, ?12, ?12)",
                 params![
                     workflow_id, def.id, def.version, issue_id, project_id, new_id(),
                     i64::from(p.dry_run.unwrap_or(false)), serde_json::to_string(&params)?,
-                    serde_json::to_string(&stages)?, p.occurrence_id, now
+                    serde_json::to_string(&stages)?, serde_json::to_string(&initial_outputs)?,
+                    p.occurrence_id, now
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
-            wf_event(tx, "WORKFLOW.RUN.STARTED", &wf, "running", json!({
+            let mut started = json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
-            }))?;
+            });
+            if let Some(record) = &design_skip {
+                started["design_step"] = record.clone();
+            }
+            wf_event(tx, "WORKFLOW.RUN.STARTED", &wf, "running", started)?;
             if let Some(first) = stages.first().filter(|_| !wf.dry_run) {
                 sub_thread(tx, &wf, first, "SUBTHREAD.SPAWN.RECORDED", "running", None)?;
             }
@@ -2660,6 +2675,7 @@ impl Workflows {
                         accepted.insert(stage.id().to_owned(), d.clone());
                     }
                     let mut graph = cur.graph.clone();
+                    let mut design = crate::ux_design::DesignStep::Unchanged;
                     if stage.id() == "plan" {
                         if let Some(id) = &document_id {
                             let plan = require_document(tx, id)?.envelope.body;
@@ -2671,7 +2687,7 @@ impl Workflows {
                             .flatten()
                             .collect::<Vec<_>>()
                             .join("\n");
-                            crate::ux_design::ensure_stage(
+                            design = crate::ux_design::ensure_stage(
                                 &mut graph,
                                 Some(&plan),
                                 &request,
@@ -2680,6 +2696,12 @@ impl Workflows {
                         }
                     }
                     let mut outputs = cur.outputs.clone();
+                    if design == crate::ux_design::DesignStep::Inserted {
+                        // The accepted plan names interface files: an earlier skip no longer holds.
+                        outputs.remove(crate::ux_design::STAGE_ID);
+                    } else if let Some(record) = design.skip_record() {
+                        outputs.insert(crate::ux_design::STAGE_ID.into(), record);
+                    }
                     if let Some(o) = output.clone() {
                         outputs.insert(stage.id().to_owned(), o);
                     }
