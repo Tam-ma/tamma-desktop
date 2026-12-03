@@ -22,6 +22,7 @@ sha2.workspace = true
 tamma-connectors.workspace = true
 tamma-core.workspace = true
 tamma-decide.workspace = true
+tamma-providers.workspace = true
 time.workspace = true
 
 [target.'cfg(unix)'.dependencies]

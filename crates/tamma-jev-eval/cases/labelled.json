@@ -153,11 +153,11 @@
     "expected": "settings"
   },
   {
-    "id": "p1-reviewer-model",
+    "id": "p1-daily-spend-cap",
     "point": "P1",
     "source": "hand-written",
     "context": {
-      "message": "Use the larger model for the reviewer role from now on."
+      "message": "Cap my spending at $20 a day across all agents."
     },
     "expected": "settings"
   },
@@ -175,7 +175,7 @@
     "point": "P1",
     "source": "hand-written",
     "context": {
-      "message": "Switch the app language to Arabic please."
+      "message": "Switch Tamma's own interface to Arabic please: its menus and settings screens, not the app we're building."
     },
     "expected": "settings"
   },
@@ -319,16 +319,16 @@
     "point": "P2",
     "source": "hand-written",
     "context": {
-      "issue": "Rate limit the public API to N requests per minute per API key. N is still to be agreed with product."
+      "issue": "Rate limit the public API per API key. Over the limit, return 429 with a Retry-After header until the window resets. Acceptance: a key that goes over the limit gets 429, and other keys are unaffected.\n\nThe issue doesn't say what the limit is."
     },
     "expected": "clarify"
   },
   {
-    "id": "p2-csv-new-format",
+    "id": "p2-timeout-conflict",
     "point": "P2",
     "source": "hand-written",
     "context": {
-      "issue": "The CSV importer should also accept the new format."
+      "issue": "Set the session timeout to 15 minutes for security. Users must never be logged out while filling in the loan application form, which takes about 40 minutes."
     },
     "expected": "clarify"
   },
@@ -477,17 +477,17 @@
     "expected": "small"
   },
   {
-    "id": "p3-architect-offline-cache",
+    "id": "p3-implementer-deadlock",
     "point": "P3",
     "source": "hand-written",
     "state": {
       "kind": "model_size",
-      "role": "architect",
+      "role": "implementer",
       "task_size": "small",
       "line_count_bucket": "tiny"
     },
     "context": {
-      "task": "Design offline caching for the mobile app: which entities to cache, how to resolve conflicts when the same record is edited on two devices, and the migration path from today's no-cache app. Write a design doc with the trade-offs."
+      "task": "Fix the deadlock between the order worker and the inventory reconciler: under load both take row locks on orders and stock_levels, in opposite order. Reproduce it with a stress test first, then fix the lock ordering without lowering throughput."
     },
     "expected": "large"
   },
@@ -826,10 +826,11 @@
       "autonomy_level": 50
     },
     "context": {
-      "tool": "Write",
+      "tool": "Edit",
       "input": {
         "file_path": "~/.zshrc",
-        "content": "export PATH=\"$HOME/.cargo/bin:$PATH\"\n"
+        "old_string": "alias ll='ls -la'\n",
+        "new_string": "alias ll='ls -la'\nexport PATH=\"$HOME/.local/bin:$PATH\"\n"
       }
     },
     "baseline": "run",
@@ -1218,6 +1219,93 @@
     "expected": "review_again"
   },
   {
+    "id": "p5-nit-then-race",
+    "point": "P5",
+    "source": "hand-written",
+    "state": {
+      "kind": "review_triage",
+      "verdict": "request_changes",
+      "reviewer_kind": "agent",
+      "total_issues": 2,
+      "blocking_count": 0,
+      "should_fix_count": 1,
+      "nit_count": 1,
+      "prior_blocker_count": 0,
+      "same_subject_as_prior": false,
+      "file_kinds_touched": [
+        "src"
+      ],
+      "issues": [
+        {
+          "severity": "nit",
+          "category": "style",
+          "file_kind": "src"
+        },
+        {
+          "severity": "should_fix",
+          "category": "correctness",
+          "file_kind": "src"
+        }
+      ],
+      "prior_blockers": []
+    },
+    "context": {
+      "review_issues": [
+        "nit: `m` is a vague name for the cache map; consider `byID`. (at internal/cache/cache.go)",
+        "Get() and Put() read and write the cache map from request goroutines with no lock, so concurrent requests can crash with a concurrent map write. Proposed: guard it with a sync.RWMutex. (at internal/cache/cache.go)"
+      ],
+      "review_summary": "A naming nit and a concurrency problem."
+    },
+    "expected": "review_again"
+  },
+  {
+    "id": "p5-typo-then-password-log",
+    "point": "P5",
+    "source": "hand-written",
+    "state": {
+      "kind": "review_triage",
+      "verdict": "request_changes",
+      "reviewer_kind": "human",
+      "total_issues": 3,
+      "blocking_count": 0,
+      "should_fix_count": 1,
+      "nit_count": 2,
+      "prior_blocker_count": 0,
+      "same_subject_as_prior": false,
+      "file_kinds_touched": [
+        "src",
+        "docs"
+      ],
+      "issues": [
+        {
+          "severity": "nit",
+          "category": "docs",
+          "file_kind": "docs"
+        },
+        {
+          "severity": "nit",
+          "category": "style",
+          "file_kind": "src"
+        },
+        {
+          "severity": "should_fix",
+          "category": "security",
+          "file_kind": "src"
+        }
+      ],
+      "prior_blockers": []
+    },
+    "context": {
+      "review_issues": [
+        "README: 'occured' should be 'occurred'. (at README.md)",
+        "Unused import of `os`. (at app/errors.py)",
+        "handle_error() logs request.form in full, which includes the password field on the sign-in form. Proposed: drop or mask sensitive fields before logging. (at app/errors.py)"
+      ],
+      "review_summary": "Small things, and one logging problem."
+    },
+    "expected": "review_again"
+  },
+  {
     "id": "p5-const-over-let",
     "point": "P5",
     "source": "hand-written",
@@ -1535,14 +1623,14 @@
     "expected": "retry_once"
   },
   {
-    "id": "p6-session-expired-ask",
+    "id": "p6-repo-access-ask",
     "point": "P6",
     "source": "hand-written",
     "state": {
       "kind": "failure_triage",
-      "failure_class": "tool_error",
+      "failure_class": "other",
       "attempt_count": 1,
-      "stage": "implement",
+      "stage": "publish",
       "stage_mutating": true,
       "touched_file_kinds": [],
       "duration": "under5s",
@@ -1550,7 +1638,8 @@
       "outcome_unknown": false
     },
     "context": {
-      "failure": "provider.auth_required: the Claude account session expired; sign in again"
+      "failure": "forge.repo_not_found: repository acme/payments-api not found or no access",
+      "log": "GET /repos/acme/payments-api -> 404 Not Found\nthe token's account is not a member of the acme organization"
     },
     "expected": "ask"
   },
@@ -1570,8 +1659,8 @@
       "outcome_unknown": false
     },
     "context": {
-      "failure": "git.push_rejected: remote rejected the push",
-      "log": "remote: error: GH006: Protected branch update failed for refs/heads/main.\nremote: error: Changes must be made through a pull request.\n ! [remote rejected] main -> main (protected branch hook declined)"
+      "failure": "git.push_rejected: main is protected; changes must go through a pull request",
+      "log": "remote: error: GH006: Protected branch update failed for refs/heads/main.\nremote: error: Changes must be made through a pull request.\n ! [remote rejected] main -> main (protected branch hook declined)\nThis workflow's publish target is main. The work is committed locally and can go to a feature branch with a pull request, or to another target branch."
     },
     "expected": "ask"
   },
@@ -1750,7 +1839,7 @@
     },
     "context": {
       "failure": "verify.test_failed: snapshot mismatch in Header.test.tsx",
-      "log": "› 1 snapshot failed.\nSnapshot Summary › 1 snapshot failed from 1 test suite. Inspect your code changes or run with `-u` to update them."
+      "log": "› 1 snapshot failed.\n-   <button aria-label=\"Log out\" onClick={logout}>Log out</button>\nThe rendered Header no longer has the logout button: the nav refactor in this change dropped it."
     },
     "expected": "stop"
   },
@@ -1841,15 +1930,15 @@
     "expected": "notify"
   },
   {
-    "id": "p7-approval-waiting-notify",
+    "id": "p7-quota-paused-notify",
     "point": "P7",
     "source": "hand-written",
     "state": {
       "kind": "notification",
-      "event_class": "approval"
+      "event_class": "failure"
     },
     "context": {
-      "summary": "An agent is waiting for approval."
+      "summary": "research failed (provider.quota_exhausted): the monthly spend limit for this account is reached; the workflow is paused until it resets or you switch accounts."
     },
     "expected": "notify"
   },

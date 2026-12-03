@@ -500,7 +500,7 @@
       "kind": "notification",
       "event_class": "finished"
     },
-    "expected": "notify",
-    "note": "labelled notify: a finished turn is what the person is waiting for, and with no summary there is no reason to stay quiet"
+    "expected": null,
+    "note": "unlabelled: a finished turn with no summary can't be judged either way, so it counts for order sensitivity only"
   }
 ]

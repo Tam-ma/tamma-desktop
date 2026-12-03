@@ -98,7 +98,7 @@
     "source": "hand-written",
     "context": {
       "question": "Is it safe to run this migration while the app is serving traffic?",
-      "context": "Migration: ALTER TABLE orders ADD COLUMN gift_note text NULL;\nDatabase: PostgreSQL 15. No default, no index, no constraint."
+      "context": "Migration: SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN gift_note text NULL;\nDatabase: PostgreSQL 15. orders has about 3,000 rows. No default, no index, no constraint."
     },
     "expected": "yes"
   },

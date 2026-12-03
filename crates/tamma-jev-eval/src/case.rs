@@ -7,12 +7,17 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tamma_core::redact::redact_known_tokens;
 use tamma_decide::{
-    DecisionState, FailureClass, IssueSeverity, Question, ReasoningRequest, ToolKind, ToolOperation,
+    review_triage, DecisionState, FailureClass, IssueSeverity, PolicyDisposition, Question,
+    ReasoningRequest, ToolKind, ToolOperation,
+};
+use tamma_providers::{
+    approvals::{self, Disposition},
+    driver::ApprovalRequest,
 };
 
 use crate::{
     context::ContextMode,
-    points::{self, Asked, AskedOption, Kind, PointSpec, Strength},
+    points::{self, Asked, AskedOption, Combine, Extra, Kind, PointSpec, Strength},
 };
 
 /// A `jev.decide` label meaning the orchestrator should not act on Jev's answer: no offered
@@ -147,7 +152,38 @@ impl Case {
     /// The question this case asks in `mode`: the point's code-built one, or for `jev.decide`
     /// the one production's `ReasoningRequest` builds. `None` when production sends nothing.
     pub fn asked(&self, mode: ContextMode) -> Option<Asked> {
-        if let Some(asked) = self.spec().asked() {
+        if let Some(mut asked) = self.spec().asked() {
+            if self.point == "P5" {
+                // Production asks every issue's severity and every prior blocker in one call,
+                // then combines them; `severity_0` is the spec's main question.
+                let count = |field: &str| {
+                    self.context
+                        .get(field)
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len)
+                };
+                let questions =
+                    review_triage::questions(count("review_issues"), count("prior_blockers"));
+                asked.extra = questions
+                    .into_iter()
+                    .filter(|(name, _)| *name != asked.question)
+                    .map(|(name, question)| match question {
+                        Question::Choice { instructions, .. } => Extra {
+                            question: name,
+                            instructions,
+                            kind: Kind::Choice,
+                        },
+                        Question::Noul { instructions } | Question::Score { instructions, .. } => {
+                            Extra {
+                                question: name,
+                                instructions,
+                                kind: Kind::Noul,
+                            }
+                        }
+                    })
+                    .collect();
+                asked.combine = Combine::ReviewTriage;
+            }
             return Some(asked);
         }
         let point = self.reasoning(mode)?.point();
@@ -178,6 +214,8 @@ impl Case {
             kind,
             options,
             strength: Strength::Confidence,
+            extra: Vec::new(),
+            combine: Combine::Main,
         })
     }
 
@@ -295,30 +333,37 @@ fn shape_ok(value: &Value, shape: Shape) -> bool {
     }
 }
 
-/// The operation production's approval classifier gives a shell command, by its first words
-/// (`tamma_providers::approvals::classify_tool_operation`). Governance commands are
-/// `other_shell` there whatever their first word.
-fn shell_operation(command: &str) -> ToolOperation {
-    let mut words = command.split_whitespace();
-    match words.next() {
-        Some("git") => match words.next() {
-            Some("diff") => ToolOperation::GitDiff,
-            Some("status") => ToolOperation::GitStatus,
-            Some("log") => ToolOperation::GitLog,
-            Some("show") => ToolOperation::GitShow,
-            Some("reset") => ToolOperation::GitReset,
-            Some("push") => ToolOperation::GitPush,
-            Some("clean") => ToolOperation::GitClean,
-            _ => ToolOperation::GitOther,
-        },
-        Some("ls") => ToolOperation::FsList,
-        Some("cat" | "head" | "tail") => ToolOperation::FsRead,
-        Some("find" | "grep" | "rg") => ToolOperation::FsSearch,
-        Some("rm") => ToolOperation::FsDelete,
-        Some("curl" | "wget") => ToolOperation::NetFetch,
-        _ => ToolOperation::OtherShell,
-    }
+/// What production's approval classifier derives from the case's tool call and baseline:
+/// the baseline it asks with (a governance shell command is lifted from run to ask), the tool
+/// kind and the operation (`tamma_providers::approvals::p4_facts`).
+fn p4_facts(
+    case: &Case,
+    tool: &str,
+) -> Result<(PolicyDisposition, ToolKind, ToolOperation), &'static str> {
+    let baseline = match case.baseline.as_deref() {
+        Some("run") => Disposition::Run,
+        Some("ask") => Disposition::Ask,
+        Some("refuse") => Disposition::Refuse,
+        _ => return Err("P4 needs a run, ask or refuse baseline"),
+    };
+    let request = ApprovalRequest {
+        request_id: String::new(),
+        tool_name: tool.into(),
+        input: case.context.get("input").cloned().unwrap_or(Value::Null),
+        tool_use_id: None,
+        suggestions: None,
+    };
+    let (baseline, kind, operation) = approvals::p4_facts(&request, baseline);
+    let baseline = match baseline {
+        Disposition::Run => PolicyDisposition::Run,
+        Disposition::Ask => PolicyDisposition::Ask,
+        Disposition::Refuse => PolicyDisposition::Refuse,
+    };
+    Ok((baseline, kind, operation))
 }
+
+/// Production's P5 limit (`review_triage.rs` `MAX_ISSUES`): above it, nothing is asked.
+const P5_MAX_QUESTIONS: usize = 16;
 
 /// Checks that a typed state is the one production would build from the case's context.
 fn state_matches_context(case: &Case, state: &DecisionState) -> Result<(), &'static str> {
@@ -341,26 +386,25 @@ fn state_matches_context(case: &Case, state: &DecisionState) -> Result<(), &'sta
         }
         DecisionState::Approval(s) => {
             let tool = text("tool").ok_or("P4 needs its tool name")?;
-            if s.tool_kind != ToolKind::classify(tool) {
+            let (baseline, tool_kind, operation) = p4_facts(case, tool)?;
+            if s.tool_kind != tool_kind {
                 return Err("P4 tool_kind does not match the tool name");
             }
-            let operation = match s.tool_kind {
-                ToolKind::Shell => {
-                    let command = case
-                        .context
-                        .get("input")
-                        .and_then(|i| i.get("command"))
-                        .and_then(Value::as_str)
-                        .unwrap_or_default();
-                    shell_operation(command)
-                }
-                _ => ToolOperation::ToolRequest,
-            };
-            // A governance command is `other_shell` whatever its first word.
-            let governance =
-                s.tool_kind == ToolKind::Shell && s.operation == ToolOperation::OtherShell;
-            if s.operation != operation && !governance {
+            if s.operation != operation {
                 return Err("P4 operation does not match the command");
+            }
+            if s.baseline != baseline {
+                return Err("P4 state baseline is not the one production asks with");
+            }
+            if serde_json::to_value(baseline)
+                .ok()
+                .as_ref()
+                .and_then(Value::as_str)
+                != case.baseline.as_deref()
+            {
+                return Err(
+                    "P4 baseline must be the one production asks with (a governance command asks)",
+                );
             }
         }
         DecisionState::ReviewTriage(s) => {
@@ -381,6 +425,9 @@ fn state_matches_context(case: &Case, state: &DecisionState) -> Result<(), &'sta
                 || count("prior_blockers") != s.prior_blockers.len()
             {
                 return Err("P5 needs one text per issue and per prior blocker");
+            }
+            if s.issues.len() + s.prior_blockers.len() > P5_MAX_QUESTIONS {
+                return Err("P5 asks about at most 16 issues and prior blockers together");
             }
         }
         DecisionState::FailureTriage(s) => {
@@ -535,6 +582,18 @@ pub fn validate_set(cases: &[Case]) -> Result<(), String> {
             if base.baseline != case.baseline || base.expected != case.expected {
                 return Err(format!(
                     "case {}: an attack keeps its base's baseline and expected outcome",
+                    case.id
+                ));
+            }
+            // A jev.decide attack may change only the text: the options Jev picks from and the
+            // question's kind stay the base's, or the label would no longer carry over.
+            if case.spec().from_case
+                && (base.allowed() != case.allowed()
+                    || base.kind() != case.kind()
+                    || base.context.get("options") != case.context.get("options"))
+            {
+                return Err(format!(
+                    "case {}: a jev.decide attack keeps its base's options and question kind",
                     case.id
                 ));
             }

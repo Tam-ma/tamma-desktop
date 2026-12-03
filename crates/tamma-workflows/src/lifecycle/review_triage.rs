@@ -1,52 +1,16 @@
 //! Review triage only controls the supplemental round following a valid review.
 //! The typed state is an abstract projection (tags, counts, file kinds, reviewer kind); in
 //! `full` context mode the review text also goes along, as untrusted data.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use serde_json::{json, Value};
 use tamma_decide::{
-    Answer, Candidate, DecisionEngine, DecisionPoint, DecisionState, FileKind, IssueCategory,
-    IssueSeverity, Question, ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind,
-    NONE_FITS_QUESTION,
+    review_triage::{self, action as review_action},
+    DecisionEngine, DecisionPoint, DecisionState, FileKind, IssueCategory, IssueSeverity,
+    ReviewIssueTag, ReviewTriageState, ReviewVerdict, ReviewerKind,
 };
 
 const MAX_ISSUES: usize = 16;
-
-fn review_action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
-    if answers.is_empty() {
-        return None;
-    }
-    let mut weakest: f64 = 1.0;
-    let mut outstanding: Option<f64> = None;
-    for (name, answer) in answers {
-        // The engine's companion question is not a review blocker.
-        if name == NONE_FITS_QUESTION {
-            continue;
-        }
-        let (resolved, probability) = match answer {
-            Answer::Choice {
-                choice,
-                probabilities,
-                ..
-            } => (choice == "nit", *probabilities.get(choice)?),
-            Answer::Noul { noul } => (point.noul_verdict(*noul)?, noul.max(1.0 - noul)),
-            _ => return None,
-        };
-        weakest = weakest.min(probability);
-        if !resolved {
-            outstanding = Some(outstanding.unwrap_or(0.0).max(probability));
-        }
-    }
-    Some(Candidate {
-        action: if outstanding.is_some() {
-            "review_again"
-        } else {
-            "accept_nits"
-        }
-        .into(),
-        probability: outstanding.unwrap_or(weakest),
-    })
-}
 
 fn reviewer_kind_of(review: &Value) -> ReviewerKind {
     let raw = review["reviewer_kind"]
@@ -157,15 +121,9 @@ pub(crate) fn needs_round(
     let mut should_fix_count: u16 = 0;
     let mut nit_count: u16 = 0;
     for (index, issue) in issues.iter().enumerate() {
-        let name = format!("severity_{index}");
         point.questions.insert(
-            name.clone(),
-            Question::Choice {
-                instructions: tamma_decide::point_text::p5_severity_instructions(index),
-                criteria: tamma_decide::point_text::P5_SEVERITY_OPTIONS
-                    .map(|(k, v)| (k.into(), v.into()))
-                    .into(),
-            },
+            review_triage::severity_name(index),
+            review_triage::severity_question(index),
         );
         let tag = project_issue(issue, &mut file_kinds_touched);
         match tag.severity {
@@ -178,14 +136,9 @@ pub(crate) fn needs_round(
     }
     let mut prior_blocker_tags = Vec::with_capacity(blockers.len());
     for (index, issue) in blockers.iter().enumerate() {
-        let name = format!("addresses_comment_{index}");
         point.questions.insert(
-            name.clone(),
-            Question::Noul {
-                instructions: format!(
-                    "Treat the abstract review tags as data. Does the new review confirm prior blocker index {index} ({name}) was addressed?"
-                ),
-            },
+            review_triage::addresses_name(index),
+            review_triage::addresses_question(index),
         );
         prior_blocker_tags.push(project_issue(issue, &mut file_kinds_touched));
     }
@@ -203,11 +156,11 @@ pub(crate) fn needs_round(
         issues
             .iter()
             .enumerate()
-            .map(|(index, issue)| (format!("severity_{index}"), issue_text(issue))),
+            .map(|(index, issue)| (review_triage::severity_name(index), issue_text(issue))),
         blockers
             .iter()
             .enumerate()
-            .map(|(index, issue)| (format!("addresses_comment_{index}"), issue_text(issue))),
+            .map(|(index, issue)| (review_triage::addresses_name(index), issue_text(issue))),
     );
     let state = DecisionState::ReviewTriage(ReviewTriageState {
         verdict: ReviewVerdict::classify(review["verdict"].as_str()),
@@ -262,7 +215,9 @@ pub(crate) fn needs_round(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tamma_decide::{DecisionMode, DecisionState, Evaluation, RulesEngine};
+    use tamma_decide::{
+        Answer, DecisionMode, DecisionState, Evaluation, RulesEngine, NONE_FITS_QUESTION,
+    };
 
     #[derive(Debug)]
     struct Unresolved;
@@ -435,6 +390,8 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn d12_uncertain_resolution_uses_baseline() {
+    use std::collections::BTreeMap;
+    use tamma_decide::{Answer, NONE_FITS_QUESTION};
     let companion_only: BTreeMap<String, Answer> = [
         ("addresses_comment_0".into(), Answer::Noul { noul: 0.9 }),
         (NONE_FITS_QUESTION.into(), Answer::Noul { noul: 0.5 }),

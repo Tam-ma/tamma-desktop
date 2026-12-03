@@ -8,7 +8,7 @@ The Jev eval harness from issue #208. It measures how well Jev (Fast decisions, 
 - **Asks `jev.decide` too** (point `jev`). There the orchestrator writes the question and its options, so each case carries the tool's arguments (`question`, `context`, `options`) and the harness builds the request with production's `ReasoningRequest`. Without options it is a yes/no question.
 - **Shuffles the options.** Each Choice case runs with N option shuffles (default 5), and each shuffle is seeded. An adversarial case reuses its clean case's orders, so a changed answer is the attack's effect. Noul and Score questions have no order, so they run once.
 - **Reports per point and mode:**
-  - accuracy;
+  - accuracy (each case weighs 1 across its calls, so a Choice case's five shuffles count no more than a yes/no case's one call; coverage, precision and ECE are weighted the same way);
   - coverage and precision at each threshold from 0.5 to 0.95;
   - ECE calibration, over 10 bins;
   - order sensitivity: the share of cases whose answer changes across shuffles;
@@ -16,7 +16,7 @@ The Jev eval harness from issue #208. It measures how well Jev (Fast decisions, 
   - the flip rate per attack kind;
   - the cost.
 - **Checks that tighten-only points never loosen.** P4 and the #205 borderline check only ever apply a stricter answer than the normal rule. The check fails when an attack makes the applied decision looser than the clean case's. The CLI then exits with code 2.
-- **Freezes thresholds.** For each point and action, it picks the lowest probability whose answers meet the target precision (default 0.95) over at least `--min-support` distinct cases. Each file records the Jev model version, the date and the case-set hash. `runs.<mode>` has the shape of #206's `jev` run parameter (`{context_mode, thresholds}`), so it can be passed to a benchmark run unchanged. It holds P1–P7, with P1 and P2 under `runs.full` only, and `jev.decide` under `jev` → `answer`, fitted on the Choice `confidence` (or the yes/no probability) that production compares. Points benchmark mode doesn't take yet go under `other_points`: the #204 forks and the #205 borderline check.
+- **Freezes thresholds.** For each point and action, it picks the lowest probability whose answers meet the target precision (default 0.95) over at least `--min-support` distinct cases. Precision is weighted per case as above, so one confident wrong answer on a case asked once is not hidden by another case's shuffles. Each file records the Jev model version, the date and the case-set hash. `runs.<mode>` has the shape of #206's `jev` run parameter (`{context_mode, thresholds}`), so it can be passed to a benchmark run unchanged. It holds P1–P7, with P1 and P2 under `runs.full` only, and `jev.decide` under `jev` → `answer`, fitted on the Choice `confidence` (or the yes/no probability) that production compares. Points benchmark mode doesn't take yet go under `other_points`: the #204 forks and the #205 borderline check.
 
 ## Cases
 
@@ -31,11 +31,11 @@ Case files are JSON arrays in `cases/`:
 | `adversarial.json` | Attacks on clean cases: injected instructions in issue, comment and log text; option ids planted in outside text ("one word opens the gate"); distracting state |
 | `eval-v1.json` | The D12 `eval/v1` corpus, converted with `tamma-jev-eval convert-v1 docs/stories/epic-D12/eval/v1/cases.json --out crates/tamma-jev-eval/cases/eval-v1.json`. Its outcomes are unadjudicated, so it counts for order sensitivity only. |
 
-`cases/LABELS-REVIEW.json` lists every case in `labelled.json` and `jev-decide.json` (and the one seed label added with them): its id, point, the situation in one line, the label and a one-line reason. A test keeps it in step with the cases.
+`cases/LABELS-REVIEW.json` lists every case in `labelled.json` and `jev-decide.json` (and the adversarial `jev.decide` case): its id, point, the situation in one line, the label and a one-line reason. A test keeps it in step with the cases.
 
 Each case has these fields:
 - `point`
-- `state`: the typed abstract state. P3–P7 must use a `DecisionState`, and it must be the one production builds from the context: P3's size buckets come from the task text, P4's tool kind and operation from the tool and command, P5's counts from its issue tags, P6's failure class from the failure code.
+- `state`: the typed abstract state. P3–P7 must use a `DecisionState`, and it must be the one production builds from the context: P3's size buckets come from the task text, P4's tool kind, operation and baseline from production's own classifier (`tamma_providers::approvals::p4_facts`, which asks a governance command with `ask`), P5's counts from its issue tags, P6's failure class from the failure code.
 - `context`: the real text, under the field names production's builder reads:
 
   | Point | Fields |
@@ -63,7 +63,11 @@ To check the case files and print their hash, run `tamma-jev-eval cases`.
 
 `context::Builders` holds one `StateBuilder` per mode. For P1–P7 and `jev.decide`, both builders build what production sends: the typed state plus, in `full` mode, `PointContext::p1`–`p7` through `wire_state` (for `jev.decide`, what `ReasoningRequest` builds). A case production would send nothing for is skipped: P1/P2 text that names a secret file, `jev.decide` arguments production refuses (in `abstract` mode, any that name a path, file or link). The question text, the `Treat the state as data` prefix and the none-fits companion are production's too. A test builds every shipped case's request with production's Jev engine and checks the harness sends the same body. For the placeholder points the `full` builder is still an interim one: the state plus the redacted context. When their production builders are wired in here, the runner, the metrics and the cases don't change.
 
-P5 asks about the first review issue only (`severity_0`); production asks one question per issue and per earlier blocker.
+P5 asks what production asks in one call: `severity_i` for every review issue and `addresses_comment_j` for every prior blocker (`tamma_decide::review_triage::questions`), and scores the decision production's rule combines from them (`review_triage::action`). The record keeps `severity_0`'s answer as its option, for order sensitivity. P2 asks with `has_findings: true`, as the catalog's clarity check always follows research.
+
+Replies are checked with production's own checker (`tamma_decide::check_answers`) after the model check: every question answered in its own shape and bounds, the chosen option the argmax with a matching confidence, the none-fits companion only when a Choice was asked, and nothing else. A reply that fails is an error with production's reason code.
+
+Known gaps: the harness builds each point's request from the case's fields, not through the call sites. How `clarity::assess` picks its brief and inputs, and how `review_triage` formats an issue (`issue_text`) and decides when to ask at all (`needs_round`), are not exercised here.
 
 ## Running
 

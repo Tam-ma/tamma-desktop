@@ -138,7 +138,9 @@ fn production_full(case: &Case) -> Option<Option<Value>> {
             let Some(issue) = text("issue") else {
                 return Some(None);
             };
-            let state = DecisionState::Clarity(ClarityState::of(issue, false));
+            // In the workflow catalog the clarity check (`ambiguity`) takes the research
+            // stage's Findings as input, so production asks with `has_findings: true`.
+            let state = DecisionState::Clarity(ClarityState::of(issue, true));
             return Some(PointContext::p2(FULL, issue).map(|c| wire_state(&state, Some(&c))));
         }
         "P3" => PointContext::p3(FULL, or_empty("task")),

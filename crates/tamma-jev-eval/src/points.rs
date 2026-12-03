@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use tamma_decide::{Answer, JEV_DECIDE_POINT};
+use tamma_decide::{review_triage, Answer, DecisionPoint, Question, JEV_DECIDE_POINT};
 
 /// How Jev answers the point's question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +115,8 @@ impl PointSpec {
                 })
                 .collect(),
             strength: Strength::Probability,
+            extra: Vec::new(),
+            combine: Combine::Main,
         })
     }
 }
@@ -147,6 +149,31 @@ pub struct Asked {
     /// Choice options, Noul's yes and no (in that order), or Score levels from zero.
     pub options: Vec<AskedOption>,
     pub strength: Strength,
+    /// Further questions production asks in the same call (P5: one severity per further
+    /// review issue and one per prior blocker). A Choice here offers the main question's
+    /// options, in the same order.
+    pub extra: Vec<Extra>,
+    /// How the answers become the point's decision.
+    pub combine: Combine,
+}
+
+/// A further question asked with the main one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Extra {
+    pub question: String,
+    pub instructions: String,
+    /// `Choice` or `Noul`.
+    pub kind: Kind,
+}
+
+/// How a reply's answers become the point's decision.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Combine {
+    /// The main question's answer is the decision.
+    Main,
+    /// P5: production's [`review_triage::action`] over every answer. The record's option is
+    /// still the main (`severity_0`) answer's.
+    ReviewTriage,
 }
 
 impl Asked {
@@ -190,6 +217,54 @@ impl Asked {
             }
             _ => None,
         }
+    }
+
+    /// The point's decision from a reply's answers (the companion excluded): the main answer's
+    /// option, and the action and number production acts on.
+    pub fn decide(&self, answers: &BTreeMap<String, Answer>) -> Option<(String, String, f64)> {
+        let (option, action, p) = self.map(answers.get(&self.question)?)?;
+        match self.combine {
+            Combine::Main => Some((option, action, p)),
+            Combine::ReviewTriage => {
+                let decided = review_triage::action(&DecisionPoint::new("P5"), answers)?;
+                Some((option, decided.action, decided.probability))
+            }
+        }
+    }
+
+    /// Every question as production defines it, with Choice criteria limited to `order`.
+    /// Used to check replies with production's own checker.
+    pub fn questions(&self, order: &[String]) -> BTreeMap<String, Question> {
+        let criteria = || self.criteria(order).into_iter().collect::<BTreeMap<_, _>>();
+        let question = |instructions: &str, kind: Kind| {
+            let instructions = instructions.to_owned();
+            match kind {
+                Kind::Choice => Question::Choice {
+                    instructions,
+                    criteria: criteria(),
+                },
+                Kind::Noul => Question::Noul { instructions },
+                Kind::Score => Question::Score {
+                    instructions,
+                    criteria: self.options.iter().map(|o| o.text.clone()).collect(),
+                },
+            }
+        };
+        std::iter::once((
+            self.question.clone(),
+            question(&self.instructions, self.kind),
+        ))
+        .chain(
+            self.extra
+                .iter()
+                .map(|e| (e.question.clone(), question(&e.instructions, e.kind))),
+        )
+        .collect()
+    }
+
+    /// Whether any question asked is a Choice (production then adds the companion).
+    pub fn asks_choice(&self) -> bool {
+        self.kind == Kind::Choice || self.extra.iter().any(|e| e.kind == Kind::Choice)
     }
 
     /// Criteria for a Choice, in the given order.

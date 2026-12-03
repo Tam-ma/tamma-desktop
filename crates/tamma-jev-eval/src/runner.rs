@@ -153,14 +153,16 @@ pub fn run(cases: &[Case], jev: &dyn Jev, builders: &Builders, cfg: &RunConfig) 
                 match jev.ask(&request) {
                     Err(code) => record.error = Some(code),
                     Ok(reply) => {
-                        record.model = Some(reply.model);
+                        record.model = Some(reply.model.clone());
                         record.input_tokens = reply.input_tokens;
                         record.cost_usd = reply.cost_usd;
                         record.none_fits = reply.none_fits;
                         out.total_cost_usd += reply.cost_usd;
                         if reply.none_fits.is_some_and(|p| p >= DEFAULT_NOUL_CERTAINTY) {
                             record.outcome = Outcome::NoneFits;
-                        } else if let Some((option, action, p)) = request.asked.map(&reply.answer) {
+                        } else if let Some((option, action, p)) =
+                            request.asked.decide(&reply.answers(&request.asked))
+                        {
                             record.outcome = Outcome::Answered;
                             record.option = Some(option);
                             record.action = Some(action);

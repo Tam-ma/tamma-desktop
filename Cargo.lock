@@ -3405,6 +3405,7 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "tamma-decide",
+ "tamma-providers",
  "tempfile",
  "time",
 ]

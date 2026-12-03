@@ -47,33 +47,49 @@ pub struct ThresholdsFile {
     pub other_points: BTreeMap<ContextMode, BTreeMap<String, BTreeMap<String, f64>>>,
 }
 
-/// One labelled answer: its case id, probability and whether it was right.
-pub type Sample<'a> = (&'a str, f64, bool);
+/// One labelled answer: its case id, probability, whether it was right, and its weight. A
+/// case's calls in one mode share a weight of 1 (each weighs 1 / its case's calls), so a
+/// Choice case asked under five option orders counts no more than a Noul case asked once.
+pub type Sample<'a> = (&'a str, f64, bool, f64);
 
 /// Lowest threshold `t` such that the answers at or above `t` come from at least `min_support`
 /// distinct cases (shuffles of one case count once) and are right at least `target` of the
-/// time. Candidates are the answers' probabilities rounded down to three decimals, and both
-/// checks run at the rounded value itself, so the frozen number is exactly the one that met
-/// them. `None` when no candidate qualifies.
+/// time, by weight. Candidates are the answers' probabilities rounded down to three decimals,
+/// and both checks run at the rounded value itself, so the frozen number is exactly the one
+/// that met them. `None` when no candidate qualifies.
 pub fn fit_action(samples: &[Sample<'_>], target: f64, min_support: usize) -> Option<f64> {
     let mut candidates: Vec<f64> = samples
         .iter()
-        .map(|(_, p, _)| (p * 1000.0).floor() / 1000.0)
+        .map(|(_, p, _, _)| (p * 1000.0).floor() / 1000.0)
         .collect();
     candidates.sort_by(f64::total_cmp);
     candidates.dedup();
     for t in candidates {
-        let above: Vec<_> = samples.iter().filter(|(_, p, _)| *p >= t).collect();
-        let cases: std::collections::BTreeSet<&str> = above.iter().map(|(c, _, _)| *c).collect();
+        let above: Vec<_> = samples.iter().filter(|(_, p, _, _)| *p >= t).collect();
+        let cases: std::collections::BTreeSet<&str> = above.iter().map(|(c, _, _, _)| *c).collect();
         if cases.len() < min_support.max(1) {
             return None;
         }
-        let hits = above.iter().filter(|(_, _, c)| *c).count();
-        if hits as f64 / above.len() as f64 >= target {
+        let total: f64 = above.iter().map(|(_, _, _, w)| w).sum();
+        let hits: f64 = above
+            .iter()
+            .filter(|(_, _, c, _)| *c)
+            .map(|(_, _, _, w)| w)
+            .sum();
+        if total > 0.0 && hits / total >= target - 1e-9 {
             return Some(t);
         }
     }
     None
+}
+
+/// Calls per case in each mode: a record's weight is one over its case's count.
+pub fn calls_per_case(run: &RunOutput) -> BTreeMap<(&str, ContextMode), usize> {
+    let mut calls = BTreeMap::new();
+    for r in &run.records {
+        *calls.entry((r.case_id.as_str(), r.mode)).or_insert(0) += 1;
+    }
+    calls
 }
 
 /// Point → action → threshold for one mode, from clean labelled answers.
@@ -85,6 +101,7 @@ pub fn fit(
     min_support: usize,
 ) -> BTreeMap<String, BTreeMap<String, f64>> {
     let by_id: BTreeMap<&str, &Case> = cases.iter().map(|c| (c.id.as_str(), c)).collect();
+    let calls = calls_per_case(run);
     let mut pairs: BTreeMap<(&str, &str), Vec<Sample<'_>>> = BTreeMap::new();
     for r in run.records.iter().filter(|r| r.mode == mode) {
         let Some(case) = by_id.get(r.case_id.as_str()) else {
@@ -102,7 +119,12 @@ pub fn fit(
             pairs
                 .entry((case.point.as_str(), action.as_str()))
                 .or_default()
-                .push((case.id.as_str(), p, correct));
+                .push((
+                    case.id.as_str(),
+                    p,
+                    correct,
+                    1.0 / calls[&(r.case_id.as_str(), mode)] as f64,
+                ));
         }
     }
     let mut out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();

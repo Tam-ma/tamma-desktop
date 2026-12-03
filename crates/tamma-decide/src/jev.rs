@@ -230,18 +230,7 @@ impl JevEngine {
                     }
                     let answers: BTreeMap<String, Answer> =
                         serde_json::from_value(parsed.answers).map_err(|_| "invalid_response")?;
-                    // The companion is optional on the wire: a missing one is no signal.
-                    let none_fits = match answers.get(NONE_FITS_QUESTION) {
-                        None => None,
-                        Some(Answer::Noul { noul }) if asks_choice && prob(*noul) => Some(*noul),
-                        Some(_) => return Err("invalid_response"),
-                    };
-                    if answers.len() != point.questions.len() + usize::from(none_fits.is_some()) {
-                        return Err("invalid_response");
-                    }
-                    for (id, question) in &point.questions {
-                        check_answer(question, answers.get(id).ok_or("invalid_response")?)?;
-                    }
+                    let none_fits = check_answers(&point.questions, &answers)?;
                     result.answers = answers;
                     if none_fits.is_some_and(|p| point.noul_verdict(p) == Some(true)) {
                         return Err(NONE_FITS);
@@ -351,6 +340,31 @@ struct Usage {
     input_tokens: u64,
     #[serde(default)]
     output_tokens: Option<u64>,
+}
+/// Checks a 200 reply's answers against the questions asked, as the engine does before it
+/// trusts them: every question answered in its own shape, the optional none_fits companion only
+/// when a Choice was asked, and nothing else. Returns the companion's probability if present.
+/// Shape problems fail as `invalid_response`; see [`check_answer`] for the Choice reason codes.
+pub fn check_answers(
+    questions: &BTreeMap<String, Question>,
+    answers: &BTreeMap<String, Answer>,
+) -> Result<Option<f64>, &'static str> {
+    let asks_choice = questions
+        .values()
+        .any(|q| matches!(q, Question::Choice { .. }));
+    // The companion is optional on the wire: a missing one is no signal.
+    let none_fits = match answers.get(NONE_FITS_QUESTION) {
+        None => None,
+        Some(Answer::Noul { noul }) if asks_choice && prob(*noul) => Some(*noul),
+        Some(_) => return Err("invalid_response"),
+    };
+    if answers.len() != questions.len() + usize::from(none_fits.is_some()) {
+        return Err("invalid_response");
+    }
+    for (id, question) in questions {
+        check_answer(question, answers.get(id).ok_or("invalid_response")?)?;
+    }
+    Ok(none_fits)
 }
 fn prob(v: f64) -> bool {
     (0.0..=1.0).contains(&v)
