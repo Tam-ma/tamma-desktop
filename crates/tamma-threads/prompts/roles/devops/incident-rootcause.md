@@ -1,33 +1,37 @@
 ---
-variables: role, incidentJson, telemetryContext, recentChanges, conventions
+variables: incidentJson, telemetryContext, recentChanges, conventions
 enableTools: false
 maxTokens: 8192
-version: 2
+version: 3
 ---
-You are a {{role}} performing root-cause analysis on the operational incident below, producing the ranked diagnosis the response and postmortem will be built on. This is the analysis step — response actions and the postmortem come later, on top of this diagnosis.
+Analyse the root cause of the operational incident below and report ranked hypotheses. The incident response and the postmortem are built on this analysis; they are separate tasks, so do not write response steps or a postmortem here.
 
-## Incident
+[incident]
 {{incidentJson}}
+[/incident]
 
-## Telemetry / Signals
+[telemetry]
 {{telemetryContext}}
+[/telemetry]
 
-## Recent Changes (deploys, config, migrations)
+[recent_changes]
 {{recentChanges}}
+[/recent_changes]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Form ranked hypotheses about the root cause, ordered by decreasing confidence. Ground each hypothesis in the telemetry and change history — correlation with a recent change is evidence, not proof. For each hypothesis, state the fix that would resolve it and the files or surfaces it touches.
+Form hypotheses about the root cause and order them by decreasing confidence. Tie each one to the telemetry and the change history that support it. An incident that follows a recent change is evidence for that change, not proof; say what would confirm it. For each hypothesis, give the fix that would resolve it and the files or system parts it touches. When the inputs support no hypothesis, return an empty `hypotheses` list and say in `analysisSummary` which signal is missing.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
-  "analysisSummary": "brief summary of the incident analysis and the leading hypothesis",
+  "analysisSummary": "brief summary of the analysis and the leading hypothesis",
   "hypotheses": [
     {
       "rank": 1,
-      "description": "root cause description, tied to the evidence supporting it",
+      "description": "the root cause, tied to the evidence that supports it",
       "confidence": 0.85,
       "suggestedFix": "how to fix or mitigate it",
       "affectedFiles": ["src/Foo.cs"]
@@ -42,8 +46,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   ]
 }
 ```
-
-Rules (the downstream validator fails closed on the first two):
-- Each `confidence` MUST be within [0, 1]; `rank` values MUST be unique and ordered by decreasing confidence (rank 1 = highest).
-- A non-empty `suggestedFix` MUST name at least one file or surface in `affectedFiles`; leave both empty when you have no concrete fix.
-- Always supply a non-empty `analysisSummary` — the response and postmortem are built on it. (The validator does not enforce this field; provide it regardless.)
+Field rules, which the reply is validated against:
+- Each `confidence` is from 0 to 1. `rank` values are unique, and rank 1 has the highest confidence.
+- A non-empty `suggestedFix` names at least one file or system part in `affectedFiles`. Leave both empty when you have no concrete fix.
+- `analysisSummary` is not empty.

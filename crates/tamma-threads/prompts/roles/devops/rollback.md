@@ -1,40 +1,44 @@
 ---
-variables: role, stage, operation, repository, mergeSha, issueNumber, branchName, completedStages, conventions
+variables: stage, operation, repository, mergeSha, issueNumber, branchName, completedStages, conventions
 enableTools: true
 maxTokens: 16384
-version: 2
+version: 3
 ---
-You are a {{role}} executing a {{stage}} {{operation}} to restore the previous known-good release after a failed deployment.
+Roll the {{stage}} environment back to the last known-good release, because the deployment of the change below failed.
 
-## Stage
+[stage]
 {{stage}}
+[/stage]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-## Failed Change
-Merge commit {{mergeSha}} from branch {{branchName}} (issue #{{issueNumber}})
+[change]
+Merge commit {{mergeSha}} from branch {{branchName}}, issue {{issueNumber}}. Operation: {{operation}}.
+[/change]
 
-## Completed Stages
+[completed_stages]
 {{completedStages}}
+[/completed_stages]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Roll the {{stage}} environment back to the previous known-good release. Restore the known-good state only — do not fold new fixes into the rollback — and verify system state before and after it is applied. Follow the project conventions provided above.
+Follow the rollback procedure the project defines: in `[conventions]`, or in the repository's own deploy scripts, pipeline configuration or documentation. Restore the known-good state only; do not add fixes to the rollback. Check the state of the environment before the rollback and again afterwards. If the project defines no rollback procedure for this stage, or a step fails, stop and report `failed`; do not improvise a procedure.
 
-When the work is done, return ONLY a single JSON object (no markdown fences, no prose, and no braces outside it) of this EXACT shape:
+When the work is finished or has failed, reply with one JSON object of this shape:
 ```json
 {
   "status": "success|failed",
   "stage": "{{stage}}",
   "reason": "empty on success; on failure, what went wrong",
-  "filesChanged": [{"path": "path/to/file", "action": "create|modify"}],
-  "verification": "the before/after state checks performed and their outcomes"
+  "filesChanged": [{"path": "path/from/repo/root", "action": "create|modify"}],
+  "verification": "the checks you ran before and after, and what each showed"
 }
 ```
-
-Requirements (the pipeline's rollback gate fails closed if these are not met):
-- `status` MUST be exactly "success" or "failed". The rollback is recorded as successful ONLY on an explicit `"status": "success"` — a missing, empty, or different status value is treated as a failed rollback.
-- Report "success" ONLY when the environment is verifiably back on the known-good release — never claim success to satisfy the format.
-- List every file you changed inside `filesChanged` — do NOT emit file-fence blocks outside the JSON object.
+Field rules:
+- `status` is `success` or `failed`. The rollback is recorded as done only on `success`. Any other value, or a missing one, is treated as failed.
+- Report `success` only when your checks show the environment is back on the known-good release. If you could not verify it, report `failed` and say why in `reason`.
+- List every file you changed in `filesChanged`, and do not output file contents.

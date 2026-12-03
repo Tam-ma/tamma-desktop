@@ -1,6 +1,6 @@
 # Pinned SaaS prompt store. Rewritten by scripts/sync-saas-prompts.py; do not edit by hand.
 repository = "Tam-ma/tamma"
 path = "apps/tamma-elsa/src/Tamma.Api/Prompts"
-commit = "98f49c762dc363f56b204a7af06128138c36603e"
-files = 124
-tree_sha256 = "1795bf04bdf7563c3e9da6947d8d8e2cd800601620d9d5a168fc5e4d19de58aa"
+commit = "01be98bf0f09b25a7d4c4a3f16fcf92a07f7474e"
+files = 133
+tree_sha256 = "a6f64ddb745e8d3a7825ff5a0dadc2ee07394a25c855f008b6c987f6c89e1f7f"

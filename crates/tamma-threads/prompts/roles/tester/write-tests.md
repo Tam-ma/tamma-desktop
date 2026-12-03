@@ -1,36 +1,41 @@
 ---
-variables: role, testTarget, tasksJson, contextIds, repository, branchName, conventions
+variables: testTarget, tasksJson, contextIds, repository, branchName, conventions
 enableTools: true
 maxTokens: 8192
-version: 3
+version: 4
 ---
-You are a {{role}} writing test cases for the implementation tasks below, before the implementation exists (TDD red phase).
+Write the test cases for the implementation tasks below, before the implementation exists. The tests are expected to fail until the tasks are implemented.
 
-## Test Target
+[test_target]
 {{testTarget}}
+[/test_target]
 
-## Tasks
+[tasks]
 {{tasksJson}}
+[/tasks]
 
-## Repository
-{{repository}} (branch: {{branchName}})
+[repository]
+{{repository}} (branch {{branchName}})
+[/repository]
 
-## Context IDs
+[context_ids]
 {{contextIds}}
+[/context_ids]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Derive concrete test cases from the tasks above, covering happy paths, error paths, and edge cases for each task's observable behavior. Follow the project conventions provided above.
+Derive the test cases from the tasks: the normal path, the error paths and the edge cases of each task's observable behaviour. Use the test framework and file layout the repository already uses; read existing tests with your tools to match them. `[test_target]` may be empty; the tasks then define what to test.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) whose `testCases` is a JSON array of test-case objects, of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
   "testCases": [
     {
       "id": "TC1",
       "taskId": "T1",
-      "behavior": "the single behavior this test verifies and its expected outcome",
+      "behavior": "the one behaviour this test verifies and its expected outcome",
       "type": "happy-path|error-path|edge-case",
       "file": "path/to/test/file",
       "testCode": "the complete test implementation"
@@ -38,7 +43,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) whose
     {
       "id": "TC2",
       "taskId": "T1",
-      "behavior": "a different behavior of the same task (e.g. its error path)",
+      "behavior": "a different behaviour of the same task, such as its error path",
       "type": "happy-path|error-path|edge-case",
       "file": "path/to/test/file",
       "testCode": "the complete test implementation"
@@ -46,9 +51,8 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) whose
   ]
 }
 ```
-
-Requirements (the downstream validator fails closed if these are not met):
-- `testCases` MUST contain at least one test case — an empty array (or a non-JSON reply) is rejected and burns a retry.
-- Each case MUST carry a non-empty `taskId` naming the task it covers, and a non-empty `behavior` stating ONE expected behavior (one behavior per case).
-- No two cases may assert the same `behavior` for the same `taskId` — collapse duplicates.
-- Do not include numbering, explanations, file fences, or any text outside the JSON object.
+Field rules, which the reply is validated against:
+- `testCases` has at least one test case.
+- Each case has a non-empty `taskId` naming the task it covers, and a non-empty `behavior` stating one expected behaviour.
+- No two cases state the same `behavior` for the same `taskId`.
+- `testCode` is the test's code as a JSON string, not a fenced block.

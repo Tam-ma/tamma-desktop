@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 
 use crate::config::{self, Diagnostic, Inputs, Layer, Resolved};
 use crate::error::{codes, Result, ThreadsError};
-use crate::events::ev;
+use crate::events::{ev, Ev};
 use crate::service::{canonical_dir, parse, path_label, Threads};
 use crate::tree::now;
 
@@ -39,7 +39,7 @@ fn key_label(key: &str) -> String {
 
 /// The value a dot path takes in runtime overrides. A row may set the path itself or a
 /// containing table (`project`); later (more specific) rows win, as in the merge.
-fn runtime_value<'a>(runtime: &'a [(String, Value)], path: &str) -> Option<&'a Value> {
+pub(crate) fn runtime_value<'a>(runtime: &'a [(String, Value)], path: &str) -> Option<&'a Value> {
     runtime
         .iter()
         .filter_map(|(p, v)| {
@@ -291,6 +291,9 @@ fn write_local(repo: &Path, doc: &Value) -> Result<()> {
 }
 
 /// A layer-four edit: `Some(value)` sets, `None` removes.
+/// See [`Threads::apply_hooked`]: the resolved config after a change and its runtime rows.
+pub(crate) type ApplyHook<'a> = &'a dyn Fn(&Resolved, &[(String, Value)]) -> Result<Vec<Ev>>;
+
 pub(crate) struct Edit {
     pub(crate) path: String,
     pub(crate) value: Option<Value>,
@@ -622,6 +625,22 @@ impl Threads {
         expected: Option<i64>,
         tolerated: &[String],
     ) -> Result<Value> {
+        self.apply_hooked(repo, scope, edits, expected, tolerated, None)
+    }
+
+    /// [`Self::apply_tolerating`] with a hook that runs under the config lock once the change
+    /// has validated, with the resolved config after it and the runtime rows it leaves. The
+    /// hook may still refuse the change; the events it returns commit in the same transaction
+    /// as the write, so concurrent changes can never record them out of order.
+    pub(crate) fn apply_hooked(
+        &self,
+        repo: Option<&Path>,
+        scope: Option<&str>,
+        edits: Vec<Edit>,
+        expected: Option<i64>,
+        tolerated: &[String],
+        hook: Option<ApplyHook<'_>>,
+    ) -> Result<Value> {
         let scope = scope.unwrap_or(if repo.is_some() { "local" } else { "runtime" });
         if !matches!(scope, "local" | "runtime") {
             return Err(ThreadsError::invalid("scope must be local or runtime"));
@@ -733,6 +752,10 @@ impl Threads {
             )
             .with_detail(json!({"diagnostics": detail, "generation": current_gen})));
         }
+        let extra = match hook {
+            Some(hook) => hook(&after, &candidate.runtime)?,
+            None => Vec::new(),
+        };
         // Side effect (file write) first for `local`, then the activation commit; a crash in
         // between leaves a valid file that the next resolve picks up.
         if scope == "local" {
@@ -786,6 +809,9 @@ impl Threads {
             )
             .tag("projectKey", &label)
             .emit(tx)?;
+            for e in extra {
+                e.emit(tx)?;
+            }
             Ok(())
         })?;
         let provenance: Vec<Value> = edits.iter().map(|e| after.provenance_of(&e.path)).collect();

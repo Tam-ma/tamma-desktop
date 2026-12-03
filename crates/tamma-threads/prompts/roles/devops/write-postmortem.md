@@ -1,33 +1,37 @@
 ---
-variables: role, workItemJson, findings, audience
+variables: workItemJson, findings, audience
 enableTools: false
 maxTokens: 2048
-version: 1
+version: 2
 ---
-You are a {{role}} writing an incident postmortem to be posted as an issue comment.
+Write a postmortem for the incident below, to be posted as an issue comment.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Findings
+[findings]
 {{findings}}
+[/findings]
 
-## Target Audience
+[audience]
 {{audience}}
+[/audience]
 
-Write a concise, blameless postmortem suitable for posting as an issue comment, pitched at the target audience: cover impact and timeline in the Summary, root cause under Key Findings, and prevention/follow-ups under Action Items.
+Put impact and timeline in the summary, the root cause under Key Findings, and prevention and follow-ups under Action Items. Describe what happened in the system and the process, not who was at fault. Write for the audience named in `[audience]`; when it is empty, write for the engineers working on the item. State only what the inputs support.
 
-Format:
+Reply with markdown only, in this structure:
+
 ## Summary
-Brief 1-2 sentence overview.
+One or two sentences.
 
 ### Key Findings
-- Bullet points of important findings
+- One bullet per finding, starting with the root cause.
 
 ### Action Items
-- [ ] Actionable tasks (if any)
+- [ ] One checkbox per follow-up, with an owner when the inputs name one.
 
 ### Details
-Only include if there are important technical details the audience needs.
+Technical detail the audience needs to act.
 
-Keep the summary under 500 words. Prefer clarity over completeness.
+Leave out `### Action Items` or `### Details` when there is nothing to put under them. Keep it short enough to read in an issue comment.

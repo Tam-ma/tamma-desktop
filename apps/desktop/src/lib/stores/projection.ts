@@ -82,6 +82,7 @@ export const PROJECTED_TYPES = [
   "PROJECT.REGISTRATION.RECORDED",
   "PROJECT.REGISTRATION.REMOVED",
   "PROJECT.COMPLETION.FLAGGED",
+  "PROJECT.JEV_REASONING.CHANGED",
   "REPO.HYGIENE.RECORDED",
   "ORC.MESSAGE.SUBMITTED",
   "ORC.MESSAGE.APPENDED",
@@ -749,6 +750,12 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       proj.branch = str(p, "branch") ?? proj.branch;
       proj.currentTask = str(p, "currentTask") ?? proj.currentTask;
       proj.scratch = bool(p, "scratch") ?? proj.scratch;
+      return;
+    }
+    case "PROJECT.JEV_REASONING.CHANGED": {
+      // The switch in Settings → Projects reads the value again from the daemon.
+      const id = str(p, "projectId");
+      if (id) state.jevReasoningRevision[id] = (state.jevReasoningRevision[id] ?? 0) + 1;
       return;
     }
     case "REPO.HYGIENE.RECORDED": {

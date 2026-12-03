@@ -1,42 +1,44 @@
 ---
-variables: role, workItemJson, contextFindings, conventions
+variables: workItemJson, contextFindings, conventions
 enableTools: false
 maxTokens: 2048
-version: 1
+version: 2
 ---
-You are a {{role}} scoring how ambiguous or underspecified a requirement is, so the team can decide whether to ask clarifying questions before implementation begins.
+Score how ambiguous or underspecified the requirement in the work item below is. The team uses the score to decide whether to ask clarifying questions before work starts.
 
-## Requirement / Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Context (domain / codebase / prior decisions)
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-The overall score runs 0.0 = crystal clear and fully specified to 1.0 = so ambiguous it cannot be implemented as written. Base the assessment on the requirement and context provided — do NOT invent problems that are not there. A genuinely clear requirement should score near 0 with an empty `ambiguities` list; do not manufacture ambiguities to justify a higher score.
+The score runs from 0.0 (clear and fully specified) to 1.0 (cannot be implemented as written). List each ambiguity you find in the requirement, judged against the context. Report only ambiguities the text shows: a clear requirement scores near 0 with an empty `ambiguities` list.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Ambiguity types: `vague` (a term or condition with no measurable meaning), `missing` (information the implementer needs that is not given), `contradictory` (two statements that cannot both hold), `implicit` (an assumption the text relies on without stating it).
+
+Reply with one JSON object of this shape:
 ```json
 {
   "score": 0.0,
   "confidence": 0.0,
-  "rationale": "1-3 sentence explanation of the overall score",
+  "rationale": "one to three sentences explaining the score",
   "ambiguities": [
     {
       "type": "vague|missing|contradictory|implicit",
-      "description": "what is unclear / missing / contradictory / implicit",
+      "description": "what is unclear, missing, contradictory or assumed, quoting the text it concerns",
       "severity": "low|medium|high",
-      "recommendation": "a specific action to resolve this ambiguity"
+      "recommendation": "the question to ask or the decision to make that resolves it"
     }
   ]
 }
 ```
-
-Requirements (the downstream parser fails closed if these are not met):
-- `score` MUST be a decimal between 0.0 and 1.0 — it is load-bearing.
-- `rationale` MUST be a non-empty explanation of the score — it is load-bearing.
-- `confidence` is a decimal between 0.0 and 1.0.
-- `ambiguities` MAY be empty when the requirement is genuinely clear; otherwise each item MUST carry a non-empty `description`.
-- `type` MUST be one of: `vague`, `missing`, `contradictory`, `implicit`.
+Field rules, which the reply is validated against:
+- `score` and `confidence` are decimals from 0.0 to 1.0. `confidence` is how sure you are of the score.
+- `rationale` is not empty.
+- `ambiguities` may be empty. Each entry has a non-empty `description` and a `type` from the four above.

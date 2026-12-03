@@ -1,36 +1,45 @@
 ---
-variables: role, workItemJson, contextFindings, conventions
+variables: workItemJson, contextFindings, conventions
 enableTools: true
 maxTokens: 8192
-version: 1
+version: 2
 ---
-You are a {{role}} defining the delivery scope of the work item below.
+Define the delivery scope of the work item as a list of tasks.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Context
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Break the work item into discrete, ordered tasks that together bound exactly what is in scope. Prefer the smallest set of tasks that satisfies the stated requirements — anything beyond them stays out.
+Use the smallest set of tasks that satisfies the stated requirements. Work the requirements do not ask for stays out.
 
-Output as JSON:
+Plan only; change no files. Check the paths you name with your tools: use `"action": "modify"` for a file that exists and `"action": "create"` for one that does not. Add no task the work item does not call for.
+
+Reply with one JSON object of this shape:
 ```json
 {
   "tasks": [
     {
       "id": "T1",
-      "description": "...",
-      "files": [{"path": "...", "action": "create|modify"}],
+      "description": "what this task delivers",
+      "files": [{"path": "path/from/repo/root", "action": "create|modify"}],
       "dependencies": [],
       "complexity": "small|medium|large",
-      "testing": "..."
+      "testing": "how this task is verified"
     }
   ],
   "totalComplexity": "small|medium|large",
-  "estimatedDuration": "..."
+  "estimatedDuration": "for example: 2 days"
 }
 ```
+Field rules:
+- Each `id` is unique. `dependencies` lists the ids of tasks that have to finish first, and tasks appear after the tasks they depend on.
+- `files` may be `[]` for a task that changes no file.
+- If the inputs are not enough to plan from, return a single task with `"id": "BLOCKED"` whose `description` says what is missing.

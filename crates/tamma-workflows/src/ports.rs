@@ -160,6 +160,53 @@ pub struct AgentRequest {
     /// The stage's SaaS role+action prompt, placed before Tamma's contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_prompt: Option<String>,
+    /// A producer turn may stop with a question for the person ([`needs_person`]). Panel
+    /// reviewers cannot: an unreadable review already goes to the person as undecidable.
+    #[serde(default)]
+    pub may_ask_person: bool,
+}
+
+/// The heading of the closing section that lists a rejected reply's violations (the role
+/// prompts' shared rules name it).
+pub const REPAIR_HEADING: &str = "Previous attempt failed validation";
+
+/// Prefix of the review note that repeats a producer's question to the person.
+pub const PERSON_ASKED: &str = "You asked the person: ";
+/// Prefix of the review note that carries the person's answer to that question.
+pub const PERSON_ANSWERED: &str = "The person answered: ";
+
+/// Key of a producer's stop reply: `{"needsPerson": "<question or what is missing>"}`.
+pub const NEEDS_PERSON: &str = "needsPerson";
+
+/// How a producer stops instead of guessing. Tamma turns the reply into a question for the
+/// person and runs the step again with their answer.
+const NEEDS_PERSON_RULE: &str = "If the inputs are not enough to do this, or it needs a decision only a person can make, do not guess: reply with only {\"needsPerson\": \"the question for the person, or what is missing\"}. Tamma asks the person and runs this step again with their answer.\n";
+
+/// The question in a producer's stop reply, if `body` is one: Tamma's own
+/// `{"needsPerson": "…"}`, or the planning cells' single task with id `BLOCKED` whose
+/// description says what is missing.
+pub fn needs_person(body: &Value) -> Option<String> {
+    const MAX: usize = 2000;
+    let text = match body.get(NEEDS_PERSON) {
+        Some(v) => v.as_str()?.trim().to_owned(),
+        None => match body["tasks"].as_array().map(Vec::as_slice) {
+            Some([task]) if task["id"] == "BLOCKED" => task["description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .unwrap_or("The inputs are not enough to plan from.")
+                .to_owned(),
+            _ => return None,
+        },
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let mut end = text.len().min(MAX);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    Some(text[..end].to_owned())
 }
 
 impl AgentRequest {
@@ -205,13 +252,12 @@ impl AgentRequest {
         if let Some(prev) = &self.previous {
             out.push_str(&format!("Previous output: {prev}\n"));
         }
-        for v in &self.violations {
-            out.push_str(&format!(
-                "Violation {} at {}: {}\n",
-                v.code, v.pointer, v.message
-            ));
-        }
-        if self.document_type == DocumentTypeKey::Plan && !self.review_notes.is_empty() {
+        // Review issues need a response; a question and its answer do not.
+        let review_issues = self
+            .review_notes
+            .iter()
+            .any(|n| !n.starts_with(PERSON_ASKED) && !n.starts_with(PERSON_ANSWERED));
+        if self.document_type == DocumentTypeKey::Plan && review_issues {
             out.push_str(
                 "In addressedComments give each issueId and a response explaining what changed.\n",
             );
@@ -228,6 +274,20 @@ impl AgentRequest {
             out.push_str(&format!("Review note: {n}\n"));
         }
         out.push_str("Reply with only the JSON object.\n");
+        if self.may_ask_person {
+            out.push_str(NEEDS_PERSON_RULE);
+        }
+        // The role prompts' shared rules read repair notes from a closing section with this
+        // heading, so the violations go last, under it.
+        if !self.violations.is_empty() {
+            out.push_str(&format!("\n## {REPAIR_HEADING}\n"));
+            for v in &self.violations {
+                out.push_str(&format!(
+                    "Violation {} at {}: {}\n",
+                    v.code, v.pointer, v.message
+                ));
+            }
+        }
         crate::role_prompts::compose(self.role_prompt.as_deref(), out)
     }
 }
@@ -1348,6 +1408,39 @@ impl ChatModel for ScriptedChat {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_replies_are_read_as_questions() {
+        assert_eq!(
+            needs_person(&json!({"needsPerson": " Which database? "})).as_deref(),
+            Some("Which database?")
+        );
+        // The planning cells' stop shape: one task with id BLOCKED.
+        assert_eq!(
+            needs_person(
+                &json!({"tasks": [{"id": "BLOCKED", "description": "No acceptance criteria."}]})
+            )
+            .as_deref(),
+            Some("No acceptance criteria.")
+        );
+        assert_eq!(
+            needs_person(&json!({"tasks": [{"id": "BLOCKED"}]})).as_deref(),
+            Some("The inputs are not enough to plan from.")
+        );
+        // Ordinary documents, an empty question and a BLOCKED task among others are not.
+        for body in [
+            json!({"tasks": [{"id": "T1"}]}),
+            json!({"tasks": [{"id": "BLOCKED"}, {"id": "T2"}]}),
+            json!({"needsPerson": "  "}),
+            json!({"needsPerson": 3}),
+            json!({"summary": "ok"}),
+        ] {
+            assert_eq!(needs_person(&body), None, "{body}");
+        }
+        let long = "é".repeat(3000);
+        let cut = needs_person(&json!({ "needsPerson": long })).unwrap();
+        assert!(cut.len() <= 2000 && cut.chars().all(|c| c == 'é'));
+    }
 
     #[test]
     fn person_feedback_is_fenced_capped_and_kept_out_of_the_diagnosis() {

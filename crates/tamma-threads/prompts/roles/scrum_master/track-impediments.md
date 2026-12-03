@@ -1,41 +1,43 @@
 ---
-variables: role, eventWindowJson, openImpedimentsJson, sprintPlanJson
+variables: eventWindowJson, openImpedimentsJson, sprintPlanJson
 enableTools: false
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} tracking impediments: surfacing blockers and standing friction from the team's event stream, classifying each by impact, and routing it toward an owner — before it silently costs the sprint.
+Build the impediment register for the period below from the team's recorded events: each blocker or standing source of friction, its impact, and who should own removing it.
 
-## Event Window (DCB events for the period)
+[events]
 {{eventWindowJson}}
+[/events]
 
-## Known Open Impediments (may be empty)
+[open_impediments]
 {{openImpedimentsJson}}
+[/open_impediments]
 
-## Sprint Plan (may be empty)
+[sprint_plan]
 {{sprintPlanJson}}
+[/sprint_plan]
 
-Register each impediment as a finding: what is blocked, since when, what it is waiting on, and who should own the unblock. Carry forward known impediments that are still open; close ones the evidence shows resolved. Rank by impact on the sprint commitment.
+Record each impediment as one finding: what is blocked, since when, what it is waiting on, and which role should own the unblock. Carry forward every impediment in `[open_impediments]` that the events do not show resolved, and mark the ones the events show resolved. Start each `title` with `open:`, `new:` or `resolved:`. Order the findings by their impact on the sprint commitment; when `[sprint_plan]` is empty, order by how long the item has been blocked.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "topic": "impediment register for the reported window",
-  "summary": "overview: open impediments, their aggregate impact, and the most urgent unblock",
+  "summary": "open impediments, their combined impact, and the most urgent one to remove",
   "findings": [
     {
-      "title": "short impediment headline (prefix 'open:', 'new:', or 'resolved:')",
+      "title": "new: short impediment headline",
       "summary": "what is blocked, since when, what it waits on, and the proposed owner of the unblock",
-      "relevance": 0.95,
+      "relevance": 0.9,
       "confidence": 0.85,
-      "citations": ["the blocker/escalation event ids or issue refs that evidence it"]
+      "citations": ["the event ids or issues that show it"]
     }
   ],
   "overallConfidence": 0.85
 }
 ```
-
-Rules (the downstream validator fails closed if these are not met):
-- `summary` is required and non-empty; `findings` MUST NOT be empty — a clear window still yields a "no open impediments" finding citing the window.
-- Every finding MUST cite at least one source in `citations`.
-- `relevance`, `confidence`, and `overallConfidence` MUST each be within [0, 1].
+Field rules, which the reply is validated against:
+- `summary` is not empty, and `findings` has at least one entry. When there are no impediments, return one finding that says so and cites the window.
+- Every finding cites at least one source in `citations`: an event id, issue, pull request or document from the inputs.
+- `relevance`, `confidence` and `overallConfidence` are each from 0 to 1.

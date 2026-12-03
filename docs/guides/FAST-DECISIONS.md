@@ -70,7 +70,9 @@ In `abstract` mode, and in a benchmark run started with `"context_mode": "abstra
 
 ### Jev as a reasoning step (`jev.decide`)
 
-When a project turns on `project.jev_reasoning` (runtime settings only), the orchestrator may ask Jev a question with optional context and options. In `full` mode the question, context and options are real text, redacted as above, and the context travels in the same `untrusted` field as the decision points' real context; in `abstract` mode a request that names a path, file, link, issue or person, or carries anything shaped like a credential, is refused and never sent.
+When a project turns on `project.jev_reasoning`, the orchestrator may ask Jev a question with optional context and options. In `full` mode the question, context and options are real text, redacted as above, and the context travels in the same `untrusted` field as the decision points' real context; in `abstract` mode a request that names a path, file, link, issue or person, or carries anything shaped like a credential, is refused and never sent.
+
+You turn it on per project in **Settings → Projects → Jev reasoning**, or without Desktop with `tamma unattended jev-reasoning --project <id> on|off` while an unattended folder's setup is open. It is stored only in Tamma's own runtime settings, never read from a file in the repository, and an agent can never change it. It is enough on its own: every chat with that project's Tamma gets the `jev.decide` tool. It never replaces consent: Jev answers only after you accept Fast decisions consent and save a key. Changing it records `PROJECT.JEV_REASONING.CHANGED` with the project id and the new value only.
 
 ### What is never sent or stored
 

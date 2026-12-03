@@ -27,14 +27,16 @@ const KEYCHAIN: i32 = 14;
 const USAGE: i32 = 2;
 const NOT_FOUND: i32 = 6;
 
-/// The #216 setup commands (each allowed only while setup is open).
-const SETUP: [&[&str]; 6] = [
+/// The #216 setup commands, and #245's Jev reasoning switch (each allowed only while setup
+/// is open).
+const SETUP: [&[&str]; 7] = [
     &["automation-level", "90"],
     &["ranking", "--accept-suggested"],
     &["tutorial", "--complete"],
     &["brain-configure", "--tamma-ai", "on"],
     &["workflow-consent"],
     &["decisions-consent"],
+    &["jev-reasoning", "--project", "shop", "on"],
 ];
 
 /// Answering what waits for a person (allowed after sealing too).
@@ -1185,6 +1187,150 @@ async fn the_kit_answers_real_approvals_but_never_desktop_cards() {
         .unwrap()
         .iter()
         .any(|t| t["task_id"] == peer_task.as_str()));
+    daemon.shutdown().await;
+}
+
+/// #245: the daemon driver turns a project's Jev reasoning on without Desktop, while setup is
+/// open; the daemon sees it at once. Only that shape is opened, and agents, a sealed folder and
+/// ordinary folders are refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jev_reasoning_is_set_without_desktop_while_setup_is_open() {
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    let (cfg, _) = scripted_config(&home);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    git_repo(&repo);
+    let project = kit
+        .call("project.add", json!({"path": repo}))
+        .await
+        .unwrap()["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let step = |args: Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(cmd(&fake_home, Some(&home), &args), None)
+    };
+    let switch = |state: &str| {
+        vec![
+            "jev-reasoning".to_owned(),
+            "--project".to_owned(),
+            project.clone(),
+            state.to_owned(),
+        ]
+    };
+    let enabled = |v: Value| v["enabled"].clone();
+
+    let get = json!({"project_id": project});
+    assert_eq!(
+        enabled(
+            kit.call("project.jev_reasoning.get", get.clone())
+                .await
+                .unwrap()
+        ),
+        json!(false)
+    );
+    let v = expect(&step(switch("on")).await, 0);
+    assert_eq!(
+        (&v["command"], &v["project_id"], &v["enabled"]),
+        (
+            &json!("unattended.jev_reasoning"),
+            &json!(project),
+            &json!(true)
+        )
+    );
+    assert_eq!(
+        enabled(
+            kit.call("project.jev_reasoning.get", get.clone())
+                .await
+                .unwrap()
+        ),
+        json!(true)
+    );
+    // Stored in Tamma's own settings, never in the repository.
+    assert!(!repo.join(".tamma").exists());
+    // A project whose Tamma settings have errors: `on` fails (exit 3) and changes nothing;
+    // `off` still works.
+    std::fs::create_dir_all(repo.join(".tamma")).unwrap();
+    std::fs::write(repo.join(".tamma/config.toml"), "autonomy = [\n").unwrap();
+    let out = step(switch("on")).await;
+    let v = expect(&out, 3);
+    assert_eq!(v["error"]["daemonCode"], "CONFIG.VALIDATION_FAILED", "{v}");
+    expect(&step(switch("off")).await, 0);
+    std::fs::remove_dir_all(repo.join(".tamma")).unwrap();
+    assert_eq!(
+        enabled(
+            kit.call("project.jev_reasoning.get", get.clone())
+                .await
+                .unwrap()
+        ),
+        json!(false)
+    );
+    expect(&step(switch("on")).await, 0);
+    // An unknown project.
+    let mut unknown = switch("on");
+    unknown[2] = "no-such-project".into();
+    expect(&step(unknown).await, NOT_FOUND);
+
+    // Only the exact shape is opened: never a repository path or a raw config write.
+    for params in [
+        json!({"project_id": project, "enabled": false, "repo_path": repo}),
+        json!({"project_id": project, "enabled": "off"}),
+    ] {
+        let err = kit
+            .call("project.jev_reasoning.set", params)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    }
+    let err = kit
+        .call(
+            "config.set_local",
+            json!({"repo_path": repo, "scope": "runtime", "path": "project.jev_reasoning", "value": false}),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+
+    // Never from an agent session.
+    let args = switch("off");
+    let mut c = cmd(
+        &fake_home,
+        Some(&home),
+        &args.iter().map(String::as_str).collect::<Vec<_>>(),
+    );
+    c.env(tamma_core::AGENT_SESSION_ENV, "1");
+    let v = expect(&run(c, None).await, REFUSED);
+    assert_eq!(
+        v["error"]["daemonCode"],
+        tammad::CODE_AGENT_FORBIDDEN,
+        "{v}"
+    );
+
+    // Once an agent has run, setup is closed: refused by the command and by the daemon.
+    drop(daemon.agent_pids().register(4_000_779));
+    let out = step(switch("off")).await;
+    expect(&out, REFUSED);
+    assert!(text(&out).contains("has already run"), "{}", text(&out));
+    let err = kit
+        .call(
+            "project.jev_reasoning.set",
+            json!({"project_id": project, "enabled": false}),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    assert_eq!(
+        enabled(kit.call("project.jev_reasoning.get", get).await.unwrap()),
+        json!(true)
+    );
     daemon.shutdown().await;
 }
 
