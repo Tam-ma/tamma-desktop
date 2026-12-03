@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{json, Value};
 use tamma_connectors::Connectors;
-use tamma_git::{repo_lock::RepoIdentity, GitError, Landing, Workspace};
+use tamma_git::{repo_lock::RepoIdentity, GitError, Landing, RootUpdate, Workspace};
 use tamma_workflows::ports::{EffectRequest, Forge, PortError};
 
 #[derive(Debug)]
@@ -244,14 +244,28 @@ impl Forge for WorkflowForge {
         let is_pr_merge =
             pr_prev.is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
         if req.action_key == "effect:forge.pr.merge" && !is_pr_merge {
-            // Never writes in the person's checkout: the base ref moves only when nothing has
-            // it checked out, else the work waits on its own branch.
-            let landing = ws.land_local(repo, base, head).map_err(git_error)?;
+            // The base ref moves only when nothing has it checked out. The one write in the
+            // person's checkout (#217): when the automation level allows the merge and the
+            // project root has the base checked out, clean, the root fast-forwards with
+            // `git merge --ff-only`. Otherwise the work waits on its own branch.
+            let (landing, root) = if req.merge_automated {
+                ws.land_local_into_root(repo, base, head)
+            } else {
+                ws.land_local(repo, base, head).map(|l| (l, None))
+            }
+            .map_err(git_error)?;
             let mut out = json!({"worktree_id":wt_id, "worktree_path":wt, "merged": landing == Landing::Merged, "mode": "local", "base": base, "head": head});
+            if let Some(root) = root {
+                out["root_fast_forward"] = root.to_json();
+            }
             if landing == Landing::ReadyToMerge {
+                let mut message = tamma_git::ready_to_merge_message(branch, base);
+                if let Some(RootUpdate::Blocked(why)) = root {
+                    message = format!("{message} (Not merged automatically: {}.)", why.reason());
+                }
                 out["ready_to_merge"] = json!(true);
                 out["branch"] = json!(branch.trim_start_matches("refs/heads/"));
-                out["message"] = json!(tamma_git::ready_to_merge_message(branch, base));
+                out["message"] = json!(message);
             }
             return Ok(out);
         }
@@ -546,6 +560,7 @@ mod tests {
                 head: Some(head_oid.clone()),
                 title: "Ship feature".into(),
                 previous: Some(json!({"mode": "local"})),
+                merge_automated: false,
             })
         };
         std::fs::write(repo.join("README.md"), "unsaved\n").unwrap();
@@ -583,6 +598,81 @@ mod tests {
     }
 
     #[test]
+    fn an_automated_local_merge_fast_forwards_a_clean_root() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            forge,
+            wt_id,
+            branch,
+            base_oid,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+        let git = ws.git();
+        let short = branch.trim_start_matches("refs/heads/").to_owned();
+        let merge = |merge_automated: bool| {
+            forge.perform(&EffectRequest {
+                repo_path: Some(repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(branch.clone()),
+                head: Some(head_oid.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+                merge_automated,
+            })
+        };
+
+        // Below the local-merge level, a clean root still waits, as in #199.
+        let out = merge(false).unwrap();
+        assert_eq!(out["ready_to_merge"], true, "{out}");
+        assert!(out.get("root_fast_forward").is_none(), "{out}");
+        assert_eq!(git.head(&repo).unwrap().as_deref(), Some(base_oid.as_str()));
+
+        // Allowed, but a tracked file has changes: waits, and says why without naming files.
+        std::fs::write(repo.join("README.md"), "unsaved\n").unwrap();
+        let out = merge(true).unwrap();
+        assert_eq!(out["merged"], false, "{out}");
+        assert_eq!(out["ready_to_merge"], true);
+        assert_eq!(out["root_fast_forward"]["fast_forwarded"], false);
+        assert_eq!(
+            out["root_fast_forward"]["blocked_by"],
+            "uncommitted_changes"
+        );
+        assert_eq!(
+            out["message"],
+            format!(
+                "Your work is on branch {short}. Merge it into main when ready: git merge {short} \
+                 (Not merged automatically: the project folder has uncommitted changes.)"
+            )
+        );
+        assert!(!out.to_string().contains("README"), "{out}");
+        assert_eq!(git.head(&repo).unwrap().as_deref(), Some(base_oid.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("README.md")).unwrap(),
+            "unsaved\n"
+        );
+
+        // Allowed and clean: the root fast-forwards and the work has landed.
+        std::fs::write(repo.join("README.md"), "base\n").unwrap();
+        let out = merge(true).unwrap();
+        assert_eq!(out["merged"], true, "{out}");
+        assert!(out.get("ready_to_merge").is_none(), "{out}");
+        assert_eq!(out["root_fast_forward"], json!({"fast_forwarded": true}));
+        assert_eq!(git.head(&repo).unwrap().as_deref(), Some(head_oid.as_str()));
+        assert_eq!(
+            std::fs::read_to_string(repo.join("change.txt")).unwrap(),
+            "feature\n"
+        );
+    }
+
+    #[test]
     fn pr_mode_merge_uses_forge_api_not_local_git_merge_and_reconciles() {
         let PrModeFixture {
             _dir,
@@ -616,6 +706,7 @@ mod tests {
                 "pushed": branch,
                 "head": head_oid,
             })),
+            merge_automated: false,
         };
         let pr_out = forge.perform(&pr_req).unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
@@ -633,6 +724,7 @@ mod tests {
             head: Some(head_oid.clone()),
             title: "Ship feature".into(),
             previous: Some(pr_out),
+            merge_automated: false,
         };
         let merge_out = forge.perform(&merge_req).unwrap();
         assert_eq!(
@@ -694,6 +786,7 @@ mod tests {
                     "pushed": branch,
                     "head": head_oid,
                 })),
+                merge_automated: false,
             })
             .unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
@@ -713,6 +806,7 @@ mod tests {
                 head: Some(head_oid.clone()),
                 title: "Ship feature".into(),
                 previous: Some(pr_out),
+                merge_automated: false,
             })
             .unwrap_err();
         assert!(

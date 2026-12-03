@@ -1,10 +1,14 @@
-//! Local landing never writes in the person's own checkout.
+//! Local landing never writes in the person's own checkout, except for the one fast-forward
+//! [`Workspace::land_local_into_root`] allows (#217), tested at the end of this file.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use tamma_git::{CheckoutMode, CreateRequest, GitError, Landing, Workspace, WorkspaceConfig};
+use tamma_git::{
+    CheckoutMode, CreateRequest, GitError, Landing, RootBlock, RootUpdate, Workspace,
+    WorkspaceConfig,
+};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -229,4 +233,209 @@ fn a_base_paused_mid_bisect_is_still_checked_out() {
     let landing = fx.ws.land_local(&fx.repo, "main", &head).unwrap();
     assert_eq!(landing, Landing::ReadyToMerge);
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+}
+
+// ---- #217: fast-forwarding the project root when the automation level allows a local merge.
+
+impl Fx {
+    /// Undoes the fixture's unsaved edit so the root is clean (its untracked `notes.txt` stays).
+    fn clean_root(&self) {
+        std::fs::write(self.repo.join("README.md"), "hello\n").unwrap();
+        assert_eq!(git(&self.repo, &["status", "--porcelain=v1", "-uno"]), "");
+    }
+
+    /// Every byte of the root that a fast-forward could change: the checkout, the index and
+    /// `main`.
+    fn root_bytes(&self) -> (String, String, String, String, String, Vec<u8>) {
+        let (head, status, readme, notes) = self.checkout();
+        (
+            head,
+            status,
+            readme,
+            notes,
+            git(&self.repo, &["rev-parse", "main"]),
+            std::fs::read(self.repo.join(".git/index")).unwrap(),
+        )
+    }
+}
+
+#[test]
+fn a_clean_root_on_the_target_branch_fast_forwards_and_lands() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::Merged);
+    assert_eq!(root, Some(RootUpdate::FastForwarded));
+    assert_eq!(
+        root.unwrap().to_json(),
+        serde_json::json!({"fast_forwarded": true})
+    );
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), head);
+    assert_eq!(git(&fx.repo, &["rev-parse", "HEAD"]), head);
+    assert_eq!(git(&fx.repo, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("feature.txt")).unwrap(),
+        "w1"
+    );
+    // The untracked file that was not in the way is left alone.
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("notes.txt")).unwrap(),
+        "mine\n"
+    );
+    assert_eq!(git(&fx.repo, &["status", "--porcelain=v1"]), "?? notes.txt");
+}
+
+#[test]
+fn a_dirty_tracked_file_keeps_the_root_byte_for_byte() {
+    let fx = Fx::new();
+    let (rec, head) = fx.work("w1", "refs/heads/main");
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UncommittedChanges))
+    );
+    assert_eq!(fx.root_bytes(), before, "the root is unchanged");
+    assert_eq!(
+        git(&fx.repo, &["rev-parse", rec.branch.as_deref().unwrap()]),
+        head
+    );
+    // The event payload carries the reason, never file names.
+    let event = root.unwrap().to_json();
+    assert_eq!(event["fast_forwarded"], false);
+    assert_eq!(event["blocked_by"], "uncommitted_changes");
+    assert_eq!(
+        event["reason"],
+        "the project folder has uncommitted changes"
+    );
+    assert!(!event.to_string().contains("README"));
+
+    // A staged-only change blocks too.
+    git(&fx.repo, &["add", "README.md"]);
+    let before = fx.root_bytes();
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UncommittedChanges))
+    );
+    assert_eq!(fx.root_bytes(), before);
+}
+
+#[test]
+fn a_root_branch_that_moved_on_is_not_a_fast_forward() {
+    let fx = Fx::new();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    // The person commits on `main` after the work started: the work no longer fast-forwards.
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-am", "mine"]);
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(root, Some(RootUpdate::Blocked(RootBlock::NotFastForward)));
+    assert_eq!(fx.root_bytes(), before);
+}
+
+#[test]
+fn an_untracked_file_in_the_way_stops_and_is_left_alone() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    // The work adds `feature.txt`; the person has an untracked file at the same path.
+    std::fs::write(fx.repo.join("feature.txt"), "the person's own file\n").unwrap();
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
+    );
+    assert_eq!(fx.root_bytes(), before);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("feature.txt")).unwrap(),
+        "the person's own file\n"
+    );
+}
+
+#[test]
+fn without_the_automation_level_a_clean_root_still_waits() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    let before = fx.root_bytes();
+
+    // `land_local` is what landing uses below the local-merge level: unchanged from #199.
+    let landing = fx.ws.land_local(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(fx.root_bytes(), before);
+}
+
+#[test]
+fn a_root_paused_mid_rebase_on_the_branch_stops() {
+    let fx = Fx::new();
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "wip"]);
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    // Detached HEAD: a rebase of `main` paused after its first step.
+    git_stops(&fx.repo, &["rebase", "-q", "--exec", "false", "HEAD~1"]);
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(root, Some(RootUpdate::Blocked(RootBlock::NotOnBranch)));
+    assert_eq!(fx.root_bytes(), before);
+}
+
+#[test]
+fn a_root_on_another_branch_or_detached_is_never_written() {
+    for detach in [false, true] {
+        let fx = Fx::new();
+        fx.clean_root();
+        let (_, head) = fx.work("w1", "refs/heads/main");
+        if detach {
+            git(&fx.repo, &["checkout", "-q", "--detach", "main"]);
+        } else {
+            git(&fx.repo, &["checkout", "-q", "release"]);
+        }
+        let root_head = git(&fx.repo, &["rev-parse", "HEAD"]);
+
+        // Nothing has `main` checked out, so only its ref moves (as in #199); the root's HEAD
+        // and files stay as they were.
+        let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+        assert_eq!(landing, Landing::Merged);
+        assert_eq!(root, None, "the root was not considered");
+        assert_eq!(git(&fx.repo, &["rev-parse", "main"]), head);
+        assert_eq!(git(&fx.repo, &["rev-parse", "HEAD"]), root_head);
+        assert!(!fx.repo.join("feature.txt").exists());
+    }
+}
+
+#[test]
+fn a_root_on_another_branch_while_a_worktree_holds_the_target_stops() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    // The person moves the root to `release` and checks `main` out in a worktree of their own.
+    git(&fx.repo, &["checkout", "-q", "release"]);
+    let other = fx.repo.parent().unwrap().join("other");
+    git(
+        &fx.repo,
+        &["worktree", "add", "-q", other.to_str().unwrap(), "main"],
+    );
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::CheckedOutElsewhere))
+    );
+    assert_eq!(fx.root_bytes(), before);
+    assert_eq!(git(&other, &["rev-parse", "HEAD"]), main);
 }

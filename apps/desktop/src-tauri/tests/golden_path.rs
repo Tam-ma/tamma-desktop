@@ -613,9 +613,25 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    if !remote {
-        // `main` is checked out in the person's checkout, so Tamma never merges into it: the
-        // run is ready to merge and the checkout is untouched.
+    if !remote && dial == Some(100) {
+        // Full automation allows the local merge, and the person's checkout is clean and on
+        // `main`: Tamma fast-forwards it with `git merge --ff-only` (#217).
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(
+            result["outputs"]["merge"]["root_fast_forward"],
+            json!({"fast_forwarded": true}),
+            "{result}"
+        );
+        assert_eq!(result["outputs"]["merge"]["merged"], true, "{result}");
+        assert_eq!(
+            git(&repo, &["rev-parse", "HEAD"]),
+            result["outputs"]["implement"]["head"].as_str().unwrap()
+        );
+        assert_eq!(git(&repo, &["status", "--porcelain=v1", "-uno"]), "");
+    } else if !remote {
+        // Below the automation level that allows a local merge, Tamma never merges into the
+        // person's checkout, even after they approve the merge: the run is ready to merge and
+        // the checkout is untouched.
         assert_eq!(result["status"], "completed", "{result}");
         let check = &result["completion_check"];
         assert_eq!(check["verdict"], "ready_to_merge", "{check}");
