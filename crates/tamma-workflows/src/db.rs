@@ -12,7 +12,7 @@ use crate::error::Result;
 
 /// The latest schema version. Each version has one ordered migration in [`open`]; a file
 /// stamped with a newer version is refused rather than misread.
-pub const SCHEMA_VERSION: i64 = 12;
+pub const SCHEMA_VERSION: i64 = 13;
 
 const MIGRATION_1: &str = r"
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -625,6 +625,18 @@ fn migrate_12(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
     Ok(())
 }
 
+/// Schema 13: the computer or phone a requirements or coding answer came from.
+fn migrate_13(tx: &rusqlite::Transaction<'_>, _now: &str) -> Result<()> {
+    for table in ["requirements_runs", "dev_runs"] {
+        if !has_column(tx, table, "answered_on_device_id")? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN answered_on_device_id TEXT"
+            ))?;
+        }
+    }
+    Ok(())
+}
+
 const MIGRATIONS: &[(i64, Migration)] = &[
     (1, migrate_1),
     (2, migrate_2),
@@ -638,6 +650,7 @@ const MIGRATIONS: &[(i64, Migration)] = &[
     (10, migrate_10),
     (11, migrate_11),
     (12, migrate_12),
+    (13, migrate_13),
 ];
 
 /// Opens (creating if needed) and migrates the database.
@@ -768,5 +781,32 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM alert_triage", [], |r| r.get(0))
             .unwrap();
         assert_eq!(rows, 1);
+    }
+
+    #[test]
+    fn schema_12_gains_the_answering_device_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workflows.sqlite");
+        let conn = open(&path, "2026-12-01T00:00:00Z").unwrap();
+        // A schema-12 file: the runs tables as migrations 11 and 12 made them before.
+        conn.execute_batch(
+            "ALTER TABLE requirements_runs DROP COLUMN answered_on_device_id;
+             ALTER TABLE dev_runs DROP COLUMN answered_on_device_id;
+             UPDATE meta SET value = '12' WHERE key = 'schema_version';",
+        )
+        .unwrap();
+        drop(conn);
+        let conn = open(&path, "2026-12-02T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
+        for table in ["requirements_runs", "dev_runs"] {
+            assert!(
+                has_column(&conn, table, "answered_on_device_id").unwrap(),
+                "{table}"
+            );
+        }
+        drop(conn);
+        // Opening again changes nothing.
+        let conn = open(&path, "2026-12-03T00:00:00Z").unwrap();
+        assert_eq!(stored_version(&conn).unwrap(), SCHEMA_VERSION);
     }
 }

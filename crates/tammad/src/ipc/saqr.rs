@@ -453,6 +453,12 @@ impl SaqrHost {
             return Ok(svc.clone());
         }
         let svc = Saqr::open(self.cfg.clone(), store_sink(self.store.clone()))?;
+        // A device may not pair under this computer's own device id.
+        let state = self.state.clone();
+        svc.set_local_device(Arc::new(move || {
+            let brain = state.get()?.upgrade()?.brain.clone()?;
+            Some(brain.device().device_id().to_owned())
+        }));
         svc.set_executor(Arc::new(StoreExecutor(
             self.store.clone(),
             self.state.clone(),

@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS requirements_runs (
     choice_at_ms INTEGER,
     choice_command_id TEXT,
     answered_by TEXT,
+    answered_on_device_id TEXT,
     outcome_code TEXT,
     next_workflow_id TEXT,
     assumed INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +129,9 @@ pub struct RequirementsRunRow {
     pub choice_command_id: Option<String>,
     #[serde(skip)]
     pub answered_by: Option<String>,
+    /// The computer or phone the answer came from (`dev-…` here, or a paired device's id).
+    #[serde(skip)]
+    pub answered_on_device_id: Option<String>,
     pub outcome_code: Option<String>,
     pub next_workflow_id: Option<String>,
     pub assumed: bool,
@@ -142,7 +146,8 @@ const SELECT: &str = "SELECT run_id, workflow_id, engine, work_workflow_id, remo
     project_id, thread_id, wire_thread_id, wire_project_id, request_id, origin, status, phase,
     stage, step_seq, waiting_for, wait, round, max_rounds, bookmark_token, pending_receipt,
     pending_choice, answered_by, outcome_code, next_workflow_id, assumed, cause_unknown,
-    document_sha256, last_error, started_at_ms, updated_at_ms, choice_at_ms, choice_command_id
+    document_sha256, last_error, started_at_ms, updated_at_ms, choice_at_ms, choice_command_id,
+    answered_on_device_id
     FROM requirements_runs";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
@@ -181,6 +186,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
         updated_at_ms: r.get(30)?,
         choice_at_ms: r.get(31)?,
         choice_command_id: r.get(32)?,
+        answered_on_device_id: r.get(33)?,
     })
 }
 
@@ -402,7 +408,8 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             step_seq = ?6, waiting_for = ?7, wait = ?8, round = ?9, bookmark_token = ?10,
             pending_receipt = ?11, pending_choice = ?12, answered_by = ?13, outcome_code = ?14,
             next_workflow_id = ?15, assumed = ?16, cause_unknown = ?17, document_sha256 = ?18,
-            last_error = ?19, updated_at_ms = ?20, choice_at_ms = ?21, choice_command_id = ?22
+            last_error = ?19, updated_at_ms = ?20, choice_at_ms = ?21, choice_command_id = ?22,
+            answered_on_device_id = ?23
          WHERE run_id = ?1",
         params![
             r.run_id,
@@ -427,6 +434,7 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             r.updated_at_ms,
             r.choice_at_ms,
             r.choice_command_id,
+            r.answered_on_device_id,
         ],
     )?;
     Ok(())

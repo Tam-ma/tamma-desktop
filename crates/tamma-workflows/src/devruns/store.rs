@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS dev_runs (
     choice_at_ms INTEGER,
     choice_command_id TEXT,
     answered_by TEXT,
+    answered_on_device_id TEXT,
     outcome_code TEXT,
     result TEXT,
     last_error TEXT,
@@ -118,6 +119,8 @@ pub struct DevRunRow {
     #[serde(skip)]
     pub choice_command_id: Option<String>,
     pub answered_by: Option<String>,
+    /// The computer or phone the answer came from (`dev-…` here, or a paired device's id).
+    pub answered_on_device_id: Option<String>,
     pub outcome_code: Option<String>,
     /// The `complete` body (document hashes and the coding result).
     pub result: Option<serde_json::Value>,
@@ -130,7 +133,8 @@ const SELECT: &str = "SELECT run_id, kind, workflow_id, engine, remote_run_id, p
     work_workflow_id, work_stage, project_id, thread_id, wire_thread_id, wire_project_id,
     request_id, origin, status, phase, stage, step_seq, waiting_for, wait, round, bookmark_token,
     pending_receipt, pending_choice, pending_answer, choice_at_ms, choice_command_id,
-    answered_by, outcome_code, result, last_error, started_at_ms, updated_at_ms
+    answered_by, outcome_code, result, last_error, started_at_ms, updated_at_ms,
+    answered_on_device_id
     FROM dev_runs";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<DevRunRow> {
@@ -170,6 +174,7 @@ fn row(r: &Row<'_>) -> rusqlite::Result<DevRunRow> {
         last_error: r.get(30)?,
         started_at_ms: r.get(31)?,
         updated_at_ms: r.get(32)?,
+        answered_on_device_id: r.get(33)?,
     })
 }
 
@@ -554,7 +559,7 @@ pub(crate) fn save(conn: &Connection, r: &DevRunRow) -> Result<()> {
             step_seq = ?6, waiting_for = ?7, wait = ?8, round = ?9, bookmark_token = ?10,
             pending_receipt = ?11, pending_choice = ?12, pending_answer = ?13,
             choice_at_ms = ?14, choice_command_id = ?15, answered_by = ?16, outcome_code = ?17,
-            result = ?18, last_error = ?19, updated_at_ms = ?20
+            result = ?18, last_error = ?19, updated_at_ms = ?20, answered_on_device_id = ?21
          WHERE run_id = ?1",
         params![
             r.run_id,
@@ -577,6 +582,7 @@ pub(crate) fn save(conn: &Connection, r: &DevRunRow) -> Result<()> {
             r.result.as_ref().map(serde_json::to_string).transpose()?,
             r.last_error,
             r.updated_at_ms,
+            r.answered_on_device_id,
         ],
     )?;
     Ok(())

@@ -88,6 +88,10 @@ pub struct DaemonConfig {
     pub watch_parent: bool,
     /// The launching app's pid ([`crate::parent_watch::DESKTOP_PID_ENV`]), when it passed one.
     pub expected_parent: Option<u32>,
+    /// Keep the state root lock (and `daemon.pid`) after the drain, for
+    /// [`RunningDaemon::wait_holding_lock`] to hand over. The `tammad` binary sets it so no
+    /// successor starts beside blocking work still winding down; embedders release at once.
+    pub hold_lock_after_drain: bool,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
     /// Tamma AI remote workflow Brain client (default `TAMMA_HOME/brain`, honouring
@@ -174,6 +178,12 @@ impl DaemonConfig {
 
     /// Stops this daemon once the process that launched it exits; `expected` is that process's
     /// pid when the launcher passed it.
+    /// See [`DaemonConfig::hold_lock_after_drain`].
+    pub fn with_lock_held_after_drain(mut self) -> Self {
+        self.hold_lock_after_drain = true;
+        self
+    }
+
     pub fn with_parent_watch(mut self, expected: Option<u32>) -> Self {
         self.watch_parent = true;
         self.expected_parent = expected;
@@ -221,6 +231,7 @@ impl DaemonConfig {
             desktop_child: false,
             watch_parent: false,
             expected_parent: None,
+            hold_lock_after_drain: false,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
@@ -255,7 +266,8 @@ pub struct RunningDaemon {
     pub info: PidInfo,
     user_session_secret: crate::ipc::UserSessionSecret,
     shutdown: CancellationToken,
-    task: JoinHandle<()>,
+    /// Ends once drained, handing back the state root lock when the config holds it.
+    task: JoinHandle<Option<InstanceLock>>,
     agent_pids: tamma_core::agent_pids::AgentPidRegistry,
 }
 
@@ -285,10 +297,25 @@ impl RunningDaemon {
         self.wait().await;
     }
 
-    /// Waits until the daemon has fully stopped (after a signal or `daemon.shutdown`).
+    /// Waits until the daemon has fully stopped (after a signal or `daemon.shutdown`), then
+    /// unpublishes `daemon.pid` and releases the state root.
     pub async fn wait(self) {
-        if let Err(e) = self.task.await {
-            tracing::error!(error = %e, "daemon task panicked");
+        if let Some(lock) = self.wait_holding_lock().await {
+            lock.release();
+        }
+    }
+
+    /// Waits until the daemon has drained. With [`DaemonConfig::hold_lock_after_drain`] it still
+    /// holds the state root lock (and `daemon.pid`), returned here for the caller to release once
+    /// nothing of this daemon runs any more. `None` when the drain already released it, or the
+    /// daemon task panicked (its lock was then dropped, which frees the state root).
+    pub async fn wait_holding_lock(self) -> Option<InstanceLock> {
+        match self.task.await {
+            Ok(lock) => lock,
+            Err(e) => {
+                tracing::error!(error = %e, "daemon task panicked");
+                None
+            }
         }
     }
 }
@@ -535,6 +562,19 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    // Answers and approvals given on this computer record its device id (read live, so a
+    // re-registered device is picked up).
+    if let Some(brain) = &server_state.brain {
+        let brain = Arc::downgrade(brain);
+        let local: tamma_core::origin::LocalDeviceId =
+            Arc::new(move || brain.upgrade().map(|b| b.device().device_id().to_owned()));
+        if let Some(workflows) = &server_state.workflows {
+            workflows.set_local_device(local.clone());
+        }
+        if let Some(threads) = &server_state.threads {
+            threads.set_local_device(local);
+        }
+    }
     if let Some(brain) = &server_state.brain {
         let host = crate::github_host::DaemonGithubHost::new(
             server_state
@@ -1324,7 +1364,7 @@ async fn serve(
     mut listener: Listener,
     lock: InstanceLock,
     config: DaemonConfig,
-) {
+) -> Option<InstanceLock> {
     let tracker = TaskTracker::new();
     tracker.spawn(crate::ipc::gateway::supervise(state.clone()));
     let slots = Arc::new(Semaphore::new(config.max_connections));
@@ -1393,8 +1433,12 @@ async fn serve(
     let store = state.store.clone();
     let _ = tokio::task::spawn_blocking(move || store.shutdown()).await;
     listener.cleanup();
-    lock.release();
     tracing::info!("tammad stopped");
+    if config.hold_lock_after_drain {
+        return Some(lock);
+    }
+    lock.release();
+    None
 }
 
 #[cfg(test)]
