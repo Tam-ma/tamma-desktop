@@ -10,6 +10,11 @@ async fn invoke(client: &DaemonClient, op: Value) -> Value {
     client.call(method, params).await.unwrap()
 }
 
+/// How long the plan test waits for the run to reach a point. The daemon calls themselves only
+/// record a change (`wait: false`): driving the run inside one would race the client's 10 s
+/// call limit on a busy runner, where several daemons start at once.
+const RUN_WAIT: Duration = Duration::from_secs(60);
+
 /// A daemon call that, if it fails, says how long it took and what the daemon had recorded by
 /// then, so a stall on a slow runner shows where the run was.
 async fn call_or_explain(client: &DaemonClient, method: &str, params: Value) -> Value {
@@ -336,13 +341,14 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     let started = call_or_explain(
         &client,
         "workflow.start",
-        json!({"definition_id": "adl.plan", "issue_id": "SHOP-1", "project_id": "shop-utils"}),
+        json!({"definition_id": "adl.plan", "issue_id": "SHOP-1", "project_id": "shop-utils",
+               "wait": false}),
     )
     .await;
     let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
 
     // Poll `task_inbox` through the desktop host op boundary until the plan acceptance gate appears.
-    let task = tokio::time::timeout(Duration::from_secs(10), async {
+    let task = tokio::time::timeout(RUN_WAIT, async {
         loop {
             let inbox = invoke(
                 &client,
@@ -361,7 +367,7 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     .await;
     let Ok(task) = task else {
         panic!(
-            "no plan acceptance task within 10 s\n{}",
+            "no plan acceptance task within {RUN_WAIT:?}\n{}",
             daemon_record(&client).await
         );
     };
@@ -369,11 +375,25 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     let doc_id = task["subject"]["id"].as_str().unwrap();
 
     // `LAWH.DECISION.PUBLISHED` carries `source: "task"` and the plan document body for the UI.
-    let events = client.replay(0, 512).await.unwrap().events;
-    let published = events
-        .iter()
-        .find(|e| e["type"] == "LAWH.DECISION.PUBLISHED" && e["payload"]["decisionId"] == task_id)
-        .expect("LAWH.DECISION.PUBLISHED for plan task");
+    // It is recorded after the task itself, so it may follow the inbox by a moment.
+    let published = tokio::time::timeout(RUN_WAIT, async {
+        loop {
+            let events = client.replay(0, 512).await.unwrap().events;
+            if let Some(e) = events.into_iter().find(|e| {
+                e["type"] == "LAWH.DECISION.PUBLISHED" && e["payload"]["decisionId"] == task_id
+            }) {
+                break e;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let Ok(published) = published else {
+        panic!(
+            "no LAWH.DECISION.PUBLISHED for the plan task within {RUN_WAIT:?}\n{}",
+            daemon_record(&client).await
+        );
+    };
     assert_eq!(published["payload"]["source"], "task");
     assert_eq!(published["payload"]["taskKind"], "acceptance");
     assert_eq!(published["payload"]["document"]["type"], "plan");
@@ -399,14 +419,31 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
             "op": "task_respond",
             "task_id": task_id,
             "expected_revision": task["revision"],
-            "response": "accept"
+            "response": "accept",
+            "wait": false
         }),
     )
     .await;
     assert_eq!(responded["resumed"], true);
     // The run ends: completed when Tamma's own completion check finds everything done,
     // otherwise held as not done for the person (never reported as completed).
-    let run = &call_or_explain(&client, "workflow.status", json!({"workflow_id": wf_id})).await;
+    let ended = tokio::time::timeout(RUN_WAIT, async {
+        loop {
+            let run =
+                call_or_explain(&client, "workflow.status", json!({"workflow_id": wf_id})).await;
+            if !matches!(run["status"].as_str(), Some("running" | "waiting")) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    let Ok(run) = &ended else {
+        panic!(
+            "the run had not ended {RUN_WAIT:?} after the plan was accepted\n{}",
+            daemon_record(&client).await
+        );
+    };
     let verdict = &run["completion_check"]["verdict"];
     if verdict.is_null() || verdict == "all_done" {
         assert_eq!(run["status"], "completed", "{run}");
