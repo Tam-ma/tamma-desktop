@@ -104,6 +104,10 @@ impl EnvRegistry for SystemRegistry {
             while buf.last() == Some(&0) {
                 buf.pop();
             }
+            // A NUL inside would cut the value short (and can't go in an environment).
+            if buf.contains(&0) {
+                return None;
+            }
             return Some(RegValue {
                 value: String::from_utf16_lossy(&buf),
                 expand: kind == REG_EXPAND_SZ,

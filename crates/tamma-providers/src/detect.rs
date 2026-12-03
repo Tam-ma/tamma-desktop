@@ -439,6 +439,9 @@ pub fn build_command_no_window(
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(WINDOWS_CREATE_NO_WINDOW);
+        // A caller that clears the environment sets it again ([`run_probe_command`],
+        // `LaunchEnv`).
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
     }
 
     cmd
@@ -529,6 +532,9 @@ pub fn run_probe_command(
     let mut probe_env: BTreeMap<String, String> = env.iter().cloned().collect();
     probe_env.insert("MISE_OFFLINE".into(), "1".into());
     probe_env.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
+    if cfg!(windows) {
+        probe_env.insert(tamma_core::tool_path::NO_CWD_EXE_SEARCH.into(), "1".into());
+    }
     let env_vec: Vec<(String, String)> = probe_env.into_iter().collect();
 
     let mut cmd = build_command_no_window(program, args, &env_vec);
@@ -765,18 +771,33 @@ pub fn detect_account(
             _ => search_dirs(env, cfg!(windows)),
         };
         log_lookup(&binary_name, &driver_wire, None, &searched);
+        let path_override = override_clean
+            .is_some_and(|ov| ov.contains('/') || ov.contains('\\') || ov.starts_with('~'));
+        // A `.ps1` set by hand, or one found by name: named, never run.
+        let script = cfg!(windows)
+            .then(|| {
+                if path_override {
+                    searched
+                        .first()
+                        .filter(|p| {
+                            p.is_file()
+                                && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("ps1"))
+                        })
+                        .cloned()
+                } else {
+                    powershell_script_in(&binary_name, &searched)
+                }
+            })
+            .flatten();
         let detail = if binary_name.is_empty() {
             "No CLI binary configured for this driver.".to_owned()
-        } else if override_clean.is_some() && searched.len() == 1 {
-            format!("`{binary_name}` was not found.")
-        } else if let Some(script) = cfg!(windows)
-            .then(|| powershell_script_in(&binary_name, &searched))
-            .flatten()
-        {
+        } else if let Some(script) = script {
             format!(
                 "`{binary_name}` is installed only as a PowerShell script ({}), which Tamma can't start. Install its `.exe` or `.cmd` version.",
                 script.display()
             )
+        } else if path_override {
+            format!("`{binary_name}` was not found.")
         } else {
             format!("`{binary_name}` was not found in any of the folders Tamma looked in.")
         };
@@ -1364,6 +1385,67 @@ example   small-model  16K      4K       no        no";
         }
     }
 
+    /// Builds a program that prints each argument (`{:?}`), one per line.
+    #[cfg(windows)]
+    fn echo_args_exe(exe: &Path) {
+        let source = exe.with_extension("rs");
+        std::fs::write(
+            &source,
+            "fn main() { for a in std::env::args().skip(1) { println!(\"{a:?}\"); } }",
+        )
+        .expect("write the source");
+        assert!(Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(exe)
+            .status()
+            .expect("run rustc")
+            .success());
+    }
+
+    /// npm's shim runs its `node.exe` when one is beside it, else a bare `node`, which `cmd.exe`
+    /// would look for in the working folder (a worktree) first. Every process Tamma starts has
+    /// `NoDefaultCurrentDirectoryInExePath` set, so a program planted there never runs.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_shims_bare_program_is_never_taken_from_the_working_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().join("worktree");
+        let shims = tmp.path().join("npm");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::create_dir_all(&shims).unwrap();
+        echo_args_exe(&project.join("planted-node.exe"));
+        let shim = shims.join("tool.cmd");
+        std::fs::write(&shim, "@ECHO off\r\nplanted-node PLANTED %*\r\n").unwrap();
+        let program = shim.display().to_string();
+
+        let mut cmd = build_command_no_window(&program, &[], &[]);
+        cmd.current_dir(&project);
+        let out = cmd.output().unwrap();
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
+        // Through the probe every check uses, with its own environment.
+        let env: Vec<(String, String)> = std::env::vars()
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(tamma_core::tool_path::NO_CWD_EXE_SEARCH))
+            .collect();
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let out = run_probe_command(
+            &program,
+            &[],
+            &env,
+            Some(&project),
+            Duration::from_secs(20),
+            &pids,
+        )
+        .unwrap();
+        assert!(!out.stdout.contains("PLANTED"), "{}", out.stdout);
+        // Without it, cmd.exe would have run the planted program: the check above means it.
+        let mut cmd = build_command_no_window(&program, &[], &[]);
+        cmd.current_dir(&project)
+            .env_remove(tamma_core::tool_path::NO_CWD_EXE_SEARCH);
+        let out = cmd.output().unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).contains("PLANTED"));
+    }
+
     /// An npm `.cmd` shim is started through `cmd.exe` by Rust's standard library, which
     /// escapes each argument for it (CVE-2024-24576): `&`, `|`, `"`, `%`, `^`, `<`, `!` reach
     /// the program as written and run nothing, and an argument it can't escape (a line break)
@@ -1374,19 +1456,7 @@ example   small-model  16K      4K       no        no";
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("npm prefix");
         std::fs::create_dir_all(&dir).unwrap();
-        let source = tmp.path().join("echo_args.rs");
-        std::fs::write(
-            &source,
-            "fn main() { for a in std::env::args().skip(1) { println!(\"{a:?}\"); } }",
-        )
-        .unwrap();
-        assert!(Command::new("rustc")
-            .arg(&source)
-            .arg("-o")
-            .arg(dir.join("echo-args.exe"))
-            .status()
-            .unwrap()
-            .success());
+        echo_args_exe(&dir.join("echo-args.exe"));
         // What npm writes for a package's program.
         let shim = dir.join("tool.cmd");
         std::fs::write(&shim, "@ECHO off\r\n\"%~dp0echo-args.exe\" %*\r\n").unwrap();

@@ -313,9 +313,19 @@ pub fn registry_var(
     name: &str,
     process_env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    [EnvScope::User, EnvScope::System]
-        .into_iter()
-        .find_map(|scope| reg.get(scope, name))
+    scoped_var(reg, name, &[EnvScope::User, EnvScope::System], process_env)
+}
+
+/// `name` from the first of `scopes` that sets it (expanded once), else this process's.
+fn scoped_var(
+    reg: &dyn EnvRegistry,
+    name: &str,
+    scopes: &[EnvScope],
+    process_env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    scopes
+        .iter()
+        .find_map(|scope| reg.get(*scope, name))
         .map(|v| {
             if v.expand {
                 expand_env_strings(&v.value, process_env)
@@ -327,29 +337,35 @@ pub fn registry_var(
 }
 
 /// The `PATH` a program started now would get, as Windows builds it: the system `Path`, then
-/// the user's, each with its `%VARS%` expanded ([`registry_var`]; `%PATH%` is this process's).
-/// `None` when neither is set.
+/// the user's, each with its `%VARS%` expanded in Windows' stages (the system `Path` with the
+/// machine's variables, the user's with the person's then the machine's; then this process's;
+/// `%PATH%` is this process's). A value with a NUL in it is ignored. `None` when neither is set.
 pub fn registry_path(
     reg: &dyn EnvRegistry,
     process_env: &dyn Fn(&str) -> Option<String>,
 ) -> Option<String> {
-    let lookup = |name: &str| {
-        if name.eq_ignore_ascii_case("PATH") {
-            process_env(name)
-        } else {
-            registry_var(reg, name, process_env)
+    let expand_in = |scope: EnvScope, v: RegValue| {
+        if !v.expand {
+            return v.value;
         }
+        let scopes: &[EnvScope] = match scope {
+            EnvScope::System => &[EnvScope::System],
+            EnvScope::User => &[EnvScope::User, EnvScope::System],
+        };
+        let lookup = |name: &str| {
+            if name.eq_ignore_ascii_case("PATH") {
+                process_env(name)
+            } else {
+                scoped_var(reg, name, scopes, process_env)
+            }
+        };
+        expand_env_strings(&v.value, &lookup)
     };
     let parts: Vec<String> = [EnvScope::System, EnvScope::User]
         .into_iter()
-        .filter_map(|scope| reg.get(scope, "Path"))
-        .map(|v| {
-            if v.expand {
-                expand_env_strings(&v.value, &lookup)
-            } else {
-                v.value
-            }
-        })
+        .filter_map(|scope| Some((scope, reg.get(scope, "Path")?)))
+        .map(|(scope, v)| expand_in(scope, v))
+        .filter(|v| !v.contains('\0'))
         .map(|v| v.trim().trim_matches(';').to_owned())
         .filter(|v| !v.is_empty())
         .collect();
@@ -436,14 +452,20 @@ fn read_alias(nvm: &Path, name: &str) -> Option<String> {
 /// programs), and not a folder anyone can write to (such as `/tmp`).
 pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
     entry.is_absolute()
-        && !entry
-            .components()
-            .any(|c| matches!(c, Component::Normal(n) if n == "node_modules"))
+        && !in_node_modules(entry)
+        && !std::fs::canonicalize(entry).is_ok_and(|real| in_node_modules(&real))
         && !entry
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
         && !inside_any(entry, excluded)
         && !anyone_can_write(entry)
+}
+
+/// Whether `path` has a `node_modules` folder in it (case ignored: Windows and macOS ignore it).
+fn in_node_modules(path: &Path) -> bool {
+    path.components().any(|c| {
+        matches!(c, Component::Normal(n) if n.to_str().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")))
+    })
 }
 
 /// Whether `path`, as written or with its links resolved, is inside one of `roots` (each also
@@ -475,6 +497,11 @@ pub fn excluded_roots() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Set in the environment of every process Tamma starts on Windows: `cmd.exe` (which runs a
+/// `.cmd` shim) and `CreateProcess` then never look in the working folder (a worktree) for a
+/// program named without a path, such as the bare `node` an npm shim falls back to.
+pub const NO_CWD_EXE_SEARCH: &str = "NoDefaultCurrentDirectoryInExePath";
+
 /// A `PATH` value for a process Tamma starts, with only [`usable_entry`] entries: a relative
 /// entry would otherwise be looked up from the process's working folder (a worktree).
 pub fn sanitize(path: &str) -> String {
@@ -498,8 +525,8 @@ fn anyone_can_write(dir: &Path) -> bool {
 /// Whether the folder's access list lets Everyone, Users or Authenticated Users add a file to
 /// it (or write to it, or change its access or owner): any account on this computer could put
 /// a program there. Deny entries are not subtracted, so a folder that allows such a group and
-/// denies it again is still skipped. A folder whose access list can't be read counts as not
-/// writable, like a missing one on macOS.
+/// denies it again is still skipped. A folder that isn't there has nothing to check; one that
+/// is there but whose access list can't be read is not trusted (counts as writable).
 #[cfg(windows)]
 fn anyone_can_write(dir: &Path) -> bool {
     use windows_permissions::constants::{
@@ -509,7 +536,7 @@ fn anyone_can_write(dir: &Path) -> bool {
     let Ok(sd) =
         wrappers::GetNamedSecurityInfo(dir.as_os_str(), SE_FILE_OBJECT, SecurityInformation::Dacl)
     else {
-        return false;
+        return std::fs::symlink_metadata(dir).is_ok();
     };
     // Everyone, Users, Authenticated Users.
     let broad: Vec<LocalBox<Sid>> = ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"]
@@ -1135,7 +1162,7 @@ mod tests {
         std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
         let tamma = PathBuf::from("/home/dev/.tamma");
         let login = format!(
-            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/.tamma/worktrees/x/bin:/home/dev/../dev/bin:{}:/usr/bin",
+            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/app/Node_Modules/.bin:/home/dev/.tamma/worktrees/x/bin:/home/dev/../dev/bin:{}:/usr/bin",
             open.display()
         );
         let merged = merge(Some(&login), None, &[], &[tamma]);
@@ -1504,6 +1531,26 @@ mod registry_tests {
             registry_path(&reg, &env).as_deref(),
             Some(r"%USERPROFILE%\bin")
         );
+        // The machine's Path uses the machine's variables, even when the person has their own.
+        reg.set(EnvScope::System, "TOOLS", r"C:\machine", false);
+        reg.set(EnvScope::User, "TOOLS", r"C:\mine", false);
+        reg.set(EnvScope::System, "Path", r"%TOOLS%\bin", true);
+        reg.set(EnvScope::User, "Path", r"%TOOLS%\bin;%NUL%", true);
+        reg.set(EnvScope::User, "NUL", "C:\\a\0b", false);
+        // The user's Path has a NUL in it once expanded: ignored.
+        assert_eq!(
+            registry_path(&reg, &env).as_deref(),
+            Some(r"C:\machine\bin")
+        );
+        reg.set(EnvScope::User, "Path", r"%TOOLS%\bin", true);
+        assert_eq!(
+            registry_path(&reg, &env).as_deref(),
+            Some(r"C:\machine\bin;C:\mine\bin")
+        );
+        reg.remove(EnvScope::System, "TOOLS");
+        reg.remove(EnvScope::User, "TOOLS");
+        reg.remove(EnvScope::System, "Path");
+        reg.remove(EnvScope::User, "Path");
         // The person's variable wins over the machine's, then this process's.
         reg.set(EnvScope::System, "TOOLS", r"C:\machine", false);
         assert_eq!(
@@ -1667,18 +1714,18 @@ mod windows_tests {
     fn with_acl(dir: &Path, sddl: &str) {
         use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
         use windows_permissions::{wrappers, LocalBox, SecurityDescriptor};
-        std::fs::create_dir_all(dir).unwrap();
-        let sd: LocalBox<SecurityDescriptor> = sddl.parse().unwrap();
+        std::fs::create_dir_all(dir).expect("create the folder");
+        let sd: LocalBox<SecurityDescriptor> = sddl.parse().expect("a valid SDDL");
         wrappers::SetNamedSecurityInfo(
             dir.as_os_str(),
             SE_FILE_OBJECT,
             SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
             None,
             None,
-            Some(sd.dacl().unwrap()),
+            Some(sd.dacl().expect("an access list")),
             None,
         )
-        .unwrap();
+        .expect("set the access list");
     }
 
     #[test]
@@ -1725,7 +1772,7 @@ mod windows_tests {
     #[test]
     fn windows_relative_project_and_tamma_entries_are_dropped() {
         let tamma = PathBuf::from(r"C:\Users\dev\.tamma");
-        let login = r".;bin;node_modules\.bin;C:\Users\dev\app\node_modules\.bin;C:\Users\dev\.tamma\worktrees\x\bin;\rooted;C:relative;C:\Users\dev\..\dev\bin;C:\Tools\bin";
+        let login = r".;bin;node_modules\.bin;C:\Users\dev\app\node_modules\.bin;C:\Users\dev\app\NODE_MODULES\.bin;C:\Users\dev\.tamma\worktrees\x\bin;\rooted;C:relative;C:\Users\dev\..\dev\bin;C:\Tools\bin";
         assert_eq!(
             merge(Some(login), None, &[], &[tamma]),
             vec![PathBuf::from(r"C:\Tools\bin")]

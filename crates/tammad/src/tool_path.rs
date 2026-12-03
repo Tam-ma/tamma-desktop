@@ -259,7 +259,7 @@ mod windows_tests {
 
     fn lookup(cache: &ToolPathCache, name: &str) -> Option<PathBuf> {
         // Only the cached PATH: no home folder for the standard folders to come from.
-        let env = vec![("PATH".to_owned(), cache.current().unwrap())];
+        let env = vec![("PATH".to_owned(), cache.current().expect("a resolved PATH"))];
         tamma_providers::detect::resolve_executable_in_env(name, &env, true)
     }
 
