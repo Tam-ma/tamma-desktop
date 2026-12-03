@@ -111,6 +111,9 @@
       <h3 id="prefs-tamma-ai-account" class="text-xs font-semibold">{i18n.t("tammaAi.account")}</h3>
       {#if st.signedIn}
         <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
+        {#if paid && st.registered}
+          <p class="text-xs" data-testid="tamma-ai-engine-in-use" data-engine={st.engine}>{i18n.t("tammaAi.engine.inUse", { engine: i18n.t(`tammaAi.engine.name.${st.engine}`) })}</p>
+        {/if}
         {#if !st.entitled}
           <p class="text-xs text-warn" data-testid="tamma-ai-not-entitled">{i18n.t("tammaAi.notEntitled")}</p>
         {/if}

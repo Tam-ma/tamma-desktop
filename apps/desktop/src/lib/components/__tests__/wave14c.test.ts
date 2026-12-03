@@ -113,8 +113,14 @@ describe("Wave 14C Tamma AI panel", () => {
     expect(lite).toBeEnabled();
     expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Lite runs a smaller set of workflows");
 
+    // Signed in and connected, the account names the engine in use.
+    expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
+    await tammaAi.register(true);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI (full)"));
+
     await userEvent.click(lite);
     await waitFor(() => expect(screen.getByTestId("tamma-ai-engine")).toHaveAttribute("data-engine", "lite"));
+    expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI Lite");
     expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
     expect(opsSent(spy)).toContainEqual({ op: "brain_configure", engine: "lite" });
 
@@ -124,6 +130,7 @@ describe("Wave 14C Tamma AI panel", () => {
     expect(screen.getByTestId("tamma-ai-engine-lite")).toBeDisabled();
     expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
     expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Sign in with a paid plan to choose the engine.");
+    expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
   });
 
   it("shows entitlement guidance in Free mode and retirement guidance for a retired playbook", async () => {
