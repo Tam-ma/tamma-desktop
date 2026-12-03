@@ -15,6 +15,15 @@ Open **Settings → Tamma AI account**:
 
 You can refresh or cancel a run from the same page.
 
+## Choose the engine
+
+Tamma AI has two engines: the full Tamma AI, and Tamma AI Lite, which runs a smaller set of workflows.
+
+- A free plan always uses Lite.
+- A paid plan uses the full Tamma AI unless you choose Lite in **Settings → Tamma AI account → Engine**. Without Desktop, while an unattended folder's setup is open, run `tamma unattended engine lite|full`.
+
+The choice applies to runs you start afterwards; a run already started stays on its engine. Tamma AI Lite does not gather requirements, so with Lite they are gathered on this computer. Work that follows a requirements run gathered by the full Tamma AI stays on the full Tamma AI. GitHub updates use the full Tamma AI, so a paid plan that chose Lite links this computer to both. Each run records `TAMMA_AI.RUN.ENGINE` once, with its run id, workflow id and engine only; the steps a run starts use the same engine.
+
 ## Privacy
 
 Only if you turn on Tamma AI and agree, your computer sends it: your request (what you type or paste, with the first 256 characters as its title and up to 4,000 more as its summary, plus any labels); whether each step's tests, lint and review passed; the type, SHA-256 fingerprint and size of what each step produced, never its content; short step labels and reason codes from a fixed list; random identifiers (for your computer, its signing key, each request and run, and the playbook used); the time of each request; the app version; and a device name ("Tamma Desktop" unless you choose another).
