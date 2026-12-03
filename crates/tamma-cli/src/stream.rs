@@ -129,10 +129,12 @@ pub fn tail_lines(text: &str, n: usize) -> Vec<&str> {
     lines[start..].to_vec()
 }
 
-/// Redacts and sanitises one daemon log line before it reaches the terminal.
+/// Redacts and sanitises one daemon log line before it reaches the terminal. Lines written by an
+/// older daemon may still hold emails, home folders or pairing codes, so those are scrubbed too.
 fn clean_log_line(line: &str) -> String {
     let redacted = tamma_core::redact::redact(line);
-    format::sanitize(&redacted, false)
+    let personal = tamma_core::redact::redact_personal(&redacted);
+    format::sanitize(&personal, false)
 }
 
 /// `tamma daemon logs [-n N] [--follow]` — reads the file; works even when tammad is down.
@@ -221,5 +223,14 @@ mod tests {
     #[test]
     fn log_lines_are_terminal_safe() {
         assert!(!clean_log_line("x\u{1b}[31my").contains('\u{1b}'));
+    }
+
+    #[test]
+    fn old_log_lines_lose_emails_homes_and_pairing_codes() {
+        let users = "Users";
+        let email = ["sam", "example.org"].join("@");
+        let line = format!(r#"{{"message":"{email} paired TM-7K3QX-M9P2R in /{users}/sam/app"}}"#);
+        let out = clean_log_line(&line);
+        assert!(!out.contains("sam") && !out.contains("7K3QX"), "{out}");
     }
 }

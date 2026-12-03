@@ -204,6 +204,14 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
         Err(e) => eprintln!("tray unavailable on this desktop: {e}"),
     }
     configure_window_menu(app)?;
+    // Windows: the taskbar and Alt+Tab icon come from the app icon, not the shell's cache.
+    if let Some(window) = app.get_webview_window("main") {
+        crate::taskbar_identity::set_window_icons(&window);
+    }
+    crate::taskbar_identity::refresh_shell_icons_once(
+        app.path().app_config_dir().ok(),
+        app.package_info().version.to_string(),
+    );
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;
@@ -242,6 +250,9 @@ pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _c
 
 /// Intercept the native close button before the webview disappears.
 pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
+    if matches!(event, WindowEvent::Destroyed) && window.label() == "main" {
+        crate::taskbar_identity::release_window_icons();
+    }
     if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
         let app = window.app_handle();
         let tokens = app.state::<BridgeState>().remember_drop(paths);

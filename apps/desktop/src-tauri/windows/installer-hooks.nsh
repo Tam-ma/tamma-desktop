@@ -53,3 +53,135 @@
 !macro NSIS_HOOK_PREUNINSTALL
   !insertmacro TAMMA_STOP_APP_AND_SERVICE
 !macroend
+
+; ---------------------------------------------------------------------------------------------
+; After install: make Windows show the current icon.
+;
+; Windows caches a program's icon by its path. An update replaces the exe in place, and an
+; update with `/UPDATE` (what the in-app updater runs) does not re-create the shortcuts, so the
+; Start menu and desktop shortcuts, taskbar pins and Explorer kept showing the icon cached at
+; first install. NSIS_HOOK_POSTINSTALL re-creates this installer's own shortcuts with an explicit
+; icon, `$INSTDIR\<app>.exe,0`, and the AppUserModelID the app sets for itself at startup (the
+; bundle identifier, as Tauri's template sets it), then tells the shell the exe and its icons
+; changed. The desktop shortcut that the Finish page's checkbox creates comes later, so
+; .onGUIEnd gives it the same icon (Tauri has already given it the app ID).
+;
+; Only the shortcuts Tauri's installer creates are touched: `<product>.lnk` in the Start menu
+; and on the desktop, only when it is a plain file (not a folder, symlink or other reparse
+; point), and only when it already starts this install's app exe. Taskbar pins belong to
+; Windows and are never edited: the notifications refresh them. Paths go to System::Call on
+; the stack, never inside its format string.
+
+!define TAMMA_SHCNE_UPDATEITEM 0x00002000
+!define TAMMA_SHCNE_ASSOCCHANGED 0x08000000
+!define TAMMA_SHCNF_IDLIST 0x0000
+!define TAMMA_SHCNF_PATHW 0x0005
+!define TAMMA_FILE_ATTRIBUTE_DIRECTORY_OR_REPARSE 0x410
+!define TAMMA_STGM_READWRITE 2
+
+; Set by NSIS_HOOK_POSTINSTALL for .onGUIEnd, which is compiled before Tauri's defines exist.
+Var TammaAppExe
+Var TammaDesktopLnk
+
+; $0 = 1 when `path` is an existing plain file: not a folder, not a symlink or other reparse
+; point. Uses $0 and $1.
+!macro TAMMA_IS_PLAIN_FILE path
+  StrCpy $0 0
+  Push "${path}"
+  System::Call 'Kernel32::GetFileAttributesW(w s) i .r1'
+  ${If} $1 <> -1 ; INVALID_FILE_ATTRIBUTES
+    IntOp $1 $1 & ${TAMMA_FILE_ATTRIBUTE_DIRECTORY_OR_REPARSE}
+    ${If} $1 = 0
+      StrCpy $0 1
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro TAMMA_NOTIFY_UPDATED path
+  Push "${path}"
+  System::Call 'Shell32::SHChangeNotify(i ${TAMMA_SHCNE_UPDATEITEM}, i ${TAMMA_SHCNF_PATHW}, w s, p 0)'
+!macroend
+
+; Re-creates one of this installer's shortcuts with the explicit icon and the app ID. Each
+; shortcut is handled on its own: a failure is logged and the next one still runs.
+; Uses $0-$3 (as Tauri's own IsShortcutTarget does).
+!macro TAMMA_RECREATE_SHORTCUT shortcut
+  !insertmacro TAMMA_IS_PLAIN_FILE "${shortcut}"
+  ${If} $0 = 1
+    !insertmacro IsShortcutTarget "${shortcut}" "$INSTDIR\${MAINBINARYNAME}.exe"
+    Pop $0
+    ${If} $0 = 1
+      DetailPrint "Re-creating ${shortcut}"
+      ; CreateShortcut uses the output folder as the shortcut's working folder.
+      SetOutPath "$INSTDIR"
+      ClearErrors
+      CreateShortcut "${shortcut}" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
+      ${If} ${Errors}
+        DetailPrint "Could not re-create ${shortcut}"
+        ClearErrors
+      ${Else}
+        !insertmacro SetLnkAppUserModelId "${shortcut}"
+        !insertmacro TAMMA_NOTIFY_UPDATED "${shortcut}"
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+!macro NSIS_HOOK_POSTINSTALL
+  StrCpy $TammaAppExe "$INSTDIR\${MAINBINARYNAME}.exe"
+  StrCpy $TammaDesktopLnk "$DESKTOP\${PRODUCTNAME}.lnk"
+
+  ; The same shortcut paths Tauri's CreateOrUpdateStartMenuShortcut and
+  ; CreateOrUpdateDesktopShortcut use.
+  !if "${STARTMENUFOLDER}" != ""
+    ${If} $AppStartMenuFolder != ""
+      !insertmacro TAMMA_RECREATE_SHORTCUT "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+    ${EndIf}
+  !endif
+  !insertmacro TAMMA_RECREATE_SHORTCUT "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  !insertmacro TAMMA_RECREATE_SHORTCUT "$DESKTOP\${PRODUCTNAME}.lnk"
+
+  DetailPrint "Refreshing Tamma's icon in Windows..."
+  !insertmacro TAMMA_NOTIFY_UPDATED "$INSTDIR\${MAINBINARYNAME}.exe"
+  ; Makes Explorer drop the icons it has cached, so taskbar pins pick up the new one.
+  System::Call 'Shell32::SHChangeNotify(i ${TAMMA_SHCNE_ASSOCCHANGED}, i ${TAMMA_SHCNF_IDLIST}, p 0, p 0)'
+!macroend
+
+; After the GUI closes (never in a silent install): the Finish page's "Create desktop shortcut"
+; checkbox runs Tauri's CreateOrUpdateDesktopShortcut after NSIS_HOOK_POSTINSTALL, so that
+; shortcut gets its explicit icon here. It already has the app ID (Tauri sets it), so the
+; shortcut is updated in place rather than re-created.
+Function .onGUIEnd
+  ${If} $TammaAppExe == ""
+    Return ; nothing was installed
+  ${EndIf}
+  !insertmacro TAMMA_IS_PLAIN_FILE $TammaDesktopLnk
+  ${If} $0 <> 1
+    Return
+  ${EndIf}
+  !insertmacro IsShortcutTarget $TammaDesktopLnk $TammaAppExe
+  Pop $0
+  ${If} $0 <> 1
+    Return
+  ${EndIf}
+  ; IShellLinkW (vtable 17 SetIconLocation) and IPersistFile (5 Load, 6 Save), as in Win\COM.nsh.
+  !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
+  ${If} $0 P<> 0
+    ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
+    ${If} $1 P<> 0
+      Push $TammaDesktopLnk
+      System::Call '$1->5(w s, i ${TAMMA_STGM_READWRITE}) i .r2'
+      ; Never save a shortcut that did not load: that would write an empty one.
+      ${If} $2 = 0
+        Push $TammaAppExe
+        System::Call '$0->17(w s, i 0) i'
+        Push $TammaDesktopLnk
+        System::Call '$1->6(w s, i 1) i'
+        !insertmacro TAMMA_NOTIFY_UPDATED $TammaDesktopLnk
+        System::Call 'Shell32::SHChangeNotify(i ${TAMMA_SHCNE_ASSOCCHANGED}, i ${TAMMA_SHCNF_IDLIST}, p 0, p 0)'
+      ${EndIf}
+      ${IUnknown::Release} $1 ""
+    ${EndIf}
+    ${IUnknown::Release} $0 ""
+  ${EndIf}
+FunctionEnd
