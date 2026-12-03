@@ -309,6 +309,9 @@ pub struct Workflows {
     pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
     /// This computer's device id, for answers given here (installed by the host).
     local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
+    /// Debug and coding runs whose server-side cancel is being sent right now → "asked again
+    /// meanwhile" (see `requirements_cancels_in_flight`).
+    pub(crate) devrun_cancels_in_flight: Mutex<HashMap<String, bool>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -356,6 +359,7 @@ impl Workflows {
             requirements_cancels_in_flight: Mutex::new(HashMap::new()),
             dev_brain: Mutex::new(Vec::new()),
             local_device: Mutex::new(None),
+            devrun_cancels_in_flight: Mutex::new(HashMap::new()),
         })
     }
 
