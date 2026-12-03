@@ -10,11 +10,20 @@
 //! started with, then the fixed install folders ([`known_tool_dirs`]) that exist.
 //! [`ToolPathCache`] keeps the latest one and reads it again when asked (Settings, the window
 //! coming back to the front, a missing tool, a change in an install folder), at most every few
-//! seconds, so a tool installed or moved later is found without restarting Tamma. Every entry is absolute, and none is inside Tamma's data folder, a `node_modules`
-//! folder or a folder anyone can write to ([`usable_entry`]): a program planted in a project or
-//! a worktree is never picked up.
+//! seconds, so a tool installed or moved later is found without restarting Tamma. Every entry is
+//! absolute, and none is inside Tamma's data folder, a `node_modules` folder or a folder anyone
+//! can write to ([`usable_entry`]): a program planted in a project or a worktree is never picked
+//! up.
+//!
+//! On Windows the `PATH` Tamma was started with is Explorer's, from when the person signed in:
+//! a tool whose installer added its folder to the user `Path` since (Claude Code's installer,
+//! npm, WinGet, Scoop) is missing from it until they sign out. There the first part of the
+//! merge is the live `PATH` from the registry instead of a login shell ([`registry_path`]: the
+//! system `Path`, then the user's, with `%VARS%` expanded), read again on every refresh, and the
+//! fixed folders are the Windows install folders ([`windows_tool_dirs`]).
 
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// How long the login shell may take to print its `PATH`.
@@ -29,7 +38,8 @@ const BEGIN: &str = "__TAMMA_PATH_BEGIN__";
 #[cfg(unix)]
 const END: &str = "__TAMMA_PATH_END__";
 
-/// What reading the login shell's `PATH` gave. Never holds anything but the `PATH` value.
+/// What reading the person's own `PATH` gave: from the login shell on macOS, from the registry
+/// on Windows ([`Resolver::source`]). Never holds anything but the `PATH` value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoginShell {
     /// The shell printed its `PATH`.
@@ -104,6 +114,246 @@ pub fn known_tool_dirs(home: Option<&Path>, npm_prefix: Option<&str>) -> Vec<Pat
         }
     }
     dirs
+}
+
+/// The folders that make a Windows install-folder list ([`windows_tool_dirs`]), from the
+/// environment: `%USERPROFILE%`, `%APPDATA%`, `%LOCALAPPDATA%`, the npm prefix and nvm-windows'
+/// `%NVM_SYMLINK%`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsFolders {
+    pub user_profile: Option<PathBuf>,
+    pub app_data: Option<PathBuf>,
+    pub local_app_data: Option<PathBuf>,
+    pub npm_prefix: Option<PathBuf>,
+    pub nvm_symlink: Option<PathBuf>,
+}
+
+impl WindowsFolders {
+    /// From variables looked up by name (empty values are unset).
+    pub fn from_lookup(var: impl Fn(&str) -> Option<String>) -> Self {
+        let get = |k: &str| {
+            var(k)
+                .map(|v| v.trim().trim_matches('"').to_owned())
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        WindowsFolders {
+            user_profile: get("USERPROFILE"),
+            app_data: get("APPDATA"),
+            local_app_data: get("LOCALAPPDATA"),
+            npm_prefix: get("NPM_CONFIG_PREFIX"),
+            nvm_symlink: get("NVM_SYMLINK"),
+        }
+    }
+}
+
+/// The fixed folders tools are installed in on Windows, in the order they are searched. Only
+/// these, built from the person's own folders: never a folder from a project.
+///
+/// - `%USERPROFILE%\.local\bin`: Claude Code's native installer (`claude.exe`), which doesn't
+///   add it to `PATH` itself.
+/// - `%LOCALAPPDATA%\agy\bin`: Antigravity's `agy` installer (`agy.exe`).
+/// - `%APPDATA%\npm`: npm's global folder (`claude.cmd`, `codex.cmd`, `gemini.cmd`), or the
+///   npm prefix the person set.
+/// - `%LOCALAPPDATA%\Microsoft\WinGet\Links`: WinGet's links (`claude.exe`, `codex.exe`,
+///   `agy.exe` from their WinGet packages).
+/// - `%USERPROFILE%\scoop\shims`: Scoop.
+/// - `%LOCALAPPDATA%\pnpm` (and its `bin`, pnpm 11), `%USERPROFILE%\.bun\bin`,
+///   `%LOCALAPPDATA%\Volta\bin` and `%NVM_SYMLINK%` (nvm-windows' active Node).
+/// - Per-user installs under `%LOCALAPPDATA%\Programs`: Node, and Codex's installer
+///   (`OpenAI\Codex\bin\codex.exe`).
+/// - `%USERPROFILE%\.opencode\bin`, `%USERPROFILE%\.cargo\bin`.
+pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(prefix) = &folders.npm_prefix {
+        // On Windows npm puts its shims in the prefix itself, not in `bin`.
+        dirs.push(prefix.clone());
+    }
+    let home = folders.user_profile.as_deref();
+    let local = folders.local_app_data.as_deref();
+    if let Some(home) = home {
+        dirs.push(home.join(".local").join("bin"));
+    }
+    if let Some(local) = local {
+        dirs.push(local.join("agy").join("bin"));
+    }
+    if let Some(app_data) = &folders.app_data {
+        dirs.push(app_data.join("npm"));
+    }
+    if let Some(local) = local {
+        dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+    }
+    if let Some(home) = home {
+        dirs.push(home.join("scoop").join("shims"));
+    }
+    if let Some(local) = local {
+        dirs.push(local.join("pnpm"));
+        dirs.push(local.join("pnpm").join("bin"));
+    }
+    if let Some(home) = home {
+        dirs.push(home.join(".bun").join("bin"));
+    }
+    if let Some(local) = local {
+        dirs.push(local.join("Volta").join("bin"));
+    }
+    if let Some(nvm) = &folders.nvm_symlink {
+        dirs.push(nvm.clone());
+    }
+    if let Some(local) = local {
+        let programs = local.join("Programs");
+        dirs.push(programs.join("nodejs"));
+        dirs.push(programs.join("OpenAI").join("Codex").join("bin"));
+        dirs.push(programs);
+    }
+    if let Some(home) = home {
+        dirs.push(home.join(".opencode").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+    }
+    dirs
+}
+
+/// One environment variable as Windows keeps it in the registry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegValue {
+    pub value: String,
+    /// `REG_EXPAND_SZ`: `%VARS%` in it are expanded when it is read.
+    pub expand: bool,
+}
+
+/// Which environment in the registry: the machine's or the person's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum EnvScope {
+    /// `HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment`.
+    System,
+    /// `HKCU\Environment`.
+    User,
+}
+
+/// Reads the environment Windows keeps in the registry. The daemon reads the real registry;
+/// tests use their own, so nothing is ever written to the person's.
+pub trait EnvRegistry: Send + Sync + std::fmt::Debug {
+    /// The named variable (case is ignored), or `None` when it isn't set.
+    fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue>;
+}
+
+/// An environment held in memory: for tests, which must never write the person's registry.
+#[derive(Debug, Default)]
+pub struct MemoryRegistry {
+    values: std::sync::Mutex<std::collections::HashMap<(EnvScope, String), RegValue>>,
+}
+
+impl MemoryRegistry {
+    /// Sets `name` in `scope` (`expand`: stored as `REG_EXPAND_SZ`).
+    pub fn set(&self, scope: EnvScope, name: &str, value: &str, expand: bool) {
+        self.values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                (scope, name.to_ascii_lowercase()),
+                RegValue {
+                    value: value.to_owned(),
+                    expand,
+                },
+            );
+    }
+
+    /// Removes `name` from `scope`.
+    pub fn remove(&self, scope: EnvScope, name: &str) {
+        self.values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&(scope, name.to_ascii_lowercase()));
+    }
+}
+
+impl EnvRegistry for MemoryRegistry {
+    fn get(&self, scope: EnvScope, name: &str) -> Option<RegValue> {
+        self.values
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(scope, name.to_ascii_lowercase()))
+            .cloned()
+    }
+}
+
+/// Expands each `%NAME%` that `lookup` knows, as `ExpandEnvironmentStrings` does; an unknown
+/// one is kept as written.
+pub fn expand_env_strings(raw: &str, lookup: &dyn Fn(&str) -> Option<String>) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(len) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = &after[..len];
+        match (!name.is_empty()).then(|| lookup(name)).flatten() {
+            Some(value) => {
+                out.push_str(&value);
+                rest = &after[len + 1..];
+            }
+            None => {
+                // The closing `%` may open the next name.
+                out.push('%');
+                out.push_str(name);
+                rest = &after[len..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A variable as a program started now would see it: the person's, else the machine's (each
+/// expanded once), else this process's.
+pub fn registry_var(
+    reg: &dyn EnvRegistry,
+    name: &str,
+    process_env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    [EnvScope::User, EnvScope::System]
+        .into_iter()
+        .find_map(|scope| reg.get(scope, name))
+        .map(|v| {
+            if v.expand {
+                expand_env_strings(&v.value, process_env)
+            } else {
+                v.value
+            }
+        })
+        .or_else(|| process_env(name))
+}
+
+/// The `PATH` a program started now would get, as Windows builds it: the system `Path`, then
+/// the user's, each with its `%VARS%` expanded ([`registry_var`]; `%PATH%` is this process's).
+/// `None` when neither is set.
+pub fn registry_path(
+    reg: &dyn EnvRegistry,
+    process_env: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    let lookup = |name: &str| {
+        if name.eq_ignore_ascii_case("PATH") {
+            process_env(name)
+        } else {
+            registry_var(reg, name, process_env)
+        }
+    };
+    let parts: Vec<String> = [EnvScope::System, EnvScope::User]
+        .into_iter()
+        .filter_map(|scope| reg.get(scope, "Path"))
+        .map(|v| {
+            if v.expand {
+                expand_env_strings(&v.value, &lookup)
+            } else {
+                v.value
+            }
+        })
+        .map(|v| v.trim().trim_matches(';').to_owned())
+        .filter(|v| !v.is_empty())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join(";"))
 }
 
 /// The `bin` folder of nvm's default Node (`~/.nvm/alias/default`: `v22.1.0`, `22`, `lts/*`, …),
@@ -226,12 +476,8 @@ pub fn excluded_roots() -> Vec<PathBuf> {
 }
 
 /// A `PATH` value for a process Tamma starts, with only [`usable_entry`] entries: a relative
-/// entry would otherwise be looked up from the process's working folder (a worktree). Unix
-/// only; Windows keeps its `PATH` as it is.
+/// entry would otherwise be looked up from the process's working folder (a worktree).
 pub fn sanitize(path: &str) -> String {
-    if cfg!(windows) {
-        return path.to_owned();
-    }
     let excluded = excluded_roots();
     let kept: Vec<PathBuf> = split(path)
         .into_iter()
@@ -249,7 +495,57 @@ fn anyone_can_write(dir: &Path) -> bool {
     std::fs::metadata(dir).is_ok_and(|m| m.permissions().mode() & 0o002 != 0)
 }
 
-#[cfg(not(unix))]
+/// Whether the folder's access list lets Everyone, Users or Authenticated Users add a file to
+/// it (or write to it, or change its access or owner): any account on this computer could put
+/// a program there. Deny entries are not subtracted, so a folder that allows such a group and
+/// denies it again is still skipped. A folder whose access list can't be read counts as not
+/// writable, like a missing one on macOS.
+#[cfg(windows)]
+fn anyone_can_write(dir: &Path) -> bool {
+    use windows_permissions::constants::{
+        AccessRights, AceFlags, AceType, SeObjectType::SE_FILE_OBJECT, SecurityInformation,
+    };
+    use windows_permissions::{wrappers, LocalBox, Sid};
+    let Ok(sd) =
+        wrappers::GetNamedSecurityInfo(dir.as_os_str(), SE_FILE_OBJECT, SecurityInformation::Dacl)
+    else {
+        return false;
+    };
+    // Everyone, Users, Authenticated Users.
+    let broad: Vec<LocalBox<Sid>> = ["S-1-1-0", "S-1-5-32-545", "S-1-5-11"]
+        .iter()
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    // `FILE_ADD_FILE` (bit 1) puts a new program in the folder.
+    let write = AccessRights::Bit1
+        | AccessRights::GenericWrite
+        | AccessRights::GenericAll
+        | AccessRights::WriteDac
+        | AccessRights::WriteOwner;
+    // The wrapper panics on an entry type it doesn't know; such a folder is not trusted.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // No access list at all: everyone has full access.
+        let Some(acl) = sd.dacl() else {
+            return true;
+        };
+        (0..acl.len()).filter_map(|i| acl.get_ace(i)).any(|ace| {
+            matches!(
+                ace.ace_type(),
+                AceType::ACCESS_ALLOWED_ACE_TYPE
+                    | AceType::ACCESS_ALLOWED_CALLBACK_ACE_TYPE
+                    | AceType::ACCESS_ALLOWED_OBJECT_ACE_TYPE
+                    | AceType::ACCESS_ALLOWED_CALLBACK_OBJECT_ACE_TYPE
+            ) && !ace.flags().contains(AceFlags::InheritOnly)
+                && ace.mask().intersects(write)
+                && ace
+                    .sid()
+                    .is_some_and(|sid| broad.iter().any(|b| **b == *sid))
+        })
+    }))
+    .unwrap_or(true)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn anyone_can_write(_dir: &Path) -> bool {
     false
 }
@@ -443,7 +739,8 @@ pub const CACHE_AGE: Duration = Duration::from_secs(5);
 /// The shortest time between two login-shell reads, even when asked to read it again now.
 const MIN_REREAD: Duration = Duration::from_secs(1);
 
-/// What a `PATH` is built from. [`Resolver::from_process`] on macOS; tests build their own.
+/// What a `PATH` is built from. [`Resolver::from_process`] on macOS and Windows; tests build
+/// their own.
 #[derive(Debug, Clone)]
 pub struct Resolver {
     /// The `PATH` Tamma was started with.
@@ -456,17 +753,40 @@ pub struct Resolver {
     pub excluded: Vec<PathBuf>,
     pub shell_env: Vec<(&'static str, String)>,
     pub timeout: Duration,
+    /// Windows: the environment in the registry, read for the live `PATH` (in place of a login
+    /// shell) on every refresh.
+    pub registry: Option<Arc<dyn EnvRegistry>>,
+    /// Windows: the folders the install-folder list is built from ([`windows_tool_dirs`]); in
+    /// place of `home` and `npm_prefix`.
+    pub windows: Option<WindowsFolders>,
 }
 
 impl Resolver {
-    /// For this process on macOS. `None` elsewhere: Linux and Windows keep the `PATH` they
-    /// were started with (detection still searches the known folders there).
-    pub fn from_process(excluded: &[PathBuf]) -> Option<Resolver> {
+    /// For this process on macOS (the login shell) and Windows (`registry`: the environment
+    /// in the registry). `None` on Linux, which keeps the `PATH` it was started with (detection
+    /// still searches the known folders there), and on Windows without a registry.
+    pub fn from_process(
+        excluded: &[PathBuf],
+        registry: Option<Arc<dyn EnvRegistry>>,
+    ) -> Option<Resolver> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let inherited = var("PATH");
+        if cfg!(windows) {
+            return registry.map(|registry| Resolver {
+                home: var("USERPROFILE").map(PathBuf::from),
+                shell: None,
+                npm_prefix: var("NPM_CONFIG_PREFIX"),
+                excluded: excluded.to_vec(),
+                shell_env: Vec::new(),
+                inherited,
+                timeout: LOGIN_SHELL_TIMEOUT,
+                registry: Some(registry),
+                windows: Some(WindowsFolders::from_lookup(var)),
+            });
+        }
         if !cfg!(target_os = "macos") {
             return None;
         }
-        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-        let inherited = var("PATH");
         let shell = looks_like_gui_launch(inherited.as_deref())
             .then(|| PathBuf::from(var("SHELL").unwrap_or_else(|| "/bin/zsh".to_owned())));
         Some(Resolver {
@@ -480,37 +800,94 @@ impl Resolver {
                 .collect(),
             inherited,
             timeout: LOGIN_SHELL_TIMEOUT,
+            registry: None,
+            windows: None,
         })
     }
 
-    /// The known install folders for this home.
+    /// Where the person's own `PATH` comes from, for the log: `registry` or `login_shell`.
+    pub fn source(&self) -> &'static str {
+        if self.registry.is_some() {
+            "registry"
+        } else {
+            "login_shell"
+        }
+    }
+
+    /// The known install folders: the Windows ones when [`Self::windows`] is set (with
+    /// `%NVM_SYMLINK%` read from the registry, so an nvm-windows installed since counts), else
+    /// those for this home.
     pub fn known_dirs(&self) -> Vec<PathBuf> {
+        if let Some(folders) = &self.windows {
+            let mut folders = folders.clone();
+            if let Some(reg) = &self.registry {
+                // Only the registry's: this process's is already in `folders`.
+                let set = [EnvScope::User, EnvScope::System]
+                    .into_iter()
+                    .find_map(|scope| reg.get(scope, "NVM_SYMLINK"))
+                    .map(|v| {
+                        if v.expand {
+                            expand_env_strings(&v.value, &process_var)
+                        } else {
+                            v.value
+                        }
+                    });
+                if let Some(nvm) = set
+                    .map(|v| v.trim().trim_matches('"').to_owned())
+                    .filter(|v| !v.is_empty())
+                {
+                    folders.nvm_symlink = Some(PathBuf::from(nvm));
+                }
+            }
+            return windows_tool_dirs(&folders);
+        }
         known_tool_dirs(self.home.as_deref(), self.npm_prefix.as_deref())
     }
 
-    /// Reads the login shell (when there is one to read) and merges.
-    pub fn resolve(&self) -> ToolPath {
-        let login_shell = match (&self.shell, &self.home) {
+    /// Reads the person's own `PATH`: the registry's when there is one, else the login
+    /// shell's (when there is one to read).
+    fn read_live(&self) -> LoginShell {
+        if let Some(reg) = &self.registry {
+            return match registry_path(reg.as_ref(), &process_var) {
+                Some(path) => LoginShell::Found(path),
+                None => LoginShell::Failed("no Path in the registry"),
+            };
+        }
+        match (&self.shell, &self.home) {
             (Some(shell), Some(home)) => {
                 read_login_shell(shell, home, &self.shell_env, self.timeout)
             }
             (Some(_), None) => LoginShell::Failed("no home folder"),
             (None, _) => LoginShell::Skipped,
-        };
-        let login = match &login_shell {
+        }
+    }
+
+    fn merged(&self, live: &LoginShell) -> Vec<PathBuf> {
+        let login = match live {
             LoginShell::Found(p) => Some(p.as_str()),
             _ => None,
         };
+        merge(
+            login,
+            self.inherited.as_deref(),
+            &self.known_dirs(),
+            &self.excluded,
+        )
+    }
+
+    /// Reads the person's own `PATH` (login shell or registry) and merges.
+    pub fn resolve(&self) -> ToolPath {
+        let login_shell = self.read_live();
         ToolPath {
-            entries: merge(
-                login,
-                self.inherited.as_deref(),
-                &self.known_dirs(),
-                &self.excluded,
-            ),
+            entries: self.merged(&login_shell),
             login_shell,
         }
     }
+}
+
+/// A variable of this process, unset when empty.
+fn process_var(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
 #[cfg(unix)]
@@ -596,8 +973,9 @@ impl ToolPathCache {
         }
     }
 
-    /// Merges again with the last login-shell `PATH`, without running the shell: picks up an
-    /// install folder created since, at once. Never waits: when a read is in progress, does
+    /// Merges again with the last login-shell `PATH`, without running the shell (the registry,
+    /// on Windows, is read again: that is quick): picks up an install folder created since, or a
+    /// `Path` an installer just changed, at once. Never waits: when a read is in progress, does
     /// nothing. Returns whether the `PATH` changed.
     pub fn quick_refresh(&self) -> bool {
         let Ok(mut last) = self.last.try_lock() else {
@@ -606,22 +984,18 @@ impl ToolPathCache {
         let Some((at, old)) = last.as_ref() else {
             return false;
         };
-        let login = match &old.login_shell {
-            LoginShell::Found(p) => Some(p.as_str()),
-            _ => None,
+        let live = if self.resolver.registry.is_some() {
+            self.resolver.read_live()
+        } else {
+            old.login_shell.clone()
         };
-        let entries = merge(
-            login,
-            self.resolver.inherited.as_deref(),
-            &self.resolver.known_dirs(),
-            &self.resolver.excluded,
-        );
+        let entries = self.resolver.merged(&live);
         if entries == old.entries {
             return false;
         }
         let path = ToolPath {
             entries,
-            login_shell: old.login_shell.clone(),
+            login_shell: live,
         };
         if let Some(joined) = path.joined() {
             *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(joined);
@@ -926,6 +1300,8 @@ mod tests {
             excluded: vec![],
             shell_env: vec![],
             timeout: Duration::from_secs(5),
+            registry: None,
+            windows: None,
         }
     }
 
@@ -1057,6 +1433,306 @@ mod tests {
         assert_eq!(
             sanitize(".:bin:/usr/bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/bin"),
             "/usr/bin:/bin"
+        );
+    }
+}
+
+/// The registry `PATH` and its `%VARS%`, on any system (nothing here touches a real registry).
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    fn env(name: &str) -> Option<String> {
+        match name.to_ascii_uppercase().as_str() {
+            "USERPROFILE" => Some(r"C:\Users\dev".into()),
+            "SYSTEMROOT" => Some(r"C:\Windows".into()),
+            "PATH" => Some(r"C:\inherited".into()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn expands_known_variables_and_keeps_unknown_ones() {
+        let lookup = |n: &str| env(n);
+        assert_eq!(
+            expand_env_strings(r"%USERPROFILE%\.local\bin", &lookup),
+            r"C:\Users\dev\.local\bin"
+        );
+        assert_eq!(
+            expand_env_strings(r"%systemroot%\system32;%NOPE%\x;100%;%%", &lookup),
+            r"C:\Windows\system32;%NOPE%\x;100%;%%"
+        );
+        // An unknown name's closing `%` can open the next one.
+        assert_eq!(
+            expand_env_strings(r"%NOPE%USERPROFILE%", &lookup),
+            r"%NOPEC:\Users\dev"
+        );
+        assert_eq!(expand_env_strings("no vars", &lookup), "no vars");
+    }
+
+    #[test]
+    fn registry_path_is_system_then_user_with_variables_expanded() {
+        let reg = MemoryRegistry::default();
+        assert_eq!(registry_path(&reg, &env), None);
+        reg.set(
+            EnvScope::System,
+            "Path",
+            r"%SystemRoot%\system32;C:\Program Files\Git\cmd;",
+            true,
+        );
+        // nvm-windows: its variables live in the registry too, and may be newer than Tamma.
+        reg.set(EnvScope::User, "NVM_SYMLINK", r"C:\nvm4w\nodejs", false);
+        reg.set(
+            EnvScope::User,
+            "PATH",
+            r"%USERPROFILE%\.local\bin;%NVM_SYMLINK%;%PATH%",
+            true,
+        );
+        assert_eq!(
+            registry_path(&reg, &env).as_deref(),
+            Some(
+                r"C:\Windows\system32;C:\Program Files\Git\cmd;C:\Users\dev\.local\bin;C:\nvm4w\nodejs;C:\inherited"
+            )
+        );
+        // REG_SZ is taken as written.
+        reg.set(EnvScope::User, "Path", r"%USERPROFILE%\bin", false);
+        assert!(registry_path(&reg, &env)
+            .unwrap()
+            .ends_with(r";%USERPROFILE%\bin"));
+        reg.remove(EnvScope::System, "Path");
+        assert_eq!(
+            registry_path(&reg, &env).as_deref(),
+            Some(r"%USERPROFILE%\bin")
+        );
+        // The person's variable wins over the machine's, then this process's.
+        reg.set(EnvScope::System, "TOOLS", r"C:\machine", false);
+        assert_eq!(
+            registry_var(&reg, "TOOLS", &env).as_deref(),
+            Some(r"C:\machine")
+        );
+        reg.set(EnvScope::User, "tools", r"%USERPROFILE%\mine", true);
+        assert_eq!(
+            registry_var(&reg, "TOOLS", &env).as_deref(),
+            Some(r"C:\Users\dev\mine")
+        );
+        assert_eq!(
+            registry_var(&reg, "USERPROFILE", &env).as_deref(),
+            Some(r"C:\Users\dev")
+        );
+    }
+
+    #[test]
+    fn windows_folders_come_from_the_environment() {
+        let folders = WindowsFolders::from_lookup(|k| match k {
+            "USERPROFILE" => Some(r"C:\Users\dev".into()),
+            "APPDATA" => Some(" ".into()),
+            "NVM_SYMLINK" => Some(r#""C:\nvm4w\nodejs""#.into()),
+            _ => None,
+        });
+        assert_eq!(folders.user_profile, Some(PathBuf::from(r"C:\Users\dev")));
+        assert_eq!(folders.app_data, None);
+        assert_eq!(folders.nvm_symlink, Some(PathBuf::from(r"C:\nvm4w\nodejs")));
+        assert!(windows_tool_dirs(&WindowsFolders::default()).is_empty());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    fn folders(root: &Path) -> WindowsFolders {
+        WindowsFolders {
+            user_profile: Some(root.join("home")),
+            app_data: Some(root.join("roaming")),
+            local_app_data: Some(root.join("local")),
+            npm_prefix: Some(root.join("npm-prefix")),
+            nvm_symlink: Some(root.join("nvm4w").join("nodejs")),
+        }
+    }
+
+    fn resolver(root: &Path, registry: Arc<MemoryRegistry>) -> Resolver {
+        Resolver {
+            inherited: None,
+            home: None,
+            shell: None,
+            npm_prefix: None,
+            excluded: vec![],
+            shell_env: vec![],
+            timeout: Duration::from_secs(1),
+            registry: Some(registry),
+            windows: Some(folders(root)),
+        }
+    }
+
+    #[test]
+    fn windows_every_install_location_is_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (home, roaming, local) = (root.join("home"), root.join("roaming"), root.join("local"));
+        let want = [
+            root.join("npm-prefix"),
+            home.join(r".local\bin"),
+            local.join(r"agy\bin"),
+            roaming.join("npm"),
+            local.join(r"Microsoft\WinGet\Links"),
+            home.join(r"scoop\shims"),
+            local.join("pnpm"),
+            local.join(r"pnpm\bin"),
+            home.join(r".bun\bin"),
+            local.join(r"Volta\bin"),
+            root.join(r"nvm4w\nodejs"),
+            local.join(r"Programs\nodejs"),
+            local.join(r"Programs\OpenAI\Codex\bin"),
+            local.join("Programs"),
+            home.join(r".opencode\bin"),
+            home.join(r".cargo\bin"),
+        ];
+        assert_eq!(windows_tool_dirs(&folders(&root)), want);
+        let cache = ToolPathCache::new(resolver(&root, Arc::default()));
+        // Only folders that exist are searched.
+        assert!(cache.refresh(Duration::ZERO).path.entries.is_empty());
+        for dir in &want {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        assert!(cache.quick_refresh());
+        assert_eq!(cache.refresh(CACHE_AGE).path.entries, want);
+        assert_eq!(cache.watched_dirs(), want);
+    }
+
+    #[test]
+    fn windows_a_registry_path_changed_after_start_is_picked_up() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (system, old, new) = (
+            root.join("system"),
+            root.join(r"old\bin"),
+            root.join(r"new\bin"),
+        );
+        let reg = Arc::new(MemoryRegistry::default());
+        reg.set(
+            EnvScope::System,
+            "Path",
+            &system.display().to_string(),
+            false,
+        );
+        reg.set(
+            EnvScope::User,
+            "TAMMA_TEST_TOOLS",
+            &root.join("old").display().to_string(),
+            false,
+        );
+        reg.set(EnvScope::User, "Path", r"%TAMMA_TEST_TOOLS%\bin", true);
+        let cache = ToolPathCache::new(resolver(&root, reg.clone()));
+        let first = cache.refresh(Duration::ZERO);
+        assert_eq!(first.path.login_shell.outcome(), "found");
+        assert_eq!(cache.resolver().source(), "registry");
+        assert_eq!(first.path.entries[..2], [system.clone(), old.clone()]);
+
+        // An installer adds its folder to the user Path (and broadcasts WM_SETTINGCHANGE).
+        reg.set(
+            EnvScope::User,
+            "Path",
+            &format!(r"%TAMMA_TEST_TOOLS%\bin;{}", new.display()),
+            true,
+        );
+        // A burst of checks shares one read; "Check again" reads it again.
+        assert!(!cache.refresh(CACHE_AGE).fresh);
+        std::thread::sleep(MIN_REREAD);
+        let again = cache.refresh(Duration::ZERO);
+        assert!(again.fresh && again.changed);
+        assert_eq!(
+            again.path.entries[..3],
+            [system.clone(), old.clone(), new.clone()]
+        );
+        assert!(cache
+            .current()
+            .unwrap()
+            .contains(&*new.display().to_string()));
+
+        // A missing tool reads the registry again at once, without waiting.
+        reg.set(
+            EnvScope::User,
+            "TAMMA_TEST_TOOLS",
+            &root.join("moved").display().to_string(),
+            false,
+        );
+        assert!(cache.quick_refresh());
+        assert!(cache
+            .current()
+            .unwrap()
+            .contains(&*root.join(r"moved\bin").display().to_string()));
+        assert!(!cache.quick_refresh());
+    }
+
+    fn with_acl(dir: &Path, sddl: &str) {
+        use windows_permissions::constants::{SeObjectType::SE_FILE_OBJECT, SecurityInformation};
+        use windows_permissions::{wrappers, LocalBox, SecurityDescriptor};
+        std::fs::create_dir_all(dir).unwrap();
+        let sd: LocalBox<SecurityDescriptor> = sddl.parse().unwrap();
+        wrappers::SetNamedSecurityInfo(
+            dir.as_os_str(),
+            SE_FILE_OBJECT,
+            SecurityInformation::Dacl | SecurityInformation::ProtectedDacl,
+            None,
+            None,
+            Some(sd.dacl().unwrap()),
+            None,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn windows_a_folder_any_account_can_add_files_to_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        // The owner keeps full access, so the folders can be removed.
+        let owner = "(A;OICI;FA;;;OW)";
+        for (name, extra, skipped) in [
+            ("everyone", "(A;OICI;FA;;;WD)", true),
+            ("users-add-file", "(A;OICI;0x2;;;BU)", true),
+            ("authenticated-modify", "(A;OICI;0x1301bf;;;AU)", true),
+            ("users-generic-write", "(A;;GW;;;BU)", true),
+            ("users-change-access", "(A;;WD;;;BU)", true),
+            ("users-read", "(A;OICI;0x1200a9;;;BU)", false),
+            // Like C:\ itself: a group may make folders, not files.
+            ("authenticated-add-folder", "(A;;0x4;;;AU)", false),
+            // Only for what is created inside, not the folder.
+            ("authenticated-inherit-only", "(A;OICIIO;FA;;;AU)", false),
+            ("owner-only", "", false),
+        ] {
+            let dir = root.join(name);
+            with_acl(&dir, &format!("D:P{owner}{extra}"));
+            assert_eq!(anyone_can_write(&dir), skipped, "{name}");
+            assert_eq!(usable_entry(&dir, &[]), !skipped, "{name}");
+        }
+        // A folder that isn't there has no access list to read.
+        assert!(!anyone_can_write(&root.join("missing")));
+        assert_eq!(
+            merge(
+                Some(&format!(
+                    "{};{}",
+                    root.join("everyone").display(),
+                    root.join("owner-only").display()
+                )),
+                None,
+                &[],
+                &[],
+            ),
+            vec![root.join("owner-only")]
+        );
+    }
+
+    #[test]
+    fn windows_relative_project_and_tamma_entries_are_dropped() {
+        let tamma = PathBuf::from(r"C:\Users\dev\.tamma");
+        let login = r".;bin;node_modules\.bin;C:\Users\dev\app\node_modules\.bin;C:\Users\dev\.tamma\worktrees\x\bin;\rooted;C:relative;C:\Users\dev\..\dev\bin;C:\Tools\bin";
+        assert_eq!(
+            merge(Some(login), None, &[], &[tamma]),
+            vec![PathBuf::from(r"C:\Tools\bin")]
+        );
+        assert_eq!(
+            sanitize(r".;bin;C:\Tools\bin;C:\Users\dev\app\node_modules\.bin;C:\Other"),
+            r"C:\Tools\bin;C:\Other"
         );
     }
 }

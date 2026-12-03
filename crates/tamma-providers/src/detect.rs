@@ -167,14 +167,25 @@ fn home_from_env(env: &[(String, String)], is_windows: bool) -> Option<PathBuf> 
         .map(PathBuf::from)
 }
 
-/// Windows executable extensions from `PATHEXT`, normalized to lowercase with leading dot.
+/// What Tamma can start on Windows: programs and the batch files Rust runs through `cmd.exe`
+/// with its arguments escaped. A PowerShell (`.ps1`), VBScript or JScript file in `PATHEXT` is
+/// not: Windows itself only opens those, it doesn't run them.
+const LAUNCHABLE_EXTS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+
+/// Windows executable extensions from `PATHEXT` that Tamma can start ([`LAUNCHABLE_EXTS`]), in
+/// `PATHEXT` order, normalized to lowercase with a leading dot; any missing one is added after.
 pub fn windows_pathext(env: &[(String, String)]) -> Vec<String> {
     let raw = env_lookup(env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
-    let mut exts: Vec<String> = raw
+    let mut exts: Vec<String> = Vec::new();
+    for ext in raw
         .split(';')
         .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| s.starts_with('.') && s.len() > 1)
-        .collect();
+        .filter(|s| LAUNCHABLE_EXTS.contains(&s.as_str()))
+    {
+        if !exts.contains(&ext) {
+            exts.push(ext);
+        }
+    }
     for fallback in [".exe", ".cmd", ".bat", ".com"] {
         if !exts.iter().any(|e| e == fallback) {
             exts.push(fallback.to_owned());
@@ -200,55 +211,24 @@ pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> 
     out
 }
 
-/// Extra standard CLI installation directories checked after `PATH`.
+/// Extra standard CLI installation directories checked after `PATH`: the same fixed folders
+/// the daemon's tool `PATH` has ([`tamma_core::tool_path::windows_tool_dirs`] on Windows,
+/// [`tamma_core::tool_path::known_tool_dirs`] elsewhere), each with the npm prefix.
 ///
-/// Packaged macOS/Windows desktop apps often inherit a minimal `PATH` that omits Homebrew,
-/// npm global shims, Volta, pnpm, Bun, Cargo, or Scoop.
+/// Packaged macOS/Windows desktop apps often inherit a minimal or stale `PATH` that omits
+/// Homebrew, npm global shims, Volta, pnpm, Bun, Cargo, WinGet or Scoop.
 pub fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    if let Some(prefix) = env_lookup(env, "NPM_CONFIG_PREFIX") {
-        let prefix = PathBuf::from(prefix);
-        dirs.push(if is_windows {
-            prefix
-        } else {
-            prefix.join("bin")
-        });
-    }
-    if let Some(home) = home_from_env(env, is_windows) {
-        dirs.push(home.join(".opencode").join("bin"));
-    }
+    let home = home_from_env(env, is_windows);
     if is_windows {
-        if let Some(app_data) = env_lookup(env, "APPDATA") {
-            dirs.push(PathBuf::from(app_data).join("npm"));
-        }
-        if let Some(local_app_data) = env_lookup(env, "LOCALAPPDATA") {
-            let base = PathBuf::from(local_app_data);
-            dirs.push(
-                base.join("Programs")
-                    .join("OpenAI")
-                    .join("Codex")
-                    .join("bin"),
-            );
-            dirs.push(base.join("Programs"));
-            dirs.push(base.join("Programs").join("nodejs"));
-            dirs.push(base.join("pnpm"));
-            dirs.push(base.join("Volta").join("bin"));
-        }
-        if let Some(home) = home_from_env(env, true) {
-            dirs.push(home.join(".local").join("bin"));
-            dirs.push(home.join(".bun").join("bin"));
-            dirs.push(home.join("scoop").join("shims"));
-            dirs.push(home.join(".cargo").join("bin"));
-        }
-    } else {
-        // `known_tool_dirs` adds the npm prefix and `~/.opencode/bin` itself.
-        dirs.clear();
-        dirs.extend(tamma_core::tool_path::known_tool_dirs(
-            home_from_env(env, false).as_deref(),
-            env_lookup(env, "NPM_CONFIG_PREFIX"),
-        ));
+        let folders = tamma_core::tool_path::WindowsFolders::from_lookup(|k| {
+            if k == "USERPROFILE" {
+                return home.as_ref().map(|h| h.display().to_string());
+            }
+            env_lookup(env, k).map(str::to_owned)
+        });
+        return tamma_core::tool_path::windows_tool_dirs(&folders);
     }
-    dirs
+    tamma_core::tool_path::known_tool_dirs(home.as_deref(), env_lookup(env, "NPM_CONFIG_PREFIX"))
 }
 
 fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool {
@@ -350,6 +330,18 @@ pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// A PowerShell script (`name.ps1`) in one of `dirs`, for a tool nothing Tamma can start was
+/// found for: Windows only opens such a file, so it is named, never run. npm puts a `.cmd`
+/// beside each one, which is what Tamma runs.
+pub fn powershell_script_in(name: &str, dirs: &[PathBuf]) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+        return None;
+    }
+    dirs.iter()
+        .map(|d| d.join(format!("{name}.ps1")))
+        .find(|p| p.is_file())
 }
 
 /// Logs where a tool was found, or that it wasn't and every folder looked in, once per change
@@ -777,6 +769,14 @@ pub fn detect_account(
             "No CLI binary configured for this driver.".to_owned()
         } else if override_clean.is_some() && searched.len() == 1 {
             format!("`{binary_name}` was not found.")
+        } else if let Some(script) = cfg!(windows)
+            .then(|| powershell_script_in(&binary_name, &searched))
+            .flatten()
+        {
+            format!(
+                "`{binary_name}` is installed only as a PowerShell script ({}), which Tamma can't start. Install its `.exe` or `.cmd` version.",
+                script.display()
+            )
         } else {
             format!("`{binary_name}` was not found in any of the folders Tamma looked in.")
         };
@@ -1224,6 +1224,209 @@ example   small-model  16K      4K       no        no";
         std::fs::write(&exe, b"MZ").unwrap();
         let found_exe = resolve_executable_in_env("codex", &env, true);
         assert_eq!(found_exe, Some(exe));
+    }
+
+    /// `PATHEXT` order decides between the programs Tamma can start; a `.ps1` (npm writes one
+    /// beside each `.cmd`) or `.js` is never what runs, even when `PATHEXT` lists it first.
+    #[test]
+    fn windows_pathext_order_with_powershell_shims_prefers_cmd_or_exe() {
+        let env = vec![("PATHEXT".into(), ".PS1;.CMD;.JS;.EXE;.cmd".into())];
+        assert_eq!(windows_pathext(&env), [".cmd", ".exe", ".bat", ".com"]);
+        let tmp = tempfile::tempdir().unwrap();
+        let npm = tmp.path().canonicalize().unwrap().join("npm");
+        std::fs::create_dir_all(&npm).unwrap();
+        std::fs::write(npm.join("claude.ps1"), "Write-Output 1.0.0\r\n").unwrap();
+        std::fs::write(npm.join("claude.js"), "console.log('1.0.0')\n").unwrap();
+        let env = vec![
+            ("PATH".into(), npm.display().to_string()),
+            ("PATHEXT".into(), ".PS1;.JS;.EXE;.CMD".into()),
+        ];
+        assert_eq!(resolve_executable_in_env("claude", &env, true), None);
+        assert_eq!(
+            resolve_executable_in_env(&npm.join("claude.ps1").display().to_string(), &env, true),
+            None
+        );
+        // Named in the detail instead.
+        assert_eq!(
+            powershell_script_in("claude", &search_dirs(&env, true)),
+            Some(npm.join("claude.ps1"))
+        );
+        assert_eq!(
+            powershell_script_in("..\\claude", std::slice::from_ref(&npm)),
+            None
+        );
+        std::fs::write(npm.join("claude.cmd"), "@echo off\r\n").unwrap();
+        assert_eq!(
+            resolve_executable_in_env("claude", &env, true),
+            Some(npm.join("claude.cmd"))
+        );
+        std::fs::write(npm.join("claude.exe"), b"MZ").unwrap();
+        assert_eq!(
+            resolve_executable_in_env("claude", &env, true),
+            Some(npm.join("claude.exe"))
+        );
+    }
+
+    /// Every Windows install folder is searched, and Claude Code (native: `.local\bin`),
+    /// Antigravity (`agy`'s installer: `%LOCALAPPDATA%\agy\bin`) and Codex (npm: `codex.cmd`) are
+    /// found there with only the system folders on `PATH`.
+    #[test]
+    fn windows_each_install_folder_is_searched() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let env = vec![
+            (
+                "USERPROFILE".into(),
+                root.join("home").display().to_string(),
+            ),
+            ("APPDATA".into(), root.join("roaming").display().to_string()),
+            (
+                "LOCALAPPDATA".into(),
+                root.join("local").display().to_string(),
+            ),
+            (
+                "NVM_SYMLINK".into(),
+                root.join("nvm4w").join("nodejs").display().to_string(),
+            ),
+            ("PATH".into(), root.join("system32").display().to_string()),
+        ];
+        let dirs = extra_search_dirs(&env, true);
+        assert_eq!(
+            dirs,
+            tamma_core::tool_path::windows_tool_dirs(
+                &tamma_core::tool_path::WindowsFolders::from_lookup(|k| {
+                    env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+                })
+            )
+        );
+        for (i, dir) in dirs.iter().enumerate() {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join(format!("tool-{i}.exe")), b"MZ").unwrap();
+        }
+        for (i, dir) in dirs.iter().enumerate() {
+            assert_eq!(
+                resolve_executable_in_env(&format!("tool-{i}"), &env, true),
+                Some(dir.join(format!("tool-{i}.exe"))),
+                "{}",
+                dir.display()
+            );
+        }
+        let local_bin = root.join("home").join(".local").join("bin");
+        let agy_bin = root.join("local").join("agy").join("bin");
+        let npm = root.join("roaming").join("npm");
+        std::fs::write(local_bin.join("claude.exe"), b"MZ").unwrap();
+        std::fs::write(agy_bin.join("agy.exe"), b"MZ").unwrap();
+        std::fs::write(npm.join("codex.cmd"), "@echo off\r\n").unwrap();
+        for (name, want) in [
+            ("claude", local_bin.join("claude.exe")),
+            ("agy", agy_bin.join("agy.exe")),
+            ("codex", npm.join("codex.cmd")),
+        ] {
+            assert_eq!(resolve_executable_in_env(name, &env, true), Some(want));
+        }
+    }
+
+    /// A program planted in a project (its folder, `bin`, `node_modules\.bin`, a relative
+    /// `PATH` entry or a relative path set by hand) is never what Tamma runs on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn windows_a_program_planted_in_the_project_is_never_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path().canonicalize().unwrap().join("project");
+        for rel in [
+            r"claude.exe",
+            r"bin\claude.exe",
+            r"node_modules\.bin\claude.cmd",
+        ] {
+            let p = project.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"MZ").unwrap();
+        }
+        let path = format!(
+            r".;bin;node_modules\.bin;{}",
+            project.join(r"node_modules\.bin").display()
+        );
+        let env = vec![("PATH".to_owned(), path)];
+        let dirs = search_dirs(&env, true);
+        assert!(!dirs.iter().any(|d| d.starts_with(&project)), "{dirs:?}");
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let found = detect_driver(
+            &DriverKind::ClaudeAgent,
+            None,
+            &env,
+            Some(&project),
+            0,
+            &pids,
+        );
+        assert!(!found.installed, "{found:?}");
+        for rel in [r".\claude.exe", r"bin\claude.exe", "claude.exe"] {
+            assert_eq!(resolve_executable_in_env(rel, &env, true), None, "{rel}");
+        }
+    }
+
+    /// An npm `.cmd` shim is started through `cmd.exe` by Rust's standard library, which
+    /// escapes each argument for it (CVE-2024-24576): `&`, `|`, `"`, `%`, `^`, `<`, `!` reach
+    /// the program as written and run nothing, and an argument it can't escape (a line break)
+    /// is refused rather than sent.
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_shim_passes_metacharacters_through_safely() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("npm prefix");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = tmp.path().join("echo_args.rs");
+        std::fs::write(
+            &source,
+            "fn main() { for a in std::env::args().skip(1) { println!(\"{a:?}\"); } }",
+        )
+        .unwrap();
+        assert!(Command::new("rustc")
+            .arg(&source)
+            .arg("-o")
+            .arg(dir.join("echo-args.exe"))
+            .status()
+            .unwrap()
+            .success());
+        // What npm writes for a package's program.
+        let shim = dir.join("tool.cmd");
+        std::fs::write(&shim, "@ECHO off\r\n\"%~dp0echo-args.exe\" %*\r\n").unwrap();
+        let marker = tmp.path().join("injected.txt");
+        let args: Vec<String> = vec![
+            "a&b".into(),
+            "c|d".into(),
+            r#"say "hi""#.into(),
+            "100%".into(),
+            "%PATH%".into(),
+            "%%cd:~,%".into(),
+            "^caret".into(),
+            "<in> >out".into(),
+            "!bang!".into(),
+            r"trailing\".into(),
+            "two  spaces".into(),
+            String::new(),
+            format!("x & echo INJECTED> \"{}\"", marker.display()),
+            format!("\" & echo INJECTED> \"{}\" & \"", marker.display()),
+        ];
+        let out = build_command_no_window(&shim.display().to_string(), &args, &[])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let got: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        let want: Vec<String> = args.iter().map(|a| format!("{a:?}")).collect();
+        assert_eq!(got, want);
+        assert!(!marker.exists(), "an argument ran a command");
+        // A line break would end the command line early: refused, nothing started.
+        let err = build_command_no_window(
+            &shim.display().to_string(),
+            &["one\r\necho INJECTED".to_owned()],
+            &[],
+        )
+        .output()
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 
     #[cfg(unix)]

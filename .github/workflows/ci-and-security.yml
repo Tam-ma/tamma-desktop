@@ -245,6 +245,8 @@ jobs:
       - run: cargo clippy --locked -p tamma-core -p tammad --all-targets -- -D warnings
       - run: cargo test --locked -p tamma-core
       - run: cargo test --locked -p tammad --lib
+      # Windows tool lookup: install folders, PATHEXT, .cmd shims and their argument escaping.
+      - run: cargo test --locked -p tamma-providers --lib detect::tests::windows
 
   # apps/desktop/src-tauri is its own Cargo project (not a workspace member).
   # Two static jobs (not a matrix) so the Windows check is always created and
