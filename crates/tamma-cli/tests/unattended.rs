@@ -563,9 +563,10 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
     assert!(stored
         .windows(free_seat.len())
         .any(|w| w == free_seat.as_bytes()));
-    for secret in keys.iter().chain(&argv_secrets).chain(&seats) {
+    // Messages name the secret by its position only, never its value.
+    for (n, secret) in keys.iter().chain(&argv_secrets).chain(&seats).enumerate() {
         for out in &outputs {
-            assert!(!out.contains(secret), "{secret} leaked to CLI output");
+            assert!(!out.contains(secret), "secret #{n} leaked to CLI output");
         }
         for file in &files {
             if *file == session && seats.contains(secret) {
@@ -574,7 +575,7 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
             let bytes = std::fs::read(file).unwrap();
             assert!(
                 !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
-                "{secret} leaked into {}",
+                "secret #{n} leaked into {}",
                 file.display()
             );
         }
