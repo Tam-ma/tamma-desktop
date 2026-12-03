@@ -92,6 +92,7 @@ impl KeychainItems for SystemKeychainItems {
     fn exists(&self, service: &str, deadline: std::time::Instant) -> Lookup {
         #[cfg(target_os = "macos")]
         {
+            tamma_core::os_keychain::forbid_in_tests("existing sign-in lookup");
             macos_item_exists(service, deadline)
         }
         #[cfg(not(target_os = "macos"))]

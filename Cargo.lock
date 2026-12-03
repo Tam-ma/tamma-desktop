@@ -3722,6 +3722,7 @@ name = "tammad"
 version = "0.1.27"
 dependencies = [
  "bytes",
+ "core-foundation 0.10.1",
  "ed25519-dalek",
  "embed-resource",
  "futures-util",
@@ -3732,6 +3733,8 @@ dependencies = [
  "mdns-sd",
  "notify",
  "rusqlite",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2",

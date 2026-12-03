@@ -21,6 +21,7 @@ struct StopOnDrop<'a>(&'a Path);
 impl Drop for StopOnDrop<'_> {
     fn drop(&mut self) {
         let _ = Command::new(env!("CARGO_BIN_EXE_tammad"))
+            .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
             .args(["stop", "--home"])
             .arg(self.0)
             .env_remove("TAMMA_HOME")
@@ -37,6 +38,7 @@ impl Drop for StopOnDrop<'_> {
 #[allow(clippy::zombie_processes)]
 async fn spawn_under_parent(home: &Path, extra: &str) -> Child {
     let mut parent = Command::new("cmd")
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .raw_arg(format!(
             "/d /s /c \"\"%TAMMA_TEST_TAMMAD%\" run --home \"%TAMMA_TEST_HOME%\" {extra}\""
         ))
