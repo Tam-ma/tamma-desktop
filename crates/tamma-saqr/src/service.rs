@@ -320,6 +320,42 @@ fn same_digest(a: &str, b: &str) -> bool {
 /// SHA-256 (base64url) of a command's method and canonical params: object keys sorted at every
 /// level, no whitespace. Stored with each receipt so a reused command id can be told apart
 /// from a retry of the same command.
+/// Reads whose results are never stored: running one again is harmless, so they take no
+/// reservation and leave no receipt.
+fn unrecorded_read(method: &str) -> bool {
+    matches!(
+        method,
+        "events.resume"
+            | "quota.read"
+            | "remote.ping"
+            | "thread.list"
+            | "thread.read"
+            | "workflow.list"
+            | "workflow.read"
+            | "inbox.list"
+            | "diff.read"
+    )
+}
+
+/// Turns reservations into their "interrupted" receipts: all of them (`None`, at open) or one
+/// `(device_id, command_id)` whose command is no longer running. Returns how many it settled.
+fn settle_reservations(conn: &Connection, only: Option<(&str, &str)>) -> Result<usize> {
+    let (device, command) = only.unzip();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "INSERT OR IGNORE INTO receipts (device_id, command_id, generation, receipt, created_at, request_digest)
+         SELECT device_id, command_id, generation, receipt, created_at, request_digest FROM reservations
+         WHERE ?1 IS NULL OR (device_id = ?1 AND command_id = ?2)",
+        params![device, command],
+    )?;
+    let settled = tx.execute(
+        "DELETE FROM reservations WHERE ?1 IS NULL OR (device_id = ?1 AND command_id = ?2)",
+        params![device, command],
+    )?;
+    tx.commit()?;
+    Ok(settled)
+}
+
 fn request_digest(method: &str, params: &Value) -> String {
     fn canonical(v: &Value, out: &mut String) {
         match v {
@@ -363,6 +399,25 @@ struct InFlightClaim<'a> {
     saqr: &'a Saqr,
     key: (String, String),
     flight: Arc<InFlight>,
+    /// Whether the command leaves a receipt, and so holds a durable reservation.
+    recorded: bool,
+}
+
+impl InFlightClaim<'_> {
+    /// Drops the reservation of a command that ended with an error, so the same id may be
+    /// sent again. Best effort: a reservation left behind only turns a retry into
+    /// `COMMAND.INTERRUPTED`, never into a second run.
+    fn release_reservation(&self) {
+        if !self.recorded {
+            return;
+        }
+        if let Ok(conn) = self.saqr.db() {
+            let _ = conn.execute(
+                "DELETE FROM reservations WHERE device_id = ?1 AND command_id = ?2",
+                params![self.key.0, self.key.1],
+            );
+        }
+    }
 }
 
 impl Drop for InFlightClaim<'_> {
@@ -567,6 +622,8 @@ impl Saqr {
         restrict_dir(&cfg.dir);
         let root = RootKey::load_or_create(&cfg.dir)?;
         let conn = store::open(&cfg.dir.join("saqr.sqlite"))?;
+        // Nothing runs yet in this process: every reservation is from one that stopped mid-run.
+        settle_reservations(&conn, None)?;
         let now = (cfg.clock)();
         let identity = match conn
             .query_row(
@@ -2369,7 +2426,9 @@ impl Saqr {
     /// The checks and the receipt lookup run under the `saqr.sqlite` lock, which is released
     /// before the command executes, so a slow command never blocks revoke, pairing, other
     /// sessions or a re-entrant Saqr call. An in-flight claim keeps a concurrent duplicate from
-    /// running twice: it waits, then sees the first command's receipt.
+    /// running twice: it waits, then sees the first command's receipt. A durable reservation
+    /// does the same across a crash or an executor panic: the duplicate gets
+    /// `COMMAND.INTERRUPTED`, never a second run.
     fn commit(&self, command: &RemoteCommand, now: u64) -> Result<Value> {
         let digest = request_digest(&command.method, &command.params);
         loop {
@@ -2429,6 +2488,12 @@ impl Saqr {
                         ));
                     }
                     let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                    if receipt["status"] == "interrupted" {
+                        return Err(SaqrError::conflict(
+                            codes::COMMAND_INTERRUPTED,
+                            "this command stopped before it finished, so its outcome is unknown; refresh, then send it again with a new command id",
+                        ));
+                    }
                     receipt["duplicate"] = json!(true);
                     return Ok(receipt);
                 }
@@ -2465,6 +2530,26 @@ impl Saqr {
                     // Check again from the top: the first run's receipt, or a revoke.
                     continue;
                 }
+                let recorded = !unrecorded_read(&command.method);
+                if recorded {
+                    // A reservation with nothing running: an earlier run stopped mid-way.
+                    if settle_reservations(&conn, Some((&key.0, &key.1)))? > 0 {
+                        continue;
+                    }
+                    let interrupted = json!({
+                        "commandId": command.command_id,
+                        "deviceId": command.device_id,
+                        "status": "interrupted",
+                        "origin": command.origin,
+                        "committedAt": now,
+                        "result": null,
+                        "duplicate": false,
+                    });
+                    conn.execute(
+                        "INSERT INTO reservations (device_id, command_id, generation, request_digest, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![command.device_id, command.command_id, i64_of(command.generation), digest, interrupted.to_string(), i64_of(now)],
+                    )?;
+                }
                 let flight = Arc::new(InFlight::default());
                 table.insert(key.clone(), flight.clone());
                 (
@@ -2473,6 +2558,7 @@ impl Saqr {
                         saqr: self,
                         key,
                         flight,
+                        recorded,
                     },
                 )
             };
@@ -2484,7 +2570,14 @@ impl Saqr {
                 .ok_or_else(|| SaqrError::internal("no command executor is installed"))?;
             let mut verified_command = command.clone();
             verified_command.device_label = device_label;
-            let result = executor.execute(&verified_command)?;
+            let result = match executor.execute(&verified_command) {
+                Ok(result) => result,
+                Err(e) => {
+                    // A refused or failed command may be sent again under the same id.
+                    claim.release_reservation();
+                    return Err(e);
+                }
+            };
             let receipt = json!({
                 "commandId": command.command_id,
                 "deviceId": command.device_id,
@@ -2494,30 +2587,25 @@ impl Saqr {
                 "result": result,
                 "duplicate": false,
             });
-            if matches!(
-                command.method.as_str(),
-                "events.resume"
-                    | "quota.read"
-                    | "remote.ping"
-                    | "thread.list"
-                    | "thread.read"
-                    | "workflow.list"
-                    | "workflow.read"
-                    | "inbox.list"
-                    | "diff.read"
-            ) {
+            if !claim.recorded {
                 return Ok(receipt);
             }
             {
-                let conn = self.db()?;
-                conn.execute(
+                let mut conn = self.db()?;
+                let tx = conn.transaction()?;
+                tx.execute(
                     "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at, request_digest) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now), digest],
                 )?;
-                conn.execute(
+                tx.execute(
+                    "DELETE FROM reservations WHERE device_id = ?1 AND command_id = ?2",
+                    params![command.device_id, command.command_id],
+                )?;
+                tx.execute(
                     "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
                     params![command.device_id, i64_of(now)],
                 )?;
+                tx.commit()?;
             }
             // The receipt is stored before the claim is released, so a waiting duplicate finds it.
             drop(claim);

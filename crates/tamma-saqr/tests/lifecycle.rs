@@ -28,7 +28,8 @@ struct Gate {
 #[derive(Default)]
 struct Recorder {
     commands: Mutex<Vec<RemoteCommand>>,
-    /// Commands with `{"text": "slow"}` block here.
+    /// Commands with `{"text": "slow"}` (or `"slow panic"`) block here. `"panic"` and
+    /// `"slow panic"` then panic; `"fail"` returns an error.
     gate: Mutex<Option<Arc<Gate>>>,
     /// Commands with `{"text": "reenter"}` call back into the host while executing.
     host: Mutex<Option<Weak<Saqr>>>,
@@ -38,10 +39,20 @@ impl CommandExecutor for Recorder {
     fn execute(&self, c: &RemoteCommand) -> tamma_saqr::Result<Value> {
         self.commands.lock().unwrap().push(c.clone());
         match c.params["text"].as_str() {
-            Some("slow") => {
+            Some(text @ ("slow" | "slow panic")) => {
                 let gate = self.gate.lock().unwrap().clone().expect("a gate");
                 gate.entered.send(()).unwrap();
                 gate.release.lock().unwrap().recv().unwrap();
+                if text == "slow panic" {
+                    panic!("the executor panicked (test)");
+                }
+            }
+            Some("panic") => panic!("the executor panicked (test)"),
+            Some("fail") => {
+                return Err(tamma_saqr::SaqrError::invalid(
+                    codes::COMMAND_FAILED,
+                    "the command failed (test)",
+                ))
             }
             Some("reenter") => {
                 let host = self
@@ -925,6 +936,208 @@ fn a_duplicate_arriving_mid_run_waits_and_never_runs_twice() {
         1,
         "at-most-once execution"
     );
+}
+
+/// The receipt that `command.status` (sent under a fresh id) reports for `id`.
+fn status_of(h: &Host, s: &mut SessionClient, id: &str) -> Value {
+    h.send_params(s, "command.status", &cid(), json!({"commandId": id}))
+        .unwrap()["result"]["receipt"]
+        .clone()
+}
+
+#[test]
+fn a_panicking_command_frees_its_duplicate_and_never_runs_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let command_id = cid();
+    let held = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "slow panic"}),
+            &command_id,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    let (entered, release) = h.gate();
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| h.send_text(&mut s, "orc.prompt", &command_id, "slow panic"));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let h = &h;
+        let held = &held;
+        scope.spawn(move || {
+            tx.send(h.call("remote.envelope.ingest", json!({"frame": b64url(held)})))
+                .unwrap();
+        });
+        // Give the duplicate time to reach the in-flight wait.
+        std::thread::sleep(Duration::from_millis(200));
+        release.send(()).unwrap();
+        assert!(live.join().is_err(), "the executor panicked");
+        let duplicate = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the duplicate was left waiting after the panic");
+        assert_eq!(
+            duplicate.err().map(|e| e.code),
+            Some(codes::COMMAND_INTERRUPTED)
+        );
+    });
+    // The host still works, the same id is never run again, and its receipt says why.
+    let mut s = h.session(&phone).unwrap();
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &command_id, "slow panic")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_INTERRUPTED)
+    );
+    assert_eq!(status_of(&h, &mut s, &command_id)["status"], "interrupted");
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &cid(), "next").unwrap()["status"],
+        "committed"
+    );
+    assert_eq!(
+        h.recorder.commands.lock().unwrap().len(),
+        2,
+        "the interrupted command ran once"
+    );
+}
+
+#[test]
+fn a_command_cut_off_by_a_restart_is_never_run_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let clock = Arc::new(AtomicU64::new(T0));
+    let phone = DeviceKeys::generate();
+    let command_id = cid();
+    {
+        let h = host_at(dir.path(), clock.clone());
+        h.pair(&phone);
+        let mut s = h.session(&phone).unwrap();
+        // The process stops mid-run (a panic stands in for the crash): only the reservation
+        // is left, and nothing in this process looks at it again.
+        let cut = std::thread::scope(|scope| {
+            scope
+                .spawn(|| h.send_text(&mut s, "orc.prompt", &command_id, "panic"))
+                .join()
+        });
+        assert!(cut.is_err());
+    }
+    let db = rusqlite::Connection::open(dir.path().join("saqr.sqlite")).unwrap();
+    let reserved: i64 = db
+        .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reserved, 1, "the reservation is durable");
+    let h = host_at(dir.path(), clock);
+    let reserved: i64 = db
+        .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reserved, 0, "opening settles it");
+    let mut s = h.session(&phone).unwrap();
+    let held = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "panic"}),
+            &command_id,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    // Neither a live retry nor a held redelivery runs it again.
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &command_id, "panic")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_INTERRUPTED)
+    );
+    assert_eq!(
+        h.code("remote.envelope.ingest", json!({"frame": b64url(&held)})),
+        codes::COMMAND_INTERRUPTED
+    );
+    let receipt = status_of(&h, &mut s, &command_id);
+    assert_eq!(
+        (receipt["status"].clone(), receipt["result"].clone()),
+        (json!("interrupted"), Value::Null)
+    );
+    // A different body under that id is still a reused id.
+    assert_eq!(
+        h.send_text(&mut s, "orc.prompt", &command_id, "other")
+            .err()
+            .map(|e| e.code),
+        Some(codes::COMMAND_ID_REUSED)
+    );
+    assert!(h.recorder.commands.lock().unwrap().is_empty());
+}
+
+#[test]
+fn a_failed_command_may_be_sent_again_under_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let id = cid();
+    for _ in 0..2 {
+        assert_eq!(
+            h.send_text(&mut s, "orc.prompt", &id, "fail")
+                .err()
+                .map(|e| e.code),
+            Some(codes::COMMAND_FAILED)
+        );
+    }
+    assert_eq!(h.recorder.commands.lock().unwrap().len(), 2);
+    assert_eq!(status_of(&h, &mut s, &id), Value::Null);
+    let db = rusqlite::Connection::open(dir.path().join("saqr.sqlite")).unwrap();
+    let reserved: i64 = db
+        .query_row("SELECT COUNT(*) FROM reservations", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(reserved, 0);
+}
+
+#[test]
+fn a_duplicate_waiting_out_a_revoke_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    h.pair(&phone);
+    let mut s = h.session(&phone).unwrap();
+    let command_id = cid();
+    let held = s
+        .seal_offline(
+            "orc.prompt",
+            json!({"text": "slow"}),
+            &command_id,
+            h.now(),
+            60_000,
+        )
+        .unwrap();
+    let (entered, release) = h.gate();
+    std::thread::scope(|scope| {
+        let live = scope.spawn(|| h.send_text(&mut s, "orc.prompt", &command_id, "slow"));
+        entered.recv_timeout(Duration::from_secs(10)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let h = &h;
+        let held = &held;
+        scope.spawn(move || {
+            tx.send(h.call("remote.envelope.ingest", json!({"frame": b64url(held)})))
+                .unwrap();
+        });
+        // Give the duplicate time to reach the in-flight wait, then revoke the device.
+        std::thread::sleep(Duration::from_millis(200));
+        h.call("device.revoke", json!({"deviceId": phone.device_id}))
+            .unwrap();
+        release.send(()).unwrap();
+        assert_eq!(
+            live.join().unwrap().err().map(|e| e.code),
+            Some(codes::SESSION_UNKNOWN)
+        );
+        let duplicate = rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the duplicate was left waiting");
+        assert_eq!(duplicate.err().map(|e| e.code), Some(codes::DEVICE_REVOKED));
+    });
+    assert_eq!(h.recorder.commands.lock().unwrap().len(), 1);
 }
 
 #[test]
