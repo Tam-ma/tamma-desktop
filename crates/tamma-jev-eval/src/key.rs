@@ -40,10 +40,19 @@ pub fn resolve(
     }
 }
 
+/// The keychain account for a state folder: `state_root` when given, else the daemon's own
+/// choice (`$TAMMA_HOME`, then `~/.tamma`).
+pub fn keychain_scope(state_root: Option<PathBuf>) -> Result<String, String> {
+    let root = match state_root {
+        Some(path) => StateRoot::resolve_from(Some(path)),
+        None => StateRoot::resolve(),
+    }
+    .map_err(|_| "cannot open the Tamma state folder".to_owned())?;
+    Ok(keychain_account(root.path()))
+}
+
 fn read_keychain(state_root: Option<PathBuf>) -> Result<Option<String>, String> {
-    let root = StateRoot::resolve_from(state_root)
-        .map_err(|_| "cannot open the Tamma state folder".to_owned())?;
-    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &keychain_account(root.path()))
+    let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &keychain_scope(state_root)?)
         .map_err(|_| "OS credential store unavailable".to_owned())?;
     match entry.get_password() {
         Ok(value) => Ok(Some(value)),

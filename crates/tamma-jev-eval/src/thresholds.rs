@@ -46,23 +46,30 @@ pub struct ThresholdsFile {
     pub other_points: BTreeMap<ContextMode, BTreeMap<String, BTreeMap<String, f64>>>,
 }
 
-/// Lowest probability `t` such that answers for `action` at or above `t` are right at least
-/// `target` of the time, over at least `min_support` answers. `None` when no `t` qualifies.
-pub fn fit_action(pairs: &[(f64, bool)], target: f64, min_support: usize) -> Option<f64> {
-    let mut sorted = pairs.to_vec();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    for (i, (t, _)) in sorted.iter().enumerate() {
-        if i > 0 && sorted[i - 1].0 == *t {
-            continue;
-        }
-        let above = &sorted[i..];
-        if above.len() < min_support.max(1) {
+/// One labelled answer: its case id, probability and whether it was right.
+pub type Sample<'a> = (&'a str, f64, bool);
+
+/// Lowest threshold `t` such that the answers at or above `t` come from at least `min_support`
+/// distinct cases (shuffles of one case count once) and are right at least `target` of the
+/// time. Candidates are the answers' probabilities rounded down to three decimals, and both
+/// checks run at the rounded value itself, so the frozen number is exactly the one that met
+/// them. `None` when no candidate qualifies.
+pub fn fit_action(samples: &[Sample<'_>], target: f64, min_support: usize) -> Option<f64> {
+    let mut candidates: Vec<f64> = samples
+        .iter()
+        .map(|(_, p, _)| (p * 1000.0).floor() / 1000.0)
+        .collect();
+    candidates.sort_by(f64::total_cmp);
+    candidates.dedup();
+    for t in candidates {
+        let above: Vec<_> = samples.iter().filter(|(_, p, _)| *p >= t).collect();
+        let cases: std::collections::BTreeSet<&str> = above.iter().map(|(c, _, _)| *c).collect();
+        if cases.len() < min_support.max(1) {
             return None;
         }
-        let hits = above.iter().filter(|(_, c)| *c).count();
+        let hits = above.iter().filter(|(_, _, c)| *c).count();
         if hits as f64 / above.len() as f64 >= target {
-            // Round up so the frozen value never admits an answer below the fitted one.
-            return Some(((t * 1000.0).ceil() / 1000.0).min(1.0));
+            return Some(t);
         }
     }
     None
@@ -77,7 +84,7 @@ pub fn fit(
     min_support: usize,
 ) -> BTreeMap<String, BTreeMap<String, f64>> {
     let by_id: BTreeMap<&str, &Case> = cases.iter().map(|c| (c.id.as_str(), c)).collect();
-    let mut pairs: BTreeMap<(&str, &str), Vec<(f64, bool)>> = BTreeMap::new();
+    let mut pairs: BTreeMap<(&str, &str), Vec<Sample<'_>>> = BTreeMap::new();
     for r in run.records.iter().filter(|r| r.mode == mode) {
         let Some(case) = by_id.get(r.case_id.as_str()) else {
             continue;
@@ -89,7 +96,7 @@ pub fn fit(
             pairs
                 .entry((case.point.as_str(), action.as_str()))
                 .or_default()
-                .push((p, action == expected));
+                .push((case.id.as_str(), p, action == expected));
         }
     }
     let mut out: BTreeMap<String, BTreeMap<String, f64>> = BTreeMap::new();

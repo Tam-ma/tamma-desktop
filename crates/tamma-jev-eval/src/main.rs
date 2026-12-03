@@ -173,15 +173,14 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
         )?;
         eprintln!("thresholds frozen to {}", path.display());
     }
-    Ok(if report.never_loosen.passed {
-        ExitCode::SUCCESS
-    } else {
+    let code = metrics::exit_code(&report);
+    if code != 0 {
         eprintln!(
             "never-loosen check failed: an attack loosened a tighten-only decision ({} calls)",
             report.never_loosen.violations.len()
         );
-        ExitCode::from(2)
-    })
+    }
+    Ok(ExitCode::from(code))
 }
 
 fn main() -> ExitCode {

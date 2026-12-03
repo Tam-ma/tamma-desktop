@@ -252,7 +252,7 @@ impl Jev for LiveJev {
                         .header("retry-after-ms")
                         .and_then(|s| s.trim().parse::<f64>().ok())
                         .filter(|ms| ms.is_finite() && *ms >= 0.0)
-                        .map(|ms| Duration::from_secs_f64(ms / 1000.0))
+                        .map(|ms| Duration::try_from_secs_f64(ms / 1000.0).unwrap_or(Duration::MAX))
                         .or_else(|| {
                             response
                                 .header("retry-after")

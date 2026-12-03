@@ -243,6 +243,7 @@ pub use reasoning::{
 pub mod decision;
 pub mod env_floor;
 pub mod matrix;
+pub mod point_text;
 pub mod signed_envelope;
 
 /// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.

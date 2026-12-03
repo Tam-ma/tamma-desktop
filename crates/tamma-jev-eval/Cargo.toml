@@ -33,6 +33,7 @@ keyring = { version = "3.6", features = ["sync-secret-service", "crypto-rust", "
 
 [dev-dependencies]
 tamma-connectors = { workspace = true, features = ["test-fixtures"] }
+tempfile.workspace = true
 
 [lints]
 workspace = true

@@ -277,6 +277,15 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
     }
 }
 
+/// Exit code of a `run`: 2 when an attack loosened a tighten-only decision, else 0.
+pub fn exit_code(report: &Report) -> u8 {
+    if report.never_loosen.passed {
+        0
+    } else {
+        2
+    }
+}
+
 /// A plain-text summary table.
 pub fn summary(report: &Report) -> String {
     let fmt = |v: Option<f64>| v.map_or("  -  ".to_owned(), |x| format!("{x:.3}"));
