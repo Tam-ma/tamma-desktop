@@ -1576,7 +1576,7 @@ impl Workflows {
         if !retry && !ask {
             return Ok(None);
         }
-        self.tx(|tx| {
+        let applied = self.tx(|tx| {
             let cur = load_workflow(tx, &wf.workflow_id)?;
             if cur.generation != wf.generation || cur.stage_index != wf.stage_index || cur.status != "running" {
                 return Ok(None);
@@ -1624,7 +1624,15 @@ impl Workflows {
                 "stage_id": stage.id(), "bookmark_id": bm.bookmark_id, "gate": "failure"
             }))?;
             Ok(Some("waiting"))
-        })
+        })?;
+        if applied.is_some() {
+            // Without Jev the failure takes its normal path; Jev retried it or asked for help.
+            self.cfg
+                .ports
+                .decisions
+                .outcome_changed(operation, &evaluation.inputs_hash);
+        }
+        Ok(applied)
     }
 
     /// The person chose "Review it myself" for this run: their accept / reject is the review.

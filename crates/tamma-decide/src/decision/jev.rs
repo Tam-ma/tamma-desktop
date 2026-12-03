@@ -53,13 +53,14 @@ impl JevDecider {
     /// Creates a pluggable Jev decider gated by the user's [`crate::DecisionSettings`] and
     /// whether a TypeSafe key is saved in the secret store.
     ///
-    /// Acting is enabled ONLY when `settings.consent && settings.act_enabled && key_present`.
+    /// Acting is enabled ONLY when consent was given under the current consent text
+    /// (`settings.consented()`), `settings.act_enabled` and `key_present`.
     pub fn with_policy(
         engine: Arc<dyn DecisionEngine>,
         settings: &crate::DecisionSettings,
         key_present: bool,
     ) -> Self {
-        let enabled = settings.consent && settings.act_enabled && key_present;
+        let enabled = settings.consented() && settings.act_enabled && key_present;
         Self {
             engine,
             act_mode: if enabled {

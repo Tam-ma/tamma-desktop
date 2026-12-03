@@ -104,9 +104,14 @@ fn evaluate(
     }
     let state = DecisionState::Notification(NotificationState { event_class: class });
     let result = engine.evaluate(&point, &state);
-    match (point.mode, result.chosen_action.as_str(), class) {
+    let action = match (point.mode, result.chosen_action.as_str(), class) {
         (DecisionMode::Act, "quiet", NotificationClass::Finished) => "quiet",
         (DecisionMode::Act, "notify", _) => "notify",
         _ => "baseline",
+    };
+    if action != "baseline" {
+        // Jev's answer replaced Desktop's own notification rule.
+        engine.outcome_changed(correlation, &result.inputs_hash);
     }
+    action
 }

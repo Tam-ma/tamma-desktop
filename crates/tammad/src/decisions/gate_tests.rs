@@ -113,6 +113,10 @@ async fn workflow_and_chat_send_zero_requests_without_consent_or_key() {
             .call("config.resolve", json!({"section":"decisions"}))
             .await
             .unwrap();
+        // Giving consent stamps the current consent text version.
+        if consent {
+            settings["consent_version"] = json!(tamma_decide::CONSENT_VERSION);
+        }
         assert_eq!(resolved["value"], settings);
         let plan =
             json!({"definition_id":"adl.plan","project_id":"shop","title":"Plan a small change"});

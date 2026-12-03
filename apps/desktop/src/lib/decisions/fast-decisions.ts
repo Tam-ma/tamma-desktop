@@ -18,8 +18,17 @@ export const DECISION_MODULE_POINT_ID = "decision_module";
 export const DECISION_MODES = ["off", "observe", "recommend", "act"] as const;
 export type DecisionMode = (typeof DECISION_MODES)[number];
 
-export const FAST_DECISIONS_CONSENT_TEXT =
-  "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.";
+/** The consent text (English). A consent counts only under the current text version. */
+export const FAST_DECISIONS_CONSENT_TEXT = en["fastDecisions.consent.text"];
+
+/**
+ * Version of the consent text, stamped by the daemon as `decisions.consent_version` when
+ * consent is given. A consent given under an older text does not count.
+ */
+export const FAST_DECISIONS_CONSENT_VERSION = 2;
+
+/** What Jev requests may carry: real text (`full`, the default) or abstract wording only. */
+export type DecisionContextMode = "full" | "abstract";
 
 export const TYPESAFE_KEYS_URL = "https://console.typesafe.ai/settings/keys";
 
@@ -69,7 +78,12 @@ export interface DecisionPointPolicy {
 }
 
 export interface FastDecisionSettings {
+  /** Consent given under the current consent text. */
   consent: boolean;
+  /** Consent was given under an older consent text: it must be given again. */
+  consentOutdated: boolean;
+  /** `abstract` is the opt-in privacy mode. */
+  contextMode: DecisionContextMode;
   /** Experimental opt-in letting fast decisions act (tighten-only) in the shared decision module. */
   actEnabled: boolean;
   points: Record<DecisionPointId, DecisionPointPolicy>;
@@ -139,6 +153,8 @@ export function defaultPointPolicy(): DecisionPointPolicy {
 export function defaultFastDecisionSettings(): FastDecisionSettings {
   return {
     consent: false,
+    consentOutdated: false,
+    contextMode: "full",
     actEnabled: false,
     points: {
       P3: defaultPointPolicy(),
@@ -192,7 +208,11 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
   const value = asObj(root["value"]);
   const section = Object.keys(value).length > 0 ? asObj(value["decisions"]) : asObj(root["decisions"]);
   const defaults = defaultFastDecisionSettings();
-  const consent = section["consent"] === true;
+  const version = section["consent_version"];
+  const current = typeof version === "number" && version >= FAST_DECISIONS_CONSENT_VERSION;
+  const consent = section["consent"] === true && current;
+  const consentOutdated = section["consent"] === true && !current;
+  const contextMode: DecisionContextMode = section["context_mode"] === "abstract" ? "abstract" : "full";
   const actEnabled = section["act_enabled"] === true;
   const generation = typeof root["generation"] === "number" && Number.isFinite(root["generation"])
     ? root["generation"]
@@ -217,7 +237,7 @@ export function extractFastDecisionSettings(raw: unknown): FastDecisionSettings 
     };
   }
 
-  return { consent, actEnabled, points: defaults.points, generation };
+  return { consent, consentOutdated, contextMode, actEnabled, points: defaults.points, generation };
 }
 
 /** True only when at least one valid [0, 1] calibrated threshold is configured for the point. */

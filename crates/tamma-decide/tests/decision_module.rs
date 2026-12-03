@@ -639,6 +639,7 @@ fn test_jev_engine(wire: Arc<Scripted>) -> Arc<JevEngine> {
 fn acting_settings() -> DecisionSettings {
     DecisionSettings {
         consent: true,
+        consent_version: tamma_decide::CONSENT_VERSION,
         act_enabled: true,
         ..Default::default()
     }
@@ -673,6 +674,7 @@ fn jev_decider_with_policy_requires_consent_toggle_and_saved_key() {
             engine.clone(),
             &DecisionSettings {
                 consent: true,
+                consent_version: tamma_decide::CONSENT_VERSION,
                 act_enabled: false,
                 ..Default::default()
             },
@@ -749,6 +751,7 @@ fn jev_decider_toggle_off_never_acts_or_calls_typesafe() {
         test_jev_engine(wire.clone()),
         &DecisionSettings {
             consent: true,
+            consent_version: tamma_decide::CONSENT_VERSION,
             act_enabled: false,
             ..Default::default()
         },
@@ -1282,6 +1285,7 @@ fn jev_receives_v2_abstract_context_without_commands_paths_names_or_when_facts()
         engine,
         &tamma_decide::DecisionSettings {
             consent: true,
+            consent_version: tamma_decide::CONSENT_VERSION,
             act_enabled: true,
             ..Default::default()
         },

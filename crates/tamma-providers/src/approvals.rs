@@ -1317,7 +1317,8 @@ impl ApprovalReview {
         if point.mode == DecisionMode::Off {
             return review;
         }
-        point.correlation_id = uuid::Uuid::parse_str(turn_id).ok();
+        point.correlation_id =
+            Some(uuid::Uuid::parse_str(turn_id).unwrap_or_else(|_| uuid::Uuid::now_v7()));
         let options = [
             ("run", "Safe to run"),
             ("ask", "Needs the user's judgement"),
@@ -1349,6 +1350,12 @@ impl ApprovalReview {
         });
         let result = engine.evaluate(&point, &state);
         review.apply(&point, &result);
+        // Jev only ever tightens here (`apply`), so any change is a stricter decision.
+        if review.disposition != baseline {
+            if let Some(correlation) = point.correlation_id {
+                engine.outcome_changed(correlation, &result.inputs_hash);
+            }
+        }
         review
     }
 

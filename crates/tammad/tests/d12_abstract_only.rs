@@ -454,6 +454,7 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         jev.clone(),
         &tamma_decide::DecisionSettings {
             consent: true,
+            consent_version: tamma_decide::CONSENT_VERSION,
             act_enabled: true,
             ..Default::default()
         },

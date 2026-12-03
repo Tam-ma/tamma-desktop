@@ -118,6 +118,9 @@ pub struct ServerState {
     /// The data folder passed [`tamma_core::unattended::check`] at start and Desktop did not
     /// launch this daemon: Fast-decisions setup may then come from a plain local client.
     pub unattended: bool,
+    /// A benchmark data folder (unattended, sealed or not), decided once at start: benchmark
+    /// runs may set per-run Jev act thresholds and context mode.
+    pub benchmark: bool,
     /// Per-daemon registry of live provider/agent/runner child PIDs (isolated per daemon instance).
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     /// Extra tracked agent PIDs (used in tests alongside `agent_pids`).
@@ -174,6 +177,7 @@ impl ServerState {
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
             unattended: false,
+            benchmark: false,
             agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
@@ -558,6 +562,7 @@ impl Conn {
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
                 || m.starts_with("decision.key.")
+                || m == "decision.jev_calls"
                 || m.starts_with("activity.")
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
@@ -923,7 +928,7 @@ async fn dispatch(
     if method.starts_with("pty.") {
         return super::terminal::dispatch(state, peer, conn_id, method, raw).await;
     }
-    if method.starts_with("decision.key.") {
+    if method.starts_with("decision.key.") || method == "decision.jev_calls" {
         return crate::decisions::dispatch(state, method, raw).await;
     }
     if method.starts_with("activity.") {

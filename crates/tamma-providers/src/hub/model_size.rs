@@ -46,6 +46,8 @@ pub(super) struct Hint {
     context: Context,
     choice: Option<Candidate>,
     operation: uuid::Uuid,
+    /// Identifies the Jev call in the per-run record.
+    inputs_hash: String,
 }
 
 impl ProviderHub {
@@ -133,11 +135,23 @@ impl ProviderHub {
             context,
             choice,
             operation,
+            inputs_hash: result.inputs_hash,
         })
     }
 }
 
 impl Hint {
+    /// Acting, Jev's size picked another model than the routing order (`apply`'s payload).
+    pub(super) fn changed_outcome(&self, payload: &Value) -> bool {
+        self.context.mode == DecisionMode::Act
+            && payload.get("action").is_some()
+            && payload["model"] != payload["baseline_model"]
+    }
+
+    pub(super) fn report_change(&self, decisions: &dyn tamma_decide::DecisionEngine) {
+        decisions.outcome_changed(self.operation, &self.inputs_hash);
+    }
+
     pub(super) fn apply(&self, episode: &mut Episode, state: &HubState) -> Option<Value> {
         if self.context.revision != episode.chain_revision
             || state.routes.get(&episode.workflow_id)?.manual_model

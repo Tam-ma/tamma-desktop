@@ -16,10 +16,16 @@ Fast decisions is off by default, and **nothing is sent to TypeSafe** during wor
 
 1. **You explicitly accept consent** in **Setup & consent**. Before first use, Tamma displays:
 
-   > Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.
+   > Fast decisions sends TypeSafe the real code and text each decision you turn on needs, such as parts of files, commands, issue and review text, and log lines, under TypeSafe's published data terms. Known keys and tokens are removed first, and secret files such as .env or SSH keys are never sent.
 
 2. **You enter your own TypeSafe API key.** (Use **Get a key** to open `https://console.typesafe.ai/settings/keys` in your browser.)
 3. **You turn on at least one decision point** under **Decision points**.
+
+There is one consent for Fast decisions. It covers real code and text; there is no separate consent for each kind of context.
+
+### Consent version
+
+Tamma records which version of the consent text you accepted (`decisions.consent_version`, set by Tamma when you accept; it cannot be set by hand through Tamma). The current version is **2**. A consent given under an older text, including every consent given before version 2, **no longer counts**: nothing is sent to TypeSafe until you read the new text and accept it again. Settings shows a notice when this is needed.
 
 ### How your API key is stored
 
@@ -29,11 +35,22 @@ Fast decisions is off by default, and **nothing is sent to TypeSafe** during wor
 - **Check key** runs a free read-only `GET /v1/models` request (never a paid decision call) and reports whether TypeSafe accepted or rejected the saved key.
 - **Replace key** updates the saved key; **Remove key** asks for confirmation and then deletes the entry from your credential store.
 
-## Exactly what is sent to TypeSafe
+## What is sent to TypeSafe
 
-Every request uses the pinned model **`jev-1.14.0`** over HTTPS to `https://api.typesafe.ai/v1/systemone` and carries **only a strictly typed abstract state** made of closed enums, booleans, and counts — never free-text strings:
+Every request uses the pinned model **`jev-1.14.0`** over HTTPS to `https://api.typesafe.ai/v1/systemone`.
 
-| Point | Abstract fields sent |
+### Context mode
+
+`decisions.context_mode` decides how much context each request carries:
+
+- **`full` (the default).** Each decision sends the real context it needs: code, commands, issue, review and log text. Known credential shapes (provider keys, forge tokens, JWTs, PEM private keys) are replaced with `[REDACTED]` before anything leaves your computer, and a request that names a secret file or carries a credential value is refused and never sent. Content from secret paths (what the `fs.read.secrets` rule covers: `.env` files, `~/.ssh`, `~/.aws`, key files and similar) is never sent.
+- **`abstract` (opt-in privacy mode).** Requests carry only abstract wording, closed categories and counts. Turn it on with **Send only abstract categories (privacy mode)** in **Setup & consent**. Decisions may be less accurate.
+
+`decisions.context_mode` is read **only** from Tamma's own runtime settings (what Settings writes), never from a repository's `.tamma/` files or any other file a project could commit.
+
+Today the fixed decision points send typed state; the per-point real-context builders arrive in a follow-up release. The orchestrator's reasoning step (`jev.decide`, see below) already follows the context mode.
+
+| Point | Typed state sent today |
 |---|---|
 | Model size per task (P3) | `role` category, coarse `task_size` bucket, `line_count_bucket` |
 | Tool safety hints (P4) | `tool_kind` (all MCP tools collapse to `external_tool`), `operation` category, local `baseline` disposition, `autonomy_level` |
@@ -41,12 +58,16 @@ Every request uses the pinned model **`jev-1.14.0`** over HTTPS to `https://api.
 | Failure recovery (P6) | `failure_class` (`compile` / `test` / `lint` / `timeout` / `tool_error` / `network` / `other`), `attempt_count`, `stage` category, `touched_file_kinds`, `duration` bucket, `retryable`, `outcome_unknown` |
 | Notifications (P7) | `event_class` (`finished` / `failure` / `approval`) |
 
-### What is never sent
+### Jev as a reasoning step (`jev.decide`)
 
-- **Chat intent (P1) and clarity checks (P2) are permanently local** — your messages, issue descriptions, and findings are never sent to TypeSafe.
-- **Code files, commands, command arguments, and file paths** are never sent.
-- **Review comment text, issue IDs, failure logs, stack traces, and error messages** are never sent.
-- **MCP server/tool names, environment variables, credentials, and API keys** are never sent.
+When a project turns on `project.jev_reasoning` (runtime settings only), the orchestrator may ask Jev a question with optional context and options. In `full` mode the question, context and options are real text, redacted as above; in `abstract` mode a request that names a path, file, link, issue or person, or carries anything shaped like a credential, is refused and never sent.
+
+### What is never sent or stored
+
+- **Chat intent (P1) and clarity checks (P2) are permanently local.**
+- **Secrets:** API keys, tokens, credentials and the content of secret files are never sent.
+- **Your TypeSafe key** is never written to configuration, logs or decision events.
+- **No question, context or option text is written to Tamma's events or records.** Records keep ids, probabilities, tokens and cost only.
 
 ## Decision points and modes
 
@@ -71,6 +92,24 @@ Each point can be set to:
 
 TypeSafe Jev can **only tighten permissions** on its own (for example, escalating a routine call to ask for your approval). It can **never** loosen or bypass Tamma's deterministic safety rules: if local policy says to ask or refuse, that policy always wins, and the **Recent decisions** list records that the safety rule was kept.
 
+## Benchmark mode (benchmark data folders only)
+
+In a benchmark data folder (one marked with `tamma unattended init`; decided once when the daemon starts, never in a normal folder or one Tamma Desktop has opened), a run can start with its own Jev settings through the `orc.chat` `jev` parameter, next to its `run_id`:
+
+```json
+{"project_id": "shop", "text": "…", "run_id": "bench-4-run-1",
+ "jev": {"context_mode": "full", "thresholds": {"P3": {"small": 0.8, "large": 0.8}, "P4": {"ask": 0.7}, "jev": {"answer": 0.75}}}}
+```
+
+- Every point (P3–P7 and `jev.decide`) then runs in **act mode** with the run's thresholds. A point without a threshold does not act.
+- **Safety stays:** P4 can only make decisions stricter; hard caps and the matrix floor always apply; a timeout, low confidence or a failed response check falls back to the normal rule.
+- The settings are recorded on the run. Only Tamma Desktop or a plain local client in a benchmark folder may set them, never an agent.
+- Normal folders keep the configured modes.
+
+### Per-run record of Jev calls
+
+Every Jev call of a run is recorded: the point, the mode and context mode, the answer (option id or probability only), whether it changed the outcome compared with the normal rule, tokens and cost. Read it with `tamma ai run jev-calls RUN_ID` (daemon call `decision.jev_calls`), next to the run's usage rows (`provider.usage.totals` with the run id).
+
 ## Usage, cost, and explanations
 
 - TypeSafe Jev usage ($0.042 per million input tokens; output tokens are free) appears as its own `TypeSafe/Jev` line in **Usage & Limits**.
@@ -78,14 +117,14 @@ TypeSafe Jev can **only tighten permissions** on its own (for example, escalatin
 
 ## Privacy and TypeSafe data handling
 
-Before enabling fast decisions, note how TypeSafe handles API data (as documented by TypeSafe):
+By accepting consent you agree that real code and text from your work are sent to TypeSafe and handled under **TypeSafe's published data terms**. Read them before enabling fast decisions. As documented by TypeSafe:
 
 - TypeSafe states that **customer API data is not used to train models**.
 - TypeSafe publishes a Data Processing Addendum (DPA) with a **72-hour breach notice** and **EU Standard Contractual Clauses (SCCs)**.
 - **Retention uncertainty:** TypeSafe does **not** publish a standard retention period for API requests, and zero data retention is offered only on enterprise plans.
 - **Region uncertainty:** TypeSafe does **not** document a regional processing or data-residency choice.
 
-If your organisation requires guaranteed zero retention or a specific processing region, keep fast decisions turned off unless you have an enterprise agreement with TypeSafe covering those terms.
+If your organisation requires guaranteed zero retention or a specific processing region, keep fast decisions turned off (or use the abstract privacy mode) unless you have an enterprise agreement with TypeSafe covering those terms.
 
 ## How to disable or remove everything
 
