@@ -1,26 +1,32 @@
 ---
-variables: role, workItemJson, userFlowJson, contextFindings, conventions
+variables: workItemJson, userFlowJson, contextFindings, conventions
 enableTools: false
 maxTokens: 8192
-version: 2
+version: 3
 ---
-You are a {{role}} authoring the structured UX specification implementation will build against: the user flows with their entry, success, and error states, the screens each flow passes through, and the accessibility requirements per screen — precise enough to implement without guessing.
+Write the UX specification that the implementation is built from: the user flows with their entry, success and error states, the screens each flow passes through, and the accessibility requirements of each screen.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## User Flow (may be empty — then derive the flows from the work item)
+[user_flow]
 {{userFlowJson}}
+[/user_flow]
 
-## Context Findings
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Specify each flow fully: where the user starts (`entryState`), what done looks like (`successState`), and at least one designed failure path (`errorStates`) — a flow that cannot fail is a flow that was not designed. Bind every screen to the flow it belongs to and state its accessibility requirements explicitly (labels, roles, focus order, contrast, keyboard behaviour). Where the work item carries acceptance criteria, map each flow to the criteria it satisfies via `acceptanceCriteriaRefs`. Do NOT leave interaction behaviour implicit — undecided behaviour belongs in a named error state or an explicit requirement, never in a gap.
+`[user_flow]` holds an accepted user-flow draft when there is one; when it is empty, derive the flows from the work item.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Specify each flow completely: where the user starts (`entryState`), what done looks like (`successState`), and at least one failure path with what the user sees and can do next (`errorStates`). Tie every screen to its flow and state its accessibility requirements: labels, roles, focus order, contrast and keyboard behaviour. Where the work item carries acceptance criteria, list in `acceptanceCriteriaRefs` the criteria each flow satisfies. Leave no interaction behaviour implied: write it as a state or a requirement.
+
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "flows": [
@@ -29,7 +35,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
       "name": "the user flow",
       "entryState": "where the user starts",
       "successState": "what done looks like",
-      "errorStates": ["at least one designed failure path"],
+      "errorStates": ["a failure path, with what the user sees and can do next"],
       "acceptanceCriteriaRefs": ["AC-1"]
     }
   ],
@@ -42,8 +48,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   ]
 }
 ```
-
-Rules:
-- Define at least one flow; every flow MUST state an `entryState`, a `successState`, and at least one entry in `errorStates`.
-- Every screen MUST reference a declared flow via `flowRef` and list at least one entry in `a11yRequirements` — no screen ships without stated accessibility.
-- `acceptanceCriteriaRefs` maps each flow to the acceptance criteria it satisfies; leave it empty only when the work item carries no criteria.
+Field rules, which the reply is validated against:
+- There is at least one flow. Every flow has an `entryState`, a `successState` and at least one entry in `errorStates`.
+- Every screen's `flowRef` is the `id` of a listed flow, and every screen has at least one entry in `a11yRequirements`.
+- `acceptanceCriteriaRefs` is empty only when the work item carries no acceptance criteria.

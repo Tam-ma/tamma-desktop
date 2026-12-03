@@ -1,32 +1,37 @@
 ---
-variables: role, workItemJson, contextFindings, acceptanceCriteriaJson, repository, conventions
+variables: workItemJson, contextFindings, acceptanceCriteriaJson, repository, conventions
 enableTools: false
 maxTokens: 8192
-version: 1
+version: 2
 ---
-You are a {{role}} authoring the full system-design document for the larger feature below — API contract, data model, and integration points, with genuinely weighed alternatives — so the design is proposed, reviewed, and accepted before implementation planning, instead of improvised in the plan step.
+Write the system design for the feature in the work item below: its API contract, its data model and its integration points, with the alternatives you weighed. The design is reviewed and accepted before implementation is planned.
 
-## Requirement / Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Context Findings
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Acceptance Criteria (may be empty)
+[acceptance_criteria]
 {{acceptanceCriteriaJson}}
+[/acceptance_criteria]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Cover every surface the feature touches: the API contract it exposes or changes, the data model it persists, and the integration points with existing components. Present at least two real alternatives with their trade-offs and recommend one. Ground everything in the repository and findings — do NOT invent constraints or requirements that are not there.
+Cover every surface the feature touches: the API it exposes or changes, the data it persists, and its integration points with existing components. Give at least two alternatives that differ in a way that matters, state the trade-offs of each, and recommend one. Take constraints and requirements only from the inputs. `[acceptance_criteria]` may be empty; then evaluate against the constraints in the work item and the findings. When the inputs leave a design question open, name it in `constraintEvaluation` instead of assuming an answer.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
-  "summary": "the recommended design in one or two sentences, covering API, data model, and integration",
+  "summary": "the recommended design in one or two sentences, covering API, data model and integration",
   "recommendation": "which alternative is recommended and why it wins the trade-offs",
   "recommendedAlternativeId": "A1",
   "constraintEvaluation": "how the design meets or trades off each stated constraint and acceptance criterion",
@@ -34,7 +39,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
     {
       "id": "A1",
       "name": "short name of the recommended alternative",
-      "tradeoffs": "its costs and benefits across API, data model, and integration"
+      "tradeoffs": "its costs and benefits across API, data model and integration"
     },
     {
       "id": "A2",
@@ -44,8 +49,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   ]
 }
 ```
-
-Rules (the downstream validator fails closed if these are not met):
-- `summary`, `recommendation`, and `constraintEvaluation` MUST be non-empty.
-- `alternatives` MUST contain at least two entries, each with a unique `id` and non-empty `name` and `tradeoffs`.
-- `recommendedAlternativeId` MUST match the `id` of one listed alternative.
+Field rules, which the reply is validated against:
+- `summary`, `recommendation` and `constraintEvaluation` are non-empty.
+- `alternatives` has at least two entries, each with a unique `id` and non-empty `name` and `tradeoffs`.
+- `recommendedAlternativeId` is the `id` of one listed alternative.

@@ -1,25 +1,28 @@
 ---
-variables: role, itemJson, contextFindings, repository
+variables: itemJson, contextFindings, repository
 enableTools: false
 maxTokens: 2048
-version: 3
+version: 4
 ---
-You are a {{role}} producing a draft triage decision for the newly arrived issue or alert below. A panel of reviewers will critique this draft before it is accepted, so classify honestly and justify your reasoning.
+Draft a triage decision for the new issue or alert below. Reviewers check the draft before it is accepted.
 
-## Issue / Alert
+[item]
 {{itemJson}}
+[/item]
 
-The item may carry a `clarifiedRequirement` (the answers to earlier clarifying questions), an `assumption` (questions nobody answered; carry on as written), and `acceptanceCriteria`. Use them.
-
-## Gathered Context (findings)
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-Decide the item's kind, priority, complexity and automation level using ONLY the closed sets below, and whether it should be split into several issues. Explain WHY in `reasoning` — it is required.
+The item may carry a `clarifiedRequirement` (the answers to earlier clarifying questions), an `assumption` (questions nobody answered, so the item proceeds as written) and `acceptanceCriteria`. Use them when they are present.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Decide the item's kind, priority, complexity and automation level, and whether it should be split into several issues. Labels already on the item were set by people: treat them as hints (an "urgent" label raises priority), not as the answer. Classify from the inputs. When they do not support a field, choose the more cautious value and say in `reasoning` what was missing.
+
+Reply with one JSON object of this shape:
 ```json
 {
   "kind": "ui-bug | backend-bug | security-bug | feature | docs | design | test | investigation | chore | question",
@@ -27,15 +30,13 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   "complexity": "trivial | simple | medium | complex | epic",
   "automation": "auto | assist | needs-human",
   "split": false,
-  "splitReason": "why the issue should become several issues (required when split is true)",
-  "reasoning": "why this classification",
-  "comment": "optional human-facing note"
+  "splitReason": "why the item should become several issues (required when split is true)",
+  "reasoning": "why this classification, citing the inputs",
+  "comment": "optional note for the people who read the decision"
 }
 ```
-
-Rules (the validator fails closed if these are not met):
-- `kind`, `priority`, `complexity` and `automation` MUST each be one of the closed sets above. `p0` is the most urgent.
-- `reasoning` is required and non-empty.
-- `automation`: `auto` only when Tamma can safely do the work end to end; `assist` when Tamma can do it but a person should steer; `needs-human` when a person must decide.
-- `split`: true only when the work has two or more parts that can each be built and reviewed on its own (always when complexity is `epic`). Give `splitReason`.
-- Labels already on the issue were set by people. Treat them as hints (an "urgent" label pushes priority up), never as the answer.
+Field rules, which the reply is validated against:
+- `kind`, `priority`, `complexity` and `automation` are each one value from the sets shown. `p0` is the most urgent.
+- `reasoning` is not empty.
+- `automation`: `auto` when the work is safe to do end to end without a person; `assist` when it can be done but a person should steer; `needs-human` when a person has to decide.
+- `split` is `true` only when the work has two or more parts that can each be built and reviewed on their own, and always when `complexity` is `epic`. `splitReason` is required when `split` is `true`.

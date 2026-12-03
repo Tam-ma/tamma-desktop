@@ -1,29 +1,33 @@
 ---
-variables: role, workItemJson, contextFindings, acceptanceCriteriaJson, conventions
+variables: workItemJson, contextFindings, acceptanceCriteriaJson, conventions
 enableTools: false
 maxTokens: 8192
-version: 1
+version: 2
 ---
-You are a {{role}} drafting the user flows for the feature below: the screens a user moves through, the states each screen can be in, and the transitions between them — so interface design is proposed and reviewable before anything is coded.
+Draft the user flows for the feature in the work item below: the screens a user moves through, the states each screen can be in, and the transitions between them. The draft is reviewed before anything is built.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Context Findings
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Acceptance Criteria (may be empty)
+[acceptance_criteria]
 {{acceptanceCriteriaJson}}
+[/acceptance_criteria]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Design for the user's task, not the data model. Every screen must state its purpose and its states (including empty, loading, and error); every transition must name its trigger. Note the accessibility requirements the flow imposes as you go — they are requirements, not polish.
+Design for the task the user is trying to do, not for the data model. Give every screen its purpose and its states, including the empty, loading and error states, and name the trigger of every transition. Record the accessibility requirements each screen imposes. `[acceptance_criteria]` may be empty. Take requirements only from the work item and the acceptance criteria; put anything they leave undecided in `openQuestions`.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
-  "summary": "the user task this flow serves and the shape of the solution",
+  "summary": "the user task this flow serves and the outline of the solution",
   "flows": [
     {
       "id": "F1",
@@ -35,19 +39,18 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
           "name": "screen name",
           "purpose": "what this screen is for",
           "states": ["default", "empty", "loading", "error"],
-          "accessibility": ["a11y requirements this screen imposes"]
+          "accessibility": ["an accessibility requirement this screen imposes"]
         }
       ],
       "transitions": [
-        {"from": "S1", "to": "S2", "trigger": "what the user or system does"}
+        {"from": "S1", "to": "S2", "trigger": "what the user or the system does"}
       ]
     }
   ],
-  "openQuestions": ["anything the work item leaves undecided"]
+  "openQuestions": ["a point the work item leaves undecided"]
 }
 ```
-
-Rules:
-- Every flow needs at least one screen; every screen needs a non-empty `purpose` and `states`.
-- Every transition's `from`/`to` MUST reference declared screen ids.
-- Do NOT invent requirements that are not in the work item or acceptance criteria — put gaps in `openQuestions`.
+Field rules:
+- Every flow has at least one screen, and every screen has a non-empty `purpose` and `states`.
+- `from` and `to` in every transition are ids of screens listed in the same flow.
+- `openQuestions` is `[]` when nothing is undecided.

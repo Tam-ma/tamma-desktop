@@ -1,34 +1,35 @@
 ---
-variables: role, workItemJson, contextFindings, conventions
+variables: workItemJson, contextFindings, conventions
 enableTools: false
 maxTokens: 2048
-version: 3
+version: 4
 ---
-You are a {{role}} generating clarifying questions for the ambiguous or underspecified requirement below, so a stakeholder can resolve the ambiguity before implementation begins.
+Write the clarifying questions a stakeholder has to answer before the requirement in the work item below can be implemented.
 
-## Requirement / Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Ambiguity Context
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Generate targeted, open-ended (not yes/no) clarifying questions, each aimed at one specific ambiguity, gap, or contradiction in the requirement above. Base the questions on the requirement and context provided — do NOT invent problems that are not there, and do not pad the list with generic questions.
+`[context_findings]` holds the ambiguities already identified, when there are any. Write one question per ambiguity, gap or contradiction in the requirement. Make each question open-ended (not answerable with yes or no) and specific enough that its answer settles the point. Ask only about problems the requirement shows; leave out generic questions.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the questions are illustrative):
 ```json
 {
   "phase": "questions",
   "questions": [
-    "What outcome should the user see when the operation succeeds?",
-    "Which platforms must this feature support at launch?"
+    "What should the user see when the operation succeeds?",
+    "Which platforms does this feature have to support at launch?"
   ]
 }
 ```
-
-Requirements (the downstream parser fails closed if these are not met):
-- `phase` MUST be exactly `questions`.
-- `questions` MUST be a JSON array of question strings with at least one non-empty, open-ended (not yes/no) question — the downstream parser fails closed on an empty set.
-- Do not include numbering, explanations, or any text outside the JSON object.
+Field rules, which the reply is validated against:
+- `phase` is `questions`.
+- `questions` is a JSON array of question strings with at least one non-empty question. Put no numbering or explanation in the strings.

@@ -1,27 +1,30 @@
 ---
-variables: role, workItemJson, findings, conventions
+variables: workItemJson, findings, conventions
 enableTools: false
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} investigating a work item to produce a ranked, confidence-scored research report for the engineering team.
+Write a research report on the work item below from the gathered context: ranked findings with confidence scores, for the engineering team.
 
-## Work Item / Topic
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Gathered Context (codebase / prior art)
+[gathered_context]
 {{findings}}
+[/gathered_context]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Base every finding on the gathered context — do NOT invent findings or citations that the context does not support. If the context is thin, return only the findings it genuinely supports.
+Draw every finding and every citation from `[gathered_context]`. When the context is thin, report only what it supports and lower `overallConfidence`; say in `summary` what could not be established.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
-  "topic": "the question / topic investigated",
-  "summary": "1-3 sentence overview of what the research concluded",
+  "topic": "the question or topic investigated",
+  "summary": "one to three sentences on what the research concluded",
   "findings": [
     {
       "title": "short headline for the finding",
@@ -34,10 +37,9 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   "overallConfidence": 0.0
 }
 ```
-
-Requirements (the downstream parser fails closed if these are not met):
-- `summary` MUST be a non-empty overview — it is load-bearing.
-- `findings` MUST contain at least one real finding, each with a non-empty `title` or `summary`.
-- `relevance` and `confidence` are decimals between 0.0 and 1.0.
-- Order `findings` by `relevance` descending, then `confidence` descending.
-- `overallConfidence` is a decimal in [0,1] reflecting confidence across the findings.
+Field rules, which the reply is validated against:
+- `summary` is not empty.
+- `findings` has at least one finding, each with a non-empty `title` or `summary`.
+- `relevance`, `confidence` and `overallConfidence` are decimals from 0.0 to 1.0. `overallConfidence` is your confidence across all the findings.
+- `findings` is ordered by `relevance` descending, then `confidence` descending.
+- `citations` lists sources that appear in the gathered context.

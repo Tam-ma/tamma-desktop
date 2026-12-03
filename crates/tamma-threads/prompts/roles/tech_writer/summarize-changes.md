@@ -1,33 +1,38 @@
 ---
-variables: role, workItemJson, findings, audience
+variables: issueNumber, issueTitle, planJson, changeSummary, testSummary, repository, branchName, baseBranch
 enableTools: false
 maxTokens: 2048
-version: 1
+version: 2
 ---
-You are a {{role}} summarizing what changed in the work item below for readers following the issue.
+Write the description of the pull request that merges `{{branchName}}` into `{{baseBranch}}` in {{repository}}. The pull request delivers issue {{issueNumber}}.
 
-## Work Item
-{{workItemJson}}
+[issue_title]
+{{issueTitle}}
+[/issue_title]
 
-## Findings
-{{findings}}
+[plan]
+{{planJson}}
+[/plan]
 
-## Target Audience
-{{audience}}
+[change_summary]
+{{changeSummary}}
+[/change_summary]
 
-Write a concise change summary suitable for posting as an issue comment, pitched at the target audience — say what changed and why it matters, not how the diff reads.
+[test_summary]
+{{testSummary}}
+[/test_summary]
 
-Format:
+Write for the reviewer: what the change does and why, then what was tested. Describe only changes that appear in `[change_summary]` and test results that appear in `[test_summary]`. When `[test_summary]` is empty, write "Not reported" under Testing instead of describing tests.
+
+Reply with markdown only, with no code fence around it, in this structure:
+
 ## Summary
-Brief 1-2 sentence overview.
+Two or three sentences: what changed and why, tied to the issue.
 
-### Key Findings
-- Bullet points of important findings
+## Changes
+- One bullet per change a reviewer has to look at, naming the file or component.
 
-### Action Items
-- [ ] Actionable tasks (if any)
+## Testing
+- What was run and its result.
 
-### Details
-Only include if there are important technical details the audience needs.
-
-Keep the summary under 500 words. Prefer clarity over completeness.
+Closes #{{issueNumber}}

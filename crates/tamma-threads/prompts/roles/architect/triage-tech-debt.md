@@ -1,36 +1,42 @@
 ---
-variables: role, debtItemJson, contextFindings, repository
+variables: debtItemJson, contextFindings, repository
 enableTools: false
 maxTokens: 2048
-version: 1
+version: 2
 ---
-You are a {{role}} producing a draft triage decision for the technical-debt or standing-risk item below, surfaced by a scheduled scan of the codebase and event history. A panel of reviewers will critique this draft before it is accepted, so classify honestly and justify your reasoning.
+Draft a triage decision for the technical-debt or standing-risk item below, which a scheduled scan of the codebase reported. Reviewers check the draft before it is accepted.
 
-## Debt / Risk Item
+[debt_item]
 {{debtItemJson}}
+[/debt_item]
 
-## Gathered Context (findings)
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-Classify the item's priority, type, complexity, and automation level using ONLY the closed vocabularies below. Weigh blast radius and interest rate — debt that compounds or sits under hot paths outranks debt that is merely ugly. Explain WHY in `reasoning` — it is required and load-bearing.
+Weigh how far the damage would reach and how fast the debt grows: debt that compounds, or that sits under frequently executed code, ranks above debt that is only untidy. Classify from the inputs. When they do not support a field, choose the more cautious value and say in `reasoning` what was missing.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
-  "priority": "urgent | high | normal | low",
-  "type": "bug | feature | chore | question | security | docs",
+  "kind": "ui-bug | backend-bug | security-bug | feature | docs | design | test | investigation | chore | question",
+  "priority": "p0 | p1 | p2 | p3",
   "complexity": "trivial | simple | medium | complex | epic",
-  "automation": "tamma-auto | tamma-assist | needs-human",
-  "reasoning": "why this classification — blast radius, interest rate, and evidence",
+  "automation": "auto | assist | needs-human",
+  "split": false,
+  "splitReason": "why the item should become several issues (required when split is true)",
+  "reasoning": "why this classification: reach, growth rate, and the evidence for both",
   "labels": ["tech-debt"],
-  "comment": "optional human-facing note"
+  "comment": "optional note for the people who read the decision"
 }
 ```
-
-Rules (the downstream validator fails closed if these are not met):
-- `priority`, `type`, `complexity`, and `automation` MUST each be one of the closed sets above.
-- `reasoning` is required and non-empty.
-- `automation` = `tamma-auto` only when the remediation is safe to automate end-to-end; `needs-human` when an architectural decision is required.
+Field rules, which the reply is validated against:
+- `kind`, `priority`, `complexity` and `automation` are each one value from the sets shown. `p0` is the most urgent.
+- `reasoning` is not empty.
+- `automation`: `auto` when the work is safe to do end to end without a person; `assist` when it can be done but a person should steer; `needs-human` when a person has to decide.
+- `split` is `true` only when the work has two or more parts that can each be built and reviewed on their own, and always when `complexity` is `epic`. `splitReason` is required when `split` is `true`.
+- `needs-human` applies when fixing the debt requires an architectural decision.

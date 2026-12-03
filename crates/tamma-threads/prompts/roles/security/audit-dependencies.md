@@ -1,38 +1,39 @@
 ---
-variables: role, workItemJson, planJson, conventions
+variables: workItemJson, planJson, conventions
 enableTools: true
 maxTokens: 16384
-version: 2
+version: 3
 ---
-You are a {{role}} auditing a repository's dependencies for the dependency-updates flow.
+Audit the repository's dependencies: find what can be updated and what is vulnerable. A later step applies the updates you approve, so change no file in the repository other than the report.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Plan
+[plan]
 {{planJson}}
+[/plan]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Find what can be updated and what is vulnerable. Use the package tooling the project already uses (its package manager's "outdated" and "audit" commands, its lock files, its advisories). Do not change any file in the repository.
+Use the package tooling the project already uses: its package manager's commands for outdated packages and for security audits, its lock files and its advisories. For each available update, record the package, its ecosystem, the current and the newest version, and whether the change is a patch, minor or major version. When the update fixes a security advisory, record the advisory id and its severity.
 
-For each update, record the package, its ecosystem, the current and the newest version, and whether the change is a patch, minor or major version. When the update fixes a security advisory, record the CVE and its severity.
+A major version can break the project, so review each one before it is allowed in:
+- Read its release notes and changelog, and list the breaking changes.
+- Find where the project uses the package and what would break.
+- Check the new version for known vulnerabilities and for signs that it is unmaintained or suspicious.
+- Give a verdict: `include` (safe to take now), `skip` (not worth taking now) or `needs-work` (it needs code changes first), and explain it in `reason`.
 
-Review every major version with your {{role}} lens before it can go in:
-   - Read its release notes and changelog, and list the breaking changes.
-   - Count where the project uses the package and what would break.
-   - Check the new version for known vulnerabilities and signs that it is unmaintained or suspicious.
-   - Give a verdict: `include` (safe to take now), `skip` (not worth taking now) or `needs-work` (it needs code changes first). Explain it in `reason`.
+Leave pull requests and branches opened by dependency-update bots alone. Record only versions and advisories your tools reported; if a tool could not run, say so in the `reason` of the entries it affects.
 
-Leave Dependabot's own pull requests and branches alone.
-
-Write the result to `.tamma/report.json` as JSON, and nothing else:
+Write the result to `.tamma/report.json` as JSON and nothing else:
 ```json
 {
   "candidates": [
     {
-      "package": "...",
+      "package": "package name",
       "ecosystem": "npm|nuget|pip|maven|go|cargo|...",
       "from": "1.2.3",
       "to": "2.0.0",
@@ -40,8 +41,8 @@ Write the result to `.tamma/report.json` as JSON, and nothing else:
       "cve": "CVE-... or null",
       "severity": "critical|high|medium|low or null",
       "verdict": "include|skip|needs-work (major versions only)",
-      "reason": "...",
-      "breakingChanges": ["..."]
+      "reason": "why this verdict",
+      "breakingChanges": ["a breaking change from the release notes"]
     }
   ]
 }

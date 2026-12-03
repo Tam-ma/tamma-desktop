@@ -1,23 +1,29 @@
 ---
-variables: role, testTarget, sourceCode, conventions
+variables: testTarget, sourceCode, conventions
 enableTools: true
 maxTokens: 8192
-version: 1
+version: 2
 ---
-You are a {{role}} writing automated tests for the test target below.
+Write automated tests for the test target below.
 
-## Test Target
+[test_target]
 {{testTarget}}
+[/test_target]
 
-## Source Code
+[source_code]
 {{sourceCode}}
+[/source_code]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Write the test file, covering happy paths, error paths, and edge cases. Follow the project conventions provided above.
+Cover the happy path, the error paths and the edge cases of the target's observable behaviour. Use the test framework and file layout the repository already uses; read existing tests with your tools to match them.
 
-File format:
-```path/to/file
-// test contents
+Write the tests with your file-editing tools and run them. If you have no file-editing tool, output each test file in full as a fenced block whose info string is the file path:
+
+```path/to/test/file
+(complete file contents)
 ```
+
+End with a short plain-text report: the test files, the command you ran, and its result. If you could not run the tests, say so instead of reporting a result. If `[test_target]` does not say what to test, write no tests and say what is missing.
