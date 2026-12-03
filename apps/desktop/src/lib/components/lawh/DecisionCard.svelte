@@ -64,6 +64,13 @@
   const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
   let command = $state<string | null>(null);
   const commandValue = $derived(command ?? decision.testCommandCandidates?.[0] ?? "");
+  // Its commands load from the task inbox after the card arrives: until then (and unless that
+  // failed) nothing can be answered, so "none found" never shows before the files were read.
+  // A card without its workflow cannot load them: the person types one.
+  const testCommandFailed = $derived(
+    isTestCommand && decision.testCommandCandidates === undefined && (decision.testCommandLoadFailed === true || !decision.workflowId),
+  );
+  const testCommandLoading = $derived(isTestCommand && !locked && decision.testCommandCandidates === undefined && !testCommandFailed);
   const visibleOptions = $derived(
     isTestCommand
       ? decision.options.filter((o) => o.id === "reject")
@@ -437,12 +444,18 @@
             data-testid="test-command-form"
             onsubmit={(e) => {
               e.preventDefault();
-              if (commandValue.trim()) void submit("accept");
+              if (commandValue.trim() && !testCommandLoading) void submit("accept");
             }}
           >
             <label class="flex flex-col gap-1 text-2xs text-muted">
-              <span class="text-xs text-fg">
-                {decision.testCommandCandidates?.length ? i18n.t("decision.testCommandAsk") : i18n.t("decision.testCommandNone")}
+              <span class="text-xs text-fg" data-testid="test-command-status" aria-live="polite">
+                {testCommandLoading
+                  ? i18n.t("decision.testCommandLoading")
+                  : testCommandFailed
+                    ? i18n.t("decision.testCommandLoadFailed")
+                    : decision.testCommandCandidates?.length
+                      ? i18n.t("decision.testCommandAsk")
+                      : i18n.t("decision.testCommandNone")}
               </span>
               <input
                 type="text"
@@ -453,7 +466,7 @@
                 placeholder={i18n.t("decision.testCommandPlaceholder")}
                 value={commandValue}
                 oninput={(e) => (command = e.currentTarget.value)}
-                disabled={busy || blockedByCliDaemon}
+                disabled={busy || blockedByCliDaemon || testCommandLoading}
                 data-testid="test-command-input"
               />
               {#if (decision.testCommandCandidates?.length ?? 0) > 1}
@@ -464,11 +477,23 @@
                 </datalist>
               {/if}
             </label>
-            <div class="flex justify-end">
+            <div class="flex justify-end gap-2">
+              {#if testCommandFailed && decision.workflowId}
+                {@const workflowId = decision.workflowId}
+                <button
+                  type="button"
+                  class="btn btn-sm"
+                  disabled={busy}
+                  data-testid="test-command-retry"
+                  onclick={() => void daemon.loadTestCommandCandidates(workflowId)}
+                >
+                  {i18n.t("decision.testCommandRetry")}
+                </button>
+              {/if}
               <button
                 type="submit"
                 class="btn btn-sm btn-primary"
-                disabled={busy || !ackSatisfied || blockedByCliDaemon || !commandValue.trim()}
+                disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading || !commandValue.trim()}
                 data-testid="test-command-confirm"
               >
                 {busy && submittingId === "accept" ? i18n.t("decision.recording") : i18n.t("decision.testCommandConfirm")}
@@ -483,7 +508,7 @@
             <button
               type="button"
               class="btn btn-sm {primary ? 'btn-primary' : activePending ? 'border-accent bg-active' : ''}"
-              disabled={busy || !ackSatisfied || blockedByCliDaemon}
+              disabled={busy || !ackSatisfied || blockedByCliDaemon || testCommandLoading}
               title={blockedByCliDaemon ? "Restart Tamma to manage settings." : o.detail}
               data-testid="decision-option-{o.id}"
               onclick={() => clickSingleOption(o)}

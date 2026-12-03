@@ -126,73 +126,6 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     store.stop();
   });
 
-  it("loads a test command card's commands when the card arrives mid-session", async () => {
-    // The card's event leaves the commands out (they stay on this computer); the daemon's
-    // inbox has them, as found in a roombook-shaped project (start, test and lint scripts).
-    const card = {
-      task_id: "task-tc1",
-      kind: "test_command",
-      state: "pending",
-      revision: 1,
-      project_id: "roombook",
-      workflow_id: "test-command:roombook",
-      title: "Which command checks work in this project?",
-      summary: "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done.",
-      created_at: "2026-12-03T22:11:58.914Z",
-      subject: { kind: "test_command", candidates: [["npm", "run", "test"], ["npm", "run", "lint"]] },
-    };
-    const inboxCalls: unknown[] = [];
-    const t = new (class extends FakeTransport {
-      override async request(command: CommandName, args?: unknown): Promise<never> {
-        const op = (args as { op?: { op?: string } } | undefined)?.op;
-        if (command === "daemon_call" && op?.op === "task_inbox") {
-          inboxCalls.push(op);
-          return { tasks: [card], pending_count: 1 } as never;
-        }
-        return super.request(command);
-      }
-    })();
-    const store = new DaemonStore();
-    await store.start(t);
-    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
-    store.flushNow();
-    t.sink?.({
-      kind: "tammad.events",
-      reset: false,
-      highWater: "1",
-      events: [
-        {
-          seq: "1",
-          event_id: "e-1",
-          type: "LAWH.DECISION.PUBLISHED",
-          schema_version: 1,
-          recorded_at: "2026-12-03T22:11:58.914Z",
-          correlation_id: "c-1",
-          payload: {
-            decisionId: card.task_id,
-            projectId: card.project_id,
-            title: card.title,
-            summary: card.summary,
-            source: "task",
-            taskKind: "test_command",
-            revision: 1,
-            workflowId: card.workflow_id,
-            subject: { kind: "test_command" },
-            options: [{ id: "accept", label: "Confirm" }, { id: "reject", label: "Decline" }],
-          },
-          tags: [],
-        },
-      ],
-    });
-    store.flushNow();
-    await vi.waitFor(() => expect(inboxCalls).toHaveLength(1));
-    expect(inboxCalls[0]).toMatchObject({ op: "task_inbox", state: "pending" });
-    await vi.waitFor(() =>
-      expect(store.state.decisions.find((d) => d.id === card.task_id)?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]),
-    );
-    store.stop();
-  });
-
   it("routes workflow input to the exact live session, then mirrors the accepted message", async () => {
     const store = new DaemonStore();
     const request = vi.spyOn(store, "request").mockResolvedValueOnce({ turns: [
@@ -469,3 +402,215 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     store.stop();
   });
 });
+
+// A test command card arrives through events without its commands (they stay on this computer)
+// and reads them from the task inbox: a roombook-shaped project (start, test and lint scripts).
+describe("A test command card's commands", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  type Op = { op: string; state?: string; workflow_id?: string; task_id?: string };
+  const ROOMBOOK = [["npm", "run", "test"], ["npm", "run", "lint"]];
+
+  function task(id: string, project: string, over: Record<string, unknown> = {}) {
+    return {
+      task_id: id,
+      kind: "test_command",
+      state: "pending",
+      revision: 1,
+      project_id: project,
+      workflow_id: `test-command:${project}`,
+      title: "Which command checks work in this project?",
+      summary: "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done.",
+      created_at: "2026-12-03T22:11:58.914Z",
+      subject: { kind: "test_command", candidates: ROOMBOOK },
+      ...over,
+    };
+  }
+
+  let seq = 0;
+  function published(id: string, project: string) {
+    seq += 1;
+    return {
+      seq: String(seq),
+      event_id: `e-${seq}`,
+      type: "LAWH.DECISION.PUBLISHED",
+      schema_version: 1,
+      recorded_at: "2026-12-03T22:11:58.914Z",
+      correlation_id: `c-${seq}`,
+      payload: {
+        decisionId: id,
+        projectId: project,
+        title: "Which command checks work in this project?",
+        summary: "Confirm the command it found, edit it, or decline.",
+        source: "task",
+        taskKind: "test_command",
+        revision: 1,
+        workflowId: `test-command:${project}`,
+        subject: { kind: "test_command" },
+        options: [{ id: "accept", label: "Confirm" }, { id: "request_revision", label: "Edit" }, { id: "reject", label: "Decline" }],
+      },
+      tags: [],
+    };
+  }
+  function locked(id: string) {
+    seq += 1;
+    return {
+      seq: String(seq),
+      event_id: `e-${seq}`,
+      type: "LAWH.DECISION.LOCKED",
+      schema_version: 1,
+      recorded_at: "2026-12-03T22:12:30.000Z",
+      correlation_id: `c-${seq}`,
+      payload: { decisionId: id, optionId: "reject" },
+      tags: [],
+    };
+  }
+
+  /** A transport whose daemon calls a test scripts. */
+  class Scripted extends FakeTransport {
+    ops: Op[] = [];
+    constructor(private readonly answer: (op: Op) => unknown) {
+      super();
+    }
+    override async request(command: CommandName, args?: unknown): Promise<never> {
+      const op = (args as { op?: Op } | undefined)?.op;
+      if (command === "daemon_call" && op) {
+        this.ops.push(op);
+        return (await this.answer(op)) as never;
+      }
+      return super.request(command);
+    }
+    inbox(): Op[] {
+      return this.ops.filter((o) => o.op === "task_inbox");
+    }
+  }
+
+  async function started(answer: (op: Op) => unknown) {
+    seq = 0;
+    const t = new Scripted(answer);
+    const store = new DaemonStore();
+    await store.start(t);
+    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
+    store.flushNow();
+    return { t, store };
+  }
+  function send(t: FakeTransport, store: DaemonStore, events: unknown[]) {
+    t.sink?.({ kind: "tammad.events", reset: false, highWater: String(seq), events: events as never });
+    store.flushNow();
+  }
+  const card = (store: DaemonStore, id: string) => store.state.decisions.find((d) => d.id === id);
+
+  it("loads them from the card's workflow inbox when the card arrives mid-session, npm run test first", async () => {
+    const { t, store } = await started(() => ({ tasks: [task("task-tc1", "roombook")], pending_count: 1 }));
+    send(t, store, [published("task-tc1", "roombook")]);
+    expect(card(store, "task-tc1")?.testCommandCandidates).toBeUndefined();
+    await vi.waitFor(() => expect(card(store, "task-tc1")?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]));
+    expect(t.inbox()).toEqual([{ op: "task_inbox", state: "pending", workflow_id: "test-command:roombook", limit: 200 }]);
+    store.stop();
+  });
+
+  it("asks nothing for a replayed card that was already answered in the same batch", async () => {
+    const { t, store } = await started(() => ({ tasks: [], pending_count: 0 }));
+    send(t, store, [published("task-old", "roombook"), locked("task-old")]);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(card(store, "task-old")?.status).toBe("decided");
+    expect(t.inbox()).toHaveLength(0);
+    store.stop();
+  });
+
+  it("reads once per workflow for several cards in a batch, and joins reads already running", async () => {
+    const { t, store } = await started((op) => ({
+      tasks: op.workflow_id === "test-command:a" ? [task("task-a", "a")] : [task("task-b", "b")],
+      pending_count: 1,
+    }));
+    send(t, store, [published("task-a", "a"), published("task-b", "b"), published("task-a", "a")]);
+    await vi.waitFor(() => expect(card(store, "task-b")?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]));
+    expect(t.inbox().map((o) => o.workflow_id).sort()).toEqual(["test-command:a", "test-command:b"]);
+
+    // Three calls while one read runs: that read, then one more.
+    const before = t.inbox().length;
+    await Promise.all([store.refreshTasks({ state: "pending" }), store.refreshTasks({ state: "pending" }), store.refreshTasks({ state: "pending" })]);
+    expect(t.inbox().length - before).toBe(2);
+    store.stop();
+  });
+
+  it("takes an empty list as none found, replacing commands loaded before", async () => {
+    let candidates: unknown[] = ROOMBOOK;
+    const { store } = await started(() => ({ tasks: [task("task-tc1", "roombook", { subject: { kind: "test_command", candidates } })], pending_count: 1 }));
+    await store.refreshTasks({ state: "pending" });
+    expect(card(store, "task-tc1")?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]);
+    candidates = [];
+    await store.refreshTasks({ state: "pending" });
+    expect(card(store, "task-tc1")?.testCommandCandidates).toEqual([]);
+    store.stop();
+  });
+
+  it("never brings an answered card back from a read that saw it waiting", async () => {
+    let reads = 0;
+    let release: ((v: unknown) => void) | null = null;
+    const { store } = await started((op) => {
+      if (op.op === "task_respond") {
+        return { task: task("task-tc1", "roombook", { state: "resolved", revision: 2, subject: { kind: "test_command" }, response: { decision: "reject" } }) };
+      }
+      reads += 1;
+      if (reads === 1) return { tasks: [task("task-tc1", "roombook")], pending_count: 1 };
+      return new Promise((resolve) => (release = resolve));
+    });
+    await store.refreshTasks({ state: "pending" });
+    const stale = store.refreshTasks({ state: "all" });
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    await store.answerDecision("task-tc1", "reject");
+    expect(card(store, "task-tc1")?.status).toBe("decided");
+    release!({ tasks: [task("task-tc1", "roombook")], pending_count: 1 });
+    await stale;
+    expect(card(store, "task-tc1")?.status).toBe("decided");
+    expect(card(store, "task-tc1")?.taskRevision).toBe(2);
+    store.stop();
+  });
+
+  it("never brings a card back that a LOCKED event decided while the read ran", async () => {
+    let release: ((v: unknown) => void) | null = null;
+    const { t, store } = await started(() => new Promise((resolve) => (release = resolve)));
+    send(t, store, [published("task-tc1", "roombook")]);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    send(t, store, [locked("task-tc1")]);
+    expect(card(store, "task-tc1")?.status).toBe("decided");
+    release!({ tasks: [task("task-tc1", "roombook")], pending_count: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(card(store, "task-tc1")?.status).toBe("decided");
+    store.stop();
+  });
+
+  it("drops a read that resolves after the store stopped", async () => {
+    let release: ((v: unknown) => void) | null = null;
+    const { t, store } = await started(() => new Promise((resolve) => (release = resolve)));
+    send(t, store, [published("task-tc1", "roombook")]);
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    store.stop();
+    const before = store.state.decisions.map((d) => ({ ...d }));
+    release!({ tasks: [task("task-tc1", "roombook")], pending_count: 1 });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.state.decisions).toEqual(before);
+  });
+
+  it("retries a failed read twice, then lets the person try again", async () => {
+    let failing = true;
+    const { t, store } = await started(() => {
+      if (failing) throw new Error("daemon busy");
+      return { tasks: [task("task-tc1", "roombook")], pending_count: 1 };
+    });
+    send(t, store, [published("task-tc1", "roombook")]);
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(t.inbox()).toHaveLength(3);
+    expect(card(store, "task-tc1")?.testCommandLoadFailed).toBe(true);
+    expect(card(store, "task-tc1")?.testCommandCandidates).toBeUndefined();
+
+    failing = false;
+    await store.loadTestCommandCandidates("test-command:roombook");
+    expect(card(store, "task-tc1")?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]);
+    expect(card(store, "task-tc1")?.testCommandLoadFailed).toBeFalsy();
+    store.stop();
+  });
+});
+

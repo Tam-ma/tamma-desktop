@@ -122,6 +122,11 @@ export const REVIEWER_OPTIONS = [
   { id: "reject", label: "Cancel", votes: 0, recommended: false },
 ] as const;
 
+type TaskRefresh = { state?: "pending" | "resolved" | "cancelled" | "all"; workflowId?: string };
+
+/** Waits before each try to load a test command card's commands (three tries). */
+const TEST_COMMAND_RETRY_MS = [0, 1_000, 3_000];
+
 export class DaemonStore {
   policyReadError = $state<string | null>(null);
   chatProvider = $state<string | null>(null);
@@ -428,12 +433,12 @@ export class DaemonStore {
     }
     let hydratePending = false;
     let refreshLawh = false;
-    let refreshTasks = false;
+    const testCommandWorkflows = new Set<string>();
     const hydratePeerProjects = new Set<string>();
     for (const effect of effects) {
       if (effect.type === "device_pairing_requested") hydratePending = true;
       if (effect.type === "lawh.refresh") refreshLawh = true;
-      if (effect.type === "tasks.refresh") refreshTasks = true;
+      if (effect.type === "tasks.refresh") for (const id of effect.workflowIds) testCommandWorkflows.add(id);
       if (effect.type === "peer.hydrate") hydratePeerProjects.add(effect.projectId);
       for (const l of this.listeners) l(effect);
     }
@@ -444,7 +449,7 @@ export class DaemonStore {
       });
     }
     if (refreshLawh && this.transport) void this.refreshDecisions().catch(() => {});
-    if (refreshTasks && this.transport) void this.refreshTasks({ state: "pending" }).catch(() => {});
+    if (this.transport) for (const id of testCommandWorkflows) void this.loadTestCommandCandidates(id);
     if (hydratePeerProjects.size > 0 && this.transport) {
       for (const projectId of hydratePeerProjects) {
         void this.hydratePeerMessages(projectId).catch(() => {});
@@ -1263,7 +1268,10 @@ export class DaemonStore {
               { id: "reject", label: "Reject", votes: 0, recommended: false },
               ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
             ];
-    const testCommandCandidates = taskKind === "test_command" ? commandCandidates(subject["candidates"]) : [];
+    // The inbox always names a waiting test command card's commands (`[]` when none were found);
+    // a task without the field (an answer's reply) keeps the ones already loaded.
+    const testCommandCandidates =
+      taskKind === "test_command" && "candidates" in subject ? commandCandidates(subject["candidates"]) : undefined;
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     return {
@@ -1288,16 +1296,89 @@ export class DaemonStore {
       ...(existing?.documentBody ? { documentBody: existing.documentBody } : {}),
       ...(existing?.stepTitles ? { stepTitles: existing.stepTitles } : {}),
       ...(questions.length ? { questions } : existing?.questions ? { questions: existing.questions } : {}),
-      ...(testCommandCandidates.length
+      ...(testCommandCandidates
         ? { testCommandCandidates }
         : existing?.testCommandCandidates
           ? { testCommandCandidates: existing.testCommandCandidates }
           : {}),
+      ...(!testCommandCandidates && existing?.testCommandLoadFailed ? { testCommandLoadFailed: true } : {}),
     };
   }
 
-  /** Loads confirmed workflow task items (`task.inbox`). */
-  async refreshTasks(opts: { state?: "pending" | "resolved" | "cancelled" | "all"; workflowId?: string } = {}): Promise<LawhDecision[]> {
+  /**
+   * Loads confirmed workflow task items (`task.inbox`). One read per filter at a time: a call
+   * while one runs joins it, and it reads once more after, so every caller sees a read that
+   * started after its call.
+   */
+  refreshTasks(opts: TaskRefresh = {}): Promise<LawhDecision[]> {
+    const key = `${opts.state ?? "all"}|${opts.workflowId ?? ""}`;
+    const running = this.taskRefreshes.get(key);
+    if (running) {
+      running.again = true;
+      return running.done;
+    }
+    const entry = { again: false, done: Promise.resolve<LawhDecision[]>([]) };
+    entry.done = (async () => {
+      try {
+        let out: LawhDecision[];
+        do {
+          entry.again = false;
+          out = await this.readTasks(opts);
+        } while (entry.again);
+        return out;
+      } finally {
+        this.taskRefreshes.delete(key);
+      }
+    })();
+    this.taskRefreshes.set(key, entry);
+    return entry.done;
+  }
+
+  private readonly taskRefreshes = new Map<string, { again: boolean; done: Promise<LawhDecision[]> }>();
+  private readonly testCommandLoads = new Set<string>();
+
+  /** The test command cards of a workflow still waiting for their commands. */
+  private testCommandCardsWaiting(workflowId: string): LawhDecision[] {
+    return this.state.decisions.filter(
+      (d) =>
+        d.workflowId === workflowId &&
+        d.taskKind === "test_command" &&
+        d.status === "pending" &&
+        d.lawhStatus !== "withdrawn" &&
+        d.testCommandCandidates === undefined,
+    );
+  }
+
+  /**
+   * Loads a test command card's commands (`task.inbox` for its workflow; events never carry
+   * them), retrying twice. When that fails the card says so: the person may try again, or type
+   * a command.
+   */
+  async loadTestCommandCandidates(workflowId: string): Promise<void> {
+    if (this.testCommandLoads.has(workflowId) || !this.transport) return;
+    this.testCommandLoads.add(workflowId);
+    const epoch = this.epoch;
+    try {
+      for (const d of this.testCommandCardsWaiting(workflowId)) if (d.testCommandLoadFailed) this.upsertConfirmedDecision({ ...d, testCommandLoadFailed: false });
+      for (const delay of TEST_COMMAND_RETRY_MS) {
+        if (delay) await new Promise((r) => setTimeout(r, delay));
+        if (epoch !== this.epoch) return;
+        try {
+          await this.refreshTasks({ state: "pending", workflowId });
+        } catch {
+          continue;
+        }
+        if (epoch !== this.epoch || !this.testCommandCardsWaiting(workflowId).length) return;
+      }
+      if (epoch !== this.epoch) return;
+      for (const d of this.testCommandCardsWaiting(workflowId)) this.upsertConfirmedDecision({ ...d, testCommandLoadFailed: true });
+    } finally {
+      this.testCommandLoads.delete(workflowId);
+    }
+  }
+
+  private async readTasks(opts: TaskRefresh): Promise<LawhDecision[]> {
+    const epoch = this.epoch;
     const raw = await this.request("daemon_call", {
       op: {
         op: "task_inbox",
@@ -1306,15 +1387,26 @@ export class DaemonStore {
         limit: 200,
       },
     });
+    // A read from before a stop or restart describes another session.
+    if (epoch !== this.epoch) return [];
     const out: LawhDecision[] = [];
     for (const row of arr(obj(raw)["tasks"])) {
       const id = sOrNull(obj(row)["task_id"]);
       const existing = id ? this.state.decisions.find((d) => d.id === id) : undefined;
       const normalized = this.normalizeTaskItem(row, existing);
-      if (normalized) {
-        this.upsertConfirmedDecision(normalized);
-        out.push(normalized);
+      if (!normalized) continue;
+      // A read that saw the task before it was answered, withdrawn or revised never brings
+      // the older card back.
+      const older =
+        existing &&
+        ((existing.taskRevision ?? 0) > (normalized.taskRevision ?? 0) ||
+          (existing.status === "decided" && normalized.status === "pending"));
+      if (older) {
+        out.push(existing);
+        continue;
       }
+      this.upsertConfirmedDecision(normalized);
+      out.push(normalized);
     }
     return out;
   }
