@@ -1610,6 +1610,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 Some("wake") => "Scheduled wake-up",
                 Some("file") => "Watched files changed",
                 Some("alert") => "Watched issues or alerts changed",
+                Some("run.failed") => "A run stopped, so Tamma is looking at what to do next",
                 _ => "Tamma woke up",
             },
             (p.get("late").and_then(Value::as_bool) == Some(true))

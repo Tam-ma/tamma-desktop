@@ -168,6 +168,28 @@
       <pre class="mt-1.5 max-h-48 overflow-auto rounded-md border border-line bg-bg px-2.5 py-2 font-mono text-[11px] leading-relaxed whitespace-pre-wrap break-all text-fg select-text" data-testid="approval-detail">{fullText}</pre>
     {/if}
   {/if}
+  {#if approval.checkChanges?.length}
+    <div class="mt-1.5 rounded-md border border-warn/40 bg-bg px-2.5 py-2" data-testid="approval-check-changes">
+      <p class="text-fg">{i18n.t("approval.checkChanged")}</p>
+      <ul class="mt-1 space-y-1">
+        {#each approval.checkChanges as change (change.item)}
+          <li data-testid="approval-check-change">
+            <span class="font-medium">{i18n.t(`approval.checkItem.${change.kind}`, { item: change.item })}</span>
+            {#if change.before !== null || change.after !== null}
+              <div class="mt-0.5 font-mono text-[11px] leading-relaxed select-text" data-testid="approval-check-diff">
+                {#if change.before !== null}
+                  <div class="flex bg-danger/10 px-1.5"><span class="w-4 shrink-0 select-none text-danger">−</span><span class="min-w-0 flex-1 break-all whitespace-pre-wrap">{change.before}</span></div>
+                {/if}
+                {#if change.after !== null}
+                  <div class="flex bg-ok/10 px-1.5"><span class="w-4 shrink-0 select-none text-ok">+</span><span class="min-w-0 flex-1 break-all whitespace-pre-wrap">{change.after}</span></div>
+                {/if}
+              </div>
+            {/if}
+          </li>
+        {/each}
+      </ul>
+    </div>
+  {/if}
   {#if approval.hint}
     <p class="mt-2 text-muted" data-testid="approval-hint">
       Tamma estimated how to handle this request. Run {Math.round(approval.hint.run * 100)}%,

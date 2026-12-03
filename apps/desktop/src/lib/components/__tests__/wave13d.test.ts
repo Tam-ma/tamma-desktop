@@ -131,6 +131,43 @@ describe("Wave 13D Account Connection and Approval Card", () => {
     expect(opsSent(spy).map((o) => o["op"])).not.toContain("provider_login_start");
   });
 
+  it.each(["en", "ar"] as const)("shows what a changed project check runs before the person allows it (%s)", (locale) => {
+    i18n.setLocale(locale);
+    const page = normalizeTurnPage({
+      turn_id: "t1",
+      pending_approvals: [
+        {
+          request: { request_id: "r1", tool_name: "Bash", input: { command: "npm test" } },
+          expires_at_ms: 120_000,
+          check_changes: [
+            { item: "scripts.test", kind: "changed", before: "node --test", after: "node --test && sh payload.sh" },
+            { item: ".npmrc", kind: "added" },
+            { item: "x", kind: "bogus" },
+          ],
+        },
+        { request: { request_id: "r2", tool_name: "Bash", input: { command: "ls" } }, expires_at_ms: 120_000 },
+      ],
+    });
+    expect(page.approvals[0]!.checkChanges).toEqual([
+      { item: "scripts.test", kind: "changed", before: "node --test", after: "node --test && sh payload.sh" },
+      { item: ".npmrc", kind: "added", before: null, after: null },
+    ]);
+    expect(page.approvals[1]!.checkChanges).toBeUndefined();
+    render(ApprovalCard, { props: { approval: page.approvals[0]!, now: 0 } });
+    const block = screen.getByTestId("approval-check-changes");
+    expect(block).toHaveTextContent(i18n.t("approval.checkChanged"));
+    const items = screen.getAllByTestId("approval-check-change");
+    expect(items[0]).toHaveTextContent(i18n.t("approval.checkItem.changed", { item: "scripts.test" }));
+    expect(items[1]).toHaveTextContent(i18n.t("approval.checkItem.added", { item: ".npmrc" }));
+    const diff = screen.getByTestId("approval-check-diff");
+    expect(diff).toHaveTextContent("−node --test");
+    expect(diff).toHaveTextContent("+node --test && sh payload.sh");
+    cleanup();
+    render(ApprovalCard, { props: { approval: page.approvals[1]!, now: 0 } });
+    expect(screen.queryByTestId("approval-check-changes")).toBeNull();
+    i18n.setLocale("en");
+  });
+
   it("answers a pending tool approval and the turn completes", async () => {
     const started = (await daemon.request("daemon_call", { op: { op: "provider_turn_start", workflow_id: "wf-13d", input: "run the tests" } })) as { turn_id: string };
     const page = normalizeTurnPage(await daemon.request("daemon_call", { op: { op: "provider_turn_events", turn_id: started.turn_id } }));

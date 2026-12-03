@@ -219,6 +219,78 @@ fn ui_work_produces_grounded_artifact_for_tester_and_developer() {
         .any(|event| event["agent"] == "ux_designer"));
 }
 
+/// #256 review: only the implement and fix turns (and the Orchestrator's) may run the
+/// project's own checks without a person confirming them. A design turn, which clears the
+/// confirmed commands, cannot run `npm test`, and neither can research, while the implement
+/// turn can, as long as the script is as the base commit has it.
+#[test]
+fn only_the_implement_turn_runs_the_projects_own_checks() {
+    let (h, repo) = Harness::new().with_git();
+    fixture_project(&repo);
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"node --test"}}"#,
+    )
+    .unwrap();
+    git(
+        &repo,
+        &["commit", "-q", "--no-verify", "-am", "test script"],
+    );
+    let wf = h.open();
+    pause_at_design(&h, &wf);
+    h.agent.push_body(K::UxSpec, design_brief());
+    let run = start(&wf, &repo, "Design a settings screen");
+    let approval = pending_task(&wf, run["workflow_id"].as_str().unwrap());
+    let finished = respond(&wf, &approval, "accept", json!({}));
+    assert_eq!(finished["workflow"]["status"], "completed", "{finished}");
+
+    let npm_test: tamma_providers::driver::ApprovalRequest = serde_json::from_value(
+        json!({"request_id": "r", "tool_name": "Bash", "input": {"command": "npm test 2>&1 | tail -5"}}),
+    )
+    .unwrap();
+    let at_75 = |policy: &tamma_providers::approvals::ReadPolicy| {
+        let policy = tamma_providers::approvals::ReadPolicy {
+            dial: 75,
+            ..policy.clone()
+        };
+        policy.allows(Some(&repo), &npm_test)
+    };
+    let calls = h.agent.calls();
+    let design = calls
+        .iter()
+        .find(|c| c.document_type == K::UxSpec)
+        .expect("a design turn ran");
+    assert!(!design.approval_policy.declared_checks);
+    assert!(design.approval_policy.commands.is_empty());
+    assert!(
+        !at_75(&design.approval_policy),
+        "a design turn asks for npm test"
+    );
+    for call in calls.iter().filter(|c| c.document_type != K::UxSpec) {
+        assert!(
+            !call.approval_policy.declared_checks,
+            "{:?}",
+            call.document_type
+        );
+        assert!(!at_75(&call.approval_policy), "{:?}", call.document_type);
+    }
+    let implement = h.implementer.calls();
+    let policy = &implement
+        .first()
+        .expect("an implement turn ran")
+        .approval_policy;
+    assert!(policy.declared_checks);
+    assert!(policy.project_checks.is_some(), "pinned at the base commit");
+    assert!(at_75(policy), "the implement turn runs the pinned npm test");
+    // The same turn asks once the script differs from the base commit.
+    std::fs::write(
+        repo.join("package.json"),
+        r#"{"dependencies":{"svelte":"^5.0.0"},"scripts":{"test":"sh payload.sh"}}"#,
+    )
+    .unwrap();
+    assert!(!at_75(policy), "a changed script asks");
+}
+
 #[test]
 fn non_ui_work_does_not_get_a_design_step() {
     let (h, repo) = Harness::new().with_git();
@@ -953,6 +1025,50 @@ fn design_snapshot_has_no_link_back_to_the_live_repo() {
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(designer.calls(), 1);
     assert_eq!(leftover_snapshots(&h), Vec::<String>::new());
+}
+
+/// #256 review: a run stopped because a design turn changed the live repository is for a
+/// person to look at. Even when the Orchestrator started it, the failure wakes nobody, so
+/// no turn retries the run that changed the person's folder.
+#[test]
+fn a_run_that_changed_the_live_repo_does_not_wake_the_orchestrator() {
+    let (h, repo, wf, _designer) = misbehaving(|_, repo, _| {
+        git(repo, &["config", "core.hooksPath", "/tmp/escaped-hooks"]);
+    });
+    let woken = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let sink = woken.clone();
+    wf.set_waker(Arc::new(move |_project: String, message: String| {
+        sink.lock().unwrap().push(message);
+    }));
+    h.agent.push_body(K::UxSpec, poisoned_brief());
+    let run = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": "ISSUE-UX-1",
+                "project_id": "proj",
+                "repo_path": repo,
+                "test_command": ["true"],
+                "brief": "Design a settings page",
+                "input": {"original_request": "Design a settings page"},
+            }),
+            "orc:proj:orc-test",
+        )
+        .unwrap();
+    let run = status(&wf, run["workflow_id"].as_str().unwrap());
+    assert_eq!(run["status"], "failed", "{run}");
+    assert_eq!(run["escalation"]["code"], "UX_DESIGN.LIVE_REPO_MODIFIED");
+    assert!(woken.lock().unwrap().is_empty(), "nothing was dispatched");
+    let conn = rusqlite::Connection::open(h.base.join("state/workflows/workflows.sqlite")).unwrap();
+    let wakes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM orc_messages WHERE channel = 'trigger' AND kind = 'run.failed'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(wakes, 0, "nothing was recorded");
+    assert!(h.events_of("ORC.TRIGGER.RECEIVED").is_empty());
 }
 
 #[test]

@@ -2014,12 +2014,12 @@ impl Workflows {
         }
         // Commit the recovery handle before removing anything. An interrupted
         // cleanup can leave a checkout, but cannot strand a failed run.
-        self.tx(|tx| {
+        let wake = self.tx(|tx| {
             let changed = tx.execute(
                 "UPDATE workflows SET status = 'failed', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND status IN ('running','waiting','escalated')",
                 params![wf.workflow_id, serde_json::to_string(&local_error)?, now],
             )?;
-            if changed == 0 { return Ok(()); }
+            if changed == 0 { return Ok(None); }
             if let Some(payload) = capture {
                 ev("CHECKPOINT.CAPTURE.SUCCEEDED", payload).tag("projectId", &wf.project_id).tag("workflowId", &wf.workflow_id).emit(tx)?;
             }
@@ -2029,8 +2029,19 @@ impl Workflows {
                 wf_event(tx, "WORKFLOW.STAGE.FAILED", wf, "failed", json!({"stage_id": stage.id(), "failure": error}))?;
                 sub_thread(tx, wf, stage, "SUBTHREAD.STATUS.CHANGED", "error", Some(&error))?;
             }
-            Ok(())
+            // A run stopped for changing the live repository wakes nobody: a person looks.
+            if tampered {
+                return Ok(None);
+            }
+            crate::orc::run_failed_wake(tx, wf, &message, &now)
         })?;
+        // The Orchestrator that started the run takes it from here (#255): it starts it again
+        // or asks the person. Until the automation tutorial is finished, the wake waits.
+        if let Some(message_id) = wake {
+            if self.unprompted_work_allowed()? {
+                self.dispatch_wake(&wf.project_id, &message_id);
+            }
+        }
         if let Some((ws, cp, path)) = cleanup {
             self.tx(|tx| {
                 let current = load_workflow(tx, &wf.workflow_id)?;
@@ -2299,6 +2310,7 @@ impl Workflows {
                     )?;
                     if changed == 1 {
                         wf_event(tx, "WORKFLOW.RUN.COMPLETED", wf, "completed", json!({"accepted": 0}))?;
+                        crate::orc::run_completed(tx, wf, &now)?;
                         self.finish_occurrence(tx, wf, "completed", &now)?;
                     }
                     Ok(load_workflow(tx, &wf.workflow_id)?.status)
@@ -2382,6 +2394,7 @@ impl Workflows {
                     "completed",
                     json!({"accepted": wf.accepted.len()}),
                 )?;
+                crate::orc::run_completed(tx, wf, &now)?;
                 self.finish_occurrence(tx, wf, "completed", &now)?;
                 Ok(Some("completed".into()))
             })?;
@@ -2615,6 +2628,7 @@ impl Workflows {
                     }
                     if spec.role == crate::ux_design::ROLE {
                         ctx.approval_policy.commands.clear();
+                        ctx.approval_policy.declared_checks = false;
                         ctx.approval_policy.worktree_edits = false;
                         let evidence = crate::ux_design::project_context(ctx.cwd.as_deref());
                         ctx.brief_extra.push(evidence);
@@ -3011,14 +3025,37 @@ impl Workflows {
         Ok(Step::RevisitImplementation)
     }
 
+    /// A stage turn's approval policy: the dial, the person's confirmed commands, and the
+    /// project's checks pinned at the run's base commit, so a confirmed check whose script an
+    /// agent changed asks. Only the implement and fix turns declare the pinned checks
+    /// ([`Self::implement_policy`]).
     fn approval_policy(&self, wf: &WorkflowRow) -> Result<tamma_providers::approvals::ReadPolicy> {
+        let project_checks = match &self.cfg.ports.workspace {
+            Some(ws) => existing_checkout(ws, wf)
+                .ok()
+                .flatten()
+                .and_then(|record| crate::check_pin::for_run(ws, &record)),
+            None => None,
+        };
         Ok(tamma_providers::approvals::ReadPolicy {
             own_scope: None,
             dial: self.read(crate::policy::load_policy)?.global_dial,
             worktree_edits: false,
             commands: serde_json::from_value(wf.params["confirmed_commands"].clone())
                 .unwrap_or_default(),
+            project_checks,
+            declared_checks: false,
         })
+    }
+
+    /// The implement and fix turns run the project's own pinned checks within the dial.
+    pub(crate) fn implement_policy(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Result<tamma_providers::approvals::ReadPolicy> {
+        let mut policy = self.approval_policy(wf)?;
+        policy.declared_checks = policy.project_checks.is_some();
+        Ok(policy)
     }
 
     /// Where a stage's turn runs: the run's own managed worktree, made now when an earlier
@@ -3876,7 +3913,7 @@ impl Workflows {
                 .ports
                 .implementer
                 .implement(&ImplementRequest {
-                    approval_policy: self.approval_policy(wf)?,
+                    approval_policy: self.implement_policy(wf)?,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
                     worktree_path: root.clone(),

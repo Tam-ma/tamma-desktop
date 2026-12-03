@@ -135,6 +135,33 @@ describe("main screens: every interactive control is named and tagged", () => {
     }
   });
 
+  // The 6 px unnamed "buttons" a UI run reported (#244) were the macOS folder picker's own
+  // scroll bars, not Tamma's. Tamma's pane resizers are named from the catalogue, in the UI's
+  // language, so an Arabic UI never reads out an English handle.
+  it.each(["en", "ar"] as const)("pane resizers are named from the catalogue (%s)", async (locale) => {
+    const catalog = locale === "ar" ? ar : en;
+    if (locale === "ar") i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale(locale);
+      ui.rightOpen = true;
+      await renderShell();
+      const handles = {
+        "resize-left": catalog["pane.resize.left"],
+        "resize-right": catalog["pane.resize.right"],
+        "resize-dock": catalog["pane.resize.dock"],
+      };
+      for (const [testId, name] of Object.entries(handles)) {
+        const handle = await screen.findByTestId(testId);
+        expect(handle).toHaveAttribute("role", "separator");
+        expect(handle).toHaveAccessibleName(name);
+      }
+    } finally {
+      ui.rightOpen = false;
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
+
   it("Welcome, every step", async () => {
     await renderShell({ firstRun: true });
     const welcome = screen.getByTestId("welcome");
