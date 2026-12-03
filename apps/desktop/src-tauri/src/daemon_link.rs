@@ -2178,12 +2178,14 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let bin = dir.join("tammad");
-        // Exits 0 once its pipe reports end-of-file; 3 if it was given none.
+        // Exits 0 once its pipe reports end-of-file; 3 if it was given none. It reads the pipe
+        // through `/dev/fd`: dash (`/bin/sh` on Ubuntu) refuses `<&N` for N above 9 ("Bad fd
+        // number"), and the pipe gets such a number when other tests hold descriptors.
         std::fs::write(
             &bin,
             "#!/bin/sh
 [ -n \"$TAMMA_DESKTOP_PIPE_FD\" ] || exit 3
-cat <&\"$TAMMA_DESKTOP_PIPE_FD\" >/dev/null
+cat \"/dev/fd/$TAMMA_DESKTOP_PIPE_FD\" >/dev/null || exit 4
 exit 0
 ",
         )
@@ -2201,10 +2203,8 @@ exit 0
         }
         let (mut child, _tail, link) = spawned.expect("fake service starts");
         std::thread::sleep(Duration::from_millis(300));
-        assert!(
-            child.try_wait().unwrap().is_none(),
-            "the app still holds its end"
-        );
+        let early = child.try_wait().unwrap();
+        assert!(early.is_none(), "the app still holds its end: {early:?}");
         drop(link);
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         let status = loop {
