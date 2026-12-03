@@ -638,9 +638,10 @@ describe("Tam golden completion stamp", () => {
     };
     vi.spyOn(tammaAi, "refresh").mockResolvedValue(undefined);
 
-    // Without completion event -> Done chip but NO stamp.
+    // The server says done, but Tamma's own check is not recorded yet: "Not checked yet",
+    // never "Done", and NO stamp.
     const beforeEvent = render(TammaAiPanel);
-    expect(screen.getByTestId("tamma-ai-run-state")).toHaveTextContent("Done");
+    expect(screen.getByTestId("tamma-ai-run-state")).toHaveTextContent("Not checked yet");
     expect(screen.queryByTestId("tam-stamp")).toBeNull();
     beforeEvent.unmount();
 
