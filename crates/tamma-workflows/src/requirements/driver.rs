@@ -305,11 +305,58 @@ pub(crate) fn approved_document(conn: &Connection, wf: &WorkflowRow) -> Result<O
     Ok(store::data(conn, run_id).ok().and_then(|d| d.document))
 }
 
+/// What the work run of an accepted server requirements run starts next on the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementsHandoff {
+    /// The workflow the server named (`desktop-issue-cycle`).
+    pub next_workflow_id: String,
+    /// The same opaque context the requirements run started with (`device_id` is filled in
+    /// by the backend).
+    pub context: RunContext,
+}
+
 impl Workflows {
     /// Installs the Brain backend (`desktop-requirements`). Without it, or while it is not
     /// [`RequirementsBackend::available`], new runs use the local engine.
     pub fn set_requirements_brain(&self, backend: Arc<dyn RequirementsBackend>) {
         *lock(&self.requirements_brain) = Some(backend);
+    }
+
+    /// The server workflow (and its context) a work run starts once its requirements were
+    /// accepted on the server; `None` for local runs, ungated work, or no named next workflow.
+    pub fn requirements_handoff(&self, work: &WorkflowRow) -> Result<Option<RequirementsHandoff>> {
+        let gate = &work.params["requirements"];
+        if gate["state"] != "accepted" || gate["engine"] == "local" {
+            return Ok(None);
+        }
+        let (Some(run_id), Some(next)) =
+            (gate["run_id"].as_str(), gate["next_workflow_id"].as_str())
+        else {
+            return Ok(None);
+        };
+        self.read(|c| {
+            let row = store::load(c, run_id)?;
+            Ok(Some(RequirementsHandoff {
+                next_workflow_id: next.to_owned(),
+                context: wire_context(c, &row)?,
+            }))
+        })
+    }
+
+    /// The request and its approved requirements, for the steps of a work run that this
+    /// computer runs for the server (the server never sees either). `None` when the work's
+    /// requirements were not accepted.
+    pub fn requirements_brief(&self, work: &WorkflowRow) -> Result<Option<String>> {
+        let Some(doc) = self.read(|c| approved_document(c, work))? else {
+            return Ok(None);
+        };
+        let request = work.params["input"]["original_request"]
+            .as_str()
+            .or_else(|| work.params["brief"].as_str())
+            .unwrap_or_default();
+        Ok(Some(format!(
+            "Request:\n{request}\n\nApproved requirements (the person approved this document; build to it, and the final review checks the result against it):\n{doc}"
+        )))
     }
 
     /// Whether chat, issue and connector work starts gather requirements first.

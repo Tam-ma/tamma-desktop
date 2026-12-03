@@ -39,6 +39,10 @@ pub mod paths {
     pub const EVALUATE: &str = "/v1/workflows/evaluate";
     pub const RESPOND: &str = "/v1/workflows/respond";
     pub const EVENTS: &str = "/v1/workflows/events";
+    /// The seat's unfinished root runs (to resume after a restart). Full Brain only.
+    pub const ACTIVE: &str = "/v1/workflows/active";
+    /// Ends a root run the seat owns (`halt: cancelled`). Full Brain only.
+    pub const CANCEL: &str = "/v1/workflows/cancel";
     pub const HEALTHZ: &str = "/healthz";
 }
 
@@ -60,6 +64,14 @@ pub mod limits {
     pub const MAX_QUESTION_CHARS: usize = 1_000;
     pub const MAX_ANSWER_CHARS: usize = 4_000;
     pub const MAX_RUN_EVENTS: usize = 256;
+    /// Questions one `desktop-requirements` receipt or wait may carry.
+    pub const MAX_WAIT_QUESTIONS: usize = 8;
+    pub const MAX_WAIT_QUESTION_OPTIONS: usize = 8;
+    pub const MAX_WAIT_QUESTION_OPTION_CHARS: usize = 256;
+    /// Runs `/v1/workflows/active` lists at most.
+    pub const MAX_ACTIVE_RUNS: usize = 50;
+    /// Each `run_context` field (characters).
+    pub const MAX_RUN_CONTEXT_FIELD_CHARS: usize = 256;
     /// Root runs have depth 0; a child may be spawned only while
     /// `child_depth <= MAX_WORKFLOW_DEPTH`.
     pub const MAX_WORKFLOW_DEPTH: u8 = 3;
@@ -226,6 +238,49 @@ pub struct StartRunRequest {
     pub issue: IssueContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
+    /// `"v2"` for workflows that need it (`desktop-requirements`, `desktop-issue-cycle`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol_version: Option<String>,
+    /// Where the run comes from on this computer: opaque ids only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_context: Option<RunContext>,
+}
+
+/// What started a run on this computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunOrigin {
+    Chat,
+    Issue,
+    Connector,
+}
+
+/// Client-side ids of a run (opaque: salted hashes, never paths or names).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunContext {
+    pub device_id: String,
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    pub origin: RunOrigin,
+}
+
+impl RunContext {
+    /// Every field is non-empty and within [`limits::MAX_RUN_CONTEXT_FIELD_CHARS`].
+    pub fn is_bounded(&self) -> bool {
+        let ok = |v: &str| {
+            !v.is_empty()
+                && v.chars().count() <= limits::MAX_RUN_CONTEXT_FIELD_CHARS
+                && !v.chars().any(char::is_control)
+        };
+        ok(&self.device_id)
+            && ok(&self.thread_id)
+            && self.project_id.as_deref().is_none_or(ok)
+            && self.request_id.as_deref().is_none_or(ok)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,6 +524,44 @@ pub struct StepReceipt {
     /// The delivery action `action_outcome` is about (`push`, `open_pull_request`, `merge`).
     #[serde(default, skip_serializing_if = "omit_action_key")]
     pub action_key: Option<String>,
+    /// `desktop-requirements` stages: the verdict, the questions, whether new ones came up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requirements: Option<RequirementsReceipt>,
+}
+
+/// `desktop-requirements` step results: `assess` reports `verdict`, `ask` reports
+/// `questions`, `incorporate` reports `new_questions`.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementsReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verdict: Option<RequirementsVerdict>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub questions: Option<Vec<WaitQuestion>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_questions: Option<bool>,
+    /// `assess`: a bug whose cause is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cause_unknown: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequirementsVerdict {
+    Proceed,
+    Clarify,
+    Escalate,
+}
+
+/// One question of a wait, with its suggested answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WaitQuestion {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub options: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -559,6 +652,9 @@ pub struct AwaitHumanDirective {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action_key: Option<String>,
     pub expires_at_ms: u64,
+    /// Questions to answer in one go (`desktop-requirements`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<WaitQuestion>,
 }
 
 /// Who answered a paused run (audit only; the workflow treats both the same).
@@ -706,6 +802,18 @@ pub struct RunSummary {
     /// Terminal outcome (v2 runs: `succeeded` or `not_delivered`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<RunOutcome>,
+    /// `desktop-requirements`: the document's digest (the document stays here).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<DocumentSummary>,
+    /// `desktop-requirements`: written on stated assumptions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assumed: Option<bool>,
+    /// `desktop-requirements`: the workflow the client starts next, with the same context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_workflow_id: Option<String>,
+    /// `desktop-requirements`: the stage the run completed at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_id: Option<String>,
 }
 
 /// Explicit terminal outcome of a completed run.
@@ -735,6 +843,8 @@ pub enum HaltCode {
     PolicyViolation,
     /// v2: a human wait or a client suspension ran past its window.
     WaitExpired,
+    /// v2: the seat cancelled the run (`POST /v1/workflows/cancel`).
+    Cancelled,
 }
 
 impl HaltCode {
@@ -744,6 +854,7 @@ impl HaltCode {
             HaltCode::RunExpired => "run_expired",
             HaltCode::PolicyViolation => "policy_violation",
             HaltCode::WaitExpired => "wait_expired",
+            HaltCode::Cancelled => "cancelled",
         }
     }
 }
@@ -752,6 +863,82 @@ impl HaltCode {
 pub struct HaltReason {
     pub code: HaltCode,
     pub message: String,
+}
+
+/// `POST /v1/workflows/active`: the seat's unfinished root runs; the filters only narrow it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActiveRunsRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
+}
+
+/// What an unfinished run waits for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitingFor {
+    Human,
+    Step,
+    Children,
+}
+
+/// The open wait of a run waiting for a person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveWait {
+    pub wait_id: String,
+    pub stage_id: String,
+    pub kind: HumanWaitKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<WaitOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub questions: Vec<WaitQuestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at_ms: Option<u64>,
+}
+
+/// One unfinished run. It carries no token: continue with the one kept for `run_id`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRun {
+    pub run_id: String,
+    pub workflow_id: String,
+    #[serde(default)]
+    pub workflow_version: String,
+    pub stage_id: String,
+    #[serde(default)]
+    pub stage_label: String,
+    pub waiting_for: WaitingFor,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<ActiveWait>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<ActiveRun>,
+    #[serde(default)]
+    pub round: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_context: Option<RunContext>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveRunsResponse {
+    pub protocol_version: String,
+    pub runs: Vec<ActiveRun>,
+}
+
+/// `POST /v1/workflows/cancel`: answers `halt` with code `cancelled`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CancelRunRequest {
+    pub run_token: String,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -825,6 +1012,10 @@ pub enum ErrorCode {
     ReplayDetected,
     StaleStep,
     Conflict,
+    /// `cancel` of a run that already finished.
+    InstanceFinished,
+    /// `cancel` of a child run (only roots are cancelled).
+    NotARoot,
     PayloadTooLarge,
     RateLimited,
     Internal,
@@ -854,6 +1045,8 @@ impl ErrorCode {
             ErrorCode::ReplayDetected => "replay_detected",
             ErrorCode::StaleStep => "stale_step",
             ErrorCode::Conflict => "conflict",
+            ErrorCode::InstanceFinished => "instance_finished",
+            ErrorCode::NotARoot => "not_a_root",
             ErrorCode::PayloadTooLarge => "payload_too_large",
             ErrorCode::RateLimited => "rate_limited",
             ErrorCode::Internal => "internal",

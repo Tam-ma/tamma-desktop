@@ -24,11 +24,11 @@ use crate::auth_flow::SeatAuth;
 use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    limits, paths, ApiErrorBody, EvaluateRequest, EvaluateResponse, NextStepRequest,
-    NextStepResponse, RegisterDeviceRequest, RegisterDeviceResponse, RespondRequest,
-    RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
-    StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
-    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
+    limits, paths, ActiveRunsRequest, ActiveRunsResponse, ApiErrorBody, CancelRunRequest,
+    EvaluateRequest, EvaluateResponse, NextStepRequest, NextStepResponse, RegisterDeviceRequest,
+    RegisterDeviceResponse, RespondRequest, RevokeDeviceRequest, RevokeDeviceResponse,
+    RunEventsRequest, RunEventsResponse, StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER,
+    DPOP_HEADER, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 /// Largest response body accepted from the Brain.
@@ -289,6 +289,8 @@ impl RemoteWorkflowBrain {
                 workflow_id: req.workflow_id.clone(),
                 issue: crate::triage::sanitize_desktop_triage_issue(&req.issue),
                 client_request_id: req.client_request_id.clone(),
+                protocol_version: req.protocol_version.clone(),
+                run_context: req.run_context.clone(),
             };
             validate_start(&safe)?;
             return self.post(paths::START, &safe, None).await;
@@ -327,6 +329,16 @@ impl RemoteWorkflowBrain {
     /// `POST /v1/workflows/events`: the run's events after `after_seq` (ids and codes only).
     pub async fn run_events(&self, req: &RunEventsRequest) -> BrainResult<RunEventsResponse> {
         self.post(paths::EVENTS, req, None).await
+    }
+
+    /// `POST /v1/workflows/active`: the seat's unfinished root runs (no tokens).
+    pub async fn active_runs(&self, req: &ActiveRunsRequest) -> BrainResult<ActiveRunsResponse> {
+        self.post(paths::ACTIVE, req, None).await
+    }
+
+    /// `POST /v1/workflows/cancel`: ends a root run (`halt: cancelled`).
+    pub async fn cancel_run(&self, req: &CancelRunRequest) -> BrainResult<NextStepResponse> {
+        self.post(paths::CANCEL, req, None).await
     }
 
     /// `POST /v1/workflows/evaluate`.
@@ -679,6 +691,19 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
         if cid.is_empty() || cid.len() > 128 {
             return Err(BrainClientError::Invalid(
                 "client_request_id must be 1-128 characters".into(),
+            ));
+        }
+    }
+    if let Some(ctx) = &req.run_context {
+        if !ctx.is_bounded() {
+            return Err(BrainClientError::Invalid(format!(
+                "run_context fields must be 1-{} characters",
+                limits::MAX_RUN_CONTEXT_FIELD_CHARS
+            )));
+        }
+        if req.protocol_version.as_deref() != Some(PROTOCOL_VERSION_V2) {
+            return Err(BrainClientError::Invalid(
+                "a run_context needs protocol_version v2".into(),
             ));
         }
     }

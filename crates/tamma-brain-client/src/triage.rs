@@ -369,6 +369,7 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         changed: None,
         action_outcome: None,
         action_key: None,
+        requirements: None,
     }
 }
 
@@ -401,6 +402,7 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             changed: None,
             action_outcome: None,
             action_key: None,
+            requirements: None,
         },
     )
 }
@@ -451,6 +453,7 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         changed: None,
         action_outcome: None,
         action_key: None,
+        requirements: None,
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
 }
@@ -611,6 +614,7 @@ mod tests {
             changed: None,
             action_outcome: None,
             action_key: None,
+            requirements: None,
         };
         let wire = serde_json::to_value(&receipt).unwrap();
         assert_eq!(wire, json!({"status": "succeeded"}));

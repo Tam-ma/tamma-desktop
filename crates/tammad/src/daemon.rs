@@ -529,6 +529,12 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
             runtime: tokio::runtime::Handle::current(),
             agent_pids: server_state.agent_pids.clone(),
         }));
+        // Signed in with a seat, the requirements stage runs on Tamma AI (`desktop-requirements`);
+        // otherwise new runs use the local engine. Installed before recovery resumes open runs.
+        wf.set_requirements_brain(Arc::new(crate::brain_requirements::BrainRequirements {
+            service: service.clone(),
+            runtime: tokio::runtime::Handle::current(),
+        }));
     }
     if let (Some(wf), Some(saqr_host)) = (&server_state.workflows, &server_state.saqr) {
         wf.set_peer_transport(Arc::new(crate::ipc::SaqrPeerTransport::new(

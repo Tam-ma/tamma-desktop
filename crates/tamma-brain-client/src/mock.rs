@@ -140,6 +140,10 @@ struct State {
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     v1_only: bool,
     gh: GhMock,
+    /// `desktop-requirements` runs (see [`requirements_next`]).
+    req_runs: HashMap<String, ReqRun>,
+    /// `run_context` of every v2 start, by run id.
+    run_contexts: HashMap<String, Value>,
 }
 
 /// The GitHub App routes' state (see [`MockBrain::github_ticket`] and friends).
@@ -292,6 +296,26 @@ impl MockBrain {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// The `run_context` a v2 run started with.
+    pub fn run_context(&self, run_id: &str) -> Option<Value> {
+        let s = self.state.lock().ok()?;
+        s.run_contexts
+            .get(run_id)
+            .cloned()
+            .or_else(|| s.req_runs.get(run_id).map(|r| r.context.clone()))
+    }
+
+    /// The ids of the `desktop-requirements` runs started so far.
+    pub fn requirements_runs(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .state
+            .lock()
+            .map(|s| s.req_runs.keys().cloned().collect())
+            .unwrap_or_default();
+        ids.sort();
+        ids
     }
 
     /// Appends an event to a run's log (a test cell can misbehave this way).
@@ -616,8 +640,16 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
                 .is_some_and(|v| v == PROTOCOL_VERSION_V2);
             start(ctx, &mut st, &body, asked_v2)
         }
+        "/v1/workflows/next-step" if req_run_of(&st, &body).is_some() => {
+            requirements_next(ctx, &mut st, &body)
+        }
+        "/v1/workflows/respond" if req_run_of(&st, &body).is_some() => {
+            requirements_respond(ctx, &mut st, &body)
+        }
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
         "/v1/workflows/respond" => respond(ctx, &mut st, &body),
+        "/v1/workflows/active" => requirements_active(&st, &body),
+        "/v1/workflows/cancel" => requirements_cancel(&mut st, &body),
         "/v1/workflows/events" => run_events(&mut st, &body),
         "/v1/workflows/evaluate" => {
             // Mirrors `BrainCellBridgeService.EvaluateAsync`: any kind other than `ambiguity`
@@ -869,7 +901,19 @@ fn mint(st: &mut State, run_id: &str) -> String {
 }
 
 fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value) {
-    let allowed = ["workflow_id", "issue", "client_request_id"];
+    // A v2 server takes `protocol_version` and `run_context` in the body; a v1-only one
+    // refuses every field it does not know.
+    let allowed: &[&str] = if st.v1_only {
+        &["workflow_id", "issue", "client_request_id"]
+    } else {
+        &[
+            "workflow_id",
+            "issue",
+            "client_request_id",
+            "protocol_version",
+            "run_context",
+        ]
+    };
     if body
         .as_object()
         .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
@@ -879,6 +923,14 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
     };
+    let v2_body = body["protocol_version"] == PROTOCOL_VERSION_V2;
+    if body.get("run_context").is_some() && !v2_body {
+        return err(400, ErrorCode::BadRequest, "run_context needs v2");
+    }
+    if workflow == REQUIREMENTS_WORKFLOW {
+        return requirements_start(ctx, st, body, v2_body);
+    }
+    let asked_v2 = asked_v2 || v2_body;
     let protocol_v2 = asked_v2 && !st.v1_only;
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
@@ -917,6 +969,9 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value
     );
     if let Some(r) = st.runs.get_mut(&run_id) {
         r.event(json!({"kind": "run.started"}));
+    }
+    if let Some(c) = body.get("run_context") {
+        st.run_contexts.insert(run_id.clone(), c.clone());
     }
     let token = mint(st, &run_id);
     let calls = if full {
@@ -1024,6 +1079,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 ],
                 action_key: None,
                 expires_at_ms,
+                questions: Vec::new(),
             });
             return (
                 200,
@@ -1043,6 +1099,10 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             steps_executed: 2,
             receipt_chain_hash: "c".repeat(64),
             outcome: None,
+            document: None,
+            assumed: None,
+            next_workflow_id: None,
+            stage_id: None,
         });
         (
             200,
@@ -1351,5 +1411,351 @@ fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
         200,
         json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
                "workflow_version": "3", "events": events}),
+    )
+}
+
+// ---------------------------------------------------------------------------------------------
+// `desktop-requirements`
+// ---------------------------------------------------------------------------------------------
+
+/// The server requirements workflow the mock scripts.
+const REQUIREMENTS_WORKFLOW: &str = "desktop-requirements";
+/// Rounds of questions before the mock writes on stated assumptions.
+const REQUIREMENTS_MAX_ROUNDS: u32 = 3;
+
+/// A `desktop-requirements` run: `assess` → (`ask` → wait → `incorporate`)* → `write` →
+/// approval wait → `complete` naming `desktop-issue-cycle`. `assess` reporting `proceed`
+/// skips the questions; `incorporate` reporting `new_questions` asks again until the round
+/// cap, then writes on assumptions.
+#[derive(Debug, Default)]
+struct ReqRun {
+    token: String,
+    counter: u32,
+    client_request_id: String,
+    context: Value,
+    stage: String,
+    step_seq: u32,
+    round: u32,
+    assumed: bool,
+    /// `(wait_id, stage_id, questions)` of the open wait.
+    waiting: Option<(String, String, Vec<Value>)>,
+    document: Option<Value>,
+    finished: bool,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+fn req_run_of(st: &State, body: &Value) -> Option<String> {
+    let token = body["run_token"].as_str()?;
+    st.req_runs
+        .iter()
+        .find(|(_, r)| r.token == token)
+        .map(|(id, _)| id.clone())
+}
+
+fn req_mint(r: &mut ReqRun, run_id: &str) -> String {
+    r.counter += 1;
+    r.token = format!("rtok.{run_id}.{}", r.counter);
+    r.updated_at_ms = now_ms();
+    r.token.clone()
+}
+
+fn req_ok(token: String, decision: Value) -> (u16, Value) {
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION_V2, "run_token": token, "decision": decision}),
+    )
+}
+
+/// Moves the run to `stage` and returns the `execute` decision for it.
+fn req_execute(ctx: &Ctx, r: &mut ReqRun, run_id: &str, stage: &str) -> (u16, Value) {
+    r.stage = stage.to_owned();
+    r.step_seq += 1;
+    let token = req_mint(r, run_id);
+    let d = Decision::Execute(directive(
+        &ctx.marker,
+        r.step_seq,
+        stage,
+        Role::Planner,
+        vec![],
+    ));
+    req_ok(token, json!(d))
+}
+
+fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) -> (u16, Value) {
+    let (kind, question, options) = if stage == "approve" {
+        (
+            "plan_decision",
+            "Approve the requirements?",
+            json!([{"id": "approve", "label": "Approve"}, {"id": "change", "label": "Change"}]),
+        )
+    } else {
+        (
+            "question",
+            "Answer the open questions",
+            json!([{"id": "answer", "label": "Answer"}, {"id": "proceed", "label": "Proceed"},
+                   {"id": "escalate", "label": "Escalate"}]),
+        )
+    };
+    let wait_id = format!("{run_id}-w{}", r.step_seq + 1);
+    r.stage = stage.to_owned();
+    r.waiting = Some((wait_id.clone(), stage.to_owned(), questions.clone()));
+    let token = req_mint(r, run_id);
+    req_ok(
+        token,
+        json!({"kind": "await_human", "body": {
+            "wait_id": wait_id, "step_seq": r.step_seq + 1, "stage_id": stage, "kind": kind,
+            "question": question, "options": options, "questions": questions,
+            "expires_at_ms": now_ms() + 86_400_000}}),
+    )
+}
+
+fn requirements_start(ctx: &Ctx, st: &mut State, body: &Value, v2: bool) -> (u16, Value) {
+    if !v2 || body.get("run_context").is_none() {
+        return err(
+            400,
+            ErrorCode::BadRequest,
+            "desktop-requirements needs v2 and a run_context",
+        );
+    }
+    let client_request_id = body["client_request_id"].as_str().unwrap_or_default();
+    if let Some((id, r)) = st
+        .req_runs
+        .iter_mut()
+        .find(|(_, r)| !client_request_id.is_empty() && r.client_request_id == client_request_id)
+    {
+        // Idempotent replay: the same run, its current step.
+        let id = id.clone();
+        let token = req_mint(r, &id);
+        let d = directive(&ctx.marker, r.step_seq, &r.stage, Role::Planner, vec![]);
+        return (
+            200,
+            json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": id, "pack_version": d.pack_version,
+                   "workflow_version": d.workflow_version, "run_token": token, "directive": d}),
+        );
+    }
+    st.next_run += 1;
+    let run_id = format!("run-{}", st.next_run);
+    let mut r = ReqRun {
+        client_request_id: client_request_id.to_owned(),
+        context: body["run_context"].clone(),
+        stage: "assess".into(),
+        step_seq: 1,
+        started_at_ms: now_ms(),
+        ..Default::default()
+    };
+    let token = req_mint(&mut r, &run_id);
+    st.req_runs.insert(run_id.clone(), r);
+    let d = directive(&ctx.marker, 1, "assess", Role::Planner, vec![]);
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION_V2, "run_id": run_id, "pack_version": d.pack_version,
+               "workflow_version": d.workflow_version, "run_token": token, "directive": d}),
+    )
+}
+
+fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let req: NextStepRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "next-step"),
+    };
+    st.receipts.push(body["receipt"].clone());
+    let Some(run_id) = req_run_of(st, body) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some(r) = st.req_runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if r.finished {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    if r.waiting.is_some() {
+        return err(409, ErrorCode::Conflict, "run is waiting for an answer");
+    }
+    if req.stage_id != r.stage || req.step_seq != r.step_seq {
+        return err(409, ErrorCode::StaleStep, "stale step");
+    }
+    let rq = req.receipt.requirements.clone().unwrap_or_default();
+    match r.stage.as_str() {
+        "assess" => match rq.verdict {
+            Some(crate::protocol::RequirementsVerdict::Proceed) => {
+                req_execute(ctx, r, &run_id, "write")
+            }
+            Some(crate::protocol::RequirementsVerdict::Escalate) => {
+                r.finished = true;
+                let token = req_mint(r, &run_id);
+                let d = Decision::Escalate(EscalationDirective {
+                    stage_id: "assess".into(),
+                    reason_code: "requirements.unclear".into(),
+                    message: "The request needs a person.".into(),
+                });
+                req_ok(token, json!(d))
+            }
+            _ => req_execute(ctx, r, &run_id, "ask"),
+        },
+        "ask" => {
+            r.round += 1;
+            let round = r.round;
+            let questions: Vec<Value> = rq
+                .questions
+                .unwrap_or_default()
+                .into_iter()
+                .enumerate()
+                .map(|(i, q)| {
+                    json!({"id": q.id.unwrap_or_else(|| format!("q{round}-{}", i + 1)),
+                           "text": q.text, "options": q.options})
+                })
+                .collect();
+            if questions.is_empty() {
+                return req_execute(ctx, r, &run_id, "write");
+            }
+            req_wait(r, &run_id, "ask", questions)
+        }
+        "incorporate" => {
+            if rq.new_questions == Some(true) {
+                if r.round < REQUIREMENTS_MAX_ROUNDS {
+                    return req_execute(ctx, r, &run_id, "ask");
+                }
+                r.assumed = true;
+            }
+            req_execute(ctx, r, &run_id, "write")
+        }
+        "write" => {
+            let Some(doc) = req.receipt.documents.first() else {
+                return err(400, ErrorCode::BadRequest, "write reports the document");
+            };
+            r.document = Some(json!(doc));
+            req_wait(r, &run_id, "approve", Vec::new())
+        }
+        _ => err(409, ErrorCode::StaleStep, "stage"),
+    }
+}
+
+fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let req: RespondRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
+    };
+    let Some(run_id) = req_run_of(st, body) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some(r) = st.req_runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some((wait_id, stage, _)) = r.waiting.clone() else {
+        return err(409, ErrorCode::Conflict, "run is not waiting");
+    };
+    if req.wait_id.as_deref() != Some(wait_id.as_str()) {
+        return err(409, ErrorCode::StaleStep, "stale wait");
+    }
+    let choice = req.choice.unwrap_or_default();
+    r.waiting = None;
+    match (stage.as_str(), choice.as_str()) {
+        ("ask", "answer") => req_execute(ctx, r, &run_id, "incorporate"),
+        ("ask", "proceed") => {
+            r.assumed = true;
+            req_execute(ctx, r, &run_id, "write")
+        }
+        ("approve", "change") => req_execute(ctx, r, &run_id, "write"),
+        ("approve", "approve") => {
+            r.finished = true;
+            let token = req_mint(r, &run_id);
+            let d = Decision::Complete(RunSummary {
+                run_id: run_id.clone(),
+                parent_run_id: None,
+                steps_executed: r.step_seq,
+                receipt_chain_hash: "c".repeat(64),
+                outcome: None,
+                document: r
+                    .document
+                    .clone()
+                    .and_then(|d| serde_json::from_value(d).ok()),
+                assumed: Some(r.assumed),
+                next_workflow_id: Some("desktop-issue-cycle".into()),
+                stage_id: Some("approve".into()),
+            });
+            req_ok(token, json!(d))
+        }
+        ("ask", "escalate") => {
+            r.finished = true;
+            let token = req_mint(r, &run_id);
+            let d = Decision::Escalate(EscalationDirective {
+                stage_id: "ask".into(),
+                reason_code: "requirements.escalated".into(),
+                message: "The person asked for help.".into(),
+            });
+            req_ok(token, json!(d))
+        }
+        _ => {
+            r.waiting = Some((wait_id, stage, Vec::new()));
+            err(400, ErrorCode::BadRequest, "choice")
+        }
+    }
+}
+
+fn requirements_active(st: &State, body: &Value) -> (u16, Value) {
+    let allowed = ["device_id", "thread_id", "project_id"];
+    if body
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
+    {
+        return err(400, ErrorCode::BadRequest, "unknown field");
+    }
+    let matches = |r: &ReqRun| {
+        allowed.iter().all(|k| {
+            body.get(*k)
+                .is_none_or(|v| v.is_null() || r.context[*k] == *v)
+        })
+    };
+    let mut runs: Vec<(&String, &ReqRun)> = st
+        .req_runs
+        .iter()
+        .filter(|(_, r)| !r.finished && matches(r))
+        .collect();
+    runs.sort_by(|a, b| a.0.cmp(b.0));
+    let runs: Vec<Value> = runs
+        .into_iter()
+        .map(|(id, r)| {
+            let wait = r.waiting.as_ref().map(|(wait_id, stage, questions)| {
+                json!({"wait_id": wait_id, "stage_id": stage,
+                       "kind": if stage == "approve" { "plan_decision" } else { "question" },
+                       "question": if stage == "approve" { "Approve the requirements?" } else { "Answer the open questions" },
+                       "questions": questions})
+            });
+            json!({"run_id": id, "workflow_id": REQUIREMENTS_WORKFLOW, "workflow_version": "1",
+                   "stage_id": r.stage, "stage_label": r.stage,
+                   "waiting_for": if wait.is_some() { "human" } else { "step" },
+                   "wait": wait, "round": r.round, "run_context": r.context,
+                   "started_at_ms": r.started_at_ms, "updated_at_ms": r.updated_at_ms})
+        })
+        .collect();
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION_V2, "runs": runs}),
+    )
+}
+
+fn requirements_cancel(st: &mut State, body: &Value) -> (u16, Value) {
+    let Some(run_id) = req_run_of(st, body) else {
+        // A token of another kind of run: only roots of the requirements kind are scripted.
+        return match body["run_token"].as_str() {
+            Some(t) if st.runs.values().any(|r| r.token == t && r.parent.is_some()) => {
+                err(409, ErrorCode::NotARoot, "not a root run")
+            }
+            _ => err(401, ErrorCode::InvalidRunToken, "invalid run token"),
+        };
+    };
+    let Some(r) = st.req_runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if r.finished {
+        return err(409, ErrorCode::InstanceFinished, "run finished");
+    }
+    r.finished = true;
+    r.waiting = None;
+    let token = req_mint(r, &run_id);
+    req_ok(
+        token,
+        json!({"kind": "halt", "body": {"code": "cancelled", "message": "Cancelled by the seat."}}),
     )
 }

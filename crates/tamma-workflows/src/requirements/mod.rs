@@ -27,7 +27,7 @@ pub(crate) mod store;
 
 use serde::{Deserialize, Serialize};
 
-pub use driver::{RequirementsConfig, RequirementsGate, RequirementsOrigin};
+pub use driver::{RequirementsConfig, RequirementsGate, RequirementsHandoff, RequirementsOrigin};
 pub use routing::{classify_chat, ChatRoute};
 pub use store::RequirementsRunRow;
 
