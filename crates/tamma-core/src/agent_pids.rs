@@ -29,6 +29,9 @@ pub struct AgentPidRegistry {
     sealed: Arc<AtomicBool>,
     seal_lock: Arc<Mutex<()>>,
     seal_hook: Arc<OnceLock<SealHook>>,
+    /// False for the [`for_quiet_checks`](Self::for_quiet_checks) view: its launches are
+    /// tracked like any other but never seal, and never count as an agent having run.
+    seals: bool,
 }
 
 type SealHook = Box<dyn Fn() -> std::io::Result<()> + Send + Sync>;
@@ -39,6 +42,7 @@ impl std::fmt::Debug for AgentPidRegistry {
             .field("pids", &self.pids)
             .field("ever_registered", &self.ever_registered())
             .field("sealed", &self.sealed.load(Ordering::SeqCst))
+            .field("seals", &self.seals)
             .finish_non_exhaustive()
     }
 }
@@ -56,7 +60,26 @@ impl AgentPidRegistry {
             sealed: Arc::new(AtomicBool::new(false)),
             seal_lock: Arc::new(Mutex::new(())),
             seal_hook: Arc::new(OnceLock::new()),
+            seals: true,
         }
+    }
+
+    /// The same registry for a quiet check Tamma runs itself (a sign-in status command, a
+    /// model list, a version check): no model, no prompt, no tools. Its processes are tracked
+    /// (an agent check refuses them and their children while they run), but launching one
+    /// never seals an unattended data folder nor counts as an agent having run. Never hand
+    /// this view to anything that starts a turn, an agent or a terminal.
+    pub fn for_quiet_checks(&self) -> Self {
+        Self {
+            seals: false,
+            ..self.clone()
+        }
+    }
+
+    /// Whether launches through this handle seal (false only for
+    /// [`for_quiet_checks`](Self::for_quiet_checks)).
+    pub fn seals(&self) -> bool {
+        self.seals
     }
 
     /// Whether an agent launch or provider turn has ever begun here (live or since ended).
@@ -74,7 +97,12 @@ impl AgentPidRegistry {
     /// it starts: the first call runs the seal hook (an unattended data folder closes its
     /// setup); later calls return at once. On `Err` nothing may launch, and the next launch
     /// tries again.
+    ///
+    /// A no-op on the [`for_quiet_checks`](Self::for_quiet_checks) view.
     pub fn ensure_sealed(&self) -> std::io::Result<()> {
+        if !self.seals {
+            return Ok(());
+        }
         self.ever.store(true, Ordering::SeqCst);
         if self.sealed.load(Ordering::SeqCst) {
             return Ok(());
@@ -237,6 +265,32 @@ mod tests {
         let guard = reg.register(4_000_004);
         assert_eq!(*seen.lock().unwrap(), Some(true));
         drop(guard);
+        assert!(reg.ever_registered());
+    }
+
+    #[test]
+    fn quiet_checks_are_tracked_but_never_seal() {
+        use std::sync::atomic::AtomicUsize;
+        let reg = AgentPidRegistry::new();
+        let runs = Arc::new(AtomicUsize::new(0));
+        let r = runs.clone();
+        reg.set_seal_hook(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let quiet = reg.for_quiet_checks();
+        assert!(!quiet.seals() && reg.seals());
+        quiet.ensure_sealed().unwrap();
+        let guard = quiet.register(4_000_005);
+        // Tracked in the shared registry: an agent check refuses the process and its children.
+        assert!(reg.contains(4_000_005));
+        assert_eq!(runs.load(Ordering::SeqCst), 0);
+        assert!(!reg.ever_registered());
+        drop(guard);
+        assert!(!reg.contains(4_000_005));
+        // The full registry still seals on the first real launch.
+        drop(reg.register(4_000_006));
+        assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(reg.ever_registered());
     }
 

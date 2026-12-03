@@ -290,6 +290,7 @@ pub fn run_update(
     program: &str,
     env: &[(String, String)],
     timeout: Duration,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> Result<(), ProviderError> {
     // The one agy run without Tamma's "no automatic updates": this is the update.
     let env: Vec<(String, String)> = env
@@ -299,14 +300,20 @@ pub fn run_update(
         })
         .cloned()
         .collect();
-    let out =
-        crate::detect::run_probe_command(program, &["update".to_owned()], &env, None, timeout)
-            .map_err(|e| {
-                ProviderError::new(
-                    ErrorKind::Unavailable,
-                    format!("could not start agy: {}", e.kind()),
-                )
-            })?;
+    let out = crate::detect::run_probe_command(
+        program,
+        &["update".to_owned()],
+        &env,
+        None,
+        timeout,
+        agent_pids,
+    )
+    .map_err(|e| {
+        ProviderError::new(
+            ErrorKind::Unavailable,
+            format!("could not start agy: {}", e.kind()),
+        )
+    })?;
     if out.timed_out {
         return Err(ProviderError::new(
             ErrorKind::Unavailable,
@@ -636,6 +643,7 @@ mod tests {
                 "true".to_owned(),
             )],
             Duration::from_secs(10),
+            &tamma_core::agent_pids::AgentPidRegistry::new(),
         )
         .unwrap();
         assert_eq!(

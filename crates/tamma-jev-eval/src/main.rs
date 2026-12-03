@@ -42,9 +42,14 @@ struct RunArgs {
     /// Case files (JSON arrays). Default: the built-in sets.
     #[arg(long = "cases")]
     cases: Vec<PathBuf>,
-    /// Call the real Jev API. The key comes from TAMMA_JEV_KEY or Tamma's keychain entry.
+    /// Call the real Jev API. The key comes from --key-file, else TAMMA_JEV_KEY, else Tamma's
+    /// keychain entry.
     #[arg(long)]
     live: bool,
+    /// Read the live key from this file: a regular file (not a symlink) owned by you, mode
+    /// 0600, holding the key alone. Takes precedence over TAMMA_JEV_KEY and the keychain.
+    #[arg(long, requires = "live", value_name = "PATH")]
+    key_file: Option<PathBuf>,
     /// Tamma state folder whose keychain entry to use (default: $TAMMA_HOME or ~/.tamma).
     #[arg(long)]
     state_root: Option<PathBuf>,
@@ -118,7 +123,7 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
         max_cost: args.max_cost,
     };
     let jev: Box<dyn Jev> = if args.live {
-        let (secret, source) = key::load(args.state_root.clone())?;
+        let (secret, source) = key::load(args.key_file.as_deref(), args.state_root.clone())?;
         eprintln!("live run: Jev key from {source:?}");
         Box::new(LiveJev::new(
             Arc::new(tamma_connectors::http::HttpsTransport::default()),

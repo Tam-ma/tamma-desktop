@@ -10,6 +10,9 @@
 #[cfg(test)]
 mod env_tests;
 mod model_size;
+#[cfg(test)]
+#[cfg(unix)]
+mod quiet_check_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -2796,6 +2799,31 @@ impl ProviderHub {
         self.build_context(inst, true)
     }
 
+    /// [`Self::context`] for a quiet check only: a sign-in status command, a model list, a
+    /// version check or capabilities (no model, prompt or tools). Its processes are tracked
+    /// like any other; they don't seal an unattended data folder (#246), as reading the roles
+    /// or adding an account is still setup, unless the account could make them run something
+    /// else ([`Self::check_pids`]). Never used for a turn, a sign-in or an agent session.
+    fn quiet_context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        let mut ctx = self.context(inst)?;
+        ctx.agent_pids = self.check_pids(inst);
+        Ok(ctx)
+    }
+
+    /// The registry a quiet check of `inst` runs its programs through: the non-sealing
+    /// [`for_quiet_checks`](tamma_core::agent_pids::AgentPidRegistry::for_quiet_checks) view
+    /// only when the account runs Tamma's built-in commands alone
+    /// ([`ProviderInstance::runs_builtin_commands`]). An account with its own program,
+    /// arguments, status command or variables could run a model or anything else: its checks
+    /// seal first, as a turn does.
+    fn check_pids(&self, inst: &ProviderInstance) -> tamma_core::agent_pids::AgentPidRegistry {
+        if inst.runs_builtin_commands() {
+            self.agent_pids.for_quiet_checks()
+        } else {
+            self.agent_pids.clone()
+        }
+    }
+
     /// The same context without any secret: the keychain is never read, and no API key or
     /// secret variable is in the environment. For anything that may run a program the request
     /// names (detection) or that only signs in (the sign-in terminal).
@@ -3117,7 +3145,7 @@ impl ProviderHub {
     /// Re-reads one account's sign-in status and records its identity (after sign-in or when
     /// independence must be decided). Runs the harness's quiet status command.
     pub fn refresh_identity(&self, id: &str) {
-        let Ok((inst, ctx)) = self.live_context(id) else {
+        let Ok((inst, ctx)) = self.live_quiet_context(id) else {
             return;
         };
         if self.acp_verified(&ctx) {
@@ -3736,7 +3764,7 @@ impl ProviderHub {
         let (inst, ctx) = {
             let inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
-            let ctx = self.context(&inst);
+            let ctx = self.quiet_context(&inst);
             (inst, ctx)
         };
         let driver = self.factory.driver(&inst);
@@ -4680,7 +4708,7 @@ impl ProviderHub {
         if !inst.admissible() || inst.billing != Billing::Subscription {
             return false;
         }
-        let Ok(ctx) = self.context(inst) else {
+        let Ok(ctx) = self.quiet_context(inst) else {
             return false;
         };
         let signed_in = self.acp_verified(&ctx) || {
@@ -6663,6 +6691,14 @@ impl ProviderHub {
         Ok((inst, ctx))
     }
 
+    /// [`Self::live_context`] for a quiet check (see [`Self::quiet_context`]).
+    fn live_quiet_context(&self, id: &str) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.quiet_context(&inst)?;
+        Ok((inst, ctx))
+    }
+
     /// [`Self::live_context`] without any secret (see [`Self::context_without_secrets`]).
     fn live_context_without_secrets(
         &self,
@@ -6727,7 +6763,7 @@ impl ProviderHub {
     /// `provider.account.setup.check`: explicit binary / profile / auth / endpoint check with
     /// the recommended ToS-safe setup steps. Read-only: it never changes the instance state.
     pub fn setup_check(&self, id: &str) -> Result<Value, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        let (inst, ctx) = self.live_quiet_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
         let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
@@ -6984,8 +7020,20 @@ impl ProviderHub {
         Ok(json!({"login": self.logins.cancel(login_id)?}))
     }
 
-    /// The `agy` an Antigravity account runs, and the environment to ask it with (no secrets).
-    fn agy_program(&self, id: &str) -> Result<(String, Vec<(String, String)>), HubError> {
+    /// The `agy` an Antigravity account runs, the environment to ask it with (no secrets), and
+    /// the registry a version check of it runs through ([`Self::check_pids`]).
+    #[allow(clippy::type_complexity)]
+    fn agy_program(
+        &self,
+        id: &str,
+    ) -> Result<
+        (
+            String,
+            Vec<(String, String)>,
+            tamma_core::agent_pids::AgentPidRegistry,
+        ),
+        HubError,
+    > {
         let (inst, ctx) = self.live_context_without_secrets(id)?;
         if inst.driver != crate::ids::DriverKind::Antigravity {
             return Err(HubError::invalid("this account doesn't use agy"));
@@ -6995,10 +7043,18 @@ impl ProviderHub {
         let resolved = crate::detect::resolve_executable_in_env(&program, &env, cfg!(windows))
             .filter(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case("agy")))
             .ok_or_else(|| HubError::not_found("agy was not found for this account"))?;
-        Ok((resolved.to_string_lossy().into_owned(), env))
+        Ok((
+            resolved.to_string_lossy().into_owned(),
+            env,
+            self.check_pids(&inst),
+        ))
     }
 
-    fn agy_installed_version(program: &str, env: &[(String, String)]) -> Option<String> {
+    fn agy_installed_version(
+        program: &str,
+        env: &[(String, String)],
+        pids: &tamma_core::agent_pids::AgentPidRegistry,
+    ) -> Option<String> {
         let mut env = env.to_vec();
         crate::drivers::antigravity_layout::agy_env_pairs(&mut env);
         let out = crate::detect::run_probe_command(
@@ -7007,6 +7063,7 @@ impl ProviderHub {
             &env,
             None,
             crate::detect::VERSION_PROBE_TIMEOUT,
+            pids,
         )
         .ok()?;
         crate::detect::parse_cli_version(&out.stdout, &out.stderr, out.success)
@@ -7016,8 +7073,8 @@ impl ProviderHub {
     /// listed only when a recent reading is kept (never fetched here: `provider.account.agy.hint`
     /// does that). Nothing is updated.
     pub fn agy_version(&self, id: &str) -> Result<Value, HubError> {
-        let (program, env) = self.agy_program(id)?;
-        let installed = Self::agy_installed_version(&program, &env);
+        let (program, env, pids) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env, &pids);
         let listed = crate::drivers::agy_updates::cached_hint();
         Ok(Self::agy_hint_json(installed, listed))
     }
@@ -7026,8 +7083,8 @@ impl ProviderHub {
     /// listed version when no recent reading is kept: from the updater service `agy` reads,
     /// else the public changelog ([`crate::drivers::agy_updates::latest_hint`]).
     pub fn agy_hint(&self, id: &str) -> Result<Value, HubError> {
-        let (program, env) = self.agy_program(id)?;
-        let installed = Self::agy_installed_version(&program, &env);
+        let (program, env, pids) = self.agy_program(id)?;
+        let installed = Self::agy_installed_version(&program, &env, &pids);
         let listed = crate::drivers::agy_updates::latest_hint();
         Ok(Self::agy_hint_json(installed, Some(listed)))
     }
@@ -7053,14 +7110,18 @@ impl ProviderHub {
     /// `provider.account.agy.update`: runs `agy update` once, because the person pressed
     /// **Update agy**. Tamma never updates `agy` on its own.
     pub fn agy_update(&self, id: &str) -> Result<Value, HubError> {
-        let (program, env) = self.agy_program(id)?;
+        let (program, env, _) = self.agy_program(id)?;
+        // Changes the program: never a quiet check.
         crate::drivers::agy_updates::run_update(
             &program,
             &env,
             crate::drivers::agy_updates::UPDATE_TIMEOUT,
+            &self.agent_pids,
         )
         .map_err(|e| HubError::internal(e.message))?;
-        Ok(json!({"updated": true, "installed": Self::agy_installed_version(&program, &env)}))
+        Ok(
+            json!({"updated": true, "installed": Self::agy_installed_version(&program, &env, &self.agent_pids)}),
+        )
     }
 
     /// `provider.account.login.submit_code`: the code from the Google page, for a pending
@@ -7157,7 +7218,7 @@ impl ProviderHub {
         let inst = self.lock().state.registry.live(id)?.clone();
         let driver = self.factory.driver(&inst);
         let result = self
-            .context(&inst)
+            .quiet_context(&inst)
             .map_err(|_| ErrorKind::Unavailable)
             .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
         let (mut models, error) = match result.map(|models| sanitize_catalog(&models)) {
@@ -7468,6 +7529,12 @@ impl ProviderHub {
                     crate::acp_catalog::Agent::validate_target(&path)?;
                 }
             }
+            // A program the request names is never a quiet check.
+            let pids = if spec.binary.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+                self.agent_pids.clone()
+            } else {
+                self.check_pids(&inst)
+            };
             let mut result = crate::detect::detect_account(
                 &inst.driver,
                 override_bin,
@@ -7476,6 +7543,7 @@ impl ProviderHub {
                 crate::drivers::antigravity_layout::wants_own_sign_in(&inst.account_home),
                 crate::drivers::antigravity_layout::own_folder(&ctx).as_deref(),
                 now,
+                &pids,
             );
             let same_binary = spec
                 .binary
@@ -7539,6 +7607,13 @@ impl ProviderHub {
         let env_vars = self.ambient_vars();
         let mut env_vars = env_vars;
         let mut binary = spec.binary;
+        // The vendor's own program with the built-in commands is a quiet check; a program the
+        // request names is not.
+        let pids = if binary.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+            self.agent_pids.clone()
+        } else {
+            self.agent_pids.for_quiet_checks()
+        };
         if let Some(agent) = Self::acp_agent(&driver)? {
             let name = agent.program(binary.as_deref())?;
             let path = crate::detect::resolve_executable_in_env(name, &env_vars, cfg!(windows));
@@ -7548,7 +7623,8 @@ impl ProviderHub {
             binary = Some(path.map_or_else(|| name.to_owned(), |p| p.display().to_string()));
             env_vars.retain(|(k, _)| crate::launch_env::allowed_ambient(k));
         }
-        let result = crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now);
+        let result =
+            crate::detect::detect_driver(&driver, binary.as_deref(), &env_vars, None, now, &pids);
         Ok(serde_json::to_value(&result)?)
     }
 

@@ -44,6 +44,9 @@ pub struct AgyCall<'a> {
     pub program: &'a str,
     pub env: &'a BTreeMap<String, String>,
     pub cwd: &'a Path,
+    /// Every `agy` run is tracked and marked as an agent session (see
+    /// [`crate::detect::run_probe_command`]).
+    pub agent_pids: &'a tamma_core::agent_pids::AgentPidRegistry,
 }
 
 /// Shows the program only: the environment may hold secrets.
@@ -70,8 +73,15 @@ impl AgyCall<'_> {
             .iter()
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        crate::detect::run_probe_command(self.program, &args, &env, Some(self.cwd), timeout)
-            .map_err(|_| ())
+        crate::detect::run_probe_command(
+            self.program,
+            &args,
+            &env,
+            Some(self.cwd),
+            timeout,
+            self.agent_pids,
+        )
+        .map_err(|_| ())
     }
 }
 

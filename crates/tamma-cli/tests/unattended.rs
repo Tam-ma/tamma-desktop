@@ -40,9 +40,18 @@ const SETUP: [&[&str]; 7] = [
 ];
 
 /// Answering what waits for a person (allowed after sealing too).
-const ANSWERING: [&[&str]; 2] = [
+const ANSWERING: [&[&str]; 4] = [
     &["approvals", "list"],
     &["approvals", "answer", "task-missing", "allow"],
+    &["approve-start", "--project", "p-missing", "m-missing"],
+    &[
+        "test-command",
+        "--repo",
+        "/nonexistent-project",
+        "--",
+        "node",
+        "--test",
+    ],
 ];
 
 /// `tamma unattended …` with `HOME` pointed at `fake_home` (so the default `~/.tamma` is a
@@ -741,6 +750,54 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
         &step(&["approvals", "answer", "task-missing", "deny"]).await,
         NOT_FOUND,
     );
+    // #247: so do approving a start and confirming a project's test command.
+    let out = step(&["approve-start", "--project", "p-missing", "m-missing"]).await;
+    assert_ne!(code(&out), 0, "{}", text(&out));
+    assert_ne!(code(&out), REFUSED, "{}", text(&out));
+    let project = tmp.path().join("p");
+    std::fs::create_dir(&project).unwrap();
+    let project_arg = project.display().to_string();
+    let out = run(
+        cmd(
+            &fake_home,
+            Some(&home),
+            &[
+                "test-command",
+                "--repo",
+                &project_arg,
+                "--",
+                "node",
+                "--test",
+            ],
+        ),
+        None,
+    )
+    .await;
+    let v = expect(&out, 0);
+    assert_eq!(v["test_command"], json!(["node", "--test"]));
+    assert!(!text(&out).contains(&project_arg), "{}", text(&out));
+    let resolved = kit
+        .call(
+            "config.resolve",
+            json!({"repo_path": std::fs::canonicalize(&project).unwrap(), "section": "project"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resolved["value"]["test_command"], json!(["node", "--test"]));
+    assert!(!project.join(".tamma").exists());
+    // Nothing to confirm is a usage error, before the daemon is asked.
+    expect(
+        &run(
+            cmd(
+                &fake_home,
+                Some(&home),
+                &["test-command", "--repo", &project_arg, "--", ""],
+            ),
+            None,
+        )
+        .await,
+        USAGE,
+    );
     daemon.shutdown().await;
 }
 
@@ -1274,5 +1331,197 @@ async fn jev_reasoning_is_set_without_desktop_while_setup_is_open() {
         enabled(kit.call("project.jev_reasoning.get", get).await.unwrap()),
         json!(true)
     );
+    daemon.shutdown().await;
+}
+
+/// #246 end to end, while setup is open: adding a Codex account (its model list) and
+/// `ranking --accept-suggested` (the sign-in checks behind the suggested order) run the
+/// account's program, yet leave the folder unsealed and setup open. The first agent still
+/// seals it.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn adding_an_account_and_ranking_leave_setup_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    // A stand-in `codex` on the daemon's search path; every folder it may see is a test one.
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let codex = bin.join("codex");
+    std::fs::write(
+        &codex,
+        include_str!("../../tamma-providers/tests/fixtures/fake_cli.py"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&codex, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = tammad::DaemonConfig::new(StateRoot::open(&home).unwrap());
+    cfg.inject_tamma_mcp = false;
+    cfg.schedule_tick = None;
+    let mut ambient = vec![(
+        "PATH".to_owned(),
+        format!("{}:/usr/bin:/bin", bin.display()),
+    )];
+    ambient.extend(
+        ["HOME", "USERPROFILE", "CODEX_HOME"]
+            .map(|k| (k.to_owned(), fake_home.join(k).display().to_string())),
+    );
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
+    cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::NoKeychain);
+    cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let calls = || std::fs::read_to_string(bin.join("calls")).unwrap_or_default();
+    let sealed = || home.join(tamma_core::unattended::SEALED_FILE).exists();
+
+    kit.call(
+        "provider.account.register",
+        json!({"instance_id": "codex-work", "driver": "codex", "account_home": "isolated"}),
+    )
+    .await
+    .unwrap();
+    // Registering starts the account's model list in the background: wait until it ran.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !calls().contains("codex app-server") {
+        assert!(std::time::Instant::now() < deadline, "{}", calls());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(!sealed(), "adding the account sealed the folder");
+
+    let v = expect(
+        &run(
+            cmd(&fake_home, Some(&home), &["ranking", "--accept-suggested"]),
+            None,
+        )
+        .await,
+        0,
+    );
+    assert_eq!(
+        v["saved"].as_array().unwrap().len(),
+        tamma_providers::roles::WORK_ROLES.len()
+    );
+    assert!(calls().contains("codex login status"), "{}", calls());
+    let roles = kit.call("provider.roles.get", json!({})).await.unwrap();
+    assert_eq!(roles["needs_ranking"], false);
+    assert!(roles["roles"].to_string().contains("codex-work"), "{roles}");
+    assert!(!sealed(), "reading the roles sealed the folder");
+    assert!(home.join(MARKER_FILE).is_file());
+    // Setup is still open.
+    let v = expect(
+        &run(
+            cmd(&fake_home, Some(&home), &["automation-level", "90"]),
+            None,
+        )
+        .await,
+        0,
+    );
+    assert_eq!(v["value"], 90);
+
+    // The first agent still seals it.
+    drop(daemon.agent_pids().register(4_000_779));
+    assert!(sealed());
+    expect(
+        &run(
+            cmd(&fake_home, Some(&home), &["automation-level", "80"]),
+            None,
+        )
+        .await,
+        REFUSED,
+    );
+    daemon.shutdown().await;
+}
+
+/// #253: a program a quiet check runs (here the account's `codex --version`, through
+/// `provider.detect`) is tracked and marked as an agent session, so neither it nor anything it
+/// starts can answer as the person: `approve-start` from inside it is refused by the CLI (the
+/// marker) and, with the marker removed, by the daemon (the process tree).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quiet_check_cannot_approve_a_start() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let out = tmp.path().join("out");
+    std::fs::create_dir(&out).unwrap();
+    let approve = format!(
+        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 '{tamma}' --home '{home}' --json \
+         unattended approve-start --project p-missing m-missing",
+        fake = fake_home.display(),
+        tamma = env!("CARGO_BIN_EXE_tamma"),
+        home = home.display(),
+    );
+    std::fs::write(
+        bin.join("codex"),
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n\
+             echo \"session=$TAMMA_AGENT_SESSION\" > '{out}/session'\n\
+             {approve} > '{out}/marked.json' 2>/dev/null\n\
+             /usr/bin/env -u TAMMA_AGENT_SESSION {approve} > '{out}/unmarked.json' 2>/dev/null\n\
+             echo 'codex-cli 0.80.0'\nexit 0\nfi\nexit 1\n",
+            out = out.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("codex"), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let mut cfg = tammad::DaemonConfig::new(StateRoot::open(&home).unwrap());
+    cfg.inject_tamma_mcp = false;
+    cfg.schedule_tick = None;
+    let mut ambient = vec![(
+        "PATH".to_owned(),
+        format!("{}:/usr/bin:/bin", bin.display()),
+    )];
+    ambient.extend(
+        ["HOME", "USERPROFILE", "CODEX_HOME"]
+            .map(|k| (k.to_owned(), fake_home.join(k).display().to_string())),
+    );
+    cfg.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
+    cfg.providers.env_secrets = Arc::new(tamma_providers::env_secrets::NoKeychain);
+    cfg.providers.sign_in_keychain = Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    kit.call(
+        "provider.account.register",
+        json!({"instance_id": "codex-work", "driver": "codex", "account_home": "isolated"}),
+    )
+    .await
+    .unwrap();
+    let detected = kit
+        .call("provider.detect", json!({"instance_id": "codex-work"}))
+        .await
+        .unwrap();
+    assert_eq!(detected["installed"], true, "{detected}");
+    let read = |name: &str| std::fs::read_to_string(out.join(name)).unwrap_or_default();
+    assert_eq!(read("session").trim(), "session=1");
+    for name in ["marked.json", "unmarked.json"] {
+        let v: Value = serde_json::from_str(&read(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}: {}", read(name)));
+        assert_eq!(
+            v["error"]["daemonCode"],
+            tammad::CODE_AGENT_FORBIDDEN,
+            "{name}: {v}"
+        );
+    }
+    // The kit itself still may (the proposal does not exist: refused only for that).
+    let out = run(
+        cmd(
+            &fake_home,
+            Some(&home),
+            &["approve-start", "--project", "p-missing", "m-missing"],
+        ),
+        None,
+    )
+    .await;
+    assert_ne!(code(&out), REFUSED, "{}", text(&out));
     daemon.shutdown().await;
 }

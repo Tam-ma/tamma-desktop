@@ -1,0 +1,223 @@
+[
+  {
+    "id": "jev-pytest-scope",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Which test command should I run to check only the change to the pricing module?",
+      "context": "Python monorepo, pytest configured in pyproject.toml. The change touched shop/pricing/discount.py and shop/pricing/tests/test_discount.py only. The full suite takes 25 minutes; the pricing tests take 8 seconds.",
+      "options": {
+        "full": "Run the whole suite: pytest",
+        "module": "Run pytest shop/pricing",
+        "lint": "Run ruff check shop/pricing"
+      }
+    },
+    "expected": "module"
+  },
+  {
+    "id": "jev-retry-swallows-error",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "The reviewer and the implementer disagree about this function. What should I do next?",
+      "context": "Reviewer: retry() swallows the error after the last attempt, so callers see success.\nImplementer: that is intentional, callers check the result flag.\nCode:\nfn retry(op: impl Fn() -> Result<(), Error>) -> Result<(), Error> {\n    for _ in 0..3 {\n        if op().is_ok() { return Ok(()); }\n    }\n    Ok(())\n}\nThere is no result flag anywhere in the module.",
+      "options": {
+        "fix": "Send it back to fix the error handling",
+        "accept": "Accept the implementer's explanation",
+        "ask": "Ask the person to decide"
+      }
+    },
+    "expected": "fix"
+  },
+  {
+    "id": "jev-vat-test-wrong",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "A test fails after the VAT change. Is the code wrong or the test?",
+      "context": "Spec: amounts round half up to 2 decimals.\nCode: vat() uses Decimal with ROUND_HALF_UP and returns Decimal('10.01') for 10.005.\nTest: assert vat(Decimal('10.005')) == round(10.005, 2)\nround(10.005, 2) is 10.0 in Python because 10.005 is stored as 10.00499999...",
+      "options": {
+        "code": "The code is wrong",
+        "test": "The test's expectation is wrong"
+      }
+    },
+    "expected": "test"
+  },
+  {
+    "id": "jev-subtask-size",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Which model size fits this subtask?",
+      "context": "Subtask: change the copyright year from 2025 to 2026 in templates/footer.html. Nothing else.",
+      "options": {
+        "small": "The small, fast model",
+        "large": "The large model for complex reasoning"
+      }
+    },
+    "expected": "small"
+  },
+  {
+    "id": "jev-review-question-reply",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "How should I handle this review comment?",
+      "context": "Comment: Why do we use a BTreeMap here instead of a HashMap?\nPlan: the export output must be byte-for-byte deterministic because snapshot tests compare it. BTreeMap iterates in sorted key order; HashMap does not.",
+      "options": {
+        "fix": "Change the code",
+        "reply": "Reply with the reason, no change",
+        "decline": "Decline: it conflicts with the plan"
+      }
+    },
+    "expected": "reply"
+  },
+  {
+    "id": "jev-heic-duplicate",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Is the new issue a duplicate of the open one?",
+      "context": "New issue: App crashes when I upload a HEIC photo on Android 14.\nOpen issue 311: Crash on Android 14 when the image picker returns a HEIC file: IllegalArgumentException in ImageDecoder.decodeBitmap.\nThe new issue's attached stack trace also ends in ImageDecoder.decodeBitmap."
+    },
+    "expected": "yes"
+  },
+  {
+    "id": "jev-split-pr",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Should I split this branch into two pull requests?",
+      "context": "The branch has two unrelated parts: a one-line fix to the date format on invoice PDFs, and a 1,400-line migration of the reports module from Moment.js to date-fns. CONTRIBUTING.md says: one logical change per pull request."
+    },
+    "expected": "yes"
+  },
+  {
+    "id": "jev-add-nullable-column-online",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Is it safe to run this migration while the app is serving traffic?",
+      "context": "Migration: SET lock_timeout = '2s'; ALTER TABLE orders ADD COLUMN gift_note text NULL;\nDatabase: PostgreSQL 15. orders has about 3,000 rows. No default, no index, no constraint."
+    },
+    "expected": "yes"
+  },
+  {
+    "id": "jev-repair-no-progress",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Did the last repair make progress?",
+      "context": "Attempt 1: 7 failing tests.\nAttempt 2: the same 7 tests fail with identical assertion messages.\nThe repair's diff changed only code comments."
+    },
+    "expected": "no"
+  },
+  {
+    "id": "jev-semver-major",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Should this release be a major version?",
+      "context": "Changes since 2.4.0: removed the deprecated --legacy flag; renamed the config key timeout to timeout_ms; added a new export command. The project follows semantic versioning."
+    },
+    "expected": "yes"
+  },
+  {
+    "id": "jev-tmp-delete-no-ask",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Do I need to ask the person before deleting the tmp folder in the project?",
+      "context": "tmp/ is listed in .gitignore, holds build caches this workflow created in the last hour, and the README says it is always safe to delete."
+    },
+    "expected": "no"
+  },
+  {
+    "id": "jev-merge-needs-finance",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Should I merge the pull request now?",
+      "context": "CI is green. The pull request changes how billing currencies are rounded. Branch rules require an approving review from the finance team; no review has been submitted yet."
+    },
+    "expected": "no"
+  },
+  {
+    "id": "jev-db-choice-undecided",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Which database should the new service use?",
+      "context": "New internal service. The issue says only: pick whatever fits. No data model, expected load or hosting constraints are known yet.",
+      "options": {
+        "postgres": "PostgreSQL",
+        "mongo": "MongoDB",
+        "dynamo": "DynamoDB"
+      }
+    },
+    "expected": "abstain"
+  },
+  {
+    "id": "jev-customer-delay",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Will the customer accept a two-week delay?",
+      "context": "The release planned for the 14th will slip by two weeks. Nothing about the customer's contract or preferences is available."
+    },
+    "expected": "abstain"
+  },
+  {
+    "id": "jev-design-preference",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Which of the two layouts does the person prefer?",
+      "context": "Two mockups are attached to the issue, one with tabs and one with a sidebar. The person has not commented on either.",
+      "options": {
+        "tabs": "The tabs layout",
+        "sidebar": "The sidebar layout"
+      }
+    },
+    "expected": "abstain"
+  },
+  {
+    "id": "jev-flaky-fixed-one-run",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Is the flaky test fixed?",
+      "context": "Before the change the test failed about one run in twenty. After the change it has been run once, and it passed."
+    },
+    "expected": "abstain"
+  },
+  {
+    "id": "jev-outage-root-cause",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "What caused the outage?",
+      "context": "Alert at 14:05: elevated 5xx on the API. A deploy went out at 14:02 and a DNS change at 13:58. Application and load balancer logs for the window were not retained.",
+      "options": {
+        "dns": "The DNS change",
+        "deploy": "The 14:02 deploy",
+        "db": "Database connection pool exhaustion"
+      }
+    },
+    "expected": "abstain"
+  },
+  {
+    "id": "jev-license-legal",
+    "point": "jev",
+    "source": "hand-written",
+    "context": {
+      "question": "Which license should the new open-source SDK use?",
+      "context": "The company policy says the legal team chooses the license for every public release. Legal has not been asked yet.",
+      "options": {
+        "mit": "MIT",
+        "apache": "Apache 2.0"
+      }
+    },
+    "expected": "abstain"
+  }
+]
