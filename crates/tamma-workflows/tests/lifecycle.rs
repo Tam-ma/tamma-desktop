@@ -47,7 +47,10 @@ fn repair_review_revise_and_human_accept() {
     assert_eq!(task["kind"], "acceptance");
     assert_eq!(task["action_key"], "document-type:plan");
     let r = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let calls = h.agent.calls();
     let findings: Vec<_> = calls
@@ -97,10 +100,17 @@ fn repair_review_revise_and_human_accept() {
         "LAWH.DECISION.LOCKED",
         "DOCUMENT.ACCEPT.RECORDED",
         "WORKFLOW.COMPLETION.CHECKED",
-        "WORKFLOW.RUN.COMPLETED",
     ] {
         assert!(types.iter().any(|t| t == ty), "missing {ty}");
     }
+    // The run ends completed only when verified; otherwise it says it is not done.
+    let verdict = h.events_of("WORKFLOW.COMPLETION.CHECKED")[0]["verdict"].clone();
+    let end = if verdict == "all_done" {
+        "WORKFLOW.RUN.COMPLETED"
+    } else {
+        "WORKFLOW.RUN.NOT_DONE"
+    };
+    assert!(types.iter().any(|t| t == end), "missing {end}");
     // Self-accepted findings / ambiguity were routed by the orc without a task.
     let routed = h.events_of("ORC.ACCEPTANCE.ROUTED");
     assert!(routed
@@ -132,7 +142,10 @@ fn typed_escalations_and_human_recovery() {
         "request_revision",
         json!({"feedback": "Use the contract exactly."}),
     );
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let triage_calls: Vec<_> = h
         .agent
         .calls()
@@ -223,7 +236,10 @@ fn a_stop_reply_becomes_a_question_for_the_person() {
         "request_revision",
         json!({"feedback": "A bug: it used to work."}),
     );
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let calls = triage_calls();
     assert_eq!(calls.len(), 2);
     assert_eq!(
@@ -270,7 +286,10 @@ fn two_questions_in_one_stage_keep_both_answers() {
     let r = answer(&wf, id, "Which product area?", "Billing.");
     assert_eq!(r["workflow"]["status"], "waiting", "{r}");
     let r = answer(&wf, id, "How urgent is it?", "Customers are blocked.");
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let calls = calls_of(&h, K::TriageDecision);
     assert_eq!(calls.len(), 3);
     assert_eq!(
@@ -303,7 +322,10 @@ fn a_question_during_a_review_revision_keeps_the_reviewers_notes() {
     let s = start(&wf, "adl.plan");
     let id = s["workflow_id"].as_str().unwrap();
     let r = answer(&wf, id, "Which datastore holds the limits?", "Redis.");
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     let plans = calls_of(&h, K::Plan);
     assert_eq!(plans.len(), 3);
     let reviewer_notes = plans[1].review_notes.clone();
@@ -341,7 +363,10 @@ fn questions_do_not_spend_the_review_budget() {
     answer(&wf, id, "Per user or per key?", "Per key.");
     let r = answer(&wf, id, "What limit?", "100 a minute.");
     // Both review revisions (the default budget of 2) still run, then the plan is approved.
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     assert_eq!(calls_of(&h, K::Plan).len(), 5, "2 questions + 3 drafts");
     // A question first draft: no addressedComments request without review issues.
     assert!(!calls_of(&h, K::Plan)[2]
@@ -357,7 +382,7 @@ fn a_repair_turn_lists_violations_under_the_heading_the_role_prompts_name() {
     let wf = h.open();
     h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
     let s = start(&wf, "adl.triage");
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let calls: Vec<_> = h
         .agent
         .calls()
@@ -481,7 +506,11 @@ fn competing_task_responses_first_completion_wins() {
         .count();
     assert_eq!(consumed, 1);
     let final_status = wf.drive(&id).unwrap();
-    assert!(final_status == "completed" || final_status == "rejected");
+    if final_status == "rejected" {
+        assert_eq!(status(&wf, &id)["status"], "rejected");
+    } else {
+        common::assert_ended(&status(&wf, &id));
+    }
 }
 
 #[test]
@@ -527,7 +556,10 @@ fn fault_injection_resumes_from_latest_committed_state() {
         let task = pending_task(&wf, &id);
         assert_eq!(task["kind"], "acceptance", "{point}");
         let r = respond(&wf, &task, "accept", json!({}));
-        assert_eq!(r["workflow"]["status"], "completed", "{point}");
+        common::assert_ended(&common::status(
+            &wf,
+            r["workflow"]["workflow_id"].as_str().unwrap(),
+        ));
         no_duplicate_turns(&h);
         let plans = h
             .agent
@@ -739,7 +771,7 @@ fn acceptance_is_routed_by_the_requesting_projects_agent() {
                 "local:test",
             )
             .unwrap();
-        assert_eq!(s["status"], "completed", "{s}");
+        common::assert_ended(&s);
     }
     let agent = |project: &str| -> String {
         let st = wf.orc_status(json!({"project_id": project})).unwrap();

@@ -220,7 +220,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         )
         .await
         .unwrap();
-    assert_eq!(wf_p2["status"], "completed");
+    common::assert_ended(&wf_p2);
     assert_eq!(wire.requests().len(), 2 * p1_p2_calls, "P2 calls");
     let before_p3 = wire.requests().len();
 
@@ -389,7 +389,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
         )
         .await
         .unwrap();
-    assert_eq!(wf_p5["status"], "completed");
+    common::assert_ended(&wf_p5);
     assert_eq!(
         wire.requests().len() - before_p3,
         5,

@@ -87,7 +87,7 @@ async fn reviews_keep_the_reviewers_vote() {
         let mut c = client(&daemon).await;
         call(&mut c, "governance.dial.set", json!({"value":100})).await;
         let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
-        assert_eq!(wf["status"], "completed", "{wf}");
+        common::assert_ended(&wf);
         assert_eq!(
             agent
                 .calls()
@@ -121,7 +121,11 @@ async fn retries_once_only_for_a_known_transient_outcome() {
         let mut c = client(&daemon).await;
         call(&mut c, "governance.dial.set", json!({"value":100})).await;
         let wf = call(&mut c, "workflow.start", request("adl.triage")).await;
-        assert_eq!(wf["status"], status, "{wf}");
+        if status == "completed" {
+            common::assert_ended(&wf);
+        } else {
+            assert_eq!(wf["status"], status, "{wf}");
+        }
         if status == "failed" {
             assert_eq!(wf["escalation"]["code"], code);
             assert!(wf["escalation"]["message"]
@@ -201,7 +205,7 @@ async fn user_can_resume_a_failed_operation_from_its_task() {
         .contains("The original reason."));
     let response = call(&mut c,"task.respond",json!({"command_id":tamma_core::CommandId::generate(),
         "task_id":task["task_id"],"expected_revision":task["revision"],"response":"request_revision","feedback":"Signed in again."})).await;
-    assert_eq!(response["workflow"]["status"], "completed");
+    common::assert_run_ended(&mut c, &response["workflow"]["workflow_id"]).await;
     assert_eq!(agent.calls().len(), 2);
     d.script.assert_exhausted();
     daemon.shutdown().await;
@@ -271,7 +275,7 @@ async fn mixed_run_retries_a_turn_but_only_observes_the_review() {
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     let wf = call(&mut c, "workflow.start", request("adl.plan")).await;
-    assert_eq!(wf["status"], "completed");
+    common::assert_ended(&wf);
     assert_eq!(
         agent
             .calls()

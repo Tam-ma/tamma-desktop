@@ -61,10 +61,11 @@ fn cron_occurrences_are_at_most_once_with_visible_misses() {
     drive_fired(&wf, &t);
     let st = states(&wf, "nightly-triage");
     assert_eq!(st.iter().filter(|s| *s == "missed").count(), 11, "{st:?}");
+    // Nothing verifies a triage here, so each dispatched run ends as not done.
     assert_eq!(
-        st.iter().filter(|s| *s == "completed").count(),
+        st.iter().filter(|s| *s == "not_done").count(),
         2,
-        "dispatched runs finish as completed"
+        "dispatched runs end, as not done until verified: {st:?}"
     );
     let list = wf.schedule_list(json!({})).unwrap();
     assert_eq!(list["schedules"][0]["attention"], 11);
@@ -91,7 +92,10 @@ fn cron_occurrences_are_at_most_once_with_visible_misses() {
         )
         .unwrap();
     assert_eq!(run["state"], "dispatched");
-    assert_eq!(run["workflow_status"], "completed");
+    assert_eq!(
+        run["workflow_status"], "escalated",
+        "held as not done: {run}"
+    );
     let dup = wf
         .schedule_run_now(
             json!({"schedule_id": "nightly-triage", "command_id": "run-now-1"}),
@@ -209,7 +213,10 @@ fn overlap_queue_and_event_triggers() {
     let fresh = wf
         .schedule_trigger(json!({"schedule_id": "hook", "source_key": "delivery-2", "wait": true}))
         .unwrap();
-    assert_eq!(fresh["workflow_status"], "completed");
+    assert_eq!(
+        fresh["workflow_status"], "escalated",
+        "held as not done: {fresh}"
+    );
     assert_eq!(
         wf.schedule_trigger(json!({"schedule_id": "hook", "source_key": "delivery-2"}))
             .unwrap()["state"],
