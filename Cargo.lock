@@ -3274,6 +3274,7 @@ dependencies = [
  "serde_json",
  "shell-words",
  "tamma-brain-client",
+ "tamma-connectors",
  "tamma-core",
  "tamma-mcp",
  "tamma-providers",

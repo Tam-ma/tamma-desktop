@@ -35,4 +35,5 @@ pub use ipc::{
 pub use tamma_providers::limits::capture_local_offset;
 
 mod decisions;
+pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
 mod provider_keychain;

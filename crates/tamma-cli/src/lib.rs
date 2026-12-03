@@ -11,6 +11,7 @@
 //! * [`stream`] — `logs` / `daemon logs`, optionally following.
 //! * [`handoff`] — bidirectional CLI ↔ Desktop live handoff (D1-5).
 //! * [`tui`] — interactive ratatui TUI and the headless service client.
+//! * [`unattended`] — setting up a marked data folder without Tamma Desktop.
 //! * [`exit`] — exit codes and structured errors.
 
 pub mod cli;
@@ -26,6 +27,7 @@ pub mod ops;
 pub mod session;
 pub mod stream;
 pub mod tui;
+pub mod unattended;
 
 use std::time::Duration;
 
@@ -51,6 +53,15 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
     // Pure-local commands never resolve the state root or start a runtime.
     if let Some(Command::Desktop(args)) = &cli.command {
         return commands::desktop(args).map(Some);
+    }
+    // Checked before the state root is resolved: resolving creates files in it.
+    if let Some(Command::Unattended { action }) = &cli.command {
+        unattended::refuse_argv_secret(action)?;
+        let explicit = session::explicit_home(cli.home.clone());
+        if matches!(action, cli::UnattendedAction::Init) {
+            return unattended::init(explicit.as_deref()).map(Some);
+        }
+        unattended::check(explicit.as_deref())?;
     }
     let root = session::resolve_root(cli.home.clone())?;
     if let Some(Command::Mcp(args)) = &cli.command {
@@ -153,6 +164,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
                 .await;
             }
             Some(Command::Desktop(args)) => commands::desktop(&args),
+            Some(Command::Unattended { action }) => unattended::run(&ctx, &action).await,
             Some(Command::Mcp(_)) => unreachable_run(),
         }?;
         Ok(Some(outcome))

@@ -312,6 +312,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .clone()
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
+    server_state.unattended = unattended_folder(&config);
     let pty = Arc::new(tamma_pty::PtySupervisor::new(
         config.pty.clone(),
         server_state.agent_pids.clone(),
@@ -566,6 +567,30 @@ fn install_worktree_setup(
             );
         }),
     );
+}
+
+/// Whether this daemon serves an unattended data folder (`tamma unattended init`). A daemon
+/// Tamma Desktop launched (it holds Desktop's session secret) removes the marker instead: a
+/// folder Desktop has used is never unattended again.
+fn unattended_folder(config: &DaemonConfig) -> bool {
+    let root = config.state_root.path();
+    if config.user_session_secret.is_some() {
+        match tamma_core::unattended::revoke(root) {
+            Ok(true) => tracing::warn!(
+                "Tamma Desktop opened an unattended data folder; it is no longer unattended"
+            ),
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "cannot remove the unattended marker"),
+        }
+        return false;
+    }
+    let unattended = tamma_core::unattended::check(root).is_ok();
+    if unattended {
+        tracing::warn!(
+            "unattended data folder: Fast-decisions key and consent may be set without Tamma Desktop"
+        );
+    }
+    unattended
 }
 
 /// Opens the Git workspace registry and reconciles it with Git (restart recovery). A missing

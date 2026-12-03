@@ -339,9 +339,26 @@ pub(crate) async fn enforce_if_required(
     let Some(action) = action else {
         return Ok(());
     };
+    if state.unattended && unattended_setup(method, raw) {
+        return Ok(());
+    }
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
         UserSessionKind::None => Err(user_session_required(action)),
+    }
+}
+
+/// The Desktop-only calls a non-agent local client may make in an unattended data folder
+/// (`tamma unattended`): store and check the Fast-decisions key, and turn Fast-decisions
+/// consent on. Nothing else is opened, and consent can only be given, not changed otherwise.
+fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
+    match method {
+        "decision.key.set" | "decision.key.verify" => true,
+        "config.set_local" => {
+            raw.and_then(|v| v.get("path")).and_then(Value::as_str) == Some("decisions.consent")
+                && raw.and_then(|v| v.get("value")) == Some(&Value::Bool(true))
+        }
+        _ => false,
     }
 }
 

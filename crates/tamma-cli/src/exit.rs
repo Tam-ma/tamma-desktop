@@ -26,6 +26,10 @@ pub enum Exit {
     Exhausted = 10,
     GateFailed = 11,
     Integrity = 12,
+    /// A remote service (e.g. the Fast-decisions API) could not be reached.
+    Network = 13,
+    /// The OS keychain / credential store could not be used.
+    Keychain = 14,
     Interrupted = 130,
 }
 
@@ -49,6 +53,8 @@ impl Exit {
             Exit::Exhausted => "budget_exhausted",
             Exit::GateFailed => "gate_failed",
             Exit::Integrity => "integrity",
+            Exit::Network => "network",
+            Exit::Keychain => "keychain_unavailable",
             Exit::Interrupted => "interrupted",
         }
     }

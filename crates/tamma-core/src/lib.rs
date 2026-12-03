@@ -18,6 +18,7 @@ pub mod protocol;
 pub mod redact;
 pub mod seq;
 pub mod tool_folders;
+pub mod unattended;
 
 pub use agent_pids::AGENT_SESSION_ENV;
 pub use command::{CommandId, EventFilter, PrincipalId, RequestDigest};

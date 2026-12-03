@@ -135,9 +135,13 @@ impl Compatibility {
 
 /// Resolves the state root from an explicit `--home`, then `$TAMMA_HOME`, then `~/.tamma`.
 pub fn resolve_root(home: Option<PathBuf>) -> Result<StateRoot, CliError> {
-    let explicit =
-        home.or_else(|| std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV).map(PathBuf::from));
-    Ok(StateRoot::resolve_from(explicit)?)
+    Ok(StateRoot::resolve_from(explicit_home(home))?)
+}
+
+/// `--home`, else `$TAMMA_HOME`; `None` means the default `~/.tamma`.
+pub fn explicit_home(home: Option<PathBuf>) -> Option<PathBuf> {
+    home.or_else(|| std::env::var_os(tamma_core::paths::TAMMA_HOME_ENV).map(PathBuf::from))
+        .filter(|p| !p.as_os_str().is_empty())
 }
 
 /// `true` when the environment disables bootstrap.
