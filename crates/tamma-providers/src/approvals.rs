@@ -1026,7 +1026,8 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
             b'|' | b';' | b'&' if quote.is_none() => {
                 stages.push(&command[start..end.take().unwrap_or(i)]);
                 let next = match (b, bytes.get(i + 1)) {
-                    (b';', _) => Some(Condition::Always),
+                    // `;` separates commands only in a POSIX shell; to cmd.exe it is an argument.
+                    (b';', _) if posix => Some(Condition::Always),
                     (b'&', Some(b'&')) => Some(Condition::OnSuccess),
                     (b'|', Some(b'|')) => Some(Condition::OnFailure),
                     (b'|', _) => None,
@@ -1516,6 +1517,8 @@ mod tests {
             ("ls | sort", false),
             ("rg 'a|b' | head", false),
             ("ls && ls", true),
+            ("ls; ls", false),
+            ("ls ; ls", false),
         ] {
             assert_eq!(
                 policy.allows_shell(root, root, cmd, false),
@@ -2128,6 +2131,13 @@ mod tests {
             assert!(
                 !policy.allows(Some(&worktree), &shell(command, None)),
                 "{command}"
+            );
+        }
+        // To cmd.exe `;` is an argument, so a non-POSIX shell never splits on it (Neon on #232).
+        for command in ["npm run lint ; find . -name -- -name --fix", "npm test; ls"] {
+            assert!(
+                !policy.allows_shell(&worktree, &worktree, command, false),
+                "non-POSIX: {command}"
             );
         }
         // Only the `test` script has an alias; other scripts must match their confirmed spelling.
