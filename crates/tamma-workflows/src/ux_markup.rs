@@ -94,7 +94,7 @@ fn string_end(chars: &[char], at: usize) -> usize {
 
 /// The index just past the bracket that closes the `(` or `[` opened at `at`, and whether it
 /// closed. Strings, escapes and nested groups are skipped over; a closer that does not match
-/// the innermost open bracket is ignored, and inside `[…]` only `]` closes.
+/// the innermost open bracket is ignored.
 fn group_end(chars: &[char], at: usize) -> (usize, bool) {
     let mut open: Vec<char> = Vec::new();
     let mut index = at;
@@ -104,7 +104,7 @@ fn group_end(chars: &[char], at: usize) -> (usize, bool) {
         match ch {
             '\\' => index += 1,
             '"' | '\'' => index = string_end(chars, index - 1),
-            '(' | '[' if open.last() != Some(&'[') => open.push(ch),
+            '(' | '[' => open.push(ch),
             ')' | ']' => {
                 let opener = if ch == ')' { '(' } else { '[' };
                 if open.last() == Some(&opener) {
@@ -1105,6 +1105,9 @@ mod tests {
             "div[data-x=a) .ghost] { color: red; }",
             "li:nth-child(2n] .ghost) { color: red; }",
             "a[title=\"(\"] , b[data-x=a) , .ghost] { color: red; }",
+            "div[data-x=a[b] .ghost] { color: red; }",
+            "div[data-x=a(b] .ghost) { color: red; }",
+            "div[data-x=a[b] , .ghost { color: red; }",
         ] {
             let sheet = css(source);
             assert!(!sheet.has_component("ghost"), "{source}");

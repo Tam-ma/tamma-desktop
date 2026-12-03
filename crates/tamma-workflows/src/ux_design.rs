@@ -913,17 +913,17 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
 
     let available = discover_project_evidence(&root);
     let project_tokens = design_tokens(&available);
-    let project_components = project_components(&available);
+    // Discovery reads a bounded number of files, to a bounded depth: a cited component file
+    // past those limits is still one of the project's components.
+    let mut project_components = project_components(&available);
+    project_components.extend(self::project_components(&cited));
     let cited_tokens = design_tokens(&cited);
     // Only a plain HTML/CSS project, with no component files or no design tokens, is grounded
     // by the class, id and element names and selector/property pairs its cited files declare.
     // A project that has components or tokens must reuse those.
-    // A cited file counts too: discovery reads only the first 64 KiB of each file and a
-    // bounded number of files, so it can miss tokens or components a cited file declares.
-    let plain_components = project_components.is_empty()
-        && !cited
-            .iter()
-            .any(|file| component_name(&file.relative).is_some());
+    // A cited file counts too: discovery reads only the first 64 KiB of each file, so it can
+    // miss tokens a cited file declares.
+    let plain_components = project_components.is_empty();
     let plain_tokens = project_tokens.is_empty() && cited_tokens.is_empty();
     let cited_markup = if plain_components || plain_tokens {
         CitedMarkup::from_files(
@@ -938,7 +938,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if !project_tokens.is_empty() && tokens.is_empty() {
+    if !plain_tokens && tokens.is_empty() {
         out.push(violation(
             "UX_DESIGN.TOKENS_NOT_REUSED",
             "/designSystem/tokens".into(),
@@ -981,15 +981,14 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if !project_components.is_empty() && components.is_empty() {
+    if !plain_components && components.is_empty() {
         out.push(violation(
             "UX_DESIGN.COMPONENTS_NOT_REUSED",
             "/designSystem/components".into(),
             "Reuse the existing components found in this project.",
         ));
     }
-    let not_grounded_message =
-        component_not_grounded_message(plain_components, &project_components, &cited_markup);
+    let not_grounded_message = component_not_grounded_message(&project_components, &cited_markup);
     let mut grounded_names: BTreeSet<&str> = BTreeSet::new();
     for (index, component) in components.iter().enumerate() {
         let name = component.as_str().unwrap_or_default().trim();
@@ -1045,7 +1044,6 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
 }
 
 fn component_not_grounded_message(
-    plain_components: bool,
     project_components: &BTreeSet<String>,
     cited_markup: &CitedMarkup,
 ) -> String {
@@ -1056,7 +1054,7 @@ fn component_not_grounded_message(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    if plain_components {
+    if project_components.is_empty() {
         let examples = cited_markup.examples(MAX_SUGGESTED_NAMES, suggestable);
         if examples.is_empty() {
             return NO_COMPONENT_FILES.into();
@@ -2223,6 +2221,12 @@ mod vanilla_markup_tests {
         assert!(!out[0].message.contains("body background"), "{out:?}");
         body["designSystem"]["tokens"] = json!([{"name": "--ink", "value": "#222"}]);
         assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+        // Leaving the tokens out is reported, as in any project with tokens.
+        body["designSystem"]["tokens"] = json!([]);
+        assert_eq!(
+            codes(root.path(), &body),
+            vec!["UX_DESIGN.TOKENS_NOT_REUSED".to_owned()]
+        );
     }
 
     #[test]
@@ -2250,6 +2254,19 @@ mod vanilla_markup_tests {
         assert_eq!(out[0].code, "UX_DESIGN.COMPONENT_NOT_GROUNDED");
         assert!(!out[0].message.contains("no component files"), "{out:?}");
         assert!(!out[0].message.contains("`card`"), "{out:?}");
+        // The cited component itself grounds, and the repair note suggests it.
+        assert!(out[0].message.contains("`Card`"), "{out:?}");
+        let mut body = body;
+        body["designSystem"]["components"] = json!(["Card"]);
+        body["screens"] = json!([{"components": ["Card"]}]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+        // Leaving the components out is reported, as in any component project.
+        body["designSystem"]["components"] = json!([]);
+        body["screens"] = json!([]);
+        assert_eq!(
+            codes(root.path(), &body),
+            vec!["UX_DESIGN.COMPONENTS_NOT_REUSED".to_owned()]
+        );
     }
 
     #[test]
