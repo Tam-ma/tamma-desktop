@@ -143,6 +143,7 @@ async fn fx() -> Fx {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(true),
             brain_url: Some(mock.url()),
+            engine: None,
         })
         .unwrap();
     brain.accept_workflow_consent().unwrap();
@@ -326,6 +327,7 @@ async fn typed_codes_are_checked_and_attempts_expire_or_cancel() {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(false),
             brain_url: None,
+            engine: None,
         })
         .unwrap();
     let v = app.connect_start().await.unwrap();
@@ -662,6 +664,7 @@ async fn with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github() {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(false),
             brain_url: None,
+            engine: None,
         })
         .unwrap();
     let before = fx.mock.request_count();
@@ -682,6 +685,7 @@ async fn with_tamma_ai_off_nothing_is_sent_and_signing_out_forgets_github() {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(true),
             brain_url: None,
+            engine: None,
         })
         .unwrap();
     fx.connect(&app, &[1001]).await;
@@ -739,6 +743,7 @@ async fn a_late_answer_after_a_reset_writes_nothing_and_the_held_request_stops()
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(false),
             brain_url: None,
+            engine: None,
         })
         .unwrap();
     fx.mock.github_push(event("issues", "opened", 1001, 10));
@@ -807,6 +812,7 @@ async fn signing_in_as_another_seat_clears_github_state_and_the_same_seat_keeps_
         .configure(ConfigureParams {
             tamma_ai_enabled: None,
             brain_url: Some("http://127.0.0.1:9".into()),
+            engine: None,
         })
         .unwrap();
     assert!(!store.gh_any_state().unwrap());
@@ -993,6 +999,7 @@ async fn a_refresh_into_another_seat_mid_poll_never_resends_the_old_cursor() {
         .configure(ConfigureParams {
             tamma_ai_enabled: Some(true),
             brain_url: Some(mock.url()),
+            engine: None,
         })
         .unwrap();
     let login = brain
