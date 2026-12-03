@@ -15,11 +15,17 @@
 //! `workflow_id = "provider_turn.v1"` gets one step carrying a single restricted
 //! `ProviderTurn { allowed_tools: ["read"], max_turns: 3 }` and then `complete`.
 //!
-//! `workflow_id = "await-human.v1"` started with `protocol_version: "v2"`: `plan` → an
+//! The start body is checked like a v1-only server (unknown fields, `protocol_version` among
+//! them, are refused); v2 is negotiated with the `x-tamma-protocol-version: v2` header, which
+//! [`MockBrain::set_v1_only`] makes the mock ignore.
+//!
+//! `workflow_id = "await-human.v1"` started with v2: `plan` → an
 //! `await_human` question (`wait_id = "wait-1"`, options `approve` / `reject`) → after
 //! `POST /v1/workflows/respond`, an `implement` step → `complete`. `"await-human-expire.v1"`
 //! asks the same question with a 100 ms expiry: once it has passed, `/v1/workflows/events`
 //! reports `run.human_wait_expired` and `run.finished` (the cell's own timer closed it).
+//! `"await-human-child.v1"` / `"await-human-child-expire.v1"` run the `feature.v1` parent but
+//! fan out to one child that asks (or lets expire) that question.
 //! Every run records ids-only events readable through `POST /v1/workflows/events`.
 //!
 //! Any other `workflow_id` gets one default-turn step (no `exact_calls`) and then `complete`.
@@ -39,7 +45,7 @@ use crate::protocol::{
     limits, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
     EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
     RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
-    WaitOption, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
+    WaitOption, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -105,6 +111,8 @@ struct RunState {
     /// `(wait_id, expires_at_ms)` of the open wait.
     waiting: Option<(String, u64)>,
     events: Vec<Value>,
+    /// Parent only: the human scenario its children run.
+    child_human: u8,
 }
 
 impl RunState {
@@ -130,6 +138,7 @@ struct State {
     request_bodies: Vec<Value>,
     request_paths: Vec<String>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
+    v1_only: bool,
     gh: GhMock,
 }
 
@@ -301,6 +310,13 @@ impl MockBrain {
             .ok()
             .and_then(|s| s.runs.get(run_id).map(|r| r.events.clone()))
             .unwrap_or_default()
+    }
+
+    /// Behave like a Brain before protocol v2: the version header is ignored.
+    pub fn set_v1_only(&self) {
+        if let Ok(mut s) = self.state.lock() {
+            s.v1_only = true;
+        }
     }
 
     /// Every step receipt received (as JSON), for shape assertions.
@@ -593,7 +609,13 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
             }
             (200, json!({"revoked": revoked}))
         }
-        "/v1/workflows/start" => start(ctx, &mut st, &body),
+        "/v1/workflows/start" => {
+            let asked_v2 = req
+                .headers
+                .get(PROTOCOL_VERSION_HEADER)
+                .is_some_and(|v| v == PROTOCOL_VERSION_V2);
+            start(ctx, &mut st, &body, asked_v2)
+        }
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
         "/v1/workflows/respond" => respond(ctx, &mut st, &body),
         "/v1/workflows/events" => run_events(&mut st, &body),
@@ -846,13 +868,8 @@ fn mint(st: &mut State, run_id: &str) -> String {
     String::new()
 }
 
-fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
-    let allowed = [
-        "workflow_id",
-        "issue",
-        "client_request_id",
-        "protocol_version",
-    ];
+fn start(ctx: &Ctx, st: &mut State, body: &Value, asked_v2: bool) -> (u16, Value) {
+    let allowed = ["workflow_id", "issue", "client_request_id"];
     if body
         .as_object()
         .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
@@ -862,15 +879,15 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
     };
-    let protocol_v2 = match body.get("protocol_version") {
-        None => false,
-        Some(v) if v == PROTOCOL_VERSION => false,
-        Some(v) if v == PROTOCOL_VERSION_V2 => true,
-        Some(_) => return err(400, ErrorCode::BadRequest, "protocol_version"),
-    };
+    let protocol_v2 = asked_v2 && !st.v1_only;
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
-    let full = matches!(workflow, "feature.v1" | "parallel-feature");
+    let child_human = match workflow {
+        "await-human-child.v1" => 1,
+        "await-human-child-expire.v1" => 2,
+        _ => 0,
+    };
+    let full = matches!(workflow, "feature.v1" | "parallel-feature") || child_human != 0;
     let mut steps = st.playbooks.get(workflow).cloned().unwrap_or_default();
     let first = steps.pop_front();
     let last_verify = first.as_ref().filter(|s| s.stage_id == "verify").cloned();
@@ -894,6 +911,7 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 "await-human-expire.v1" => 2,
                 _ => 0,
             },
+            child_human,
             ..Default::default()
         },
     );
@@ -1142,7 +1160,13 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     match phase {
         0 => {
             let mut children = Vec::new();
-            for i in 1..=2u8 {
+            let (child_human, parent_v2) = st
+                .runs
+                .get(&run_id)
+                .map(|r| (r.child_human, r.protocol_v2))
+                .unwrap_or_default();
+            let count = if child_human != 0 { 1 } else { 2 };
+            for i in 1..=count {
                 st.next_run += 1;
                 let child_id = format!("run-{}-child-{i}", st.next_run);
                 st.runs.insert(
@@ -1158,10 +1182,17 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         repeat_turn: false,
                         last_verify: None,
                         last_sync: None,
+                        protocol_v2: parent_v2,
+                        human_scenario: child_human,
                         ..Default::default()
                     },
                 );
                 let token = mint(st, &child_id);
+                let child_stage = if child_human != 0 {
+                    "plan"
+                } else {
+                    "child-impl"
+                };
                 children.push(SubWorkflowSpawn {
                     child_run_id: child_id.clone(),
                     child_run_token: token,
@@ -1171,7 +1202,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                     directive: directive(
                         &ctx.marker,
                         1,
-                        "child-impl",
+                        child_stage,
                         Role::Implementer,
                         vec![ExactCall::ProviderTurn {
                             role: Role::Implementer,

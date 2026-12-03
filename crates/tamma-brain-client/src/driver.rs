@@ -724,6 +724,9 @@ impl RemoteRunDriver {
                             run_token = resp.run_token;
                             resp.decision
                         }
+                        // A child needs a server-signed final token as its completion proof;
+                        // the paused token is not one, so the child fails instead.
+                        None if depth > 0 => return Err(BrainClientError::WaitExpired),
                         None => Decision::Halt(HaltReason {
                             code: HaltCode::WaitExpired,
                             message: "Nobody answered before the wait expired.".into(),
@@ -835,6 +838,9 @@ impl RemoteRunDriver {
                     }
                     if code == BrainClientError::NoWorkspace.stable_code() {
                         return Err(BrainClientError::NoWorkspace);
+                    }
+                    if code == BrainClientError::WaitExpired.stable_code() {
+                        return Err(BrainClientError::WaitExpired);
                     }
                     return Err(BrainClientError::Protocol(format!(
                         "child run failed ({code})"

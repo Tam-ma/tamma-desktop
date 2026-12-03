@@ -28,6 +28,7 @@ use crate::protocol::{
     NextStepResponse, RegisterDeviceRequest, RegisterDeviceResponse, RespondRequest,
     RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
     StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2,
 };
 
 /// Largest response body accepted from the Brain.
@@ -288,7 +289,6 @@ impl RemoteWorkflowBrain {
                 workflow_id: req.workflow_id.clone(),
                 issue: crate::triage::sanitize_desktop_triage_issue(&req.issue),
                 client_request_id: req.client_request_id.clone(),
-                protocol_version: req.protocol_version.clone(),
             };
             validate_start(&safe)?;
             return self.post(paths::START, &safe, None).await;
@@ -415,6 +415,10 @@ impl RemoteWorkflowBrain {
             })?;
             v.set_sensitive(true);
             req = req.header(DPOP_AUTHORIZER_HEADER, v);
+        }
+        if path == paths::START {
+            // Ask for protocol v2 in the header only: a v1-only server ignores it.
+            req = req.header(PROTOCOL_VERSION_HEADER, PROTOCOL_VERSION_V2);
         }
         let resp = req
             .send()
@@ -670,13 +674,6 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
                 "language must be 1-32 characters".into(),
             ));
         }
-    }
-    if req.protocol_version.as_deref().is_some_and(|v| {
-        v != crate::protocol::PROTOCOL_VERSION && v != crate::protocol::PROTOCOL_VERSION_V2
-    }) {
-        return Err(BrainClientError::Invalid(
-            "protocol_version must be v1 or v2".into(),
-        ));
     }
     if let Some(cid) = &req.client_request_id {
         if cid.is_empty() || cid.len() > 128 {

@@ -29,7 +29,7 @@ use crate::driver::{
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
-    RunEvent, RunEventsRequest, SeatTier, StartRunRequest, PROTOCOL_VERSION_V2,
+    RunEvent, RunEventsRequest, SeatTier, StartRunRequest,
 };
 use crate::scrub::scrub_request_text;
 use crate::store::{status, BrainStore, RunRecord, RunUpdate, DEFAULT_BRAIN_URL};
@@ -879,7 +879,6 @@ impl BrainService {
             workflow_id,
             issue,
             client_request_id: p.client_request_id,
-            protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();
@@ -1070,17 +1069,30 @@ impl BrainService {
         }))
     }
 
-    /// `brain.run.cancel`.
+    /// `brain.run.cancel`. A child run is driven by its root's task, so cancelling a child
+    /// cancels the whole run from its root (which also closes any question it waits on).
     pub fn run_cancel(&self, p: RunIdParams) -> BrainResult<Value> {
         let r = self
             .store
             .run(&p.run_id)?
             .ok_or_else(|| BrainClientError::NotFound(format!("brain run `{}`", p.run_id)))?;
+        let mut root = r.clone();
+        for _ in 0..=limits::MAX_WORKFLOW_DEPTH {
+            let Some(parent) = root.parent_run_id.clone() else {
+                break;
+            };
+            match self.store.run(&parent)? {
+                Some(pr) => root = pr,
+                None => break,
+            }
+        }
         let token = self
             .active
             .lock()
             .ok()
-            .and_then(|a| a.get(&p.run_id).cloned());
+            .and_then(|a| a.get(&root.run_id).cloned());
+        // A finished child never cancels the root it belonged to.
+        let token = token.filter(|_| root.run_id == r.run_id || !status::is_terminal(&r.status));
         let cancelled = match token {
             Some(t) => {
                 t.cancel();
@@ -1098,7 +1110,11 @@ impl BrainService {
             }
             None => false,
         };
-        Ok(json!({"run_id": r.run_id, "cancelled": cancelled}))
+        let mut v = json!({"run_id": r.run_id, "cancelled": cancelled});
+        if root.run_id != r.run_id {
+            v["root_run_id"] = json!(root.run_id);
+        }
+        Ok(v)
     }
 
     /// Checks whether a Brain cell run still exists or has been purged/expired by the cell.

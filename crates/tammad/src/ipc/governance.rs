@@ -188,6 +188,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
             Some("manage or verify Fast-decisions credentials")
         }
         "brain.workflow_consent" => Some("grant cloud workflow consent"),
+        // A paused Tamma AI run may be waiting to approve a push, a pull request or a merge:
+        // an agent must never answer it, its own or another's.
+        "brain.run.respond" => Some("answer a Tamma AI question or approval"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.start" => Some("start device pairing"),
@@ -341,8 +344,19 @@ pub(crate) async fn enforce_if_required(
     };
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
+        UserSessionKind::None if unattended_answer_allowed(state, method) => Ok(()),
         UserSessionKind::None => Err(user_session_required(action)),
     }
+}
+
+/// UNATTENDED HOOK (#196): whether a plain local client, already known not to be an agent
+/// process, may answer a Tamma AI question without Tamma Desktop. Allowed only in an
+/// unattended data folder (the benchmark kit). Until `tamma_core::unattended` from #196 is on
+/// main, this refuses, so answering needs Tamma Desktop.
+fn unattended_answer_allowed(_state: &ServerState, method: &str) -> bool {
+    // TODO(#196): `method == "brain.run.respond" && <state root is an unattended data folder>`.
+    let _ = method;
+    false
 }
 
 fn user_session_required(action: &str) -> RpcError {
@@ -647,6 +661,7 @@ mod tests {
             "decision.key.verify",
             "brain.workflow_consent",
             "brain.configure",
+            "brain.run.respond",
             "remote.config.set",
             "device.pair.start",
             "device.pair.approve",
@@ -1248,5 +1263,58 @@ mod tests {
         );
         // Reading labels stays open.
         assert!(required_action("governance.environments.list", None).is_none());
+    }
+
+    #[tokio::test]
+    async fn only_tamma_desktop_answers_tamma_ai_questions() {
+        let dir = tempfile::Builder::new().prefix("gb").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = |user_session| Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session,
+        };
+        let answer = json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve"});
+        let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
+
+        // A plain local client in a normal data folder: only Tamma Desktop may answer.
+        let err = enforce_if_required(
+            &state,
+            &peer(UserSessionKind::None),
+            "brain.run.respond",
+            Some(&answer),
+        )
+        .await
+        .expect_err("a plain client must not answer");
+        assert_eq!(code(err).as_deref(), Some(CODE_USER_SESSION_REQUIRED));
+        // Tamma Desktop may.
+        enforce_if_required(
+            &state,
+            &peer(UserSessionKind::DesktopCapability),
+            "brain.run.respond",
+            Some(&answer),
+        )
+        .await
+        .unwrap();
+        // An agent process never may, even holding a Desktop session.
+        let _guard = state.agent_pids.register(me);
+        for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+            let err =
+                enforce_if_required(&state, &peer(session), "brain.run.respond", Some(&answer))
+                    .await
+                    .expect_err("an agent must not answer");
+            assert_eq!(code(err).as_deref(), Some(CODE_AGENT_FORBIDDEN));
+        }
+        // Reading what is waiting stays open.
+        assert!(required_action("brain.run.pending", None).is_none());
     }
 }

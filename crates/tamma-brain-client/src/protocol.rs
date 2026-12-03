@@ -15,8 +15,12 @@ use serde::{Deserialize, Serialize};
 pub const PROTOCOL_VERSION: &str = "v1";
 /// Protocol v2 adds the non-terminal `await_human` decision, the delivery stages (`push`,
 /// `open_pull_request`, `merge`), `halt(wait_expired)`, the `not_delivered` run outcome and
-/// `POST /v1/workflows/respond`. The Desktop asks for it on every run it starts.
+/// `POST /v1/workflows/respond`. The Desktop asks for it on every run it starts, through
+/// [`PROTOCOL_VERSION_HEADER`] (never the start body: a v1-only server rejects unknown body
+/// fields but ignores the header, and runs the v1 cycle).
 pub const PROTOCOL_VERSION_V2: &str = "v2";
+/// Request header negotiating the protocol version on `POST /v1/workflows/start`.
+pub const PROTOCOL_VERSION_HEADER: &str = "x-tamma-protocol-version";
 
 /// Header carrying the device-bound DPoP proof.
 pub const DPOP_HEADER: &str = "x-tamma-dpop";
@@ -222,9 +226,6 @@ pub struct StartRunRequest {
     pub issue: IssueContext,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
-    /// `"v1"` (the default when omitted) or `"v2"`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub protocol_version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -586,7 +587,13 @@ pub struct RespondRequest {
     pub wait_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// The person's note. On the wire it goes through [`crate::scrub`] like the issue text:
+    /// pasted credentials and home folders (the computer's user name) never leave.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "scrub_answer"
+    )]
     pub answer: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
@@ -594,6 +601,13 @@ pub struct RespondRequest {
     pub resume_state: Option<ResumeState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_request_id: Option<String>,
+}
+
+fn scrub_answer<S: serde::Serializer>(v: &Option<String>, s: S) -> Result<S::Ok, S::Error> {
+    match v {
+        Some(a) => s.serialize_some(&crate::scrub::scrub_clipped(a, limits::MAX_ANSWER_CHARS)),
+        None => s.serialize_none(),
+    }
 }
 
 impl std::fmt::Debug for RespondRequest {
@@ -1010,6 +1024,25 @@ mod tests {
         let v = serde_json::to_value(&req).unwrap();
         assert_eq!(v["answered_by"], "user");
         assert!(v.get("resume_state").is_none());
+
+        // The answer is scrubbed and clipped on the wire: a home folder keeps `~` only, a
+        // pasted key is redacted.
+        let key = ["sk", "ant", "api03"].join("-") + "-Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9Zq9";
+        let req = RespondRequest {
+            answer: Some(format!(
+                "see /home/answerprobe/acme/notes.md and use {key} {}",
+                "x".repeat(limits::MAX_ANSWER_CHARS)
+            )),
+            ..req
+        };
+        let sent = serde_json::to_value(&req).unwrap()["answer"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(!sent.contains("answerprobe"), "{sent}");
+        assert!(!sent.contains("Zq9Zq9"), "{sent}");
+        assert!(sent.contains("~/") && sent.contains("[REDACTED]"), "{sent}");
+        assert!(sent.chars().count() <= limits::MAX_ANSWER_CHARS);
     }
 
     #[test]

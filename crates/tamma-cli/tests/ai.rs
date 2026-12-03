@@ -363,54 +363,57 @@ async fn tamma_ai_free_and_paid_flows() {
         shown.contains("wait-1") && shown.contains("approve"),
         "{shown}"
     );
-    // A choice that was not offered is refused and the run keeps waiting.
-    let bad = tamma_async(
+    // Only Tamma Desktop answers: the CLI is refused (and an agent session even before the
+    // daemon is asked), and the run keeps waiting.
+    const ANSWER: &str = "CLI-ANSWER-CANARY smaller plan please";
+    let refused = tamma_async(
         p,
         &[
-            "ai", "run", "respond", &paused_id, "wait-1", "maybe", "--json",
+            "ai", "run", "respond", &paused_id, "wait-1", "approve", "--json",
         ],
     )
     .await;
-    assert_ne!(code(&bad), 0);
-    // The answer text comes from stdin, never the command line.
-    const ANSWER: &str = "CLI-ANSWER-CANARY smaller plan please";
+    assert_eq!(code(&refused), 9);
+    assert_eq!(
+        stdout_json(&refused)["error"]["daemonCode"],
+        "GOVERNANCE.USER_SESSION_REQUIRED"
+    );
     let home_path = p.to_path_buf();
     let id = paused_id.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        let mut child = tamma_cmd(
+    let agent = tokio::task::spawn_blocking(move || {
+        tamma_cmd(
             &home_path,
-            &[
-                "ai",
-                "run",
-                "respond",
-                &id,
-                "wait-1",
-                "approve",
-                "--answer-stdin",
-                "--answered-by",
-                "auto",
-                "--json",
-            ],
+            &["ai", "run", "respond", &id, "wait-1", "approve", "--json"],
         )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(format!("{ANSWER}\n").as_bytes())
-            .unwrap();
-        child.wait_with_output().unwrap()
+        .env(tamma_core::AGENT_SESSION_ENV, "1")
+        .output()
+        .unwrap()
     })
     .await
     .unwrap();
-    let v = ok(&out);
-    assert_eq!(v["command"], "ai.run.respond");
+    assert_eq!(code(&agent), 9);
+    assert_eq!(
+        stdout_json(&agent)["error"]["daemonCode"],
+        "GOVERNANCE.AGENT_FORBIDDEN"
+    );
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    // A choice that was not offered is refused and the run keeps waiting.
+    c.call(
+        "brain.run.respond",
+        json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "maybe"}),
+    )
+    .await
+    .unwrap_err();
+    let v = c
+        .call(
+            "brain.run.respond",
+            json!({"run_id": paused_id, "wait_id": "wait-1", "choice": "approve",
+                   "answer": ANSWER, "answered_by": "auto"}),
+        )
+        .await
+        .unwrap();
     assert_eq!(v["responded"], true);
-    assert!(!String::from_utf8_lossy(&out.stdout).contains("CLI-ANSWER-CANARY"));
+    assert!(!v.to_string().contains("CLI-ANSWER-CANARY"));
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
     loop {
         let v = ok(&tamma_async(p, &["ai", "run", "status", &paused_id, "--json"]).await);

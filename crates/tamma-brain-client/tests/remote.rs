@@ -1538,14 +1538,15 @@ async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
         0
     );
 
-    // The start asked for protocol v2; respond carried the ids, the choice and the answer.
+    // The start asked for protocol v2 in a header, never in the body (a v1-only server refuses
+    // unknown body fields); respond carried the ids, the choice and the answer.
     let requests = mock.requests();
     let start = &requests
         .iter()
         .find(|(p, _)| p == "/v1/workflows/start")
         .unwrap()
         .1;
-    assert_eq!(start["protocol_version"], "v2");
+    assert!(start.get("protocol_version").is_none(), "{start}");
     let responds: Vec<_> = requests
         .iter()
         .filter(|(p, _)| p == "/v1/workflows/respond")
@@ -1786,11 +1787,14 @@ async fn delivery_receipts_carry_each_action_outcome() {
 /// (a path) are cut down to ids before they reach the person.
 #[tokio::test]
 async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
+    use tamma_brain_client::protocol::Role;
     const EMAIL: &str = "leakprobe.person@example.test";
     const ANSWER: &str = "ANSWER-CANARY-77aa";
     let user = "v2leakprobeuser";
     let home = format!("{}{user}/acme/src/billing.rs", mac_users());
     let key = fake_key();
+    // The answer carries a home folder and a key too: both are scrubbed before respond.
+    let answer = format!("{ANSWER} see {home} and use {key}");
     struct Noisy(String);
     impl ExactCallExecutor for Noisy {
         fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
@@ -1808,6 +1812,21 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
     }
     let fixture = "h.e30.s";
     let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    // A delivery stage after the question, so a receipt carrying an outcome is scanned too.
+    mock.set_playbook(
+        "await-human.v1",
+        vec![
+            ("plan", Role::Planner, vec![]),
+            (
+                "push",
+                Role::Orchestrator,
+                vec![ExactCall::GitAction {
+                    action_key: "push".into(),
+                }],
+            ),
+        ],
+        MARKER,
+    );
     let dir = tempfile::tempdir().unwrap();
     let noise = format!("{home} {EMAIL} {key}");
     let svc = BrainService::open(config(dir.path()), Arc::new(Noisy(noise))).unwrap();
@@ -1852,7 +1871,7 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
     assert_eq!(changed["from_stage"], "plan");
     assert!(changed.get("to_stage").is_none(), "{changed}");
     assert!(changed.get("reason_code").is_none(), "{changed}");
-    svc.run_respond(respond_params(&run_id, "wait-1", "reject", ANSWER))
+    svc.run_respond(respond_params(&run_id, "wait-1", "reject", &answer))
         .await
         .unwrap();
     assert_eq!(finished(&svc, &run_id).await["status"], "completed");
@@ -1862,7 +1881,10 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
         .into_iter()
         .map(|(path, mut body)| {
             if path == "/v1/workflows/respond" {
-                assert_eq!(body["answer"], ANSWER);
+                let sent = body["answer"].as_str().unwrap();
+                assert!(sent.starts_with(ANSWER), "{sent}");
+                assert!(!sent.contains(user) && !sent.contains("Zq9Zq9"), "{sent}");
+                assert!(sent.contains("~/") && sent.contains("[REDACTED]"), "{sent}");
                 body["answer"] = json!("");
             }
             // The typed request itself goes out at start (scrubbed; covered above). Everything
@@ -1892,11 +1914,121 @@ async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
     ] {
         assert!(!wire.contains(needle), "{needle}: {wire}");
     }
-    // A non-delivery stage never reports an action, whatever the executor says.
-    for r in mock.receipts() {
-        assert!(r.get("action_key").is_none(), "{r}");
-        assert!(r.get("action_outcome").is_none(), "{r}");
-    }
+    // Only the delivery stage reports an action (its key and outcome), whatever the executor
+    // says for the others.
+    let with_action: Vec<_> = mock
+        .receipts()
+        .into_iter()
+        .filter(|r| r.get("action_key").is_some() || r.get("action_outcome").is_some())
+        .collect();
+    assert_eq!(with_action.len(), 1, "{with_action:?}");
+    assert_eq!(with_action[0]["action_key"], "push");
+    assert_eq!(with_action[0]["action_outcome"], "done");
     assert!(!events.to_string().contains(user));
     assert!(!events.to_string().contains(EMAIL));
+}
+
+/// A v1-only server never saw the v2 header: the same workflow runs straight through without
+/// a question, and the start body carries nothing a strict v1 server would refuse.
+#[tokio::test]
+async fn a_v1_only_server_runs_the_workflow_without_waits() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_v1_only();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let v = svc
+        .run_start(start_params("await-human.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+}
+
+/// A child run's question that nobody answers fails the child (and so the parent): the child
+/// has no server-signed final token, so nothing is sent to the fan-in as a completion proof.
+#[tokio::test]
+async fn an_unanswered_child_question_fails_the_run_without_a_fan_in() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let v = svc
+        .run_start(start_params("await-human-child-expire.v1", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "failed", "{v}");
+    assert_eq!(v["last_error_code"], "BRAIN.WAIT_EXPIRED", "{v}");
+    assert!(!mock.fan_in_verified());
+    let fan_ins = mock
+        .requests()
+        .into_iter()
+        .filter(|(p, b)| p == "/v1/workflows/next-step" && b["stage_id"] == "fan-in")
+        .count();
+    assert_eq!(
+        fan_ins, 0,
+        "a non-terminal token went out as a completion proof"
+    );
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+}
+
+/// Cancelling a child run by its own id stops the root's driver and closes the child's wait.
+#[tokio::test]
+async fn cancelling_a_child_run_cancels_its_root_and_closes_the_wait() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = svc
+        .run_start(start_params("await-human-child.v1", false))
+        .await
+        .unwrap();
+    let root_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &root_id).await;
+    let child_id = pending["pending"][0]["run_id"].as_str().unwrap().to_owned();
+    assert_ne!(child_id, root_id);
+    let c = svc
+        .run_cancel(RunIdParams {
+            run_id: child_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(c["cancelled"], true, "{c}");
+    assert_eq!(c["root_run_id"], root_id.as_str(), "{c}");
+    let done = finished(&svc, &root_id).await;
+    assert_eq!(done["status"], "cancelled", "{done}");
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+    assert!(!mock.fan_in_verified());
+}
+
+/// Answering a child run's question resumes the child, and the parent's fan-in completes.
+#[tokio::test]
+async fn answering_a_child_question_completes_the_parent() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = svc
+        .run_start(start_params("await-human-child.v1", false))
+        .await
+        .unwrap();
+    let root_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &root_id).await;
+    let child_id = pending["pending"][0]["run_id"].as_str().unwrap().to_owned();
+    svc.run_respond(respond_params(&child_id, "wait-1", "approve", ""))
+        .await
+        .unwrap();
+    let done = finished(&svc, &root_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert!(mock.fan_in_verified());
 }

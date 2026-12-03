@@ -1566,6 +1566,7 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 answer_stdin,
                 answered_by,
             } => {
+                crate::governance::refuse_agent_session("answer a Tamma AI question or approval")?;
                 let answer = read_answer(answer_file.as_deref(), *answer_stdin)?;
                 let mut p = json!({
                     "run_id": run_id,
