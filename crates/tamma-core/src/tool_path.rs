@@ -212,6 +212,61 @@ pub fn windows_tool_dirs(folders: &WindowsFolders) -> Vec<PathBuf> {
     dirs
 }
 
+/// The fixed install folders for an environment (`var` looks a variable up by name): the
+/// Windows ones ([`windows_tool_dirs`]) when `is_windows`, else [`known_tool_dirs`]. The home
+/// folder is `USERPROFILE` on Windows and `HOME` elsewhere, each falling back to the other.
+pub fn install_dirs(var: &dyn Fn(&str) -> Option<String>, is_windows: bool) -> Vec<PathBuf> {
+    let get = |k: &str| var(k).filter(|v| !v.trim().is_empty());
+    let (first, second) = if is_windows {
+        ("USERPROFILE", "HOME")
+    } else {
+        ("HOME", "USERPROFILE")
+    };
+    let home = get(first).or_else(|| get(second));
+    if is_windows {
+        return windows_tool_dirs(&WindowsFolders::from_lookup(|k| {
+            if k == "USERPROFILE" {
+                home.clone()
+            } else {
+                get(k)
+            }
+        }));
+    }
+    known_tool_dirs(
+        home.as_deref().map(Path::new),
+        get("NPM_CONFIG_PREFIX").as_deref(),
+    )
+}
+
+/// What Tamma can start on Windows: programs and the batch files Rust runs through `cmd.exe`
+/// with its arguments escaped. A PowerShell (`.ps1`), VBScript or JScript file in `PATHEXT` is
+/// not: Windows itself only opens those, it doesn't run them.
+pub const LAUNCHABLE_EXTS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+
+/// The extensions from a `PATHEXT` value that Tamma can start ([`LAUNCHABLE_EXTS`]), in its
+/// order, lowercase with a leading dot; any missing one is added after.
+pub fn launchable_pathext(pathext: Option<&str>) -> Vec<String> {
+    let raw = pathext
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or(".COM;.EXE;.BAT;.CMD");
+    let mut exts: Vec<String> = Vec::new();
+    for ext in raw
+        .split(';')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| LAUNCHABLE_EXTS.contains(&s.as_str()))
+    {
+        if !exts.contains(&ext) {
+            exts.push(ext);
+        }
+    }
+    for fallback in [".exe", ".cmd", ".bat", ".com"] {
+        if !exts.iter().any(|e| e == fallback) {
+            exts.push(fallback.to_owned());
+        }
+    }
+    exts
+}
+
 /// One environment variable as Windows keeps it in the registry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegValue {
@@ -466,6 +521,13 @@ fn in_node_modules(path: &Path) -> bool {
     path.components().any(|c| {
         matches!(c, Component::Normal(n) if n.to_str().is_some_and(|n| n.eq_ignore_ascii_case("node_modules")))
     })
+}
+
+/// Whether another account on this computer could add a program to `dir` (it is world-writable,
+/// or on Windows its access list lets Everyone, Users or Authenticated Users add files): such a
+/// folder is never searched ([`usable_entry`]).
+pub fn writable_by_others(dir: &Path) -> bool {
+    anyone_can_write(dir)
 }
 
 /// Whether `path`, as written or with its links resolved, is inside one of `roots` (each also

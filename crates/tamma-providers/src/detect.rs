@@ -167,31 +167,10 @@ fn home_from_env(env: &[(String, String)], is_windows: bool) -> Option<PathBuf> 
         .map(PathBuf::from)
 }
 
-/// What Tamma can start on Windows: programs and the batch files Rust runs through `cmd.exe`
-/// with its arguments escaped. A PowerShell (`.ps1`), VBScript or JScript file in `PATHEXT` is
-/// not: Windows itself only opens those, it doesn't run them.
-const LAUNCHABLE_EXTS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
-
-/// Windows executable extensions from `PATHEXT` that Tamma can start ([`LAUNCHABLE_EXTS`]), in
-/// `PATHEXT` order, normalized to lowercase with a leading dot; any missing one is added after.
+/// Windows executable extensions from `PATHEXT` that Tamma can start, in `PATHEXT` order
+/// ([`tamma_core::tool_path::launchable_pathext`]).
 pub fn windows_pathext(env: &[(String, String)]) -> Vec<String> {
-    let raw = env_lookup(env, "PATHEXT").unwrap_or(".COM;.EXE;.BAT;.CMD");
-    let mut exts: Vec<String> = Vec::new();
-    for ext in raw
-        .split(';')
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| LAUNCHABLE_EXTS.contains(&s.as_str()))
-    {
-        if !exts.contains(&ext) {
-            exts.push(ext);
-        }
-    }
-    for fallback in [".exe", ".cmd", ".bat", ".com"] {
-        if !exts.iter().any(|e| e == fallback) {
-            exts.push(fallback.to_owned());
-        }
-    }
-    exts
+    tamma_core::tool_path::launchable_pathext(env_lookup(env, "PATHEXT"))
 }
 
 /// Candidate filenames for `name` on the given OS (adds Windows shim extensions when absent).
@@ -212,23 +191,12 @@ pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> 
 }
 
 /// Extra standard CLI installation directories checked after `PATH`: the same fixed folders
-/// the daemon's tool `PATH` has ([`tamma_core::tool_path::windows_tool_dirs`] on Windows,
-/// [`tamma_core::tool_path::known_tool_dirs`] elsewhere), each with the npm prefix.
+/// the daemon's tool `PATH` has ([`tamma_core::tool_path::install_dirs`]).
 ///
 /// Packaged macOS/Windows desktop apps often inherit a minimal or stale `PATH` that omits
 /// Homebrew, npm global shims, Volta, pnpm, Bun, Cargo, WinGet or Scoop.
 pub fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    let home = home_from_env(env, is_windows);
-    if is_windows {
-        let folders = tamma_core::tool_path::WindowsFolders::from_lookup(|k| {
-            if k == "USERPROFILE" {
-                return home.as_ref().map(|h| h.display().to_string());
-            }
-            env_lookup(env, k).map(str::to_owned)
-        });
-        return tamma_core::tool_path::windows_tool_dirs(&folders);
-    }
-    tamma_core::tool_path::known_tool_dirs(home.as_deref(), env_lookup(env, "NPM_CONFIG_PREFIX"))
+    tamma_core::tool_path::install_dirs(&|k| env_lookup(env, k).map(str::to_owned), is_windows)
 }
 
 fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool {
@@ -330,6 +298,40 @@ pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
         }
     }
     dirs
+}
+
+/// A program named `name` on `PATH` or in an install folder that Tamma skips because other
+/// accounts on this computer could change it ([`tamma_core::tool_path::writable_by_others`]):
+/// named in the detail, never run.
+pub fn found_in_open_folder(
+    name: &str,
+    env: &[(String, String)],
+    is_windows: bool,
+) -> Option<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name.starts_with('.') {
+        return None;
+    }
+    let pathext = if is_windows {
+        windows_pathext(env)
+    } else {
+        Vec::new()
+    };
+    let candidates = candidate_filenames(name, &pathext, is_windows);
+    let delim = if is_windows { ';' } else { ':' };
+    env_lookup(env, "PATH")
+        .into_iter()
+        .flat_map(|v| v.split(delim))
+        .map(|raw| raw.trim().trim_matches('"'))
+        .filter(|e| !e.is_empty())
+        .map(PathBuf::from)
+        .chain(extra_search_dirs(env, is_windows))
+        .filter(|d| d.is_absolute() && tamma_core::tool_path::writable_by_others(d))
+        .find_map(|d| {
+            candidates
+                .iter()
+                .map(|c| d.join(c))
+                .find(|p| is_executable_file(p, is_windows, &pathext))
+        })
 }
 
 /// A PowerShell script (`name.ps1`) in one of `dirs`, for a tool nothing Tamma can start was
@@ -798,6 +800,11 @@ pub fn detect_account(
             )
         } else if path_override {
             format!("`{binary_name}` was not found.")
+        } else if let Some(open) = found_in_open_folder(&binary_name, env, cfg!(windows)) {
+            format!(
+                "`{binary_name}` is at {}, in a folder other accounts on this computer can change, so Tamma doesn't run it from there. Choose the file to use it anyway, or install it in a folder only you can change.",
+                open.display()
+            )
         } else {
             format!("`{binary_name}` was not found in any of the folders Tamma looked in.")
         };
@@ -1155,6 +1162,35 @@ example   small-model  16K      4K       no        no";
             .collect();
         entries.sort();
         assert_eq!(entries, [".local"]);
+    }
+
+    /// A program in a folder anyone can write to is never run, and the detail says where it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_program_in_a_folder_others_can_change_is_named_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let open = tmp.path().canonicalize().unwrap().join("open-bin");
+        std::fs::create_dir_all(&open).unwrap();
+        let claude = open.join("claude");
+        std::fs::write(&claude, "#!/bin/sh\necho 9.9.9\n").unwrap();
+        std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let env = vec![("PATH".to_owned(), open.display().to_string())];
+        assert_eq!(resolve_executable_in_env("claude", &env, false), None);
+        assert_eq!(
+            found_in_open_folder("claude", &env, false),
+            Some(claude.clone())
+        );
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let found = detect_driver(&DriverKind::ClaudeAgent, None, &env, None, 0, &pids);
+        assert!(!found.installed, "a program in an open folder was found");
+        assert!(found.auth_detail.contains("other accounts"));
+        // Chosen by hand, it is used.
+        assert_eq!(
+            resolve_executable_in_env(&claude.display().to_string(), &env, false),
+            Some(claude)
+        );
     }
 
     /// A tool not found logs every folder looked in, once per change.

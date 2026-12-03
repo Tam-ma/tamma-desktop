@@ -163,7 +163,7 @@ pub fn expand_home_path(raw: &str, home: Option<&Path>) -> PathBuf {
 /// The Windows extensions Tamma can start, in `PATHEXT` order (the daemon's rule: never a
 /// `.ps1` or `.js`).
 pub fn windows_pathext(env: &[(String, String)]) -> Vec<String> {
-    tamma_providers::detect::windows_pathext(env)
+    tamma_core::tool_path::launchable_pathext(env_lookup(env, "PATHEXT"))
 }
 
 pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> Vec<String> {
@@ -186,7 +186,7 @@ pub fn candidate_filenames(name: &str, pathext: &[String], is_windows: bool) -> 
 /// `%LOCALAPPDATA%\agy\bin`, npm, WinGet, Scoop, … on Windows; Homebrew, `~/.local/bin`, …
 /// elsewhere).
 fn extra_search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
-    tamma_providers::detect::extra_search_dirs(env, is_windows)
+    tamma_core::tool_path::install_dirs(&|k| env_lookup(env, k).map(str::to_owned), is_windows)
 }
 
 fn is_executable_file(path: &Path, is_windows: bool, pathext: &[String]) -> bool {
