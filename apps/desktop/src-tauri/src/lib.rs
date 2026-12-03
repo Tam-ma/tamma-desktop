@@ -18,6 +18,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod native_consent;
 mod notifications;
+pub mod project_create;
 pub mod providers;
 pub mod shell;
 pub mod single_instance;
@@ -44,6 +45,7 @@ pub fn run() {
         .plugin(shell::navigation_guard())
         .manage(ipc::BridgeState::from_env_and_args())
         .manage(std::sync::Arc::new(daemon_link::DaemonLink::default()))
+        .manage(project_create::CloneJobs::default())
         .invoke_handler(tauri::generate_handler![
             updates::take_update_request,
             updates::check_update,
@@ -66,6 +68,14 @@ pub fn run() {
             daemon_ops::pick_account_folder,
             daemon_ops::pick_tool_binary,
             account_env::inherited_account_folders,
+            project_create::projects_root_get,
+            project_create::projects_root_set,
+            project_create::projects_root_pick,
+            project_create::project_new_preview,
+            project_create::project_clone_preview,
+            project_create::project_create,
+            project_create::project_clone,
+            project_create::project_clone_cancel,
             connectors::gh_cli_status,
             connectors::connector_connect_gh_cli,
             cli_install::cli_install_status,

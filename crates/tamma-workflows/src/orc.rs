@@ -614,7 +614,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "project_create",
         Some("tool:project.create"),
         "mutation",
-        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes a git repository from title next to the other projects, with a README and a first commit (commitError on failure; the project still exists). Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
+        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes an empty folder named title next to the other projects. It is a plain folder with no Git repository; Tamma never makes one. Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
     ),
     (
         "project_clone",
@@ -1750,8 +1750,14 @@ impl Workflows {
         };
         // Project chat can propose a coding run on its first model turn. Check before
         // recording the message, and let an existing receipt replay even if Git changed.
+        // A folder without Git commits nothing, so it needs no Git identity.
         let identity_check = root.as_ref().map_or(Ok(()), |(_, path)| {
-            self.require_git_identity(Path::new(path))
+            let path = Path::new(path);
+            if self.without_git(path) {
+                Ok(())
+            } else {
+                self.require_git_identity(path)
+            }
         });
         let now = self.now();
         let (orc_id, message_id, replay) = self.tx(|tx| {

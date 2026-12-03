@@ -586,7 +586,7 @@ impl Threads {
     pub(crate) fn checkout_blocker(&self, path: &str) -> Option<&'static str> {
         let path = std::path::Path::new(path);
         let Some(ws) = &self.cfg.workspace else {
-            return Some("worktrees are unavailable: Git was not found on this computer");
+            return Some("Git isn't installed on this computer, so Tamma can't give this work its own copy of the project (a worktree).");
         };
         let in_git = ws
             .git()
@@ -595,12 +595,28 @@ impl Threads {
             .run_allow_fail()
             .is_ok_and(|o| o.success() && o.text() == "true");
         if !in_git {
-            return Some("the project folder is not a Git repository; set the project's thread mode to local to work in it directly");
+            return Some("This project's folder has no Git, so Tamma can't give this work its own copy of the project (a worktree).");
         }
         if ws.git().resolve_commit(path, "HEAD").is_err() {
             return Some("the repository has no commit yet: make a first commit, then try again");
         }
         None
+    }
+
+    /// Whether `path` is a project folder without Git. Its threads work in the folder itself,
+    /// as with the local thread mode, since no worktree can be made; Tamma never makes a
+    /// repository there.
+    pub(crate) fn without_git(&self, path: &str) -> bool {
+        let path = std::path::Path::new(path);
+        match &self.cfg.workspace {
+            Some(ws) => !ws
+                .git()
+                .cmd(path)
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .run_allow_fail()
+                .is_ok_and(|o| o.success() && o.text() == "true"),
+            None => !path.join(".git").exists(),
+        }
     }
 
     /// Creates (or re-attempts) a thread's managed worktree after its row committed.

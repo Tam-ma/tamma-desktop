@@ -21,6 +21,7 @@
   import Icon from "./lib/components/primitives/Icon.svelte";
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
+  import AddProjectDialog from "./lib/components/shell/AddProjectDialog.svelte";
   import QuitDialog from "./lib/components/shell/QuitDialog.svelte";
   import RolesPrompt from "./lib/components/settings/RolesPrompt.svelte";
   import { rolesPrompt } from "./lib/stores/rolesPrompt.svelte";
@@ -270,3 +271,4 @@
 <QuitDialog />
 <RolesPrompt />
 <NewWorkflowConfirm />
+<AddProjectDialog />

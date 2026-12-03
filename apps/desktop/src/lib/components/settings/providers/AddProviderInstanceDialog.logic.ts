@@ -177,7 +177,9 @@ export function accountFolderErrorMessage(
     const folder = other.accountFolder ?? "This folder";
     return `${folder} is already used by your ${otherTool} account '${other.displayName}'. ${next}`;
   }
-  if (RAW_RPC.test(error.message)) {
+  // Tamma's own refusal: an older shell prefixed it with the JSON-RPC number, a newer one
+  // sends the text alone with a DAEMON.* code.
+  if (RAW_RPC.test(error.message) || error.code === "DAEMON.RPC_ERROR" || error.code === "DAEMON.CONFLICT") {
     const detail = error.message.replace(RAW_RPC, "");
     if (PLAIN_ADVICE.test(detail)) return detail;
     console.warn("[providers] account folder request failed", error.code, error.message);
