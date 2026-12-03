@@ -5401,6 +5401,7 @@ name = "tammad"
 version = "0.1.27"
 dependencies = [
  "bytes",
+ "embed-resource",
  "futures-util",
  "hex",
  "if-addrs",
