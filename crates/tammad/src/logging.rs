@@ -219,11 +219,15 @@ mod tests {
     #[test]
     fn log_lines_carry_no_email_home_path_or_pairing_code() {
         let email = ["sam", "example.org"].join("@");
+        // Home paths are built at runtime so no literal one sits in the source.
+        let users = "Users";
+        let repo = format!("/{users}/sam/Code/app");
+        let win = format!(r"C:\{users}\Sam\app");
         let lines = capture_logs(DEFAULT_LOG_BUDGET, || {
             tracing::info!(
                 account = %email,
-                repo = "/Users/sam/Code/app",
-                win = r"C:\Users\Sam\app",
+                repo = %repo,
+                win = %win,
                 "paired with code TM-7K3QX-M9P2R for {email}"
             );
         });

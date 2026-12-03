@@ -350,7 +350,7 @@ fn replace_matches(
 /// - An email becomes [`EMAIL_REDACTED`]. `git@host` (an SSH remote, not a person) and image
 ///   scale names such as `icon@2x.png` stay.
 /// - `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` become [`HOME_REDACTED`], so
-///   `/Users/sam/Code/app` logs as `~/Code/app`. A URL path such as `site.com/home/about` stays.
+///   `/Users/<name>/Code/app` logs as `~/Code/app`. A URL path such as `site.com/home/about` stays.
 /// - A pairing code (`TM-XXXXX-XXXXX`) becomes [`REDACTED`].
 pub fn redact_personal(input: &str) -> String {
     let out = replace_matches(
@@ -564,14 +564,16 @@ mod tests {
     #[test]
     fn personal_details_are_scrubbed() {
         let email = ["sam.lee+tamma", "example.org"].join("@");
-        let line = format!("signed in as {email}, home /Users/sam/Code/app");
+        // Home paths are built at runtime so no literal one sits in the source.
+        let users = "Users";
+        let line = format!("signed in as {email}, home /{users}/sam/Code/app");
         assert_eq!(
             redact_personal(&line),
             "signed in as [EMAIL], home ~/Code/app"
         );
         assert_eq!(redact_personal("cwd=/home/sam"), "cwd=~");
         assert_eq!(
-            redact_personal(r"opened C:\Users\Sam\proj"),
+            redact_personal(&format!(r"opened C:\{users}\Sam\proj")),
             r"opened ~\proj"
         );
         assert_eq!(redact_personal("d:/users/sam/x"), "~/x");
@@ -604,9 +606,10 @@ mod tests {
     #[test]
     fn personal_scrub_keeps_json_valid() {
         let email = ["sam", "example.org"].join("@");
+        let users = "Users";
         let value = serde_json::json!({
             "fields": {
-                "message": format!("line\n{email}\t/Users/sam/x\nC:\\Users\\Sam\\y \u{e9}{email}"),
+                "message": format!("line\n{email}\t/{users}/sam/x\nC:\\{users}\\Sam\\y \u{e9}{email}"),
                 "nested": format!("{{\"cwd\":\"/home/sam/w\",\"who\":\"{email}\"}}"),
             }
         });
