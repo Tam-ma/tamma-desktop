@@ -10,6 +10,47 @@ async fn invoke(client: &DaemonClient, op: Value) -> Value {
     client.call(method, params).await.unwrap()
 }
 
+/// A daemon call that, if it fails, says how long it took and what the daemon had recorded by
+/// then, so a stall on a slow runner shows where the run was.
+async fn call_or_explain(client: &DaemonClient, method: &str, params: Value) -> Value {
+    let started = std::time::Instant::now();
+    match client.call(method, params).await {
+        Ok(v) => v,
+        Err(e) => {
+            let took = started.elapsed();
+            panic!(
+                "{method} failed after {took:?}: {e:?}\n{}",
+                daemon_record(client).await
+            );
+        }
+    }
+}
+
+/// [`invoke`] through [`call_or_explain`].
+async fn invoke_or_explain(client: &DaemonClient, op: Value) -> Value {
+    let op = serde_json::from_value(op).unwrap();
+    let (method, params) = prepare(&op, native_consent::read_current).unwrap();
+    call_or_explain(client, method, params).await
+}
+
+/// The runs and the events the daemon has recorded, for a failure message.
+async fn daemon_record(client: &DaemonClient) -> String {
+    let runs = match client.call("workflow.list", json!({})).await {
+        Ok(list) => list["workflows"].to_string(),
+        Err(e) => format!("{e:?}"),
+    };
+    let events = match client.replay(0, 512).await {
+        Ok(page) => page
+            .events
+            .iter()
+            .map(|e| format!("{} {} {}", e["seq"], e["recorded_at"], e["type"]))
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Err(e) => format!("{e:?}"),
+    };
+    format!("runs: {runs}\nevents:\n{events}")
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn desktop_user_session_can_change_dial_and_unauthenticated_client_cannot() {
     #[cfg(unix)]
@@ -292,13 +333,12 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
         .call("governance.dial.set", json!({"value": 40}))
         .await
         .unwrap();
-    let started = client
-        .call(
-            "workflow.start",
-            json!({"definition_id": "adl.plan", "issue_id": "SHOP-1", "project_id": "shop-utils"}),
-        )
-        .await
-        .unwrap();
+    let started = call_or_explain(
+        &client,
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "issue_id": "SHOP-1", "project_id": "shop-utils"}),
+    )
+    .await;
     let wf_id = started["workflow_id"].as_str().unwrap().to_owned();
 
     // Poll `task_inbox` through the desktop host op boundary until the plan acceptance gate appears.
@@ -318,8 +358,13 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
-    .await
-    .unwrap();
+    .await;
+    let Ok(task) = task else {
+        panic!(
+            "no plan acceptance task within 10 s\n{}",
+            daemon_record(&client).await
+        );
+    };
     let task_id = task["task_id"].as_str().unwrap();
     let doc_id = task["subject"]["id"].as_str().unwrap();
 
@@ -348,7 +393,7 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
         .is_some_and(|s| !s.is_empty()));
 
     // Approving through the desktop host op `task_respond` locks the task and resumes the run.
-    let responded = invoke(
+    let responded = invoke_or_explain(
         &client,
         json!({
             "op": "task_respond",
@@ -361,10 +406,7 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     assert_eq!(responded["resumed"], true);
     // The run ends: completed when Tamma's own completion check finds everything done,
     // otherwise held as not done for the person (never reported as completed).
-    let run = &client
-        .call("workflow.status", json!({"workflow_id": wf_id}))
-        .await
-        .unwrap();
+    let run = &call_or_explain(&client, "workflow.status", json!({"workflow_id": wf_id})).await;
     let verdict = &run["completion_check"]["verdict"];
     if verdict.is_null() || verdict == "all_done" {
         assert_eq!(run["status"], "completed", "{run}");
