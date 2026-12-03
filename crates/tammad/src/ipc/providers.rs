@@ -425,6 +425,11 @@ fn call(
         "provider.roles.get" => Ok(hub.roles(params::<RolesGetSpec>(raw)?)),
         "provider.roles.set" => hub.set_roles(params::<RolesSetSpec>(raw)?),
         "provider.routing.select" => hub.select(params::<RouteSpec>(raw)?),
+        // Desktop only (see `governance::required_action`): the person takes the account
+        // Tamma's chat offered when its account ran out.
+        "provider.routing.switch.accept" => {
+            hub.accept_switch(params::<tamma_providers::hub::AcceptSwitchSpec>(raw)?)
+        }
         "provider.turn.run" => hub.run_turn(params::<TurnSpec>(raw)?),
         "provider.handoff.plan" => {
             let p: HandoffParams = params(raw)?;

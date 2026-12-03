@@ -374,6 +374,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         server_state.agent_pids.clone(),
     )
     .await;
+    if let Some(hub) = &server_state.providers {
+        // Nobody is there to accept an offered account switch: the chat falls back on its own.
+        hub.set_unattended(server_state.unattended_origin);
+    }
     server_state.native = open_native(&store, &config).await;
     server_state.workflows_use_accounts = !config.workflow_ports_injected;
     let forge_connectors = Arc::new(std::sync::OnceLock::new());

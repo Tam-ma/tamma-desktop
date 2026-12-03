@@ -528,6 +528,36 @@ pub struct TurnSpec {
     /// no ranking needed), and report its failure instead of following the order.
     #[serde(skip)]
     pub strict_pin: bool,
+    /// What happens when the account runs out of usage (see [`QuotaSwitch`]).
+    #[serde(default)]
+    pub quota_switch: QuotaSwitch,
+}
+
+/// What a turn does when its account runs out of usage.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaSwitch {
+    /// Move on to the next ranked account that has usage left, within the routing rules, and
+    /// record it ([`ev::QUOTA_FELL_BACK`]). Agents, workflows and unattended folders.
+    #[default]
+    Automatic,
+    /// Stop and offer the next ranked account ([`ev::QUOTA_SWITCH_OFFERED`]); only the person
+    /// switches, from Desktop ([`ProviderHub::accept_switch`]). Tamma's chat. In an unattended
+    /// data folder nobody is there to answer, so it is automatic there.
+    Offer,
+}
+
+/// The suspension reason of a chat turn whose account ran out: a switch is offered.
+pub const SWITCH_OFFERED: &str = "switch_offered";
+
+/// `provider.routing.switch.accept` params: the account Tamma's chat offered.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcceptSwitchSpec {
+    pub workflow_id: String,
+    pub instance_id: String,
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 /// The account and model one turn is pinned to (`TurnSpec::model`). An empty `model` is the
@@ -821,6 +851,8 @@ enum Outcome {
 #[derive(Debug, Clone)]
 struct Episode {
     workflow_id: String,
+    /// The routing role (`orchestrator`, `developer`, …), for the fallback record.
+    role: Option<String>,
     task: String,
     chain_id: String,
     chain_revision: u64,
@@ -900,6 +932,9 @@ struct EpisodeInput<'a> {
     start_at: Option<&'a StartAt>,
     /// Accounts (fold keys) that cannot enforce this turn's restrictions.
     unenforcing: Option<&'a BTreeSet<String>>,
+    /// When the current account ran out, offer the next one instead of switching
+    /// ([`QuotaSwitch::Offer`]).
+    offer_switch: bool,
 }
 
 struct StateOracle<'a> {
@@ -998,6 +1033,40 @@ fn skipped_accounts(decisions: &[CandidateDecision]) -> Vec<Value> {
         .collect()
 }
 
+/// The window and reset time a candidate was passed over for running out, when it was.
+fn quota_exclusion(d: &CandidateDecision) -> Option<(Option<String>, Option<i64>)> {
+    d.exclusions.iter().find_map(|x| match x {
+        Exclusion::QuotaExhausted {
+            window,
+            resets_at_ms,
+        } => Some((window.clone(), *resets_at_ms)),
+        _ => None,
+    })
+}
+
+/// The record of work moving off a used-up account: account ids, model, window and reset time
+/// only (never an account label or email).
+fn fell_back_event(
+    e: &Episode,
+    from: &CandidateDecision,
+    to: &Selection,
+    mode: &str,
+) -> ProviderEvent {
+    let (window, resets_at) = quota_exclusion(from).unwrap_or_default();
+    ProviderEvent::new(
+        ev::QUOTA_FELL_BACK,
+        json!({
+            "workflowId": e.workflow_id, "role": e.role, "mode": mode,
+            "fromAccountId": from.instance_id, "fromModel": from.model,
+            "toAccountId": to.instance_id, "toModel": to.model, "toPosition": to.position,
+            "window": window, "resetsAt": resets_at,
+            "chainId": e.chain_id, "chainRevision": e.chain_revision,
+        }),
+    )
+    .tag(ev::TAG_WORKFLOW, e.workflow_id.as_str())
+    .tag(ev::TAG_INSTANCE, to.instance_id.as_str())
+}
+
 fn exclusion_label(e: &Exclusion) -> String {
     match e {
         Exclusion::QuotaExhausted {
@@ -1071,6 +1140,13 @@ fn suspension(
                 .map(|p| format!("`{}`", p.instance_id))
                 .unwrap_or_else(|| "a target".into())
         ),
+        SWITCH_OFFERED => format!(
+            "The current account in chain `{chain_id}` is out of usage; switch to {} to continue.",
+            proposed
+                .as_ref()
+                .map(|p| format!("`{}`", p.instance_id))
+                .unwrap_or_else(|| "the next account".into())
+        ),
         "pinned_never_switch" => format!(
             "Chain `{chain_id}` is pinned (never switch) and its current account cannot run."
         ),
@@ -1081,7 +1157,7 @@ fn suspension(
         .map(|n| format!(" Next eligible retry: {}.", rfc3339(n)))
         .unwrap_or_default();
     let mut waiting_on: Vec<String> = Vec::new();
-    if reason != "approval_required" {
+    if reason != "approval_required" && reason != SWITCH_OFFERED {
         for d in decisions {
             let limited = d.exclusions.iter().any(|x| {
                 matches!(
@@ -1779,6 +1855,15 @@ impl HubState {
                         newly: !was_suspended,
                         blocked: Some(cur),
                     },
+                    // Tamma's chat never leaves a used-up account on its own: it offers the
+                    // account ordinary routing would move to, and the person decides.
+                    (_, Some(t)) if inp.offer_switch && reason == SwitchReason::Exhausted => {
+                        Outcome::Suspended {
+                            suspension: suspension(SWITCH_OFFERED, &chain.id, &sw, Some(t), now),
+                            newly: !was_suspended,
+                            blocked: Some(cur),
+                        }
+                    }
                     (_, Some(t)) => Outcome::Switched(SwitchInfo {
                         from: Some(cur),
                         to: Some(t),
@@ -1827,6 +1912,7 @@ impl HubState {
         if inp.pin.is_some() {
             return Ok(Episode {
                 workflow_id: inp.workflow_id.to_owned(),
+                role: inp.request.role.clone(),
                 task: inp.task.to_owned(),
                 chain_id: chain.id,
                 chain_revision: revision,
@@ -1898,12 +1984,86 @@ impl HubState {
         }
         Ok(Episode {
             workflow_id: inp.workflow_id.to_owned(),
+            role: inp.request.role.clone(),
             task: inp.task.to_owned(),
             chain_id: chain.id,
             chain_revision: revision,
             decisions,
             outcome,
         })
+    }
+
+    /// What Tamma's chat shows when an account is out of usage: the product, the window, the
+    /// reset time and the sentence, and the account it may switch to. Account ids only.
+    fn quota_notice(
+        &self,
+        workflow_id: &str,
+        account: &str,
+        window: Option<String>,
+        resets_at_ms: Option<i64>,
+        switch_to: Option<&Selection>,
+        now: i64,
+    ) -> Value {
+        let inst = self.registry.get(account);
+        let provider = inst.map(|i| i.driver.product_name()).unwrap_or_default();
+        let block = inst
+            .and_then(|i| self.usage.get(&i.instance_id.fold_key()))
+            .and_then(|u| u.hard_block.as_ref());
+        let window = window.or_else(|| block.and_then(|b| b.window_id.clone()));
+        let kind = block.and_then(|b| b.kind);
+        let resets_at_ms = resets_at_ms
+            .or_else(|| block.and_then(|b| b.resets_at_ms))
+            .filter(|r| *r > now);
+        json!({
+            "workflow_id": workflow_id,
+            "account_id": account,
+            "provider": provider,
+            "window": window,
+            "window_word": crate::limits::usage_window_word(window.as_deref(), kind),
+            "resets_at_ms": resets_at_ms,
+            "message": crate::limits::out_of_usage_sentence(&provider, window.as_deref(), kind, resets_at_ms, now),
+            "switch_to": switch_to.map(|t| json!({"instance_id": t.instance_id, "model": t.model, "position": t.position})),
+        })
+    }
+
+    /// [`Self::quota_notice`] for a turn that stopped because its account (or every account)
+    /// is out of usage; `None` when it stopped for another reason.
+    fn episode_quota_notice(&self, e: &Episode, now: i64) -> Option<Value> {
+        let Outcome::Suspended {
+            suspension,
+            blocked,
+            ..
+        } = &e.outcome
+        else {
+            return None;
+        };
+        let out = blocked
+            .as_ref()
+            .and_then(|b| {
+                suspension
+                    .decisions
+                    .iter()
+                    .find(|d| d.position == b.position)
+            })
+            .filter(|d| quota_exclusion(d).is_some())
+            .or_else(|| {
+                suspension
+                    .decisions
+                    .iter()
+                    .find(|d| quota_exclusion(d).is_some())
+            })?;
+        let (window, resets_at) = quota_exclusion(out)?;
+        let offer = (suspension.reason == SWITCH_OFFERED)
+            .then_some(suspension.proposed.as_ref())
+            .flatten();
+        Some(self.quota_notice(
+            &e.workflow_id,
+            &out.instance_id,
+            window,
+            resets_at,
+            offer,
+            now,
+        ))
     }
 
     /// Events for an episode (`announce_recovery` turns a switch-back into the projected
@@ -1950,6 +2110,17 @@ impl HubState {
                             .tag(ev::TAG_WORKFLOW, wf)
                             .tag(ev::TAG_INSTANCE, &to.instance_id),
                         );
+                        // Routing passed over a used-up account ranked ahead: a fallback.
+                        if s.reason.is_none() {
+                            if let Some(out_of_usage) = e
+                                .decisions
+                                .iter()
+                                .filter(|d| d.position < to.position)
+                                .find(|d| quota_exclusion(d).is_some())
+                            {
+                                out.push(fell_back_event(e, out_of_usage, to, "automatic"));
+                            }
+                        }
                     }
                     (Some(from), Some(reason)) => {
                         if matches!(
@@ -1974,6 +2145,13 @@ impl HubState {
                                     .tag(ev::TAG_WORKFLOW, wf)
                                     .tag(ev::TAG_INSTANCE, &from.instance_id),
                             );
+                        }
+                        if reason == SwitchReason::Exhausted {
+                            if let Some(d) =
+                                e.decisions.iter().find(|d| d.position == from.position)
+                            {
+                                out.push(fell_back_event(e, d, to, "automatic"));
+                            }
                         }
                         match (reason, self.registry.get(&from.instance_id)) {
                             (SwitchReason::Exhausted, Some(fi)) => {
@@ -2046,6 +2224,30 @@ impl HubState {
                 newly,
                 blocked,
             } => {
+                if *newly && suspension.reason == SWITCH_OFFERED {
+                    if let (Some(b), Some(to)) = (blocked, &suspension.proposed) {
+                        let (window, resets_at) = suspension
+                            .decisions
+                            .iter()
+                            .find(|d| d.position == b.position)
+                            .and_then(quota_exclusion)
+                            .unwrap_or_default();
+                        out.push(
+                            ProviderEvent::new(
+                                ev::QUOTA_SWITCH_OFFERED,
+                                json!({
+                                    "workflowId": wf, "role": e.role,
+                                    "fromAccountId": b.instance_id, "fromModel": b.model,
+                                    "toAccountId": to.instance_id, "toModel": to.model,
+                                    "toPosition": to.position,
+                                    "window": window, "resetsAt": resets_at,
+                                }),
+                            )
+                            .tag(ev::TAG_WORKFLOW, wf)
+                            .tag(ev::TAG_INSTANCE, b.instance_id.as_str()),
+                        );
+                    }
+                }
                 if *newly {
                     if let Some(b) = blocked {
                         let quota = suspension.decisions.iter().any(|d| {
@@ -2120,6 +2322,9 @@ pub struct ProviderHub {
     /// generation, so a replaced value is never served from here). Never persisted.
     env_secret_cache: Mutex<BTreeMap<String, String>>,
     sign_in_keychain: Arc<dyn crate::sign_ins::KeychainItems>,
+    /// This daemon runs in a data folder of unattended origin (benchmark kits, CI): nobody is
+    /// there to accept an offered switch, so every turn falls back on its own.
+    unattended: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ProviderHub {
@@ -2240,6 +2445,7 @@ impl ProviderHub {
             env_secrets: config.env_secrets,
             env_secret_cache: Mutex::new(BTreeMap::new()),
             sign_in_keychain: config.sign_in_keychain,
+            unattended: std::sync::atomic::AtomicBool::new(false),
         };
         {
             let mut inner = hub.lock();
@@ -4044,6 +4250,7 @@ impl ProviderHub {
                 start_at: None,
                 unenforcing: None,
                 pin: None,
+                offer_switch: false,
             };
             let Ok(e) = inner.state.episode(now, &inp) else {
                 continue;
@@ -4712,6 +4919,104 @@ impl ProviderHub {
         json!({"chain": if ranked { configured } else { fallback.as_ref().or(configured) }, "automatic": !ranked, "revision": inner.state.chains.revision})
     }
 
+    /// Marks this daemon's data folder as of unattended origin (benchmark kits, CI): a turn
+    /// that would offer a switch ([`QuotaSwitch::Offer`]) falls back on its own instead, and
+    /// records it the same way as an agent's ([`ev::QUOTA_FELL_BACK`]).
+    pub fn set_unattended(&self, unattended: bool) {
+        self.unattended
+            .store(unattended, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Whether `spec` stops and offers the next account when its account runs out.
+    fn offers_switch(&self, spec: &TurnSpec) -> bool {
+        spec.quota_switch == QuotaSwitch::Offer
+            && !spec.strict_pin
+            && !self.unattended.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// `provider.routing.switch.accept`: the person takes the account Tamma's chat offered
+    /// when its account ran out (Desktop only; never an agent). The conversation moves to it
+    /// as an ordinary fallback, so it returns to its first account once that one recovers.
+    /// Refused when nothing is offered or the offer no longer stands (the first account came
+    /// back, or routing would now pick another account): nothing changes then.
+    pub fn accept_switch(&self, spec: AcceptSwitchSpec) -> Result<Value, HubError> {
+        let changed = |detail: &str| {
+            HubError::conflict(detail.to_owned())
+                .with_data(json!({"reason": "switch_offer_changed"}))
+        };
+        let route = {
+            let inner = self.lock();
+            inner.state.routes.get(&spec.workflow_id).cloned()
+        };
+        let Some(route) = route else {
+            return Err(changed(
+                "No account switch is waiting for this conversation.",
+            ));
+        };
+        let offered = route
+            .suspended
+            .as_ref()
+            .filter(|s| s.reason == SWITCH_OFFERED)
+            .and_then(|s| s.proposed.clone())
+            .ok_or_else(|| changed("No account switch is waiting for this conversation."))?;
+        if !offered.instance_id.eq_ignore_ascii_case(&spec.instance_id)
+            || spec.model.as_ref().is_some_and(|m| *m != offered.model)
+        {
+            return Err(changed(
+                "Tamma now offers a different account; check the latest message.",
+            ));
+        }
+        let fallback = self.default_chain(&route.request);
+        let now = self.now();
+        let mut guard = self.lock();
+        let inner = &mut *guard;
+        if inner.attempts.in_flight(&spec.workflow_id) {
+            return Err(HubError::conflict(format!(
+                "workflow `{}` has a live attempt; switch when it ends",
+                spec.workflow_id
+            )));
+        }
+        let none = BTreeSet::new();
+        let input = EpisodeInput {
+            review_authors: &route.review_authors,
+            review_author_models: &route.review_author_models,
+            fallback: fallback.as_ref(),
+            workflow_id: &spec.workflow_id,
+            request: &route.request,
+            task: &route.task,
+            project_id: route.project_id.as_deref(),
+            input_tokens: 0,
+            max_output_tokens: None,
+            budget_excluded: &none,
+            manual: None,
+            start_at: None,
+            unenforcing: None,
+            pin: None,
+            offer_switch: false,
+        };
+        // Dry run first: the switch happens only when routing still moves to the offered account.
+        let mut copy: HubState = serde_json::from_slice(&serde_json::to_vec(&inner.state)?)?;
+        let preview = copy.episode(now, &input)?;
+        let lands = matches!(&preview.outcome, Outcome::Switched(s)
+            if s.reason == Some(SwitchReason::Exhausted)
+                && s.to.as_ref().is_some_and(|t| t.instance_id.eq_ignore_ascii_case(&offered.instance_id) && t.model == offered.model));
+        if !lands {
+            return Err(changed(
+                "The offer no longer stands: the first account may be back, or another account is next.",
+            ));
+        }
+        let e = inner.state.episode(now, &input)?;
+        let mut events = inner.state.episode_events(&e, now, false);
+        for event in &mut events {
+            if event.event_type == ev::QUOTA_FELL_BACK {
+                event.payload["mode"] = json!("accepted");
+            }
+        }
+        self.save(inner)?;
+        self.emit(events);
+        Ok(e.view())
+    }
+
     /// `provider.routing.simulate`: a dry-run episode on a copy of the state.
     pub fn simulate(&self, spec: RouteSpec) -> Result<Value, HubError> {
         let inner = self.lock();
@@ -4745,11 +5050,38 @@ impl ProviderHub {
                 start_at: None,
                 unenforcing: None,
                 pin: None,
+                offer_switch: false,
             },
         )?;
         let mut v = e.view();
+        // The same exclusions real routing uses: which accounts are out (and until when), and
+        // the account the work would fall back to.
+        let exhausted: Vec<Value> = e
+            .decisions
+            .iter()
+            .filter_map(|d| {
+                let (window, resets_at) = quota_exclusion(d)?;
+                Some(json!({
+                    "instance_id": d.instance_id, "model": d.model, "position": d.position,
+                    "window": window, "resets_at_ms": resets_at,
+                }))
+            })
+            .collect();
+        let fallback = e.selection().and_then(|to| {
+            let out = e
+                .decisions
+                .iter()
+                .filter(|d| d.position < to.position)
+                .find(|d| quota_exclusion(d).is_some())?;
+            Some(json!({
+                "instance_id": to.instance_id, "model": to.model, "position": to.position,
+                "instead_of": out.instance_id,
+            }))
+        });
         if let Some(o) = v.as_object_mut() {
             o.insert("dry_run".into(), json!(true));
+            o.insert("exhausted".into(), json!(exhausted));
+            o.insert("fallback".into(), json!(fallback));
         }
         Ok(v)
     }
@@ -4801,6 +5133,7 @@ impl ProviderHub {
                 start_at: None,
                 unenforcing: None,
                 pin: None,
+                offer_switch: false,
             },
         )?;
         inner.pending_model_hints.remove(&wf);
@@ -4953,6 +5286,7 @@ impl ProviderHub {
             None => None,
         };
         let unenforcing = self.restriction_gate(&spec, &req, fallback.as_ref())?;
+        let offer = self.offers_switch(&spec);
         // A fast decision's model sizing never swaps a reviewer back onto the author's model.
         let hint = if is_review(&spec) {
             None
@@ -5005,6 +5339,7 @@ impl ProviderHub {
                             start_at: spec.start_at.as_ref(),
                             unenforcing: unenforcing.as_ref(),
                             pin: $pin,
+                            offer_switch: offer,
                         }
                     };
                 }
@@ -5039,6 +5374,9 @@ impl ProviderHub {
                     let mut v = e.view();
                     if let Some(o) = v.as_object_mut() {
                         o.insert("attempts".into(), json!(attempts));
+                        if let Some(q) = inner.state.episode_quota_notice(&e, now) {
+                            o.insert("quota".into(), q);
+                        }
                     }
                     return Ok(v);
                 };
@@ -5340,6 +5678,16 @@ impl ProviderHub {
                     )?;
                     attempts.push(json!({"instance_id": dispatch.selection.instance_id, "outcome": "failed", "error": err}));
                     if !rotate {
+                        let quota = (err.kind == ErrorKind::QuotaExhausted).then(|| {
+                            inner.state.quota_notice(
+                                &spec.workflow_id,
+                                &dispatch.selection.instance_id,
+                                err.window_id.clone(),
+                                err.resets_at_ms,
+                                None,
+                                now,
+                            )
+                        });
                         return Ok(json!({
                             "workflow_id": spec.workflow_id,
                             "status": "failed",
@@ -5347,6 +5695,7 @@ impl ProviderHub {
                             "selected": dispatch.selection,
                             "attempts": attempts,
                             "reconcile_required": err.outcome_uncertain,
+                            "quota": quota,
                         }));
                     }
                     if spec.strict_pin {
@@ -5855,7 +6204,16 @@ impl ProviderHub {
                     // An estimate read from error text never replaces a reading the provider
                     // gave exactly; with no time at all, the stored window's own reset is used.
                     use crate::limits::ResetSource;
-                    let stored = u.stored_reset_for(err.window_id.as_deref(), err.window_kind, now);
+                    // An error that names no window (Codex's "usage limit") is the window the
+                    // provider's own rate-limit report shows used up.
+                    let (window_id, window_kind) = match &err.window_id {
+                        Some(w) => (Some(w.clone()), err.window_kind),
+                        None => match u.used_up_window(now) {
+                            Some((w, k)) => (Some(w), Some(k)),
+                            None => (None, err.window_kind),
+                        },
+                    };
+                    let stored = u.stored_reset_for(window_id.as_deref(), window_kind, now);
                     let parsed = err
                         .resets_at_ms
                         .filter(|r| *r > now)
@@ -5879,13 +6237,7 @@ impl ProviderHub {
                         (None, None) => (None, ResetSource::Unknown),
                     };
                     let last_trial = u.hard_block.as_ref().and_then(|b| b.last_trial_ms);
-                    u.record_quota_error(
-                        err.window_id.clone(),
-                        err.window_kind,
-                        err.model.clone(),
-                        resets,
-                        now,
-                    );
+                    u.record_quota_error(window_id, window_kind, err.model.clone(), resets, now);
                     if let Some(b) = &mut u.hard_block {
                         b.recovery_trial_used = trial_used;
                         b.reset_source = Some(source);

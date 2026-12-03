@@ -174,6 +174,7 @@ impl TurnStartSpec {
             options: None,
             long_task: false,
             strict_pin: false,
+            quota_switch: Default::default(),
         }
     }
 

@@ -173,3 +173,45 @@ fn a_fallback_reply_names_the_options_it_dropped() {
         "Your chosen account Tool (second) is out of quota; used Tool (first) sonnet instead; Fast mode isn't available there.\n\n[first:sonnet] done: hello"
     );
 }
+
+/// The chat's account runs out: the reply is the real reason with the reset time, and it
+/// offers the next ranked account instead of moving there on its own.
+#[test]
+fn an_out_of_usage_reply_says_why_until_when_and_offers_the_next_account() {
+    tamma_providers::limits::set_local_offset_secs(0);
+    let (factory, chat) = chat();
+    let now = tamma_providers::clock::Clock::now_ms(&SystemClock);
+    let resets = now + 3 * 24 * 3_600_000;
+    assert_eq!(
+        chat.reply(&request(None))
+            .unwrap()
+            .provider_instance_id
+            .as_deref(),
+        Some("first")
+    );
+    factory
+        .account("first")
+        .fail_next_turn(ProviderError::quota(
+            "weekly",
+            WindowKind::Weekly,
+            Some(resets),
+        ));
+    let err = chat.reply(&request(None)).unwrap_err();
+    assert_eq!(
+        err.reason.as_deref(),
+        Some(tamma_workflows::ports::QUOTA_EXHAUSTED)
+    );
+    assert_eq!(
+        err.message,
+        format!(
+            "Claude is out of weekly usage until {}.",
+            tamma_providers::limits::local_time_label_at(resets, 0)
+        )
+    );
+    let data = err.data.unwrap();
+    assert_eq!(data["account_id"], "first");
+    assert_eq!(data["resets_at_ms"], resets);
+    assert_eq!(data["switch_to"]["instance_id"], "second");
+    assert_eq!(data["workflow_id"], "orc-shop");
+    assert_eq!(factory.account("second").counters().turns, 0);
+}

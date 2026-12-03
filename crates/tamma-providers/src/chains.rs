@@ -660,8 +660,12 @@ pub fn evaluate(
                                     t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
                                 });
                             // Or the person pressed Try again: the next piece of work tries it.
+                            // A reset time the provider gave exactly ends the block at that
+                            // time for every account (routing and the dry run alike); a quiet
+                            // usage read, when there is one, may confirm it sooner.
+                            let exact = b.reset_source == Some(crate::limits::ResetSource::Exact);
                             let can_trial = (due
-                                && u.probe_supported == Some(false)
+                                && (u.probe_supported == Some(false) || exact)
                                 && fresh_reset)
                                 || b.manual_pass_for.as_deref().is_some_and(|p| {
                                     p == crate::usage::ANY_WORK || req.work_id.as_deref() == Some(p)

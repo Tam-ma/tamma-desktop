@@ -63,6 +63,7 @@ fn failure(code: &str, unknown: bool) -> Scripted {
         retryable: true,
         outcome_unknown: unknown,
         message: "The original reason.".into(),
+        data: None,
     })
 }
 

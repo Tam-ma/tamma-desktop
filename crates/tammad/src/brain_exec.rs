@@ -245,6 +245,7 @@ Return a JSON object with:
             options: None,
             long_task: false,
             strict_pin: false,
+            quota_switch: Default::default(),
         };
         drop(input);
         let scope = spec.cwd.clone();

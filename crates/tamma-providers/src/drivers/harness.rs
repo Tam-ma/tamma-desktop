@@ -178,6 +178,10 @@ pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
     let kind = if t.contains("usage limit")
         || t.contains("limit reached")
+        // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
+        || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
+        || t.contains("out of extra usage")
+        || t.contains("out of usage")
         || t.contains("quota")
         || t.contains("out of credits")
         || t.contains("credit balance")
@@ -234,6 +238,19 @@ pub fn classify_text(text: &str) -> ProviderError {
 
 fn u64_at(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
+}
+
+/// A whole reply that is only Claude Code's plan-limit notice ("Claude AI usage limit
+/// reached|…", "You've hit your weekly limit · resets …", "You're out of extra usage …").
+pub fn is_claude_limit_notice(text: &str) -> bool {
+    static NOTICE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = NOTICE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)^\s*(?:claude ai usage limit reached|you(?:'|\x{2019})ve hit your (?:[\w-]+ )?limit|you(?:'|\x{2019})re out of (?:extra )?usage|(?:5-hour|weekly|session|opus|sonnet) limit reached)",
+        )
+        .expect("static Claude limit pattern")
+    });
+    text.len() <= 600 && re.is_match(text)
 }
 
 /// Parses Claude Code's `--output-format json` result object.
@@ -318,6 +335,10 @@ pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError>
             text.to_owned()
         };
         return Err(classify_text(&detail));
+    }
+    // Claude Code may send its plan-limit notice as an ordinary reply.
+    if is_claude_limit_notice(text) {
+        return Err(classify_text(text));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
     let cost = v
@@ -709,6 +730,41 @@ mod tests {
             parse_claude_result("garbage")
                 .unwrap_err()
                 .outcome_uncertain
+        );
+    }
+
+    #[test]
+    fn claude_limit_notices_are_out_of_quota() {
+        for text in [
+            "You've hit your limit \u{b7} resets 5am (America/New_York)",
+            "You\u{2019}ve hit your weekly limit \u{b7} resets Dec 5, 4:59am",
+            "You're out of extra usage \u{b7} resets 3pm",
+            "Claude AI usage limit reached|1890000000",
+            "5-hour limit reached \u{2219} resets 3pm",
+        ] {
+            assert_eq!(
+                classify_text(text).kind,
+                ErrorKind::QuotaExhausted,
+                "{text}"
+            );
+            let v = serde_json::json!({"type": "result", "is_error": false, "result": text});
+            let e = claude_result_from_value(&v).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::QuotaExhausted, "{text}");
+            assert!(e.resets_at_ms.is_some(), "{text}");
+        }
+        assert_eq!(
+            classify_text("You've hit your weekly limit")
+                .window_id
+                .as_deref(),
+            Some("weekly")
+        );
+        // An ordinary reply that mentions limits is still a reply.
+        let v = serde_json::json!({"type": "result", "is_error": false,
+            "result": "Here is how the usage limit works: you've hit your limit when…"});
+        assert!(claude_result_from_value(&v).is_ok());
+        assert_eq!(
+            classify_text("You've hit your rate limit").kind,
+            ErrorKind::RateLimited
         );
     }
 

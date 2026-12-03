@@ -227,9 +227,20 @@ export function normalizeThreadMessage(raw: unknown): ThreadMessage | null {
   };
 }
 
+/** Tamma's chat ran out of usage: the account, when it resets, and the account it may switch
+ *  to (`provider.routing.switch.accept`). Account ids only; labels come from the usage store. */
+export interface ChatQuotaOffer {
+  workflowId: string;
+  accountId: string;
+  window: string | null;
+  resetsAt: number | null;
+  switchTo: { instanceId: string; model: string } | null;
+}
+
 export interface MessageItem {
   kind: "message";
   failure?: string | null;
+  quota?: ChatQuotaOffer | null;
   id: string;
   role: "user" | "orc" | "system";
   author: string;

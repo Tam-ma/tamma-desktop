@@ -956,6 +956,17 @@ impl UsageState {
     /// The stored reset time for a limit error: the named window or a window of the same kind
     /// (as exact as the reading that stored it), else the fullest window when it is nearly used
     /// up (a guess, estimated). Only future times count.
+    /// The used-up window (at 100%, reset still ahead) that binds longest, from what the
+    /// provider reported: names the window of a limit error that did not say which.
+    pub fn used_up_window(&self, now_ms: i64) -> Option<(String, WindowKind)> {
+        self.upstream
+            .values()
+            .chain(self.passive.values())
+            .filter(|w| w.used_percent >= 100.0 && w.resets_at_ms.is_some_and(|r| r > now_ms))
+            .max_by_key(|w| w.resets_at_ms)
+            .map(|w| (w.id.clone(), w.kind))
+    }
+
     pub fn stored_reset_for(
         &self,
         window_id: Option<&str>,

@@ -89,6 +89,7 @@ pub(crate) fn provider_failure(turn: &Value) -> crate::ports::PortError {
                 .is_some_and(|attempts| attempts.len() == 1),
         outcome_unknown: turn["reconcile_required"] == true
             || turn["error"]["outcome_uncertain"] == true,
+        data: None,
     }
 }
 
