@@ -64,9 +64,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
         }
         if matches!(
             action,
-            cli::UnattendedAction::Approvals { .. }
-                | cli::UnattendedAction::ApproveStart { .. }
-                | cli::UnattendedAction::TestCommand { .. }
+            cli::UnattendedAction::Approvals { .. } | cli::UnattendedAction::ApproveStart { .. }
         ) {
             // Answering stays open once runs have started (the folder is sealed).
             unattended::check_origin(explicit.as_deref())?;

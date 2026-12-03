@@ -349,7 +349,56 @@ impl Threads {
             ))
             .map(|(_, value)| value)
             .collect::<Vec<_>>());
+        // The person's answer to "which command checks work here?", from Tamma-owned runtime
+        // config only (never a file the repository commits): the confirmed command with the
+        // digest of what it ran when confirmed and of what it runs now, or a decline. The
+        // candidates are suggestions read from the project's manifests.
+        let confirmed = runtime_value(&inputs.runtime, "project.test_command")
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+            .filter(|argv| !argv.is_empty());
+        project["test_command_confirmed"] = json!(confirmed);
+        project["test_command_fingerprint"] = json!(confirmed.as_ref().and_then(|_| {
+            runtime_value(&inputs.runtime, "project.test_command_fingerprint")
+                .and_then(Value::as_str)
+                .filter(|f| !f.is_empty())
+        }));
+        project["test_command_current_fingerprint"] = json!(confirmed
+            .as_ref()
+            .map(|argv| config::commands::definition_fingerprint(repo, argv)));
+        project["test_command_declined"] = json!(
+            runtime_value(&inputs.runtime, "project.test_command_declined") == Some(&json!(true))
+        );
+        project["test_candidates"] = json!(config::commands::test_candidates(repo));
         Ok(project)
+    }
+
+    /// Records the person's answer to the test command question for the project at `repo`,
+    /// in Tamma's own runtime config (the store a confirmed test command is read from):
+    /// `Some(argv)` confirms that command (with the digest of what it runs now), `None`
+    /// declines.
+    pub fn set_project_test_command(&self, repo: &Path, answer: Option<&[String]>) -> Result<()> {
+        let edits = match answer {
+            Some(argv) => vec![
+                Edit {
+                    path: "project.test_command".into(),
+                    value: Some(json!(argv)),
+                },
+                Edit {
+                    path: "project.test_command_fingerprint".into(),
+                    value: Some(json!(config::commands::definition_fingerprint(repo, argv))),
+                },
+                Edit {
+                    path: "project.test_command_declined".into(),
+                    value: Some(json!(false)),
+                },
+            ],
+            None => vec![Edit {
+                path: "project.test_command_declined".into(),
+                value: Some(json!(true)),
+            }],
+        };
+        self.apply(Some(repo), Some("runtime"), edits, None)?;
+        Ok(())
     }
 
     /// The worktree setup plan for a project. `project.setup` and `project.setup_env` are read
@@ -642,6 +691,27 @@ impl Threads {
         hook: Option<ApplyHook<'_>>,
     ) -> Result<Value> {
         let scope = scope.unwrap_or(if repo.is_some() { "local" } else { "runtime" });
+        // A person confirming a project's test command (here or on its card) confirms what it
+        // runs now: the digest is kept with it, and a change to it asks again.
+        let mut edits = edits;
+        if let (Some(repo), "runtime") = (repo, scope) {
+            let confirmed = edits
+                .iter()
+                .find(|e| e.path == "project.test_command")
+                .and_then(|e| e.value.as_ref())
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+            if !edits
+                .iter()
+                .any(|e| e.path == "project.test_command_fingerprint")
+            {
+                if let Some(argv) = confirmed {
+                    edits.push(Edit {
+                        path: "project.test_command_fingerprint".into(),
+                        value: Some(json!(config::commands::definition_fingerprint(repo, &argv))),
+                    });
+                }
+            }
+        }
         if !matches!(scope, "local" | "runtime") {
             return Err(ThreadsError::invalid("scope must be local or runtime"));
         }

@@ -59,7 +59,18 @@
       return answer ? [{ questionId: q.id, answer }] : [];
     }),
   );
-  const visibleOptions = $derived(questions.length ? decision.options.filter((o) => o.id !== "accept") : decision.options);
+  // A test command card: the suggested command in an editable field. Confirm sends the field's
+  // command (edited or not); Decline is the only other choice.
+  const isTestCommand = $derived(isTask && decision.taskKind === "test_command");
+  let command = $state<string | null>(null);
+  const commandValue = $derived(command ?? decision.testCommandCandidates?.[0] ?? "");
+  const visibleOptions = $derived(
+    isTestCommand
+      ? decision.options.filter((o) => o.id === "reject")
+      : questions.length
+        ? decision.options.filter((o) => o.id !== "accept")
+        : decision.options,
+  );
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const headerLabel = $derived(formatDecisionHeader(decision, project));
@@ -112,6 +123,7 @@
       pendingOption = null;
       feedback = "";
       answers = {};
+      command = null;
     }
   });
 
@@ -146,7 +158,7 @@
     error = null;
     conflict = null;
     try {
-      const notes = feedback.trim();
+      const notes = isTestCommand && optionId === "accept" ? commandValue.trim() : feedback.trim();
       const withAnswers = optionId === "accept" && answered.length ? { answers: answered } : {};
       const r = decision.escalated
         ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}), ...withAnswers })
@@ -156,6 +168,7 @@
         pendingOption = null;
         feedback = "";
         answers = {};
+        command = null;
         if (r.settled) {
           announcer.announce("decision", { title: displayTitle, state: i18n.t("decision.locked") });
         }
@@ -414,6 +427,51 @@
                 data-testid="clarification-submit"
               >
                 {busy && submittingId === "accept" ? i18n.t("decision.recording") : i18n.t("decision.clarifySubmit")}
+              </button>
+            </div>
+          </form>
+        {/if}
+        {#if isTestCommand}
+          <form
+            class="mb-2.5 flex flex-col gap-2"
+            data-testid="test-command-form"
+            onsubmit={(e) => {
+              e.preventDefault();
+              if (commandValue.trim()) void submit("accept");
+            }}
+          >
+            <label class="flex flex-col gap-1 text-2xs text-muted">
+              <span class="text-xs text-fg">
+                {decision.testCommandCandidates?.length ? i18n.t("decision.testCommandAsk") : i18n.t("decision.testCommandNone")}
+              </span>
+              <input
+                type="text"
+                class="field w-full font-mono text-xs"
+                spellcheck="false"
+                autocomplete="off"
+                list="test-command-candidates-{decision.id}"
+                placeholder={i18n.t("decision.testCommandPlaceholder")}
+                value={commandValue}
+                oninput={(e) => (command = e.currentTarget.value)}
+                disabled={busy || blockedByCliDaemon}
+                data-testid="test-command-input"
+              />
+              {#if (decision.testCommandCandidates?.length ?? 0) > 1}
+                <datalist id="test-command-candidates-{decision.id}">
+                  {#each decision.testCommandCandidates ?? [] as c (c)}
+                    <option value={c}></option>
+                  {/each}
+                </datalist>
+              {/if}
+            </label>
+            <div class="flex justify-end">
+              <button
+                type="submit"
+                class="btn btn-sm btn-primary"
+                disabled={busy || !ackSatisfied || blockedByCliDaemon || !commandValue.trim()}
+                data-testid="test-command-confirm"
+              >
+                {busy && submittingId === "accept" ? i18n.t("decision.recording") : i18n.t("decision.testCommandConfirm")}
               </button>
             </div>
           </form>

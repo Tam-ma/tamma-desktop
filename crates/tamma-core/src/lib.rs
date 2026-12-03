@@ -11,6 +11,7 @@
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
 
 pub mod agent_pids;
+pub mod check_definitions;
 pub mod command;
 pub mod error;
 pub mod event;
