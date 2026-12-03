@@ -6,7 +6,9 @@
     glyph   the same tile, simplified for 16-32 px (tray, menu bar, the small
             ico and icns entries), in the same framing as the master
 
-Defaults: neon/variant-c-1024.png and neon/variant-c-small-1024.png.
+Defaults: neon/variant-c-1024.png, neon/variant-c-small-1024.png and
+neon/variant-c-notification-1024.png (the glyph silhouette for the Android
+status bar).
 
 The tile is found in the master and cut out with an anti-aliased rounded-rect
 edge; that one outline is applied to both inputs. Then, keeping file names:
@@ -14,9 +16,10 @@ edge; that one outline is applied to both inputs. Then, keeping file names:
                                     128x128@2x.png, icon.png, icon.ico, icon.icns
     apps/ios/Assets.xcassets/AppIcon.appiconset/Tamma.png
     apps/android/app/src/main/res/drawable-*dpi/ic_launcher_background.png
+                                    and ic_stat_tamma.png (notification icon)
 
 Usage (see README.md; regenerate.sh sets up Pillow for you):
-    python3 regenerate.py [--master PATH] [--glyph PATH]
+    python3 regenerate.py [--master PATH] [--glyph PATH] [--notification PATH]
 
 Needs Pillow and numpy, `pnpm install` in the repo (for `tauri icon`), and
 macOS `iconutil` for the icns. It never writes its inputs, so a rerun with the
@@ -100,20 +103,48 @@ def find_tile(im: Image.Image) -> Tile:
     left, right = extent(solid[band])
     top, bottom = extent(solid[:, band].T)
 
-    def radius(cx: float, cy: float, sx: int, sy: int) -> float:
-        # Distance along the 45° diagonal from the box corner to the edge is r(√2 − 1).
-        for d in np.arange(0, (right - left) / 2, 0.5):
-            x, y = int(cx + sx * d / np.sqrt(2)), int(cy + sy * d / np.sqrt(2))
-            if solid[y, x]:
-                return float(d / (np.sqrt(2) - 1))
-        return 0.0
+    max_r = min(right - left, bottom - top) / 2
+    span = int(max_r)
 
-    radii = (
-        radius(left, top, 1, 1),
-        radius(right - 1, top, -1, 1),
-        radius(right - 1, bottom - 1, -1, -1),
-        radius(left, bottom - 1, 1, -1),
-    )
+    def edge_insets(rows: np.ndarray) -> np.ndarray:
+        """Per line: how far in from the box edge the tile starts (NaN: no tile)."""
+        out = np.full(len(rows), np.nan)
+        for i, line in enumerate(rows):
+            idx = np.flatnonzero(line[:span])
+            if idx.size:
+                out[i] = idx[0]
+        return out
+
+    def radius(flip_x: bool, flip_y: bool) -> tuple[float, float]:
+        """Fit one corner's radius to the tile's outline near that corner.
+
+        Both the rows and the columns of the corner give the inset of the
+        edge from the box; a quarter circle of radius r predicts
+        r - sqrt(r² - (r - d)²) at distance d from the corner. Each line's
+        error is capped, so a dim stretch of rim can't drag the fit off.
+        """
+        box = solid[int(top) : int(bottom), int(left) : int(right)]
+        if flip_x:
+            box = box[:, ::-1]
+        if flip_y:
+            box = box[::-1]
+        measured = np.concatenate([edge_insets(box[:span]), edge_insets(box[:, :span].T)])
+        d = np.concatenate([np.arange(span), np.arange(span)]) + 0.5
+        ok = ~np.isnan(measured)
+        best = (np.inf, 0.0)
+        for r in np.arange(0, max_r, 1.0):
+            dd = np.minimum(d, r)
+            pred = r - np.sqrt(np.maximum(r * r - (r - dd) ** 2, 0))
+            err = float(np.mean(np.minimum(np.abs(pred[ok] - measured[ok]), 20.0)))
+            if err < best[0]:
+                best = (err, float(r))
+        return best[1], best[0]
+
+    fits = [radius(False, False), radius(True, False), radius(True, True), radius(False, True)]
+    worst = max(err for _, err in fits)
+    if worst > 6:
+        sys.exit(f"the tile outline is not a clean rounded rect (corner fit off by {worst:.1f} px); give a master with a transparent background")
+    radii = tuple(r for r, _ in fits)
     return Tile((left, top, right, bottom), radii, find_face(a[..., :3].mean(-1), (left, top, right, bottom)))
 
 
@@ -134,12 +165,11 @@ def find_face(lum: np.ndarray, box) -> tuple[int, int, int, int]:
         return int(groove[0] + after[0]) if after.size else 0
 
     row, col = lum[mid_y, left:right], lum[top:bottom, mid_x]
-    return (
-        left + inward(row),
-        top + inward(col),
-        right - inward(row[::-1]),
-        bottom - inward(col[::-1]),
-    )
+    insets = [inward(row), inward(col), inward(row[::-1]), inward(col[::-1])]
+    if min(insets) == 0 or max(insets) - min(insets) > 12:
+        # No consistent rim and groove: assume a thin rim all round.
+        insets = [round(0.035 * min(right - left, bottom - top))] * 4
+    return (left + insets[0], top + insets[1], right - insets[2], bottom - insets[3])
 
 
 def rounded_mask(size: int, box, radii, scale: float, inset: float) -> Image.Image:
@@ -213,7 +243,10 @@ def placed(art: Image.Image, size: int, inset: float, shadow: bool) -> Image.Ima
         sh.putalpha(layer.getchannel("A").point(lambda v: int(v * 0.30)))
         sh = sh.transform(sh.size, Image.AFFINE, (1, 0, 0, 0, 1, -round(size * 0.010)), Image.BILINEAR)
         canvas = Image.alpha_composite(canvas, sh.filter(ImageFilter.GaussianBlur(size * 0.012)))
-    return Image.alpha_composite(canvas, layer)
+    out = Image.alpha_composite(canvas, layer)
+    # Resampling rings a little past the edge; keep the outside exactly clear.
+    out.putalpha(out.getchannel("A").point(lambda v: 0 if v < 4 else v))
+    return out
 
 
 @dataclass(frozen=True)
@@ -221,6 +254,8 @@ class Art:
     tile: Image.Image  # master cut-out
     small: Image.Image  # glyph cut-out
     face: Image.Image  # opaque master face
+    small_face: Image.Image  # opaque glyph face (plain tile colour, no circuit lines)
+    face_radius: float  # the face's corner radius, as a fraction of its side
 
     def for_size(self, size: int) -> Image.Image:
         return self.small if size < GLYPH_BELOW else self.tile
@@ -291,47 +326,101 @@ def write_ios(art: Art) -> None:
 
 ANDROID_DENSITIES = {"mdpi": 1.0, "hdpi": 1.5, "xhdpi": 2.0, "xxhdpi": 3.0, "xxxhdpi": 4.0}
 # Adaptive icon: 108dp layer, 72dp visible, circle masks clip at a 36dp radius.
-# The face sits at 64dp so the glyph stays inside a circle mask; beyond it the
-# face is mirrored (no seam) and fades to a dark blur, which only square-ish
-# masks and parallax ever show. The foreground layer is empty.
+# The face sits at 64dp so the glyph stays inside a circle mask. Under it, the
+# whole layer is the plain face (no circuit lines) mirrored outwards, so a
+# square-ish mask or parallax shows smooth tile colour, not reversed traces;
+# the detailed face fades into it over its outer few dp. The foreground is empty.
 ANDROID_ART_DP = 64
+ANDROID_FADE_DP = 5
 
 
-def android_background(px_per_dp: float, face: Image.Image) -> Image.Image:
+def android_background(px_per_dp: float, art: Art) -> Image.Image:
     size = round(108 * px_per_dp)
     art_px = round(ANDROID_ART_DP * px_per_dp)
     o = (size - art_px) // 2
-    a = np.asarray(face.resize((art_px, art_px), Image.LANCZOS))
-    sharp = Image.fromarray(np.pad(a, ((o, size - art_px - o),) * 2 + ((0, 0),), mode="symmetric"))
-    soft = Image.eval(sharp.filter(ImageFilter.GaussianBlur(3 * px_per_dp)), lambda v: int(v * 0.3))
-    # 1 over the art, falling to 0 within 6dp outside it.
-    y, x = np.mgrid[0:size, 0:size].astype(np.float32)
-    dx = np.maximum(np.maximum(o - x, x - (o + art_px - 1)), 0)
-    dy = np.maximum(np.maximum(o - y, y - (o + art_px - 1)), 0)
-    t = np.clip(1 - np.hypot(dx, dy) / (6 * px_per_dp), 0, 1)
-    ramp = Image.fromarray((t * t * (3 - 2 * t) * 255).astype(np.uint8))
-    return Image.composite(sharp, soft, ramp)
+    pad = ((o, size - art_px - o),) * 2 + ((0, 0),)
+    plain = np.asarray(art.small_face.resize((art_px, art_px), Image.LANCZOS))
+    base = Image.fromarray(np.pad(plain, pad, mode="symmetric")).filter(ImageFilter.GaussianBlur(2 * px_per_dp))
+    detail = Image.new("RGB", (size, size))
+    detail.paste(art.face.resize((art_px, art_px), Image.LANCZOS), (o, o))
+    fade = ANDROID_FADE_DP * px_per_dp
+    mask = rounded_mask(size, (o, o, o + art_px, o + art_px), (art.face_radius * art_px,) * 4, 1.0, fade / 2)
+    mask = mask.filter(ImageFilter.GaussianBlur(fade / 3))
+    return Image.composite(detail, base, mask)
 
 
-def write_android(art: Art) -> None:
+NOTIFICATION_DP = 24  # status-bar icon canvas
+NOTIFICATION_LIVE_DP = 22  # the glyph's box inside it
+
+
+def notification_icon(px_per_dp: float, silhouette: Image.Image) -> Image.Image:
+    """White glyph on transparency, as Android's status bar wants it."""
+    alpha = silhouette.getchannel("A")
+    box = alpha.getbbox()
+    if box is None:
+        sys.exit("the notification silhouette is empty")
+    glyph = alpha.crop(box)
+    size = round(NOTIFICATION_DP * px_per_dp)
+    live = NOTIFICATION_LIVE_DP * px_per_dp
+    k = live / max(glyph.size)
+    w, h = max(1, round(glyph.size[0] * k)), max(1, round(glyph.size[1] * k))
+    out = Image.new("LA", (size, size), (255, 0))
+    a = Image.new("L", (size, size), 0)
+    a.paste(glyph.resize((w, h), Image.LANCZOS), ((size - w) // 2, (size - h) // 2))
+    out.putalpha(a)
+    return out
+
+
+def write_android(art: Art, silhouette: Image.Image) -> None:
     for density, scale in ANDROID_DENSITIES.items():
         d = ANDROID_RES / f"drawable-{density}"
         d.mkdir(exist_ok=True)
-        android_background(scale, art.face).save(d / "ic_launcher_background.png", optimize=True)
+        android_background(scale, art).save(d / "ic_launcher_background.png", optimize=True)
+        notification_icon(scale, silhouette).save(d / "ic_stat_tamma.png", optimize=True)
+
+
+def outputs() -> list[Path]:
+    desktop = ["app-icon.png", "32x32.png", "128x128.png", "128x128@2x.png", "icon.png", "icon.ico", "icon.icns"]
+    android = [
+        ANDROID_RES / f"drawable-{d}" / name
+        for d in ANDROID_DENSITIES
+        for name in ("ic_launcher_background.png", "ic_stat_tamma.png")
+    ]
+    return [DESKTOP_ICONS / n for n in desktop] + [IOS_ICON] + android
 
 
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--master", type=Path, default=HERE / "neon/variant-c-1024.png")
     p.add_argument("--glyph", type=Path, default=HERE / "neon/variant-c-small-1024.png")
+    p.add_argument(
+        "--notification",
+        type=Path,
+        default=HERE / "neon/variant-c-notification-1024.png",
+        help="the glyph's silhouette on transparency (Android status bar)",
+    )
     args = p.parse_args()
+    written = {o.resolve() for o in outputs()}
+    for given in (args.master, args.glyph, args.notification):
+        if given.resolve() in written:
+            sys.exit(f"{given} is one of the generated icons; pass a source PNG instead")
     master, glyph = load(args.master), load(args.glyph)
+    with Image.open(args.notification) as n:
+        silhouette = n.convert("LA")
     tile = find_tile(master)
     print(f"tile {tuple(round(v, 1) for v in tile.box)} radii {tuple(round(v) for v in tile.radii)} face {tile.face}")
-    art = Art(tile=cutout(master, tile), small=cutout(glyph, tile), face=face_square(master, tile))
+    face_side = min(tile.face[2] - tile.face[0], tile.face[3] - tile.face[1])
+    face_r = max(0.0, min(tile.radii) - (tile.face[0] - tile.box[0])) / face_side
+    art = Art(
+        tile=cutout(master, tile),
+        small=cutout(glyph, tile),
+        face=face_square(master, tile),
+        small_face=face_square(glyph, tile),
+        face_radius=face_r,
+    )
     write_desktop(art)
     write_ios(art)
-    write_android(art)
+    write_android(art, silhouette)
     print("icons regenerated")
 
 

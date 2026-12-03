@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Make the simplified Neon C used for 16-32 px icons.
+"""Make the derived Neon C sources.
 
-    python3 make_small.py [variant-c-1024.png] [variant-c-small-1024.png]
+    python3 make_small.py [variant-c-1024.png] [variant-c-small-1024.png] [variant-c-notification-1024.png]
 
-Keeps the raised تمّ glyph, its dots and shadda, the tile rim and the dark
-background exactly as rendered, and repaints the rest of the tile face in its
-own colour without the circuit lines, which turn to noise at small sizes.
+- variant-c-small-1024.png (16-32 px icons): keeps the raised تمّ glyph, its
+  dots and shadda, the tile rim and the dark background exactly as rendered,
+  and repaints the rest of the tile face in its own colour without the
+  circuit lines, which turn to noise at small sizes.
+- variant-c-notification-1024.png (Android status bar): the glyph's
+  silhouette, white on transparency, with the meem's counter left open.
+
 The glyph is found by its bright neon outline (orange and cyan), filled in.
 Needs Pillow, numpy and scipy (regenerate.sh's venv plus `pip install scipy`).
 """
@@ -20,6 +24,7 @@ from scipy import ndimage as nd
 HERE = Path(__file__).resolve().parent
 src = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "variant-c-1024.png"
 dst = Path(sys.argv[2]) if len(sys.argv) > 2 else HERE / "variant-c-small-1024.png"
+notif_dst = Path(sys.argv[3]) if len(sys.argv) > 3 else HERE / "variant-c-notification-1024.png"
 
 im = Image.open(src).convert("RGB")
 a = np.asarray(im, np.float32)
@@ -54,6 +59,26 @@ filled = nd.binary_fill_holes(nd.binary_closing(neon, iterations=4))
 lab, n = nd.label(filled)
 sizes = nd.sum(filled, lab, range(1, n + 1))
 glyph = np.isin(lab, [i + 1 for i, s in enumerate(sizes) if s > 3000])
+
+# Notification silhouette: the filled glyph with the meem's counter cut back
+# out. Gaps enclosed by the orange outline are counters when they hold almost
+# no cyan (the stroke bodies carry the cyan core line) and lie inside the main
+# stroke, which keeps the shadda and the dots solid.
+orange = ((r > 170) & (r - b > 70)) & face
+cyan = ((b > 170) & (g > 140) & (b - r > 60)) & face
+outline = nd.binary_closing(orange, iterations=3)
+gaps, gap_n = nd.label(nd.binary_fill_holes(outline) & ~outline)
+main = lab == int(np.argmax(sizes)) + 1
+counter = np.zeros_like(glyph)
+for i in range(1, gap_n + 1):
+    m = gaps == i
+    area = m.sum()
+    if area > 2000 and (m & cyan).sum() < 0.05 * area and (m & main).sum() == area:
+        counter |= m
+silhouette = glyph & ~counter
+notif = Image.new("LA", im.size, (255, 0))
+notif.putalpha(Image.fromarray((silhouette * 255).astype(np.uint8)))
+notif.save(notif_dst, optimize=True)
 # Take in the extruded side walls and the soft shadow just outside the outline.
 glyph = nd.binary_dilation(glyph, iterations=14)
 matte = np.asarray(Image.fromarray((glyph * 255).astype(np.uint8)).filter(ImageFilter.GaussianBlur(4)), np.float32) / 255
