@@ -232,6 +232,9 @@ fn remove_tree(path: &Path) {
     #[cfg(windows)]
     if !kind.is_symlink() && meta.permissions().readonly() {
         let mut perm = meta.permissions();
+        // Windows only: clears the read-only attribute so the file can be
+        // deleted. The lint is about Unix modes, which this never touches.
+        #[allow(clippy::permissions_set_readonly_false)]
         perm.set_readonly(false);
         let _ = std::fs::set_permissions(path, perm);
     }
