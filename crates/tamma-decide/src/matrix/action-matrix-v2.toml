@@ -3048,7 +3048,7 @@ id       = "fs.write.env"
 level    = 85
 about    = "Create or change environment and local config files."
 examples = ["Edit(.env.local)"]
-match    = ["Edit(**/.env)", "Edit(**/.env.*)", "Edit(config/*.local.*)", "Edit(**/appsettings.*.json)"]
+match    = ["Edit(**/.env)", "Edit(**/.env.*)", "Edit(**/.envrc)", "Edit(config/*.local.*)", "Edit(**/appsettings.*.json)"]
 traits   = { group = "code-write", scope = "run", undo = "easy", affects = "user", cost = "none", flags = ["mutating", "secret"] }
 app      = "fs"
 verb     = ["write"]
@@ -3344,10 +3344,12 @@ note     = "Decision 13. Fallback for reads."
 id       = "fs.write.git_hooks"
 level    = 90
 about    = "Edit git hooks."
-examples = ["Edit(.husky/pre-commit)", "Edit(.git/config)"]
+examples = ["Edit(.husky/pre-commit)", "Edit(.git/config)", "Edit(.git/HEAD)"]
 match    = [
             "Edit(.git)",
             "Edit(**/.git)",
+            "Edit(.git/**)",
+            "Edit(**/.git/**)",
             "Edit(.git/hooks)",
             "Edit(**/.git/hooks)",
             "Edit(.git/hooks/**)",

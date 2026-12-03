@@ -336,7 +336,9 @@ impl ReadPolicy {
         let floor = crate::env_access::floor_entry(root, req);
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
-            level.max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
+            level
+                .max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
+                .max(spend.as_ref().and_then(|s| s.level).unwrap_or(0))
         });
         abstract_view.level = abstract_view.level.max(effective_level);
         let baseline_disposition = if !entry.is_unknown()
@@ -344,6 +346,7 @@ impl ReadPolicy {
             && !entry.out_of_scope
             && !entry.force_human
             && outside.is_none()
+            && spend.as_ref().is_none_or(|s| !s.is_always_human())
             && self.dial >= effective_level
         {
             PolicyDisposition::Run
@@ -403,6 +406,20 @@ impl ReadPolicy {
     /// outside the project by its Tamma).
     pub fn refused(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
         self.env_denied(root, req) || self.outside_project(root, req).is_some()
+    }
+
+    /// Whether an earlier "allow for this session" may answer this request without asking.
+    /// A refusal, a changed pinned check and anything that must ask a person (ACTION.MISSING,
+    /// extra permissions, no sandbox, network approval) are checked again every time.
+    pub fn session_grant_applies(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
+        if self.refused(root, req)
+            || shell_forces_human(req)
+            || self.check_review(root, req).is_some()
+        {
+            return false;
+        }
+        let decision_req = self.classify_decision("", "", root, req);
+        !decision_req.action.primary.force_human
     }
 
     /// Path and command bounds, independent of the human or policy granting approval.
@@ -666,16 +683,32 @@ impl ReadPolicy {
 /// Returns `true` when `token` names the `tamma` CLI or `tammad` daemon binary (bare name,
 /// path on Unix/Windows, sidecar triple name like `tamma-aarch64-apple-darwin`, or `.exe`/`.cmd`).
 /// What an "allow for this session" grant remembers (item 6). A shell request is remembered
-/// as that exact command in that folder, never its program or the tool, so allowing
-/// `git status` never covers `git push`. `None` when a shell request has no command text: the
-/// grant then covers only this one request. Other tools keep their name.
+/// as that exact command in that folder, with the permissions it asks for, never its program
+/// or the tool, so allowing `git status` never covers `git push`. `None` when a shell request
+/// has no command text or asks for more than the run's folder gives ([`shell_forces_human`]):
+/// the grant then covers only this one request. Other tools keep their name.
 pub fn session_grant_key(req: &ApprovalRequest) -> Option<String> {
     if !crate::env_access::is_shell(req) {
         return Some(req.tool_name.clone());
     }
+    if shell_forces_human(req) {
+        return None;
+    }
     let command = crate::env_access::command_of(req)?;
     let cwd = req.input.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-    Some(format!("{}\u{0}{cwd}\u{0}{command}", req.tool_name))
+    let extra = |k: &str| {
+        req.input
+            .get(k)
+            .map(ToString::to_string)
+            .unwrap_or_default()
+    };
+    Some(format!(
+        "{}\u{0}{cwd}\u{0}{command}\u{0}{}\u{0}{}\u{0}{}",
+        req.tool_name,
+        extra("dangerouslyDisableSandbox"),
+        extra("additionalPermissions"),
+        extra("networkApprovalContext"),
+    ))
 }
 
 /// A harness that is told "allow for this session" remembers a whole tool or a command
@@ -2353,11 +2386,13 @@ mod tests {
         let checks: &[&ReadPolicy] = &[&orchestrator, &implement];
         let edit: &[&ReadPolicy] = &[&implement];
         let none: &[&ReadPolicy] = &[];
+        let mut wrong = Vec::new();
         for (command, runs_in) in [
-            // 3. Research in the second run: `node -e` runs any code it is given.
+            // 3. Research in the second run: `node -e` runs any code it is given, so it asks
+            //    until a verified sandbox exists (H6).
             (
                 r#"cat -n test/duration.test.js; npm test 2>&1 | tail -30; node -e "import('./src/duration.js').then(m=>console.log(m.parseDuration('1h30m')))""#,
-                edit,
+                none,
             ),
             // 6. Review fix: removes a file.
             (
@@ -2380,10 +2415,11 @@ mod tests {
             (r#"npm test && rm "README.md""#, edit),
             (r#"npm test; (rm README.md)"#, edit),
             (r#"FOO=1 npm test"#, none),
-            (r#"npm test -- --update-snapshots"#, edit),
-            (r#"npm run lint -- --fix"#, edit),
-            (r#"npm run build"#, edit),
-            (r#"npm run deploy"#, edit),
+            (r#"npm test -- --update-snapshots"#, none),
+            // Scripts nobody confirmed run code the agent picks: they ask (H6).
+            (r#"npm run lint -- --fix"#, none),
+            (r#"npm run build"#, none),
+            (r#"npm run deploy"#, none),
             // A package install reaches the network: it never runs without a person.
             (r#"npm install"#, none),
             (r#"pnpm test"#, none),
@@ -2393,15 +2429,17 @@ mod tests {
             (r#"grep -R "x" src"#, all),
             (r#"cd src && npm test"#, checks),
         ] {
-            for policy in all {
+            for (i, policy) in all.iter().enumerate() {
                 let expected = runs_in.iter().any(|p| std::ptr::eq(*p, *policy));
-                assert_eq!(
-                    policy.allows(Some(&worktree), &bash(command, None)),
-                    expected,
-                    "{command}"
-                );
+                let got = policy.allows(Some(&worktree), &bash(command, None));
+                if got != expected {
+                    wrong.push(format!(
+                        "{command} (policy {i}): runs {got}, want {expected}"
+                    ));
+                }
             }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     /// The read-only shapes that still asked at 75 in a later benchmark run: grep with context
@@ -2509,8 +2547,9 @@ mod tests {
             assert!(runs(command), "{command}");
         }
         assert!(confirmed_only.allows(Some(&root), &bash("npm run test", None)));
-        // B7: an unconfirmed script is shell.run.local (40), which an edit turn runs at 75.
-        assert!(confirmed_only.allows(Some(&root), &bash("npm run lint", None)));
+        // B7 + H6: an unconfirmed script is shell.run.local, which asks until a verified
+        // sandbox exists.
+        assert!(!confirmed_only.allows(Some(&root), &bash("npm run lint", None)));
         // The owner's required case: the agent edits "test" to run something else.
         std::fs::write(
             root.join("package.json"),
@@ -2885,12 +2924,44 @@ fn v2_shell_decides_live_part_by_part() {
     assert!(!spends(&over, "ls"), "a free action is not affected");
     let (d, _) = over.decide_with_audit("proj-1", "run-1", Some(root.path()), &bash("ls"));
     assert_eq!(d.outcome, DecisionOutcome::Proceed);
+    // L16: the spend entry counts toward the level the dial is compared with, and the
+    // baseline the audit records is ask.
+    let paid = over.classify_decision(
+        "proj-1",
+        "run-1",
+        Some(root.path()),
+        &bash("terraform apply"),
+    );
+    assert_eq!(paid.abstract_view.level, ALWAYS_HUMAN);
+    assert!(matches!(
+        paid.abstract_view.decision_state,
+        Some(DecisionState::Approval(ApprovalState {
+            baseline: PolicyDisposition::Ask,
+            ..
+        }))
+    ));
 
     // A request that asks for the network or for no sandbox always asks.
     let mut wide = bash("ls");
     wide.input["dangerouslyDisableSandbox"] = json!(true);
     let (d, _) = policy(100).decide_with_audit("proj-1", "run-1", Some(root.path()), &wide);
     assert_eq!(d.reason.code(), ReasonCode::PolicyHumanRequired);
+
+    // M12: an "allow for this session" never answers a request that must ask a person: it
+    // has no grant key, and the policy re-checks it (and ACTION.MISSING) every time.
+    assert!(session_grant_key(&wide).is_none());
+    let p75 = policy(75);
+    assert!(!p75.session_grant_applies(Some(root.path()), &wide));
+    assert!(!p75.session_grant_applies(Some(root.path()), &bash("frobnicate --all")));
+    assert!(p75.session_grant_applies(Some(root.path()), &bash("ls")));
+    let mut net = bash("ls");
+    net.input["networkApprovalContext"] = json!({"host": "example.com"});
+    let mut perms = bash("ls");
+    perms.input["additionalPermissions"] = json!(["network"]);
+    for r in [&net, &perms] {
+        assert!(session_grant_key(r).is_none());
+        assert!(!p75.session_grant_applies(Some(root.path()), r));
+    }
 
     // Events carry ids, levels and program words only: app · verb · where and the parts.
     let sink = Arc::new(CollectingAuditSink::default());

@@ -670,6 +670,12 @@ struct RegistryApprovals {
 }
 
 impl ApprovalHandler for RegistryApprovals {
+    fn session_grant_applies(&self, req: &ApprovalRequest) -> bool {
+        self.turn
+            .policy
+            .session_grant_applies(self.turn.cwd.as_deref(), req)
+    }
+
     fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
         match self.turn.approval(req, Some(self.timeout), true) {
             Disposition::Run => return ApprovalDecision::AllowOnce,

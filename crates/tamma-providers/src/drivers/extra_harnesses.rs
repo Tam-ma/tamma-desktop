@@ -747,11 +747,24 @@ impl Codec for PiCodec {
         }))
     }
 
-    /// Free-text dialogs never become session rules; named tools are keyed `pi-tool:<name>`.
+    /// Free-text dialogs never become session rules; a named tool is keyed like every other
+    /// harness's ([`crate::approvals::session_grant_key`]): a shell call by its exact command.
     fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
+        // A shell dialog with no command text would make one grant cover every later command.
+        let shell_without_text = crate::env_access::is_shell(req)
+            && req
+                .input
+                .get("message")
+                .and_then(Value::as_str)
+                .is_none_or(|m| m.trim().is_empty());
+        if shell_without_text {
+            return None;
+        }
         self.structured_confirms
             .contains(&req.request_id)
-            .then(|| format!("pi-tool:{}", req.tool_name))
+            .then(|| crate::approvals::session_grant_key(req))
+            .flatten()
+            .map(|k| format!("pi-tool:{k}"))
     }
 
     fn interrupt_frame(&mut self) -> Option<Value> {
@@ -1066,6 +1079,7 @@ fn drive(
                     } else if grant_key
                         .as_ref()
                         .is_some_and(|k| session_allowed.contains(k))
+                        && exec.session_grant_applies(&req)
                     {
                         ApprovalDecision::AllowOnce
                     } else {

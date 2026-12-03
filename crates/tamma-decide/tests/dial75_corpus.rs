@@ -173,6 +173,10 @@ fn run_for(cmds: &[String]) -> Run {
     }
 }
 
+fn argv(cmd: &str) -> Vec<String> {
+    cmd.split_whitespace().map(str::to_owned).collect()
+}
+
 fn bash(run: &Run, ctx: &MatchContext, cmd: &str) -> Classification {
     classify_call_with_map(
         shipped_matrix(),
@@ -360,12 +364,19 @@ fn every_builtin_entry_names_verb_where_and_examples_the_matcher_knows() {
 
 /// A long heredoc is data: the 16 KB cap is on the command text that runs, so the append the
 /// tabby run waited on at 17:20:54 (row 21, a 16 KB heredoc then `npm run lint`) is decided like
-/// the same write through Edit, and runs at 75.
+/// the same write through Edit, and runs at 75 once `npm run lint` is a confirmed check. Without
+/// that, the lint script is code nobody confirmed and asks until a sandbox exists (H6).
 #[test]
 fn a_long_heredoc_write_follows_the_dial() {
     let cmds = corpus("tamma-tabby-v0125-smoke");
     let run = run_for(&cmds);
-    let ctx = run.ctx();
+    let unconfirmed = bash(&run, &run.ctx(), &cmds[21]);
+    assert!(unconfirmed.level > 75, "{:?}", unconfirmed.part_decisions);
+    assert!(unconfirmed
+        .part_decisions
+        .iter()
+        .any(|p| p.raised_by.as_deref() == Some("no_sandbox")));
+    let ctx = run.ctx().with_test_commands(vec![argv("npm run lint")]);
     assert!(cmds[21].len() > 16 * 1024, "row 21 is the long heredoc");
     let cls = bash(&run, &ctx, &cmds[21]);
     assert!(cls.level <= 75, "{} {}", cls.action_id, cls.level);
@@ -397,4 +408,146 @@ fn a_long_heredoc_write_follows_the_dial() {
     // A shell reading a heredoc runs its body: that body counts toward the 16 KB.
     let script = format!("bash <<'EOF'\n{}EOF", "echo a\n".repeat(3_000));
     assert!(bash(&run, &ctx, &script).level > 75);
+}
+
+/// Build, test and install commands of each ecosystem map to a named action: building and testing
+/// in the run folder is `shell.run.local` (40 in a verified sandbox, raised to 85 `no_sandbox`
+/// without one); installing or adding a dependency is `deps.install`/`deps.add`, raised to 85
+/// because it reaches the network. A subcommand the map does not list is ACTION.MISSING, never a
+/// generic action, and an argument outside the run folder asks.
+#[test]
+fn build_test_and_install_tools_map_to_named_actions() {
+    let run = run_for(&[]);
+    let ctx = run.ctx().with_sandbox_verified(true);
+    let local = "shell.run.local";
+    let rows: &[(&str, &str, u8)] = &[
+        ("cargo build --release", local, 40),
+        ("cargo check --workspace --all-targets", local, 40),
+        ("cargo test -p tamma-decide --test dial75_corpus", local, 40),
+        (
+            "cargo clippy --workspace --all-targets -- -D warnings",
+            local,
+            40,
+        ),
+        ("cargo fmt --all -- --check", local, 40),
+        ("cargo run -p app -- --help", local, 40),
+        ("go build ./...", local, 40),
+        ("go test -race -count 1 ./...", local, 40),
+        ("go vet ./...", local, 40),
+        ("go run ./cmd/app", local, 40),
+        ("make", local, 40),
+        ("make -j 8 test", local, 40),
+        ("pytest -q tests", local, 40),
+        ("python3 -m pytest -x tests", local, 40),
+        ("python -m pytest", local, 40),
+        ("uv run pytest -q", local, 40),
+        ("poetry run python scripts/seed.py", local, 40),
+        ("python scripts/seed.py", local, 40),
+        ("node scripts/lint.mjs", local, 40),
+        ("dotnet build -c Release", local, 40),
+        ("dotnet test", local, 40),
+        ("gradle test --offline", local, 40),
+        ("mvn -q test", local, 40),
+        ("bundle exec rake test", local, 40),
+        ("bundle exec rspec spec", local, 40),
+        ("rake test", local, 40),
+        ("pnpm test", local, 40),
+        ("pnpm run lint", local, 40),
+        ("yarn test", local, 40),
+        ("yarn run build", local, 40),
+        ("bun test", local, 40),
+        ("bun run dev", local, 40),
+        // Installs reach the network: never auto-allowed at 75.
+        ("cargo fetch --locked", "deps.install", 85),
+        ("cargo add serde", "deps.add", 85),
+        ("go mod download", "deps.install", 85),
+        ("go get github.com/google/uuid", "deps.add", 85),
+        ("pip install -r requirements.txt", "deps.install", 85),
+        ("pip3 install requests", "deps.add", 85),
+        (
+            "python3 -m pip install -r requirements.txt",
+            "deps.install",
+            85,
+        ),
+        ("python -m pip install requests", "deps.add", 85),
+        ("uv sync --frozen", "deps.install", 85),
+        ("uv add requests", "deps.add", 85),
+        ("uv pip install -r requirements.txt", "deps.add", 85),
+        ("poetry install", "deps.install", 85),
+        ("poetry add requests", "deps.add", 85),
+        ("dotnet restore", "deps.install", 85),
+        ("bundle install", "deps.install", 85),
+        ("pnpm install --frozen-lockfile", "deps.install", 85),
+        ("yarn add -D vitest", "deps.add", 85),
+        ("bun install", "deps.install", 85),
+    ];
+    let mut wrong = Vec::new();
+    for (cmd, id, level) in rows {
+        let cls = bash(&run, &ctx, cmd);
+        if (cls.action_id.as_str(), cls.level) != (*id, *level) || cls.action_missing() {
+            wrong.push(format!(
+                "{cmd}: {} {} {:?}",
+                cls.action_id, cls.level, cls.part_decisions
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // H6: without a verified sandbox each build or test the agent picks asks (same action).
+    let bare = run.ctx();
+    for (cmd, id, _) in rows.iter().filter(|(_, id, _)| *id == local) {
+        let cls = bash(&run, &bare, cmd);
+        assert_eq!((cls.action_id.as_str(), cls.level), (*id, 85), "{cmd}");
+        assert_eq!(
+            cls.part_decisions[0].raised_by.as_deref(),
+            Some("no_sandbox"),
+            "{cmd}"
+        );
+    }
+
+    // Subcommands the map does not list are ACTION.MISSING, not a generic action.
+    for cmd in [
+        "cargo vendor",
+        "go generate ./...",
+        "pip download x",
+        "dotnet publish",
+        "pnpm dlx x",
+    ] {
+        assert!(bash(&run, &ctx, cmd).action_missing(), "{cmd}");
+    }
+    // Outside the run folder, or running another program, asks.
+    for cmd in [
+        "cargo build --target-dir /opt/out",
+        "make -C /opt/x build",
+        "pytest /opt/tests",
+        "uv run rm -rf build",
+        "bundle exec rm -rf tmp",
+        "pip install --target /opt/x requests",
+        "go run /opt/x.go",
+        "mvn install",
+    ] {
+        assert!(bash(&run, &ctx, cmd).level > 75, "{cmd}");
+    }
+}
+
+/// A variable that only holds a number reads no file: the append the corpus followed with
+/// `echo "exit: ${PIPESTATUS[0]}"` is decided like the same write through Edit. A variable that
+/// may hold a path stays unknown, so a write to it asks.
+#[test]
+fn exit_status_reads_do_not_hide_a_write() {
+    let run = run_for(&[]);
+    let ctx = run.ctx().with_test_commands(vec![argv("npm test")]);
+    let cmd = "cat >> test/api.test.js <<'EOF'\ntest('x', () => {});\nEOF\nnpm test 2>&1 | tail -3; echo \"exit: ${PIPESTATUS[0]} $?\"";
+    let cls = bash(&run, &ctx, cmd);
+    assert!(
+        cls.level <= 75,
+        "{} {} {:?}",
+        cls.action_id,
+        cls.level,
+        cls.part_decisions
+    );
+    assert!(in_folder(&cls), "{:?}", cls.part_decisions);
+    assert_ne!(cls.action_id, SHELL_OPAQUE);
+
+    assert!(bash(&run, &ctx, "echo x > \"$OUT\"").level > 75);
 }

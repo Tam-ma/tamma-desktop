@@ -864,6 +864,7 @@ fn drive_inner(
                         ApprovalDecision::deny("the tool is not in this turn's allowlist")
                     } else if crate::approvals::session_grant_key(&req)
                         .is_some_and(|k| session_allowed.contains(&k))
+                        && exec.session_grant_applies(&req)
                     {
                         ApprovalDecision::AllowOnce
                     } else {

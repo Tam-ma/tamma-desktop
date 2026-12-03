@@ -165,6 +165,10 @@ pub enum ArgKind {
     PublicHttpUrl,
     /// Request data given inline (never `@file`, which would read a file).
     InlineData,
+    /// A shell variable name a script may set without changing how later commands resolve:
+    /// never `PATH`, `IFS`, `CDPATH`, `HOME`, `TMPDIR` or another name a program reads (see
+    /// `normalize::assignment_is_local`).
+    LocalVarName,
 }
 
 /// Structural precondition guard evaluated when a form matches.
@@ -702,6 +706,7 @@ impl FormValidationHost for LexicalHost {
             ArgKind::LoopbackUrlRunPort => loopback_http_port(value).is_some(),
             ArgKind::PublicHttpUrl => public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
             ArgKind::SafePattern => true,
             _ => !value.is_empty(),
         }
@@ -935,6 +940,14 @@ pub(crate) fn awk_program_is_safe(prog: &str) -> bool {
     let mut prev_sig = ' ';
     while i < b.len() {
         let c = b[i];
+        // A comment runs to the end of the line; it is not code, and a quote inside it opens no
+        // string.
+        if c == '#' {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
         if c == '"' {
             i += 1;
             while i < b.len() && b[i] != '"' {
@@ -1075,6 +1088,7 @@ pub(crate) fn public_http_url(value: &str) -> bool {
     let Some(authority) = rest.split(['/', '?', '#']).next() else {
         return false;
     };
+    // No user info, and no IPv6 literal (not checked here).
     if authority.is_empty() || authority.contains('@') || authority.starts_with('[') {
         return false;
     }
@@ -1088,15 +1102,15 @@ pub(crate) fn public_http_url(value: &str) -> bool {
             }
         })
         .to_ascii_lowercase();
-    if let Ok(ip) = host.parse::<std::net::Ipv4Addr>() {
-        return !(ip.is_loopback()
-            || ip.is_private()
-            || ip.is_link_local()
-            || ip.is_unspecified()
-            || ip.is_broadcast()
-            || ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]));
-    }
-    host.contains('.')
+    // A host name only: its last label is letters. Every numeric spelling of an address
+    // (`127.1`, `0177.0.0.1`, `0x7f.1`, `10.1`, `169.254.43518`, a plain public IPv4) is refused,
+    // since curl reads short, octal and hex forms as loopback, private or metadata addresses.
+    let tld_ok = host
+        .rsplit('.')
+        .next()
+        .is_some_and(|l| l.len() >= 2 && l.bytes().all(|b| b.is_ascii_alphabetic()));
+    tld_ok
+        && host.contains('.')
         && host
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')

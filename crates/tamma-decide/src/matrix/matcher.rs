@@ -1984,6 +1984,45 @@ fn is_env_example_file(path_str: &str) -> bool {
 }
 
 /// Matches a `Read(...)` or `Edit(...)` glob pattern against a path.
+/// Rules at or above this level protect a path (secrets, env files, CI, agent guidance, git
+/// hooks, agent permissions). They match whatever the case: `.ENV` and `.Git/hooks` are the
+/// same files as `.env` and `.git/hooks` on a case-insensitive disk.
+const PROTECTED_FOLD_LEVEL: u8 = 70;
+
+/// A relative path rule matched with both sides lowercased (see [`PROTECTED_FOLD_LEVEL`]).
+fn protected_rule_matches_folded(
+    pattern: &str,
+    raw_path: &str,
+    resolved: &ResolvedPath,
+    ctx: &MatchContext,
+) -> bool {
+    let pat = pattern.trim().replace('\\', "/");
+    if pat.starts_with('/') || pat.starts_with('~') || pat.contains("${") {
+        return false;
+    }
+    let pat = pat.to_lowercase();
+    let mut subjects = vec![
+        raw_path.trim().replace('\\', "/"),
+        resolved.expanded_raw.replace('\\', "/"),
+    ];
+    if !resolved.unplaceable {
+        for root in [ctx.run_root.as_deref(), ctx.project_root.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(rel) = resolved.path.strip_prefix(normalize_path(root)) {
+                subjects.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+        if pat.starts_with("**/") {
+            subjects.push(resolved.path.to_string_lossy().replace('\\', "/"));
+        }
+    }
+    subjects
+        .iter()
+        .any(|s| path_glob_match(&pat, &s.to_lowercase()))
+}
+
 fn path_rule_matches(
     pattern: &str,
     raw_path: &str,
@@ -2185,7 +2224,12 @@ fn classify_read_single(
             let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
                 || canon_resolved
                     .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx));
+                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
+                || action.level >= PROTECTED_FOLD_LEVEL
+                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
+                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
+                            protected_rule_matches_folded(inner, cs, cr, ctx)
+                        }));
             if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
@@ -2355,7 +2399,12 @@ fn classify_edit_single(
             let rule_matched = path_rule_matches(inner, raw_path, resolved, ctx)
                 || canon_resolved
                     .as_ref()
-                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx));
+                    .is_some_and(|(cs, cr)| path_rule_matches(inner, cs, cr, ctx))
+                || action.level >= PROTECTED_FOLD_LEVEL
+                    && (protected_rule_matches_folded(inner, raw_path, resolved, ctx)
+                        || canon_resolved.as_ref().is_some_and(|(cs, cr)| {
+                            protected_rule_matches_folded(inner, cs, cr, ctx)
+                        }));
             if rule_matched && evaluate_when(matrix, action, &facts, &mut unknown_facts) {
                 let level = matrix
                     .effective_level_with(&action.id, resolver)
@@ -4432,11 +4481,20 @@ fn classify_bash(
             return cls;
         }
     }
-    // A list the shell itself refuses (`ls |`, `ls ; ; ls`) fails closed.
-    if super::normalize::malformed(command) {
+    let start_cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
+    // A script past the size cap is never lexed: the whole command is `unknown` (101). Otherwise
+    // it is lexed once, and a list the shell itself refuses (`ls |`, `ls ; ; ls`) fails closed.
+    let split = (command.len() <= MAX_BASH_SCRIPT_BYTES)
+        .then(|| super::normalize::split(command, ctx.scratch_root.as_deref(), start_cwd));
+    if let None | Some(super::normalize::Split::Malformed) = split {
         let mut cls = unknown_classification(1);
+        let what = if split.is_none() {
+            "<size>"
+        } else {
+            "<syntax>"
+        };
         cls.part_decisions = vec![PartDecision {
-            command: "<syntax>".to_owned(),
+            command: what.to_owned(),
             subcommand: None,
             action_id: cls.action_id.clone(),
             level: cls.level,
@@ -4445,16 +4503,13 @@ fn classify_bash(
         }];
         return cls;
     }
-    let start_cwd = ctx.cwd.as_deref().or(ctx.run_root.as_deref());
-    // Past the size cap nothing is split into parts: the whole command is `unknown` (101). The
-    // cap is on the command text that runs: a heredoc body is data the normalizer drops, so a
-    // long `cat >> test/a.js <<'EOF'` is decided like the same write through Edit. The script as
-    // typed is still bounded, at the normalizer's own output limit.
-    let flat = if command.len() > MAX_BASH_SCRIPT_BYTES {
-        None
-    } else {
-        super::normalize::flatten(command, ctx.scratch_root.as_deref(), start_cwd)
-            .filter(|f| f.joined().len() <= MAX_BASH_COMMAND_BYTES)
+    // The 16 KB cap is on the command text that runs: a heredoc body is data the normalizer
+    // drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same write through Edit.
+    let flat = match split {
+        Some(super::normalize::Split::Parts(f)) if f.joined().len() <= MAX_BASH_COMMAND_BYTES => {
+            Some(f)
+        }
+        _ => None,
     };
     let joined = flat.as_ref().map(|f| f.joined());
     let mut whole = classify_bash_depth(
@@ -4618,6 +4673,9 @@ fn classify_bash(
 /// (wrappers like `bash -c '…'` and `( … )` opened, redirects left out). `None` when the text
 /// cannot be split into parts.
 pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
+    if command.len() > MAX_BASH_SCRIPT_BYTES {
+        return None;
+    }
     let flat = super::normalize::flatten(command, None, None)?;
     Some(
         flat.parts
@@ -4627,6 +4685,10 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
             .collect(),
     )
 }
+
+/// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
+/// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
+const UNSANDBOXED_CODE: &[&str] = &["shell.run.local"];
 
 /// Actions that fetch packages from the network and run their install scripts.
 const NETWORK_INSTALLS: &[&str] = &["deps.install", "deps.add", "deps.upgrade.major"];
@@ -4696,6 +4758,9 @@ fn raised_by(cls: &Classification) -> Option<String> {
     }
     if PROTECTED.contains(&cls.action_id.as_str()) {
         return Some("protected_path".to_owned());
+    }
+    if UNSANDBOXED_CODE.contains(&cls.action_id.as_str()) && cls.level >= 85 {
+        return Some("no_sandbox".to_owned());
     }
     match cls.scope {
         ActionScope::Machine => return Some("outside".to_owned()),
@@ -5809,6 +5874,12 @@ fn classify_bash_depth(
     let mut prior_mutated_general = false;
     let mut prior_git_stage_or_commit = false;
     let mut s1_in_trailing_git_run = false;
+    // An earlier part ran code (a script, a build, the test command): it may have made a link
+    // that a later part follows, so later parts that name files are floored too (H6).
+    let mut prior_ran_code = false;
+    // An earlier part wrote in the run folder: the confirmed test command after it runs what
+    // was just written, so it counts as running code too.
+    let mut prior_wrote_in_run = false;
 
     let all_and_or_pipe = prepared_segments
         .iter()
@@ -5825,7 +5896,7 @@ fn classify_bash_depth(
         probe_first.cwd = active_cwds.first().cloned().flatten();
         if let Some(cd_res) = try_apply_dir_change(seg_clean, &mut probe_first) {
             cd_count = cd_count.saturating_add(1);
-            if prior_mutated_general || prior_git_stage_or_commit {
+            if prior_mutated_general || prior_git_stage_or_commit || prior_ran_code {
                 any_opaque = true;
                 consider(bash_fallback(
                     matrix,
@@ -5920,7 +5991,9 @@ fn classify_bash_depth(
         // floors at `shell.run` (85), except a trailing run of `git commit ...` and/or a verified
         // `git push <configured-remote> tamma/...` when every earlier state change was `git add`
         // or `git commit`. Deeper analysis still runs so 90/95/101 escalations always win.
-        let prior_state_change = prior_mutated_general || prior_git_stage_or_commit;
+        let prior_state_change = prior_mutated_general
+            || prior_git_stage_or_commit
+            || prior_ran_code && !segment_reads_no_files(matrix, seg_clean);
         if prior_state_change && !s1_in_trailing_git_run {
             let allowed_trailing_git = map.allows_s1_git_commit_push_chain()
                 && !prior_mutated_general
@@ -5955,6 +6028,7 @@ fn classify_bash_depth(
         // S1 relaxation: a state change that is only a write or delete inside the run's own
         // folder (or a command already allowed to run anything there) does not floor later parts.
         let mut seg_in_run_only = !map.is_empty();
+        let mut seg_runs_code = false;
         for cand_cwd in &active_cwds {
             current_ctx.cwd = cand_cwd.clone();
             let seg_cls = classify_bash_segment(
@@ -5970,12 +6044,16 @@ fn classify_bash_depth(
             any_elevated |= seg_cls.elevated;
             any_opaque |= seg_cls.opaque_wrapper;
             seg_max_unknown = seg_max_unknown.max(seg_cls.facts_unknown);
+            seg_runs_code |= S1_RUNS_CODE.contains(&seg_cls.action_id.as_str())
+                || prior_wrote_in_run && seg_cls.action_id == "test.run";
             seg_in_run_only &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
                 && S1_IN_RUN_ACTIONS.contains(&seg_cls.action_id.as_str());
             seg_exempt_from_s1 &= seg_cls.scope == ActionScope::Run
                 && !seg_cls.elevated
-                && S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str());
+                && (S1_EXEMPT_AFTER.contains(&seg_cls.action_id.as_str())
+                    || current_ctx.sandbox_verified
+                        && UNSANDBOXED_CODE.contains(&seg_cls.action_id.as_str()));
             consider(seg_cls);
         }
         total_unknown = total_unknown.saturating_add(seg_max_unknown);
@@ -5986,6 +6064,7 @@ fn classify_bash_depth(
             }
         }
 
+        prior_ran_code |= seg_runs_code;
         match classify_s1_segment_state_role(matrix, seg_clean) {
             SegmentStateRole::None => {}
             SegmentStateRole::GitAddOrCommit if seg_in_run_only => {}
@@ -5993,7 +6072,10 @@ fn classify_bash_depth(
             SegmentStateRole::Mutates
                 if seg_in_run_only
                     && !segment_creates_link(matrix, seg_clean)
-                    && !segment_relocates_files(matrix, seg_clean) => {}
+                    && !segment_relocates_files(matrix, seg_clean) =>
+            {
+                prior_wrote_in_run = true;
+            }
             SegmentStateRole::Mutates => prior_mutated_general = true,
         }
 
@@ -6154,19 +6236,75 @@ fn git_subcommand_name(argv: &[String]) -> Option<&str> {
 
 /// Structural rule S1: returns whether a segment mutates filesystem or git state.
 /// Actions whose state change, inside the run's own folder, does not floor later parts (S1).
-/// Each one either only writes or deletes files there, or already runs code there.
-const S1_IN_RUN_ACTIONS: &[&str] = &[
-    "fs.write",
-    "fs.delete",
-    "fs.delete.untracked",
-    "shell.run.local",
-    "test.run",
-    "git.commit",
-];
+/// Each one only writes or deletes files there. Running code is not one of them: a script can
+/// make a link out of the folder that a later `cat` follows.
+const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untracked", "git.commit"];
+
+/// Actions that run code the agent chose: a later part that names a file may meet a link the
+/// code made. The confirmed test command counts only after a write in the same command.
+const S1_RUNS_CODE: &[&str] = &["shell.run.local", "shell.run.sandboxed"];
+
+/// A part that opens no file by name: `echo`/`printf`/`true`, or a filter (`tail`, `head`,
+/// `wc`, `sort`, `uniq`, `cat`, `grep PATTERN`) reading only its input. A link made by an
+/// earlier script cannot change what it reads.
+fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
+    let parsed = parse_segment_redirects(seg_clean);
+    if parsed.cmd0_is_dynamic
+        || parsed.here_string.is_some()
+        || !parsed.input_targets.is_empty()
+        || parsed
+            .output_targets
+            .iter()
+            .any(|t| !matches!(t.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr"))
+    {
+        return false;
+    }
+    let stripped = strip_wrappers_argv(matrix, parsed.argv, None);
+    if stripped.opaque || stripped.elevated || !stripped.env_assignments.is_empty() {
+        return false;
+    }
+    let Some((cmd0, args)) = stripped.argv.split_first() else {
+        return false;
+    };
+    let flags_only = |extra_ok: &dyn Fn(&str) -> bool| {
+        args.iter()
+            .all(|a| a.starts_with('-') && a.len() > 1 || extra_ok(a))
+    };
+    match cmd0.as_str() {
+        "echo" | "printf" | "true" | "false" | ":" => true,
+        "tail" | "head" => flags_only(&|a| {
+            let n = a.strip_prefix('+').unwrap_or(a);
+            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
+        }),
+        "wc" | "sort" | "uniq" | "cat" => flags_only(&|_| false),
+        "grep" | "egrep" | "fgrep" => {
+            let mut words = 0;
+            for a in args {
+                if a.starts_with('-') && a.len() > 1 {
+                    if a.starts_with("--file")
+                        || a.starts_with("-f")
+                        || a.contains(['r', 'R']) && !a.starts_with("--")
+                        || a.starts_with("--recursive")
+                        || a.starts_with("--dereference")
+                        || a.starts_with("--include")
+                        || a.starts_with("--exclude")
+                    {
+                        return false;
+                    }
+                } else {
+                    words += 1;
+                }
+            }
+            words <= 1
+        }
+        _ => false,
+    }
+}
 
 /// Parts that already run any code in the run folder: a state change before them cannot make
-/// them reach further, so S1 does not floor them.
-const S1_EXEMPT_AFTER: &[&str] = &["shell.run.local", "test.run"];
+/// them reach further, so S1 does not floor them. The confirmed test command always; an agent's
+/// own script only inside a verified sandbox (see [`UNSANDBOXED_CODE`]).
+const S1_EXEMPT_AFTER: &[&str] = &["test.run"];
 
 /// Whether a segment can create a link (`ln`, `cp -s`, `cp -l`), which a later read could follow
 /// out of the folder.
@@ -6539,6 +6677,14 @@ fn record_segment_side_effects<F: FnMut(Classification)>(
     if cmd0 == "printf" {
         for (k, _) in extract_printf_var_assignments(&stripped.argv) {
             taint_var(&k);
+        }
+    }
+    // `read`, `mapfile` and `readarray` set the names they are given from input.
+    if matches!(cmd0, "read" | "mapfile" | "readarray") {
+        for arg in stripped.argv.iter().skip(1) {
+            if !arg.starts_with('-') {
+                taint_var(arg);
+            }
         }
     }
     if cmd0 == "ln" {
@@ -9317,6 +9463,8 @@ fn walk_recursive_search_targets(
         }
         "diff" => {
             is_search_cmd = true;
+            // GNU `diff -r` follows symlinks unless `--no-dereference` is given.
+            follow_links = !argv.iter().any(|a| a == "--no-dereference");
             let recursive = argv
                 .iter()
                 .skip(1)
@@ -10005,11 +10153,9 @@ fn inspect_awk_program(argv: &[String]) -> (Vec<String>, bool) {
     let mut write_targets = Vec::new();
     let mut is_opaque_or_mutating = has_prog_file;
     if let Some(prog) = program {
-        if prog.contains("system(")
-            || prog.contains("system (")
-            || prog.contains("| \"")
-            || prog.contains("|\"")
-        {
+        // The full program check (system with any spacing, pipes, print redirections to any
+        // target, getline, comments), not only the literal shapes below.
+        if !super::command_map::awk_program_is_safe(prog) {
             is_opaque_or_mutating = true;
         }
         // Scan for `> "path"` or `>> "path"` literals inside the awk program.
@@ -10358,6 +10504,7 @@ impl FormValidationHost for MatcherFormHost<'_> {
                 .is_some_and(|port| self.eff_ctx.run_ports.contains(&port)),
             ArgKind::PublicHttpUrl => super::command_map::public_http_url(value),
             ArgKind::InlineData => !value.starts_with('@'),
+            ArgKind::LocalVarName => super::normalize::assignment_is_local(value),
         }
     }
 
@@ -10764,6 +10911,14 @@ fn classify_bash_segment(
                     if let Some(ml) = hit.min_level {
                         if cls.level < ml {
                             cls.level = ml;
+                        }
+                    }
+                    // H6: code the agent picks (a script, inline code, an npm script nobody
+                    // confirmed, a build that runs build scripts) asks until it runs in a verified
+                    // sandbox. The confirmed test command and pinned checks are `test.run`.
+                    if !eff_ctx.sandbox_verified && UNSANDBOXED_CODE.contains(&act.id.as_str()) {
+                        if let Some(floor) = matrix.action_by_id("shell.run").map(|a| a.level) {
+                            cls.level = cls.level.max(floor);
                         }
                     }
                     cls.matched_form_id = Some(hit.form_id);
@@ -14510,6 +14665,14 @@ fn extract_universal_read_operands(cmd0: &str, argv: &[String]) -> Vec<String> {
                         out.push(rest.to_owned());
                     }
                 } else if let Some((_, rhs)) = a.split_once("=@") {
+                    if !rhs.is_empty() && rhs != "-" {
+                        out.push(rhs.to_owned());
+                    }
+                } else if let (true, Some((_, rhs))) =
+                    (cmd0 == "curl" && !a.starts_with("--"), a.split_once('@'))
+                {
+                    // An attached `@file` on a short curl option (`-w@file`, `-H@file`,
+                    // `-sH@file`) reads that file.
                     if !rhs.is_empty() && rhs != "-" {
                         out.push(rhs.to_owned());
                     }

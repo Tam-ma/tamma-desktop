@@ -87,10 +87,35 @@ impl Flat {
     }
 }
 
+/// What one read of a script gives: a list the shell refuses, text the pass does not know, or
+/// its parts.
+pub(crate) enum Split {
+    Malformed,
+    Unread,
+    Parts(Flat),
+}
+
+/// Lexes `command` once: refuses a list with a missing command, then flattens it.
+pub(crate) fn split(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Split {
+    let Some(toks) = lex(command) else {
+        return Split::Unread;
+    };
+    if well_formed(&toks).is_none() {
+        return Split::Malformed;
+    }
+    match flatten_toks(&toks, scratch, cwd) {
+        Some(f) => Split::Parts(f),
+        None => Split::Unread,
+    }
+}
+
 /// Flattens `command`, or returns `None` when the script is outside what the pass knows.
 /// `scratch` is the run's scratch folder (`TMPDIR`); `cwd` is where the command starts.
 pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
-    let toks = lex(command)?;
+    flatten_toks(&lex(command)?, scratch, cwd)
+}
+
+fn flatten_toks(toks: &[Tok], scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
     let mut st = State {
         vars: BTreeMap::new(),
         tmp_overridden: false,
@@ -102,9 +127,10 @@ pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>)
         chain: 0,
         next_and: false,
         cd_chain: false,
+        newline_value: false,
     };
     let mut parts = Vec::new();
-    st.seq(&toks, 0, &mut parts)?;
+    st.seq(toks, 0, &mut parts)?;
     if parts.is_empty() || parts.len() > MAX_PARTS {
         return None;
     }
@@ -112,8 +138,9 @@ pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>)
 }
 
 /// Whether a standalone `NAME=value` (not exported) can only matter through later `$NAME` words.
-/// A name a program or the shell itself reads from the environment never qualifies, nor does a
-/// name already set in this process's environment (it may be exported to the agent's shell).
+/// Only a script's own kind of name qualifies (an allowlist: lowercase, or uppercase of at most
+/// four characters), and never a name a program or the shell itself reads (the denylist below),
+/// nor one already set in this process's environment (it may be exported to the agent's shell).
 pub(crate) fn assignment_is_local(name: &str) -> bool {
     const EXACT: &[&str] = &[
         "PATH",
@@ -169,6 +196,23 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         "JAVA_TOOL_OPTIONS",
         "_JAVA_OPTIONS",
         "JDK_JAVA_OPTIONS",
+        "EXECIGNORE",
+        "FIGNORE",
+        "HOSTFILE",
+        "MAILPATH",
+        "TIMEFORMAT",
+        "TMOUT",
+        "GLOBSORT",
+        "FUNCNEST",
+        "PS1",
+        "PS2",
+        "PS3",
+        "OPTIND",
+        "OPTARG",
+        "REPLY",
+        "COLUMNS",
+        "LINES",
+        "SRANDOM",
     ];
     const PREFIX: &[&str] = &[
         "GIT_",
@@ -240,12 +284,21 @@ pub(crate) fn assignment_is_local(name: &str) -> bool {
         "LC_",
         "LANG",
     ];
-    let valid = name
+    // Allowlist first: a script's own names are lowercase (`f`, `out_dir`) or short uppercase
+    // (`B`, `OUT`, `PORT`). Longer uppercase names are left to the environment.
+    let lower = name
         .bytes()
         .next()
-        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
-        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
-    valid
+        .is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    let short_upper = (1..=4).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_uppercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+    (lower || short_upper)
         && !EXACT.contains(&name)
         && !PREFIX.iter().any(|p| name.starts_with(p))
         && std::env::var_os(name).is_none()
@@ -713,6 +766,30 @@ fn quote(value: &str) -> String {
     }
 }
 
+/// Shell variables whose value is always a number: exit statuses (`?`, `PIPESTATUS[N]`), process
+/// ids, counters and user ids. Anything else may hold a path and stays as written.
+fn numeric_shell_var(name: &str) -> bool {
+    let index = |n: &str| {
+        n.strip_prefix('[')
+            .and_then(|r| r.strip_suffix(']'))
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()))
+    };
+    matches!(
+        name,
+        "?" | "!"
+            | "$"
+            | "#"
+            | "PIPESTATUS"
+            | "LINENO"
+            | "RANDOM"
+            | "SECONDS"
+            | "BASHPID"
+            | "PPID"
+            | "UID"
+            | "EUID"
+    ) || name.strip_prefix("PIPESTATUS").is_some_and(index)
+}
+
 /// The `$(…)` and backquote substitutions in a word or heredoc body, outside single quotes.
 fn substitutions(text: &str) -> Option<Vec<String>> {
     let b = text.as_bytes();
@@ -797,6 +874,8 @@ struct State {
     next_and: bool,
     /// Set after a literal `cd`: `cwd` holds only while the `&&` chain after it lasts.
     cd_chain: bool,
+    /// Set when the word being expanded took a value with a line break (written as a space).
+    newline_value: bool,
 }
 
 impl State {
@@ -907,10 +986,13 @@ impl State {
             } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'(') {
                 if let Some(end) = skip_paren(word, i + 2) {
                     let inner = &word[i + 2..end - 1];
-                    if let Some(v) = self.known_substitution(inner) {
-                        out.push_str(&render(&v, in_double));
-                    } else {
-                        out.push_str(&word[i..end]);
+                    let known = self.known_substitution(inner);
+                    if known.as_ref().is_some_and(|v| v.contains(['\n', '\r'])) {
+                        self.newline_value = true;
+                    }
+                    match known.and_then(|v| substitute(&Value::Literal(v), in_double)) {
+                        Some(text) => out.push_str(&text),
+                        None => out.push_str(&word[i..end]),
                     }
                     i = end;
                     continue;
@@ -935,6 +1017,13 @@ impl State {
                         .count();
                     (&word[i + 1..i + 1 + n], n + 1)
                 };
+                // A shell variable that only ever holds a number (`${PIPESTATUS[0]}`, `${?}`,
+                // `$LINENO`) reads no file and names no path.
+                if len > 1 && numeric_shell_var(name) {
+                    out.push('0');
+                    i += len;
+                    continue;
+                }
                 let value = self.vars.get(name).cloned().or_else(|| match name {
                     "TMPDIR" | "TMP" | "TEMP" if !self.tmp_overridden => {
                         self.scratch.clone().map(Value::Literal)
@@ -943,18 +1032,15 @@ impl State {
                     _ => None,
                 });
                 if len > 1 {
-                    match value {
-                        Some(Value::Literal(v)) => {
-                            out.push_str(&render(&v, in_double));
-                            i += len;
-                            continue;
-                        }
-                        Some(Value::Raw(v)) => {
-                            out.push_str(&v);
-                            i += len;
-                            continue;
-                        }
-                        None => {}
+                    // A value that the shell would split, glob or read differently is left as
+                    // written: the word stays dynamic and the matcher fails it closed.
+                    if matches!(&value, Some(Value::Literal(v)) if v.contains(['\n', '\r'])) {
+                        self.newline_value = true;
+                    }
+                    if let Some(text) = value.as_ref().and_then(|v| substitute(v, in_double)) {
+                        out.push_str(&text);
+                        i += len;
+                        continue;
                     }
                 }
             }
@@ -1157,7 +1243,7 @@ impl State {
         let mut words: Vec<&str> = Vec::new();
         let mut assigns: Vec<(String, String)> = Vec::new();
         let mut redirs: Vec<(String, Option<String>)> = Vec::new();
-        let mut heredoc: Option<(bool, String)> = None;
+        let mut heredocs: Vec<(bool, String)> = Vec::new();
         let mut here_string: Option<String> = None;
         let mut k = 0;
         while k < toks.len() {
@@ -1209,7 +1295,7 @@ impl State {
                     }
                     redirs.push((r.clone(), target));
                 }
-                Tok::Heredoc { quoted, body } => heredoc = Some((*quoted, body.clone())),
+                Tok::Heredoc { quoted, body } => heredocs.push((*quoted, body.clone())),
                 Tok::HereString(w) => here_string = Some(w.clone()),
                 _ => return None,
             }
@@ -1232,8 +1318,11 @@ impl State {
         if let Some(w) = &here_string {
             subs.extend(substitutions(w)?);
         }
-        if let Some((false, body)) = &heredoc {
-            subs.extend(body_substitutions(body)?);
+        // Every unquoted heredoc body is expanded by the shell, not only the last one.
+        for (quoted, body) in &heredocs {
+            if !quoted {
+                subs.extend(body_substitutions(body)?);
+            }
         }
         for sub in &subs {
             self.inner(sub, depth, parts)?;
@@ -1285,13 +1374,14 @@ impl State {
         let is_shell = matches!(base.as_str(), "bash" | "sh" | "zsh" | "dash");
 
         // A shell running a literal `-c` script: the script is the command.
-        if is_shell && assigns.is_empty() && redirs.is_empty() && heredoc.is_none() {
+        let bare = assigns.is_empty() && redirs.is_empty() && here_string.is_none();
+        if is_shell && bare && heredocs.is_empty() {
             if let Some(script) = literal_c_script(&words[1..]) {
                 return self.inner(&script, depth, parts);
             }
         }
         // `eval` of literal words runs those words joined by spaces, like `bash -c`.
-        if base == "eval" && assigns.is_empty() && redirs.is_empty() && heredoc.is_none() {
+        if base == "eval" && bare && heredocs.is_empty() {
             if let Some(args) = words[1..]
                 .iter()
                 .map(|w| literal(w))
@@ -1302,10 +1392,10 @@ impl State {
                 }
             }
         }
-        // A shell reading its script from a heredoc: the body is the script.
-        if let Some((quoted, body)) = &heredoc {
+        // A shell reading its script from exactly one heredoc, with no redirection or here-string
+        // that would change where it reads or writes: the body is the script.
+        if let ([(quoted, body)], true) = (heredocs.as_slice(), bare) {
             let reads_script = is_shell
-                && assigns.is_empty()
                 && words[1..]
                     .iter()
                     .all(|w| literal(w).is_some_and(|l| l.starts_with('-') && !l.contains('c')));
@@ -1323,11 +1413,24 @@ impl State {
             text.push_str(&e);
             text.push(' ');
         }
+        // A sed or awk program's line breaks end its commands and comments; one line would read
+        // differently, so a multi-line program is not flattened.
+        let program_text = matches!(
+            base.as_str(),
+            "sed" | "gsed" | "awk" | "gawk" | "mawk" | "nawk" | "perl"
+        );
         for (n, w) in words.iter().enumerate() {
             if n > 0 {
                 text.push(' ');
             }
+            self.newline_value = false;
             let e = self.expand(w);
+            if program_text
+                && (self.newline_value
+                    || literal(&e).map_or(e.contains(['\n', '\r']), |l| l.contains(['\n', '\r'])))
+            {
+                return None;
+            }
             if n == 0 && e.contains("$'") {
                 text.push_str(&e);
             } else {
@@ -1349,8 +1452,19 @@ impl State {
         }
         if matches!(
             words[0],
-            "export" | "readonly" | "declare" | "local" | "typeset" | "unset"
+            "export"
+                | "readonly"
+                | "declare"
+                | "local"
+                | "typeset"
+                | "unset"
+                | "read"
+                | "mapfile"
+                | "readarray"
+                | "printf"
         ) {
+            // Every name these may set stops holding a known value (an option word or a printf
+            // format unbinds nothing that was bound).
             for w in &words[1..] {
                 let n = w.split_once('=').map_or(*w, |(n, _)| n);
                 self.overrides(n);
@@ -1362,8 +1476,9 @@ impl State {
 }
 
 /// A word with no expansion left, written in one plain quoting (`"a\\|b"` becomes `'a\\|b'`).
-/// A newline inside it becomes a space: a word's line breaks never change what it names to the
-/// matcher, and the matcher reads a line break as the end of a command.
+/// A newline inside it becomes a space (the matcher reads a line break as the end of a command).
+/// That never changes what a path or plain text names; a sed, awk or perl program whose text
+/// held a line break is refused before this, in `simple`.
 fn canonical(word: &str) -> String {
     match literal(word) {
         // A lone test bracket is a word of its own, never a glob.
@@ -1409,14 +1524,37 @@ fn brace_expand(word: &str) -> Option<Vec<String>> {
     Some(out)
 }
 
-/// A known value written back into a word: shell-quoted outside double quotes; inside one, with
-/// the characters that would end or expand the string dropped.
-fn render(value: &str, in_double: bool) -> String {
-    let flat = value.replace(['\n', '\r'], " ");
-    if in_double {
-        flat.replace(['"', '\\', '$', '`'], "")
-    } else {
-        quote(&flat)
+/// How a bound value is written back where `$NAME` stood, or `None` when no rewrite keeps the
+/// command's meaning. Unquoted, the shell splits on whitespace, expands globs and a leading `~`,
+/// drops an empty word and reads a leading `-` as an option; inside double quotes `"`, `\`, `$`
+/// and backquotes cannot be kept as text. Those values stay dynamic, never collapsed or stripped.
+/// A line break is written as a space; `simple` refuses that for programs whose text it changes. A value kept as written (a loop's glob) is never pasted
+/// inside double quotes, where it would lose its meaning.
+fn substitute(value: &Value, in_double: bool) -> Option<String> {
+    match value {
+        Value::Literal(l) => {
+            if l.contains('\0') {
+                return None;
+            }
+            let l = &l.replace(['\n', '\r'], " ");
+            if in_double {
+                (!l.contains(['"', '\\', '$', '`'])).then(|| l.to_owned())
+            } else {
+                let splits = l.is_empty()
+                    || l.starts_with(['-', '~'])
+                    || l.contains(|c: char| c.is_whitespace() || "*?[]{}".contains(c));
+                (!splits).then(|| quote(l))
+            }
+        }
+        // A loop word left as written (a glob): inside double quotes it is spliced unquoted,
+        // so it still names every file it can match. Anything else stays dynamic.
+        Value::Raw(r) if in_double => {
+            let plain = !r.starts_with(['-', '~'])
+                && r.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._/*?[]+@,%:=".contains(&b));
+            plain.then(|| format!("\"{r}\""))
+        }
+        Value::Raw(r) => Some(r.clone()),
     }
 }
 
@@ -1439,12 +1577,6 @@ fn literal_c_script(args: &[&str]) -> Option<String> {
         i += 1;
     }
     None
-}
-
-/// True when the shell would refuse `command` as a list with a missing command (`ls |`,
-/// `| ls`, `ls ; ; ls`): it runs nothing Tamma can name, so it fails closed.
-pub(crate) fn malformed(command: &str) -> bool {
-    lex(command).is_some_and(|t| well_formed(&t).is_none())
 }
 
 /// Whether every operator in `toks` has a command where the shell needs one: none first, none
@@ -1681,6 +1813,15 @@ mod tests {
     fn unknown_variables_stay() {
         assert_eq!(f("cat $X").unwrap(), "cat $X");
         assert_eq!(f("echo $?").unwrap(), "echo 0");
+        assert_eq!(
+            f("npm test | tail -3; echo \"exit ${PIPESTATUS[0]} ${?} $LINENO\"").unwrap(),
+            "npm test | tail -3 ; echo 'exit 0 0 0'"
+        );
+        // A variable that may hold a path stays as written, for the matcher to judge.
+        assert!(f("echo x > \"${OUT}\"").unwrap().contains("${OUT}"));
+        assert!(f("echo ${PIPESTATUS[x]}")
+            .unwrap()
+            .contains("PIPESTATUS[x]"));
     }
 
     #[test]
