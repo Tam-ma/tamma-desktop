@@ -36,6 +36,7 @@
   import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
   import { tammaAi } from "./lib/brain/brain.svelte";
+  import { requirements } from "./lib/requirements/requirements.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
   import { nativeWindowController, windowChrome, type WindowController } from "./lib/shell/window-chrome.svelte";
 
@@ -64,6 +65,12 @@
   // Questions and approvals paused Tamma AI runs wait on (local reads; shown in Settings).
   $effect(() => {
     if (daemon.isLive) return untrack(() => tammaAi.watchWaits());
+  });
+
+  // Requirements runs survive a restart in tammad: on connecting, pick every open run up where
+  // it stopped (tammad reconciles with Tamma AI) so the sidebar lists them.
+  $effect(() => {
+    if (daemon.connection.phase === "connected") untrack(() => void requirements.connected());
   });
 
   // After an upgrade set up new kinds of work from the person's choices, say so once.

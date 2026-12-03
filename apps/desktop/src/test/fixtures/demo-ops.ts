@@ -12,6 +12,7 @@ import type { DaemonSnapshot, DiffLine, LawhDecision } from "../../lib/ipc/types
 import { DemoConnectors } from "./demo-connectors";
 import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";
+import { DemoRequirements } from "./demo-requirements";
 
 const HOUR = 3_600_000;
 /** The demo host connection id (stands in for the desktop's tammad connection). */
@@ -84,6 +85,7 @@ export class DemoOps {
   private readonly connectors: DemoConnectors;
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
+  private readonly requirements: DemoRequirements;
 
   constructor(
     private readonly state: () => DaemonSnapshot,
@@ -97,6 +99,7 @@ export class DemoOps {
     this.connectors = new DemoConnectors(now);
     this.providers = new DemoProviders(now);
     this.brain = new DemoBrain(now);
+    this.requirements = new DemoRequirements(now);
   }
 
   private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
@@ -448,6 +451,13 @@ export class DemoOps {
       case "linear_doc_reconcile":
       case "lawh_publish_document":
         return this.connectors.handle(op);
+      case "requirements_list":
+      case "requirements_get":
+      case "requirements_resume":
+      case "requirements_respond":
+      case "requirements_route":
+      case "requirements_cancel":
+        return this.requirements.handle(op);
       case "lawh_decisions":
         return this.lawhDecisions(op);
       case "lawh_inbox":

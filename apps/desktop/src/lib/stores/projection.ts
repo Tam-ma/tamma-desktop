@@ -126,6 +126,14 @@ export const PROJECTED_TYPES = [
   "PREVIEW.SERVER.STARTED",
   "SIMULATOR.DEVICE.BOOTED",
   "PROVIDER_RUN.FINISH.SUCCEEDED",
+  "REQUIREMENTS.RUN.STEPPED",
+  "REQUIREMENTS.RUN.WAITING",
+  "REQUIREMENTS.RUN.ANSWERED",
+  "REQUIREMENTS.RUN.COMPLETED",
+  "REQUIREMENTS.RUN.ESCALATED",
+  "REQUIREMENTS.RUN.HALTED",
+  "REQUIREMENTS.RUN.CANCELLED",
+  "REQUIREMENTS.ROUTE.ASKED",
   "WORKFLOW.RUN.STARTED",
   "WORKFLOW.RUN.WAITING",
   "WORKFLOW.RUN.ESCALATED",
@@ -830,10 +838,27 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       });
       return;
     }
+    case "REQUIREMENTS.RUN.STEPPED":
+    case "REQUIREMENTS.RUN.WAITING":
+    case "REQUIREMENTS.RUN.ANSWERED":
+    case "REQUIREMENTS.RUN.COMPLETED":
+    case "REQUIREMENTS.RUN.ESCALATED":
+    case "REQUIREMENTS.RUN.HALTED":
+    case "REQUIREMENTS.RUN.CANCELLED":
+    case "REQUIREMENTS.ROUTE.ASKED": {
+      // Events carry ids, stages and counts only: the run itself is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "requirements.refresh", projectId });
+      return;
+    }
     case "ORC.MESSAGE.SUBMITTED":
     case "ORC.MESSAGE.APPENDED": {
       const projectId = str(p, "projectId");
-      const text = str(p, "text");
+      // A message to a thread gathering requirements keeps its text out of events: the
+      // thread shows it from the requirements run (its answers and held messages).
+      const answered = ev.type === "ORC.MESSAGE.SUBMITTED" && str(p, "requirementsRunId") !== null;
+      const text = answered ? i18n.t("requirements.thread.sentAnswer") : str(p, "text");
+      if (projectId && answered) effects.push({ type: "requirements.refresh", projectId });
       if (!projectId || !text) return;
       const orc = ev.type === "ORC.MESSAGE.APPENDED";
       pushThread(state, projectId, {

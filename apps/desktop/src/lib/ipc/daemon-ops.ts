@@ -251,6 +251,22 @@ export type DaemonOp =
   | { op: "brain_run_list"; limit?: number }
   | { op: "brain_run_cancel"; run_id: string }
   | { op: "brain_run_pending"; run_id?: string }
+  // The requirements stage before planning: questions in the thread, answers, the document.
+  | { op: "requirements_list"; project_id?: string; thread_id?: string; open_only?: boolean }
+  | { op: "requirements_get"; run_id: string }
+  | { op: "requirements_resume"; project_id?: string; thread_id?: string }
+  | {
+      op: "requirements_respond";
+      run_id: string;
+      wait_id: string;
+      choice: "answer" | "proceed" | "escalate" | "approve" | "change";
+      answers?: { question_id: string; answer: string }[];
+      note?: string;
+      change?: string;
+      command_id?: string;
+    }
+  | { op: "requirements_route"; run_id: string; message_id: string; route: "answer" | "new_request" }
+  | { op: "requirements_cancel"; run_id: string }
   | { op: "brain_run_respond"; run_id: string; wait_id: string; choice: string; answer?: string }
   // Wave 16B one-click browser sign-in (RFC 8628 device flow run inside tammad). Only a label
   // or login id goes out; replies carry the user code and verification link, never a device

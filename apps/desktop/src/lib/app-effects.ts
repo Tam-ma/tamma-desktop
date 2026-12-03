@@ -15,6 +15,7 @@ import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
 import { announcer } from "./a11y/announcer.svelte";
 import { affectedWorkflows } from "./policy/dial";
 import { rolesPrompt } from "./stores/rolesPrompt.svelte";
+import { requirements } from "./requirements/requirements.svelte";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -41,6 +42,9 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       return;
     case "lawh.refresh":
     case "peer.hydrate":
+      return;
+    case "requirements.refresh":
+      void requirements.refresh();
       return;
     case "policy": {
       const running = affectedWorkflows(daemon.state.projects);
