@@ -40,6 +40,9 @@ pub const RETRY_GRACE_MS: u64 = 30_000;
 /// refresh window (a portal handing out very short seats) is not refreshed back to back.
 pub const MIN_REFRESH_GAP_MS: u64 = 30_000;
 
+/// Recheck while another refresh is in flight (its end also wakes the refresher).
+const BUSY_RECHECK: Duration = Duration::from_secs(1);
+
 /// Longest sleep between checks when nothing wakes the refresher (a safety net only).
 const IDLE_RECHECK: Duration = Duration::from_secs(600);
 
@@ -48,6 +51,8 @@ const IDLE_RECHECK: Duration = Duration::from_secs(600);
 pub(crate) enum Plan {
     /// Nothing to refresh: signed out, no refresh value, no expiry, Tamma AI off or borrowed.
     Idle,
+    /// Another refresh is in flight: look again when it ends.
+    Busy,
     /// Refresh at `due_ms`; the seat expires at `expires_ms`.
     At { due_ms: u64, expires_ms: u64 },
 }
@@ -77,7 +82,7 @@ pub fn retry_delay(
 /// Safe to retry with the same refresh value: nothing was sent (a refresh maps every failure
 /// after sending to `OutcomeUnknown`), or the portal said it was too busy to look at it.
 pub fn is_transient(e: &BrainClientError) -> bool {
-    matches!(e, BrainClientError::Transport(_)) || matches!(e.http_status(), Some(429))
+    crate::auth_flow::nothing_used_up(e)
 }
 
 /// Progress on one session, identified by its expiry.
@@ -105,6 +110,7 @@ pub(crate) async fn run(
             return;
         };
         let wait = match plan {
+            Plan::Busy => BUSY_RECHECK,
             Plan::Idle => {
                 track = None;
                 IDLE_RECHECK

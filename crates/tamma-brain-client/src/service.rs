@@ -364,6 +364,8 @@ impl BrainService {
         )
         .borrowed(cfg.borrowed_seat);
         let session = SessionStore::new(&cfg.dir);
+        // Also woken when any refresh ends.
+        let seat_changed = session.changed();
         let http = build_http(&cfg.http)?;
         let shutdown = CancellationToken::new();
         let refresher_cancel = shutdown.child_token();
@@ -382,7 +384,7 @@ impl BrainService {
             tasks: tokio_util::task::TaskTracker::new(),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             login: Arc::new(Mutex::new(None)),
-            seat_changed: Arc::new(tokio::sync::Notify::new()),
+            seat_changed,
             refresher_started: std::sync::atomic::AtomicBool::new(false),
             refresher_cancel,
         })
@@ -418,6 +420,10 @@ impl BrainService {
         use crate::seat_refresh::Plan;
         if self.cfg.borrowed_seat || !self.planning_enabled().unwrap_or(false) {
             return Plan::Idle;
+        }
+        if self.session.refreshing() {
+            // A request's refresh is out (its value is off disk until it ends).
+            return Plan::Busy;
         }
         let Ok(Some(s)) = self.current_session() else {
             return Plan::Idle;
@@ -754,6 +760,7 @@ impl BrainService {
             self.device.clone(),
             self.store.clone(),
             self.refresh_lock.clone(),
+            self.tasks.clone(),
         ))
     }
 

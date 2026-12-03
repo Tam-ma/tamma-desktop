@@ -359,6 +359,14 @@ impl SeatSession {
         self.expires_at_ms.is_some_and(|e| now_ms >= e)
     }
 
+    /// A copy (the refresh value included).
+    pub(crate) fn duplicate(&self) -> Self {
+        SeatSession {
+            refresh_token: self.refresh_token.clone(),
+            ..self.without_refresh()
+        }
+    }
+
     /// The same session without its refresh value (stored while a refresh is out).
     pub fn without_refresh(&self) -> Self {
         SeatSession {
@@ -427,17 +435,31 @@ struct SessionDiskIn {
 pub struct SessionStore {
     path: PathBuf,
     generation: Arc<std::sync::Mutex<u64>>,
-    /// A refresh is out (its value is not on disk meanwhile).
-    refreshing: Arc<std::sync::atomic::AtomicBool>,
+    /// The generation a refresh in flight wrote (its value is not on disk meanwhile; `0`:
+    /// none).
+    refreshing: Arc<std::sync::atomic::AtomicU64>,
+    /// Woken when a refresh ends (and by the service on sign-in, sign-out and settings).
+    changed: Arc<tokio::sync::Notify>,
 }
 
-/// Marks a refresh as out until dropped ([`SessionStore::refresh_out`]).
+/// Marks a refresh as in flight until dropped ([`SessionStore::refresh_out`]); dropping it
+/// wakes [`SessionStore::changed`].
 #[derive(Debug)]
-pub struct RefreshOut(Arc<std::sync::atomic::AtomicBool>);
+pub struct RefreshOut {
+    flag: Arc<std::sync::atomic::AtomicU64>,
+    gen: u64,
+    changed: Arc<tokio::sync::Notify>,
+}
 
 impl Drop for RefreshOut {
     fn drop(&mut self) {
-        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+        let _ = self.flag.compare_exchange(
+            self.gen,
+            0,
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        self.changed.notify_one();
     }
 }
 
@@ -475,20 +497,33 @@ impl SessionStore {
         SessionStore {
             path: dir.join(SESSION_FILE),
             generation: Arc::new(std::sync::Mutex::new(0)),
-            refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            refreshing: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            changed: Arc::new(tokio::sync::Notify::new()),
         }
     }
 
-    /// Marks a refresh as out until the returned guard is dropped.
-    pub fn refresh_out(&self) -> RefreshOut {
+    /// Marks the refresh that wrote generation `gen` as in flight until the returned guard is
+    /// dropped.
+    pub fn refresh_out(&self, gen: u64) -> RefreshOut {
         self.refreshing
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        RefreshOut(self.refreshing.clone())
+            .store(gen, std::sync::atomic::Ordering::SeqCst);
+        RefreshOut {
+            flag: self.refreshing.clone(),
+            gen,
+            changed: self.changed.clone(),
+        }
     }
 
-    /// Whether a refresh is out right now.
+    /// Whether the stored session is the one a refresh in flight wrote (anything written
+    /// since, a sign-in for one, is not).
     pub fn refreshing(&self) -> bool {
-        self.refreshing.load(std::sync::atomic::Ordering::SeqCst)
+        let g = self.refreshing.load(std::sync::atomic::Ordering::SeqCst);
+        g != 0 && g == self.generation()
+    }
+
+    /// Woken when a refresh ends.
+    pub fn changed(&self) -> Arc<tokio::sync::Notify> {
+        self.changed.clone()
     }
 
     fn gen_lock(&self) -> std::sync::MutexGuard<'_, u64> {

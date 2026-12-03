@@ -405,3 +405,113 @@ async fn lazy_and_background_refresh_never_present_the_same_value_twice() {
     assert!(!r.auth.reuse_detected());
     r.svc.shutdown(Duration::from_secs(3)).await;
 }
+
+/// Waits until the stored seat is due for a refresh.
+async fn until_due(first_expiry: u64) {
+    let due = first_expiry - 60_000;
+    tokio::time::sleep(Duration::from_millis(due.saturating_sub(now_ms()) + 50)).await;
+}
+
+#[tokio::test]
+async fn a_refused_refresh_value_is_never_sent_again_by_a_request_or_after_a_restart() {
+    for status in [400u16, 401, 408] {
+        let r = rig().await;
+        let first_expiry = sign_in(&r.svc, &r.auth).await;
+        r.auth.fail_refreshes(status, "REFUSED", 5);
+        until_due(first_expiry).await;
+        // A request near expiry: one refresh, refused; the request goes out with the seat.
+        r.svc
+            .register_device(RegisterParams::default())
+            .await
+            .unwrap();
+        assert_eq!(refreshes(&r.auth), 1, "{status}");
+        r.svc
+            .register_device(RegisterParams::default())
+            .await
+            .unwrap();
+        let reopened =
+            BrainService::open(cfg(r.dir.path(), &r.auth, false), Arc::new(Pass)).unwrap();
+        assert_eq!(
+            reopened.status().unwrap()["seat_refreshable"],
+            false,
+            "{status}"
+        );
+        reopened
+            .register_device(RegisterParams::default())
+            .await
+            .unwrap();
+        assert_eq!(r.auth.presented_refresh().len(), 1, "{status}");
+        assert!(!r.auth.reuse_detected());
+    }
+}
+
+#[tokio::test]
+async fn the_refresher_wakes_when_a_requests_refresh_ends() {
+    let r = rig().await;
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    r.auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
+    r.auth.set_refresh_delay_ms(300);
+    r.auth.fail_refreshes(429, "RATE_LIMITED", 1);
+    until_due(first_expiry).await;
+    let svc = r.svc.clone();
+    let request = tokio::spawn(async move { svc.register_device(RegisterParams::default()).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // The request's refresh is in flight: still reported as refreshable.
+    assert_eq!(r.svc.status().unwrap()["seat_refreshable"], true);
+    // Started now, the refresher finds the refresh in flight; when it ends (429, the value is
+    // put back) the refresher renews the seat.
+    r.svc.start_seat_refresher();
+    request.await.unwrap().unwrap();
+    eventually("the background refresh after the request's", || {
+        expiry(&r.svc) > first_expiry
+    })
+    .await;
+    assert_eq!(refreshes(&r.auth), 2);
+    assert!(!r.auth.reuse_detected());
+    r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn a_dropped_caller_keeps_the_rotated_value() {
+    let r = rig().await;
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    r.auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
+    r.auth.set_refresh_delay_ms(300);
+    until_due(first_expiry).await;
+    let svc = r.svc.clone();
+    let request = tokio::spawn(async move { svc.register_device(RegisterParams::default()).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // Cancelled mid-refresh (a run cancel, a woken poll).
+    request.abort();
+    eventually("the rotated value stored", || expiry(&r.svc) > first_expiry).await;
+    let v = r.svc.status().unwrap();
+    assert_eq!(v["seat_refreshable"], true);
+    assert_eq!(refreshes(&r.auth), 1);
+    assert!(!r.auth.reuse_detected());
+}
+
+#[tokio::test]
+async fn a_seat_saved_during_a_refresh_wins_and_is_not_reported_refreshable() {
+    let r = rig().await;
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    r.auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
+    r.auth.set_refresh_delay_ms(300);
+    until_due(first_expiry).await;
+    let svc = r.svc.clone();
+    let request = tokio::spawn(async move { svc.register_device(RegisterParams::default()).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    // A seat stored by hand (`tamma ai login --token-stdin`) while the refresh is out.
+    r.svc
+        .set_session(
+            serde_json::from_value(serde_json::json!({"seat_jwt": "h.e30.manual"})).unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.svc.status().unwrap()["seat_refreshable"], false);
+    let _ = request.await.unwrap();
+    // The refresh's answer doesn't overwrite it.
+    let v = r.svc.status().unwrap();
+    assert_eq!(v["seat_refreshable"], false);
+    assert!(v["seat_expires_at_ms"].is_null());
+    assert_eq!(refreshes(&r.auth), 1);
+}
