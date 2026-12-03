@@ -575,6 +575,129 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     daemon.shutdown().await;
 }
 
+/// #247: in a benchmark data folder (unattended origin) the kit, a plain local client without
+/// Tamma Desktop's session, approves Tamma's proposal to start a run and confirms a project's
+/// test command. An agent process never may, not even its own proposal.
+#[tokio::test]
+async fn a_benchmark_kit_approves_a_start_and_confirms_a_test_command() {
+    use tamma_workflows::ports::{ChatReply, ToolCall};
+    let dir = tempfile::Builder::new().prefix("tk").tempdir().unwrap();
+    let root = tamma_core::StateRoot::open(
+        &tamma_core::unattended::init(Some(&dir.path().join("h"))).unwrap(),
+    )
+    .unwrap();
+    let home = Home { dir, root };
+    home.seed_finished_tutorial();
+    let fx = Fx::with_home(home);
+    let repo = fx.home.dir.path().join("shop");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "-b", "main"]);
+    git(&repo, &["config", "user.name", "Test"]);
+    git(&repo, &["config", "user.email", "test@example.invalid"]);
+    std::fs::write(repo.join("sum.js"), "module.exports = () => 0;").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
+    );
+    let folder = std::fs::canonicalize(&repo).unwrap();
+    let daemon = fx.start().await;
+    let mut kit = Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    // Desktop's session sets the scene; everything after is the kit's.
+    let mut setup = client(&daemon).await;
+    call(
+        &mut setup,
+        "thread.create",
+        json!({"project_id":"shop", "title":"Shop utilities","repo_path":folder}),
+    )
+    .await;
+    call(&mut setup, "governance.dial.set", json!({"value":100})).await;
+    let propose = |fx: &Fx| {
+        fx.chat.push(ChatReply {
+            text: String::new(),
+            tool_calls: vec![ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id":"adl.issue-to-pr","brief":"Fix sum","test_command":["node","--test"]}),
+            }],
+            provider_instance_id: None,
+            output_tokens: 3,
+        });
+    };
+    propose(&fx);
+    let chat = call(
+        &mut kit,
+        "orc.chat",
+        json!({"text":"Fix sum","project_id":"shop"}),
+    )
+    .await;
+    let proposal = &chat["tool_results"][0];
+    assert_eq!(proposal["status"], "approval_required", "{chat}");
+    let approve = json!({"proposal_id":proposal["proposal_id"],"project_id":"shop"});
+
+    // An agent process (this test process plays one) never approves, Desktop session or not.
+    let agent = daemon.agent_pids().register(std::process::id());
+    for c in [&mut kit, &mut setup] {
+        let e = call_err(c, "orc.approve_start", approve.clone()).await;
+        assert_eq!(stable(&e), Some(tammad::CODE_AGENT_FORBIDDEN));
+        let e = call_err(
+            c,
+            "config.set_local",
+            json!({"repo_path":folder,"scope":"runtime","path":"project.test_command","value":["node","--test"]}),
+        )
+        .await;
+        assert_eq!(stable(&e), Some(tammad::CODE_AGENT_FORBIDDEN));
+    }
+    drop(agent);
+
+    let started = call(&mut kit, "orc.approve_start", approve).await;
+    assert_eq!(started["project_id"], "shop");
+    let db =
+        rusqlite::Connection::open(fx.home.root.path().join("workflows/workflows.sqlite")).unwrap();
+    let raw: String = db
+        .query_row(
+            "SELECT params FROM workflows WHERE workflow_id=?1",
+            [started["workflow_id"].as_str().unwrap()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let params: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(params["test_command"], json!(["node", "--test"]));
+
+    // The test command, confirmed for this project in Tamma's own settings only.
+    call(
+        &mut kit,
+        "config.set_local",
+        json!({"repo_path":folder,"scope":"runtime","path":"project.test_command","value":["node","--test"]}),
+    )
+    .await;
+    let resolved = call(
+        &mut kit,
+        "config.resolve",
+        json!({"repo_path":folder,"section":"project"}),
+    )
+    .await;
+    assert_eq!(
+        resolved["value"]["test_command"],
+        json!(["node", "--test"]),
+        "{resolved}"
+    );
+    assert!(
+        !repo.join(".tamma").exists(),
+        "the repository's files are untouched"
+    );
+    // Anything else in the project's settings is still Desktop's.
+    let e = call_err(
+        &mut kit,
+        "config.set_local",
+        json!({"repo_path":folder,"scope":"runtime","path":"project.lint_command","value":["node","--check"]}),
+    )
+    .await;
+    assert_eq!(stable(&e), Some(tammad::CODE_USER_SESSION_REQUIRED));
+    daemon.shutdown().await;
+}
+
 #[tokio::test]
 async fn ac5_dial_floor_and_competing_task_view_cas() {
     let fx = Fx::new();

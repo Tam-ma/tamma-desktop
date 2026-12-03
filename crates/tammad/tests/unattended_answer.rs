@@ -1,7 +1,8 @@
-//! #207 / #216: in a benchmark data folder (unattended origin: a kit's marker or seal, decided
-//! once at daemon start) a plain local client may answer a Tamma AI question
-//! (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`) or a workflow gate
-//! (`task.respond`) without Tamma Desktop. Agent processes never may, Desktop folders still
+//! #207 / #216 / #247: in a benchmark data folder (unattended origin: a kit's marker or seal,
+//! decided once at daemon start) a plain local client may answer a Tamma AI question
+//! (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`), a workflow gate
+//! (`task.respond`), Tamma's proposal to start a run (`orc.approve_start`) or confirm a
+//! project's test command (`config.set_local project.test_command`) without Tamma Desktop. Agent processes never may, Desktop folders still
 //! need Desktop's session, and a seal file written after start opens nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,10 +16,19 @@ fn answer() -> Value {
     json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve"})
 }
 
-/// A tool approval and a workflow gate that do not exist: the gate decides before the method
-/// finds that out.
-fn other_answers() -> [(&'static str, Value); 2] {
+/// A tool approval, a workflow gate and a start proposal that do not exist, and a test command
+/// for a folder that does not: the gate decides before the method finds that out.
+fn other_answers() -> [(&'static str, Value); 4] {
     [
+        (
+            "orc.approve_start",
+            json!({"project_id": "p-missing", "proposal_id": "m-missing"}),
+        ),
+        (
+            "config.set_local",
+            json!({"repo_path": "/nonexistent-project", "scope": "runtime",
+                "path": "project.test_command", "value": ["node", "--test"]}),
+        ),
         (
             "provider.turn.approval.respond",
             json!({"turn_id": "turn-missing", "request_id": "req-1", "decision": "allow_once"}),

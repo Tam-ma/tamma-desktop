@@ -363,7 +363,7 @@ pub(crate) async fn enforce_if_required(
     }
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
-        UserSessionKind::None if unattended_answer_allowed(state, method) => Ok(()),
+        UserSessionKind::None if unattended_answer_allowed(state, method, raw) => Ok(()),
         // The benchmark kit (a plain local client, already known not to be an agent) starts
         // its runs in a benchmark folder; the decision service refuses them anywhere else.
         UserSessionKind::None if state.unattended_origin && action == BENCHMARK_RUN_ACTION => {
@@ -453,19 +453,54 @@ fn only_keys(raw: Option<&Value>, allowed: &[&str]) -> bool {
 }
 
 /// Whether a plain local client, already known not to be an agent process (checked above),
-/// may answer without Tamma Desktop (#207, #216): a Tamma AI question (`brain.run.respond`),
-/// a tool approval (`provider.turn.approval.respond`) or a workflow task (`task.respond`).
-/// Only when this daemon started in a data folder of unattended origin (the benchmark kit,
-/// before or after its runs started), decided at start ([`ServerState::unattended_origin`]),
-/// never from files now. Which tasks such a client may answer is decided inside the answer's
-/// own transaction (`Workflows::task_respond_from`, an allowlist of kinds), never here: a
-/// separate read before it would race the card being created.
-fn unattended_answer_allowed(state: &ServerState, method: &str) -> bool {
+/// may answer without Tamma Desktop (#207, #216, #247): a Tamma AI question
+/// (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`), a workflow task
+/// (`task.respond`), Tamma's proposal to start a run (`orc.approve_start`) or a project's test
+/// command ([`unattended_test_command`]). Only when this daemon started in a data folder of
+/// unattended origin (the benchmark kit, before or after its runs started), decided at start
+/// ([`ServerState::unattended_origin`]), never from files now. Which tasks such a client may
+/// answer is decided inside the answer's own transaction (`Workflows::task_respond_from`, an
+/// allowlist of kinds), never here: a separate read before it would race the card being
+/// created. A start proposal is read the same way, inside `orc.approve_start`, and only a
+/// `start.proposal` row of that project can be approved.
+fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Value>) -> bool {
     state.unattended_origin
-        && matches!(
-            method,
-            "brain.run.respond" | "provider.turn.approval.respond" | "task.respond"
-        )
+        && match method {
+            "brain.run.respond" | "provider.turn.approval.respond" | "task.respond" => true,
+            // `tamma unattended approve-start`: exactly what Desktop's "Start" sends.
+            "orc.approve_start" => {
+                only_keys(raw, &["project_id", "proposal_id"])
+                    && ["project_id", "proposal_id"].iter().all(|k| {
+                        raw.and_then(|v| v.get(*k))
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty())
+                    })
+            }
+            "config.set_local" => unattended_test_command(raw),
+            _ => false,
+        }
+}
+
+/// `tamma unattended test-command`: confirms one project's test command, as the person does
+/// when they confirm it (`config.set_local project.test_command`, Tamma's own runtime settings
+/// for that project folder). Only that key, a project folder, and a non-empty command line;
+/// never another setting, a repository's file, or a lint, build or preview command.
+fn unattended_test_command(raw: Option<&Value>) -> bool {
+    let field = |k: &str| raw.and_then(|v| v.get(k)).filter(|v| !v.is_null());
+    only_keys(raw, &["path", "value", "repo_path", "scope"])
+        && field("path").and_then(Value::as_str) == Some("project.test_command")
+        && field("repo_path")
+            .and_then(Value::as_str)
+            .is_some_and(|p| !p.trim().is_empty())
+        // Required: without it a project folder means the repository's own `local.toml`.
+        && field("scope").and_then(Value::as_str) == Some("runtime")
+        && field("value").and_then(Value::as_array).is_some_and(|argv| {
+            !argv.is_empty()
+                && argv.len() <= 64
+                && argv
+                    .iter()
+                    .all(|a| a.as_str().is_some_and(|a| !a.is_empty() && !a.contains('\0')))
+        })
 }
 
 fn user_session_required(action: &str) -> RpcError {
@@ -1452,6 +1487,132 @@ mod tests {
         }
         // Reading what is waiting stays open.
         assert!(required_action("brain.run.pending", None).is_none());
+    }
+
+    /// #247: in a folder of unattended origin a plain client (never an agent) may approve
+    /// Tamma's start proposal and confirm a project's test command, in exactly the shape
+    /// `tamma unattended` sends; anywhere else, in any other shape, only Tamma Desktop may.
+    #[tokio::test]
+    async fn unattended_clients_approve_starts_and_confirm_test_commands() {
+        let dir = tempfile::Builder::new().prefix("gs").tempdir().unwrap();
+        let root = tamma_core::StateRoot::open(dir.path()).unwrap();
+        let store = tamma_store::Store::open(&root, Default::default()).unwrap();
+        let mut state = ServerState::new(
+            store,
+            root,
+            tokio_util::sync::CancellationToken::new(),
+            std::time::Duration::from_secs(5),
+        );
+        let me = std::process::id();
+        let peer = |user_session| Peer {
+            principal: tamma_core::PrincipalId::local_user("test"),
+            pid: Some(me),
+            consent_surface: false,
+            user_session,
+        };
+        let code = |e: RpcError| e.data.and_then(|d| d["code"].as_str().map(str::to_owned));
+        let start = json!({"project_id": "p1", "proposal_id": "m-1"});
+        let test = json!({"repo_path": "/work/p1", "scope": "runtime",
+            "path": "project.test_command", "value": ["node", "--test"]});
+        let allowed = [("orc.approve_start", &start), ("config.set_local", &test)];
+
+        // An ordinary folder: only Tamma Desktop.
+        for (method, params) in allowed {
+            let err =
+                enforce_if_required(&state, &peer(UserSessionKind::None), method, Some(params))
+                    .await
+                    .expect_err("a plain client outside an unattended folder");
+            assert_eq!(
+                code(err).as_deref(),
+                Some(CODE_USER_SESSION_REQUIRED),
+                "{method}"
+            );
+        }
+
+        state.unattended_origin = true;
+        for (method, params) in allowed {
+            enforce_if_required(&state, &peer(UserSessionKind::None), method, Some(params))
+                .await
+                .unwrap_or_else(|e| panic!("{method}: {e:?}"));
+        }
+        let refused = [
+            ("orc.approve_start", json!({"project_id": "p1"})),
+            (
+                "orc.approve_start",
+                json!({"project_id": "p1", "proposal_id": ""}),
+            ),
+            (
+                "orc.approve_start",
+                json!({"project_id": "p1", "proposal_id": 7}),
+            ),
+            (
+                "orc.approve_start",
+                json!({"project_id": "p1", "proposal_id": "m-1", "test_command": ["sh"]}),
+            ),
+            // The repository's own file, another command or setting, a bad command line.
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "path": "project.test_command", "value": ["node"]}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "local", "path": "project.test_command", "value": ["node"]}),
+            ),
+            (
+                "config.set_local",
+                json!({"scope": "runtime", "path": "project.test_command", "value": ["node"]}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "path": "project.lint_command", "value": ["node"]}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "path": "config.autonomy", "value": 100}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "path": "project.test_command", "value": []}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "path": "project.test_command", "value": "node --test"}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "path": "project.test_command", "value": ["node", ""]}),
+            ),
+            (
+                "config.set_local",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "path": "project.test_command", "value": ["node"], "expected_generation": 1}),
+            ),
+            (
+                "config.reset_section",
+                json!({"repo_path": "/work/p1", "scope": "runtime", "section": "project.test_command"}),
+            ),
+        ];
+        for (n, (method, params)) in refused.iter().enumerate() {
+            let err =
+                enforce_if_required(&state, &peer(UserSessionKind::None), method, Some(params))
+                    .await
+                    .expect_err("only the exact shape");
+            assert_eq!(
+                code(err).as_deref(),
+                Some(CODE_USER_SESSION_REQUIRED),
+                "refused row #{n}"
+            );
+        }
+        // An agent never may, even holding a Desktop session: it must not approve its own
+        // proposal or confirm the command it proposed.
+        let _guard = state.agent_pids.register(me);
+        for (method, params) in allowed {
+            for session in [UserSessionKind::None, UserSessionKind::DesktopCapability] {
+                let err = enforce_if_required(&state, &peer(session), method, Some(params))
+                    .await
+                    .expect_err("an agent must not answer");
+                assert_eq!(code(err).as_deref(), Some(CODE_AGENT_FORBIDDEN), "{method}");
+            }
+        }
     }
 
     /// #216: the setup calls open in an unattended folder only in the shape `tamma

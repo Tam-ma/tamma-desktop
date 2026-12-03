@@ -10,6 +10,9 @@
 #[cfg(test)]
 mod env_tests;
 mod model_size;
+#[cfg(test)]
+#[cfg(unix)]
+mod quiet_check_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -2796,6 +2799,16 @@ impl ProviderHub {
         self.build_context(inst, true)
     }
 
+    /// [`Self::context`] for a quiet check only: a sign-in status command, a model list, a
+    /// version check or capabilities (no model, prompt or tools). Its processes are tracked
+    /// but never seal an unattended data folder (#246): reading the roles or adding an
+    /// account is still setup. Never used for a turn, a sign-in or an agent session.
+    fn quiet_context(&self, inst: &ProviderInstance) -> Result<DriverContext, HubError> {
+        let mut ctx = self.context(inst)?;
+        ctx.agent_pids = ctx.agent_pids.for_quiet_checks();
+        Ok(ctx)
+    }
+
     /// The same context without any secret: the keychain is never read, and no API key or
     /// secret variable is in the environment. For anything that may run a program the request
     /// names (detection) or that only signs in (the sign-in terminal).
@@ -3117,7 +3130,7 @@ impl ProviderHub {
     /// Re-reads one account's sign-in status and records its identity (after sign-in or when
     /// independence must be decided). Runs the harness's quiet status command.
     pub fn refresh_identity(&self, id: &str) {
-        let Ok((inst, ctx)) = self.live_context(id) else {
+        let Ok((inst, ctx)) = self.live_quiet_context(id) else {
             return;
         };
         if self.acp_verified(&ctx) {
@@ -3736,7 +3749,7 @@ impl ProviderHub {
         let (inst, ctx) = {
             let inner = self.lock();
             let inst = inner.state.registry.live(id)?.clone();
-            let ctx = self.context(&inst);
+            let ctx = self.quiet_context(&inst);
             (inst, ctx)
         };
         let driver = self.factory.driver(&inst);
@@ -4680,7 +4693,7 @@ impl ProviderHub {
         if !inst.admissible() || inst.billing != Billing::Subscription {
             return false;
         }
-        let Ok(ctx) = self.context(inst) else {
+        let Ok(ctx) = self.quiet_context(inst) else {
             return false;
         };
         let signed_in = self.acp_verified(&ctx) || {
@@ -6663,6 +6676,14 @@ impl ProviderHub {
         Ok((inst, ctx))
     }
 
+    /// [`Self::live_context`] for a quiet check (see [`Self::quiet_context`]).
+    fn live_quiet_context(&self, id: &str) -> Result<(ProviderInstance, DriverContext), HubError> {
+        let inner = self.lock();
+        let inst = inner.state.registry.live(id)?.clone();
+        let ctx = self.quiet_context(&inst)?;
+        Ok((inst, ctx))
+    }
+
     /// [`Self::live_context`] without any secret (see [`Self::context_without_secrets`]).
     fn live_context_without_secrets(
         &self,
@@ -6727,7 +6748,7 @@ impl ProviderHub {
     /// `provider.account.setup.check`: explicit binary / profile / auth / endpoint check with
     /// the recommended ToS-safe setup steps. Read-only: it never changes the instance state.
     pub fn setup_check(&self, id: &str) -> Result<Value, HubError> {
-        let (inst, ctx) = self.live_context(id)?;
+        let (inst, ctx) = self.live_quiet_context(id)?;
         let driver = self.factory.driver(&inst);
         let health = driver.health(&ctx);
         let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
@@ -7157,7 +7178,7 @@ impl ProviderHub {
         let inst = self.lock().state.registry.live(id)?.clone();
         let driver = self.factory.driver(&inst);
         let result = self
-            .context(&inst)
+            .quiet_context(&inst)
             .map_err(|_| ErrorKind::Unavailable)
             .and_then(|ctx| driver.discover_models(&ctx).map_err(|e| e.kind));
         let (mut models, error) = match result.map(|models| sanitize_catalog(&models)) {

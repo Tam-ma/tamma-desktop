@@ -1343,6 +1343,9 @@ impl CodexDriver {
     }
 
     fn acquire(&self, ctx: &DriverContext, cancel: &TurnControl) -> Result<Acquire, ProviderError> {
+        // Also before a pooled process is reused: a quiet check may have started it without
+        // sealing (#246), and a turn must not run on it before the folder is sealed.
+        ProviderError::seal_before_launch(&ctx.agent_pids)?;
         let launch = Self::app_server_launch(ctx);
         let slot = pool_slot(&ctx.instance, &launch);
         if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
