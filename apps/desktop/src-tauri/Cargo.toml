@@ -44,7 +44,7 @@ rustix = { version = "1", features = ["fs"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 # Native folder picker that can list hidden account folders (the dialog plugin cannot).
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSOpenPanel", "NSSavePanel", "NSPanel", "NSWindow", "NSResponder", "NSButton", "NSControl", "NSView", "NSAccessibilityProtocols"] }
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.dependencies]

@@ -10,7 +10,7 @@
  * Close is always a close *request* (`getCurrentWindow().close()`), so the host
  * can ask about running agents first. Nothing here destroys the window or exits.
  */
-import { isTauri } from "@tauri-apps/api/core";
+import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isMacPlatform } from "../keybindings";
 
@@ -25,6 +25,18 @@ export interface WindowController {
   close(): Promise<void>;
   isMaximized(): Promise<boolean>;
   isFullscreen(): Promise<boolean>;
+  /**
+   * Name the OS-drawn window buttons (macOS traffic lights) for accessibility
+   * clients, in the UI's language. Absent where the app draws its own buttons.
+   */
+  labelButtons?(labels: WindowButtonLabels): Promise<void>;
+}
+
+/** Accessible names for the native close / minimize / zoom buttons. */
+export interface WindowButtonLabels {
+  close: string;
+  minimize: string;
+  zoom: string;
 }
 
 export function platformFromUserAgent(userAgent: string): Exclude<ChromePlatform, "browser"> {
@@ -45,8 +57,10 @@ const BROWSER_CONTROLLER: WindowController = {
 /** The real controller: the current Tauri window, or a no-op outside the native shell. */
 export function nativeWindowController(userAgent = typeof navigator === "undefined" ? "" : navigator.userAgent): WindowController {
   if (!isTauri()) return BROWSER_CONTROLLER;
+  const platform = platformFromUserAgent(userAgent);
   return {
-    platform: platformFromUserAgent(userAgent),
+    platform,
+    ...(platform === "macos" ? { labelButtons: (labels: WindowButtonLabels) => invoke<void>("label_window_buttons", { labels }) } : {}),
     minimize: () => getCurrentWindow().minimize(),
     toggleMaximize: () => getCurrentWindow().toggleMaximize(),
     close: () => getCurrentWindow().close(),
@@ -95,6 +109,14 @@ export class WindowChromeStore {
     this.platform = "browser";
     this.maximized = false;
     this.fullscreen = false;
+  }
+
+  /**
+   * Give the native window buttons their names (macOS). Call again when the
+   * language changes. A failure only loses the names, so it is not surfaced.
+   */
+  async labelNativeButtons(labels: WindowButtonLabels): Promise<void> {
+    await this.controller.labelButtons?.(labels).catch(() => {});
   }
 
   async refresh(): Promise<void> {

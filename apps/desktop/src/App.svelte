@@ -81,6 +81,12 @@
     if (daemon.isLive) untrack(() => void tutorial.refresh().then(() => tutorial.autoOpen()));
   });
 
+  // The macOS traffic lights are native; name them in the UI's language (#240).
+  $effect(() => {
+    const labels = { close: i18n.t("window.close"), minimize: i18n.t("window.minimize"), zoom: i18n.t("window.zoom") };
+    if (windowChrome.platform === "macos") untrack(() => void windowChrome.labelNativeButtons(labels));
+  });
+
   onMount(() => {
     const offEffects = wireEffects(daemon, ui);
     const offChrome = windowChrome.attach(chrome ?? nativeWindowController());
