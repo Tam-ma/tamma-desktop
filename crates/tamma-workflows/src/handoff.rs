@@ -78,14 +78,18 @@ pub trait ProjectHost: Send + Sync + std::fmt::Debug {
     fn project_thread(&self, project_id: &str) -> Result<Option<String>>;
     /// Makes registered project `project_id`'s folder (`folder`) a Git repository: `git init`
     /// only, refused inside a repository or where a `.git` already is. Only when the person
-    /// asked for one (`git.init`).
-    fn init_git(&self, project_id: &str, folder: &std::path::Path) -> Result<()> {
+    /// asked for one (`git.init`). `Ok(false)`: the folder already is a Git repository (left
+    /// as it is).
+    fn init_git(&self, project_id: &str, folder: &std::path::Path) -> Result<bool> {
+        use tamma_git::init::InitError;
         let _ = project_id;
-        let git = tamma_git::Git::system().map_err(|_| {
-            WorkflowError::invalid(tamma_git::init::InitError::GitUnavailable.to_string())
-        })?;
-        tamma_git::init::init_repository(&git, folder)
-            .map_err(|e| WorkflowError::invalid(e.to_string()))
+        let git = tamma_git::Git::system()
+            .map_err(|_| WorkflowError::invalid(InitError::GitUnavailable.to_string()))?;
+        match tamma_git::init::init_repository(&git, folder) {
+            Ok(()) => Ok(true),
+            Err(InitError::AlreadyGit) => Ok(false),
+            Err(e) => Err(WorkflowError::invalid(e.to_string())),
+        }
     }
 }
 
@@ -622,14 +626,18 @@ impl Workflows {
             .map_err(fixed("Could not add that folder as a project."))?;
         // A Git repository only when the person asked for one (`git`, gated on `git.init`).
         // The project is added either way; a refused `git init` is reported, not undone.
-        let git_error = if a.git {
-            host.init_git(&p.id, &p.workspace_root)
-                .err()
-                .map(|e| e.message)
-        } else {
-            None
-        };
-        let git = a.git && git_error.is_none();
+        // A folder that already is a Git repository is what was asked for: said plainly.
+        let (git, git_error, git_note) =
+            match a.git.then(|| host.init_git(&p.id, &p.workspace_root)) {
+                None => (false, None, None),
+                Some(Ok(true)) => (true, None, None),
+                Some(Ok(false)) => (
+                    true,
+                    None,
+                    Some("This folder was already a Git repository, so Tamma left it as it was."),
+                ),
+                Some(Err(e)) => (false, Some(e.message), None),
+            };
         self.tx(|tx| {
             ev(
                 "ORC.PROJECT.CREATED",
@@ -642,6 +650,9 @@ impl Workflows {
             json!({"id": p.id, "title": p.title, "workspaceRoot": p.workspace_root, "git": git});
         if let Some(e) = git_error {
             out["gitError"] = json!(e);
+        }
+        if let Some(note) = git_note {
+            out["gitNote"] = json!(note);
         }
         Ok(out)
     }

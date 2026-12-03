@@ -43,6 +43,7 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   "PROJECT.INSIDE_REPOSITORY": "project.git.error.insideRepo",
   "PROJECT.GIT_INIT_FAILED": "project.git.error.init",
   "PROJECT.FOLDER_REFUSED": "project.add.folderRefused",
+  "PROJECT.GIT_UNREADABLE": "project.add.gitUnreadable",
   "GIT.CLONE_TIMEOUT": "project.git.error.timeout",
   "GIT.NOT_FOUND": "project.git.error.notFound",
   "GIT.AUTH": "project.git.error.auth",

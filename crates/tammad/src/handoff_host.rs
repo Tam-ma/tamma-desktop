@@ -148,15 +148,18 @@ impl ProjectHost for ThreadsHost {
 
     /// The same `project.git_init` the person's own click in Desktop runs: the folder checks,
     /// `git init` only, and the events that light up the project's Git features.
-    fn init_git(&self, project_id: &str, _folder: &Path) -> tamma_workflows::Result<()> {
-        self.threads
-            .call(
-                "project.git_init",
-                PRINCIPAL,
-                json!({"project_id": project_id}),
-            )
-            .map(|_| ())
-            .map_err(err)
+    fn init_git(&self, project_id: &str, _folder: &Path) -> tamma_workflows::Result<bool> {
+        match self.threads.call(
+            "project.git_init",
+            PRINCIPAL,
+            json!({"project_id": project_id}),
+        ) {
+            Ok(_) => Ok(true),
+            Err(e) if e.stable_code() == Some(tamma_git::init::InitError::AlreadyGit.code()) => {
+                Ok(false)
+            }
+            Err(e) => Err(err(e)),
+        }
     }
 }
 

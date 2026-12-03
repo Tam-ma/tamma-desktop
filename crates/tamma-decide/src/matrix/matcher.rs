@@ -10044,6 +10044,30 @@ fn classify_bash_segment(
         facts.set("sandbox", "verified");
     }
     infer_bash_facts(cmd0, argv, eff_ctx, &mut facts);
+    // `git init` (`git.init`) is in the run's own folder only when it runs exactly there: no
+    // git global option before `init` (`-C`, `--git-dir`, `--work-tree`, `-c`, …), no
+    // `env -C`, the folder is the run root itself (not a subfolder, not `.git`), and it has no
+    // `.git` yet. Anything else is `outside`, whatever the caller supplied.
+    if cmd0 == "git" && argv.get(1).map(String::as_str) == Some("init") {
+        let plain = stripped.argv.get(1).map(String::as_str) == Some("init")
+            && stripped.chdir_override.is_none()
+            && peeled_git
+                .as_ref()
+                .is_none_or(|p| p.cwd_override.is_none() && !p.explicit_dir_outside);
+        let here = eff_ctx
+            .cwd
+            .as_deref()
+            .or(eff_ctx.run_root.as_deref())
+            .map(normalize_path);
+        let root = eff_ctx.run_root.as_deref().map(normalize_path);
+        let exact = plain
+            && here.is_some()
+            && here == root
+            && root
+                .as_deref()
+                .is_some_and(|r| std::fs::symlink_metadata(r.join(".git")).is_err());
+        facts.set("path.scope", if exact { "run" } else { "outside" });
+    }
     if !facts.contains_key("path.scope") {
         if let Some(cwd_p) = eff_ctx.cwd.as_deref().or(eff_ctx.run_root.as_deref()) {
             let cwd_res = ResolvedPath {
@@ -13548,23 +13572,6 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                     }
                     if let Some(sc) = worst {
                         facts.set("path.scope", sc);
-                    }
-                }
-            }
-            Some("init") => {
-                // `git init` makes a repository in the folder it runs in (a directory operand
-                // never matches `git.init`'s form). That folder is the `path.scope`.
-                if !facts.contains_key("path.scope") {
-                    if let Some(c) = cwd {
-                        let here = ResolvedPath {
-                            path: normalize_path(c),
-                            raw_joined: c.to_path_buf(),
-                            unplaceable: false,
-                            expanded_raw: c.to_string_lossy().into_owned(),
-                        };
-                        if let Some(sc) = infer_path_scope(&here, ctx) {
-                            facts.set("path.scope", sc);
-                        }
                     }
                 }
             }

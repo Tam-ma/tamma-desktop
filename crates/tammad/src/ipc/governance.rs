@@ -334,6 +334,10 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             || ty.starts_with("TASK.GATE.")
             // Only the daemon records a project's Jev reasoning change (#245).
             || ty.starts_with("PROJECT.JEV_REASONING.")
+            // Only the daemon records a project's registration and its Git repository being
+            // made: a forged one would light up Git features for a folder without Git.
+            || ty.starts_with("PROJECT.REGISTRATION.")
+            || ty.starts_with("PROJECT.GIT.")
     })
 }
 
@@ -967,6 +971,16 @@ mod tests {
             Some(&json!({"events": [{"type": "PROJECT.JEV_REASONING.CHANGED"}]}))
         )
         .is_some());
+        for reserved in ["PROJECT.GIT.INITIALIZED", "PROJECT.REGISTRATION.RECORDED"] {
+            assert!(
+                required_action(
+                    "command.submit",
+                    Some(&json!({"events": [{"type": "THREAD.NOTE.ADDED"}, {"type": reserved}]}))
+                )
+                .is_some(),
+                "{reserved}"
+            );
+        }
         assert!(required_action(
             "command.submit",
             Some(&json!({"events": [{"type": "WORKFLOW.START.COMPLETED"}]}))

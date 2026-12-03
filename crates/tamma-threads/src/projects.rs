@@ -330,8 +330,11 @@ impl Threads {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let git = tamma_git::Git::system()
             .map_err(|_| coded(tamma_git::init::InitError::GitUnavailable))?;
-        // Already a repository, or inside one: say which, before the folder checks (which
-        // would call a `.git` unreadable).
+        // Already a repository (a `.git` folder, file or link, or a bare layout), or inside one:
+        // say which, before the folder checks (which would call a `.git` unreadable).
+        if tamma_git::init::already_git(&folder) {
+            return Err(coded(tamma_git::init::InitError::AlreadyGit));
+        }
         if let Ok(repo) = tamma_git::RepoIdentity::discover(&git, &folder) {
             return Err(coded(if repo.toplevel == folder {
                 tamma_git::init::InitError::AlreadyGit

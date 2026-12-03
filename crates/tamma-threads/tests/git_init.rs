@@ -189,3 +189,76 @@ fn refuses_the_home_folder_and_tammas_data_folder() {
     assert!(!home.join(".git").exists());
     assert!(fx.events_of("PROJECT.GIT.INITIALIZED").is_empty());
 }
+
+#[test]
+fn refuses_a_hidden_folder_a_drive_root_a_bare_repository_and_a_dot_git_file() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let (_keep, root) = visible();
+
+    // A hidden folder: registered while it was a repository, its `.git` gone since.
+    let hidden = root.join(".private").join("app");
+    std::fs::create_dir_all(&hidden).unwrap();
+    common::git(&hidden, &["init", "-q"]);
+    let hidden_id = add(&t, &hidden);
+    std::fs::remove_dir_all(hidden.join(".git")).unwrap();
+    assert_eq!(
+        err_code(&t, "project.git_init", json!({"project_id": hidden_id})),
+        "PROJECT.FOLDER_REFUSED"
+    );
+    assert!(!hidden.join(".git").exists());
+
+    // The top of a drive (a registration Tamma would never make, written straight in).
+    let drive = root.ancestors().last().unwrap().to_path_buf();
+    let db = rusqlite::Connection::open(fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute(
+        "INSERT INTO projects (id, name, path) VALUES ('p-drive', 'drive', ?1)",
+        [drive.to_string_lossy()],
+    )
+    .unwrap();
+    assert_eq!(
+        err_code(&t, "project.git_init", json!({"project_id": "p-drive"})),
+        "PROJECT.FOLDER_REFUSED"
+    );
+
+    // A bare repository made in a registered plain folder: already Git, left as it is.
+    let bare = root.join("bare");
+    std::fs::create_dir_all(&bare).unwrap();
+    let bare_id = add(&t, &bare);
+    common::git(&bare, &["init", "-q", "--bare"]);
+    assert_eq!(
+        err_code(&t, "project.git_init", json!({"project_id": bare_id})),
+        "PROJECT.ALREADY_GIT"
+    );
+    assert!(!bare.join(".git").exists());
+
+    // A `.git` file (a linked worktree's): already Git, never touched.
+    let linked = root.join("linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    let linked_id = add(&t, &linked);
+    std::fs::write(linked.join(".git"), "gitdir: /nowhere/at/all\n").unwrap();
+    assert_eq!(
+        err_code(&t, "project.git_init", json!({"project_id": linked_id})),
+        "PROJECT.ALREADY_GIT"
+    );
+    assert_eq!(
+        std::fs::read_to_string(linked.join(".git")).unwrap(),
+        "gitdir: /nowhere/at/all\n"
+    );
+    // And a `.git` link to a folder elsewhere.
+    #[cfg(unix)]
+    {
+        let pointed = root.join("pointed");
+        let target = root.join("target");
+        std::fs::create_dir_all(&pointed).unwrap();
+        std::fs::create_dir_all(&target).unwrap();
+        let pointed_id = add(&t, &pointed);
+        std::os::unix::fs::symlink(&target, pointed.join(".git")).unwrap();
+        assert_eq!(
+            err_code(&t, "project.git_init", json!({"project_id": pointed_id})),
+            "PROJECT.ALREADY_GIT"
+        );
+        assert_eq!(std::fs::read_dir(&target).unwrap().count(), 0);
+    }
+    assert!(fx.events_of("PROJECT.GIT.INITIALIZED").is_empty());
+}

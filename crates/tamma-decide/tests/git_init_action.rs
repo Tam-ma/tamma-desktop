@@ -17,7 +17,7 @@ fn folders() -> (tempfile::TempDir, PathBuf, MatchContext) {
     let home = base.join("home");
     let state = base.join("tamma-state");
     let project = base.join("work").join("app");
-    for dir in [&home, &state, &project] {
+    for dir in [&home, &state, &project, &project.join("sub")] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let ctx = MatchContext::for_run(&project)
@@ -90,7 +90,33 @@ fn other_shapes_of_git_init_stay_at_85_or_above() {
         "git -c init.templateDir=/tmp/hooks init",
         "git -C .. init",
         "GIT_TEMPLATE_DIR=/tmp/hooks git init",
+        // A folder inside the run (its `.git` included), by `-C` or `cd`.
+        "git -C sub init",
+        "git -C .git init",
+        "git -C . init",
+        "git --git-dir=.git init",
+        "git --work-tree=. init",
+        "cd sub && git init",
+        "cd .git && git init",
+        "env -C sub git init",
     ] {
+        let res = check_shell_command(matrix, &map, &ctx, cmd);
+        assert!(
+            res.classification.level >= 85,
+            "{cmd:?} got {} ({})",
+            res.classification.action_id,
+            res.classification.level
+        );
+    }
+}
+
+#[test]
+fn git_init_where_a_repository_already_is_stays_at_85_or_above() {
+    let (_tmp, project, ctx) = folders();
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    let matrix = shipped_matrix();
+    let map = everyday_fixture_map(matrix);
+    for cmd in ["git init", "git init -q"] {
         let res = check_shell_command(matrix, &map, &ctx, cmd);
         assert!(
             res.classification.level >= 85,
