@@ -380,14 +380,12 @@ fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
     }
 }
 
-/// UNATTENDED HOOK (#207): whether a plain local client, already known not to be an agent
-/// process, may answer a Tamma AI question without Tamma Desktop. Allowed only in an
-/// unattended data folder (the benchmark kit). Until `tamma_core::unattended` from #196 is on
-/// main, this refuses, so answering needs Tamma Desktop.
-fn unattended_answer_allowed(_state: &ServerState, method: &str) -> bool {
-    // TODO(#207): `method == "brain.run.respond" && <state root is an unattended data folder>`.
-    let _ = method;
-    false
+/// Whether a plain local client, already known not to be an agent process (checked above),
+/// may answer a Tamma AI question without Tamma Desktop (#207): only when this daemon started
+/// in a data folder of unattended origin (the benchmark kit, before or after its runs
+/// started). Decided at start ([`ServerState::unattended_origin`]), never from files now.
+fn unattended_answer_allowed(state: &ServerState, method: &str) -> bool {
+    method == "brain.run.respond" && state.unattended_origin
 }
 
 fn user_session_required(action: &str) -> RpcError {

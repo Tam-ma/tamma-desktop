@@ -323,6 +323,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
     server_state.unattended = unattended;
+    // After a Desktop launch removed marker and seal, so a Desktop folder is never of
+    // unattended origin. Computed once here, never re-read per request.
+    server_state.unattended_origin = config.user_session_secret.is_none()
+        && tamma_core::unattended::origin(config.state_root.path());
     if unattended {
         // Setup is over before anything runs: the first agent process, terminal or provider
         // turn seals the folder first, and does not start when sealing fails.
