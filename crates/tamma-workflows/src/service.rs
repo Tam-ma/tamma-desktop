@@ -2,7 +2,7 @@
 //! the effect ports and restart recovery. Every public operation is synchronous (the daemon
 //! calls it from blocking threads); database transactions are short and never span an effect.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::Duration;
@@ -291,9 +291,10 @@ pub struct Workflows {
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
-    /// Requirements runs whose server-side cancel is being sent right now, so a resume that
-    /// overlaps it (startup and a thread opening) does not send the same cancel twice.
-    pub(crate) requirements_cancels_in_flight: Mutex<HashSet<String>>,
+    /// Requirements runs whose server-side cancel is being sent right now → "asked again
+    /// meanwhile". An overlapping resume or a newer token marks the run instead of sending the
+    /// same cancel twice; the sender goes round again with the token stored then.
+    pub(crate) requirements_cancels_in_flight: Mutex<HashMap<String, bool>>,
     /// The Brain's `desktop-debug` and `desktop-coding` backends (installed when signed in).
     pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
 }
@@ -338,7 +339,7 @@ impl Workflows {
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
             requirements_brain: Mutex::new(None),
-            requirements_cancels_in_flight: Mutex::new(HashSet::new()),
+            requirements_cancels_in_flight: Mutex::new(HashMap::new()),
             dev_brain: Mutex::new(Vec::new()),
         })
     }
