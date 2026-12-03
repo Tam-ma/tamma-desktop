@@ -3947,6 +3947,10 @@ impl Workflows {
         plan_stage: &str,
         test_spec_stage: &str,
     ) -> Result<Step> {
+        // The test command stage: a run needs a confirmed test command before it implements.
+        if let Some(step) = self.test_command_gate(wf)? {
+            return Ok(step);
+        }
         if let Some(step) = self.action_gate(
             wf,
             stage_id,

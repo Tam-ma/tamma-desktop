@@ -3687,6 +3687,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "shlex",
  "tamma-computer-use",
  "tamma-connectors",
  "tamma-core",

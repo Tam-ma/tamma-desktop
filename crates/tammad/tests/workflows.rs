@@ -595,10 +595,10 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
 }
 
 /// #247: in a benchmark data folder (unattended origin) the kit, a plain local client without
-/// Tamma Desktop's session, approves Tamma's proposal to start a run and confirms a project's
-/// test command. An agent process never may, not even its own proposal.
+/// Tamma Desktop's session, approves Tamma's proposal to start a run, and never sets a
+/// project's test command itself. An agent process never may, not even its own proposal.
 #[tokio::test]
-async fn a_benchmark_kit_approves_a_start_and_confirms_a_test_command() {
+async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
     let dir = tempfile::Builder::new().prefix("tk").tempdir().unwrap();
     let root = tamma_core::StateRoot::open(
@@ -684,36 +684,21 @@ async fn a_benchmark_kit_approves_a_start_and_confirms_a_test_command() {
     let params: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(params["test_command"], json!(["node", "--test"]));
 
-    // The test command, confirmed for this project in Tamma's own settings only.
-    call(
-        &mut kit,
-        "config.set_local",
-        json!({"repo_path":folder,"scope":"runtime","path":"project.test_command","value":["node","--test"]}),
-    )
-    .await;
-    let resolved = call(
-        &mut kit,
-        "config.resolve",
-        json!({"repo_path":folder,"section":"project"}),
-    )
-    .await;
-    assert_eq!(
-        resolved["value"]["test_command"],
-        json!(["node", "--test"]),
-        "{resolved}"
-    );
-    assert!(
-        !repo.join(".tamma").exists(),
-        "the repository's files are untouched"
-    );
-    // Anything else in the project's settings is still Desktop's.
-    let e = call_err(
-        &mut kit,
-        "config.set_local",
-        json!({"repo_path":folder,"scope":"runtime","path":"project.lint_command","value":["node","--check"]}),
-    )
-    .await;
-    assert_eq!(stable(&e), Some(tammad::CODE_USER_SESSION_REQUIRED));
+    // The project's settings are Desktop's: a kit never sets a test command itself (the person
+    // answers Tamma's question), nor anything else.
+    for path in ["project.test_command", "project.lint_command"] {
+        let e = call_err(
+            &mut kit,
+            "config.set_local",
+            json!({"repo_path":folder,"scope":"runtime","path":path,"value":["node","--check"]}),
+        )
+        .await;
+        assert_eq!(
+            stable(&e),
+            Some(tammad::CODE_USER_SESSION_REQUIRED),
+            "{path}"
+        );
+    }
     daemon.shutdown().await;
 }
 

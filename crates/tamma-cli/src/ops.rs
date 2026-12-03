@@ -1258,7 +1258,11 @@ fn run_rows(runs: &[Value]) -> String {
 
 fn run_exit(status: &str) -> Exit {
     match status {
-        "completed" | "running" | "awaiting_children" | "awaiting_human" => Exit::Ok,
+        "completed"
+        | "running"
+        | "awaiting_children"
+        | "awaiting_human"
+        | "awaiting_test_command" => Exit::Ok,
         "escalated" => Exit::Governance,
         "suspended" => Exit::Unavailable,
         "cancelled" => Exit::Interrupted,
@@ -1473,6 +1477,7 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 labels,
                 language: _,
                 wait,
+                no_person,
             } => {
                 let mut issue = json!({"title": title});
                 if let Some(sm) = summary {
@@ -1490,11 +1495,27 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                             "issue": issue,
                             "client_request_id": CommandId::generate().to_string(),
                             "wait": wait,
+                            "person": !no_person,
                         }),
                     )
                     .await?;
                 let st = cell(&v, &["status"]);
-                let mut human = format!("run {} · {st}", cell(&v, &["run_id"]));
+                let mut human = match st.as_str() {
+                    "awaiting_test_command" => format!(
+                        "waiting for the test command · task {}\nConfirm, edit or decline the command that checks work in this project in Tamma Desktop. The run starts once it is confirmed.",
+                        cell(&v, &["test_command", "task_id"])
+                    ),
+                    _ => format!("run {} · {st}", cell(&v, &["run_id"])),
+                };
+                if v["failed_checks"]
+                    .as_array()
+                    .is_some_and(|f| f.iter().any(|c| c == "test_command"))
+                {
+                    let _ = write!(
+                        human,
+                        "\nThis project has no confirmed test command, so Tamma could not check the work. Confirm one in Tamma Desktop."
+                    );
+                }
                 if let Some(detail) = ai_run_error_detail(v["last_error_code"].as_str()) {
                     let _ = write!(human, "\n{detail}");
                 }

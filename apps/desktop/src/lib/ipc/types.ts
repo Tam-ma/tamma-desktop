@@ -556,7 +556,7 @@ export interface LawhDecision {
   /** Origin of this decision: `"task"` (workflow gate via `task.respond`) or `"lawh"`. */
   source?: "lawh" | "task";
   /** Workflow task gate kind when `source === "task"`. */
-  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "reviewer" | "help";
+  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "reviewer" | "help" | "test_command";
   /** Workflow task revision for `task.respond` compare-and-swap. */
   taskRevision?: number;
   /** Workflow id associated with a task item. */
@@ -573,6 +573,8 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
+  /** A test command card's suggested commands (found from the project's files), as typed text. */
+  testCommandCandidates?: string[];
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
 }

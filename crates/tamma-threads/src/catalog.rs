@@ -349,7 +349,37 @@ impl Threads {
             ))
             .map(|(_, value)| value)
             .collect::<Vec<_>>());
+        // The person's answer to "which command checks work here?": declined, or the
+        // candidates to ask about. Only Tamma-owned runtime config records a decline.
+        project["test_command_declined"] = json!(
+            runtime_value(&inputs.runtime, "project.test_command_declined") == Some(&json!(true))
+        );
+        project["test_candidates"] = json!(config::commands::test_candidates(repo));
         Ok(project)
+    }
+
+    /// Records the person's answer to the test command question for the project at `repo`,
+    /// in Tamma's own runtime config (the store a confirmed test command is read from):
+    /// `Some(argv)` confirms that command, `None` declines.
+    pub fn set_project_test_command(&self, repo: &Path, answer: Option<&[String]>) -> Result<()> {
+        let edits = match answer {
+            Some(argv) => vec![
+                Edit {
+                    path: "project.test_command".into(),
+                    value: Some(json!(argv)),
+                },
+                Edit {
+                    path: "project.test_command_declined".into(),
+                    value: Some(json!(false)),
+                },
+            ],
+            None => vec![Edit {
+                path: "project.test_command_declined".into(),
+                value: Some(json!(true)),
+            }],
+        };
+        self.apply(Some(repo), Some("runtime"), edits, None)?;
+        Ok(())
     }
 
     /// The worktree setup plan for a project. `project.setup` and `project.setup_env` are read

@@ -41,18 +41,10 @@ const SETUP: [&[&str]; 8] = [
 ];
 
 /// Answering what waits for a person (allowed after sealing too).
-const ANSWERING: [&[&str]; 4] = [
+const ANSWERING: [&[&str]; 3] = [
     &["approvals", "list"],
     &["approvals", "answer", "task-missing", "allow"],
     &["approve-start", "--project", "p-missing", "m-missing"],
-    &[
-        "test-command",
-        "--repo",
-        "/nonexistent-project",
-        "--",
-        "node",
-        "--test",
-    ],
 ];
 
 /// `tamma unattended …` with `HOME` pointed at `fake_home` (so the default `~/.tamma` is a
@@ -772,54 +764,13 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
         &step(&["approvals", "answer", "task-missing", "deny"]).await,
         NOT_FOUND,
     );
-    // #247: so do approving a start and confirming a project's test command.
+    // #247: so does approving a start. A kit never sets a test command itself: that command
+    // is gone, and the person answers Tamma's question instead.
     let out = step(&["approve-start", "--project", "p-missing", "m-missing"]).await;
     assert_ne!(code(&out), 0, "{}", text(&out));
     assert_ne!(code(&out), REFUSED, "{}", text(&out));
-    let project = tmp.path().join("p");
-    std::fs::create_dir(&project).unwrap();
-    let project_arg = project.display().to_string();
-    let out = run(
-        cmd(
-            &fake_home,
-            Some(&home),
-            &[
-                "test-command",
-                "--repo",
-                &project_arg,
-                "--",
-                "node",
-                "--test",
-            ],
-        ),
-        None,
-    )
-    .await;
-    let v = expect(&out, 0);
-    assert_eq!(v["test_command"], json!(["node", "--test"]));
-    assert!(!text(&out).contains(&project_arg), "{}", text(&out));
-    let resolved = kit
-        .call(
-            "config.resolve",
-            json!({"repo_path": std::fs::canonicalize(&project).unwrap(), "section": "project"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(resolved["value"]["test_command"], json!(["node", "--test"]));
-    assert!(!project.join(".tamma").exists());
-    // Nothing to confirm is a usage error, before the daemon is asked.
-    expect(
-        &run(
-            cmd(
-                &fake_home,
-                Some(&home),
-                &["test-command", "--repo", &project_arg, "--", ""],
-            ),
-            None,
-        )
-        .await,
-        USAGE,
-    );
+    let out = step(&["test-command", "--repo", ".", "--", "node", "--test"]).await;
+    assert_ne!(code(&out), 0, "{}", text(&out));
     daemon.shutdown().await;
 }
 

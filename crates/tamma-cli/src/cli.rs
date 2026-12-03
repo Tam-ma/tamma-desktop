@@ -275,18 +275,6 @@ pub enum UnattendedAction {
         /// The proposal's id.
         proposal: String,
     },
-    /// Confirm a project's test command, so runs in that project may use it. Saved in this
-    /// data folder for that project folder, never in the repository. Also after runs have
-    /// started.
-    #[command(after_help = UNATTENDED_EXIT_CODES)]
-    TestCommand {
-        /// The project's folder.
-        #[arg(long, value_name = "PATH")]
-        repo: PathBuf,
-        /// The test command and its arguments, after `--` (e.g. `-- npm test`).
-        #[arg(required = true, last = true, value_name = "COMMAND")]
-        command: Vec<String>,
-    },
 }
 
 /// A Tamma AI engine (`tamma unattended engine`).
@@ -830,6 +818,10 @@ pub enum AiRunAction {
         /// Wait for the run (and its sub-workflows) to finish.
         #[arg(long)]
         wait: bool,
+        /// Nobody can answer a card for this run (unattended): when the project has no
+        /// confirmed test command, the run ends not done instead of asking.
+        #[arg(long)]
+        no_person: bool,
     },
     /// One run's opaque status and its child sub-workflows.
     Status { run_id: String },

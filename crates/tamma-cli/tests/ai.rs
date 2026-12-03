@@ -296,6 +296,53 @@ async fn tamma_ai_free_and_paid_flows() {
         assert!(out.status.success(), "{:?}", out);
     }
     c.call("project.add", json!({"path": repo})).await.unwrap();
+    // Unattended, with no confirmed test command: nobody can answer the card, so the run
+    // ends not done (exit 8) before anything is sent.
+    let before_unattended = mock.request_count();
+    let unattended = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--wait",
+            "--no-person",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(
+        code(&unattended),
+        8,
+        "{}",
+        String::from_utf8_lossy(&unattended.stdout)
+    );
+    let v = stdout_json(&unattended);
+    assert_eq!(v["status"], "not_done", "{v}");
+    assert_eq!(v["failed_checks"], json!(["test_command"]), "{v}");
+    assert_eq!(mock.request_count(), before_unattended);
+    let human = tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "feature.v1",
+            "--title",
+            "Fix",
+            "--no-person",
+        ],
+    )
+    .await;
+    assert_eq!(code(&human), 8);
+    assert!(
+        String::from_utf8_lossy(&human.stdout).contains("no confirmed test command"),
+        "{}",
+        String::from_utf8_lossy(&human.stdout)
+    );
     // The run is done only when Tamma's own check passes on its work: the project's confirmed
     // test command, run in the folder the run worked in.
     c.call(

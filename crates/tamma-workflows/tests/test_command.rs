@@ -1,0 +1,411 @@
+//! The test command stage: a run that needs a confirmed test command, in a project without
+//! one, waits on one person-only card per project. The answer is stored where the done check
+//! reads it, the project is never asked again, and a decline ends runs not done.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use common::{git, Harness};
+use serde_json::{json, Value};
+use tamma_workflows::ports::{
+    ChatModel, ChatReply, ChatRequest, EffectRequest, Forge, ImplementPhase, PortError,
+};
+use tamma_workflows::test_command::{card_owner, TestCommandState};
+use tamma_workflows::{WorkflowEvent, Workflows};
+
+#[derive(Debug)]
+struct LocalMergeForge;
+
+impl Forge for LocalMergeForge {
+    fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
+        if matches!(
+            req.action_key.as_str(),
+            "effect:git.push" | "effect:forge.pr.create"
+        ) {
+            return Ok(Some(
+                json!({"mode": "local", "skipped": req.action_key, "reason": "no remote"}),
+            ));
+        }
+        Ok(None)
+    }
+
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let repo = req.repo_path.as_deref().unwrap();
+        let head = req.head.as_deref().unwrap();
+        git(repo, &["merge", "--ff-only", head]);
+        Ok(json!({"mode": "local", "merged": true, "base": "main", "head": head}))
+    }
+}
+
+/// Tamma's chat model, claiming every item and plan task is done.
+#[derive(Debug)]
+struct ClaimsDone;
+
+impl ChatModel for ClaimsDone {
+    fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
+        let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
+            return Ok(ChatReply {
+                text: "Noted.".into(),
+                tool_calls: vec![],
+                provider_instance_id: Some("tamma-chat".into()),
+                output_tokens: 1,
+            });
+        };
+        let ev: Value = serde_json::from_str(raw).unwrap();
+        let groups: Vec<Value> = ev["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|_| json!([{"text": "Everything asked for", "done": true}]))
+            .collect();
+        let tasks = vec![true; ev["plan_tasks"].as_array().map_or(0, Vec::len)];
+        Ok(ChatReply {
+            text: json!({"landing_goal": "local_merge", "sources": groups, "tasks": tasks})
+                .to_string(),
+            tool_calls: vec![],
+            provider_instance_id: Some("tamma-chat".into()),
+            output_tokens: 8,
+        })
+    }
+}
+
+/// The host's project config and runtime store, as the daemon wires them: the detected
+/// candidates, and whatever the person answered.
+#[derive(Default)]
+struct Project {
+    config: Mutex<Value>,
+    stored: Mutex<Vec<Option<Vec<String>>>>,
+}
+
+impl Project {
+    fn new() -> Arc<Project> {
+        Arc::new(Project {
+            config: Mutex::new(json!({
+                "test_command": [],
+                "confirmed_commands": [],
+                "test_command_declined": false,
+                "test_candidates": [["npm", "run", "test"], ["make", "test"]],
+            })),
+            stored: Mutex::default(),
+        })
+    }
+
+    fn stored(&self) -> Vec<Option<Vec<String>>> {
+        self.stored.lock().unwrap().clone()
+    }
+}
+
+fn open(h: &Harness, project: &Arc<Project>) -> Workflows {
+    let mut cfg = h.config();
+    cfg.ports.forge = Arc::new(LocalMergeForge);
+    cfg.ports.chat = Arc::new(ClaimsDone);
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let read = project.clone();
+    wf.set_project_config(Arc::new(move |_| Ok(read.config.lock().unwrap().clone())));
+    let write = project.clone();
+    wf.set_test_command_store(Arc::new(move |_, answer| {
+        let mut config = write.config.lock().unwrap();
+        match answer {
+            Some(argv) => {
+                config["test_command"] = json!(argv);
+                config["confirmed_commands"] = json!([argv]);
+                config["test_command_declined"] = json!(false);
+            }
+            None => config["test_command_declined"] = json!(true),
+        }
+        write
+            .stored
+            .lock()
+            .unwrap()
+            .push(answer.map(<[String]>::to_vec));
+        Ok(())
+    }));
+    wf
+}
+
+fn start(wf: &Workflows, repo: &Path, issue: &str) -> String {
+    let s = wf
+        .workflow_start(
+            json!({
+                "definition_id": "adl.issue-to-pr",
+                "issue_id": issue,
+                "project_id": "shop",
+                "repo_path": repo.to_string_lossy(),
+                "brief": "Fix pageCount.",
+                "input": {"original_request": "Fix pageCount."},
+            }),
+            "local:test",
+        )
+        .unwrap();
+    s["workflow_id"].as_str().unwrap().to_owned()
+}
+
+fn status(wf: &Workflows, id: &str) -> Value {
+    common::status(wf, id)
+}
+
+/// The project's pending test command cards.
+fn cards(wf: &Workflows) -> Vec<Value> {
+    wf.task_inbox(json!({"workflow_id": card_owner("shop")}))
+        .unwrap()["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["state"] == "pending")
+        .cloned()
+        .collect()
+}
+
+fn card(wf: &Workflows) -> Value {
+    let cards = cards(wf);
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    cards[0].clone()
+}
+
+fn answer(wf: &Workflows, response: &str, extra: Value) -> Value {
+    common::respond(wf, &card(wf), response, extra)
+}
+
+fn asked(h: &Harness) -> usize {
+    h.events_of("TEST_COMMAND.CARD.ASKED").len()
+}
+
+/// Nothing in an event carries the command, a file name or the folder.
+fn nothing_leaks(h: &Harness, repo: &Path) {
+    let folder = repo.to_string_lossy().into_owned();
+    for e in h.events.lock().unwrap().iter() {
+        tamma_core::EventType::parse(&e.event_type).unwrap();
+        let raw = serde_json::to_string(&e.payload).unwrap();
+        for n in [
+            "npm",
+            "make",
+            "run test",
+            "package.json",
+            "Makefile",
+            &folder,
+        ] {
+            assert!(!raw.contains(n), "{n} leaked into {}: {raw}", e.event_type);
+        }
+    }
+}
+
+fn implemented(h: &Harness) {
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+}
+
+#[test]
+fn a_run_asks_once_per_project_and_goes_on_when_the_person_confirms() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    implemented(&h);
+    let first = start(&wf, &repo, "ISSUE-1");
+    let second = start(&wf, &repo, "ISSUE-2");
+    for id in [&first, &second] {
+        let s = status(&wf, id);
+        assert_eq!(s["status"], "waiting", "{s}");
+    }
+    // One card for the project, asked once, however many runs wait on it.
+    let task = card(&wf);
+    assert_eq!(task["kind"], "test_command");
+    assert_eq!(
+        task["subject"]["candidates"],
+        json!([["npm", "run", "test"], ["make", "test"]]),
+        "the person sees the candidates"
+    );
+    assert_eq!(asked(&h), 1);
+    assert_eq!(
+        wf.test_command_stage("shop", &repo).unwrap(),
+        TestCommandState::Asked {
+            task_id: task["task_id"].as_str().unwrap().to_owned(),
+            bookmark_id: task["bookmark_id"].as_str().unwrap().to_owned(),
+        }
+    );
+    assert_eq!(asked(&h), 1, "a card still waiting is not asked again");
+
+    // Confirm: the first candidate is stored, and both runs go on with it.
+    let r = answer(&wf, "accept", json!({}));
+    assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
+    assert_eq!(
+        project.stored(),
+        [Some(vec!["npm".to_owned(), "run".into(), "test".into()])]
+    );
+    // Both runs left the card; the first is driven to the end (the second would merge the
+    // same scripted change).
+    let s = status(&wf, &second);
+    assert_ne!(s["status"], "waiting", "{s}");
+    let run = common::drive_to_end(&wf, &first);
+    assert_eq!(run["status"], "completed", "{run}");
+    let ran: Vec<Vec<String>> = h.runner.calls().into_iter().map(|(_, a)| a).collect();
+    assert!(
+        ran.contains(&vec!["npm".to_owned(), "run".into(), "test".into()]),
+        "{ran:?}"
+    );
+
+    // Answered: a new run never asks again.
+    let third = start(&wf, &repo, "ISSUE-3");
+    assert_ne!(status(&wf, &third)["status"], "waiting");
+    assert_eq!(asked(&h), 1);
+    assert!(cards(&wf).is_empty());
+    let answered = h.events_of("TEST_COMMAND.CARD.ANSWERED");
+    assert_eq!(answered.len(), 1);
+    nothing_leaks(&h, &repo);
+}
+
+#[test]
+fn an_edited_command_is_stored_as_the_person_typed_it() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    let id = start(&wf, &repo, "ISSUE-1");
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    let r = answer(
+        &wf,
+        "request_revision",
+        json!({"feedback": "pytest -k 'not slow'"}),
+    );
+    assert_eq!(r["test_command"]["answer"], "edited", "{r}");
+    assert_eq!(
+        project.stored(),
+        [Some(vec![
+            "pytest".to_owned(),
+            "-k".into(),
+            "not slow".into()
+        ])]
+    );
+    assert_eq!(
+        wf.test_command_answer(&repo).unwrap(),
+        Some(TestCommandState::Confirmed(vec![
+            "pytest".into(),
+            "-k".into(),
+            "not slow".into()
+        ]))
+    );
+    nothing_leaks(&h, &repo);
+
+    // Confirm with a changed field is an edit too.
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    start(&wf, &repo, "ISSUE-1");
+    let r = answer(&wf, "accept", json!({"feedback": "make check"}));
+    assert_eq!(r["test_command"]["answer"], "edited");
+    assert_eq!(
+        project.stored(),
+        [Some(vec!["make".to_owned(), "check".into()])]
+    );
+}
+
+#[test]
+fn a_decline_is_stored_ends_the_runs_not_done_and_is_never_asked_again() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    let id = start(&wf, &repo, "ISSUE-1");
+    let r = answer(&wf, "reject", json!({}));
+    assert_eq!(r["test_command"]["answer"], "declined");
+    assert_eq!(project.stored(), [None]);
+    wf.drive(&id).unwrap();
+    let s = status(&wf, &id);
+    assert_eq!(s["status"], "rejected", "{s}");
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert_eq!(not_done.len(), 1, "{not_done:?}");
+    assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
+
+    // Declined is an answer: the next run ends not done without asking.
+    let next = start(&wf, &repo, "ISSUE-2");
+    wf.drive(&next).ok();
+    assert_eq!(status(&wf, &next)["status"], "rejected");
+    assert_eq!(asked(&h), 1);
+    assert!(cards(&wf).is_empty());
+    assert_eq!(
+        wf.test_command_answer(&repo).unwrap(),
+        Some(TestCommandState::Declined)
+    );
+    nothing_leaks(&h, &repo);
+}
+
+#[test]
+fn only_a_person_answers_the_card() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    let id = start(&wf, &repo, "ISSUE-1");
+    let task = card(&wf);
+    for principal in [
+        "tamma:orchestrator",
+        "agent:claude",
+        "schedule:nightly",
+        "requirements",
+    ] {
+        let e = wf
+            .task_respond_from(
+                json!({
+                    "task_id": task["task_id"],
+                    "expected_revision": task["revision"],
+                    "command_id": format!("cmd-{principal}"),
+                    "response": "accept",
+                }),
+                principal,
+                true,
+            )
+            .unwrap_err();
+        assert!(
+            e.to_string().contains("Only a person") || format!("{e:?}").contains("PERSON_ONLY"),
+            "{principal}: {e:?}"
+        );
+    }
+    assert!(project.stored().is_empty());
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    // A person answers without a Desktop session too (a benchmark's simulated person).
+    let r = wf
+        .task_respond_from(
+            json!({
+                "task_id": task["task_id"],
+                "expected_revision": task["revision"],
+                "command_id": "cmd-person",
+                "response": "accept",
+            }),
+            "local-uid:501",
+            false,
+        )
+        .unwrap();
+    assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
+    assert_eq!(project.stored().len(), 1);
+}
+
+#[test]
+fn a_project_with_a_confirmed_command_is_never_asked() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    *project.config.lock().unwrap() = json!({
+        "test_command": ["cargo", "test"],
+        "confirmed_commands": [["cargo", "test"]],
+        "test_candidates": [["cargo", "test"]],
+    });
+    let wf = open(&h, &project);
+    implemented(&h);
+    let id = start(&wf, &repo, "ISSUE-1");
+    let run = common::drive_to_end(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(asked(&h), 0);
+    assert!(project.stored().is_empty());
+}
