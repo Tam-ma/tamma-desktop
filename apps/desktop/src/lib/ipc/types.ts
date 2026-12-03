@@ -80,12 +80,10 @@ export interface DaemonInfo {
   userSessionVerified?: boolean;
 }
 
-/** The background service as Settings shows it (mirrors `daemon_service::ServiceInfo`). No paths or accounts. */
+/** The background service as Settings shows it (mirrors `daemon_service::ServiceInfo`), from the live connection only. No paths or accounts. */
 export interface ServiceInfo {
-  /** A service holds this data folder. */
-  running: boolean;
-  /** This app is connected to it. */
-  attached: boolean;
+  /** This app is connected to a service that answers. */
+  connected: boolean;
   /** This app holds its user session. */
   sessionLive: boolean;
   /** Tamma Desktop launched it (false: the command line); null when unknown. */

@@ -1008,6 +1008,8 @@ async fn dispatch(
                 // is connected right now: Tamma Desktop replaces its own service when nobody is.
                 "desktop_child": state.desktop_child,
                 "desktop_sessions": state.desktop_sessions.load(Ordering::SeqCst),
+                // Whether the app that launched it is still running (`null`: not watched).
+                "parent_alive": crate::parent_watch::parent_alive(),
                 "state_root": state.state_root.path(),
                 "store": diag,
             }))

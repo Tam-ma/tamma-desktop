@@ -83,6 +83,11 @@ pub struct DaemonConfig {
     /// tell its own service from one started on the command line. The binary also stops this
     /// daemon when the app that launched it exits ([`crate::parent_watch`]).
     pub desktop_child: bool,
+    /// Drain once the process that launched this daemon exits ([`crate::parent_watch`]); the
+    /// `tammad` binary sets it for `--desktop-child`. Never for command-line or unattended use.
+    pub watch_parent: bool,
+    /// The launching app's pid ([`crate::parent_watch::DESKTOP_PID_ENV`]), when it passed one.
+    pub expected_parent: Option<u32>,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
     /// Tamma AI remote workflow Brain client (default `TAMMA_HOME/brain`, honouring
@@ -167,6 +172,14 @@ impl DaemonConfig {
         self
     }
 
+    /// Stops this daemon once the process that launched it exits; `expected` is that process's
+    /// pid when the launcher passed it.
+    pub fn with_parent_watch(mut self, expected: Option<u32>) -> Self {
+        self.watch_parent = true;
+        self.expected_parent = expected;
+        self
+    }
+
     pub fn new(state_root: StateRoot) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
@@ -206,6 +219,8 @@ impl DaemonConfig {
             native_consent_executable: None,
             user_session_secret: None,
             desktop_child: false,
+            watch_parent: false,
+            expected_parent: None,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
@@ -590,6 +605,10 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     #[cfg(test)]
     let test_state = state.clone();
     let agent_pids = state.agent_pids.clone();
+    if config.watch_parent {
+        // Before the first connection is served, so `daemon.status` always knows.
+        crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
+    }
     let task = tokio::spawn(serve(state, listener, lock, config));
     Ok(RunningDaemon {
         #[cfg(test)]

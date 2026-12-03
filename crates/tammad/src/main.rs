@@ -202,6 +202,14 @@ fn main() -> ExitCode {
                 .with_native_consent_executable(args.consent_executable)
                 .with_user_session_secret(user_session_secret)
                 .with_desktop_child(args.desktop_child);
+            // A service Tamma Desktop launched stops with the app: a crashed or force-quit app
+            // must not leave it holding the state root for an app that cannot sign in to it.
+            // Command-line and unattended daemons never watch a parent.
+            let config = if args.desktop_child {
+                config.with_parent_watch(tammad::parent_watch::ParentProbe::expected_from_env())
+            } else {
+                config
+            };
             runtime.block_on(run(config, args.desktop_child))
         }
     }
@@ -230,26 +238,51 @@ async fn remote(root: &StateRoot, method: &str) -> ExitCode {
     }
 }
 
-/// Confirms an existing instance answers `daemon.ping`, retrying while it finishes booting.
-async fn attach_existing(root: &StateRoot) -> ExitCode {
+/// Confirms the published instance answers `daemon.ping` and reports it. `None` while nothing
+/// that answers is published yet.
+async fn attach_published(root: &StateRoot) -> Option<ExitCode> {
+    let info = lock::read_pid_info(root)?;
+    let mut client = tokio::time::timeout(
+        Duration::from_secs(2),
+        Client::connect_and_hello(&info.endpoint, "tammad"),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    client.call("daemon.ping", json!({})).await.ok()?;
+    print_json(json!({
+        "status": "already_running",
+        "pid": info.pid,
+        "endpoint": info.endpoint,
+        "store_id": info.store_id,
+    }));
+    Some(ExitCode::SUCCESS)
+}
+
+/// Starts the daemon, or attaches to the instance that holds the state root. While the lock is
+/// held but no instance answers yet, keeps trying both: the holder may still be booting, may be
+/// exiting (its lock is then free on the next try), or may be someone only probing the lock for
+/// an instant (Tamma Desktop checks it is free before it starts its own).
+async fn start_or_attach(config: DaemonConfig) -> Result<tammad::RunningDaemon, ExitCode> {
+    let root = config.state_root.clone();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        if let Some(info) = lock::read_pid_info(root) {
-            if let Ok(mut client) = Client::connect_and_hello(&info.endpoint, "tammad").await {
-                if client.call("daemon.ping", json!({})).await.is_ok() {
-                    print_json(json!({
-                        "status": "already_running",
-                        "pid": info.pid,
-                        "endpoint": info.endpoint,
-                        "store_id": info.store_id,
-                    }));
-                    return ExitCode::SUCCESS;
+        match tammad::start(config.clone()).await {
+            Ok(d) => return Ok(d),
+            Err(StartError::AlreadyRunning { .. }) => {
+                if let Some(code) = attach_published(&root).await {
+                    return Err(code);
                 }
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "startup failed");
+                eprintln!("error: {e}");
+                return Err(ExitCode::from(EXIT_SOFTWARE));
             }
         }
         if tokio::time::Instant::now() >= deadline {
             eprintln!("error: state root is locked but the daemon is not answering");
-            return ExitCode::from(EXIT_UNAVAILABLE);
+            return Err(ExitCode::from(EXIT_UNAVAILABLE));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
@@ -282,15 +315,9 @@ async fn shutdown_signal() {
 }
 
 async fn run(config: DaemonConfig, desktop_child: bool) -> ExitCode {
-    let root = config.state_root.clone();
-    let daemon = match tammad::start(config).await {
+    let daemon = match start_or_attach(config).await {
         Ok(d) => d,
-        Err(StartError::AlreadyRunning { .. }) => return attach_existing(&root).await,
-        Err(e) => {
-            tracing::error!(error = %e, "startup failed");
-            eprintln!("error: {e}");
-            return ExitCode::from(EXIT_SOFTWARE);
-        }
+        Err(code) => return code,
     };
     print_json(json!({
         "status": "ready",
@@ -299,16 +326,9 @@ async fn run(config: DaemonConfig, desktop_child: bool) -> ExitCode {
         "store_id": daemon.info.store_id,
     }));
     let token = daemon.shutdown_token();
-    // A service Tamma Desktop launched stops with the app: a crashed or force-quit app must not
-    // leave it holding the state root for an app that cannot sign in to it. Command-line and
-    // unattended daemons never watch a parent.
-    let parent_watch = desktop_child.then(|| tammad::parent_watch::spawn(token.clone()));
     tokio::select! {
         _ = shutdown_signal() => token.cancel(),
         _ = token.cancelled() => {}
-    }
-    if let Some(watch) = parent_watch {
-        watch.abort();
     }
     if desktop_child {
         // After a desktop relaunch there is no child handle. Bound our own

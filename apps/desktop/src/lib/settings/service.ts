@@ -13,11 +13,10 @@ export function uptimeText(ms: number): string {
   return `${m} min`;
 }
 
-/** "running · connected · session live", "not running", … */
+/** "running · session live", "not connected", … */
 export function serviceStateText(i: ServiceInfo): string {
-  if (!i.running) return "not running";
-  const parts = ["running", i.attached ? "connected" : "not connected"];
-  if (i.attached) parts.push(i.sessionLive ? "session live" : "no live session");
+  if (!i.connected) return "not connected";
+  const parts = ["running", i.sessionLive ? "session live" : "no live session"];
   if (i.launchedByApp === false) parts.push("started from the command line");
   return parts.join(" · ");
 }

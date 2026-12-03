@@ -229,13 +229,16 @@ async fn spawn_under_parent(home: &Path, extra: &[&str]) -> (Child, u64) {
         .spawn()
         .unwrap();
     let root = tamma_core::StateRoot::open(home).unwrap();
-    let deadline = Instant::now() + WAIT;
+    // Generous: the other process tests start daemons in parallel.
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(info) = tammad::lock::read_pid_info(&root) {
-            if Client::connect_and_hello(&info.endpoint, "test")
-                .await
-                .is_ok()
-            {
+            let hello = tokio::time::timeout(
+                Duration::from_secs(2),
+                Client::connect_and_hello(&info.endpoint, "test"),
+            )
+            .await;
+            if matches!(hello, Ok(Ok(_))) {
                 return (parent, u64::from(info.pid));
             }
         }
@@ -248,13 +251,14 @@ async fn spawn_under_parent(home: &Path, extra: &[&str]) -> (Child, u64) {
     }
 }
 
-fn alive(pid: u64) -> bool {
-    Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(Stdio::null())
-        .status()
-        .unwrap()
-        .success()
+/// Waits until nothing publishes the state root any more: the holder unpublished and removed
+/// its endpoint (a reaped or zombie process alike).
+fn wait_unpublished(home: &Home, within: Duration) {
+    let deadline = Instant::now() + within;
+    while home.root.pid_path().exists() || home.root.socket_path().exists() {
+        assert!(Instant::now() < deadline, "the service kept the state root");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 /// A daemon Desktop launched (`--desktop-child`) drains and releases the state root once the
@@ -277,6 +281,16 @@ async fn a_desktop_child_stops_with_its_app_and_a_cli_daemon_does_not() {
         };
         assert_eq!(status["desktop_child"], desktop_child, "{status}");
         assert_eq!(status["desktop_sessions"], 0, "{status}");
+        // The binary watches the app it was launched by; an embedded or CLI daemon does not.
+        assert_eq!(
+            status["parent_alive"],
+            if desktop_child {
+                json!(true)
+            } else {
+                Value::Null
+            },
+            "{status}"
+        );
         assert_eq!(status["version"], env!("CARGO_PKG_VERSION"));
         assert!(status.get("build").is_some(), "{status}");
 
@@ -286,38 +300,32 @@ async fn a_desktop_child_stops_with_its_app_and_a_cli_daemon_does_not() {
 
         if desktop_child {
             // One poll interval to notice, then the bounded drain.
-            let deadline = Instant::now() + Duration::from_secs(20);
-            while alive(pid) {
-                assert!(
-                    Instant::now() < deadline,
-                    "the orphaned service kept running"
-                );
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            assert!(
-                !home.root.pid_path().exists(),
-                "the lock holder unpublished"
-            );
-            assert!(!endpoint.exists(), "the endpoint was cleaned up");
-            // The state root is free for the next app's service.
+            wait_unpublished(&home, Duration::from_secs(20));
+            // The lock is free: the next app's service takes it.
             let mut next = spawn(home.dir.path());
             assert_eq!(first_line(&mut next)["status"], "ready");
             let _ = next.kill();
             let _ = next.wait();
         } else {
             std::thread::sleep(Duration::from_secs(3));
-            assert!(alive(pid), "a command-line daemon never watches a parent");
-            let mut c = Client::connect_and_hello(&endpoint, "test").await.unwrap();
+            let mut c = tokio::time::timeout(
+                Duration::from_secs(5),
+                Client::connect_and_hello(&endpoint, "test"),
+            )
+            .await
+            .expect("a command-line daemon never watches a parent")
+            .unwrap();
             assert_eq!(
                 c.call("daemon.ping", json!({})).await.unwrap()["pong"],
                 true
             );
+            assert_eq!(
+                c.call("daemon.status", json!({})).await.unwrap()["pid"],
+                pid
+            );
+            drop(c);
             signal(pid, "-TERM");
-            let deadline = Instant::now() + WAIT;
-            while alive(pid) {
-                assert!(Instant::now() < deadline, "SIGTERM did not stop it");
-                std::thread::sleep(Duration::from_millis(50));
-            }
+            wait_unpublished(&home, WAIT);
         }
     }
 }

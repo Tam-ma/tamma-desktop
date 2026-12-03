@@ -6,8 +6,7 @@ import { daemon } from "../../stores/daemon.svelte";
 import ServiceDetails from "../settings/ServiceDetails.svelte";
 
 const own: ServiceInfo = {
-  running: true,
-  attached: true,
+  connected: true,
   sessionLive: true,
   launchedByApp: true,
   version: "0.1.25",
@@ -36,7 +35,7 @@ describe("service details", () => {
     const calls = serve(own);
     render(ServiceDetails);
     expect(await screen.findByTestId("service-version")).toHaveTextContent("0.1.25");
-    expect(screen.getByTestId("service-state")).toHaveTextContent("running · connected · session live");
+    expect(screen.getByTestId("service-state")).toHaveTextContent("running · session live");
     expect(screen.getByTestId("service-uptime")).toHaveTextContent("2 h 14 min");
     expect(screen.queryByTestId("service-mismatch")).toBeNull();
     expect(calls).toEqual(["daemon_service_info"]);
@@ -51,9 +50,9 @@ describe("service details", () => {
   });
 
   it("says when nothing answers and when the details cannot be read", async () => {
-    serve({ ...own, running: false, attached: false, sessionLive: false, launchedByApp: null, version: null, matchesApp: null, uptimeMs: null });
+    serve({ ...own, connected: false, sessionLive: false, launchedByApp: null, version: null, matchesApp: null, uptimeMs: null });
     render(ServiceDetails);
-    expect(await screen.findByTestId("service-state")).toHaveTextContent("not running");
+    expect(await screen.findByTestId("service-state")).toHaveTextContent("not connected");
     expect(screen.queryByTestId("service-uptime")).toBeNull();
     cleanup();
     serve(new Error("not available"));
@@ -61,14 +60,34 @@ describe("service details", () => {
     expect(await screen.findByTestId("service-details-unavailable")).toBeInTheDocument();
   });
 
+  it("asks again when Details is opened, keeping only the latest answer", async () => {
+    let next: ServiceInfo = own;
+    const calls: string[] = [];
+    vi.spyOn(daemon, "request").mockImplementation((async (cmd: string) => {
+      calls.push(cmd);
+      return next;
+    }) as typeof daemon.request);
+    const host = document.createElement("details");
+    document.body.appendChild(host);
+    render(ServiceDetails, { target: host });
+    expect(await screen.findByTestId("service-uptime")).toHaveTextContent("2 h 14 min");
+    const before = calls.length;
+    next = { ...own, uptimeMs: 3 * 3_600_000 };
+    host.open = true;
+    host.dispatchEvent(new Event("toggle"));
+    await vi.waitFor(() => expect(screen.getByTestId("service-uptime")).toHaveTextContent("3 h"));
+    expect(calls.length).toBeGreaterThan(before);
+    host.remove();
+  });
+
   it("words state and uptime plainly", () => {
     expect(uptimeText(30_000)).toBe("under a minute");
     expect(uptimeText(5 * 60_000)).toBe("5 min");
     expect(uptimeText(3_600_000)).toBe("1 h");
     expect(uptimeText(86_400_000)).toBe("1 d");
-    expect(serviceStateText({ ...own, attached: false })).toBe("running · not connected");
+    expect(serviceStateText({ ...own, connected: false })).toBe("not connected");
     expect(serviceStateText({ ...own, launchedByApp: false, sessionLive: false })).toBe(
-      "running · connected · no live session · started from the command line",
+      "running · no live session · started from the command line",
     );
   });
 });
