@@ -21,6 +21,7 @@ mod notifications;
 pub mod providers;
 pub mod shell;
 pub mod single_instance;
+pub mod taskbar_identity;
 mod updates;
 pub mod window_buttons;
 
@@ -30,6 +31,9 @@ pub fn run() {
     // (and deep link) to the running app and exits here, before anything starts
     // (D5-1 AC2/AC8). Another home, such as a benchmark copy's, runs on its own.
     let instance = single_instance::claim_or_exit();
+    let context = tauri::generate_context!();
+    // Before any window exists: Windows reads the app ID when a window is first shown.
+    taskbar_identity::set_app_user_model_id(&context.config().identifier);
     tauri::Builder::default()
         .plugin(tauri_plugin_deep_link::init())
         .plugin(single_instance::plugin(instance, shell::on_second_instance))
@@ -72,7 +76,7 @@ pub fn run() {
         ])
         .setup(|app| shell::setup(app))
         .on_window_event(shell::on_window_event)
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to build the TammaDesktop shell")
         .run(shell::on_run_event);
 }
