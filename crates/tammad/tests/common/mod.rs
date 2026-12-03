@@ -196,3 +196,26 @@ impl tamma_decide::DecisionEngine for ScriptedJev {
         e
     }
 }
+
+/// A finished run: `completed` only when Tamma's own completion check said all done;
+/// otherwise held as not done for the person (never reported as completed).
+#[track_caller]
+pub fn assert_ended(run: &Value) {
+    let verdict = &run["completion_check"]["verdict"];
+    if verdict.is_null() || verdict == "all_done" {
+        assert_eq!(run["status"], "completed", "{run}");
+    } else {
+        assert_eq!(run["status"], "escalated", "{run}");
+        assert_eq!(run["escalation"]["code"], "not_done", "{run}");
+    }
+}
+
+/// Reads a run's full status and checks it ended (see [`assert_ended`]).
+pub async fn assert_run_ended(c: &mut Client, workflow_id: &Value) -> Value {
+    let run = c
+        .call("workflow.status", json!({ "workflow_id": workflow_id }))
+        .await
+        .unwrap();
+    assert_ended(&run);
+    run
+}

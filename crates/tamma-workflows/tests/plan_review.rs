@@ -47,7 +47,7 @@ fn the_request_reaches_every_stage_without_a_brief() {
     let h = Harness::new();
     let wf = h.open();
     let s = start_from_chat(&wf);
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let calls = h.agent.calls();
     for key in [K::Findings, K::AmbiguityAssessment, K::Plan, K::Review] {
         let call = calls
@@ -103,7 +103,7 @@ fn clarification_answers_reach_the_planner_and_the_reviewer() {
             {"questionId": "a1", "answer": "Per account."},
             {"questionId": "a2", "answer": "HTTP 429 with a Retry-After header."}]}),
     );
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
     let plan = &calls_of(&h, K::Plan)[0];
     for needle in [
         "Is the limit per account or per key?",
@@ -145,7 +145,7 @@ fn a_reply_in_own_words_at_the_clarity_check_reaches_the_planner_as_written() {
     let task = pending_task(&wf, id);
     let reply = "Per account, and a limited caller gets HTTP 429.";
     let r = respond(&wf, &task, "request_revision", json!({"feedback": reply}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
     let plan = &calls_of(&h, K::Plan)[0];
     assert!(plan.brief.contains(reply), "{}", plan.brief);
 }
@@ -187,7 +187,7 @@ fn plan_review_converges_when_only_follow_ups_remain() {
         ),
     );
     let s = start_from_chat(&wf);
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
 
     let plans = calls_of(&h, K::Plan);
     assert_eq!(plans.len(), 2, "one revision, then approval");
@@ -289,8 +289,8 @@ fn revision_after_rounds_exhausted_keeps_the_open_issues_and_a_new_budget() {
     );
     let note = "Please address the open review comments and continue.";
     let r = respond(&wf, &task, "request_revision", json!({"feedback": note}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
-    assert_eq!(status(&wf, id)["status"], "completed");
+    common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
+    common::assert_ended(&status(&wf, id));
 
     let plans = calls_of(&h, K::Plan);
     assert_eq!(
@@ -329,7 +329,7 @@ fn a_plan_revision_must_answer_each_blocking_issue() {
     );
     h.agent.push_body(K::Plan, silent);
     let s = start_from_chat(&wf);
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let plans = calls_of(&h, K::Plan);
     assert_eq!(plans.len(), 3, "first plan, the revision, its repair");
     assert!(plans[1]
@@ -379,7 +379,7 @@ fn each_issue_is_answered_fixed_or_out_of_scope_and_the_re_review_checks_the_ans
     h.agent.push_body(K::Plan, vague);
     h.agent.push_body(K::Plan, answered);
     let s = start_from_chat(&wf);
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let plans = calls_of(&h, K::Plan);
     assert_eq!(plans.len(), 3, "first plan, the revision, its repair");
     let revision = plans[1].render_prompt();
@@ -496,7 +496,8 @@ fn answers_from_two_clarity_checks_both_reach_the_planner() {
     );
     loop {
         let task = pending_task(&wf, id);
-        if task.is_null() {
+        // A not-done question waits for the person and cannot be accepted.
+        if task.is_null() || task["subject"]["kind"] == "not_done" {
             break;
         }
         respond(&wf, &task, "accept", json!({}));
@@ -620,7 +621,7 @@ fn replay_of_a_plan_loop_that_ran_out_of_rounds() {
     );
     let note = "Please address the open review comments and continue.";
     let r = respond(&wf, &task, "request_revision", json!({"feedback": note}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&status(&wf, r["workflow"]["workflow_id"].as_str().unwrap()));
     let plans = calls_of(&h, K::Plan);
     assert_eq!(plans.len(), 4);
     let fourth = plans[3].render_prompt();

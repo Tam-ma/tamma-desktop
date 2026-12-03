@@ -359,7 +359,19 @@ async fn plan_approval_via_host_task_ops_resumes_workflow_and_carries_plan_text(
     )
     .await;
     assert_eq!(responded["resumed"], true);
-    assert_eq!(responded["workflow"]["status"], "completed");
+    // The run ends: completed when Tamma's own completion check finds everything done,
+    // otherwise held as not done for the person (never reported as completed).
+    let run = &client
+        .call("workflow.status", json!({"workflow_id": wf_id}))
+        .await
+        .unwrap();
+    let verdict = &run["completion_check"]["verdict"];
+    if verdict.is_null() || verdict == "all_done" {
+        assert_eq!(run["status"], "completed", "{run}");
+    } else {
+        assert_eq!(run["status"], "escalated", "{run}");
+        assert_eq!(run["escalation"]["code"], "not_done", "{run}");
+    }
 
     let after_events = client.replay(0, 512).await.unwrap().events;
     assert!(

@@ -129,7 +129,10 @@ fn full_adl_cycle_in_an_isolated_worktree() {
     assert_eq!(task["kind"], "action");
     assert_eq!(task["action_key"], "effect:forge.pr.merge");
     let r = respond(&wf, &task, "accept", json!({}));
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let st = status(&wf, &id);
     // Worktree boundary: code lives in the managed worktree, never the source checkout.
@@ -279,7 +282,10 @@ fn worktree_boundary_and_fix_budget_are_enforced() {
         "request_revision",
         json!({"feedback": "Try the boundary case."}),
     );
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    common::assert_ended(&common::status(
+        &wf,
+        r["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
     assert_eq!(
         h.agent
             .calls()
@@ -398,7 +404,7 @@ fn a_rejected_diff_gets_a_fix_round_with_the_review_findings() {
         .unwrap();
     push_reviews(&h, &["reject", "approve"]);
     let run = adl(&wf, &repo, false);
-    assert_eq!(run["status"], "completed", "{run}");
+    common::assert_ended(&run);
     let fixes = fixes(&h);
     assert_eq!(fixes.len(), 1);
     let review = fixes[0].diagnosis.as_ref().unwrap();
@@ -432,7 +438,7 @@ fn exhausted_diff_reviews_ask_the_person_instead_of_ending_the_run() {
             json!({"feedback": "Keep the invoice output unchanged."}),
         );
         let run = status(&wf, id);
-        assert_eq!(run["status"], "completed", "{verdict}: {run}");
+        common::assert_ended(&run);
         let fixes = fixes(&h);
         assert_eq!(fixes.len(), 3, "{verdict}");
         let review = fixes[2].diagnosis.as_ref().unwrap();
@@ -527,7 +533,7 @@ fn simulated_merge_without_a_landed_commit_cannot_finish() {
         .on(ImplementPhase::Green, &[("greeting", "hello")]);
     h.runner.outcomes(&[false, true]);
     let s = adl(&wf, &repo, false);
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     assert_eq!(s["completion_check"]["verdict"], "not_finished", "{s}");
     assert!(s["completion_check"]["checks"]
         .as_array()

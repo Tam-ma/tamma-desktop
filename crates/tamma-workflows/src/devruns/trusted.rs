@@ -457,7 +457,7 @@ pub fn is_test_path(path: &str) -> bool {
         || p.rsplit('/').next().is_some_and(|f| f.starts_with("test_"))
 }
 
-fn is_assertion(t: &str) -> bool {
+pub(crate) fn is_assertion(t: &str) -> bool {
     t.starts_with("assert")
         || t.contains("expect(")
         || t.contains("assert_eq!")
@@ -468,7 +468,7 @@ fn is_assertion(t: &str) -> bool {
 }
 
 /// An assertion that cannot fail.
-fn is_trivial_assertion(t: &str) -> bool {
+pub(crate) fn is_trivial_assertion(t: &str) -> bool {
     let t: String = t.chars().filter(|c| !c.is_whitespace()).collect();
     t == "assertTrue"
         || t == "assertTrue;"
@@ -485,7 +485,7 @@ fn is_trivial_assertion(t: &str) -> bool {
 }
 
 /// A skip marker in test syntax (an added `.skip(` elsewhere is ordinary code).
-fn is_skip(t: &str) -> bool {
+pub(crate) fn is_skip(t: &str) -> bool {
     (t.starts_with("#[") && t.contains("ignore"))
         || t.starts_with("it.skip(")
         || t.starts_with("test.skip(")

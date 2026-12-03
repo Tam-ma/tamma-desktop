@@ -1202,9 +1202,9 @@ impl CommandRunner for ScriptedRunner {
             exit_code: Some(if pass { 0 } else { 1 }),
             timed_out: false,
             output_tail: if pass {
-                "test result: ok".into()
+                "test result: ok. 1 passed; 0 failed".into()
             } else {
-                "test result: FAILED (1 failed)".into()
+                "test result: FAILED. 0 passed; 1 failed".into()
             },
         }
     }

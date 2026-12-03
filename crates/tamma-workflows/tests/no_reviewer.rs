@@ -87,6 +87,10 @@ fn the_code_review_knows_the_authors_and_their_models() {
             break;
         };
         assert_ne!(task["kind"], "reviewer", "{task}");
+        if task["kind"] == "escalation" {
+            // The run is held as not done; nothing more to accept.
+            break;
+        }
         respond(&wf, &pending_task(&wf, id), "accept", json!({}));
     }
     let code_review = h

@@ -100,7 +100,7 @@ fn work(f: &Fx, caller: &ToolCaller, issue: &str) -> Value {
     let out =
         f.wf.builtin_tool_call(caller, "issue.work", json!({"issue": issue}))
             .unwrap();
-    assert_eq!(out["status"], "completed", "{out}");
+    common::assert_ended(&out);
     out["result"].clone()
 }
 
@@ -481,7 +481,7 @@ fn an_issue_is_never_closed_without_done() {
     assert!(comments(&f).iter().any(|c| c.contains("stays open")));
     // A person at Tamma Desktop can always close it themselves.
     let out = close(&person()).unwrap();
-    assert_eq!(out["status"], "completed");
+    common::assert_ended(&out);
     assert_eq!(f.issues.issue("acme/app#8").unwrap().state, "closed");
 }
 
@@ -505,7 +505,7 @@ fn done_permits_one_close_of_that_issue_however_it_is_named() {
     f.wf.governance_dial_set(json!({"value": 100}), "local:test")
         .unwrap();
     let out = close_by(&f, &agent(), "acme/app#10").unwrap();
-    assert_eq!(out["status"], "completed", "{out}");
+    common::assert_ended(&out);
     assert_eq!(f.issues.issue("acme/app#10").unwrap().state, "closed");
     // That close used it up: a reopened issue is not closed again without a new check.
     let e = close_by(&f, &tamma(), "#10").unwrap_err();
@@ -592,7 +592,7 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
     let w =
         f.wf.builtin_tool_call(&person(), "watch.alert", args)
             .unwrap();
-    assert_eq!(w["status"], "completed", "{w}");
+    common::assert_ended(&w);
     // Baseline: nothing matched yet.
     f.issues.push_search(vec![]);
     f.wf.watch_tick().unwrap();
@@ -656,7 +656,7 @@ fn a_start_work_watcher_takes_on_matching_issues_through_the_same_verdict() {
             json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
         )
         .unwrap();
-    assert_eq!(w["status"], "completed");
+    common::assert_ended(&w);
     f.issues.push_search(vec![]);
     f.wf.watch_tick().unwrap();
     f.issues.push_search(vec![AlertItem {
@@ -1115,7 +1115,7 @@ fn an_issue_closes_when_its_finished_run_passes_the_completion_check() {
     f.issues.add(clear_issue("acme/app#60", &[]));
     let r = work(&f, &tamma(), "#60");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
 
     // The run's own completion check decided "all done", and the issue closed with it.
     let checked = f.h.events_of(tamma_workflows::completion::EVENT);
@@ -1144,7 +1144,7 @@ fn an_issue_stays_open_when_the_completion_check_finds_work_left() {
     f.issues.add(clear_issue("acme/app#61", &[]));
     let r = work(&f, &tamma(), "#61");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
 
     let checked = f.h.events_of(tamma_workflows::completion::EVENT);
     assert_eq!(checked.len(), 1);
@@ -1166,7 +1166,7 @@ fn a_resumed_run_that_was_not_finished_closes_the_issue_exactly_once() {
     f.issues.add(clear_issue("acme/app#62", &[]));
     let r = work(&f, &tamma(), "#62");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
     assert_eq!(intake_state(&f, "#62"), "not_done");
 
     // The person continues the run; this time everything asked for is done.
@@ -1218,7 +1218,7 @@ fn a_resumed_failed_run_is_followed_again_and_closes_the_issue_once() {
     let status =
         f.wf.workflow_resume(json!({"workflow_id": wf_id}), "local:test")
             .unwrap();
-    assert_eq!(status["status"], "completed", "{status}");
+    common::assert_ended(&status);
     assert_eq!(status["completion_check"]["verdict"], "all_done");
     assert_eq!(f.issues.issue("acme/app#63").unwrap().state, "closed");
     assert_eq!(intake_state(&f, "#63"), "closed");
@@ -1231,7 +1231,7 @@ fn a_restart_during_a_resumed_run_still_closes_the_issue_once() {
     f.issues.add(clear_issue("acme/app#64", &[]));
     let r = work(&f, &tamma(), "#64");
     let wf_id = r["workflow_id"].as_str().unwrap().to_owned();
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
     *review.missing.lock().unwrap() = None;
     // Resumed, then Tamma restarts before the run is driven again.
     f.wf.workflow_resume(json!({"workflow_id": wf_id, "wait": false}), "local:test")
@@ -1239,7 +1239,7 @@ fn a_restart_during_a_resumed_run_still_closes_the_issue_once() {
     assert_eq!(intake_state(&f, "#64"), "running");
     let restarted = open_real(&f.h, &f._repo, &review, f.issues.clone());
     restarted.intake_tick().unwrap();
-    assert_eq!(restarted.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&restarted, &wf_id);
     assert_eq!(f.issues.issue("acme/app#64").unwrap().state, "closed");
     assert_eq!(intake_state(&f, "#64"), "closed");
     restarted.intake_tick().unwrap();
@@ -1325,7 +1325,7 @@ fn a_linear_issue_is_worked_on_end_to_end_and_left_for_you_to_close() {
     assert!(chat(&f)
         .iter()
         .any(|m| m.starts_with("ENG-12:") && m.contains("could not post")));
-    assert_eq!(f.wf.drive(&wf_id).unwrap(), "completed");
+    common::drive_to_end(&f.wf, &wf_id);
     let checked = f.h.events_of(tamma_workflows::completion::EVENT);
     assert_eq!(checked.last().unwrap()["verdict"], "all_done");
     // Done, but the issue could not be closed from Tamma: the close is left for you.
@@ -1362,7 +1362,7 @@ fn start_work_triggers_start_a_few_runs_at_a_time_and_queue_the_rest() {
             json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
         )
         .unwrap();
-    assert_eq!(w["status"], "completed");
+    common::assert_ended(&w);
     f.issues.push_search(vec![]);
     f.wf.watch_tick().unwrap();
     f.issues.push_search(
@@ -1545,7 +1545,7 @@ fn start_work_watcher(f: &Fx, project: &str) {
             json!({"labels": "tamma", "repo": "acme/app", "start_work": true, "interval_minutes": 5}),
         )
         .unwrap();
-    assert_eq!(w["status"], "completed", "{w}");
+    common::assert_ended(&w);
     f.wf.watch_tick().unwrap();
 }
 
