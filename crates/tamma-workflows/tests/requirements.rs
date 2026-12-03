@@ -1,0 +1,779 @@
+//! The requirements stage in front of work: questions in the thread, answers, the document,
+//! the round cap, chat routing, cancel, restart at every waiting step, and what never leaves
+//! this computer. Runs against the local engine and a mock of the server workflow.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+
+use common::*;
+use serde_json::{json, Value};
+use tamma_workflows::ports::{ChatReply, PortError, ToolCall};
+use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
+use tamma_workflows::requirements::{
+    policy, ActiveRun, Advance, ReqDecision, ReqReceipt, RequirementsBackend, RunContext,
+};
+use tamma_workflows::{Result, WorkflowError, WorkflowEvent, Workflows};
+
+// ---------------------------------------------------------------------------------------
+// A scripted model for the requirements stages.
+
+#[derive(Debug, Default)]
+struct Model {
+    replies: Mutex<HashMap<String, VecDeque<Value>>>,
+    turns: Mutex<Vec<RequirementsTurn>>,
+}
+
+impl Model {
+    fn new() -> Arc<Model> {
+        Arc::new(Model::default())
+    }
+
+    fn push(&self, stage: &str, reply: Value) {
+        self.replies
+            .lock()
+            .unwrap()
+            .entry(stage.into())
+            .or_default()
+            .push_back(reply);
+    }
+
+    fn stages(&self) -> Vec<String> {
+        self.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|t| t.stage.clone())
+            .collect()
+    }
+
+    fn last_prompt(&self, stage: &str) -> String {
+        self.turns
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|t| t.stage == stage)
+            .map(|t| t.prompt.clone())
+            .unwrap_or_default()
+    }
+
+    fn default_reply(stage: &str) -> Value {
+        match stage {
+            "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []}),
+            "ask" => json!({"phase": "questions", "questions": [
+                {"text": "Who can export?", "options": ["Admins", "Everyone"]},
+            ]}),
+            "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices as CSV.", "remainingAmbiguities": [], "resolved": true}),
+            "write" => json!({"issueId": "local", "criteria": [
+                {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
+            ], "summary": "Invoice export for admins.", "outOfScope": ["Importing invoices"], "assumptions": []}),
+            _ => json!({}),
+        }
+    }
+}
+
+impl RequirementsModel for Model {
+    fn turn(&self, turn: &RequirementsTurn) -> std::result::Result<String, PortError> {
+        self.turns.lock().unwrap().push(turn.clone());
+        let reply = self
+            .replies
+            .lock()
+            .unwrap()
+            .get_mut(&turn.stage)
+            .and_then(VecDeque::pop_front)
+            .unwrap_or_else(|| Model::default_reply(&turn.stage));
+        Ok(reply.to_string())
+    }
+}
+
+fn vague() -> Value {
+    json!({"score": 0.8, "confidence": 0.8, "rationale": "Who and what format are open.",
+        "ambiguities": [{"id": "A1", "description": "Who may export?", "impact": "high", "recommendation": "Ask who may export."}]})
+}
+
+// ---------------------------------------------------------------------------------------
+// A mock of the server workflow `desktop-requirements`: the same policy, run ids and tokens,
+// `active` and `cancel`, and a record of every payload it received.
+
+#[derive(Debug, Default)]
+struct FakeBrain {
+    runs: Mutex<HashMap<String, (policy::State, RunContext)>>,
+    by_client: Mutex<HashMap<String, String>>,
+    received: Mutex<Vec<String>>,
+    offline: AtomicBool,
+}
+
+impl FakeBrain {
+    fn new() -> Arc<FakeBrain> {
+        Arc::new(FakeBrain::default())
+    }
+
+    fn record(&self, v: Value) -> Result<()> {
+        if self.offline.load(Ordering::SeqCst) {
+            return Err(WorkflowError::internal("Tamma AI is unreachable."));
+        }
+        self.received.lock().unwrap().push(v.to_string());
+        Ok(())
+    }
+
+    fn advance(&self, id: &str, state: policy::State) -> Advance {
+        let decision = state.decision();
+        let mut runs = self.runs.lock().unwrap();
+        let ctx = runs.get(id).map(|(_, c)| c.clone()).unwrap();
+        runs.insert(id.into(), (state, ctx));
+        Advance {
+            token: id.into(),
+            decision,
+            remote_run_id: Some(id.into()),
+        }
+    }
+
+    fn state(&self, id: &str) -> policy::State {
+        self.runs.lock().unwrap()[id].0.clone()
+    }
+}
+
+impl RequirementsBackend for FakeBrain {
+    fn workflow_id(&self) -> &'static str {
+        "desktop-requirements"
+    }
+
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+
+    fn start(&self, run_id: &str, ctx: &RunContext, max_rounds: u32, _: i64) -> Result<Advance> {
+        self.record(json!({"start": run_id, "run_context": ctx}))?;
+        let existing = self.by_client.lock().unwrap().get(run_id).cloned();
+        if let Some(id) = existing {
+            let state = self.state(&id);
+            return Ok(self.advance(&id, state));
+        }
+        let id = format!("srv-{}", self.runs.lock().unwrap().len() + 1);
+        self.by_client
+            .lock()
+            .unwrap()
+            .insert(run_id.into(), id.clone());
+        self.runs.lock().unwrap().insert(
+            id.clone(),
+            (
+                policy::State::initial(max_rounds, policy::DEFAULT_WAIT_SECS),
+                ctx.clone(),
+            ),
+        );
+        let state = self.state(&id);
+        Ok(self.advance(&id, state))
+    }
+
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &ReqReceipt,
+        now_ms: i64,
+    ) -> Result<Advance> {
+        self.record(json!({"next_step": token, "step_seq": step_seq, "stage_id": stage_id, "receipt": receipt}))?;
+        let state = self.state(token);
+        if state.stage != stage_id || state.steps + 1 != step_seq || state.pending.is_some() {
+            return Ok(self.advance(token, state));
+        }
+        Ok(self.advance(token, state.advance(receipt, now_ms)))
+    }
+
+    fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
+        self.record(json!({"respond": token, "wait_id": wait_id, "choice": choice}))?;
+        let state = self.state(token);
+        match &state.pending {
+            Some(w) if w.wait_id == wait_id => {
+                let next = state.apply_human(Some(choice));
+                Ok(self.advance(token, next))
+            }
+            _ => Ok(self.advance(token, state)),
+        }
+    }
+
+    fn cancel(&self, token: &str) -> Result<Advance> {
+        self.record(json!({"cancel": token}))?;
+        let state = self.state(token).cancel();
+        Ok(self.advance(token, state))
+    }
+
+    fn active(&self, thread_id: Option<&str>) -> Result<Option<Vec<ActiveRun>>> {
+        self.record(json!({"active": thread_id}))?;
+        let runs = self.runs.lock().unwrap();
+        Ok(Some(
+            runs.iter()
+                .filter(|(_, (s, c))| {
+                    !s.is_terminal() && thread_id.is_none_or(|t| t == c.thread_id)
+                })
+                .map(|(id, (s, c))| {
+                    let wait = match s.decision() {
+                        ReqDecision::Await(w) => Some(w),
+                        _ => None,
+                    };
+                    ActiveRun {
+                        remote_run_id: id.clone(),
+                        workflow_id: "desktop-requirements".into(),
+                        stage_id: s.stage.clone(),
+                        stage_label: policy::stage_label(&s.stage, wait.is_some()).into(),
+                        waiting_for: if wait.is_some() { "human" } else { "step" }.into(),
+                        wait,
+                        round: s.rounds,
+                        thread_id: Some(c.thread_id.clone()),
+                        updated_at_ms: 0,
+                    }
+                })
+                .collect(),
+        ))
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Harness helpers.
+
+fn open(h: &Harness, model: &Arc<Model>, brain: Option<&Arc<FakeBrain>>, max_rounds: u32) -> Workflows {
+    let mut cfg = h.config();
+    cfg.ports.requirements = model.clone();
+    cfg.requirements.gate_work = true;
+    cfg.requirements.max_rounds = max_rounds;
+    let events = h.events.clone();
+    let wf = Workflows::open(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    h.seed_finished_tutorial();
+    if let Some(b) = brain {
+        wf.set_requirements_brain(b.clone());
+    }
+    wf
+}
+
+/// Starts gated work; returns (work id, requirements run id).
+fn start(wf: &Workflows, request: &str) -> (String, String) {
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
+                "brief": request, "input": {"original_request": request},
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(wf, &work);
+    (work, run["run_id"].as_str().unwrap().to_owned())
+}
+
+fn run_of(wf: &Workflows, work: &str) -> Value {
+    wf.requirements_list(json!({"open_only": false}))
+        .unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["work_workflow_id"] == work)
+        .cloned()
+        .unwrap()
+}
+
+fn get(wf: &Workflows, run: &str) -> Value {
+    wf.requirements_get(json!({"run_id": run})).unwrap()
+}
+
+fn work_status(wf: &Workflows, work: &str) -> String {
+    wf.workflow_status(json!({"workflow_id": work})).unwrap()["status"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn answer_all(wf: &Workflows, run: &str, text: &str) -> Value {
+    let r = get(wf, run);
+    let answers: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| json!({"question_id": q["id"], "answer": text}))
+        .collect();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap()
+}
+
+fn respond(wf: &Workflows, run: &str, choice: &str) -> Value {
+    let r = get(wf, run);
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": choice}),
+        "local:test",
+    )
+    .unwrap()
+}
+
+fn set_dial(wf: &Workflows, value: u8) {
+    wf.governance_dial_set(json!({"value": value}), "local:test")
+        .unwrap();
+}
+
+fn events(h: &Harness, prefix: &str) -> Vec<WorkflowEvent> {
+    h.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| e.event_type.starts_with(prefix))
+        .cloned()
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
+    for brain in [None, Some(FakeBrain::new())] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        model.push("ask", json!({"phase": "questions", "questions": [
+            {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+            {"text": "Which format?", "options": ["CSV", "PDF"]},
+        ]}));
+        let (work, run) = start(&wf, "Let people export invoices");
+
+        // The questions wait in the project's thread; nothing of the work has run.
+        let r = get(&wf, &run);
+        assert_eq!(r["waiting_for_you"], true, "{r}");
+        assert_eq!(r["stage"], "ask");
+        assert_eq!(r["round"], 1);
+        assert_eq!(r["thread_id"], "orc:proj");
+        assert_eq!(r["stage_label"], "Waiting for your answers");
+        let questions = r["wait"]["questions"].as_array().unwrap();
+        assert_eq!(questions.len(), 2);
+        assert_eq!(questions[0]["text"], "Who can export invoices?");
+        assert_eq!(questions[0]["options"], json!(["Admins", "Everyone"]));
+        assert_eq!(work_status(&wf, &work), "waiting");
+        assert!(h.agent.calls().is_empty(), "planning waits for the requirements");
+        let expected_engine = if brain.is_some() { "brain" } else { "local" };
+        assert_eq!(r["engine"], expected_engine);
+
+        // The answers become the document, which waits for approval.
+        answer_all(&wf, &run, "Admins only, CSV");
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "{r}");
+        assert_eq!(r["waiting_for_you"], true);
+        let doc = r["document"].as_str().unwrap();
+        assert!(doc.contains("## Acceptance criteria") && doc.contains("AC-1"), "{doc}");
+        assert!(doc.contains("## Out of scope") && doc.contains("## Assumptions"), "{doc}");
+        assert!(model
+            .last_prompt("incorporate")
+            .contains("Answer: Admins only, CSV"));
+        assert_eq!(model.stages(), ["assess", "ask", "incorporate", "assess", "write"]);
+
+        // Approved: the work plans from the document.
+        set_dial(&wf, 100);
+        respond(&wf, &run, "approve");
+        let r = get(&wf, &run);
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(r["outcome_code"], "approved");
+        let plan = h
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::Plan)
+            .expect("planning ran");
+        assert!(
+            plan.brief.contains("Approved requirements") && plan.brief.contains("AC-1"),
+            "{}",
+            plan.brief
+        );
+        let types: Vec<String> = events(&h, "REQUIREMENTS.")
+            .iter()
+            .map(|e| e.event_type.clone())
+            .collect();
+        for t in [
+            "REQUIREMENTS.RUN.STARTED",
+            "REQUIREMENTS.RUN.WAITING",
+            "REQUIREMENTS.RUN.ANSWERED",
+            "REQUIREMENTS.RUN.COMPLETED",
+        ] {
+            assert!(types.iter().any(|x| x == t), "{t} in {types:?}");
+        }
+        if let Some(b) = &brain {
+            let id = r["remote_run_id"].as_str().unwrap();
+            assert_eq!(b.state(id).stage, "complete");
+        }
+    }
+}
+
+#[test]
+fn a_clear_request_skips_the_questions() {
+    for brain in [None, Some(FakeBrain::new())] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        set_dial(&wf, 100);
+        let (work, run) = start(&wf, "Add a CSV export button to the invoices page for admins");
+        let r = get(&wf, &run);
+        assert_eq!(r["status"], "completed", "{r}");
+        assert_eq!(model.stages(), ["assess", "write"], "no questions");
+        assert_eq!(r["assumed"], false);
+        assert!(events(&h, "REQUIREMENTS.RUN.WAITING")
+            .iter()
+            .all(|e| e.payload["kind"] != "question"));
+        assert_ne!(work_status(&wf, &work), "waiting");
+    }
+}
+
+#[test]
+fn a_follow_up_round_comes_only_when_the_answers_open_a_new_question() {
+    // Resolved answers: one round, then the document.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["round"], 1);
+
+    // Answers that open a real new question: a second round.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push("incorporate", json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}));
+    model.push("assess", vague());
+    model.push("ask", json!({"phase": "questions", "questions": [{"text": "Who can export?"}]}));
+    model.push("ask", json!({"phase": "questions", "questions": [
+        {"text": "Who can export?"},
+        {"text": "Include archived invoices?", "options": ["Yes", "No"]},
+    ]}));
+    let (_, run) = start(&wf, "Let people export invoices");
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["round"], 2);
+    let qs = r["wait"]["questions"].as_array().unwrap();
+    assert_eq!(qs.len(), 1, "an asked question is never asked again: {qs:?}");
+    assert_eq!(qs[0]["text"], "Include archived invoices?");
+    answer_all(&wf, &run, "No");
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+}
+
+#[test]
+fn the_round_cap_writes_the_document_on_stated_assumptions() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push("incorporate", json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}));
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["round"], 1, "no second round past the cap");
+    assert_eq!(r["assumed"], true);
+    assert_eq!(r["assumption_reason"], "round_cap");
+    assert!(model
+        .last_prompt("write")
+        .contains("state every assumption"));
+    assert!(r["document"]
+        .as_str()
+        .unwrap()
+        .contains("The question rounds ran out"));
+}
+
+#[test]
+fn restart_at_each_waiting_step_resumes_the_same_step_questions_and_thread() {
+    for with_brain in [false, true] {
+        let h = Harness::new();
+        let model = Model::new();
+        let brain = with_brain.then(FakeBrain::new);
+        let (work, run, wait) = {
+            let wf = open(&h, &model, brain.as_ref(), 3);
+            set_dial(&wf, 0);
+            model.push("assess", vague());
+            let (work, run) = start(&wf, "Let people export invoices");
+            let r = get(&wf, &run);
+            (work, run, r["wait"].clone())
+        };
+        // Restart while the questions wait.
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        wf.recover().unwrap();
+        let r = get(&wf, &run);
+        assert_eq!(r["status"], "active");
+        assert_eq!(r["stage"], "ask");
+        assert_eq!(r["waiting_for_you"], true);
+        assert_eq!(r["thread_id"], "orc:proj");
+        assert_eq!(r["wait"], wait, "same wait and questions after a restart");
+        assert_eq!(work_status(&wf, &work), "waiting");
+        assert_eq!(model.stages(), ["assess", "ask"], "nothing ran again");
+        answer_all(&wf, &run, "Admins");
+        let approve = get(&wf, &run)["wait"].clone();
+        assert_eq!(approve["kind"], "plan_decision");
+        drop(wf);
+
+        // Restart while the document waits for approval.
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        wf.recover().unwrap();
+        let listed = wf
+            .requirements_resume(json!({"project_id": "proj", "thread_id": "orc:proj"}))
+            .unwrap();
+        assert_eq!(listed["runs"][0]["run_id"], run.as_str());
+        assert_eq!(listed["runs"][0]["waiting_for_you"], true);
+        let r = get(&wf, &run);
+        assert_eq!(r["wait"], approve);
+        assert_eq!(model.stages().len(), 5, "nothing ran again");
+        set_dial(&wf, 100);
+        respond(&wf, &run, "approve");
+        assert_eq!(get(&wf, &run)["status"], "completed");
+        assert_ne!(work_status(&wf, &work), "waiting");
+    }
+}
+
+#[test]
+fn an_answer_sent_while_offline_is_replayed_after_a_restart() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let run = {
+        let wf = open(&h, &model, Some(&brain), 3);
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        let (_, run) = start(&wf, "Let people export invoices");
+        brain.offline.store(true, Ordering::SeqCst);
+        answer_all(&wf, &run, "Admins");
+        let r = get(&wf, &run);
+        assert_eq!(r["phase"], "respond", "kept for replay: {r}");
+        assert!(r["last_error"].is_string());
+        run
+    };
+    brain.offline.store(false, Ordering::SeqCst);
+    let wf = open(&h, &model, Some(&brain), 3);
+    wf.recover().unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert!(r["last_error"].is_null());
+    // The server saw the answer once (the offline try never reached it).
+    let responds = brain
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|p| p.contains("\"respond\"") && p.contains("\"answer\""))
+        .count();
+    assert_eq!(responds, 1);
+}
+
+#[test]
+fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    // The chat path: a work request to Tamma starts work behind the requirements stage.
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.plan"}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+    let r = wf
+        .orc_project_chat_from(
+            json!({"text": "Let people export invoices", "project_id": "proj", "command_id": "c1"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    let work = r["tool_results"][0]["result"]["workflow_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run = run_of(&wf, &work);
+    let run_id = run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(run["origin"], "chat");
+    assert_eq!(run["waiting_for_you"], true, "{run}");
+    let chat_calls = h.chat.calls().len();
+
+    // A separate new request is never started or dropped: the person is asked.
+    let asked = wf
+        .orc_project_chat_from(
+            json!({"text": "New request: add dark mode to settings", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(asked["requirements"]["route"], "ask", "{asked}");
+    assert_eq!(asked["reply"], "Answer to the open questions, or a new request?");
+    assert_eq!(h.chat.calls().len(), chat_calls, "no Tamma turn, no second flow");
+    assert_eq!(events(&h, "REQUIREMENTS.ROUTE.ASKED").len(), 1);
+    let held = get(&wf, &run_id)["held_messages"].clone();
+    assert_eq!(held.as_array().unwrap().len(), 1);
+    assert_eq!(get(&wf, &run_id)["stage"], "ask", "still waiting");
+
+    // A reply in the thread is the answer.
+    let answered = wf
+        .orc_project_chat_from(
+            json!({"text": "Only admins, CSV is enough.", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(answered["requirements"]["route"], "answer", "{answered}");
+    assert!(model
+        .last_prompt("incorporate")
+        .contains("Only admins, CSV is enough."));
+    assert_eq!(get(&wf, &run_id)["status"], "completed");
+
+    // The held message, routed as a new request now, gets a normal Tamma turn.
+    h.chat.push(ChatReply {
+        text: "Noted.".into(),
+        tool_calls: vec![],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 1,
+    });
+    let message_id = held[0]["message_id"].as_str().unwrap();
+    let chat_calls = h.chat.calls().len();
+    let routed = wf
+        .requirements_route(
+            json!({"run_id": run_id, "message_id": message_id, "route": "new_request"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(routed["route"], "new_request");
+    assert_eq!(h.chat.calls().len(), chat_calls + 1);
+}
+
+#[test]
+fn only_the_person_answers_and_cancel_ends_the_run_cleanly() {
+    for brain in [None, Some(FakeBrain::new())] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        let (work, run) = start(&wf, "Let people export invoices");
+        let wait = get(&wf, &run)["wait"]["wait_id"].clone();
+        // Tamma itself can never answer its own question.
+        let err = wf
+            .requirements_respond(
+                json!({"run_id": run, "wait_id": wait, "choice": "proceed"}),
+                "orc:proj:orc-1",
+            )
+            .unwrap_err();
+        assert!(err.message.contains("Only the person"), "{}", err.message);
+        // A message from Tamma's side in chat is not taken as an answer either.
+        let r = wf
+            .orc_project_chat_from(
+                json!({"text": "Admins only", "project_id": "proj"}),
+                "local:test",
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!(r["requirements"]["route"], "refused");
+        assert_eq!(get(&wf, &run)["phase"], "human");
+
+        wf.requirements_cancel(json!({"run_id": run}), "local:test")
+            .unwrap();
+        let r = get(&wf, &run);
+        assert_eq!(r["status"], "cancelled");
+        assert_eq!(r["waiting_for_you"], false);
+        assert_eq!(work_status(&wf, &work), "cancelled");
+        let cancelled = events(&h, "REQUIREMENTS.RUN.CANCELLED");
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].payload["runId"], run.as_str());
+        // Idempotent.
+        wf.requirements_cancel(json!({"run_id": run}), "local:test")
+            .unwrap();
+        assert_eq!(events(&h, "REQUIREMENTS.RUN.CANCELLED").len(), 1);
+        if let Some(b) = &brain {
+            let id = r["remote_run_id"].as_str().unwrap();
+            assert_eq!(b.state(id).reason_code.as_deref(), Some("cancelled"));
+        }
+
+        // Cancelling the work ends its requirements run too.
+        model.push("assess", vague());
+        let (work, run) = start(&wf, "Let people export invoices");
+        wf.workflow_cancel(json!({"workflow_id": work}), "local:test")
+            .unwrap();
+        assert_eq!(get(&wf, &run)["status"], "cancelled");
+    }
+}
+
+#[test]
+fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push("ask", json!({"phase": "questions", "questions": [
+        {"text": "Should src/billing/export_service.rs change, or ask sam@example.com?", "options": ["Change it"]},
+    ]}));
+    model.push("write", json!({"issueId": "x", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC export works."}],
+        "summary": "KIWI-DOC summary.", "outOfScope": [], "assumptions": []}));
+    let request = "ZEBRA-REQUEST: export invoices from src/billing/export_service.rs; mail sam@example.com";
+    let (_, run) = start(&wf, request);
+    // This computer shows its own wording.
+    let r = get(&wf, &run);
+    assert!(r["wait"]["questions"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("export_service.rs"));
+    answer_all(&wf, &run, "MANGO-ANSWER from sam@example.com");
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
+
+    let sent = brain.received.lock().unwrap().join("\n");
+    let events: Vec<String> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        // The chat message itself is the person's own chat, not a requirements event.
+        .filter(|e| e.event_type != "ORC.MESSAGE.SUBMITTED")
+        .map(|e| format!("{} {} {:?}", e.event_type, e.payload, e.tags))
+        .collect();
+    let events = events.join("\n");
+    for secret in [
+        "ZEBRA-REQUEST",
+        "MANGO-ANSWER",
+        "KIWI-DOC",
+        "export_service",
+        "sam@example.com",
+        "src/billing",
+    ] {
+        assert!(!sent.contains(secret), "{secret} reached the server: {sent}");
+        assert!(!events.contains(secret), "{secret} reached an event: {events}");
+    }
+    // Only opaque ids for the thread, project and request.
+    assert!(!sent.contains("orc:proj") && !sent.contains("msg-1"), "{sent}");
+    assert!(sent.contains("\"sha256\""), "the document's hash is sent");
+}

@@ -94,6 +94,8 @@ impl Harness {
         };
         cfg.clock = self.clock.clone();
         cfg.faults = self.faults.clone();
+        // Most tests are about what runs after requirements; tests/requirements.rs turns it on.
+        cfg.requirements.gate_work = false;
         cfg
     }
 

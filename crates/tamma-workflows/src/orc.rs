@@ -321,7 +321,7 @@ fn row_json(project_id: &str, r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> 
 }
 
 /// `project_id`'s agent, or `None` before its first use.
-fn orc_row(conn: &Connection, project_id: &str) -> Result<Option<Value>> {
+pub(crate) fn orc_row(conn: &Connection, project_id: &str) -> Result<Option<Value>> {
     Ok(conn
         .query_row(
             "SELECT orc_id, created_at, boots, turns, tokens, last_provider
@@ -1324,6 +1324,15 @@ impl Workflows {
                     }
                     args["input"]["original_request"] =
                         json!(original_request.unwrap_or(&chat.text));
+                    // A person's work request gathers its requirements before planning (a run
+                    // started again after a failure keeps the request it already had).
+                    if self.requirements_gate_enabled()
+                        && original_request.is_none()
+                        && args["dry_run"] != true
+                    {
+                        args["requirements"] =
+                            json!({"origin": "chat", "request_id": chat.message_id});
+                    }
                     if decision == Decision::Automated && can_start {
                         self.start_with_approved_lint(args, &principal)
                     } else {
@@ -1471,6 +1480,37 @@ impl Workflows {
         Ok(result)
     }
 
+    /// `requirements.route`: the person says whether a held chat message answers the open
+    /// questions or is a new request; a new request gets a normal Tamma turn.
+    pub fn requirements_route(&self, raw: Value, principal: &str) -> Result<Value> {
+        let new_request = raw["route"] == "new_request";
+        let (row, message_id, text) = self.requirements_route_held(raw, principal)?;
+        if !new_request {
+            return Ok(json!({"route": "answer", "run_id": row.run_id}));
+        }
+        let project = row.project_id.clone();
+        let orc_id = self.tx(|tx| ensure_orc(tx, &project, &self.now()))?;
+        let root = self
+            .known_project_folder(&project)?
+            .map(|path| (project.clone(), path.to_string_lossy().into_owned()));
+        let turn = self.orc_turn(OrcTurn {
+            project: &project,
+            orc_id: &orc_id,
+            message_id: &message_id,
+            text: &text,
+            speaker: "User",
+            command_id: None,
+            normalized: None,
+            model: None,
+            options: None,
+            run_id: None,
+            root: root.as_ref(),
+            allow_cloud: true,
+            wake: WakeRules::default(),
+        })?;
+        Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
+    }
+
     pub fn orc_project_chat(
         &self,
         raw: Value,
@@ -1576,6 +1616,20 @@ impl Workflows {
             let mut previous = previous;
             previous["replayed"] = json!(true);
             return Ok(previous);
+        }
+        // A thread that waits on its requirements questions takes the message as the answer,
+        // or asks whether it is a new request: never a second flow, never a dropped answer.
+        let person = person_verified && parse_principal(principal).is_none();
+        if let Some(routed) = self.requirements_chat(
+            &project,
+            &orc_id,
+            &message_id,
+            &text,
+            person,
+            p.command_id.as_deref(),
+            &normalized,
+        )? {
+            return Ok(routed);
         }
         if let Some(issue) = crate::intake::parse_work_request(&text) {
             return self.orc_chat_work(ChatWork {

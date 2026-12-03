@@ -1,0 +1,363 @@
+//! The local store of ongoing requirements runs (`workflows.sqlite`, schema 11).
+//!
+//! `requirements_runs` is what the thread and the ongoing-workflows list read: the run, its
+//! workflow and engine, thread and project, stage, what it waits for, the round, the token to
+//! continue it with and the last update. It is written on every directive and receipt, so a
+//! restart of the app or of tammad resumes the run at the same step.
+//!
+//! `requirements_data` holds what never leaves this computer: the request, the answers, the
+//! clarified requirement and the document. Nothing in it goes into events.
+
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+use serde_json::Value;
+
+use super::{ReqQuestion, ReqWait};
+use crate::error::{Result, WorkflowError};
+
+pub(crate) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS requirements_runs (
+    run_id TEXT PRIMARY KEY,
+    workflow_id TEXT NOT NULL,
+    engine TEXT NOT NULL,
+    work_workflow_id TEXT,
+    remote_run_id TEXT,
+    project_id TEXT NOT NULL,
+    thread_id TEXT NOT NULL,
+    wire_thread_id TEXT NOT NULL,
+    wire_project_id TEXT,
+    request_id TEXT,
+    origin TEXT NOT NULL,
+    status TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    step_seq INTEGER NOT NULL DEFAULT 0,
+    waiting_for TEXT NOT NULL,
+    wait TEXT,
+    round INTEGER NOT NULL DEFAULT 0,
+    max_rounds INTEGER NOT NULL,
+    bookmark_token TEXT,
+    pending_receipt TEXT,
+    pending_choice TEXT,
+    answered_by TEXT,
+    outcome_code TEXT,
+    next_workflow_id TEXT,
+    assumed INTEGER NOT NULL DEFAULT 0,
+    cause_unknown INTEGER NOT NULL DEFAULT 0,
+    document_sha256 TEXT,
+    last_error TEXT,
+    started_at_ms INTEGER NOT NULL,
+    updated_at_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS requirements_runs_open ON requirements_runs (status, project_id);
+CREATE INDEX IF NOT EXISTS requirements_runs_work ON requirements_runs (work_workflow_id);
+CREATE TABLE IF NOT EXISTS requirements_data (
+    run_id TEXT PRIMARY KEY REFERENCES requirements_runs (run_id) ON DELETE CASCADE,
+    request TEXT NOT NULL,
+    is_bug INTEGER NOT NULL DEFAULT 0,
+    clarified TEXT,
+    seeds TEXT NOT NULL DEFAULT '[]',
+    questions TEXT NOT NULL DEFAULT '[]',
+    answers TEXT NOT NULL DEFAULT '[]',
+    change_request TEXT,
+    document TEXT,
+    assumption_reason TEXT,
+    held_message TEXT
+);
+";
+
+/// Run lifecycle (`status`).
+pub(crate) mod status {
+    pub const ACTIVE: &str = "active";
+    pub const COMPLETED: &str = "completed";
+    pub const ESCALATED: &str = "escalated";
+    pub const HALTED: &str = "halted";
+    pub const CANCELLED: &str = "cancelled";
+}
+
+/// What the driver does next (`phase`).
+pub(crate) mod phase {
+    /// Start the run with the backend.
+    pub const START: &str = "start";
+    /// Run the current stage here and send its receipt.
+    pub const STEP: &str = "step";
+    /// Send the person's choice.
+    pub const RESPOND: &str = "respond";
+    /// Wait for the person.
+    pub const HUMAN: &str = "human";
+    pub const DONE: &str = "done";
+}
+
+/// One run as the store holds it. `bookmark_token` is never serialized.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RequirementsRunRow {
+    pub run_id: String,
+    pub workflow_id: String,
+    pub engine: String,
+    pub work_workflow_id: Option<String>,
+    pub remote_run_id: Option<String>,
+    pub project_id: String,
+    pub thread_id: String,
+    #[serde(skip)]
+    pub wire_thread_id: String,
+    #[serde(skip)]
+    pub wire_project_id: Option<String>,
+    pub request_id: Option<String>,
+    pub origin: String,
+    pub status: String,
+    pub phase: String,
+    pub stage: String,
+    pub step_seq: u32,
+    pub waiting_for: String,
+    pub wait: Option<ReqWait>,
+    pub round: u32,
+    pub max_rounds: u32,
+    #[serde(skip)]
+    pub bookmark_token: Option<String>,
+    #[serde(skip)]
+    pub pending_receipt: Option<String>,
+    #[serde(skip)]
+    pub pending_choice: Option<String>,
+    #[serde(skip)]
+    pub answered_by: Option<String>,
+    pub outcome_code: Option<String>,
+    pub next_workflow_id: Option<String>,
+    pub assumed: bool,
+    pub cause_unknown: bool,
+    pub document_sha256: Option<String>,
+    pub last_error: Option<String>,
+    pub started_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+const SELECT: &str = "SELECT run_id, workflow_id, engine, work_workflow_id, remote_run_id,
+    project_id, thread_id, wire_thread_id, wire_project_id, request_id, origin, status, phase,
+    stage, step_seq, waiting_for, wait, round, max_rounds, bookmark_token, pending_receipt,
+    pending_choice, answered_by, outcome_code, next_workflow_id, assumed, cause_unknown,
+    document_sha256, last_error, started_at_ms, updated_at_ms FROM requirements_runs";
+
+fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
+    let wait: Option<String> = r.get(16)?;
+    Ok(RequirementsRunRow {
+        run_id: r.get(0)?,
+        workflow_id: r.get(1)?,
+        engine: r.get(2)?,
+        work_workflow_id: r.get(3)?,
+        remote_run_id: r.get(4)?,
+        project_id: r.get(5)?,
+        thread_id: r.get(6)?,
+        wire_thread_id: r.get(7)?,
+        wire_project_id: r.get(8)?,
+        request_id: r.get(9)?,
+        origin: r.get(10)?,
+        status: r.get(11)?,
+        phase: r.get(12)?,
+        stage: r.get(13)?,
+        step_seq: r.get(14)?,
+        waiting_for: r.get(15)?,
+        wait: wait.and_then(|w| serde_json::from_str(&w).ok()),
+        round: r.get(17)?,
+        max_rounds: r.get(18)?,
+        bookmark_token: r.get(19)?,
+        pending_receipt: r.get(20)?,
+        pending_choice: r.get(21)?,
+        answered_by: r.get(22)?,
+        outcome_code: r.get(23)?,
+        next_workflow_id: r.get(24)?,
+        assumed: r.get::<_, i64>(25)? != 0,
+        cause_unknown: r.get::<_, i64>(26)? != 0,
+        document_sha256: r.get(27)?,
+        last_error: r.get(28)?,
+        started_at_ms: r.get(29)?,
+        updated_at_ms: r.get(30)?,
+    })
+}
+
+pub(crate) fn load(conn: &Connection, run_id: &str) -> Result<RequirementsRunRow> {
+    conn.query_row(&format!("{SELECT} WHERE run_id = ?1"), [run_id], row)
+        .optional()?
+        .ok_or_else(|| WorkflowError::not_found("No requirements run with that id."))
+}
+
+pub(crate) fn by_work(conn: &Connection, work_id: &str) -> Result<Option<RequirementsRunRow>> {
+    Ok(conn
+        .query_row(
+            &format!("{SELECT} WHERE work_workflow_id = ?1 ORDER BY started_at_ms DESC LIMIT 1"),
+            [work_id],
+            row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn list(
+    conn: &Connection,
+    project_id: Option<&str>,
+    open_only: bool,
+    limit: usize,
+) -> Result<Vec<RequirementsRunRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "{SELECT} WHERE (?1 IS NULL OR project_id = ?1) AND (?2 = 0 OR status = 'active')
+         ORDER BY updated_at_ms DESC, run_id LIMIT ?3"
+    ))?;
+    let rows = stmt
+        .query_map(
+            params![
+                project_id,
+                i64::from(open_only),
+                i64::try_from(limit).unwrap_or(200)
+            ],
+            row,
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+/// A new run row plus its local data row.
+#[derive(Debug)]
+pub(crate) struct NewRun<'a> {
+    pub run_id: &'a str,
+    pub workflow_id: &'a str,
+    pub engine: &'a str,
+    pub work_workflow_id: Option<&'a str>,
+    pub project_id: &'a str,
+    pub thread_id: &'a str,
+    pub wire_thread_id: &'a str,
+    pub wire_project_id: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub origin: &'a str,
+    pub max_rounds: u32,
+    pub request: &'a str,
+    pub is_bug: bool,
+    pub now_ms: i64,
+}
+
+pub(crate) fn insert(conn: &Connection, n: &NewRun<'_>) -> Result<()> {
+    conn.execute(
+        "INSERT INTO requirements_runs (run_id, workflow_id, engine, work_workflow_id, project_id,
+            thread_id, wire_thread_id, wire_project_id, request_id, origin, status, phase, stage,
+            waiting_for, max_rounds, started_at_ms, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'active', 'start', 'assess', 'step',
+            ?11, ?12, ?12)",
+        params![
+            n.run_id,
+            n.workflow_id,
+            n.engine,
+            n.work_workflow_id,
+            n.project_id,
+            n.thread_id,
+            n.wire_thread_id,
+            n.wire_project_id,
+            n.request_id,
+            n.origin,
+            n.max_rounds,
+            n.now_ms
+        ],
+    )?;
+    conn.execute(
+        "INSERT INTO requirements_data (run_id, request, is_bug) VALUES (?1, ?2, ?3)",
+        params![n.run_id, n.request, i64::from(n.is_bug)],
+    )?;
+    Ok(())
+}
+
+/// The local data of a run (never in events, never sent to the server).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LocalData {
+    pub request: String,
+    pub is_bug: bool,
+    pub clarified: Option<String>,
+    pub seeds: Vec<String>,
+    /// Every question asked, in the local wording.
+    pub questions: Vec<ReqQuestion>,
+    pub answers: Vec<super::stages::AnswerRound>,
+    pub change_request: Option<String>,
+    pub document: Option<String>,
+    /// Why the document rests on assumptions (`round_cap`, `user_skipped`, `no_new_questions`).
+    pub assumption_reason: Option<String>,
+    /// A chat message held while the person says whether it answers the questions.
+    pub held_message: Option<Value>,
+}
+
+pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
+    fn parse<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
+        serde_json::from_str(&s).unwrap_or_default()
+    }
+    conn.query_row(
+        "SELECT request, is_bug, clarified, seeds, questions, answers, change_request, document,
+            held_message, assumption_reason FROM requirements_data WHERE run_id = ?1",
+        [run_id],
+        |r| {
+            Ok(LocalData {
+                request: r.get(0)?,
+                is_bug: r.get::<_, i64>(1)? != 0,
+                clarified: r.get(2)?,
+                seeds: parse(r.get(3)?),
+                questions: parse(r.get(4)?),
+                answers: parse(r.get(5)?),
+                change_request: r.get(6)?,
+                document: r.get(7)?,
+                held_message: r
+                    .get::<_, Option<String>>(8)?
+                    .and_then(|s| serde_json::from_str(&s).ok()),
+                assumption_reason: r.get(9)?,
+            })
+        },
+    )
+    .optional()?
+    .ok_or_else(|| WorkflowError::not_found("No requirements run with that id."))
+}
+
+pub(crate) fn save_data(conn: &Connection, run_id: &str, d: &LocalData) -> Result<()> {
+    conn.execute(
+        "UPDATE requirements_data SET clarified = ?2, seeds = ?3, questions = ?4, answers = ?5,
+            change_request = ?6, document = ?7, held_message = ?8, assumption_reason = ?9
+         WHERE run_id = ?1",
+        params![
+            run_id,
+            d.clarified,
+            serde_json::to_string(&d.seeds)?,
+            serde_json::to_string(&d.questions)?,
+            serde_json::to_string(&d.answers)?,
+            d.change_request,
+            d.document,
+            d.held_message.as_ref().map(Value::to_string),
+            d.assumption_reason,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Writes every mutable column of `r` (the run's state after one directive or receipt).
+pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
+    conn.execute(
+        "UPDATE requirements_runs SET remote_run_id = ?2, status = ?3, phase = ?4, stage = ?5,
+            step_seq = ?6, waiting_for = ?7, wait = ?8, round = ?9, bookmark_token = ?10,
+            pending_receipt = ?11, pending_choice = ?12, answered_by = ?13, outcome_code = ?14,
+            next_workflow_id = ?15, assumed = ?16, cause_unknown = ?17, document_sha256 = ?18,
+            last_error = ?19, updated_at_ms = ?20
+         WHERE run_id = ?1",
+        params![
+            r.run_id,
+            r.remote_run_id,
+            r.status,
+            r.phase,
+            r.stage,
+            r.step_seq,
+            r.waiting_for,
+            r.wait.as_ref().map(serde_json::to_string).transpose()?,
+            r.round,
+            r.bookmark_token,
+            r.pending_receipt,
+            r.pending_choice,
+            r.answered_by,
+            r.outcome_code,
+            r.next_workflow_id,
+            i64::from(r.assumed),
+            i64::from(r.cause_unknown),
+            r.document_sha256,
+            r.last_error,
+            r.updated_at_ms,
+        ],
+    )?;
+    Ok(())
+}

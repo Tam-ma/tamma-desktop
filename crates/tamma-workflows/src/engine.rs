@@ -789,6 +789,9 @@ struct StartParams {
     wait: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     occurrence_id: Option<String>,
+    /// Gather requirements before the run plans (chat, issue and connector work).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    requirements: Option<crate::requirements::RequirementsGate>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1024,6 +1027,14 @@ impl Workflows {
             }
         }
         let now = self.now();
+        // Requirements come first for real work: never for a dry run or a local-only check.
+        let gate = p
+            .requirements
+            .clone()
+            .filter(|_| !p.dry_run.unwrap_or(false) && !def.local_only());
+        let requirements_run = gate
+            .as_ref()
+            .map(|_| crate::requirements::driver::new_run_id());
         let (workflow_id, replay) = self.tx(|tx| {
             if let Some(cid) = &p.command_id {
                 if let (_, Some(previous)) = receipt_lookup(tx, "workflow.start", cid, &normalized)? {
@@ -1039,20 +1050,35 @@ impl Workflows {
                 "preview_command": p.preview_command, "preview_url": p.preview_url, "visual_verify": p.visual_verify,
                 "brief": p.brief, "title": p.title, "input": p.input,
                 "started_by": principal, "confirmed_commands": confirmed, "captures_chat_inputs": true,
+                "requirements": requirements_run.as_ref().map(|run_id| json!({"state": "gathering", "run_id": run_id})),
             });
+            let initial_status = if requirements_run.is_some() { "waiting" } else { "running" };
             tx.execute(
                 "INSERT INTO workflows (workflow_id, definition_id, definition_version, issue_id, project_id,
                     correlation_id, status, stage_index, generation, dry_run, params, graph, accepted, outputs,
                     occurrence_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'running', 0, 1, ?7, ?8, ?9, '{}', ?10, ?11, ?12, ?12)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?13, 0, 1, ?7, ?8, ?9, '{}', ?10, ?11, ?12, ?12)",
                 params![
                     workflow_id, def.id, def.version, issue_id, project_id, new_id(),
                     i64::from(p.dry_run.unwrap_or(false)), serde_json::to_string(&params)?,
                     serde_json::to_string(&stages)?, serde_json::to_string(&initial_outputs)?,
-                    p.occurrence_id, now
+                    p.occurrence_id, now, initial_status
                 ],
             )?;
             let wf = load_workflow(tx, &workflow_id)?;
+            if let (Some(run_id), Some(gate)) = (&requirements_run, &gate) {
+                let request = [&wf.params["input"]["original_request"], &wf.params["brief"], &wf.params["title"]]
+                    .into_iter()
+                    .filter_map(Value::as_str)
+                    .find(|s| !s.trim().is_empty())
+                    .unwrap_or_default()
+                    .to_owned();
+                if request.is_empty() {
+                    return Err(WorkflowError::invalid("Work that gathers requirements needs a request."));
+                }
+                let is_bug = crate::role_prompts::issue_is_bug(&wf.params);
+                self.open_requirements_gate(tx, run_id, &wf, gate, &request, is_bug)?;
+            }
             let mut started = json!({
                 "definition_version": def.version, "dry_run": wf.dry_run, "started_by": principal, "stages": stages.len(),
             });
@@ -1070,7 +1096,9 @@ impl Workflows {
             Ok((workflow_id, None))
         })?;
         if replay.is_none() {
-            if p.wait.unwrap_or(true) {
+            if let Some(run_id) = &requirements_run {
+                self.kick_requirements(run_id);
+            } else if p.wait.unwrap_or(true) {
                 self.drive(&workflow_id)?;
             } else {
                 self.kick(&workflow_id);
@@ -1361,7 +1389,7 @@ impl Workflows {
                 params![wf.workflow_id, now],
             )?;
             if let Some(StageDef::Cloud { playbook }) = wf.graph.get(wf.stage_index) {
-                cloud_id=wf.outputs[playbook]["run_id"].as_str().map(str::to_owned);
+                cloud_id = wf.outputs.get(playbook).and_then(|o| o["run_id"].as_str()).map(str::to_owned);
             }
             let cancelled = cancel_tasks(tx, &wf.workflow_id, &now)?;
             tx.execute(
@@ -1389,6 +1417,7 @@ impl Workflows {
         }
         self.cfg.ports.agent.cancel(&p.workflow_id);
         self.cancel_cleanup(&p.workflow_id);
+        self.requirements_cancel_for_work(&p.workflow_id);
         Ok(result)
     }
 
@@ -1421,6 +1450,9 @@ impl Workflows {
     /// Drives a workflow until it waits, finishes or fails. Single driver per workflow: a
     /// concurrent call requests another pass and waits for the active driver.
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
+        if workflow_id.starts_with(crate::requirements::driver::RUN_PREFIX) {
+            return self.requirements_drive(workflow_id);
+        }
         let Some(mut claim) = DriveClaim::take(self, workflow_id) else {
             // Another thread is driving and will look again (rerun flag); wait for it so the
             // caller observes the outcome of its own command, not a mid-drive snapshot.
@@ -2278,6 +2310,10 @@ impl Workflows {
 
     fn drive_step(&self, wf: &WorkflowRow) -> Result<Option<String>> {
         let now = self.now();
+        // Held until its requirements are approved (the requirements run releases it).
+        if wf.params["requirements"]["state"] == "gathering" {
+            return Ok(Some("waiting".into()));
+        }
         // An escalated question waits for its answer first, before any stage or the done check.
         if let Some(id) = wf
             .escalation
@@ -3100,6 +3136,11 @@ impl Workflows {
         }
         if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
             extra.push(format!("Clarifications: {c}"));
+        }
+        if let Some(doc) = self.read(|c| crate::requirements::driver::approved_document(c, wf))? {
+            extra.push(format!(
+                "Approved requirements (the person approved this document; plan and build to it, and the final review checks the result against it):\n{doc}"
+            ));
         }
         let cwd = self.stage_cwd(wf)?;
         Ok(StageCtx {

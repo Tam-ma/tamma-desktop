@@ -1,0 +1,608 @@
+//! The requirements policy: which stage runs next, when the person is asked, and when the flow
+//! ends. A field-for-field port of Tamma's `DesktopRequirementsPolicy` (Tam-ma/tamma #626), so a
+//! run without a seat (`adl.requirements`) follows exactly the rules the server applies to
+//! `desktop-requirements`.
+//!
+//! ```text
+//! assess → proceed | clarify | escalate
+//!   proceed  → write
+//!   escalate → escalate (needs_person)
+//!   clarify  → ask → WAIT: answer | proceed | escalate
+//!                answer  → incorporate → assess
+//!                proceed → write, on stated assumptions
+//!              A follow-up round runs only when incorporate reported new_questions;
+//!              at max_rounds (default 3) the flow writes on stated assumptions.
+//! write → approve WAIT: approve | change
+//!   approve → complete (the document hash; Desktop then starts planning)
+//!   change  → incorporate → assess → …
+//! ```
+//!
+//! The state holds stage names, counters, the open questions and the document's hash: never the
+//! request, the answers or the document (those stay in the local data row).
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    DocRef, ReceiptStatus, ReqDecision, ReqQuestion, ReqReceipt, ReqWait, Verdict, WaitChoice,
+};
+
+pub const ASSESS: &str = "assess";
+pub const ASK: &str = "ask";
+pub const INCORPORATE: &str = "incorporate";
+pub const WRITE: &str = "write";
+pub const APPROVE: &str = "approve";
+const COMPLETE: &str = "complete";
+const ESCALATE: &str = "escalate";
+const HALT: &str = "halt";
+
+pub const DEFAULT_MAX_ROUNDS: u32 = 3;
+pub const DEFAULT_WAIT_SECS: u64 = 86_400;
+pub const MAX_STEPS: u32 = 40;
+pub const MAX_RETRIES: u32 = 2;
+pub const MAX_QUESTIONS: usize = 5;
+pub const MAX_QUESTION_CHARS: usize = 500;
+pub const MAX_OPTIONS: usize = 5;
+pub const MAX_OPTION_CHARS: usize = 160;
+
+pub const CHOICE_ANSWER: &str = "answer";
+pub const CHOICE_PROCEED: &str = "proceed";
+pub const CHOICE_ESCALATE: &str = "escalate";
+pub const CHOICE_APPROVE: &str = "approve";
+pub const CHOICE_CHANGE: &str = "change";
+
+/// A pending wait for the person.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWait {
+    pub wait_id: String,
+    pub kind: String,
+    pub reason_code: String,
+    pub question: String,
+    pub options: Vec<WaitChoice>,
+    #[serde(default)]
+    pub questions: Vec<ReqQuestion>,
+    pub expires_at_ms: i64,
+}
+
+/// One run's policy state (persisted as JSON; the local engine's "run token").
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct State {
+    pub stage: String,
+    pub steps: u32,
+    #[serde(default)]
+    pub attempts: BTreeMap<String, u32>,
+    pub rounds: u32,
+    pub max_rounds: u32,
+    pub wait_secs: u64,
+    #[serde(default)]
+    pub open_questions: Vec<ReqQuestion>,
+    #[serde(default)]
+    pub asked_keys: Vec<String>,
+    #[serde(default)]
+    pub new_questions: bool,
+    #[serde(default)]
+    pub assumed: bool,
+    #[serde(default)]
+    pub assumption_reason: Option<String>,
+    #[serde(default)]
+    pub changes: u32,
+    #[serde(default)]
+    pub is_change: bool,
+    #[serde(default)]
+    pub cause_unknown: bool,
+    #[serde(default)]
+    pub document: Option<DocRef>,
+    #[serde(default)]
+    pub pending: Option<PendingWait>,
+    #[serde(default)]
+    pub wait_seq: u32,
+    #[serde(default)]
+    pub last_stage: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+impl State {
+    /// A new run at `assess`. `max_rounds` is clamped to 1–10, the wait to 60 s–24 h.
+    pub fn initial(max_rounds: u32, wait_secs: u64) -> Self {
+        State {
+            stage: ASSESS.into(),
+            steps: 0,
+            attempts: BTreeMap::new(),
+            rounds: 0,
+            max_rounds: if max_rounds == 0 {
+                DEFAULT_MAX_ROUNDS
+            } else {
+                max_rounds.clamp(1, 10)
+            },
+            wait_secs: if wait_secs == 0 {
+                DEFAULT_WAIT_SECS
+            } else {
+                wait_secs.clamp(60, DEFAULT_WAIT_SECS)
+            },
+            open_questions: Vec::new(),
+            asked_keys: Vec::new(),
+            new_questions: false,
+            assumed: false,
+            assumption_reason: None,
+            changes: 0,
+            is_change: false,
+            cause_unknown: false,
+            document: None,
+            pending: None,
+            wait_seq: 0,
+            last_stage: None,
+            reason_code: None,
+            message: None,
+        }
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        matches!(self.stage.as_str(), COMPLETE | ESCALATE | HALT)
+    }
+
+    /// What the client does now: run the stage, answer the wait, or the run's end.
+    pub fn decision(&self) -> ReqDecision {
+        if let Some(w) = &self.pending {
+            return ReqDecision::Await(ReqWait {
+                wait_id: w.wait_id.clone(),
+                stage_id: self.stage.clone(),
+                kind: w.kind.clone(),
+                reason_code: Some(w.reason_code.clone()),
+                question: w.question.clone(),
+                options: w.options.clone(),
+                questions: w.questions.clone(),
+                expires_at_ms: Some(w.expires_at_ms),
+            });
+        }
+        match self.stage.as_str() {
+            COMPLETE => ReqDecision::Complete {
+                document: self.document.clone(),
+                assumed: self.assumed,
+                next_workflow_id: Some(super::NEXT_WORKFLOW_ID.into()),
+            },
+            HALT => ReqDecision::Halt {
+                code: self.reason_code.clone().unwrap_or_else(|| "halted".into()),
+                message: self.message.clone().unwrap_or_else(|| "halted".into()),
+            },
+            ESCALATE => ReqDecision::Escalate {
+                stage_id: self.last_stage.clone().unwrap_or_else(|| "done".into()),
+                reason_code: self
+                    .reason_code
+                    .clone()
+                    .unwrap_or_else(|| "escalated".into()),
+                message: self.message.clone().unwrap_or_else(|| "escalated".into()),
+            },
+            stage => ReqDecision::Execute {
+                stage_id: stage.to_owned(),
+                step_seq: self.steps + 1,
+            },
+        }
+    }
+
+    /// The receipt of the current stage. `now_ms` stamps any wait it opens.
+    pub fn advance(&self, receipt: &ReqReceipt, now_ms: i64) -> State {
+        if self.is_terminal() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.steps += 1;
+        next.pending = None;
+        if next.steps > MAX_STEPS {
+            return next.terminal(
+                HALT,
+                "step_budget_exhausted",
+                "The requirements flow used its step budget.",
+            );
+        }
+        match receipt.status {
+            ReceiptStatus::Blocked => {
+                return next.terminal(
+                    ESCALATE,
+                    "blocked",
+                    "A step is blocked; a person needs to look.",
+                )
+            }
+            ReceiptStatus::Failed | ReceiptStatus::NeedsRevision => return next.retry(),
+            ReceiptStatus::Succeeded => {}
+        }
+        match self.stage.as_str() {
+            ASSESS => {
+                if receipt.cause_unknown == Some(true) {
+                    next.cause_unknown = true;
+                }
+                match receipt.verdict {
+                    Some(Verdict::Proceed) => next.go(WRITE),
+                    Some(Verdict::Escalate) => next.terminal(
+                        ESCALATE,
+                        "needs_person",
+                        "A person needs to decide on this request.",
+                    ),
+                    Some(Verdict::Clarify) => next.after_clarify(),
+                    None => next.retry(),
+                }
+            }
+            ASK => {
+                let fresh = next.fresh_questions(&receipt.questions);
+                if fresh.is_empty() {
+                    next.to_write("no_new_questions")
+                } else {
+                    next.pause_for_answers(fresh, now_ms)
+                }
+            }
+            INCORPORATE => {
+                next.new_questions = receipt.new_questions == Some(true);
+                next.is_change = false;
+                next.go(ASSESS)
+            }
+            WRITE => match &receipt.document {
+                Some(doc) => {
+                    next.document = Some(doc.clone());
+                    next.pause_for_approval(now_ms)
+                }
+                None => next.retry(),
+            },
+            other => {
+                let message = format!("Unknown requirements stage '{other}'.");
+                next.terminal(ESCALATE, "unknown_stage", &message)
+            }
+        }
+    }
+
+    /// The person's choice at `ask` or `approve` (`None` = the wait expired).
+    pub fn apply_human(&self, choice: Option<&str>) -> State {
+        if self.is_terminal() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.pending = None;
+        let Some(choice) = choice else {
+            return next.terminal(HALT, "wait_expired", "Nobody answered in time.");
+        };
+        if self.pending.is_none() {
+            return next.terminal(
+                ESCALATE,
+                "unexpected_response",
+                "The run was not waiting for an answer.",
+            );
+        }
+        let c = choice.trim().to_ascii_lowercase();
+        match (self.stage.as_str(), c.as_str()) {
+            (ASK, CHOICE_ANSWER) => {
+                next.is_change = false;
+                next.go(INCORPORATE)
+            }
+            (ASK, CHOICE_PROCEED) => next.to_write("user_skipped"),
+            (APPROVE, CHOICE_APPROVE) => next.terminal(COMPLETE, "approved", "Requirements approved."),
+            (APPROVE, CHOICE_CHANGE) => {
+                next.changes += 1;
+                next.is_change = true;
+                next.go(INCORPORATE)
+            }
+            _ => next.terminal(
+                ESCALATE,
+                "needs_person",
+                "A person needs to decide on this request.",
+            ),
+        }
+    }
+
+    /// The person cancelled the run.
+    pub fn cancel(&self) -> State {
+        if self.is_terminal() {
+            return self.clone();
+        }
+        let mut next = self.clone();
+        next.pending = None;
+        next.terminal(HALT, "cancelled", "Cancelled by the user.")
+    }
+
+    /// Asks only while a round is left and, after the first round, only when the last answers
+    /// opened a new question; otherwise writes the document on stated assumptions.
+    fn after_clarify(self) -> State {
+        if self.rounds >= self.max_rounds {
+            return self.to_write("round_cap");
+        }
+        if self.rounds > 0 && !self.new_questions {
+            return self.to_write("no_new_questions");
+        }
+        self.go(ASK)
+    }
+
+    fn go(mut self, stage: &str) -> State {
+        self.stage = stage.into();
+        self
+    }
+
+    fn to_write(mut self, reason: &str) -> State {
+        self.stage = WRITE.into();
+        self.assumed = true;
+        if self.assumption_reason.is_none() {
+            self.assumption_reason = Some(reason.into());
+        }
+        self
+    }
+
+    fn retry(mut self) -> State {
+        let used = self.attempts.get(&self.stage).copied().unwrap_or(0) + 1;
+        self.attempts.insert(self.stage.clone(), used);
+        if used <= MAX_RETRIES {
+            self
+        } else {
+            let message = format!("The {} step kept failing.", self.stage);
+            self.terminal(ESCALATE, "step_failed", &message)
+        }
+    }
+
+    fn terminal(mut self, stage: &str, reason: &str, message: &str) -> State {
+        self.last_stage = Some(std::mem::replace(&mut self.stage, stage.into()));
+        self.reason_code = Some(reason.into());
+        self.message = Some(message.into());
+        self.pending = None;
+        self
+    }
+
+    fn fresh_questions(&self, asked: &[ReqQuestion]) -> Vec<ReqQuestion> {
+        let mut seen: std::collections::BTreeSet<String> =
+            self.asked_keys.iter().cloned().collect();
+        let round = self.rounds + 1;
+        let mut list = Vec::new();
+        for q in asked {
+            if q.text.trim().is_empty() {
+                continue;
+            }
+            let key = question_key(&q.text);
+            if key.is_empty() || !seen.insert(key) {
+                continue;
+            }
+            let id = if q.id.trim().is_empty() {
+                format!("r{round}q{}", list.len() + 1)
+            } else {
+                q.id.clone()
+            };
+            list.push(ReqQuestion {
+                id,
+                text: q.text.trim().to_owned(),
+                options: q.options.iter().take(MAX_OPTIONS).cloned().collect(),
+            });
+            if list.len() == MAX_QUESTIONS {
+                break;
+            }
+        }
+        list
+    }
+
+    fn pause_for_answers(mut self, questions: Vec<ReqQuestion>, now_ms: i64) -> State {
+        self.wait_seq += 1;
+        self.rounds += 1;
+        self.stage = ASK.into();
+        self.new_questions = false;
+        self.asked_keys
+            .extend(questions.iter().map(|q| question_key(&q.text)));
+        self.open_questions = questions.clone();
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{ASK}-{}", self.wait_seq),
+            kind: "question".into(),
+            reason_code: "clarifying_questions".into(),
+            question: if questions.len() == 1 {
+                "Tamma has a question about this request.".into()
+            } else {
+                format!("Tamma has {} questions about this request.", questions.len())
+            },
+            options: vec![
+                WaitChoice::new(CHOICE_ANSWER, "Answer the questions"),
+                WaitChoice::new(CHOICE_PROCEED, "Skip: go ahead and state the assumptions"),
+                WaitChoice::new(CHOICE_ESCALATE, "Hand it to a person"),
+            ],
+            questions,
+            expires_at_ms: self.expiry(now_ms),
+        });
+        self
+    }
+
+    fn pause_for_approval(mut self, now_ms: i64) -> State {
+        self.wait_seq += 1;
+        self.stage = APPROVE.into();
+        self.pending = Some(PendingWait {
+            wait_id: format!("wait-{APPROVE}-{}", self.wait_seq),
+            kind: "plan_decision".into(),
+            reason_code: "requirements_review".into(),
+            question: "Approve these requirements, or ask for a change.".into(),
+            options: vec![
+                WaitChoice::new(CHOICE_APPROVE, "Approve"),
+                WaitChoice::new(CHOICE_CHANGE, "Ask for a change"),
+            ],
+            questions: Vec::new(),
+            expires_at_ms: self.expiry(now_ms),
+        });
+        self
+    }
+
+    fn expiry(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX))
+    }
+}
+
+/// Letters and digits (any script), lower-cased, single spaces: two wordings of one question
+/// that differ only in case and punctuation match.
+pub fn question_key(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut gap = false;
+    for c in text.chars().flat_map(char::to_lowercase) {
+        if c.is_alphanumeric() {
+            if gap && !out.is_empty() {
+                out.push(' ');
+            }
+            gap = false;
+            out.push(c);
+        } else {
+            gap = true;
+        }
+    }
+    out
+}
+
+/// A short label for the stage, for the thread's status line.
+pub fn stage_label(stage_id: &str, waiting_for_human: bool) -> &'static str {
+    match stage_id {
+        ASSESS => "Checking the request",
+        ASK if waiting_for_human => "Waiting for your answers",
+        ASK => "Writing questions",
+        INCORPORATE => "Adding your answers",
+        WRITE => "Writing the requirements",
+        APPROVE => "Waiting for your approval",
+        _ => "Gathering requirements",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ok() -> ReqReceipt {
+        ReqReceipt::succeeded()
+    }
+
+    fn verdict(v: Verdict) -> ReqReceipt {
+        ReqReceipt {
+            verdict: Some(v),
+            ..ok()
+        }
+    }
+
+    fn questions(texts: &[&str]) -> ReqReceipt {
+        ReqReceipt {
+            questions: texts
+                .iter()
+                .map(|t| ReqQuestion {
+                    id: String::new(),
+                    text: (*t).into(),
+                    options: vec!["A".into(), "B".into()],
+                })
+                .collect(),
+            ..ok()
+        }
+    }
+
+    fn doc() -> ReqReceipt {
+        ReqReceipt {
+            document: Some(DocRef {
+                sha256: "a".repeat(64),
+                byte_len: 10,
+            }),
+            ..ok()
+        }
+    }
+
+    #[test]
+    fn a_clear_request_skips_the_questions() {
+        let s = State::initial(3, 0).advance(&verdict(Verdict::Proceed), 0);
+        assert_eq!(s.stage, WRITE);
+        assert!(!s.assumed);
+        let s = s.advance(&doc(), 0);
+        assert_eq!(s.stage, APPROVE);
+        let s = s.apply_human(Some(CHOICE_APPROVE));
+        assert!(matches!(s.decision(), ReqDecision::Complete { assumed: false, .. }));
+    }
+
+    #[test]
+    fn a_follow_up_round_runs_only_on_new_questions_and_the_cap_holds() {
+        let s = State::initial(2, 0).advance(&verdict(Verdict::Clarify), 0);
+        assert_eq!(s.stage, ASK);
+        let s = s.advance(&questions(&["Which users?", "Which format?"]), 0);
+        assert_eq!(s.rounds, 1);
+        let ReqDecision::Await(w) = s.decision() else {
+            panic!("waits")
+        };
+        assert_eq!(w.questions[0].id, "r1q1");
+        assert_eq!(w.expires_at_ms, Some(86_400_000));
+        // Answers that open nothing new: no second round.
+        let quiet = s
+            .apply_human(Some(CHOICE_ANSWER))
+            .advance(&ok(), 0)
+            .advance(&verdict(Verdict::Clarify), 0);
+        assert_eq!(quiet.stage, WRITE);
+        assert_eq!(quiet.assumption_reason.as_deref(), Some("no_new_questions"));
+        // Answers that open a new question: a second round, without repeating a question.
+        let round2 = s
+            .apply_human(Some(CHOICE_ANSWER))
+            .advance(
+                &ReqReceipt {
+                    new_questions: Some(true),
+                    ..ok()
+                },
+                0,
+            )
+            .advance(&verdict(Verdict::Clarify), 0)
+            .advance(&questions(&["which users", "Which locale?"]), 0);
+        let ReqDecision::Await(w) = round2.decision() else {
+            panic!("waits")
+        };
+        assert_eq!(w.questions.len(), 1, "a repeated question is dropped");
+        assert_eq!(w.questions[0].text, "Which locale?");
+        // Round cap (2): the next clarify writes on stated assumptions.
+        let capped = round2
+            .apply_human(Some(CHOICE_ANSWER))
+            .advance(
+                &ReqReceipt {
+                    new_questions: Some(true),
+                    ..ok()
+                },
+                0,
+            )
+            .advance(&verdict(Verdict::Clarify), 0);
+        assert_eq!(capped.stage, WRITE);
+        assert!(capped.assumed);
+        assert_eq!(capped.assumption_reason.as_deref(), Some("round_cap"));
+    }
+
+    #[test]
+    fn choices_escalation_retries_and_cancel() {
+        let asked = State::initial(3, 0)
+            .advance(&verdict(Verdict::Clarify), 0)
+            .advance(&questions(&["Q?"]), 0);
+        assert_eq!(asked.apply_human(Some(CHOICE_PROCEED)).stage, WRITE);
+        assert!(matches!(
+            asked.apply_human(Some(CHOICE_ESCALATE)).decision(),
+            ReqDecision::Escalate { .. }
+        ));
+        assert!(matches!(
+            asked.apply_human(None).decision(),
+            ReqDecision::Halt { ref code, .. } if code == "wait_expired"
+        ));
+        let failed = ReqReceipt {
+            status: ReceiptStatus::Failed,
+            ..ok()
+        };
+        let mut s = State::initial(3, 0);
+        for _ in 0..MAX_RETRIES {
+            s = s.advance(&failed, 0);
+            assert_eq!(s.stage, ASSESS);
+        }
+        assert!(matches!(
+            s.advance(&failed, 0).decision(),
+            ReqDecision::Escalate { ref reason_code, .. } if reason_code == "step_failed"
+        ));
+        assert!(matches!(
+            asked.cancel().decision(),
+            ReqDecision::Halt { ref code, .. } if code == "cancelled"
+        ));
+        // A change at approve goes back through incorporate.
+        let approve = State::initial(3, 0)
+            .advance(&verdict(Verdict::Proceed), 0)
+            .advance(&doc(), 0);
+        let change = approve.apply_human(Some(CHOICE_CHANGE));
+        assert_eq!(change.stage, INCORPORATE);
+        assert!(change.is_change);
+    }
+
+    #[test]
+    fn question_keys_ignore_case_and_punctuation() {
+        assert_eq!(question_key("Which users, exactly?"), "which users exactly");
+        assert_eq!(question_key("  which USERS exactly "), "which users exactly");
+        assert_eq!(question_key("أي المستخدمين؟"), "أي المستخدمين");
+    }
+}

@@ -102,6 +102,8 @@ pub struct Ports {
     pub native: Option<Arc<tamma_computer_use::NativeRuntime>>,
     /// Per-daemon registry where spawned workflow commands and preview servers register their PIDs.
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
+    /// Runs the requirements stages' model turns (`product_owner` cells).
+    pub requirements: Arc<dyn crate::requirements::stages::RequirementsModel>,
 }
 
 impl Ports {
@@ -117,6 +119,7 @@ impl Ports {
             hub: None,
             native: None,
             agent_pids,
+            requirements: Arc::new(crate::requirements::stages::UnavailableRequirementsModel),
         }
     }
 }
@@ -186,6 +189,8 @@ pub struct WorkflowsConfig {
     pub limits: Limits,
     /// Drive recovered workflows during [`Workflows::recover`].
     pub resume_on_recover: bool,
+    /// The requirements stage in front of work requests.
+    pub requirements: crate::requirements::RequirementsConfig,
 }
 
 impl WorkflowsConfig {
@@ -197,6 +202,7 @@ impl WorkflowsConfig {
             faults: Faults::new(),
             limits: Limits::default(),
             resume_on_recover: true,
+            requirements: crate::requirements::RequirementsConfig::default(),
         }
     }
 
@@ -271,6 +277,9 @@ pub struct Workflows {
     pub(crate) issues: Mutex<Option<Arc<crate::issue_sources::IssueSources>>>,
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
+    /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
+    pub(crate) requirements_brain:
+        Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -311,6 +320,7 @@ impl Workflows {
             peer_transport: Mutex::new(Arc::new(
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
+            requirements_brain: Mutex::new(None),
         })
     }
 
@@ -431,6 +441,10 @@ impl Workflows {
     /// Installs the background driver used by non-waiting starts, responses and schedules.
     pub fn set_kicker(&self, kicker: Kicker) {
         *lock(&self.kicker) = Some(kicker);
+    }
+
+    pub(crate) fn has_kicker(&self) -> bool {
+        lock(&self.kicker).is_some()
     }
 
     /// Requests a background drive (no-op without a kicker: callers then drive inline).
@@ -566,6 +580,17 @@ impl Workflows {
         let help_answered = self.recover_help_answers()?;
         let wakes = self.watch_recover()?;
         let mut resumed = Vec::new();
+        let requirements = if self.cfg.resume_on_recover {
+            match self.requirements_resume(serde_json::json!({})) {
+                Ok(v) => v["runs"].as_array().map_or(0, Vec::len),
+                Err(e) => {
+                    tracing::warn!(error = %e, "requirements resume failed");
+                    0
+                }
+            }
+        } else {
+            0
+        };
         if self.cfg.resume_on_recover {
             for wf in self.running_workflows()? {
                 match self.drive(&wf) {
@@ -586,6 +611,7 @@ impl Workflows {
             "help_answered": help_answered,
             "wakes_redelivered": wakes,
             "resumed": resumed,
+            "requirements_open": requirements,
         }))
     }
 }

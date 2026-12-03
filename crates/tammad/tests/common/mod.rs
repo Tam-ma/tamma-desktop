@@ -57,6 +57,9 @@ impl Home {
             std::sync::Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
         config.providers.sign_in_keychain =
             std::sync::Arc::new(tamma_providers::sign_ins::NoKeychainItems);
+        // These tests are about what runs once work starts; the requirements stage in front of
+        // it has its own tests (`tamma-workflows/tests/requirements.rs`, `requirements_ipc`).
+        config.workflows.requirements.gate_work = false;
         config
     }
 

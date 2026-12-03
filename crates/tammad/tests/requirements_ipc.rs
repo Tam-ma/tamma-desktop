@@ -1,0 +1,151 @@
+//! `requirements.*` over IPC: a work start waits on its requirements questions, Tamma Desktop
+//! answers them, a client without the person's session cannot, and cancel ends the run.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::{client, Home};
+use serde_json::{json, Value};
+use tamma_workflows::ports::PortError;
+use tamma_workflows::requirements::stages::{RequirementsModel, RequirementsTurn};
+use tammad::{Client, CODE_USER_SESSION_REQUIRED};
+
+#[derive(Debug)]
+struct Model;
+
+impl RequirementsModel for Model {
+    fn turn(&self, turn: &RequirementsTurn) -> Result<String, PortError> {
+        Ok(match turn.stage.as_str() {
+            "assess" if !turn.prompt.contains("already asked and answered") => json!({
+                "score": 0.8, "confidence": 0.8, "rationale": "Who may export is open.",
+                "ambiguities": [{"id": "A1", "description": "Who may export?", "impact": "high"}]}),
+            "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []}),
+            "ask" => json!({"phase": "questions", "questions": [
+                {"text": "Who can export?", "options": ["Admins", "Everyone"]}]}),
+            "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+                "remainingAmbiguities": [], "resolved": true}),
+            _ => json!({"issueId": "x", "criteria": [
+                {"id": "AC-1", "form": "checklist", "statement": "Admins can export."}],
+                "summary": "Export.", "outOfScope": [], "assumptions": []}),
+        }
+        .to_string())
+    }
+}
+
+fn error_code(err: &tammad::ClientError) -> Option<&str> {
+    err.rpc()?.data.as_ref()?.get("code").and_then(Value::as_str)
+}
+
+async fn run_of(c: &mut Client, work: &Value) -> Value {
+    let list = c
+        .call("requirements.list", json!({"open_only": false}))
+        .await
+        .unwrap();
+    list["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["work_workflow_id"] == *work)
+        .cloned()
+        .unwrap()
+}
+
+async fn wait_for(c: &mut Client, work: &Value, phase: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let r = run_of(c, work).await;
+            if r["phase"] == phase || r["status"] != "active" {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn desktop_answers_requirements_and_other_clients_cannot() {
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let mut cfg = home.config();
+    cfg.workflows.requirements.gate_work = true;
+    cfg.workflow_ports_injected = true;
+    cfg.workflows.ports.requirements = Arc::new(Model);
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    c.call("governance.dial.set", json!({"value": 0}))
+        .await
+        .unwrap();
+    let started = c
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.plan", "project_id": "shop", "title": "Export",
+                "brief": "Let people export invoices", "wait": false,
+                "requirements": {"origin": "chat", "request_id": "m-1"}}),
+        )
+        .await
+        .unwrap();
+    let work = started["workflow_id"].clone();
+    assert_eq!(started["status"], "waiting", "{started}");
+    let run = wait_for(&mut c, &work, "human").await;
+    assert_eq!(run["stage"], "ask", "{run}");
+    assert_eq!(run["waiting_for_you"], true);
+    let run_id = run["run_id"].clone();
+    let detail = c
+        .call("requirements.get", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    let question = detail["wait"]["questions"][0].clone();
+    assert_eq!(question["text"], "Who can export?");
+
+    // A client without Tamma Desktop's session cannot answer.
+    let mut raw = Client::connect_and_hello(daemon.endpoint(), "untrusted-local")
+        .await
+        .unwrap();
+    let answer = json!({"run_id": run_id, "wait_id": run["wait"]["wait_id"], "choice": "answer",
+        "answers": [{"question_id": question["id"], "answer": "Admins"}]});
+    let err = raw
+        .call("requirements.respond", answer.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED), "{err:?}");
+    let err = raw
+        .call("requirements.cancel", json!({"run_id": run_id}))
+        .await
+        .unwrap_err();
+    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED), "{err:?}");
+    // Reading is fine.
+    raw.call("requirements.list", json!({})).await.unwrap();
+
+    // Desktop answers; the document then waits for approval.
+    c.call("requirements.respond", answer).await.unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let r = run_of(&mut c, &work).await;
+            if r["stage"] == "approve" {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(run["waiting_for_you"], true);
+
+    // Cancel ends the run and its work.
+    c.call("requirements.cancel", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    let run = run_of(&mut c, &work).await;
+    assert_eq!(run["status"], "cancelled");
+    let status = c
+        .call("workflow.status", json!({"workflow_id": work}))
+        .await
+        .unwrap();
+    assert_eq!(status["status"], "cancelled");
+    daemon.shutdown().await;
+}
