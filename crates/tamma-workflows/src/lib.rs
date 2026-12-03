@@ -50,6 +50,7 @@ pub mod role_prompts;
 pub mod schedule;
 pub mod service;
 pub mod tasks;
+pub mod test_command;
 pub mod tools;
 pub mod triage_markers;
 pub mod tutorial;

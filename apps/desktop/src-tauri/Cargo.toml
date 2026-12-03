@@ -1,6 +1,6 @@
 [package]
 name = "tamma-desktop"
-version = "0.1.27"
+version = "0.1.28"
 description = "TammaDesktop native shell (Tauri 2 host for the Svelte 5 control plane)"
 edition = "2021"
 rust-version = "1.80"
@@ -36,6 +36,7 @@ tauri-plugin-updater = "2"
 tauri-plugin-process = "2"
 tauri-plugin-dialog = "2"
 command-group = "5"
+dunce = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
@@ -48,6 +49,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString", "NSURL"] }
 
 [target.'cfg(windows)'.dependencies]
+same-file = "1"
 windows-sys = { version = "0.61", features = [
     "Wdk_System_Threading",
     "Win32_Foundation",

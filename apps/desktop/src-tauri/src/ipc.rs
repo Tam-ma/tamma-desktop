@@ -87,6 +87,14 @@ pub enum ShellEvent {
     ProjectDrop { tokens: Vec<String> },
     #[serde(rename = "shell.menu")]
     Menu { action: MenuAction },
+    /// A clone's progress (Add project). Only the request id, a phase and a percentage: never
+    /// a path, URL or repository name.
+    #[serde(rename = "shell.clone_progress", rename_all = "camelCase")]
+    CloneProgress {
+        request_id: String,
+        phase: crate::project_create::ClonePhase,
+        percent: Option<u8>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]

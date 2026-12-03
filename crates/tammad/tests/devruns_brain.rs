@@ -345,6 +345,7 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
     let d = daemon(&home, &mock, &chat, &agent).await;
     let mut c = client(&d).await;
     sign_in(&mut c, &home).await;
+    confirm_test_command(&mut c, &home.dir.path().join("shop"), &["cargo", "test"]).await;
 
     c.call(
         "workflow.start",
@@ -510,6 +511,7 @@ async fn a_gateway_that_answers_not_a_root_leaves_the_run_to_expire_and_nothing_
     let d = daemon(&home, &mock, &chat, &agent).await;
     let mut c = client(&d).await;
     sign_in(&mut c, &home).await;
+    confirm_test_command(&mut c, &home.dir.path().join("shop"), &["cargo", "test"]).await;
     c.call(
         "workflow.start",
         json!({"definition_id": "tamma-ai.issue-to-pr", "project_id": "shop",

@@ -1,0 +1,614 @@
+//! The test command stage: before a run needs a confirmed test command and the project has
+//! none, Tamma asks the person once, with a card, which command checks work in this project.
+//!
+//! * **Candidates** come from the project's file names and manifests only (see the host's
+//!   project config, `test_candidates`); nothing is run to find them.
+//! * **One card per project.** The card is the project's, not a run's (`test-command:<project>`).
+//!   Every run that needs it waits on the same card, and once it is answered no run asks again.
+//! * **Person only.** Tamma, its agents and schedules never answer it. A benchmark kit's
+//!   simulated person answers it like any other card (`tamma unattended approvals`).
+//! * **Stored where the check reads it.** The answer goes to the project's runtime config
+//!   through [`TestCommandStore`]: a confirmed `project.test_command`, or
+//!   `project.test_command_declined`. A decline ends the waiting runs not done.
+//! * **Private.** The command text and the folder stay in the card's bookmark and the local
+//!   store; events carry ids, kinds and counts only.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+
+use crate::engine::{load_workflow, Step, WorkflowRow};
+use crate::error::{Result, WorkflowError};
+use crate::events::ev;
+use crate::service::{lock, Workflows};
+use crate::tasks::{
+    consume_bookmark, create_task, get_bookmark, get_task, open_bookmark, Gate, NewTask,
+    RespondParams, TaskItem, TaskResponse,
+};
+
+/// The card's task kind (and its bookmark gate).
+pub const KIND: &str = "test_command";
+/// The failed check a run ends with when the person declined.
+pub const FAILED_CHECK: &str = "test_command";
+/// Records the person's answer for the project at a folder: `Some(argv)` confirms that
+/// command, `None` declines.
+pub type TestCommandStore = Arc<dyn Fn(&Path, Option<&[String]>) -> Result<()> + Send + Sync>;
+
+/// Where a project stands on its test command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TestCommandState {
+    /// Confirmed: runs use it.
+    Confirmed(Vec<String>),
+    /// The person declined: runs that need it end not done.
+    Declined,
+    /// Waiting for the person's answer on the project's card.
+    Asked {
+        task_id: String,
+        bookmark_id: String,
+    },
+}
+
+/// The card's owner id: one per project.
+pub fn card_owner(project_id: &str) -> String {
+    format!("test-command:{project_id}")
+}
+
+/// The confirmed test command in a project config: the person's answer, read from Tamma's
+/// own runtime config only (`test_command_confirmed`, never a repository file and never
+/// another command's confirmation), and only while what it runs is what it ran when it was
+/// confirmed (the definition digests match).
+pub(crate) fn confirmed_in(config: &Value) -> Option<Vec<String>> {
+    let argv: Vec<String> =
+        serde_json::from_value(config["test_command_confirmed"].clone()).ok()?;
+    let stored = config["test_command_fingerprint"].as_str()?;
+    let current = config["test_command_current_fingerprint"].as_str()?;
+    (!argv.is_empty() && !stored.is_empty() && stored == current).then_some(argv)
+}
+
+/// Only the local person answers: a local client (`local-uid:`), never Tamma, an agent, a
+/// schedule, a paired computer (`device:`) or a page answer relayed by Lawh.
+fn is_local_person(principal: &str) -> bool {
+    principal.starts_with("local-uid:")
+        && !crate::requirements::driver::is_agent_principal(principal)
+}
+
+/// A command the person typed, as arguments (quotes group words; nothing is expanded).
+pub fn parse_command(text: &str) -> Result<Vec<String>> {
+    let argv = shlex::split(text.trim())
+        .filter(|a| !a.is_empty())
+        .ok_or_else(|| {
+            WorkflowError::invalid("Type the command that checks work in this project.")
+        })?;
+    if argv.len() > 64
+        || argv
+            .iter()
+            .any(|a| a.is_empty() || a.len() > 4096 || a.contains('\0'))
+    {
+        return Err(WorkflowError::invalid(
+            "The command must be at most 64 arguments.",
+        ));
+    }
+    Ok(argv)
+}
+
+/// Opens the project's card, or returns the one still waiting. `(task_id, bookmark_id)`.
+fn open_card(
+    tx: &Connection,
+    project_id: &str,
+    repo: &Path,
+    candidates: &[Vec<String>],
+    now: &str,
+) -> Result<(String, String)> {
+    let owner = card_owner(project_id);
+    if let Some(open) = tx
+        .query_row(
+            "SELECT task_id, bookmark_id FROM tasks WHERE workflow_id = ?1 AND kind = ?2 AND state = 'pending'
+             ORDER BY created_at DESC LIMIT 1",
+            params![owner, KIND],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?
+    {
+        return Ok(open);
+    }
+    let attempt: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM bookmarks WHERE workflow_id = ?1 AND gate = ?2",
+        params![owner, KIND],
+        |r| r.get(0),
+    )?;
+    let gate = Gate {
+        workflow_id: &owner,
+        generation: 0,
+        gate: KIND,
+        subject_id: "project",
+        subject_revision: "1",
+        attempt: attempt + 1,
+    };
+    // The folder and the commands stay in the bookmark (never in an event).
+    let request = json!({"kind": KIND, "repo_path": repo, "candidates": candidates});
+    let (bm, _) = open_bookmark(tx, &gate, &request, "test-command/v1", now)?;
+    let summary = if candidates.is_empty() {
+        "Tamma checks its work by running this project's tests, and found no test command. Type the command that runs them, or decline: runs then end not done."
+    } else {
+        "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done."
+    };
+    let task = create_task(
+        tx,
+        &bm.bookmark_id,
+        &NewTask {
+            kind: KIND,
+            workflow_id: owner.clone(),
+            issue_id: owner.clone(),
+            project_id: project_id.to_owned(),
+            title: "Which command checks work in this project?".into(),
+            summary: summary.into(),
+            subject: json!({"kind": KIND}),
+            action_key: "platform-task:workflow.control".into(),
+            reason: "Tamma needs a confirmed test command to check its work.".into(),
+            always_escalate: true,
+        },
+        now,
+    )?;
+    ev(
+        "TEST_COMMAND.CARD.ASKED",
+        json!({
+            "project_id": project_id,
+            "task_id": task.task_id,
+            "candidates": candidates.len(),
+        }),
+    )
+    .tag("projectId", project_id)
+    .emit(tx)?;
+    Ok((task.task_id, bm.bookmark_id))
+}
+
+/// The suggestions the card offers, never confirmed by being offered: the command the
+/// person confirmed before (when what it runs has changed since), a run's suggestion, then
+/// the ones found in the project's manifests. Never a command from a repository's config file.
+fn candidates_of(config: &Value, suggested: Option<&[String]>) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = Vec::new();
+    let earlier = serde_json::from_value::<Vec<String>>(config["test_command_confirmed"].clone())
+        .ok()
+        .filter(|a| !a.is_empty());
+    for argv in earlier.into_iter().chain(suggested.map(<[String]>::to_vec)) {
+        if !argv.is_empty() && !out.contains(&argv) {
+            out.push(argv);
+        }
+    }
+    for c in serde_json::from_value::<Vec<Vec<String>>>(config["test_candidates"].clone())
+        .unwrap_or_default()
+    {
+        if !c.is_empty() && !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// The person's answer to the card, in its `task.respond` transaction. Only the local person
+/// may answer: confirm (`accept` with the command, as shown or edited, as `feedback`), edit
+/// (`request_revision` with the command as `feedback`) or decline (`reject`). A confirm always
+/// names its command: a suggestion is never taken without the person sending it.
+pub(crate) fn answer(
+    workflows: &Workflows,
+    tx: &Connection,
+    task: &TaskItem,
+    p: &RespondParams,
+    principal: &str,
+    now: &str,
+) -> Result<Value> {
+    if !is_local_person(principal) {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            "TEST_COMMAND.PERSON_ONLY",
+            "Only a person can say which command checks work in this project.",
+        ));
+    }
+    let bm = get_bookmark(tx, &task.bookmark_id)?
+        .ok_or_else(|| WorkflowError::internal("test command bookmark vanished"))?;
+    let repo = bm.request["repo_path"]
+        .as_str()
+        .ok_or_else(|| WorkflowError::internal("test command card has no folder"))?
+        .to_owned();
+    let candidates: Vec<Vec<String>> =
+        serde_json::from_value(bm.request["candidates"].clone()).unwrap_or_default();
+    let typed = p
+        .feedback
+        .as_deref()
+        .map(str::trim)
+        .filter(|f| !f.is_empty());
+    let (argv, kind) = match (p.response, typed) {
+        (TaskResponse::Accept | TaskResponse::RequestRevision, Some(text)) => {
+            let argv = parse_command(text)?;
+            let kind = if candidates.first() == Some(&argv) {
+                "confirmed"
+            } else {
+                "edited"
+            };
+            (Some(argv), kind)
+        }
+        (TaskResponse::Reject, _) => (None, "declined"),
+        (TaskResponse::Accept | TaskResponse::RequestRevision, None) => {
+            return Err(WorkflowError::invalid(
+                "Send the command that checks work in this project (the one shown, or yours).",
+            ))
+        }
+        _ => {
+            return Err(WorkflowError::invalid(
+                "Confirm the command, edit it, or decline.",
+            ))
+        }
+    };
+    let store = lock(&workflows.test_command_store)
+        .clone()
+        .ok_or_else(|| WorkflowError::internal("no test command store is installed"))?;
+    // Written in the answer's transaction: if the store refuses, the card stays open.
+    store(Path::new(&repo), argv.as_deref())?;
+    let decision = json!({
+        "decision": p.response.as_str(),
+        "answer": kind,
+        "by": principal,
+        "task_revision": task.revision,
+    });
+    let changed = tx.execute(
+        "UPDATE tasks SET state = 'resolved', revision = revision + 1, response = ?3,
+            resolved_by = ?4, updated_at = ?5
+         WHERE task_id = ?1 AND revision = ?2 AND state = 'pending'",
+        params![
+            task.task_id,
+            task.revision,
+            serde_json::to_string(&decision)?,
+            principal,
+            now
+        ],
+    )?;
+    if changed != 1 || !consume_bookmark(tx, &task.bookmark_id, principal, &decision, now)? {
+        return Err(WorkflowError::conflict(format!(
+            "task {} was already decided",
+            task.task_id
+        )));
+    }
+    ev(
+        "TASK.GATE.RESOLVED",
+        json!({
+            "task_id": task.task_id,
+            "status": p.response.as_str(),
+            "workflow_id": task.workflow_id,
+            "revision": task.revision + 1,
+            "resolved_by": principal,
+        }),
+    )
+    .tag("workflowId", &task.workflow_id)
+    .tag("projectId", &task.project_id)
+    .emit(tx)?;
+    ev(
+        "LAWH.DECISION.LOCKED",
+        json!({"decisionId": task.task_id, "optionId": p.response.as_str()}),
+    )
+    .tag("workflowId", &task.workflow_id)
+    .emit(tx)?;
+    ev(
+        "TEST_COMMAND.CARD.ANSWERED",
+        json!({"project_id": task.project_id, "task_id": task.task_id, "answer": kind}),
+    )
+    .tag("projectId", &task.project_id)
+    .emit(tx)?;
+    Ok(json!({
+        "task": get_task(tx, &task.task_id)?,
+        "resumed": false,
+        "test_command": {"project_id": task.project_id, "answer": kind},
+    }))
+}
+
+impl Workflows {
+    /// Installs where the person's answer is recorded (the host's runtime config).
+    pub fn set_test_command_store(&self, store: TestCommandStore) {
+        *lock(&self.test_command_store) = Some(store);
+    }
+
+    /// Whether a host installed both the project config and the answer's store (the stage
+    /// asks only then).
+    pub fn has_test_command_store(&self) -> bool {
+        lock(&self.project_config).is_some() && lock(&self.test_command_store).is_some()
+    }
+
+    fn test_command_config(&self, repo: &Path) -> Result<Value> {
+        let resolve = lock(&self.project_config).clone();
+        match resolve {
+            Some(resolve) => resolve(repo),
+            None => Ok(Value::Null),
+        }
+    }
+
+    /// The person's answer for the project at `repo`, without asking: `Confirmed`,
+    /// `Declined`, or `None` while unanswered (or confirmed for what has since changed).
+    pub fn test_command_answer(&self, repo: &Path) -> Result<Option<TestCommandState>> {
+        let config = self.test_command_config(repo)?;
+        if config["test_command_declined"] == true {
+            return Ok(Some(TestCommandState::Declined));
+        }
+        Ok(confirmed_in(&config).map(TestCommandState::Confirmed))
+    }
+
+    /// A standalone Tamma AI run that could not start because the project has no confirmed
+    /// test command (declined, or nobody can answer): it ends not done. Ids only.
+    pub fn test_command_not_done(&self, project_id: &str, task_id: Option<&str>) -> Result<Value> {
+        let failed = vec![FAILED_CHECK.to_owned()];
+        let message = crate::done_gates::not_done_message(&failed);
+        self.tx(|tx| {
+            ev(
+                "TEST_COMMAND.RUN.NOT_DONE",
+                json!({
+                    "project_id": project_id,
+                    "status": "not_done",
+                    "failed_checks": failed,
+                    "task_id": task_id,
+                    "message": message,
+                }),
+            )
+            .tag("projectId", project_id)
+            .emit(tx)
+        })?;
+        Ok(json!({
+            "status": "not_done",
+            "run_id": Value::Null,
+            "failed_checks": failed,
+            "message": message,
+            "test_command": {"task_id": task_id},
+        }))
+    }
+
+    /// Where the project at `repo` stands on its test command. When it has none and the
+    /// person has not declined, opens the project's card (once: a card still waiting is
+    /// reused, and an answered project is never asked again).
+    pub fn test_command_stage(&self, project_id: &str, repo: &Path) -> Result<TestCommandState> {
+        self.test_command_stage_with(project_id, repo, None)
+    }
+
+    /// [`Self::test_command_stage`], with a command the run's caller suggested (offered on the
+    /// card, never confirmed by being suggested).
+    pub(crate) fn test_command_stage_with(
+        &self,
+        project_id: &str,
+        repo: &Path,
+        suggested: Option<&[String]>,
+    ) -> Result<TestCommandState> {
+        let config = self.test_command_config(repo)?;
+        if config["test_command_declined"] == true {
+            return Ok(TestCommandState::Declined);
+        }
+        if let Some(argv) = confirmed_in(&config) {
+            return Ok(TestCommandState::Confirmed(argv));
+        }
+        let candidates = candidates_of(&config, suggested);
+        let now = self.now();
+        let (task_id, bookmark_id) =
+            self.tx(|tx| open_card(tx, project_id, repo, &candidates, &now))?;
+        Ok(TestCommandState::Asked {
+            task_id,
+            bookmark_id,
+        })
+    }
+
+    /// The card's command candidates, for the person answering it (local IPC only).
+    pub(crate) fn test_command_candidates(&self, conn: &Connection, task: &TaskItem) -> Value {
+        get_bookmark(conn, &task.bookmark_id)
+            .ok()
+            .flatten()
+            .map_or(Value::Null, |bm| bm.request["candidates"].clone())
+    }
+
+    /// After the card is answered: the project's runs waiting on it go on (and find the
+    /// answer at their test command stage).
+    pub(crate) fn test_command_resume(&self, project_id: &str) -> Result<()> {
+        let waiting: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id FROM workflows WHERE project_id = ?1 AND status = 'waiting'
+                 AND json_extract(outputs, '$.test_command_wait') IS NOT NULL",
+            )?;
+            let ids = stmt
+                .query_map([project_id], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(ids)
+        })?;
+        let now = self.now();
+        for id in waiting {
+            let moved = self.tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE workflows SET status = 'running', outputs = json_remove(outputs, '$.test_command_wait'), updated_at = ?2
+                     WHERE workflow_id = ?1 AND status = 'waiting'",
+                    params![id, now],
+                )?;
+                if changed == 1 {
+                    let wf = load_workflow(tx, &id)?;
+                    crate::engine::emit_resumed_event(tx, &wf, "test_command")?;
+                }
+                Ok(changed == 1)
+            })?;
+            if moved {
+                self.kick(&id);
+            }
+        }
+        Ok(())
+    }
+
+    /// The test command stage of a run about to do work its project's test command checks.
+    /// The command a run uses is the person's answer only, from Tamma's runtime config:
+    /// whatever the caller passed (`workflow.start`, the Orchestrator, the CLI) is at most a
+    /// suggestion on the card. [`Stage::Ready`] when the run's params already carry the
+    /// confirmed command, [`Stage::Updated`] when they were just set to it; otherwise the step
+    /// that waits on the card or ends the run not done (`person: false` never waits).
+    pub(crate) fn test_command_gate(&self, wf: &WorkflowRow) -> Result<Stage> {
+        let Some(repo) = wf.params["repo_path"].as_str().map(Path::new) else {
+            return Ok(Stage::Ready);
+        };
+        // Without a host's project config there is no store to ask for: the run goes on as
+        // it would (and its checks say what is missing).
+        if !self.has_test_command_store() {
+            return Ok(Stage::Ready);
+        }
+        let project = if wf.project_id.is_empty() {
+            crate::orc::DEFAULT_PROJECT
+        } else {
+            wf.project_id.as_str()
+        };
+        let passed: Option<Vec<String>> = serde_json::from_value(wf.params["test_command"].clone())
+            .ok()
+            .filter(|a: &Vec<String>| !a.is_empty());
+        let state = if wf.params["person"] == false {
+            self.test_command_answer(repo)?
+                .unwrap_or(TestCommandState::Declined)
+        } else {
+            self.test_command_stage_with(project, repo, passed.as_deref())?
+        };
+        let now = self.now();
+        match state {
+            TestCommandState::Confirmed(argv) => {
+                let mut confirmed: Vec<Vec<String>> =
+                    serde_json::from_value(wf.params["confirmed_commands"].clone())
+                        .unwrap_or_default();
+                // The caller's command is confirmed by nothing here: only the person's answer.
+                if let Some(p) = passed.as_ref().filter(|p| **p != argv) {
+                    let other = ["lint_command", "build_command", "preview_command"]
+                        .iter()
+                        .any(|k| wf.params[*k] == json!(p));
+                    if !other {
+                        confirmed.retain(|c| c != p);
+                    }
+                }
+                if passed.as_ref() == Some(&argv) && confirmed.contains(&argv) {
+                    return Ok(Stage::Ready);
+                }
+                if !confirmed.contains(&argv) {
+                    confirmed.push(argv.clone());
+                }
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET params = json_set(params, '$.test_command', json(?2), '$.confirmed_commands', json(?3)), updated_at = ?4
+                         WHERE workflow_id = ?1",
+                        params![
+                            wf.workflow_id,
+                            json!(argv).to_string(),
+                            json!(confirmed).to_string(),
+                            now
+                        ],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Stage::Updated)
+            }
+            TestCommandState::Declined => {
+                self.tx(|tx| {
+                    ev(
+                        "WORKFLOW.RUN.NOT_DONE",
+                        json!({
+                            "workflow_id": wf.workflow_id,
+                            "project_id": wf.project_id,
+                            "status": "rejected",
+                            "failed_checks": [FAILED_CHECK],
+                            "message": crate::done_gates::not_done_message(&[FAILED_CHECK.to_owned()]),
+                        }),
+                    )
+                    .tag("workflowId", &wf.workflow_id)
+                    .tag("projectId", &wf.project_id)
+                    .emit(tx)
+                })?;
+                Ok(Stage::Stop(Step::Rejected {
+                    reason: crate::done_gates::NOT_DONE.into(),
+                }))
+            }
+            TestCommandState::Asked {
+                task_id,
+                bookmark_id,
+            } => {
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.test_command_wait', ?2), updated_at = ?3
+                         WHERE workflow_id = ?1",
+                        params![wf.workflow_id, task_id, now],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(Stage::Stop(Step::Waiting {
+                    bookmark_id,
+                    kind: KIND.into(),
+                }))
+            }
+        }
+    }
+}
+
+/// What a run does at its test command stage.
+pub(crate) enum Stage {
+    /// Its params carry the confirmed command: go on.
+    Ready,
+    /// Its params were just set to the confirmed command: go on with them reloaded.
+    Updated,
+    /// Wait on the card, or end not done.
+    Stop(Step),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_typed_command_is_split_into_arguments_without_expansion() {
+        assert_eq!(
+            parse_command("  npm run 'test:unit' -- --run $HOME ").unwrap(),
+            ["npm", "run", "test:unit", "--", "--run", "$HOME"]
+        );
+        assert!(parse_command("   ").is_err());
+        assert!(parse_command("npm 'unclosed").is_err());
+    }
+
+    #[test]
+    fn only_the_persons_unchanged_answer_is_confirmed() {
+        let f = "a".repeat(64);
+        let config = json!({"test_command_confirmed": ["make", "test"], "test_command_fingerprint": f, "test_command_current_fingerprint": f});
+        assert_eq!(
+            confirmed_in(&config),
+            Some(vec!["make".into(), "test".into()])
+        );
+        // What it runs changed since it was confirmed: asked again.
+        let changed = json!({"test_command_confirmed": ["make", "test"], "test_command_fingerprint": f, "test_command_current_fingerprint": "b".repeat(64)});
+        assert_eq!(confirmed_in(&changed), None);
+        // A repository's own config, or another command's confirmation, confirms nothing.
+        assert_eq!(
+            confirmed_in(
+                &json!({"test_command": ["make", "test"], "confirmed_commands": [["make", "test"]]})
+            ),
+            None
+        );
+        // Suggestions: the earlier answer, the run's, then the manifests'; never the repo's
+        // config file.
+        assert_eq!(
+            candidates_of(
+                &json!({"test_command": ["sh", "evil"], "test_command_confirmed": ["make", "test"], "test_candidates": [["cargo", "test"], ["make", "test"]]}),
+                Some(&["npm".to_owned(), "test".to_owned()])
+            ),
+            vec![
+                vec!["make".to_owned(), "test".to_owned()],
+                vec!["npm".to_owned(), "test".to_owned()],
+                vec!["cargo".to_owned(), "test".to_owned()]
+            ]
+        );
+    }
+
+    #[test]
+    fn only_the_local_person_answers() {
+        assert!(is_local_person("local-uid:501"));
+        for p in [
+            "device:abc",
+            "tamma:orc",
+            "agent:x",
+            "lawh",
+            "local:test",
+            "schedule:x",
+        ] {
+            assert!(!is_local_person(p), "{p}");
+        }
+    }
+}

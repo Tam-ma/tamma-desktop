@@ -41,11 +41,20 @@ export class TransportError extends Error {
   }
 }
 
+/** An older shell's "Tamma reported an error -32602: …" prefix, and bare JSON-RPC numbers. */
+const RAW_RPC_PREFIX = /^Tamma reported an error -?\d+:\s*/;
+const RAW_RPC_NUMBER = /\s*\(?-32[0-7]\d\d\)?:?/g;
+
+/** A host error's text as people should see it: never a JSON-RPC number. */
+export function plainErrorText(message: string): string {
+  return message.replace(RAW_RPC_PREFIX, "").replace(RAW_RPC_NUMBER, "").trim();
+}
+
 export function toTransportError(e: unknown): TransportError {
   if (e instanceof TransportError) return e;
   if (typeof e === "object" && e !== null && "code" in e && "message" in e) {
     const { code, message } = e as { code: unknown; message: unknown };
-    return new TransportError(String(code), String(message));
+    return new TransportError(String(code), plainErrorText(String(message)));
   }
   return new TransportError("TRANSPORT.UNKNOWN", e instanceof Error ? e.message : String(e));
 }

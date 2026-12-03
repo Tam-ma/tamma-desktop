@@ -785,3 +785,110 @@ fn jev_reasoning_events_follow_the_stored_order() {
     assert_eq!(events.last().unwrap()["enabled"], stored);
     assert!(fx.rejected().is_empty(), "{:?}", fx.rejected());
 }
+
+/// A folder without Git is a project too, with no Git features: it is added and listed, its
+/// files are left exactly as they were, Tamma makes no repository in it, and its threads work
+/// in the folder. The folder checks still hold, and a folder inside a repository still points
+/// at the repository's top folder.
+#[test]
+fn a_folder_without_git_is_added_and_left_alone() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    // A visible temporary folder (tempfile's default `.tmp…` name is a hidden folder).
+    let visible = tempfile::Builder::new()
+        .prefix("tamma-test")
+        .tempdir()
+        .unwrap();
+    let visible_root = tamma_core::paths::canonicalize(visible.path()).unwrap();
+    let plain = visible_root.join("notes");
+    std::fs::create_dir_all(&plain).unwrap();
+    std::fs::write(plain.join("todo.txt"), "x").unwrap();
+    let added = ok(&t, "project.add", json!({"path": plain.to_string_lossy()}));
+    let id = added["project_id"].as_str().unwrap().to_owned();
+    assert_eq!(added["name"], "notes");
+    // No Git identity warning: nothing is committed in a folder without Git.
+    assert!(added["git_identity_warning"].is_null());
+    assert!(t
+        .project_folders()
+        .unwrap()
+        .iter()
+        .any(|(pid, _, path)| pid == &id && std::path::Path::new(path).ends_with("notes")));
+    assert!(!plain.join(".git").exists());
+    let entries: Vec<_> = std::fs::read_dir(&plain)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, ["todo.txt"]);
+    assert_eq!(
+        std::fs::read_to_string(plain.join("todo.txt")).unwrap(),
+        "x"
+    );
+
+    // The project's own thread was made, working in the folder (local mode, no worktree):
+    // replaying its request returns it.
+    let project_thread = ok(
+        &t,
+        "thread.create",
+        json!({"project_id": id, "repo_path": added["path"], "title": "notes",
+            "workspace_mode": "orch", "command_id": format!("project-root-{id}")}),
+    );
+    assert_eq!(project_thread["workspace_mode"], "shared");
+    assert_ne!(project_thread["workspace_state"], "failed");
+
+    // A thread works in the folder itself (no worktree), and still makes no repository.
+    let thread = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Notes", "project_id": id}),
+    );
+    assert_eq!(thread["workspace_mode"], "shared");
+    assert!(!plain.join(".git").exists());
+    // Asking for its own worktree fails plainly: that needs Git.
+    assert_eq!(
+        err_code(
+            &t,
+            "thread.create",
+            json!({"title": "Isolated", "project_id": id, "workspace_mode": "worktree"}),
+        ),
+        "THREAD.WORKSPACE_UNAVAILABLE"
+    );
+
+    // The folder checks still hold for a folder without Git.
+    let hidden = visible_root.join(".private");
+    std::fs::create_dir_all(&hidden).unwrap();
+    // Tamma's data folder, at a visible path, so only that check can refuse it.
+    let tamma_home = visible_root.join("tamma-data");
+    let mut cfg = fx.config();
+    cfg.root = tamma_home.join("threads");
+    cfg.global_dir = Some(tamma_home.clone());
+    let t2 = tamma_threads::Threads::open(cfg, fx.sink()).unwrap();
+    let data = tamma_home.join("projects");
+    std::fs::create_dir_all(&data).unwrap();
+    assert_eq!(
+        err_code(&t2, "project.add", json!({"path": data.to_string_lossy()})),
+        "PROJECT.FOLDER_REFUSED"
+    );
+    assert_eq!(
+        err_code(&t, "project.add", json!({"path": hidden.to_string_lossy()})),
+        "PROJECT.FOLDER_REFUSED"
+    );
+    #[cfg(unix)]
+    assert_eq!(
+        err_code(&t, "project.add", json!({"path": "/"})),
+        "PROJECT.FOLDER_REFUSED"
+    );
+    // A `.git` Git can't read is not taken for a plain folder.
+    let broken = visible_root.join("broken");
+    std::fs::create_dir_all(broken.join(".git")).unwrap();
+    assert_eq!(
+        err_code(&t, "project.add", json!({"path": broken.to_string_lossy()})),
+        "PROJECT.GIT_UNREADABLE"
+    );
+    // A folder inside a repository: the repository's top folder is the project.
+    let sub = fx.repo.join("src");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert_eq!(
+        err_code(&t, "project.add", json!({"path": sub.to_string_lossy()})),
+        "PROJECT.NOT_REPO_ROOT"
+    );
+}

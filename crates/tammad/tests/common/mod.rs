@@ -86,6 +86,18 @@ pub async fn client(daemon: &RunningDaemon) -> Client {
     .unwrap()
 }
 
+/// The person confirms `argv` as the project's test command, the way Desktop stores the
+/// answer to the test-command card (runtime `project.test_command`), so runs in `repo` go on
+/// without asking.
+pub async fn confirm_test_command(c: &mut Client, repo: &std::path::Path, argv: &[&str]) {
+    c.call(
+        "config.set_local",
+        json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": argv}),
+    )
+    .await
+    .unwrap();
+}
+
 pub fn submit_params(command_id: CommandId, events: Value) -> Value {
     json!({"command_id": command_id.to_string(), "events": events})
 }

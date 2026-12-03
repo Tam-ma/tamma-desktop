@@ -466,9 +466,6 @@ fn fixed(message: &'static str) -> impl FnOnce(WorkflowError) -> WorkflowError {
     move |_| WorkflowError::invalid(message)
 }
 
-const NO_COMMIT: &str =
-    "The first commit was not made. Set git's user.name and user.email, then commit the README.";
-
 impl Workflows {
     pub fn set_project_host(&self, host: Arc<dyn ProjectHost>) {
         *crate::service::lock(&self.project_host) = Some(host);
@@ -588,8 +585,8 @@ impl Workflows {
             None => host.default_folder(&title)?,
         };
         let folder = self.check_new_folder(&folder)?;
-        let git = git()?;
-        let mut commit_error = None;
+        // A plain, empty folder: Tamma never makes a Git repository on its own. It is added
+        // like any folder without Git.
         let creating = named.is_none() || !folder.exists();
         if creating {
             if named.is_some() && a.create_workspace_root_if_missing != Some(true) {
@@ -605,25 +602,6 @@ impl Workflows {
             std::fs::create_dir_all(&folder).map_err(|e| {
                 WorkflowError::invalid(format!("Could not make the folder: {}", e.kind()))
             })?;
-            git.cmd(&folder)
-                .args(["init", "-q", "-b", "main"])
-                .run()
-                .map_err(|_| WorkflowError::invalid("Could not make a git repository there."))?;
-            std::fs::write(folder.join("README.md"), format!("# {title}\n")).map_err(|e| {
-                WorkflowError::invalid(format!("Could not write README: {}", e.kind()))
-            })?;
-            let commit = git
-                .cmd(&folder)
-                .args(["add", "README.md"])
-                .run()
-                .and_then(|_| {
-                    git.cmd(&folder)
-                        .args(["commit", "-q", "-m", "Start the project"])
-                        .run()
-                });
-            if commit.is_err() {
-                commit_error = Some(NO_COMMIT);
-            }
         }
         let p = host
             .register(&folder)
@@ -636,11 +614,7 @@ impl Workflows {
             .tag("projectId", project)
             .emit(tx)
         })?;
-        let mut out = json!({"id": p.id, "title": p.title, "workspaceRoot": p.workspace_root});
-        if let Some(e) = commit_error {
-            out["commitError"] = json!(e);
-        }
-        Ok(out)
+        Ok(json!({"id": p.id, "title": p.title, "workspaceRoot": p.workspace_root}))
     }
 
     fn project_clone_tool(&self, project: &str, a: CloneArgs) -> Result<Value> {

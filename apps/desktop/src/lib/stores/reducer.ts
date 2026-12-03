@@ -19,6 +19,7 @@ import {
   type LifecycleState,
   type LiveConnectionState,
   type MenuAction,
+  type ClonePhase,
   type Milestone,
   type ModelTier,
   type OrcItem,
@@ -77,6 +78,7 @@ export type Effect =
   | { type: "quit_prompt"; count: number }
   | { type: "thread"; id: string }
   | { type: "project-drop"; tokens: string[] }
+  | { type: "clone-progress"; requestId: string; phase: ClonePhase; percent: number | null }
   | { type: "menu"; action: MenuAction }
   | { type: "route"; route: DeepLinkRoute; requiresConfirmation: boolean }
   | { type: "notice"; level: "info" | "error"; message: string }
@@ -800,6 +802,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       return;
     case "shell.menu":
       effects.push({ type: "menu", action: event.action });
+      return;
+    case "shell.clone_progress":
+      effects.push({ type: "clone-progress", requestId: event.requestId, phase: event.phase, percent: event.percent });
       return;
     default: {
       // Unknown future event kinds are ignored, never misinterpreted.

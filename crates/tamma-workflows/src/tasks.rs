@@ -333,6 +333,13 @@ fn options_for(kind: &str, escalated: bool) -> Value {
             {"id": "reject", "label": "Deny", "votes": 0, "recommended": false},
         ]);
     }
+    if kind == crate::test_command::KIND {
+        return json!([
+            {"id": "accept", "label": "Confirm", "votes": 0, "recommended": true},
+            {"id": "request_revision", "label": "Edit", "votes": 0, "recommended": false},
+            {"id": "reject", "label": "Decline", "votes": 0, "recommended": false},
+        ]);
+    }
     if kind == REVIEWER_TASK {
         // Only a question left open by an earlier version (reviews no longer ask): the run
         // closes it itself on its next step.
@@ -383,6 +390,7 @@ fn static_task_kind(kind: &str) -> &'static str {
         "governance_change" => "governance_change",
         crate::orc::peer::PEER_GATE => crate::orc::peer::PEER_GATE,
         REVIEWER_TASK => REVIEWER_TASK,
+        crate::test_command::KIND => crate::test_command::KIND,
         _ => "escalation",
     }
 }
@@ -613,6 +621,7 @@ pub const ANSWERABLE_WITHOUT_DESKTOP: &[&str] = &[
     "escalation",
     crate::orc::agent::HELP_GATE,
     REVIEWER_TASK,
+    crate::test_command::KIND,
 ];
 
 impl Workflows {
@@ -644,6 +653,10 @@ impl Workflows {
                     .map(|d| i64::try_from(d.unix_timestamp_nanos() / 1_000_000).unwrap_or(0))
                     .unwrap_or(now_ms);
                     let mut v = serde_json::to_value(&t).unwrap_or(Value::Null);
+                    if t.kind == crate::test_command::KIND && t.state == "pending" {
+                        // The commands to confirm, for the person (never in an event).
+                        v["subject"]["candidates"] = self.test_command_candidates(c, &t);
+                    }
                     v["age_ms"] = json!((now_ms - created).max(0));
                     v["actionable"] = json!(t.state == "pending");
                     v
@@ -697,6 +710,12 @@ impl Workflows {
             }
             if task.revision != p.expected_revision {
                 return Err(conflict("moved to a newer revision"));
+            }
+            // The project's test command question: a person's answer, stored for the project.
+            if task.kind == crate::test_command::KIND {
+                let response = crate::test_command::answer(self, tx, &task, &p, principal, &now)?;
+                receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
+                return Ok((response, None, false));
             }
             // An open point in the requirements is the person's to settle: never an agent's,
             // Tamma's or a schedule's.
@@ -1048,6 +1067,9 @@ impl Workflows {
         if replayed {
             response["replayed"] = json!(true);
             return Ok(response);
+        }
+        if let Some(project) = response["test_command"]["project_id"].as_str() {
+            self.test_command_resume(project)?;
         }
         if let Some(peer) = response
             .as_object_mut()

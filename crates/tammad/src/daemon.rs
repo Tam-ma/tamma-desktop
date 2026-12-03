@@ -626,10 +626,18 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
                 )
             })
         }));
-        let threads = threads.clone();
+        let config_threads = threads.clone();
         wf.set_project_config(Arc::new(move |repo| {
-            threads
+            config_threads
                 .workflow_project_config(repo)
+                .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
+        }));
+        // The person's answer to "which command checks work here?", in the same runtime
+        // settings a confirmed test command is read from.
+        let threads = threads.clone();
+        wf.set_test_command_store(Arc::new(move |repo, answer| {
+            threads
+                .set_project_test_command(repo, answer)
                 .map_err(|e| tamma_workflows::WorkflowError::invalid(e.to_string()))
         }));
     }

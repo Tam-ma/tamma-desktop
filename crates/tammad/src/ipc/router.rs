@@ -966,7 +966,7 @@ async fn dispatch(
         return super::saqr::dispatch(state, method, raw).await;
     }
     if super::brain::handles(method) {
-        return super::brain::dispatch(state, method, raw).await;
+        return super::brain::dispatch(state, peer, method, raw).await;
     }
     match method {
         "daemon.activity" => {

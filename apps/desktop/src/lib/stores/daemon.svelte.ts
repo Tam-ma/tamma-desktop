@@ -65,6 +65,7 @@ import {
 import { EventBatcher, type BatcherOptions } from "./batcher";
 import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { clarificationQuestions } from "../lawh/clarification";
+import { commandCandidates } from "../lawh/test-command";
 import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
@@ -1189,7 +1190,7 @@ export class DaemonStore {
     if (!id) return null;
     const kind = sOrNull(o["kind"]);
     const taskKind =
-      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer" || kind === "help"
+      kind === "acceptance" || kind === "clarification" || kind === "action" || kind === "escalation" || kind === "governance_change" || kind === "reviewer" || kind === "help" || kind === "test_command"
         ? kind
         : existing?.taskKind;
     const state = s(o["state"], "pending");
@@ -1219,6 +1220,12 @@ export class DaemonStore {
           ? helpOptions
         : taskKind === "reviewer"
           ? REVIEWER_OPTIONS.map((o) => ({ ...o }))
+        : taskKind === "test_command"
+          ? [
+              { id: "accept", label: "Confirm", votes: 0, recommended: true },
+              { id: "request_revision", label: "Edit", votes: 0, recommended: false },
+              { id: "reject", label: "Decline", votes: 0, recommended: false },
+            ]
         : taskKind === "governance_change"
           ? [
               { id: "accept", label: "Allow", votes: 0, recommended: false },
@@ -1230,6 +1237,7 @@ export class DaemonStore {
               { id: "reject", label: "Reject", votes: 0, recommended: false },
               ...(isEscalated ? [] : [{ id: "escalate", label: "Escalate", votes: 0, recommended: false }]),
             ];
+    const testCommandCandidates = taskKind === "test_command" ? commandCandidates(subject["candidates"]) : [];
     const createdAt = Date.parse(s(o["created_at"]));
     const rawTitle = sOrNull(o["title"]) ?? existing?.title ?? id;
     return {
@@ -1254,6 +1262,11 @@ export class DaemonStore {
       ...(existing?.documentBody ? { documentBody: existing.documentBody } : {}),
       ...(existing?.stepTitles ? { stepTitles: existing.stepTitles } : {}),
       ...(questions.length ? { questions } : existing?.questions ? { questions: existing.questions } : {}),
+      ...(testCommandCandidates.length
+        ? { testCommandCandidates }
+        : existing?.testCommandCandidates
+          ? { testCommandCandidates: existing.testCommandCandidates }
+          : {}),
     };
   }
 

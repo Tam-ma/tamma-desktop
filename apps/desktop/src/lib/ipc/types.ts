@@ -556,7 +556,7 @@ export interface LawhDecision {
   /** Origin of this decision: `"task"` (workflow gate via `task.respond`) or `"lawh"`. */
   source?: "lawh" | "task";
   /** Workflow task gate kind when `source === "task"`. */
-  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "reviewer" | "help";
+  taskKind?: "acceptance" | "clarification" | "action" | "escalation" | "governance_change" | "reviewer" | "help" | "test_command";
   /** Workflow task revision for `task.respond` compare-and-swap. */
   taskRevision?: number;
   /** Workflow id associated with a task item. */
@@ -573,6 +573,8 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
+  /** A test command card's suggested commands (found from the project's files), as typed text. */
+  testCommandCandidates?: string[];
   /** A clarification task's open questions, each answered in its own field. */
   questions?: { id: string; text: string; impact: string | null }[];
 }
@@ -853,7 +855,8 @@ export type DaemonEvent =
   | { kind: "shell.quit_prompt"; count: number }
   | { kind: "shell.thread"; id: string }
   | { kind: "shell.project_drop"; tokens: string[] }
-  | { kind: "shell.menu"; action: MenuAction };
+  | { kind: "shell.menu"; action: MenuAction }
+  | { kind: "shell.clone_progress"; requestId: string; phase: ClonePhase; percent: number | null };
 
 export type DaemonEventKind = DaemonEvent["kind"];
 
@@ -895,6 +898,20 @@ export interface CliInstallResult {
   message: string;
 }
 
+/** A clone's step, from git's progress output (Add project). */
+export type ClonePhase = "connecting" | "counting" | "compressing" | "receiving" | "resolving" | "checkout";
+
+/** Where New project and Clone make folders (Settings › Projects). */
+export interface ProjectsRoot {
+  path: string;
+  isDefault: boolean;
+}
+
+/** The folder a New project or Clone makes (or made). */
+export interface ProjectTarget {
+  path: string;
+}
+
 export interface FocusMainWindowResult {
   focused: boolean;
   attentionRequested: boolean;
@@ -910,6 +927,15 @@ export interface CommandMap {
   open_externally: { args: { target: ExternalTarget }; result: null };
   focus_main_window: { args: NoArgs; result: FocusMainWindowResult };
   set_close_behavior: { args: { behavior: CloseBehavior }; result: CloseBehavior };
+  // Add project: New project and Clone (src-tauri/src/project_create.rs)
+  projects_root_get: { args: NoArgs; result: ProjectsRoot };
+  projects_root_set: { args: { path: string | null }; result: ProjectsRoot };
+  projects_root_pick: { args: NoArgs; result: ProjectsRoot | null };
+  project_new_preview: { args: { name: string }; result: ProjectTarget };
+  project_clone_preview: { args: { url: string }; result: ProjectTarget };
+  project_create: { args: { name: string }; result: ProjectTarget };
+  project_clone: { args: { url: string; requestId: string }; result: ProjectTarget };
+  project_clone_cancel: { args: { requestId: string }; result: boolean };
   // GitHub CLI detection & consent-gated sign-in (src-tauri/src/connectors.rs)
   gh_cli_status: { args: { host?: string }; result: GhCliStatus };
   connector_connect_gh_cli: { args: { confirmed: boolean; host?: string; accountId?: string }; result: unknown };
@@ -940,6 +966,14 @@ export const SHELL_COMMANDS = [
   "open_externally",
   "focus_main_window",
   "set_close_behavior",
+  "projects_root_get",
+  "projects_root_set",
+  "projects_root_pick",
+  "project_new_preview",
+  "project_clone_preview",
+  "project_create",
+  "project_clone",
+  "project_clone_cancel",
   "gh_cli_status",
   "connector_connect_gh_cli",
   "cli_install_status",
