@@ -208,6 +208,7 @@ impl PeerConnector for ProcessConnector {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        ProviderError::seal_before_launch(&ctx.agent_pids)?;
         let mut child = cmd.spawn().map_err(|e| {
             let msg = if e.kind() == std::io::ErrorKind::NotFound {
                 format!("`{}` is not installed on the isolated PATH", launch.program)

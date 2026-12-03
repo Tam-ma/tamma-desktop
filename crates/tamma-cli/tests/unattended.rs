@@ -209,6 +209,7 @@ async fn a_folder_desktop_opens_is_no_longer_unattended() {
         .with_user_session_secret(Some(tammad::UserSessionSecret::generate()));
     let daemon = tammad::start(cfg).await.unwrap();
     assert!(!home.join(MARKER_FILE).exists());
+    assert!(!tamma_core::unattended::origin(&home));
     expect(
         &run(cmd(&fake_home, Some(&home), &["decisions-consent"]), None).await,
         REFUSED,
@@ -223,6 +224,17 @@ async fn a_folder_desktop_opens_is_no_longer_unattended() {
         .unwrap_err();
     assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
     daemon.shutdown().await;
+
+    // A Desktop launch also removes the seal of a folder whose runs already started.
+    let ran = tmp.path().join("r");
+    expect(&run(cmd(&fake_home, Some(&ran), &["init"]), None).await, 0);
+    tamma_core::unattended::seal(&ran).unwrap();
+    assert!(tamma_core::unattended::origin(&ran));
+    let cfg = tammad::DaemonConfig::new(StateRoot::open(&ran).unwrap())
+        .with_user_session_secret(Some(tammad::UserSessionSecret::generate()));
+    tammad::start(cfg).await.unwrap().shutdown().await;
+    assert!(!ran.join(tamma_core::unattended::SEALED_FILE).exists());
+    assert!(!tamma_core::unattended::origin(&ran));
 
     // A Desktop launch that cannot remove the marker does not start.
     let stuck = tmp.path().join("s");
@@ -289,6 +301,9 @@ async fn agents_never_reach_unattended_setup() {
     // …and sealed for good by the first agent process, even after it exits.
     drop(daemon.agent_pids().register(4_000_777));
     assert!(home.join(tamma_core::unattended::SEALED_FILE).is_file());
+    // Sealing removes the marker; the folder keeps its unattended origin.
+    assert!(!home.join(MARKER_FILE).exists());
+    assert!(tamma_core::unattended::origin(&home));
     let err = raw
         .call("decision.key.set", json!({"key": "test-jev-key-sealed"}))
         .await
@@ -300,11 +315,7 @@ async fn agents_never_reach_unattended_setup() {
     )
     .await;
     expect(&out, REFUSED);
-    assert!(
-        text(&out).contains("agent has already run"),
-        "{}",
-        text(&out)
-    );
+    assert!(text(&out).contains("has already run"), "{}", text(&out));
     assert!(vault.generations("jev").is_empty());
     daemon.shutdown().await;
     // A restarted daemon stays sealed.
@@ -320,6 +331,34 @@ async fn agents_never_reach_unattended_setup() {
         .unwrap_err();
     assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
     daemon.shutdown().await;
+
+    // Deleting the seal and restarting reopens nothing: the marker is gone, and the folder
+    // holds the daemon's state, so it can't be marked again.
+    std::fs::remove_file(home.join(tamma_core::unattended::SEALED_FILE)).unwrap();
+    let daemon = tammad::start(tammad::DaemonConfig::new(StateRoot::open(&home).unwrap()))
+        .await
+        .unwrap();
+    let mut raw = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let err = raw
+        .call(
+            "config.set_local",
+            json!({"path": "decisions.consent", "value": true}),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    expect(
+        &run(cmd(&fake_home, Some(&home), &["decisions-consent"]), None).await,
+        REFUSED,
+    );
+    daemon.shutdown().await;
+    expect(
+        &run(cmd(&fake_home, Some(&home), &["init"]), None).await,
+        REFUSED,
+    );
+    assert!(!home.join(MARKER_FILE).exists());
 }
 
 /// An agent's process (or anything it starts) cannot store a seat sign-in, in any folder.

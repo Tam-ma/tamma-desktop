@@ -101,6 +101,21 @@ pub struct ProviderError {
 }
 
 impl ProviderError {
+    /// The pre-launch step every agent process and turn takes: seals an unattended data
+    /// folder before anything runs ([`AgentPidRegistry::ensure_sealed`]); refuses on failure.
+    ///
+    /// [`AgentPidRegistry::ensure_sealed`]: tamma_core::agent_pids::AgentPidRegistry::ensure_sealed
+    pub fn seal_before_launch(
+        pids: &tamma_core::agent_pids::AgentPidRegistry,
+    ) -> Result<(), ProviderError> {
+        pids.ensure_sealed().map_err(|e| {
+            ProviderError::new(
+                ErrorKind::Unavailable,
+                format!("cannot close unattended setup before starting an agent: {e}"),
+            )
+        })
+    }
+
     pub fn new(kind: ErrorKind, message: impl AsRef<str>) -> Self {
         ProviderError {
             kind,

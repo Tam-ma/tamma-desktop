@@ -323,14 +323,20 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
     server_state.unattended = unattended;
+    // After a Desktop launch removed marker and seal, so a Desktop folder is never of
+    // unattended origin. Computed once here, never re-read per request.
+    server_state.unattended_origin = config.user_session_secret.is_none()
+        && tamma_core::unattended::origin(config.state_root.path());
     if unattended {
-        // Setup is over once an agent has run: seal the folder at the first agent process.
+        // Setup is over before anything runs: the first agent process, terminal or provider
+        // turn seals the folder first, and does not start when sealing fails.
         let sealed_root = config.state_root.path().to_path_buf();
-        server_state.agent_pids.on_first_register(move || {
-            match tamma_core::unattended::seal(&sealed_root) {
-                Ok(()) => tracing::warn!("an agent started: unattended setup is now closed"),
-                Err(e) => tracing::warn!(error = %e, "cannot write the unattended seal"),
-            }
+        server_state.agent_pids.set_seal_hook(move || {
+            tamma_core::unattended::seal(&sealed_root).inspect_err(|e| {
+                tracing::error!(error = %e, "cannot seal the unattended data folder; refusing to launch");
+            })?;
+            tracing::warn!("unattended setup is now closed: an agent or turn is starting");
+            Ok(())
         });
     }
     let pty = Arc::new(tamma_pty::PtySupervisor::new(

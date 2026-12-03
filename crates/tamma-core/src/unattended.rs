@@ -9,8 +9,9 @@
 //!
 //! * A daemon started by Tamma Desktop calls [`revoke`], so a folder Desktop has used is never
 //!   unattended again.
-//! * The daemon calls [`seal`] when the first agent process starts: setup is over once an
-//!   agent has run, so nothing an agent starts can pass as the setup kit.
+//! * The daemon calls [`seal`] before the first agent process, terminal or provider turn
+//!   starts: setup is over once anything runs, so nothing an agent starts can pass as the
+//!   setup kit. [`origin`] still tells such a folder apart afterwards.
 
 use std::fmt;
 use std::io::{Read as _, Write as _};
@@ -21,7 +22,7 @@ use serde::{Deserialize, Serialize};
 /// Marker file written inside an unattended data folder.
 pub const MARKER_FILE: &str = "unattended.json";
 
-/// Written next to the marker once an agent has run: setup is closed for good.
+/// Replaces the marker once an agent or turn is about to run: setup is closed for good.
 pub const SEALED_FILE: &str = "unattended.sealed";
 
 /// Environment variables that carry setup secrets (`tamma unattended`, `tamma ai login`).
@@ -70,7 +71,7 @@ impl fmt::Display for Refusal {
                 f.write_str("the unattended marker was written for another folder")
             }
             Refusal::Sealed => f.write_str(
-                "an agent has already run in this data folder; unattended setup is closed",
+                "an agent or turn has already run in this data folder; unattended setup is closed",
             ),
             Refusal::Io(e) => write!(f, "cannot use the unattended marker: {e}"),
         }
@@ -209,13 +210,36 @@ fn init_with(explicit: Option<&Path>, default: Option<&Path>) -> Result<PathBuf,
     Ok(home)
 }
 
-/// `Ok` only when `root` is an unattended data folder: not the default home, carrying a
-/// marker [`init`] wrote for this same folder, and not [sealed](seal).
+/// `Ok` only when `root` is an unattended data folder whose setup is still open: not the
+/// default home, carrying a marker [`init`] wrote for this same folder, and not
+/// [sealed](seal).
 pub fn check(root: &Path) -> Result<(), Refusal> {
     check_with(root, crate::paths::default_root().ok().as_deref())
 }
 
 fn check_with(root: &Path, default: Option<&Path>) -> Result<(), Refusal> {
+    let home = canonical_non_default(root, default)?;
+    if is_sealed(&home) {
+        return Err(Refusal::Sealed);
+    }
+    read_record(&home, MARKER_FILE)
+}
+
+/// Whether `home` began as an unattended data folder (benchmark kits): it carries a valid
+/// marker (setup open) or a valid seal (setup over, runs started). `false` for the default
+/// home and for any folder Tamma Desktop has opened.
+pub fn origin(home: &Path) -> bool {
+    origin_with(home, crate::paths::default_root().ok().as_deref())
+}
+
+fn origin_with(home: &Path, default: Option<&Path>) -> bool {
+    canonical_non_default(home, default).is_ok_and(|home| {
+        read_record(&home, MARKER_FILE).is_ok() || read_record(&home, SEALED_FILE).is_ok()
+    })
+}
+
+/// The canonical folder, refused when it is (an alias of) the default home.
+fn canonical_non_default(root: &Path, default: Option<&Path>) -> Result<PathBuf, Refusal> {
     if is_default_for(root, default) {
         return Err(Refusal::DefaultHome);
     }
@@ -225,7 +249,13 @@ fn check_with(root: &Path, default: Option<&Path>) -> Result<(), Refusal> {
     if is_default_for(&home, default) {
         return Err(Refusal::DefaultHome);
     }
-    let path = home.join(MARKER_FILE);
+    Ok(home)
+}
+
+/// Reads the marker or seal `name` in canonical `home`: a regular file (never a symlink)
+/// written for this same folder.
+fn read_record(home: &Path, name: &str) -> Result<(), Refusal> {
+    let path = home.join(name);
     match std::fs::symlink_metadata(&path) {
         Ok(meta) if meta.is_file() => {}
         Ok(_) => return Err(Refusal::NotMarked),
@@ -236,25 +266,29 @@ fn check_with(root: &Path, default: Option<&Path>) -> Result<(), Refusal> {
     std::fs::File::open(&path)
         .and_then(|f| f.take(MAX_MARKER_BYTES).read_to_end(&mut raw))
         .map_err(io)?;
-    let marker: Marker = serde_json::from_slice(&raw).map_err(|_| Refusal::NotMarked)?;
-    if marker.v != MARKER_VERSION {
+    let record: Marker = serde_json::from_slice(&raw).map_err(|_| Refusal::NotMarked)?;
+    if record.v != MARKER_VERSION {
         return Err(Refusal::NotMarked);
     }
-    if marker.home != home {
+    if record.home != home {
         return Err(Refusal::WrongFolder);
-    }
-    if is_sealed(&home) {
-        return Err(Refusal::Sealed);
     }
     Ok(())
 }
 
-/// Closes unattended setup in `root` for good (an agent has run there).
+/// Ends unattended setup in `root` for good (an agent or turn is about to run): writes
+/// [`SEALED_FILE`] for this folder, then removes the marker. Without the marker, deleting the
+/// seal reopens nothing: [`init`] needs an empty folder. Fails when either step fails.
 pub fn seal(root: &Path) -> std::io::Result<()> {
-    write_atomic(root, SEALED_FILE, crate::now_rfc3339().as_bytes()).map_err(|e| match e {
-        Refusal::Io(m) => std::io::Error::other(m),
-        other => std::io::Error::other(other.to_string()),
-    })
+    let home = std::fs::canonicalize(root)?;
+    let record = Marker {
+        v: MARKER_VERSION,
+        home: home.clone(),
+        created_at: crate::now_rfc3339(),
+    };
+    let bytes = serde_json::to_vec_pretty(&record).map_err(std::io::Error::other)?;
+    write_atomic(&home, SEALED_FILE, &bytes).map_err(|e| std::io::Error::other(e.to_string()))?;
+    remove_if_present(&home.join(MARKER_FILE)).map(drop)
 }
 
 /// Whether setup in `root` is closed. Anything but a clean "not there" counts as sealed.
@@ -265,9 +299,16 @@ pub fn is_sealed(root: &Path) -> bool {
     )
 }
 
-/// Removes the marker, so `root` is never unattended again. Returns whether one existed.
+/// Removes the marker and the seal (Tamma Desktop opened the folder), so `root` is neither
+/// unattended nor of unattended [origin] again. Returns whether either existed.
 pub fn revoke(root: &Path) -> std::io::Result<bool> {
-    match std::fs::remove_file(root.join(MARKER_FILE)) {
+    let marker = remove_if_present(&root.join(MARKER_FILE))?;
+    let seal = remove_if_present(&root.join(SEALED_FILE))?;
+    Ok(marker || seal)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<bool> {
+    match std::fs::remove_file(path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(e),
@@ -363,14 +404,44 @@ mod tests {
             Err(Refusal::InvalidPath)
         );
 
-        // Sealed after an agent has run.
+        assert!(origin_with(&fresh, d));
+        assert!(!origin_with(&used, d));
+
+        // Sealed before an agent runs: the marker is gone, the folder keeps its origin.
         seal(&home).unwrap();
         assert!(is_sealed(&home));
+        assert!(!home.join(MARKER_FILE).exists());
         assert_eq!(check_with(&fresh, d), Err(Refusal::Sealed));
-
-        assert!(revoke(&fresh).unwrap());
+        assert!(origin_with(&fresh, d));
+        // Deleting the seal reopens nothing.
+        std::fs::remove_file(home.join(SEALED_FILE)).unwrap();
         assert_eq!(check_with(&fresh, d), Err(Refusal::NotMarked));
-        assert!(!revoke(&fresh).unwrap());
+        assert!(!origin_with(&fresh, d));
+        // A used folder holds the daemon's state, so it can't be marked again either.
+        std::fs::write(home.join("tamma.db"), b"state").unwrap();
+        assert_eq!(init_with(Some(&fresh), d), Err(Refusal::NotEmpty));
+    }
+
+    #[test]
+    fn a_desktop_folder_is_of_no_unattended_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let default = dir.path().join("u").join(".tamma");
+        let d = Some(default.as_path());
+        let marked = init_with(Some(&dir.path().join("m")), d).unwrap();
+        let sealed = init_with(Some(&dir.path().join("s")), d).unwrap();
+        seal(&sealed).unwrap();
+        assert!(origin_with(&marked, d) && origin_with(&sealed, d));
+        // Desktop opened both: neither marker nor seal survives.
+        assert!(revoke(&marked).unwrap());
+        assert!(revoke(&sealed).unwrap());
+        assert!(!origin_with(&marked, d) && !origin_with(&sealed, d));
+        assert!(!revoke(&sealed).unwrap());
+        // A seal copied from another folder does not count either.
+        let other = init_with(Some(&dir.path().join("o")), d).unwrap();
+        seal(&other).unwrap();
+        std::fs::copy(other.join(SEALED_FILE), marked.join(SEALED_FILE)).unwrap();
+        assert!(!origin_with(&marked, d));
+        assert!(!origin_with(&default, d));
     }
 
     #[test]
