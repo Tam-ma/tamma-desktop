@@ -51,6 +51,15 @@ pub struct JevReply {
 }
 
 impl JevReply {
+    /// Every answer as it came back, the companion included: option ids and numbers only.
+    pub fn raw_answers(&self, asked: &Asked) -> BTreeMap<String, Answer> {
+        let mut all = self.answers(asked);
+        if let Some(noul) = self.none_fits {
+            all.insert(NONE_FITS_QUESTION.into(), Answer::Noul { noul });
+        }
+        all
+    }
+
     /// Every answer to the point's own questions, the companion excluded.
     pub fn answers(&self, asked: &Asked) -> BTreeMap<String, Answer> {
         let mut all = self.extra.clone();
@@ -60,8 +69,17 @@ impl JevReply {
 }
 
 pub trait Jev: Debug + Send + Sync {
-    /// Answers one request, or returns a short stable error code.
-    fn ask(&self, request: &JevRequest<'_>) -> Result<JevReply, String>;
+    /// One parsed reply, before production's answer checks ([`check_reply`]), or a short
+    /// stable error code for a call that brought back no reply to check.
+    fn ask_unchecked(&self, request: &JevRequest<'_>) -> Result<JevReply, String>;
+
+    /// Answers one request with a reply that passed production's checks, or returns a short
+    /// stable error code.
+    fn ask(&self, request: &JevRequest<'_>) -> Result<JevReply, String> {
+        let reply = self.ask_unchecked(request)?;
+        check_reply(request, &reply)?;
+        Ok(reply)
+    }
 }
 
 /// Same price production records (`tamma_decide` Jev engine): input tokens only.
@@ -199,7 +217,7 @@ impl LiveJev {
 }
 
 impl Jev for LiveJev {
-    fn ask(&self, request: &JevRequest<'_>) -> Result<JevReply, String> {
+    fn ask_unchecked(&self, request: &JevRequest<'_>) -> Result<JevReply, String> {
         let body = wire_body(request);
         if body.len() > 32 * 1024 {
             return Err("oversize_request".into());
@@ -248,7 +266,6 @@ impl Jev for LiveJev {
                         output_tokens: parsed.usage.output_tokens,
                         cost_usd: cost_usd(parsed.usage.input_tokens),
                     };
-                    check_reply(request, &reply)?;
                     return Ok(reply);
                 }
                 429 | 529 if attempt == 0 => {
@@ -324,11 +341,9 @@ impl FakeJev {
 }
 
 impl Jev for FakeJev {
-    fn ask(&self, request: &JevRequest<'_>) -> Result<JevReply, String> {
+    fn ask_unchecked(&self, request: &JevRequest<'_>) -> Result<JevReply, String> {
         self.calls.fetch_add(1, Ordering::SeqCst);
-        let reply = (self.script)(request)?;
-        check_reply(request, &reply)?;
-        Ok(reply)
+        (self.script)(request)
     }
 }
 
@@ -353,7 +368,8 @@ fn choice_answer(request: &JevRequest<'_>, option: &str, p: f64) -> Answer {
         .collect();
     Answer::Choice {
         choice: option.into(),
-        confidence: p,
+        // As Jev reports it: the top probability rescaled from the even spread.
+        confidence: tamma_decide::choice_confidence(p, request.order.len()).unwrap_or(1.0),
         probabilities,
     }
 }

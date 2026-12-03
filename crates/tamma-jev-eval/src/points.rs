@@ -114,20 +114,10 @@ impl PointSpec {
                     text: o.text.to_owned(),
                 })
                 .collect(),
-            strength: Strength::Probability,
             extra: Vec::new(),
             combine: Combine::Main,
         })
     }
-}
-
-/// Which number backs an answer: the probability of the chosen option (the fixed points'
-/// action mappings), or the Choice's own `confidence` (`jev.decide`, which production
-/// compares with the run's `jev.answer` threshold).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Strength {
-    Probability,
-    Confidence,
 }
 
 /// One option as asked: its wire id, the action it maps to and its text.
@@ -148,7 +138,6 @@ pub struct Asked {
     pub kind: Kind,
     /// Choice options, Noul's yes and no (in that order), or Score levels from zero.
     pub options: Vec<AskedOption>,
-    pub strength: Strength,
     /// Further questions production asks in the same call (P5: one severity per further
     /// review issue and one per prior blocker). A Choice here offers the main question's
     /// options, in the same order.
@@ -184,20 +173,18 @@ impl Asked {
     /// Maps an answer to the option, its action and the number backing it.
     pub fn map(&self, answer: &Answer) -> Option<(String, String, f64)> {
         match (self.kind, answer) {
+            // The chosen option's probability, at every point and for `jev.decide`
+            // (`ReasoningAnswer::strength`), never the rescaled `confidence`.
             (
                 Kind::Choice,
                 Answer::Choice {
                     choice,
-                    confidence,
                     probabilities,
+                    ..
                 },
             ) => {
                 let o = self.option(choice)?;
-                let p = match self.strength {
-                    Strength::Probability => *probabilities.get(choice)?,
-                    Strength::Confidence => *confidence,
-                };
-                Some((o.id.clone(), o.action.clone(), p))
+                Some((o.id.clone(), o.action.clone(), *probabilities.get(choice)?))
             }
             (Kind::Noul, Answer::Noul { noul }) => {
                 let o = if *noul >= 0.5 {
