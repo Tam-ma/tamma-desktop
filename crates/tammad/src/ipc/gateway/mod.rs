@@ -3,6 +3,8 @@
 mod lan_peers;
 mod peer_relay;
 mod relay;
+#[doc(hidden)]
+pub use relay::delay_relay_routing_for_tests;
 
 pub(super) use peer_relay::{send_peer_via_relay, RelayPeerOutcome, RelayPeerSend, RelayRejection};
 
@@ -22,6 +24,7 @@ use tamma_saqr::{
     util::{b64url, b64url_decode},
     Saqr, SaqrError,
 };
+use tokio::sync::broadcast::error::RecvError;
 use tokio::{
     net::{TcpListener, TcpStream},
     task::JoinSet,
@@ -32,10 +35,35 @@ use tokio_tungstenite::{
     tungstenite::{
         client::IntoClientRequest,
         handshake::server::{ErrorResponse, Request, Response},
-        protocol::WebSocketConfig,
+        protocol::{frame::coding::CloseCode, CloseFrame, WebSocketConfig},
         Message,
     },
 };
+
+/// Why `session`'s connection must close now, given the host's last sessions-closed notice:
+/// the refusal code, or `None` to keep it. A session listed in the notice closes, and so does
+/// any connection of a revoked `device` (when known) or whose session is gone after a revoke.
+/// A missed notice (`Lagged`) falls back to asking whether the session is still open.
+fn closed_reason(
+    notice: &Result<Arc<tamma_saqr::SessionsClosed>, RecvError>,
+    session: Option<&str>,
+    device: Option<&str>,
+    svc: &Saqr,
+) -> Option<&'static str> {
+    let id = session?;
+    match notice {
+        Ok(c) => {
+            let listed = c.sessions.iter().any(|(s, _)| s == id);
+            let revoked = c
+                .revoked_device
+                .as_deref()
+                .is_some_and(|d| device == Some(d) || !svc.has_session(id));
+            (listed || revoked).then_some(c.reason)
+        }
+        Err(RecvError::Lagged(_)) => (!svc.has_session(id)).then_some(codes::SESSION_UNKNOWN),
+        Err(RecvError::Closed) => None,
+    }
+}
 type Error = Box<dyn std::error::Error + Send + Sync>;
 const LIMIT: usize = tamma_saqr::envelope::MAX_FRAME_BYTES;
 const SECOND: Duration = Duration::from_secs(1);
@@ -340,6 +368,7 @@ async fn serve(stream: TcpStream, host: Arc<SaqrHost>, svc: Arc<Saqr>) -> Result
         accept_hdr_async_with_config(stream, check, Some(limits())),
     )
     .await??;
+    let mut closed = host.sessions_closed.subscribe();
     let mut peer = Channel {
         host,
         svc,
@@ -353,6 +382,19 @@ async fn serve(stream: TcpStream, host: Arc<SaqrHost>, svc: Arc<Saqr>) -> Result
                 let (next,update)=tokio::task::spawn_blocking(move||{let update=peer.events();(peer,update)}).await?;
                 peer=next;
                 if let Some(bytes)=update? {timeout(10*SECOND,ws.send(Message::binary(bytes))).await??;}
+                continue;
+            }
+            notice=closed.recv()=>{
+                // Revoked, re-routed or restored: close this socket now instead of at its
+                // next frame or idle timeout.
+                if let Some(reason)=closed_reason(&notice,peer.session.as_deref(),None,&peer.svc) {
+                    peer.session=None;
+                    peer.cursor=None;
+                    let frame=CloseFrame{code:CloseCode::Policy,reason:reason.into()};
+                    let _=timeout(10*SECOND,ws.send(Message::Close(Some(frame)))).await;
+                    break;
+                }
+                if matches!(notice,Err(RecvError::Closed)) {break;}
                 continue;
             }
             msg=timeout(120*SECOND,ws.next())=>match msg? {Some(msg)=>msg,None=>break}

@@ -356,13 +356,18 @@ async fn saqr_release_demo() {
     )
     .await;
     assert_eq!(rev["sessionsClosed"], json!(1));
-    assert_eq!(
-        send(&mut ws, &mut s, "inbox.list", &cid())
-            .await
-            .err()
-            .as_deref(),
-        Some(codes::SESSION_UNKNOWN)
-    );
+    // The live socket closes at once, with the reason, before the phone sends anything.
+    {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::tungstenite::Message;
+        match tokio::time::timeout(WAIT, ws.next()).await.unwrap() {
+            Some(Ok(Message::Close(Some(frame)))) => {
+                assert_eq!(frame.reason.as_str(), codes::DEVICE_REVOKED);
+            }
+            other => panic!("expected the socket to close on revoke, got {other:?}"),
+        }
+    }
+    drop(ws);
     for f in [&held, &frame] {
         assert_eq!(
             ws_once(&lan_url, 6, f).await.unwrap_err(),

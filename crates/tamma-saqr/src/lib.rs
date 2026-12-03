@@ -39,7 +39,8 @@ pub mod util;
 pub use error::{codes, ErrorKind, Result, SaqrError};
 pub use service::{
     account_subject, null_sink, Clock, CommandExecutor, EventSink, Origin, OutboundDesktopPeer,
-    PeerRelayTarget, RemoteCommand, Saqr, SaqrConfig, SaqrEvent, VerifiedPeerDevice, EVENT_TYPES,
+    PeerRelayTarget, RemoteCommand, Saqr, SaqrConfig, SaqrEvent, SessionsClosed,
+    SessionsClosedHook, VerifiedPeerDevice, EVENT_TYPES,
 };
 
 /// Saqr wire protocol version (QR `v`, relay envelope `v`, Noise prologue).
