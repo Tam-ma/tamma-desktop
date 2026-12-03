@@ -266,6 +266,11 @@ impl Terminal {
         } else {
             None
         };
+        // Seal an unattended data folder before anything runs (whether or not the terminal
+        // reports a PID); refuse when that fails.
+        ctx.agent_pids
+            .ensure_sealed()
+            .map_err(|e| PtyError::Spawn(format!("cannot close unattended setup: {e}")))?;
         let mut child = pair
             .slave
             .spawn_command(cmd)

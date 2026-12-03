@@ -864,6 +864,14 @@ impl ProcessRunner {
             }
         }
         cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
+        // Seal an unattended data folder before anything runs; refuse when that fails.
+        if let Err(e) = self.agent_pids.ensure_sealed() {
+            return CommandOutcome {
+                exit_code: None,
+                timed_out: false,
+                output_tail: format!("refused: cannot close unattended setup: {e}"),
+            };
+        }
         let child = cmd.spawn();
         let mut child = match child {
             Ok(c) => c,

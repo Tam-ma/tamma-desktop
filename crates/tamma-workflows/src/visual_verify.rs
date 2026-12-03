@@ -2596,6 +2596,10 @@ pub fn start_preview_command_with_timeout(
         }
     }
     cmd.env(tamma_core::AGENT_SESSION_ENV, "1");
+    // Seal an unattended data folder before anything runs; refuse when that fails.
+    agent_pids
+        .ensure_sealed()
+        .map_err(|e| format!("refused: cannot close unattended setup: {e}"))?;
     let child = cmd
         .spawn()
         .map_err(|e| format!("failed to start preview_command: {e}"))?;
