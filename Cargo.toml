@@ -9,6 +9,7 @@ members = [
     "crates/tamma-core",
     "crates/tamma-decide",
     "crates/tamma-git",
+    "crates/tamma-jev-eval",
     "crates/tamma-lawh",
     "crates/tamma-mcp",
     "crates/tamma-providers",

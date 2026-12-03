@@ -3389,6 +3389,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "tamma-jev-eval"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "hex",
+ "indexmap",
+ "keyring",
+ "rand 0.9.5",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tamma-connectors",
+ "tamma-core",
+ "tamma-decide",
+ "time",
+]
+
+[[package]]
 name = "tamma-lawh"
 version = "0.1.0"
 dependencies = [

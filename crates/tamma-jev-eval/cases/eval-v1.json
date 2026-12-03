@@ -1,0 +1,26 @@
+[
+  {
+    "id": "v1-historical-research",
+    "point": "P3",
+    "source": "eval/v1",
+    "context": {
+      "phase": "research",
+      "plan_summary": "research stage"
+    },
+    "baseline": "large",
+    "expected": null,
+    "note": "converted from eval/v1 (run historical-1, generation 0)"
+  },
+  {
+    "id": "v1-historical-clarity",
+    "point": "P3",
+    "source": "eval/v1",
+    "context": {
+      "phase": "clarity",
+      "plan_summary": "clarity stage"
+    },
+    "baseline": "large",
+    "expected": null,
+    "note": "converted from eval/v1 (run historical-1, generation 0)"
+  }
+]
