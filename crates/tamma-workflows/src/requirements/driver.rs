@@ -957,6 +957,20 @@ impl Workflows {
             WorkAfter::CancelRemote(run_id, engine, token) => {
                 // A cancelled run keeps its token until the server confirms the end, so a
                 // cancel that did not reach the server is sent again on the next resume.
+                // One send at a time per run, and only while the token is still unconfirmed:
+                // two overlapping resumes (startup and a thread opening) send it once.
+                if !crate::service::lock(&self.requirements_cancels_in_flight)
+                    .insert(run_id.clone())
+                {
+                    return;
+                }
+                let _in_flight = InFlight(&self.requirements_cancels_in_flight, &run_id);
+                let still_pending = self
+                    .read(|c| store::load(c, &run_id))
+                    .is_ok_and(|row| row.bookmark_token.as_deref() == Some(token.as_str()));
+                if !still_pending {
+                    return;
+                }
                 match self
                     .requirements_backend(&engine)
                     .and_then(|b| b.cancel(&token))
@@ -1799,4 +1813,16 @@ fn release_work(tx: &Connection, row: &RequirementsRunRow, work: &str, now: &str
 /// A new requirements run id.
 pub(crate) fn new_run_id() -> String {
     format!("{RUN_PREFIX}{}", new_id())
+}
+
+/// Clears a run from the in-flight cancel set when the send ends, however it ends.
+struct InFlight<'a>(
+    &'a std::sync::Mutex<std::collections::HashSet<String>>,
+    &'a str,
+);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        crate::service::lock(self.0).remove(self.1);
+    }
 }
