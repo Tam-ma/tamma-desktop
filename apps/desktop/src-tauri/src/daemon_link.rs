@@ -508,6 +508,10 @@ struct TestSeam {
     root: Option<PathBuf>,
     /// A fake `tammad`; automatic starts are off without one.
     tammad: Option<PathBuf>,
+    /// Stands in for [`TERMINATE_GRACE`].
+    terminate_grace: Option<Duration>,
+    /// Stands in for [`daemon_service::ATTACH_BUDGET`] when Restart waits for the state lock.
+    lock_wait: Option<Duration>,
 }
 
 /// Raises a flag for as long as it lives.
@@ -728,28 +732,51 @@ fn spawn_tammad_bin(
     Ok((child, tail, link))
 }
 
-/// How long a service asked to stop by signal may take before it is ended.
-#[cfg(unix)]
+/// How long a service asked to stop may take to exit before it is ended, and how long an ended
+/// one may take to be reaped.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
-/// Ends a service this app launched but can't reach: asks it to stop (SIGTERM on Unix), then
-/// ends it after [`TERMINATE_GRACE`], and reaps it.
-async fn end_child(child: &mut std::process::Child) {
+/// Polls `child` until it has exited (`Some(true)`), `deadline` passes (`Some(false)`), or its
+/// status can't be read (`None`). Never blocks in `wait`.
+async fn exited_by(
+    child: &mut std::process::Child,
+    deadline: tokio::time::Instant,
+) -> Option<bool> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return Some(true),
+            Err(_) => return None,
+            Ok(None) if tokio::time::Instant::now() >= deadline => return Some(false),
+            Ok(None) => tokio::time::sleep(AUTOSPAWN_POLL).await,
+        }
+    }
+}
+
+/// Ends a service this app launched but can't reach, which the caller just saw running
+/// (`try_wait` gave `Ok(None)`): asks it to stop (SIGTERM on Unix), ends it after `grace`, and
+/// waits at most `grace` more for it to be reaped. Returns whether it is proven gone; `false`
+/// means it may still run.
+async fn end_child(child: &mut std::process::Child, grace: Duration) -> bool {
     #[cfg(unix)]
     if let Ok(pid) = libc::pid_t::try_from(child.id()) {
-        // SAFETY: signals only our own child, which has not been reaped (no pid reuse).
-        unsafe {
-            libc::kill(pid, libc::SIGTERM);
-        }
-        let deadline = tokio::time::Instant::now() + TERMINATE_GRACE;
-        while matches!(child.try_wait(), Ok(None)) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(AUTOSPAWN_POLL).await;
+        if pid > 0 {
+            // SAFETY: only signals our own child, which the caller saw still running and which
+            // nothing but this `Child` reaps, so the pid can't have been reused.
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+            match exited_by(child, tokio::time::Instant::now() + grace).await {
+                Some(true) => return true,
+                None => return false,
+                Some(false) => {}
+            }
         }
     }
-    if matches!(child.try_wait(), Ok(None)) {
-        let _ = child.kill();
+    if child.kill().is_err() {
+        // Already gone, or it can't be ended: only its exit status can tell.
+        return exited_by(child, tokio::time::Instant::now()).await == Some(true);
     }
-    let _ = child.wait();
+    exited_by(child, tokio::time::Instant::now() + grace).await == Some(true)
 }
 
 fn info_for(client: &DaemonClient, endpoint: Option<&Endpoint>) -> Option<DaemonInfo> {
@@ -870,8 +897,9 @@ impl DaemonLink {
         }
     }
 
-    /// Drop any planned automatic restart: the person or Quit took over. Lock-free, so Quit
-    /// never waits on a connection attempt to do it.
+    /// Drop any planned automatic restart: the person or Quit took over. Takes only the
+    /// recovery lock, held briefly and never across an await, so Quit never waits on a
+    /// connection attempt to do it.
     fn cancel_recovery(&self) {
         {
             let mut r = self.recovery_lock();
@@ -910,6 +938,31 @@ impl DaemonLink {
         let env = std::env::var("TAMMA_HOME").ok();
         let root = ipc::tamma_home(env.as_deref(), home.as_deref());
         (home, root)
+    }
+
+    fn terminate_grace(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(grace) = self.seam.terminate_grace {
+            return grace;
+        }
+        TERMINATE_GRACE
+    }
+
+    fn lock_wait(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(wait) = self.seam.lock_wait {
+            return wait;
+        }
+        daemon_service::ATTACH_BUDGET
+    }
+
+    /// Restart could not go ahead: say so and start nothing.
+    fn restart_failed(g: &mut Inner, why: &str) -> CommandError {
+        g.restarting = false;
+        g.last_error = Some(format!("Tamma could not restart ({why})"));
+        g.last_error_code = Some(start_code::RESTART_FAILED);
+        g.last_error_folder = None;
+        err("DAEMON.RESTART_FAILED", why)
     }
 
     fn autospawn_allowed(&self) -> bool {
@@ -1469,28 +1522,56 @@ impl DaemonLink {
         // A service this app launched that it can't reach: stop it before starting another, or
         // the new one would replace it unseen. It may be running work Tamma can't check.
         if let Some(mut child) = g.child.take() {
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                if !confirmed {
-                    g.child = Some(child);
-                    return Ok(RestartOutcome::NeedsConfirm { active_count: -1 });
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    if !confirmed {
+                        g.child = Some(child);
+                        return Ok(RestartOutcome::NeedsConfirm { active_count: -1 });
+                    }
+                    g.restarting = true;
+                    if !end_child(&mut child, self.terminate_grace()).await {
+                        g.child = Some(child);
+                        return Err(Self::restart_failed(
+                            &mut g,
+                            "the background service it started did not stop",
+                        ));
+                    }
                 }
-                g.restarting = true;
-                end_child(&mut child).await;
+                // Its state can't be read: it may still run, and signalling it is not safe.
+                Err(_) => {
+                    g.child = Some(child);
+                    return Err(Self::restart_failed(
+                        &mut g,
+                        "it could not tell whether the background service it started is running",
+                    ));
+                }
             }
+            // That service is gone, and with it what this app knew about it.
             g.user_session_secret = None;
+            g.owned_instance = None;
+            g.publication = None;
         }
         // The stopped service keeps the state lock until it has exited; Quit ends the wait.
+        let mut released = true;
         if !daemon_service::lock_released(&root) {
-            let budget = tokio::time::Instant::now() + daemon_service::ATTACH_BUDGET;
-            tokio::select! {
-                _ = daemon_service::wait_lock_released(&root, budget) => {}
-                () = self.until_quit() => {}
-            }
+            let budget = tokio::time::Instant::now() + self.lock_wait();
+            released = tokio::select! {
+                released = daemon_service::wait_lock_released(&root, budget) => released,
+                () = self.until_quit() => false,
+            };
         }
         // Quit was asked for while the old service stopped: start nothing.
         if self.quit_blocked() {
             g.restarting = false;
             return Err(err("DAEMON.EXITING", "Tamma is shutting down"));
+        }
+        // Another service still holds the data folder: a second one must not start.
+        if !released {
+            return Err(Self::restart_failed(
+                &mut g,
+                "a background service is still using Tamma's data folder",
+            ));
         }
         let secret = UserSessionSecret::generate();
         let (child, tail, link) = match self.spawn_service(&root, &secret) {
@@ -1698,13 +1779,15 @@ impl DaemonLink {
                         tokio::select! {
                             () = tokio::time::sleep_until(due) => break,
                             () = &mut cancelled => {
+                                // Listen again first, so a takeover right after this check
+                                // still wakes us.
+                                cancelled.set(self.restart_cancel.notified());
+                                cancelled.as_mut().enable();
                                 // Taken over: `cancel_recovery` already cleared what this planned.
                                 if self.recovery().generation != generation {
                                     return;
                                 }
-                                // Woken for nothing: listen again and keep waiting.
-                                cancelled.set(self.restart_cancel.notified());
-                                cancelled.as_mut().enable();
+                                // Woken for nothing: keep waiting.
                             }
                         }
                     }
@@ -2953,6 +3036,8 @@ exit 0
             seam: TestSeam {
                 root: Some(root.to_path_buf()),
                 tammad: Some(bin.to_path_buf()),
+                terminate_grace: Some(Duration::from_millis(300)),
+                lock_wait: Some(Duration::from_millis(300)),
             },
             ..DaemonLink::default()
         })
@@ -3101,7 +3186,9 @@ exit 0
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn a_takeover_and_a_plan_never_leave_a_restart_stuck_pending() {
-        let link = Arc::new(DaemonLink::default());
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        let link = test_link(&root, &bin);
         let app = tauri::test::mock_app();
         let handle = app.handle().clone();
         let now = std::time::Instant::now();
@@ -3293,6 +3380,121 @@ exit 0
         // SAFETY: probes (signal 0) a pid this test started and that was reaped.
         assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "the old service ended");
         assert_eq!(starts(&root), 1);
+    }
+
+    /// A wake-up that isn't a takeover keeps the planned restart waiting; a real takeover right
+    /// after still ends it at once.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn a_spurious_wake_keeps_waiting_and_a_takeover_still_ends_the_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        let link = test_link(&root, &bin);
+        let app = tauri::test::mock_app();
+        let generation = link.recovery().generation;
+        let recovering = {
+            let (link, handle) = (link.clone(), app.handle().clone());
+            tokio::spawn(async move { link.recover(handle, generation).await })
+        };
+        while !link.recovery().pending {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Woken without a takeover: still planned.
+        link.restart_cancel.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!recovering.is_finished());
+        assert!(link.recovery().pending);
+        // The takeover right after is not missed.
+        link.cancel_recovery();
+        tokio::time::timeout(Duration::from_millis(300), recovering)
+            .await
+            .expect("the takeover ended the planned restart")
+            .unwrap();
+        assert!(!link.recovery().pending);
+        assert_eq!(starts(&root), 0);
+    }
+
+    /// The person dismisses an earlier prompt while Quit still waits on the service: the prompt
+    /// Quit then opens holds automatic restarts again.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_prompt_opened_after_a_mid_flight_dismissal_holds_restarts() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("quit-dismissed").await;
+        service.hang.store(true, Ordering::SeqCst);
+        std::fs::write(service.root.join("desktop-service"), "current").unwrap();
+        let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
+            .await
+            .unwrap();
+        let status = client.status().await.unwrap();
+        let link = DaemonLink::default();
+        {
+            let mut g = link.inner.lock().await;
+            g.owned_instance = owned_instance(&service.root, &status, None);
+            g.client = Some(client);
+        }
+        let (count, ()) = tokio::join!(link.quit_within(false, Duration::from_secs(1)), async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            link.quit_dismissed();
+            assert!(!link.quit_blocked());
+        });
+        assert_eq!(count, Some(-1), "the service never answered");
+        assert!(link.quit_blocked(), "the prompt now open holds restarts");
+        let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    /// Restart with an unreachable service that ignores SIGTERM: it is ended (SIGKILL) and
+    /// reaped within the grace period, and only then does one new service start.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn restart_ends_a_service_that_ignores_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        let link = test_link(&root, &bin);
+        let app = tauri::test::mock_app();
+        // An ignored signal stays ignored across `exec`.
+        let stubborn = std::process::Command::new("sh")
+            .args(["-c", "trap '' TERM; exec sleep 600"])
+            .spawn()
+            .unwrap();
+        let pid = libc::pid_t::try_from(stubborn.id()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        {
+            let mut g = link.inner.lock().await;
+            g.child = Some(stubborn);
+            g.owned_instance = Some("unreachable".into());
+        }
+        let started = std::time::Instant::now();
+        let _ = link.restart_owned(&app.handle().clone(), true).await;
+        // SAFETY: probes (signal 0) a pid this test started and that was reaped.
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "ended despite SIGTERM");
+        assert!(started.elapsed() < Duration::from_secs(4));
+        assert_eq!(starts(&root), 1);
+        assert!(
+            link.inner.lock().await.owned_instance.is_none(),
+            "what the app knew about the old service is gone with it"
+        );
+    }
+
+    /// Restart while another service still holds the data folder's lock: it fails closed and
+    /// starts nothing.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn restart_fails_closed_while_the_lock_is_still_held() {
+        use rustix::fs::{flock, FlockOperation};
+        let dir = tempfile::tempdir().unwrap();
+        let (root, bin) = fake_service(dir.path());
+        std::fs::create_dir_all(&root).unwrap();
+        let lock = std::fs::File::create(root.join("daemon.lock")).unwrap();
+        flock(&lock, FlockOperation::NonBlockingLockExclusive).unwrap();
+        let link = test_link(&root, &bin);
+        let app = tauri::test::mock_app();
+        let outcome = link.restart_owned(&app.handle().clone(), true).await;
+        assert_eq!(outcome.unwrap_err().code, "DAEMON.RESTART_FAILED");
+        assert_eq!(starts(&root), 0);
+        let g = link.inner.lock().await;
+        assert_eq!(g.last_error_code, Some(start_code::RESTART_FAILED));
+        assert!(!g.restarting);
     }
 
     /// Opt-in smoke test against a REAL running `tammad`:
