@@ -904,6 +904,108 @@ impl Workflows {
         }) else {
             return Ok(None);
         };
+        self.premerge_check_for(wf, implementation)
+    }
+
+    /// Before a pull request merges on GitHub: whether its base branch moved past the commit
+    /// the change was checked on. GitHub merges onto the base as it is then, so a moved base
+    /// means the merged result is not what was checked. `None` when the base did not move (or
+    /// its tip can't be read, and the post-merge check covers it); `Some(Ok(change))` with the
+    /// change merged onto the new base tip (`head`, `base_oid`) to check instead; `Some(Err)`
+    /// when the two don't merge cleanly.
+    pub(crate) fn moved_base(
+        &self,
+        wf: &WorkflowRow,
+        implementation: &Value,
+    ) -> Option<std::result::Result<Value, String>> {
+        let head = implementation["head"]
+            .as_str()
+            .filter(|h| tamma_git::runner::is_full_oid(h))?;
+        let base_oid = implementation["base_oid"]
+            .as_str()
+            .filter(|h| tamma_git::runner::is_full_oid(h))?;
+        let branch = implementation["base_branch"]
+            .as_str()
+            .and_then(|b| b.strip_prefix("refs/heads/"))?;
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let repo = Path::new(wf.params["repo_path"].as_str()?);
+        let git = ws.git();
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        let _ = git
+            .cmd(repo)
+            .args([
+                "fetch",
+                "--no-tags",
+                "origin",
+                &format!("refs/heads/{branch}:{remote_ref}"),
+            ])
+            .run_allow_fail();
+        let tip = git
+            .cmd(repo)
+            .args(["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")])
+            .run()
+            .ok()
+            .map(|v| v.text())
+            .filter(|s| tamma_git::runner::is_full_oid(s))?;
+        if tip == base_oid || git.is_ancestor(repo, &tip, head).unwrap_or(false) {
+            return None;
+        }
+        let conflict = || {
+            Err(format!(
+                "{branch} moved on after Tamma checked this change, and the two don't merge cleanly. Update the branch with {branch}, then check again."
+            ))
+        };
+        let Ok(tree) = git
+            .cmd(repo)
+            .args(["merge-tree", "--write-tree", "--no-messages", &tip, head])
+            .run_allow_fail()
+        else {
+            return Some(conflict());
+        };
+        let tree = tree
+            .success()
+            .then(|| tree.text().lines().next().unwrap_or_default().to_owned())
+            .filter(|t| tamma_git::runner::is_full_oid(t));
+        let Some(tree) = tree else {
+            return Some(conflict());
+        };
+        // The merge as a commit with fixed metadata, kept in the object store only (no ref):
+        // the checks run in a clean checkout of it.
+        let merged = git
+            .cmd(repo)
+            .args([
+                "commit-tree",
+                &tree,
+                "-p",
+                &tip,
+                "-p",
+                head,
+                "-m",
+                "Tamma check of the merge",
+            ])
+            .env("GIT_AUTHOR_NAME", "Tamma")
+            .env("GIT_AUTHOR_EMAIL", "tamma@localhost")
+            .env("GIT_COMMITTER_NAME", "Tamma")
+            .env("GIT_COMMITTER_EMAIL", "tamma@localhost")
+            .env("GIT_AUTHOR_DATE", "@0 +0000")
+            .env("GIT_COMMITTER_DATE", "@0 +0000")
+            .run()
+            .ok()
+            .map(|v| v.text())
+            .filter(|s| tamma_git::runner::is_full_oid(s));
+        Some(match merged {
+            Some(merged) => Ok(json!({"head": merged, "base_oid": tip})),
+            None => conflict(),
+        })
+    }
+
+    /// [`Self::premerge_check`] on a given change (`head` and `base_oid`), such as the commit a
+    /// Tamma AI run delivers.
+    pub(crate) fn premerge_check_for(
+        &self,
+        wf: &WorkflowRow,
+        implementation: &Value,
+    ) -> Result<Option<Premerge>> {
         let (Some(head), Some(parent)) = (
             implementation["head"]
                 .as_str()

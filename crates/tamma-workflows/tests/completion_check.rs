@@ -812,6 +812,150 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
 }
 
+/// GitHub forge whose base branch on `origin` gains someone else's commit (writing `file`)
+/// once the pull request is open, before the merge.
+#[derive(Debug)]
+struct MovingBaseForge {
+    other: std::path::PathBuf,
+    file: &'static str,
+    merges: Mutex<usize>,
+}
+
+impl Forge for MovingBaseForge {
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let head = req.head.as_deref().unwrap();
+        match req.action_key.as_str() {
+            "effect:git.push" => Ok(json!({"mode": "github", "head": head})),
+            "effect:forge.pr.create" => {
+                git(&self.other, &["pull", "-q", "origin", "main"]);
+                let path = self.other.join(self.file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "someone else\n").unwrap();
+                git(&self.other, &["add", "-A"]);
+                git(
+                    &self.other,
+                    &["commit", "-q", "--no-verify", "-m", "other work"],
+                );
+                git(&self.other, &["push", "-q", "origin", "HEAD:main"]);
+                Ok(
+                    json!({"mode": "github", "pr": {"number": 7, "state": "open", "merged": false, "head_sha": head, "base_ref": "main"}}),
+                )
+            }
+            "effect:forge.pr.merge" => {
+                *self.merges.lock().unwrap() += 1;
+                Err(PortError::fatal("the test stops at the merge"))
+            }
+            other => Err(PortError::fatal(format!("unexpected action {other}"))),
+        }
+    }
+}
+
+/// A run whose base branch moved while its pull request was open: `file` is what the other
+/// commit writes. Returns the run, the merge calls and the runner's call count.
+fn run_with_moving_base(file: &'static str, outcomes: &[bool]) -> (Value, usize, usize) {
+    let (h, repo) = Harness::new().with_git();
+    let origin = repo.parent().unwrap().join("origin.git");
+    git(
+        repo.parent().unwrap(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let other = repo.parent().unwrap().join("other");
+    git(
+        repo.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    let forge = Arc::new(MovingBaseForge {
+        other,
+        file,
+        merges: Mutex::new(0),
+    });
+    let mut cfg = h.config();
+    cfg.ports.forge = forge.clone();
+    cfg.ports.chat = Arc::new(CompletionChat {
+        landing_goal: "pr_merge".into(),
+        missing_item: None,
+        fail_task_index: None,
+    });
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(outcomes);
+    let s = start_local_adl(&wf, &repo, "shop", "Merge a PR for pageCount.");
+    let merges = *forge.merges.lock().unwrap();
+    (s, merges, h.runner.calls().len())
+}
+
+#[test]
+fn a_base_that_moved_before_a_github_merge_is_checked_merged_with_the_change() {
+    // Someone else's commit lands on main while the PR is open. The checks run again on the
+    // change merged with it, and when they fail nothing is merged.
+    let (s, merges, calls) = run_with_moving_base("NOTES.md", &[false, true, true, false]);
+    assert_eq!(merges, 0, "{s}");
+    assert_eq!(calls, 4, "the merged result was checked: {s}");
+    assert_eq!(s["status"], "escalated", "{s}");
+    assert_eq!(s["escalation"]["code"], "not_done", "{s}");
+    let premerge = &s["outputs"]["premerge_check"];
+    assert_eq!(premerge["passed"], false, "{s}");
+    assert!(premerge["base"].is_string(), "{premerge}");
+    assert_eq!(
+        premerge["failed_checks"],
+        json!(["tests_on_head"]),
+        "{premerge}"
+    );
+    // Something was already pushed: no automatic fix round, straight to the person.
+    assert!(s["outputs"]["fix_rounds"].is_null(), "{s}");
+
+    // When the merged result passes, the merge goes ahead.
+    let (s, merges, _) = run_with_moving_base("NOTES.md", &[false, true, true, true]);
+    assert_eq!(merges, 1, "{s}");
+    assert_eq!(s["outputs"]["premerge_check"]["passed"], true, "{s}");
+
+    // When the two don't merge cleanly, the run waits for the person without merging.
+    let (s, merges, calls) = run_with_moving_base("src/lib.rs", &[false, true, true]);
+    assert_eq!(merges, 0, "{s}");
+    assert_eq!(calls, 3, "{s}");
+    assert_eq!(s["escalation"]["code"], "not_done", "{s}");
+    assert_eq!(
+        s["outputs"]["premerge_check"]["failed_checks"],
+        json!(["base_current"]),
+        "{s}"
+    );
+}
+
 #[test]
 fn interrupted_cancel_and_fail_emit_not_finished_completion_check() {
     // 1. Cancelled workflow.

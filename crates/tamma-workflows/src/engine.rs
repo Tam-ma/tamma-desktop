@@ -3588,6 +3588,38 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        // The same done checks as a local run, on the delivered commit, before anything is
+        // pushed or merged. A failure delivers nothing; the run's completion check then holds
+        // it as not done for the person.
+        let head = change["head"].as_str().unwrap_or_default();
+        let checked = self
+            .read(|c| load_workflow(c, &wf.workflow_id))?
+            .outputs
+            .get("premerge_check")
+            .is_some_and(|p| p["revision"] == head && p["passed"] == true);
+        if !checked {
+            if let Some(result) = self.premerge_check_for(wf, change)? {
+                let passed = result.passed();
+                let now = self.now();
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
+                         WHERE workflow_id = ?1 AND generation = ?5",
+                        params![
+                            wf.workflow_id,
+                            json!({"revision": result.revision, "passed": passed, "failed_checks": result.failed(), "verification": result.wire}).to_string(),
+                            result.local.to_string(),
+                            now,
+                            wf.generation
+                        ],
+                    )?;
+                    wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, &wf.status, json!({"stage_id": "cloud-deliver", "passed": passed, "failed_checks": result.failed(), "verification": result.wire}))
+                })?;
+                if !passed {
+                    return Ok(false);
+                }
+            }
+        }
         let mut previous = None;
         for (stage_name, action) in [
             ("push", "effect:git.push"),
@@ -4701,17 +4733,38 @@ impl Workflows {
         else {
             return Ok(None);
         };
-        let Some(head) = wf
-            .outputs
-            .get(&implement_id)
-            .and_then(|o| o["head"].as_str())
-        else {
+        let Some(implementation) = wf.outputs.get(&implement_id) else {
             return Ok(None);
         };
-        if wf
-            .outputs
-            .get("premerge_check")
-            .is_some_and(|p| p["revision"] == head && p["passed"] == true)
+        let Some(head) = implementation["head"].as_str() else {
+            return Ok(None);
+        };
+        // GitHub merges onto its base branch as it is at merge time: when that moved since
+        // the check, the merge with the new base tip is what gets checked.
+        let github_merge = action_key == "effect:forge.pr.merge"
+            && wf.graph[..wf.stage_index]
+                .iter()
+                .rev()
+                .find_map(|s| match s {
+                    StageDef::Effect { stage_id, .. } => wf.outputs.get(stage_id),
+                    _ => None,
+                })
+                .is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
+        let moved = if github_merge {
+            self.moved_base(wf, implementation)
+        } else {
+            None
+        };
+        let checked_base = match &moved {
+            Some(Ok(change)) => change["base_oid"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        if !matches!(moved, Some(Err(_)))
+            && wf.outputs.get("premerge_check").is_some_and(|p| {
+                p["revision"] == head
+                    && p["passed"] == true
+                    && checked_base.as_ref().is_none_or(|b| p["base"] == *b)
+            })
         {
             return Ok(None);
         }
@@ -4731,27 +4784,53 @@ impl Workflows {
             })?;
             return Ok(Some(Some("rejected".into())));
         }
-        let Some(result) = self.premerge_check(wf)? else {
+        let result = match moved {
+            None => self.premerge_check(wf)?,
+            Some(Ok(merged)) => self.premerge_check_for(wf, &merged)?.map(|mut r| {
+                r.revision = head.to_owned();
+                r
+            }),
+            Some(Err(reason)) => Some(crate::completion::Premerge {
+                revision: head.to_owned(),
+                checks: vec![crate::completion::Check {
+                    id: "base_current".into(),
+                    ok: false,
+                    reason: Some(reason),
+                }],
+                local: json!({}),
+                wire: json!({}),
+            }),
+        };
+        let Some(result) = result else {
             return Ok(None);
         };
         let now = self.now();
         let stage_id = wf.graph[wf.stage_index].id().to_owned();
         if result.passed() {
-            self.tx(|tx| {
-                tx.execute(
+            let recorded = self.tx(|tx| {
+                let changed = tx.execute(
                     "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
                      WHERE workflow_id = ?1 AND generation = ?5 AND status = 'running'",
                     params![
                         wf.workflow_id,
-                        json!({"revision": result.revision, "passed": true, "verification": result.wire}).to_string(),
+                        json!({"revision": result.revision, "base": checked_base, "passed": true, "verification": result.wire}).to_string(),
                         result.local.to_string(),
                         now,
                         wf.generation
                     ],
                 )?;
-                wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", json!({"stage_id": stage_id, "passed": true, "verification": result.wire}))
+                if changed != 1 {
+                    return Ok(false);
+                }
+                wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", json!({"stage_id": stage_id, "passed": true, "verification": result.wire}))?;
+                Ok(true)
             })?;
-            return Ok(None);
+            if recorded {
+                return Ok(None);
+            }
+            // The run was cancelled or changed while the check ran: nothing is pushed or merged.
+            let status = self.read(|c| load_workflow(c, &wf.workflow_id))?.status;
+            return Ok(Some(Some(status)));
         }
         let failed = result.failed();
         let rounds = wf
@@ -4759,10 +4838,19 @@ impl Workflows {
             .get("fix_rounds")
             .and_then(Value::as_u64)
             .unwrap_or(0);
-        let effects_done: i64 = self.read(|c| {
+        // Any effect already started (even one that failed) may have pushed: the fix round is
+        // only for a change nothing has left this computer for.
+        let effects_started: i64 = self.read(|c| {
             Ok(c.query_row(
-                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\' AND state = 'done'",
-                [format!("{}:%:g{}", wf.workflow_id.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"), wf.generation)],
+                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\'",
+                [format!(
+                    "{}:%:g{}",
+                    wf.workflow_id
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_"),
+                    wf.generation
+                )],
                 |r| r.get(0),
             )?)
         })?;
@@ -4793,7 +4881,7 @@ impl Workflows {
             }
         };
         let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
-        if rounds < 1 && effects_done == 0 && !to_fix.is_empty() {
+        if rounds < 1 && effects_started == 0 && !to_fix.is_empty() {
             let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
             // One automatic fix round, limited to the failed checks: the implement stage gets
             // them as review comments, with the evidence excerpts (kept on this computer).
@@ -4819,7 +4907,6 @@ impl Workflows {
                 "evidence": {
                     "excerpts": result.local["excerpts"],
                     "criteria_missing": result.local["criteria_missing"],
-                    "needs_confirmation": result.local["needs_confirmation"],
                 },
             });
             let mut outputs = wf.outputs.clone();
@@ -4832,7 +4919,7 @@ impl Workflows {
             outputs.insert("done_evidence".into(), result.local.clone());
             outputs.insert(
                 "premerge_check".into(),
-                json!({"revision": result.revision, "passed": false, "failed_checks": failed, "verification": result.wire}),
+                json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}),
             );
             let wake = self.tx(|tx| {
                 let changed = tx.execute(
@@ -4878,7 +4965,7 @@ impl Workflows {
                  WHERE workflow_id = ?1",
                 params![
                     wf.workflow_id,
-                    json!({"revision": result.revision, "passed": false, "failed_checks": failed, "verification": result.wire}).to_string(),
+                    json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}).to_string(),
                     result.local.to_string(),
                     check.to_string(),
                     now

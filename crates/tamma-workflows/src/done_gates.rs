@@ -170,11 +170,27 @@ pub(crate) fn plan_acceptance_violations(
             )
         })
         .collect();
-    let same = |a: &str, b: &str| criterion_test_prefix(a) == criterion_test_prefix(b);
+    // An entry names the criterion with exactly its id, or else the one criterion whose id
+    // matches it ignoring case and punctuation (AC-1 and ac1 alike, but never one of AC-1
+    // and AC_1 for the other).
+    let resolve = |id: &str| -> Option<usize> {
+        criteria.iter().position(|c| c.id == id).or_else(|| {
+            let mut loose = criteria
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| criterion_test_prefix(&c.id) == criterion_test_prefix(id));
+            match (loose.next(), loose.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+    };
     let mut out = Vec::new();
-    for c in &criteria {
-        let entries: Vec<&(&str, &str)> =
-            planned.iter().filter(|(id, _)| same(id, &c.id)).collect();
+    for (index, c) in criteria.iter().enumerate() {
+        let entries: Vec<&(&str, &str)> = planned
+            .iter()
+            .filter(|(id, _)| resolve(id) == Some(index))
+            .collect();
         if entries.is_empty() {
             out.push(Violation::new(
                 "PLAN.ACCEPTANCE_TEST_MISSING",
@@ -201,7 +217,7 @@ pub(crate) fn plan_acceptance_violations(
         }
     }
     for (i, (id, _)) in planned.iter().enumerate() {
-        if !criteria.iter().any(|c| same(id, &c.id)) {
+        if resolve(id).is_none() {
             out.push(Violation::new(
                 "PLAN.UNKNOWN_CRITERION",
                 format!("/acceptanceTests/{i}/criterion"),
@@ -1375,6 +1391,17 @@ mod tests {
             "{}",
             missing.message
         );
+        // Ids that differ only in punctuation stay apart: one entry covers one criterion.
+        let twins = "# Requirements\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC_1: A PDF downloads\n";
+        let one = plan_acceptance_violations(
+            twins,
+            &json!({"acceptanceTests": [{"criterion": "AC-1", "test": "ac1_csv"}]}),
+        );
+        assert_eq!(
+            one.iter().map(|v| v.code.as_str()).collect::<Vec<_>>(),
+            ["PLAN.ACCEPTANCE_TEST_MISSING"]
+        );
+        assert!(one[0].message.contains("AC_1"), "{}", one[0].message);
     }
 
     #[test]

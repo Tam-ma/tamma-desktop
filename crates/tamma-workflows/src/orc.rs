@@ -332,6 +332,10 @@ fn run_wake(
                 "text": text,
                 "workflow_id": wf.workflow_id,
                 "original_request": wf.params["input"]["original_request"],
+                // The run is still open (fixing, or waiting for the person): the turn tells
+                // the person and cannot start another run for the same work.
+                "must_ask": true,
+                "must_ask_reason": "This run is still open and waits on its checks or on the person. Tell the person; they decide how to go on.",
             }),
             correlation_id: Some(&wf.workflow_id),
             causation_id: Some(&wf.workflow_id),
@@ -2122,7 +2126,7 @@ impl Workflows {
                 let r = if t_wake.must_ask
                     && matches!(call.tool.as_str(), "workflow.start" | "schedule.run_now")
                 {
-                    json!({"tool":call.tool,"status":"denied","reason":"Runs have stopped too many times in a row. Ask the person how to go on; they can start it again."})
+                    json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
                 } else if call.tool == "workflow.start"
                     && tool_results.iter().any(|r: &Value| {
                         r["tool"] == "workflow.start"
@@ -2287,6 +2291,7 @@ impl Workflows {
             });
             let wake = WakeRules {
                 must_ask: body["must_ask"] == true,
+                must_ask_reason: body["must_ask_reason"].as_str().map(str::to_owned),
                 original_request: body["original_request"].as_str().map(str::to_owned),
             };
             Ok(Some((
@@ -2383,6 +2388,8 @@ struct WakeRules {
     /// Runs have failed too many times in a row: the turn asks the person and cannot start a
     /// run itself.
     must_ask: bool,
+    /// Why the turn cannot start a run, when not the failures in a row.
+    must_ask_reason: Option<String>,
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
 }

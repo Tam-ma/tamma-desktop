@@ -52,10 +52,18 @@ struct ClaimsDone;
 
 impl ChatModel for ClaimsDone {
     fn reply(&self, req: &ChatRequest) -> Result<ChatReply, PortError> {
-        let (_, raw) = req
-            .prompt
-            .split_once("Evidence:\n")
-            .ok_or_else(|| PortError::fatal("missing Evidence payload"))?;
+        let Some((_, raw)) = req.prompt.split_once("Evidence:\n") else {
+            // An Orchestrator turn: it tries to start the work again.
+            return Ok(ChatReply {
+                text: "Starting it again.".into(),
+                tool_calls: vec![tamma_workflows::ports::ToolCall {
+                    tool: "workflow.start".into(),
+                    args: json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1"}),
+                }],
+                provider_instance_id: Some("scripted".into()),
+                output_tokens: 1,
+            });
+        };
         let ev: Value = serde_json::from_str(raw).unwrap();
         let groups: Vec<Value> = ev["sources"]
             .as_array()
@@ -977,6 +985,27 @@ fn a_check_still_failing_after_the_fix_round_blocks_the_merge_and_goes_to_the_pe
         woken.contains(&fixing[0]) && woken.contains(&not_done_wakes[0]),
         "{woken:?}"
     );
+    // Those wake-ups tell the person; they cannot start another run for the same work, even
+    // when the model tries.
+    let project = s["project_id"].as_str().unwrap().to_owned();
+    let runs = || -> i64 {
+        db(&h)
+            .query_row("SELECT COUNT(*) FROM workflows", [], |r| r.get(0))
+            .unwrap()
+    };
+    let before = runs();
+    for wake in [&fixing[0], &not_done_wakes[0]] {
+        let out = wf.orc_wake(&project, wake).unwrap();
+        assert_eq!(out["tool_results"][0]["status"], "denied", "{out}");
+        assert!(
+            out["tool_results"][0]["reason"]
+                .as_str()
+                .unwrap()
+                .contains("Tell the person"),
+            "{out}"
+        );
+    }
+    assert_eq!(runs(), before, "no run started from a wake-up");
     nothing_leaks(&h, &["test result: FAILED"]);
 
     // The person has it checked again once the tests pass: it merges and is done.

@@ -499,6 +499,106 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     daemon.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_they_fail() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "CLOUD-PREMERGE-MARKER";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    // The test passes in the run's worktree only: it needs an ignored file the commit leaves
+    // out, so the clean checkout Tamma checks before merge fails it.
+    let verify = "const fs = require('fs');
+                  require('node:assert/strict').equal(fs.readFileSync('change.txt','utf8'),'CLOUD-PREMERGE-MARKER');
+                  require('node:assert/strict').ok(fs.existsSync('local.flag'));";
+    let repo = project(
+        &home,
+        &[
+            ("change.txt", "before"),
+            ("verify.js", verify),
+            (".gitignore", "local.flag\n"),
+        ],
+    );
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER}},
+            {"match":"## implement","files":{"change.txt":MARKER,"local.flag":"x"}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    let started = call(&mut c, "workflow.start", json!({
+        "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+        "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+    })).await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let mut merge_card = false;
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
+            if let Some(task) = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["kind"] != "not_done")
+            {
+                merge_card |= task["action_key"] == "effect:forge.pr.merge";
+                accept(
+                    &mut c,
+                    task,
+                    &format!("accept-{}", task["task_id"].as_str().unwrap()),
+                )
+                .await;
+            }
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The cloud verify step passed in the worktree, yet nothing was pushed or merged.
+    assert!(!merge_card, "{run}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+    let premerge = &run["outputs"]["premerge_check"];
+    assert_eq!(premerge["passed"], false, "{run}");
+    assert!(
+        premerge["failed_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "tests_on_head"),
+        "{premerge}"
+    );
+    assert_ne!(run["status"], "completed", "{run}");
+    daemon.shutdown().await;
+}
+
 /// One `tamma-ai.issue-to-pr` run whose cloud reviewer approves with `issue`, every card
 /// accepted. Returns the finished run and the provider calls it made.
 async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
