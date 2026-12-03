@@ -238,9 +238,22 @@ impl AgentRequest {
                 out.push('\n');
                 continue;
             }
-            let mut body = input.body.to_string();
-            if body.len() > MAX_INPUT {
-                let mut cut = MAX_INPUT;
+            // A text input (the approved requirements) is given whole, as written: an approved
+            // criterion cut off here would be planned and reviewed without. Its writer bounds
+            // its size (`requirements::stages::MAX_DOCUMENT_BYTES`). The document under review
+            // is given whole too: a reviewer that cannot see the end of a plan cannot check the
+            // answers there.
+            let is_subject = self
+                .subject
+                .as_ref()
+                .is_some_and(|s| s.id == input.document_id);
+            let (mut body, max) = match &input.body {
+                Value::String(text) => (format!("\n{text}"), usize::MAX),
+                b if is_subject => (b.to_string(), usize::MAX),
+                b => (b.to_string(), MAX_INPUT),
+            };
+            if body.len() > max {
+                let mut cut = max;
                 while !body.is_char_boundary(cut) {
                     cut -= 1;
                 }
@@ -262,7 +275,7 @@ impl AgentRequest {
             .any(|n| !n.starts_with(PERSON_ASKED) && !n.starts_with(PERSON_ANSWERED));
         if self.document_type == DocumentTypeKey::Plan && review_issues {
             out.push_str(
-                "In addressedComments give each issueId and a response explaining what changed.\n",
+                "In addressedComments give each issueId and a response explaining what changed: start it with \"fixed:\" and say how the plan now handles the issue, or with \"out of scope:\" and say why the request does not include it.\n",
             );
         }
         if matches!(
@@ -672,6 +685,20 @@ impl ScriptedAgent {
             DocumentTypeKey::Clarification => {
                 if let Some(o) = body.as_object_mut() {
                     o.remove("resolution");
+                }
+            }
+            // A plan revision answers each review issue it was given (notes `ID [severity] …`).
+            DocumentTypeKey::Plan => {
+                let answered: Vec<Value> = req
+                    .review_notes
+                    .iter()
+                    .filter(|n| !n.starts_with(PERSON_ASKED) && !n.starts_with(PERSON_ANSWERED))
+                    .filter_map(|n| n.split_once(" [").map(|(id, _)| id.trim()))
+                    .filter(|id| !id.is_empty() && !id.contains(' '))
+                    .map(|id| json!({"issueId": id, "response": format!("fixed: Addressed {id}.")}))
+                    .collect();
+                if !answered.is_empty() {
+                    body["addressedComments"] = json!(answered);
                 }
             }
             _ => {}
@@ -1535,6 +1562,100 @@ mod tests {
         let long = "é".repeat(3000);
         let cut = needs_person(&json!({ "needsPerson": long })).unwrap();
         assert!(cut.len() <= 2000 && cut.chars().all(|c| c == 'é'));
+    }
+
+    #[test]
+    fn the_document_under_review_is_given_whole() {
+        let input = |id: &str, document_type, tail: &str| AgentInput {
+            document_id: id.into(),
+            document_type,
+            body: json!({"summary": format!("{}{tail}", "x".repeat(20 * 1024))}),
+        };
+        let request = AgentRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "reviewer".into(),
+            action: "review".into(),
+            document_type: DocumentTypeKey::Review,
+            brief: String::new(),
+            inputs: vec![
+                input("plan-1", DocumentTypeKey::Plan, "LAST_ANSWER"),
+                input("findings-1", DocumentTypeKey::Findings, "FINDINGS_END"),
+            ],
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: Some(Subject {
+                kind: "document".into(),
+                id: "plan-1".into(),
+                revision: "2".into(),
+            }),
+            attempt: 0,
+            round: 1,
+            role_prompt: None,
+            may_ask_person: false,
+        };
+        let prompt = request.render_prompt();
+        assert!(prompt.contains("LAST_ANSWER"), "the subject is not cut");
+        assert!(
+            !prompt.contains("FINDINGS_END"),
+            "other inputs keep their cap"
+        );
+    }
+
+    #[test]
+    fn a_text_input_is_given_whole_and_a_json_input_is_capped() {
+        let tail = "AC-99: the last criterion.";
+        let text = format!("{}\n{tail}", "x".repeat(70 * 1024));
+        let request = AgentRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "planner".into(),
+            action: "plan".into(),
+            document_type: DocumentTypeKey::Plan,
+            brief: String::new(),
+            inputs: vec![
+                AgentInput {
+                    document_id: "requirements-1".into(),
+                    document_type: DocumentTypeKey::AcceptanceCriteria,
+                    body: Value::String(text),
+                },
+                AgentInput {
+                    document_id: "findings-1".into(),
+                    document_type: DocumentTypeKey::Findings,
+                    body: json!({"summary": "y".repeat(20 * 1024)}),
+                },
+            ],
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: None,
+            attempt: 0,
+            round: 0,
+            role_prompt: None,
+            may_ask_person: false,
+        };
+        let prompt = request.render_prompt();
+        assert!(prompt.contains(tail), "the requirements are never cut");
+        assert_eq!(
+            prompt.matches("…[truncated]").count(),
+            1,
+            "only the JSON input"
+        );
     }
 
     #[test]

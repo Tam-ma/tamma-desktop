@@ -9,6 +9,7 @@
 import { DEFAULT_CONFIG, ROLES, TASK_KINDS, validateConfig, type StudioConfig } from "../config/studio";
 import { guidanceFor } from "../brain/tamma-ai";
 import { i18n } from "../i18n/i18n.svelte";
+import { clarificationQuestions } from "../lawh/clarification";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
@@ -1265,6 +1266,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         ...(stepTitles ? { stepTitles } : {}),
         ...(subject && str(subject, "kind") === "repo-hygiene" ? { repoHygiene: true } : existing?.repoHygiene ? { repoHygiene: true } : {}),
         ...(p["escalated"] === true || taskKind === "escalation" || existing?.escalated ? { escalated: true } : {}),
+        ...(taskKind === "clarification" && clarificationQuestions(subject).length
+          ? { questions: clarificationQuestions(subject) }
+          : existing?.questions
+            ? { questions: existing.questions }
+            : {}),
       };
       if (existing) Object.assign(existing, d);
       else state.decisions.push(d);

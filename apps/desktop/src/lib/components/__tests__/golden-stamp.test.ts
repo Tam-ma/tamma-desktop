@@ -620,6 +620,8 @@ describe("Tam golden completion stamp", () => {
       signedIn: true,
       seatTier: "pro",
       entitled: true,
+      seatExpiresAtMs: null,
+      seatRefreshable: true,
       authUrl: "https://desktop.tamma.dev",
       activeLogin: null,
       activeRuns: 0,

@@ -20,6 +20,7 @@ fn main() {
             "set_close_behavior",
             "daemon_attach",
             "daemon_restart",
+            "daemon_service_info",
             "set_project_completed",
             "task_focus",
             "daemon_call",

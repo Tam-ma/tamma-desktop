@@ -6,6 +6,7 @@
 //! * [`daemon`] — bootstrap, accept loop and graceful drain.
 //! * [`client`] — async protocol client.
 //! * [`logging`] — redacted, budgeted structured JSON logs.
+//! * [`parent_watch`] — a Desktop-launched daemon stops when its app is gone.
 
 #![deny(unsafe_code)]
 
@@ -19,6 +20,7 @@ mod handoff_host;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
+pub mod parent_watch;
 pub mod telemetry;
 #[cfg(windows)]
 pub mod win_short_path;
@@ -33,6 +35,11 @@ pub use daemon::{
 pub use ipc::{
     UserSessionKind, UserSessionSecret, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED,
 };
+/// The build this daemon came from: `TAMMA_BUILD_ID` at compile time (release builds set it to
+/// the commit), `None` for local builds. Tamma Desktop compares it with its own so it never
+/// keeps a service from another build of the same version.
+pub const BUILD_ID: Option<&str> = option_env!("TAMMA_BUILD_ID");
+
 /// Reads the local time zone for zone-less reset times; call before starting any thread.
 pub use tamma_providers::limits::capture_local_offset;
 

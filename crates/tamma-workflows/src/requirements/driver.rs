@@ -303,20 +303,72 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
 /// work's requirements were not accepted. Accepted work without its document fails here
 /// rather than planning (or reaching Tamma AI) without it.
 pub(crate) fn approved_document(conn: &Connection, wf: &WorkflowRow) -> Result<Option<String>> {
+    Ok(approved_requirements(conn, wf)?.map(|a| a.document))
+}
+
+/// The approved requirements of a work run, with the run they came from and who approved them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovedRequirements {
+    pub run_id: String,
+    /// The document: what is built, the acceptance criteria, what is out of scope and the
+    /// assumptions.
+    pub document: String,
+    /// `automation` when the automation level approved it; the person otherwise.
+    pub approved_by: Option<String>,
+}
+
+impl ApprovedRequirements {
+    /// The document as a stage input (`acceptance-criteria`), headed by who approved it.
+    pub(crate) fn agent_input(&self) -> crate::ports::AgentInput {
+        let by = if self.approved_by.as_deref() == Some("automation") {
+            "Approved by the person's automation level, not read by the person."
+        } else {
+            "Approved by the person."
+        };
+        crate::ports::AgentInput {
+            document_id: format!("requirements-{}", self.run_id),
+            document_type: DocumentTypeKey::AcceptanceCriteria,
+            body: Value::String(format!(
+                "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.\n\n{}",
+                self.document
+            )),
+        }
+    }
+}
+
+/// See [`approved_document`].
+pub(crate) fn approved_requirements(
+    conn: &Connection,
+    wf: &WorkflowRow,
+) -> Result<Option<ApprovedRequirements>> {
     let gate = &wf.params["requirements"];
     if gate["state"] != "accepted" {
         return Ok(None);
     }
-    gate["run_id"]
-        .as_str()
-        .and_then(|run_id| store::data(conn, run_id).ok())
+    let missing = || {
+        WorkflowError::invalid(
+            "The approved requirements document is missing on this computer. Start the request again.",
+        )
+    };
+    let run_id = gate["run_id"].as_str().ok_or_else(missing)?;
+    let document = store::data(conn, run_id)
+        .ok()
         .and_then(|d| d.document)
-        .map(Some)
-        .ok_or_else(|| {
-            WorkflowError::invalid(
-                "The approved requirements document is missing on this computer. Start the request again.",
-            )
-        })
+        .ok_or_else(missing)?;
+    let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
+    Ok(Some(ApprovedRequirements {
+        run_id: run_id.to_owned(),
+        document,
+        approved_by,
+    }))
+}
+
+/// The thread, request and origin a work run's requirements ran with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequirementsSource {
+    pub thread_id: String,
+    pub request_id: String,
+    pub origin: String,
 }
 
 /// The thread, request and origin a work run's requirements ran with.
@@ -935,23 +987,61 @@ impl Workflows {
                     tracing::warn!(workflow_id = %work, error = %e, "released work failed to drive");
                 }
             }
-            WorkAfter::CancelRemote(run_id, engine, token) => {
+            WorkAfter::CancelRemote(run_id, engine, _token) => {
                 // A cancelled run keeps its token until the server confirms the end, so a
                 // cancel that did not reach the server is sent again on the next resume.
-                match self
-                    .requirements_backend(&engine)
-                    .and_then(|b| b.cancel(&token))
+                // One sender per run at a time: an overlapping request (two resumes, or a
+                // reply that brought a newer token while the cancel was being sent) only marks
+                // the run, and the sender goes round again with whatever token is stored then.
                 {
-                    Ok(_) => {
-                        if let Err(e) = self.tx(|tx| store::forget_token(tx, &run_id, &token)) {
-                            tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
+                    let mut in_flight = crate::service::lock(&self.requirements_cancels_in_flight);
+                    if let Some(again) = in_flight.get_mut(&run_id) {
+                        *again = true;
+                        return;
+                    }
+                    in_flight.insert(run_id.clone(), false);
+                }
+                let _in_flight = InFlight(&self.requirements_cancels_in_flight, &run_id);
+                for _ in 0..MAX_CANCEL_SENDS {
+                    let pending = self.read(|c| store::load(c, &run_id)).ok().and_then(|row| {
+                        (row.status != status::ACTIVE)
+                            .then_some(row.bookmark_token)
+                            .flatten()
+                    });
+                    if let Some(token) = &pending {
+                        match self
+                            .requirements_backend(&engine)
+                            .and_then(|b| b.cancel(token))
+                        {
+                            Ok(_) => {
+                                if let Err(e) =
+                                    self.tx(|tx| store::forget_token(tx, &run_id, token))
+                                {
+                                    tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
+                                }
+                            }
+                            Err(e) => tracing::warn!(
+                                run_id = %run_id,
+                                code = e.stable_code().unwrap_or("unknown"),
+                                "could not end a cancelled run on the server; trying again on resume"
+                            ),
                         }
                     }
-                    Err(e) => tracing::warn!(
-                        run_id = %run_id,
-                        code = e.stable_code().unwrap_or("unknown"),
-                        "could not end a cancelled run on the server; trying again on resume"
-                    ),
+                    // Go round again while a token is still unconfirmed and either it is newer
+                    // than the one just sent, or someone asked for the cancel meanwhile.
+                    let now = self.read(|c| store::load(c, &run_id)).ok().and_then(|row| {
+                        (row.status != status::ACTIVE)
+                            .then_some(row.bookmark_token)
+                            .flatten()
+                    });
+                    let mut in_flight = crate::service::lock(&self.requirements_cancels_in_flight);
+                    let asked_again = in_flight.get(&run_id).copied().unwrap_or(false);
+                    if now.is_some() && (now != pending || asked_again) {
+                        in_flight.insert(run_id.clone(), false);
+                        continue;
+                    }
+                    in_flight.remove(&run_id);
+                    break;
                 }
             }
             WorkAfter::Cancel(work, reason) => {
@@ -1780,4 +1870,19 @@ fn release_work(tx: &Connection, row: &RequirementsRunRow, work: &str, now: &str
 /// A new requirements run id.
 pub(crate) fn new_run_id() -> String {
     format!("{RUN_PREFIX}{}", new_id())
+}
+
+/// How many times one sender sends a run's cancel before leaving the rest to the next resume.
+const MAX_CANCEL_SENDS: usize = 4;
+
+/// Clears a run from the in-flight cancels when its sender stops, however it stops.
+struct InFlight<'a>(
+    &'a std::sync::Mutex<std::collections::HashMap<String, bool>>,
+    &'a str,
+);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        crate::service::lock(self.0).remove(self.1);
+    }
 }
