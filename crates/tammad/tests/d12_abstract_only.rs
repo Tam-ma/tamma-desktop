@@ -307,7 +307,8 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
                         "choice": "nit",
                         "confidence": 0.95,
                         "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}
-                    }
+                    },
+                    "none_fits": {"type": "noul", "noul": 0.1}
                 }
             }),
         ),

@@ -461,6 +461,18 @@ impl DecisionModule {
 
         // Ask the configured decider. Enforce tighten-only relative to `baseline_choice`.
         match self.decider.choose(req, dial, &baseline_choice) {
+            // A fast-decisions outcome may never loosen a deny baseline into an escalation.
+            DeciderOutcome::Escalate { reason }
+                if baseline_choice == ChoiceId::deny()
+                    && self.decider.kind() == DeciderKind::FastDecisions =>
+            {
+                (
+                    DecisionOutcome::Refuse,
+                    Some(ChoiceId::deny()),
+                    reason,
+                    self.decider.kind(),
+                )
+            }
             DeciderOutcome::Escalate { reason } => {
                 (DecisionOutcome::Escalate, None, reason, self.decider.kind())
             }

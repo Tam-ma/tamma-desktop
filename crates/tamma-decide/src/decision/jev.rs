@@ -297,8 +297,13 @@ impl Decider for JevDecider {
         point.map_action = Some(map_decision_module_action);
 
         let eval = self.engine.evaluate(&point, &state);
-        // None of the options fits: a person decides.
+        // None of the options fits: a person decides, unless the baseline already refuses.
         if eval.none_fits() {
+            if *baseline == ChoiceId::deny() {
+                return DeciderOutcome::Refuse {
+                    reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
+                };
+            }
             return DeciderOutcome::Escalate {
                 reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
             };

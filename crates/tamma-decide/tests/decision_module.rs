@@ -1356,3 +1356,43 @@ fn jev_decider_escalates_when_none_of_the_options_fits() {
         assert_eq!(body["questions"][NONE_FITS_QUESTION]["type"], "noul");
     }
 }
+
+#[test]
+fn none_fits_never_loosens_a_deny_baseline() {
+    let mut req = sample_request(
+        DecisionKind::ToolApproval,
+        ActionRef::single("tool:file_write", "Edit project file", 75),
+    );
+    req.concrete.baseline_choice = Some(ChoiceId::deny());
+    let mut response: serde_json::Value = serde_json::from_slice(
+        &jev_choice_response(
+            "proceed",
+            0.9,
+            "deny",
+            json!({"allow_once": 0.1, "deny": 0.9}),
+            0.9,
+        )
+        .body,
+    )
+    .unwrap();
+    response["answers"][NONE_FITS_QUESTION] = json!({"type": "noul", "noul": 0.95});
+    let wire = Arc::new(Scripted::new());
+    wire.on("POST", "/systemone", HttpResponse::json(200, &response));
+    let sink = Arc::new(CollectingAuditSink::new());
+    let d = DecisionModule::new(90, acting_jev_decider(wire), sink.clone()).decide(&req);
+    assert_eq!(d.outcome, DecisionOutcome::Refuse);
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::deny()));
+
+    // The module guard holds even for a fast-decisions decider that escalates anyway.
+    let escalating = ScriptedDecider::new(
+        DeciderKind::FastDecisions,
+        DeciderOutcome::Escalate {
+            reason: DecisionReason::new(ReasonCode::FastDecisionsTightened),
+        },
+    );
+    let d = DecisionModule::new(90, escalating, sink).decide(&req);
+    assert_eq!(d.outcome, DecisionOutcome::Refuse);
+    assert!(!d.escalate);
+    assert_eq!(d.choice, Some(ChoiceId::deny()));
+}

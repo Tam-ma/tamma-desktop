@@ -239,9 +239,17 @@ impl JevEngine {
                         return Err(NONE_FITS);
                     }
                     if point.mode == DecisionMode::Act {
+                        // The mapping sees only the point's own questions; the companion
+                        // stays in `result.answers` for the ledger.
+                        let own: BTreeMap<String, Answer> = result
+                            .answers
+                            .iter()
+                            .filter(|(name, _)| point.questions.contains_key(*name))
+                            .map(|(name, answer)| (name.clone(), answer.clone()))
+                            .collect();
                         let candidate = point
                             .map_action
-                            .and_then(|map| map(point, &result.answers))
+                            .and_then(|map| map(point, &own))
                             .ok_or("no_candidate")?;
                         let threshold = point
                             .thresholds
