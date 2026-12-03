@@ -136,11 +136,6 @@ impl Workspace {
         self.start_setup(rec, &project_root)
     }
 
-    /// Like [`Workspace::create`], without starting the project's setup command.
-    pub fn create_without_setup(&self, req: &CreateRequest) -> Result<WorktreeRecord> {
-        self.create_checkout(req).map(|(rec, _)| rec)
-    }
-
     /// Lands `new` on the local branch `base` without writing in any checkout. When no working
     /// tree has `base` checked out, the ref fast-forwards with a compare-and-swap; otherwise it
     /// is left alone and the work waits on its own branch.

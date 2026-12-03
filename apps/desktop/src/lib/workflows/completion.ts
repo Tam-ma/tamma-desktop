@@ -41,6 +41,8 @@ export function localizedNextStepLabel(step: CompletionNextStep): string {
       return i18n.t("completion.nextStep.rerunTests");
     case "continue":
       return i18n.t("completion.nextStep.continue");
+    case "merge_branch":
+      return i18n.t("completion.nextStep.checkAgain");
     case "answer_decision":
       return step.label.toLowerCase().includes("confirm")
         ? i18n.t("completion.nextStep.confirmCompletion")

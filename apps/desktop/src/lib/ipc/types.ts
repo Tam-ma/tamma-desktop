@@ -303,9 +303,14 @@ export interface ReviewItem {
   kind: "review"; id: string; workflowId: string; reviewKind: ReviewKind; version: string; at: number;
 }
 
-export type CompletionVerdict = "all_done" | "not_finished";
+export type CompletionVerdict = "all_done" | "not_finished" | "ready_to_merge";
 
-export type CompletionNextAction = "rerun_tests" | "address_review" | "continue" | "answer_decision";
+export type CompletionNextAction =
+  | "rerun_tests"
+  | "address_review"
+  | "continue"
+  | "answer_decision"
+  | "merge_branch";
 
 export interface CompletionCheck {
   id: string;
@@ -321,6 +326,15 @@ export interface CompletionAskedItem {
 export interface CompletionNextStep {
   label: string;
   action: CompletionNextAction;
+  /** The plain git command for `merge_branch`. */
+  command?: string;
+}
+
+/** Work that waits on its `tamma/` branch for the person to merge it. */
+export interface ReadyToMerge {
+  branch: string;
+  command: string;
+  message: string;
 }
 
 export interface RunCompletionItem {
@@ -334,6 +348,7 @@ export interface RunCompletionItem {
   missingItems?: string[];
   summary: string;
   nextStep: CompletionNextStep | null;
+  readyToMerge?: ReadyToMerge | null;
   at: number;
 }
 

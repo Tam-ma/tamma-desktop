@@ -164,6 +164,37 @@ pub(crate) struct CompletionAssessment {
     pub precomputed: Option<(CompletionFingerprint, (Decision, AuditEvent))>,
 }
 
+/// Checks that cannot pass until the work is on the base branch.
+const LANDING_CHECKS: &[&str] = &[
+    "landed",
+    "tests_on_base",
+    "tasks",
+    "ask_completed",
+    "decision_gate",
+];
+
+/// The `ready_to_merge` block for a run whose work waits on its branch for the person to
+/// merge: everything else passed, and only checks that need the work landed are open.
+fn ready_to_merge(wf: &WorkflowRow, checks: &[Check]) -> Option<Value> {
+    let receipt = wf
+        .outputs
+        .get("merge")
+        .filter(|m| m["mode"] == "local" && m["ready_to_merge"] == true)?;
+    let branch = receipt["branch"].as_str()?;
+    let waiting = checks.iter().any(|c| c.id == "landed" && !c.ok);
+    let only_landing = checks
+        .iter()
+        .all(|c| c.ok || LANDING_CHECKS.contains(&c.id.as_str()));
+    (waiting && only_landing).then(|| {
+        json!({
+            "branch": branch,
+            "base": receipt["base"],
+            "command": format!("git merge {branch}"),
+            "message": receipt["message"],
+        })
+    })
+}
+
 fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
     match failure.id.as_str() {
         "review" => {
@@ -389,8 +420,11 @@ pub(crate) fn commit_decision(
         checks.push(Check::new("decision_gate", Err(reason)));
     }
 
+    let ready = ready_to_merge(wf, &checks);
     let verdict = if all_local_ok && governed_done {
         "all_done"
+    } else if ready.is_some() {
+        "ready_to_merge"
     } else {
         "not_finished"
     };
@@ -403,7 +437,7 @@ pub(crate) fn commit_decision(
         &audit,
         now,
     )?;
-    let payload = report(
+    let mut payload = report(
         &wf.workflow_id,
         checks,
         items,
@@ -412,6 +446,19 @@ pub(crate) fn commit_decision(
         Some(&audit.audit_id),
         Some(&tamma),
     );
+    if let Some(ready) = ready {
+        // Not unfinished: the work is done and waits for the person to merge its branch.
+        payload["verdict"] = json!("ready_to_merge");
+        if let Some(message) = ready["message"].as_str() {
+            payload["summary"] = json!(message);
+        }
+        payload["next_step"] = json!({
+            "action": "merge_branch",
+            "label": format!("Merge {}", ready["branch"].as_str().unwrap_or_default()),
+            "command": ready["command"],
+        });
+        payload["ready_to_merge"] = ready;
+    }
     record(tx, wf, &payload)?;
     if let Some(cache) = assessment.test_cache {
         tx.execute(

@@ -59,11 +59,10 @@ fn assert_no_names(h: &Harness, wf: &tamma_workflows::Workflows, id: &str, repo:
 }
 
 #[test]
-fn a_run_asks_then_commits_the_fix_on_its_own_branch() {
+fn a_run_asks_then_untracks_and_ignores_without_committing() {
     let (h, repo) = Harness::new().with_git();
     plant(&repo);
     let head = git(&repo, &["rev-parse", "HEAD"]);
-    let index = std::fs::read(repo.join(".git/index")).unwrap();
     // Before the automation tutorial: the check runs by itself, and the fix asks.
     let wf = h.open_before_tutorial();
     let out = wf
@@ -121,26 +120,15 @@ fn a_run_asks_then_commits_the_fix_on_its_own_branch() {
             "reported"
         ]
     );
-    // The person's checkout is never written: same HEAD, index and files.
-    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), head);
-    assert_eq!(std::fs::read(repo.join(".git/index")).unwrap(), index);
-    assert!(git(&repo, &["ls-files"]).contains("config.pem"));
-    assert!(!repo.join(".gitignore").exists());
-    assert!(repo.join("config.pem").exists());
-    // `main` is checked out there, so the fix waits on its own branch.
-    assert_eq!(st["outputs"]["apply"]["landing"], "ready_to_merge", "{st}");
-    let branch = format!("tamma/{id}");
-    assert_eq!(git(&repo, &["rev-parse", &format!("{branch}~1")]), head);
-    assert!(!git(&repo, &["ls-tree", "-r", "--name-only", &branch]).contains("config.pem"));
-    let gi = git(&repo, &["show", &format!("{branch}:.gitignore")]);
-    assert!(gi.contains(tamma_git::hygiene::BLOCK_START) && gi.contains("*.pem"));
     assert_eq!(
-        git(&repo, &["worktree", "list", "--porcelain"])
-            .matches("worktree ")
-            .count(),
-        1,
-        "the scratch checkout is gone, its branch stays"
+        git(&repo, &["rev-parse", "HEAD"]),
+        head,
+        "nothing is committed"
     );
+    assert!(!git(&repo, &["ls-files"]).contains("config.pem"));
+    assert!(repo.join("config.pem").exists(), "the working copy stays");
+    let gi = std::fs::read_to_string(repo.join(".gitignore")).unwrap();
+    assert!(gi.contains(tamma_git::hygiene::BLOCK_START) && gi.contains("*.pem"));
 
     let done = wf
         .repo_hygiene_status(json!({"project_id": "proj"}))
@@ -156,8 +144,7 @@ fn a_run_asks_then_commits_the_fix_on_its_own_branch() {
     );
     assert_no_names(&h, &wf, &id, &repo);
 
-    // The person merges the fix; marked as replaced, the next check is clean.
-    git(&repo, &["merge", "-q", &branch]);
+    // Marked as replaced: the next check is clean.
     let again = wf
         .repo_hygiene_replaced(
             json!({"project_id": "proj", "repo_path": repo, "wait": true}),
@@ -191,7 +178,7 @@ fn a_changed_set_of_files_asks_again() {
     let st = common::status(&wf, &id);
     assert_eq!(st["outputs"]["apply"]["outcome"], "applied", "{st}");
     let gi = std::fs::read_to_string(repo.join(".gitignore")).unwrap();
-    assert_eq!(gi, "# mine\n", "the person's own .gitignore is left alone");
+    assert!(gi.starts_with("# mine\n"), "{gi}");
 }
 
 #[test]
@@ -249,7 +236,6 @@ fn keep_tracked_replaces_the_question_and_sticks() {
     assert_ne!(second["task_id"], first["task_id"]);
     assert_eq!(second["action_key"], "effect:repo.ignore.add");
     common::respond(&wf, &second, "accept", json!({}));
-    git(&repo, &["merge", "-q", &format!("tamma/{id}")]);
     assert!(git(&repo, &["ls-files"]).contains("fixture.log"));
     // Later checks leave the kept file alone.
     h.clock.advance(60_000);

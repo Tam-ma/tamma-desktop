@@ -988,8 +988,6 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
     );
-    // The person works on another branch, so landing on `main` moves only its ref.
-    git(&repo, &["checkout", "-q", "-b", "side"]);
 
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
@@ -1092,9 +1090,36 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
             "project_id": "role-models",
             "brief": "Fix the failing regression test.",
             "repo_path": repo,
-            "base_ref": "main",
             "dry_run": false,
         }),
+    )
+    .await;
+    assert_eq!(result["status"], "completed", "{result}");
+    // `main` is checked out in the person's checkout: the run is ready to merge, not unfinished,
+    // and the checkout is untouched.
+    let check = &result["completion_check"];
+    assert_eq!(check["verdict"], "ready_to_merge", "{result}");
+    let branch = check["ready_to_merge"]["branch"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(branch.starts_with("tamma/"), "{check}");
+    assert_eq!(
+        check["ready_to_merge"]["command"],
+        format!("git merge {branch}")
+    );
+    assert_eq!(check["next_step"]["action"], "merge_branch");
+    assert_eq!(check["next_step"]["command"], format!("git merge {branch}"));
+    assert_eq!(
+        std::fs::read_to_string(repo.join("sum.js")).unwrap(),
+        "module.exports = () => 0;"
+    );
+    // The person merges; checking again counts it as landed.
+    git(&repo, &["merge", "-q", &branch]);
+    let result = call(
+        &mut c,
+        "workflow.resume",
+        json!({"workflow_id": result["workflow_id"]}),
     )
     .await;
     assert_eq!(result["status"], "completed", "{result}");
@@ -1102,6 +1127,10 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         result["completion_check"]["verdict"], "all_done",
         "{result}"
     );
+    // Once landed, the run's checkout and branch are cleaned up.
+    let worktrees = call(&mut c, "worktree.list", json!({})).await;
+    assert!(worktrees["worktrees"].as_array().unwrap().is_empty());
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
 
     let calls = fake_provider::calls(home.dir.path());
     assert!(

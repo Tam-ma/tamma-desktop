@@ -5,6 +5,9 @@
     asked items ("You asked for: ...").
   - `not_finished` (or partly finished): never shows the stamp; shows
     "Not finished: <reason>" and a button for `next_step.label`.
+  - `ready_to_merge`: the work is on its `tamma/` branch because the base is
+    checked out in the person's checkout; shows the message, the git command
+    with a copy button, and "Check again" once they have merged.
   - Both: the run's tokens and API-equivalent cost (all turns, Tamma's own
     included) with a per-role breakdown, from `provider.usage.totals`.
 -->
@@ -16,6 +19,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { isCompletionAllDone, localizedNextStepLabel, notFinishedReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
+  import MergeCommand from "./MergeCommand.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
   import RunCostLine from "./RunCostLine.svelte";
 
@@ -30,6 +34,9 @@
   } = $props();
 
   const allDone = $derived(isCompletionAllDone(completion));
+  const ready = $derived(
+    !allDone && completion.verdict === "ready_to_merge" ? (completion.readyToMerge ?? null) : null,
+  );
   const reason = $derived(notFinishedReason(completion));
   const askedLine = $derived(
     completion.askedItems.map((entry) => `${entry.text} ${entry.done ? "✓" : "○"}`).join(" · "),
@@ -46,6 +53,10 @@
     try {
       if (onNextStep) {
         await onNextStep(step);
+        return;
+      }
+      if (step.action === "merge_branch") {
+        await daemon.call({ op: "workflow_resume", workflow_id: completion.workflowId, wait: false });
         return;
       }
       if (step.action === "rerun_tests") {
@@ -82,12 +93,14 @@
 <article
   class="rounded-card border border-line bg-surface {compact ? 'p-2.5' : 'px-4 py-3.5'} text-xs"
   data-testid="run-completion-card"
-  data-verdict={allDone ? "all_done" : "not_finished"}
+  data-verdict={allDone ? "all_done" : ready ? "ready_to_merge" : "not_finished"}
   data-workflow-id={completion.workflowId}
 >
   <div class="flex items-start gap-3">
     {#if allDone}
       <TamStamp size={compact ? 34 : 44} />
+    {:else if ready}
+      <Icon name="merge" size={16} class="mt-0.5 shrink-0 text-accent" />
     {:else}
       <Icon name="alert" size={16} class="mt-0.5 shrink-0 text-warn" />
     {/if}
@@ -99,6 +112,11 @@
             {completion.summary}
           </p>
         {/if}
+      {:else if ready}
+        <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-ready-to-merge">
+          {i18n.t("completion.readyToMerge")}
+        </p>
+        <MergeCommand message={ready.message || completion.summary} command={ready.command} />
       {:else}
         <p class="{compact ? 'text-xs' : 'text-[13px]'} font-semibold text-fg" data-testid="completion-not-finished">
           {i18n.t("completion.notFinished", { reason })}

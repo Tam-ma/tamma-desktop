@@ -11,9 +11,8 @@
 //! * `approve` asks through the governed gate (`effect:repo.untrack`, or
 //!   `effect:repo.ignore.add` when nothing is untracked), keyed by `g{generation}:{fingerprint}`
 //!   so a changed set of files asks again.
-//! * `apply` checks the fingerprint again, then writes `.gitignore` and runs `git rm --cached`
-//!   in a managed worktree from the checkout's branch, commits there on `tamma/<run id>`, and
-//!   lands it like other local work. The person's own checkout is never written.
+//! * `apply` takes the repository lock, checks the fingerprint again, writes `.gitignore` and
+//!   runs `git rm --cached`. It never commits.
 //! * `report` records `REPO.HYGIENE.RECORDED`.
 //!
 //! Privacy: paths live only in the `repo_hygiene_*` tables and the local-only
@@ -138,7 +137,6 @@ fn category_of(s: &str) -> Option<Category> {
 
 /// A proposal row (local only).
 struct ProposalRow {
-    workflow_id: String,
     project_id: String,
     proposal: Proposal,
     fingerprint: String,
@@ -264,7 +262,6 @@ impl Workflows {
                 .optional()?;
             Ok(row.map(
                 |(project_id, rules, untrack, fingerprint, approved)| ProposalRow {
-                    workflow_id: workflow_id.to_owned(),
                     project_id,
                     proposal: Proposal {
                         rules: serde_json::from_str(&rules).unwrap_or_default(),
@@ -430,17 +427,25 @@ impl Workflows {
         let (Some(row), true) = (row, approved) else {
             return Ok(done(json!({"outcome": "skipped"})));
         };
-        let (Some(repo), Some(ws)) = (Self::repo_of(wf), self.cfg.ports.workspace.clone()) else {
+        let (Some(repo), Some(git)) = (Self::repo_of(wf), self.git()) else {
             return Ok(done(json!({"outcome": "failed"})));
         };
-        // The fix is committed in a managed worktree and lands like any other work, so the
-        // person's checkout is never written.
-        let landing = match self.hygiene_commit(&ws, &repo, &row) {
-            Ok(Some(landing)) => landing,
-            Ok(None) => return Ok(done(json!({"outcome": "failed", "reason": "changed"}))),
-            // The error can name files: it is never logged or stored.
-            Err(_) => return Ok(done(json!({"outcome": "failed"}))),
+        let _guard = match (
+            self.cfg.ports.workspace.as_ref(),
+            tamma_git::RepoIdentity::discover(&git, &repo),
+        ) {
+            (Some(ws), Ok(id)) => Some(ws.locks().lock(&id)),
+            _ => None,
         };
+        // What was approved must still be exactly what would change.
+        let current = fingerprint(&git, &repo, &row.proposal).ok();
+        if current.is_none() || current != row.approved {
+            return Ok(done(json!({"outcome": "failed", "reason": "changed"})));
+        }
+        if apply(&git, &repo, &row.proposal).is_err() {
+            // The error can name files: it is never logged or stored.
+            return Ok(done(json!({"outcome": "failed"})));
+        }
         let secrets: Vec<String> = self
             .hygiene_findings(&wf.workflow_id)?
             .into_iter()
@@ -464,79 +469,7 @@ impl Workflows {
             "outcome": "applied",
             "rules_added": row.proposal.rules.len(),
             "files_untracked": row.proposal.untrack.len(),
-            "landing": landing.as_str(),
         })))
-    }
-
-    /// Checks the approved fingerprint against the project checkout (read only), commits the
-    /// proposal on `tamma/<workflow_id>` from the checkout's branch, and lands it. `None` when
-    /// what was approved no longer matches.
-    fn hygiene_commit(
-        &self,
-        ws: &tamma_git::Workspace,
-        repo: &Path,
-        row: &ProposalRow,
-    ) -> tamma_git::Result<Option<tamma_git::Landing>> {
-        let git = ws.git();
-        let identity = tamma_git::RepoIdentity::discover(git, repo)?;
-        let base = {
-            let _guard = ws.locks().lock(&identity);
-            // What was approved must still be exactly what would change.
-            let current = fingerprint(git, repo, &row.proposal).ok();
-            if current.is_none() || current != row.approved {
-                return Ok(None);
-            }
-            git.cmd(repo)
-                .args(["symbolic-ref", "--quiet", "HEAD"])
-                .run()?
-                .text()
-        };
-        let rec = ws.create_without_setup(&tamma_git::CreateRequest {
-            repo_path: repo.to_path_buf(),
-            workflow_id: row.workflow_id.clone(),
-            base_ref: base.clone(),
-            mode: tamma_git::CheckoutMode::Branch,
-            start_from_origin: false,
-        })?;
-        let wt = rec.worktree_path.as_path();
-        let scratch = tamma_git::RemoveOptions {
-            force: true,
-            expected_generation: None,
-        };
-        let commit = || -> tamma_git::Result<String> {
-            apply(git, wt, &row.proposal)?;
-            if !row.proposal.rules.is_empty() {
-                git.cmd(wt).args(["add", "--", ".gitignore"]).run()?;
-            }
-            git.cmd(wt)
-                .repository_identity()?
-                .args([
-                    "commit",
-                    "-q",
-                    "--no-verify",
-                    "--allow-empty",
-                    "-m",
-                    "Keep secret, generated and local files out of git",
-                ])
-                .run()?;
-            Ok(git.resolve_commit(wt, "HEAD")?.oid)
-        };
-        let head = match commit() {
-            Ok(head) => head,
-            Err(e) => {
-                let _ = ws.remove(&rec.worktree_id, &scratch);
-                return Err(e);
-            }
-        };
-        let guard = ws.locks().lock(&identity);
-        let landing = ws.land_local(repo, &base, &head)?;
-        drop(guard);
-        // The checkout is only a scratch space; a waiting fix keeps its branch.
-        let _ = match landing {
-            tamma_git::Landing::Merged => ws.remove_merged(&rec.worktree_id, &base, &head),
-            tamma_git::Landing::ReadyToMerge => ws.remove(&rec.worktree_id, &scratch),
-        };
-        Ok(Some(landing))
     }
 
     fn hygiene_unreplaced(&self, project_id: &str) -> Result<u64> {
