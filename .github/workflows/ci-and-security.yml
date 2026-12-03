@@ -299,6 +299,17 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+      # As in the Rust job: a check never runs a program from a world-writable folder.
+      - name: Keep tool folders private
+        run: |
+          command -v node || true
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
       - name: Format, Clippy & Test (incl. live socket round-trip)
         working-directory: apps/desktop/src-tauri
         run: |
