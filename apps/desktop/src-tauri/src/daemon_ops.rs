@@ -1112,6 +1112,53 @@ pub enum DaemonOp {
         #[serde(default)]
         answer: Option<BrainAnswerInput>,
     },
+    // -- Requirements: the stage before planning --------------------------------------
+    // Questions in the thread, the person's answers and the requirements document. Answer
+    // text goes to tammad only (it never leaves this computer).
+    /// Ongoing requirements runs across projects (or one project or thread).
+    RequirementsList {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+        #[serde(default)]
+        open_only: Option<bool>,
+    },
+    /// One run with its questions, answers, document and held messages.
+    RequirementsGet {
+        run_id: String,
+    },
+    /// At startup and when a thread opens: picks open runs up where they stopped.
+    RequirementsResume {
+        #[serde(default)]
+        project_id: Option<String>,
+        #[serde(default)]
+        thread_id: Option<String>,
+    },
+    /// The person's answer at a wait: `answer` (answers and/or a note), `proceed`,
+    /// `escalate`, `approve`, or `change` (with the change).
+    RequirementsRespond {
+        run_id: String,
+        wait_id: String,
+        choice: String,
+        #[serde(default)]
+        answers: Vec<RequirementsAnswerInput>,
+        #[serde(default)]
+        note: Option<BrainAnswerInput>,
+        #[serde(default)]
+        change: Option<BrainAnswerInput>,
+        #[serde(default)]
+        command_id: Option<String>,
+    },
+    /// Where a held chat message goes: `answer` or `new_request`.
+    RequirementsRoute {
+        run_id: String,
+        message_id: String,
+        route: String,
+    },
+    RequirementsCancel {
+        run_id: String,
+    },
     // -- Wave 16B one-click browser sign-in --------------------------------------
     // Only an optional label / login id crosses the WebView. tammad holds the device code,
     // seat value and refresh value; responses carry the user code and verification link only.
@@ -1213,6 +1260,29 @@ impl std::fmt::Debug for BrainAnswerInput {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("BrainAnswer([REDACTED])")
     }
+}
+
+/// One answer to one requirements question. `Debug` never prints the answer.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct RequirementsAnswerInput {
+    question_id: String,
+    answer: BrainAnswerInput,
+}
+
+/// Longest answer, note or change to a requirements question (characters).
+const MAX_REQUIREMENTS_ANSWER: usize = 8_000;
+/// Most answers in one reply.
+const MAX_REQUIREMENTS_ANSWERS: usize = 8;
+
+fn requirements_text(field: &str, v: &BrainAnswerInput) -> Result<Option<String>, CommandError> {
+    let t = v.0.trim();
+    if t.chars().count() > MAX_REQUIREMENTS_ANSWER || t.contains('\0') {
+        return Err(bad(format!(
+            "{field} must be at most {MAX_REQUIREMENTS_ANSWER} characters"
+        )));
+    }
+    Ok((!t.is_empty()).then(|| t.to_owned()))
 }
 
 /// Redacted wrapper for a connector credential so Debug logs and errors never leak it.
@@ -3573,6 +3643,91 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("answered_by".into(), json!("user"));
             "brain.run.respond"
         }
+        DaemonOp::RequirementsList {
+            project_id,
+            thread_id,
+            open_only,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            put(&mut m, "open_only", *open_only);
+            "requirements.list"
+        }
+        DaemonOp::RequirementsGet { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "requirements.get"
+        }
+        DaemonOp::RequirementsResume {
+            project_id,
+            thread_id,
+        } => {
+            put(&mut m, "project_id", opt_id("project_id", project_id)?);
+            put(&mut m, "thread_id", opt_id("thread_id", thread_id)?);
+            "requirements.resume"
+        }
+        DaemonOp::RequirementsRespond {
+            run_id,
+            wait_id,
+            choice,
+            answers,
+            note,
+            change,
+            command_id,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("wait_id".into(), json!(id("wait_id", wait_id)?));
+            let choice = id("choice", choice)?;
+            if !matches!(
+                choice.as_str(),
+                "answer" | "proceed" | "escalate" | "approve" | "change"
+            ) {
+                return Err(bad(
+                    "choice must be answer, proceed, escalate, approve or change",
+                ));
+            }
+            m.insert("choice".into(), json!(choice));
+            if answers.len() > MAX_REQUIREMENTS_ANSWERS {
+                return Err(bad(format!(
+                    "at most {MAX_REQUIREMENTS_ANSWERS} answers at a time"
+                )));
+            }
+            let mut list = Vec::new();
+            for a in answers {
+                if let Some(text) = requirements_text("answer", &a.answer)? {
+                    list.push(
+                        json!({"question_id": id("question_id", &a.question_id)?, "answer": text}),
+                    );
+                }
+            }
+            if !list.is_empty() {
+                m.insert("answers".into(), Value::Array(list));
+            }
+            if let Some(n) = note.as_ref() {
+                put(&mut m, "note", requirements_text("note", n)?);
+            }
+            if let Some(c) = change.as_ref() {
+                put(&mut m, "change", requirements_text("change", c)?);
+            }
+            put(&mut m, "command_id", opt_id("command_id", command_id)?);
+            "requirements.respond"
+        }
+        DaemonOp::RequirementsRoute {
+            run_id,
+            message_id,
+            route,
+        } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            m.insert("message_id".into(), json!(id("message_id", message_id)?));
+            if !matches!(route.as_str(), "answer" | "new_request") {
+                return Err(bad("route must be answer or new_request"));
+            }
+            m.insert("route".into(), json!(route));
+            "requirements.route"
+        }
+        DaemonOp::RequirementsCancel { run_id } => {
+            m.insert("run_id".into(), json!(id("run_id", run_id)?));
+            "requirements.cancel"
+        }
         DaemonOp::SaqrStatus {} => "saqr.status",
         DaemonOp::SaqrHostBundle {} => "saqr.host.bundle",
         DaemonOp::RemoteStatus {} => "remote.status",
@@ -3919,7 +4074,9 @@ pub async fn daemon_call(
                 code: "DAEMON.NOT_CONNECTED".into(),
                 message: "Tamma isn't connected".into(),
             })?;
-            let result = if method == "orc.chat" {
+            // A chat turn (and a held message routed as a new request, which runs one) can
+            // take minutes.
+            let result = if method == "orc.chat" || method == "requirements.route" {
                 client
                     .call_with_timeout(method, params, std::time::Duration::from_secs(3600))
                     .await
@@ -3962,9 +4119,73 @@ mod tests {
     }
 
     #[test]
+    fn requirements_answers_reach_tammad_as_typed_and_bad_shapes_are_refused() {
+        let respond = op(
+            json!({"op": "requirements_respond", "run_id": "req-1", "wait_id": "w1",
+            "choice": "answer", "note": "  NOTE-CANARY  ",
+            "answers": [{"question_id": "r1q1", "answer": "ANSWER-CANARY"},
+                        {"question_id": "r1q2", "answer": "   "}]}),
+        )
+        .unwrap();
+        assert!(!format!("{respond:?}").contains("CANARY"));
+        let (method, params) = plan(&respond).unwrap();
+        assert_eq!(method, "requirements.respond");
+        assert_eq!(
+            params["answers"],
+            json!([{"question_id": "r1q1", "answer": "ANSWER-CANARY"}])
+        );
+        assert_eq!(params["note"], "NOTE-CANARY");
+        let bad_choice = op(
+            json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
+            "choice": "delete"}),
+        )
+        .unwrap();
+        assert!(plan(&bad_choice).is_err());
+        let long = op(
+            json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
+            "choice": "change", "change": "x".repeat(8_001)}),
+        )
+        .unwrap();
+        assert!(plan(&long).is_err());
+        let bad_route = op(
+            json!({"op": "requirements_route", "run_id": "r", "message_id": "m",
+            "route": "drop"}),
+        )
+        .unwrap();
+        assert!(plan(&bad_route).is_err());
+        assert!(op(
+            json!({"op": "requirements_respond", "run_id": "r", "wait_id": "w",
+            "choice": "answer", "answered_by": "automation"})
+        )
+        .is_err());
+    }
+
+    #[test]
     fn every_op_maps_to_one_fixed_method() {
         let cases = [
             (json!({"op":"governance_dial_get"}), "governance.dial.get"),
+            (json!({"op":"requirements_list"}), "requirements.list"),
+            (
+                json!({"op":"requirements_get","run_id":"req-1"}),
+                "requirements.get",
+            ),
+            (
+                json!({"op":"requirements_resume","project_id":"p1","thread_id":"orc:p1"}),
+                "requirements.resume",
+            ),
+            (
+                json!({"op":"requirements_respond","run_id":"req-1","wait_id":"w1","choice":"answer",
+                    "answers":[{"question_id":"r1q1","answer":"Admins"}]}),
+                "requirements.respond",
+            ),
+            (
+                json!({"op":"requirements_route","run_id":"req-1","message_id":"m1","route":"new_request"}),
+                "requirements.route",
+            ),
+            (
+                json!({"op":"requirements_cancel","run_id":"req-1"}),
+                "requirements.cancel",
+            ),
             (
                 json!({"op":"governance_environments_list"}),
                 "governance.environments.list",

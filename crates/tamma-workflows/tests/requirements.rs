@@ -704,6 +704,25 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
         .last_prompt("incorporate")
         .contains("Only admins, CSV is enough."));
     assert_eq!(get(&wf, &run_id)["status"], "completed");
+    // Ended with a message still held: the run stays listed (for the person to say where the
+    // message goes), and an answer to the ended run is refused.
+    let listed = wf.requirements_list(json!({})).unwrap();
+    let ended = listed["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["run_id"] == run_id.as_str())
+        .cloned()
+        .expect("listed while a message is held");
+    assert_eq!(ended["held_count"], 1, "{ended}");
+    assert_eq!(ended["waiting_for_you"], false);
+    let message_id = held[0]["message_id"].as_str().unwrap();
+    assert!(wf
+        .requirements_route(
+            json!({"run_id": run_id, "message_id": message_id, "route": "answer"}),
+            "local:test",
+        )
+        .is_err());
 
     // The held message, routed as a new request now, gets a normal Tamma turn.
     h.chat.push(ChatReply {
@@ -712,7 +731,6 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
         provider_instance_id: Some("scripted".into()),
         output_tokens: 1,
     });
-    let message_id = held[0]["message_id"].as_str().unwrap();
     let chat_calls = h.chat.calls().len();
     let routed = wf
         .requirements_route(
@@ -722,6 +740,15 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
         .unwrap();
     assert_eq!(routed["route"], "new_request");
     assert_eq!(h.chat.calls().len(), chat_calls + 1);
+    let listed = wf.requirements_list(json!({})).unwrap();
+    assert!(
+        listed["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|r| r["run_id"] != run_id.as_str()),
+        "gone once the message went somewhere"
+    );
 }
 
 #[test]

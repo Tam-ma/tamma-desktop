@@ -18,6 +18,7 @@ import { en } from "../../i18n/catalog.en";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { ChromePlatform, WindowController } from "../../shell/window-chrome.svelte";
 import { SETTINGS_SECTIONS } from "../../settings/pages";
+import { requirements } from "../../requirements/requirements.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { WELCOME_STEPS } from "../../welcome/discovery";
@@ -80,6 +81,8 @@ describe("main screens: every interactive control is named and tagged", () => {
     ui.closeView();
     i18n.setLocale("en");
     daemon.retry = null;
+    // Each render talks to a fresh demo daemon.
+    requirements.reset();
   });
   afterEach(() => cleanup());
 
@@ -228,6 +231,53 @@ describe("main screens: every interactive control is named and tagged", () => {
     }
     expect([...new Set(problems)]).toEqual([]);
   }, 60_000); // Renders every Settings page and waits for each to load; slower than the 5 s default.
+
+  // The requirements stage: the thread's status line with Cancel, the question cards with
+  // suggested answers, "answer or new request?" for a held message, and the ongoing list.
+  it.each(["en", "ar"] as const)("requirements card and the ongoing workflows list (%s)", async (locale) => {
+    const catalog = locale === "ar" ? ar : en;
+    if (locale === "ar") i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale(locale);
+      await renderShell();
+      const card = await screen.findByTestId("requirements-card");
+      await waitFor(() => expect(within(card).getAllByTestId("requirements-question").length).toBe(2));
+      await waitFor(() => expect(within(card).getByTestId("requirements-route")).toBeInTheDocument());
+      expect(within(card).getByTestId("requirements-status")).toHaveTextContent(catalog["requirements.status.ask"].replace("{round}", "1"));
+      expect(within(card).getByTestId("requirements-cancel")).toHaveAccessibleName(catalog["requirements.cancelLabel"]);
+      expect(within(card).getAllByTestId("requirements-suggested")[0]).toHaveAccessibleName(catalog["requirements.suggestedLabel"].replace("{option}", "Admins only"));
+      expect(within(card).getAllByTestId("requirements-answer")[0]).toHaveAccessibleName(catalog["requirements.answerLabel"].replace("{question}", "Who should be able to export invoices?"));
+      expect(within(card).getByTestId("requirements-send")).toHaveAccessibleName(catalog["requirements.send"]);
+      expect(within(card).getByTestId("requirements-route-new")).toHaveAccessibleName(catalog["requirements.route.newRequestLabel"].replace("{message}", "Also, can we add a date filter?"));
+      expect(report(`requirements card (${locale})`, card)).toEqual([]);
+
+      const list = screen.getByTestId("nav-ongoing");
+      const row = within(list).getByTestId("nav-ongoing-row");
+      const name = catalog["requirements.openLabel"]
+        .replace("{name}", catalog["requirements.name"])
+        .replace("{project}", "TammaDesktop")
+        .replace("{stage}", catalog["requirements.waitingForYou"]);
+      expect(row).toHaveAccessibleName(name);
+      expect(report(`ongoing workflows (${locale})`, list)).toEqual([]);
+
+      // Answering with a suggested answer moves the card to the document to approve.
+      const user = userEvent.setup();
+      await user.click(within(card).getAllByTestId("requirements-suggested")[0]!);
+      await user.click(within(card).getByTestId("requirements-send"));
+      await waitFor(() => expect(within(card).getByTestId("requirements-document")).toBeInTheDocument());
+      expect(within(card).getByTestId("requirements-approve")).toHaveAccessibleName(catalog["requirements.approve"]);
+      expect(within(card).getByTestId("requirements-change")).toHaveAccessibleName(catalog["requirements.change"]);
+      expect(report(`requirements document (${locale})`, card)).toEqual([]);
+      // The change form, opened.
+      await user.click(within(card).getByTestId("requirements-change"));
+      expect(within(card).getByTestId("requirements-change-text")).toHaveAccessibleName(catalog["requirements.changeLabel"]);
+      expect(within(card).getByTestId("requirements-send-change")).toHaveAccessibleName(catalog["requirements.sendChange"]);
+      expect(report(`requirements change (${locale})`, card)).toEqual([]);
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
 
   // #245: the project's Jev reasoning switch is on the audited Projects page, named in both languages.
   it("Settings → Projects: the Jev reasoning switch is named and tagged, in English and Arabic", async () => {

@@ -8,10 +8,19 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import Composer from "./Composer.svelte";
   import OrcRow from "./OrcRow.svelte";
+  import RequirementsCard from "./RequirementsCard.svelte";
+  import { requirements } from "../../requirements/requirements.svelte";
   const projectId = $derived(daemon.chatProjectId);
   const stream = $derived(projectId ? daemon.chatStreams[projectId] : null);
   const streamItems = $derived(projectId && stream ? streamToOrcItems(projectId, stream) : []);
   const items = $derived(streamItems.length ? [...daemon.activeThread, ...streamItems] : daemon.activeThread);
+  const gathering = $derived(requirements.inProject(projectId));
+
+  // Opening a thread picks up its requirements runs where they stopped (once per thread and
+  // tammad instance).
+  $effect(() => {
+    if (projectId && requirements.instance) void requirements.resume(projectId);
+  });
 </script>
 
 <div class="flex h-full min-h-0 flex-col">
@@ -37,6 +46,11 @@
       {/snippet}
     </VirtualStream>
   {/if}
-  <div class="thread-col max-h-[45%] shrink-0 overflow-auto"><Approvals projectId={daemon.chatProjectId} /></div>
+  <div class="thread-col max-h-[45%] shrink-0 overflow-auto">
+    {#each gathering as run (run.runId)}
+      <RequirementsCard {run} />
+    {/each}
+    <Approvals projectId={daemon.chatProjectId} />
+  </div>
   <Composer />
 </div>

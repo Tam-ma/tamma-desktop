@@ -14,6 +14,7 @@
   import { windowChrome } from "../../shell/window-chrome.svelte";
   import { i18n } from "../../i18n/i18n.svelte";
   import Icon, { type IconName } from "../primitives/Icon.svelte";
+  import OngoingWorkflows from "./OngoingWorkflows.svelte";
   import ProjectRow from "./ProjectRow.svelte";
 
   interface Utility {
@@ -114,6 +115,8 @@
         <span class="ms-auto text-2xs text-faint">no project</span>
       </button>
     {/if}
+
+    <OngoingWorkflows />
 
     <div class="mt-4 flex items-center justify-between">
       <h2 class="eyebrow flex h-7 items-center gap-1.5 px-2">

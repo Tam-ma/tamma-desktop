@@ -1483,6 +1483,12 @@ impl Workflows {
     /// `requirements.route`: the person says whether a held chat message answers the open
     /// questions or is a new request; a new request gets a normal Tamma turn.
     pub fn requirements_route(&self, raw: Value, principal: &str) -> Result<Value> {
+        // One routing of a held message at a time: a second click or a retry while the first
+        // is still running (a new request runs a whole Tamma turn) would start a second turn.
+        let _claim = RoutingClaim::take(
+            raw["run_id"].as_str().unwrap_or_default(),
+            raw["message_id"].as_str().unwrap_or_default(),
+        )?;
         let new_request = raw["route"] == "new_request";
         let (row, message_id, text) = self.requirements_route_held(raw, principal)?;
         if !new_request {
@@ -2208,6 +2214,37 @@ fn prompt_tool_result(r: &Value) -> String {
         crate::issues::fence_untrusted(&text)
     } else {
         text
+    }
+}
+
+/// Held messages being routed right now, by `run_id/message_id`.
+static ROUTING: std::sync::Mutex<std::collections::BTreeSet<String>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+/// Holds a held message's routing until it finishes (or fails).
+struct RoutingClaim(String);
+
+impl RoutingClaim {
+    fn take(run_id: &str, message_id: &str) -> Result<Self> {
+        let key = format!("{run_id}/{message_id}");
+        let mut routing = ROUTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !routing.insert(key.clone()) {
+            return Err(WorkflowError::conflict(
+                "This message is already on its way. Wait for it to finish.",
+            ));
+        }
+        Ok(Self(key))
+    }
+}
+
+impl Drop for RoutingClaim {
+    fn drop(&mut self) {
+        ROUTING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.0);
     }
 }
 
