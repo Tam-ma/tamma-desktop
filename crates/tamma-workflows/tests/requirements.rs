@@ -400,6 +400,38 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             model.stages(),
             ["assess", "ask", "incorporate", "assess", "write"]
         );
+        // What each stage was given (ids and kinds only in the event).
+        let kinds = |stage: &str| -> Vec<Vec<String>> {
+            h.events_of(tamma_workflows::inputs::EVENT)
+                .iter()
+                .filter(|e| e["stage_key"] == stage)
+                .map(|e| {
+                    e["inputs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| i["kind"].as_str().unwrap().to_owned())
+                        .collect()
+                })
+                .collect()
+        };
+        let has = |stage: &str, turn: usize, want: &[&str]| {
+            let all = kinds(stage);
+            let got = all
+                .get(turn)
+                .unwrap_or_else(|| panic!("no {stage} turn {turn}: {all:?}"));
+            for w in want {
+                assert!(
+                    got.iter().any(|k| k == w),
+                    "{stage} ran without {w}: {got:?}"
+                );
+            }
+        };
+        has("assess", 0, &["request"]);
+        has("ask", 0, &["request"]);
+        has("incorporate", 0, &["request", "answers"]);
+        has("assess", 1, &["request", "answers"]);
+        has("write", 0, &["request", "answers"]);
 
         // Approved: the work plans from the document.
         set_dial(&wf, 100);
@@ -429,6 +461,7 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             "{text}"
         );
         assert!(plan.render_prompt().contains("## Acceptance criteria"));
+        has("plan", 0, &["request", "answers", "requirements"]);
         let types: Vec<String> = events(&h, "REQUIREMENTS.")
             .iter()
             .map(|e| e.event_type.clone())

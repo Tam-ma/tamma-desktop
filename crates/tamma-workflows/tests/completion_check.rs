@@ -312,6 +312,34 @@ fn all_preconditions_and_tamma_check_passing_produces_all_done_and_abstract_audi
     assert_eq!(checked_events.len(), 1);
     assert_eq!(checked_events[0]["verdict"], "all_done");
 
+    // The completion check got the change, its checks, the reviews and the stage results
+    // (ids and kinds only in the event).
+    let inputs = h.events_of(tamma_workflows::inputs::EVENT);
+    let completion = inputs
+        .iter()
+        .find(|e| e["stage_key"] == "completion")
+        .expect("completion input set");
+    let kinds: Vec<&str> = completion["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["kind"].as_str().unwrap())
+        .collect();
+    for want in [
+        "request",
+        "plan",
+        "diff",
+        "checks",
+        "review_history",
+        "stage_result",
+    ] {
+        assert!(
+            kinds.contains(&want),
+            "completion ran without {want}: {completion}"
+        );
+    }
+    assert!(!completion.to_string().contains(SECRET_CANARY));
+
     // Shared DecisionModule audit event for DecisionKind::Completion must exist and leak NO canary.
     let audits = h.events_of(DECISION_MADE_EVENT);
     let comp_audit = audits

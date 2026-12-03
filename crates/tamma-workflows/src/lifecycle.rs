@@ -16,7 +16,7 @@
 pub(crate) mod clarity;
 pub(crate) mod review_triage;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,43 @@ pub(crate) struct StageCtx {
     pub repo_path: Option<std::path::PathBuf>,
     /// The issue is a bug (implementation uses `implement-fix`).
     pub issue_is_bug: bool,
+    /// The run's definition (the input table's workflow).
+    pub definition_id: String,
+    /// The inputs carried by brief lines (the request, answers, check output, …), by kind.
+    pub manifest: Vec<(crate::inputs::InputKind, String)>,
+    /// What the run has, read from its own state: the turn must get each needed one.
+    pub available: std::collections::BTreeSet<crate::inputs::InputKind>,
+}
+
+impl StageCtx {
+    /// Adds a brief line that carries an input.
+    pub(crate) fn add_input(&mut self, kind: crate::inputs::InputKind, id: &str, line: String) {
+        self.brief_extra.push(line);
+        self.manifest.push((kind, id.to_owned()));
+    }
+
+    /// The input set of one turn: the brief's inputs, the requirements and the documents.
+    pub(crate) fn input_set(
+        &self,
+        stage: &str,
+        role: &str,
+        docs: &[&StoredDocument],
+    ) -> crate::inputs::InputSet {
+        let mut set = crate::inputs::InputSet::new(&self.definition_id, stage, role);
+        for (kind, id) in &self.manifest {
+            set.add(*kind, id);
+        }
+        if let Some(r) = &self.requirements {
+            set.add(crate::inputs::InputKind::Requirements, &r.document_id);
+        }
+        for d in docs {
+            set.add(
+                crate::inputs::of_document(d.envelope.document_type),
+                &d.envelope.document_id,
+            );
+        }
+        set
+    }
 }
 
 /// What a stage run reached.
@@ -362,6 +399,42 @@ fn design_failure_message(violations: &[Violation]) -> String {
     )
 }
 
+/// The input set of a produce turn and what its run has. A revision has the review it
+/// answers; a review of a change has the change.
+fn produce_inputs(
+    ctx: &StageCtx,
+    spec: &StageSpec,
+    run: &Run,
+) -> (crate::inputs::InputSet, BTreeSet<crate::inputs::InputKind>) {
+    use crate::inputs::InputKind;
+    let docs: Vec<&StoredDocument> = ctx.inputs.iter().collect();
+    let mut set = ctx.input_set(&spec.stage_id, &spec.role, &docs);
+    let mut available = ctx.available.clone();
+    let review_notes = run.context.notes.iter().any(|n| {
+        !n.starts_with(crate::ports::PERSON_ASKED) && !n.starts_with(crate::ports::PERSON_ANSWERED)
+    });
+    // The review notes reach the turn whole (`review_notes`).
+    if review_notes {
+        available.insert(InputKind::ReviewHistory);
+        set.add(
+            InputKind::ReviewHistory,
+            run.last_review_id.as_deref().unwrap_or("review:notes"),
+        );
+    }
+    if run
+        .context
+        .notes
+        .iter()
+        .any(|n| n.starts_with(crate::ports::PERSON_ANSWERED))
+    {
+        set.add(InputKind::Answers, "answers:needs-person");
+    }
+    if let Some(subject) = spec.subject.as_ref().filter(|s| s.kind == "diff") {
+        set.add(InputKind::Diff, &format!("diff:{}", subject.revision));
+    }
+    (set, available)
+}
+
 /// A produce turn's inputs: the approved requirements first, then the accepted documents.
 fn stage_inputs(ctx: &StageCtx) -> Vec<AgentInput> {
     ctx.requirements
@@ -393,7 +466,7 @@ const REVIEW_RULES: &str = "How to review:\n\
 - Reply approve when no blocking or major issue remains, and still list the minor and nit issues. Reply request_changes only when at least one blocking or major issue remains.\n";
 
 /// The extra rule for a re-review: check the earlier issues first, and do not move the goal.
-const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity and say what is still missing. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+pub(crate) const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity and say what is still missing. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
 /// when the review lists no issues.
@@ -487,7 +560,7 @@ fn panel_issue_id(reviewer: usize, id: &str) -> String {
 
 /// One reviewer's issues from a stored review: all of them, or for a panel member those
 /// prefixed `prefix`, with the prefix taken off (the ids that reviewer gave them).
-fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
+pub(crate) fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
     review["issues"]
         .as_array()
         .into_iter()
@@ -506,7 +579,7 @@ fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
 
 /// The earlier issues a re-review checks first: every blocking and major one, then minor ones
 /// up to 24 lines in all, each cut to 800 bytes so the prompt stays bounded.
-fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
+pub(crate) fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
     const MAX_PREVIOUS_ISSUES: usize = 24;
     const MAX_ISSUE_TEXT: usize = 800;
     let is_blocker = |i: &&Value| matches!(i["severity"].as_str(), Some("blocking" | "major"));
@@ -845,9 +918,17 @@ impl Workflows {
         kind: &str,
         mut req: AgentRequest,
         integrity: Option<&dyn TurnIntegrity>,
+        inputs: Option<(
+            &crate::inputs::InputSet,
+            &BTreeSet<crate::inputs::InputKind>,
+        )>,
     ) -> Result<Value> {
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
+        }
+        // A turn never runs without an input it needs that the run has.
+        if let Some((set, available)) = inputs {
+            set.enforce(available)?;
         }
         if req.document_type == DocumentTypeKey::Review {
             self.append_user_requirements(&mut req)?;
@@ -877,6 +958,18 @@ impl Workflows {
                 crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
             }
             op_dispatch(tx, op_id, run_id, kind, &now)?;
+            if let Some((set, _)) = inputs {
+                crate::inputs::record(
+                    tx,
+                    crate::inputs::TurnOf {
+                        workflow_id: &req.workflow_id,
+                        project_id: &req.project_id,
+                        run_id: None,
+                        turn_id: op_id,
+                    },
+                    set,
+                )?;
+            }
             review_status(tx, "running", "Review", None)
         })?;
         let output = self.cfg.ports.agent.run(&req).map_err(|e| {
@@ -933,6 +1026,7 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        let (inputs, available) = produce_inputs(ctx, spec, &run);
         let req = AgentRequest {
             approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
@@ -986,6 +1080,7 @@ impl Workflows {
                     "produce",
                     req,
                     ctx.turn_integrity.as_deref(),
+                    Some((&inputs, &available)),
                 )?
             }
         } else {
@@ -995,6 +1090,7 @@ impl Workflows {
                 "produce",
                 req,
                 ctx.turn_integrity.as_deref(),
+                Some((&inputs, &available)),
             )?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
@@ -1296,6 +1392,16 @@ impl Workflows {
         inputs.extend(sources.iter().map(|d| agent_input(d)));
         let mut review_input_ids = vec![doc_id.clone()];
         review_input_ids.extend(sources.iter().map(|d| d.envelope.document_id.clone()));
+        let review_stage = format!("{}:review", spec.stage_id);
+        let mut review_docs: Vec<&StoredDocument> = vec![&doc];
+        review_docs.extend(sources.iter().copied());
+        let review_set = ctx.input_set(&review_stage, "reviewer", &review_docs);
+        let review_available = {
+            let mut a = ctx.available.clone();
+            a.insert(crate::inputs::of_document(doc.envelope.document_type));
+            a
+        };
+
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             // Each reviewer of a panel sees its own earlier issues under the ids it gave them
@@ -1317,7 +1423,14 @@ impl Workflows {
                 .collect();
             let prior_blockers: HashSet<String> = prior_severity.keys().cloned().collect();
             let mut brief = brief.clone();
+            let mut turn_set = review_set.clone();
+            let mut turn_available = review_available.clone();
             if !own_previous.is_empty() {
+                turn_available.insert(crate::inputs::InputKind::ReviewHistory);
+                turn_set.add(
+                    crate::inputs::InputKind::ReviewHistory,
+                    run.last_review_id.as_deref().unwrap_or("review:previous"),
+                );
                 brief.push_str(RE_REVIEW_RULES);
                 brief.push_str("Issues from the previous review:\n");
                 for note in previous_issue_lines(&own_previous) {
@@ -1358,7 +1471,14 @@ impl Workflows {
                 may_ask_person: false,
             };
             let role = req.role.clone();
-            let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;
+            let out = self.call_agent(
+                &op_id,
+                &run.run_id,
+                "review",
+                req,
+                None,
+                Some((&turn_set, &turn_available)),
+            )?;
             reviewer_routes.push(json!({
                 "role": role,
                 "account_id": out["provider_instance_id"],

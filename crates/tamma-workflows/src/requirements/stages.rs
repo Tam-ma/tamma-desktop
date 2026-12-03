@@ -110,6 +110,10 @@ pub struct StageInputs {
     pub cause_unknown: bool,
     pub round: u32,
     pub is_bug: bool,
+    /// The document written so far (the one a change asked at approval applies to).
+    pub document: Option<String>,
+    /// Why the last attempt of this stage was sent back (it is told before it tries again).
+    pub retry_note: Option<String>,
 }
 
 /// A stage's result: the receipt for the policy and what to keep locally.
@@ -121,6 +125,8 @@ pub struct StageOutput {
     pub document: Option<String>,
     /// Local wording of the questions (by id) when it differs from what is sent.
     pub local_questions: Vec<ReqQuestion>,
+    /// Why the reply was sent back, for the next attempt (local only).
+    pub retry_note: Option<String>,
 }
 
 impl StageOutput {
@@ -131,6 +137,7 @@ impl StageOutput {
             clarified: None,
             document: None,
             local_questions: Vec::new(),
+            retry_note: None,
         }
     }
 
@@ -195,41 +202,69 @@ fn clip(s: &str, max: usize) -> String {
 
 const STOP_RULE: &str = "If the inputs are not enough to do this, or it needs a decision only a person can make, do not guess: reply with only {\"needsPerson\": \"the question for the person\"}. Tamma asks the person and runs this step again with their answer.\n";
 
+/// Every question asked and the person's answers, as the stages and the later work read them.
+pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
+    let mut out = String::new();
+    for q in asked {
+        out.push_str(&format!("Question {}: {}\n", q.id, q.text));
+        for round in answers {
+            if let Some(a) = round.answers.iter().find(|a| a.question_id == q.id) {
+                out.push_str(&format!("Answer: {}\n", a.answer));
+            }
+        }
+    }
+    for round in answers {
+        if let Some(note) = &round.note {
+            out.push_str(&format!(
+                "The person's reply to round {}: {note}\n",
+                round.round
+            ));
+        }
+    }
+    out
+}
+
 /// The full prompt of a stage: the cell (when the host resolved it) then Tamma's contract.
 pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> String {
     let requirement = inp.clarified.as_deref().unwrap_or(&inp.request);
-    let work_item = json!({
+    let mut work_item = json!({
         "kind": if inp.is_bug { "bug" } else { "request" },
         "requirement": requirement,
     });
-    let mut findings = String::new();
-    let asked_with_answers = || {
-        let mut out = String::new();
-        for q in &inp.asked {
-            out.push_str(&format!("Question {}: {}\n", q.id, q.text));
-            for round in &inp.answers {
-                if let Some(a) = round.answers.iter().find(|a| a.question_id == q.id) {
-                    out.push_str(&format!("Answer: {}\n", a.answer));
-                }
-            }
-        }
-        for round in &inp.answers {
-            if let Some(note) = &round.note {
-                out.push_str(&format!(
-                    "The person's reply to round {}: {note}\n",
-                    round.round
+    // The person's own words stay next to the clarified text.
+    if inp
+        .clarified
+        .as_deref()
+        .is_some_and(|c| c.trim() != inp.request.trim())
+    {
+        work_item["originalRequest"] = json!(inp.request);
+    }
+    // A change asked at approval applies to the document written so far.
+    let change = inp.change.as_deref().filter(|c| !c.trim().is_empty());
+    let change_context = |findings: &mut String| {
+        if let Some(change) = change {
+            if let Some(doc) = &inp.document {
+                findings.push_str(&format!(
+                    "The document written so far (the change applies to it):\n{doc}\n"
                 ));
             }
+            findings.push_str(&format!("The person asked for this change: {change}\n"));
         }
-        out
     };
+    let mut findings = String::new();
+    let asked_with_answers = || qa_text(&inp.asked, &inp.answers);
     let mut contract = String::from("## Tamma step contract\n");
     match stage {
         policy::ASSESS => {
-            if inp.round > 0 {
+            let answered = inp
+                .answers
+                .iter()
+                .any(|r| !r.answers.is_empty() || r.note.is_some());
+            if inp.round > 0 || answered {
                 findings.push_str("Questions already asked and answered:\n");
                 findings.push_str(&asked_with_answers());
             }
+            change_context(&mut findings);
             contract.push_str(&format!(
                 "Score the requirement below. Reply with one JSON object: score, confidence, rationale and ambiguities as the guidance says. Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. When the requirement reports a bug whose cause is not known, add \"causeUnknown\": true. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
@@ -239,10 +274,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str(&format!("Open point: {s}\n"));
             }
             if !inp.asked.is_empty() {
-                findings.push_str("Already asked (do not ask again):\n");
-                for q in &inp.asked {
-                    findings.push_str(&format!("- {}\n", q.text));
-                }
+                // With the answers: a question already answered in other words is not asked
+                // again.
+                findings.push_str("Already asked, with the person's answers (do not ask again, in any wording):\n");
+                findings.push_str(&asked_with_answers());
             }
             contract.push_str(&format!(
                 "Ask only what changes the work, in plain words, one thing per question. Reply with one JSON object: {{\"phase\": \"questions\", \"questions\": [{{\"text\": \"the question\", \"options\": [\"a short suggested answer\"]}}]}}, with 1 to {MAX_QUESTIONS} questions and up to {} suggested answers each.\n",
@@ -250,11 +285,12 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             ));
         }
         policy::INCORPORATE => {
+            for s in &inp.seeds {
+                findings.push_str(&format!("Open point: {s}\n"));
+            }
             findings.push_str(&asked_with_answers());
             if inp.is_change {
-                if let Some(change) = &inp.change {
-                    findings.push_str(&format!("The person asked for this change: {change}\n"));
-                }
+                change_context(&mut findings);
             }
             contract.push_str("Reply with one JSON object: phase, clarifiedRequirement, remainingAmbiguities and resolved, as the guidance says. List in remainingAmbiguities only real new questions the answers opened that change how the work is done; a question already asked is never one.\n");
         }
@@ -272,6 +308,13 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 for s in &inp.seeds {
                     findings.push_str(&format!("Open point: {s}\n"));
                 }
+            }
+            if change.is_some() {
+                findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
+                change_context(&mut findings);
+            }
+            if let Some(note) = &inp.retry_note {
+                findings.push_str(&format!("Your last reply was sent back: {note}\n"));
             }
             contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made; empty when none).\n");
             contract.push_str(&format!(
@@ -292,6 +335,63 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
     crate::role_prompts::compose(role_prompt, contract)
 }
 
+/// The input set of a stage turn (what [`prompt`] gives it) and what the run has, read from
+/// the run's data: the request, the answers, and on a change the document and the change, and
+/// why the last attempt was sent back.
+pub fn inputs(
+    workflow: &str,
+    run_id: &str,
+    stage: &str,
+    inp: &StageInputs,
+) -> (
+    crate::inputs::InputSet,
+    std::collections::BTreeSet<crate::inputs::InputKind>,
+) {
+    use crate::inputs::InputKind;
+    let mut set = crate::inputs::InputSet::new(workflow, stage, PROMPT_ROLE);
+    let mut available = std::collections::BTreeSet::from([InputKind::Request]);
+    let answered = inp
+        .answers
+        .iter()
+        .any(|r| !r.answers.is_empty() || r.note.is_some());
+    let change = inp.change.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if answered {
+        available.insert(InputKind::Answers);
+    }
+    if change && inp.document.is_some() {
+        available.insert(InputKind::Requirements);
+    }
+    if change || (stage == policy::WRITE && inp.retry_note.is_some()) {
+        available.insert(InputKind::ReviewHistory);
+    }
+    set.add(InputKind::Request, &format!("request-{run_id}"));
+    // What each stage's prompt carries (see `prompt`).
+    let qa = match stage {
+        policy::ASSESS => true,
+        policy::ASK => !inp.asked.is_empty(),
+        policy::INCORPORATE | policy::WRITE => true,
+        _ => false,
+    };
+    if qa && answered {
+        set.add(InputKind::Answers, &format!("answers-{run_id}"));
+    }
+    let gives_change = match stage {
+        policy::ASSESS | policy::WRITE => change,
+        policy::INCORPORATE => change && inp.is_change,
+        _ => false,
+    };
+    if gives_change {
+        set.add(InputKind::ReviewHistory, &format!("change-{run_id}"));
+        if inp.document.is_some() {
+            set.add(InputKind::Requirements, &format!("document-{run_id}"));
+        }
+    }
+    if stage == policy::WRITE && inp.retry_note.is_some() {
+        set.add(InputKind::ReviewHistory, &format!("retry-{run_id}"));
+    }
+    (set, available)
+}
+
 /// Reads a stage's reply into its receipt and local updates. `reply` is `Err` when the turn
 /// itself failed.
 pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortError>) -> StageOutput {
@@ -299,7 +399,10 @@ pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortErro
         return StageOutput::failed();
     };
     let Some(body) = extract_json_object(&raw) else {
-        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note =
+            Some("it was not one JSON object. Reply with only the JSON object.".into());
+        return out;
     };
     let stop = needs_person(&body);
     match stage {
@@ -577,7 +680,11 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         })
         .collect();
     if criteria.is_empty() {
-        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(
+            "it had no acceptance criteria. Give at least one criterion, each with its id.".into(),
+        );
+        return out;
     }
     let summary = body["summary"]
         .as_str()
@@ -592,7 +699,13 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         inp,
     );
     if document.len() > MAX_DOCUMENT_BYTES {
-        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(format!(
+            "the document came to {} KiB, over the {} KiB limit. Write it shorter: one short statement per criterion and no repetition.",
+            document.len().div_ceil(1024),
+            MAX_DOCUMENT_BYTES / 1024
+        ));
+        return out;
     }
     let bytes = document.as_bytes();
     let mut out = StageOutput::of(ReqReceipt {

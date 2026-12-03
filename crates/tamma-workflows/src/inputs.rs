@@ -1,0 +1,673 @@
+//! Stage inputs: what each agent turn of a workflow is given, enforced in code.
+//!
+//! Every stage that runs an agent builds an [`InputSet`] while it assembles the turn: one entry
+//! (an id and a kind) per input it hands over. [`needs`] is the table of what each stage must
+//! get whenever the run has it. The caller says what the run has (`available`, read from the
+//! run's own state, not from the assembled turn) and [`InputSet::enforce`] fails the turn
+//! closed (`WORKFLOW.INPUT.MISSING`) when a needed input the run has was left out.
+//!
+//! [`record`] emits one `WORKFLOW.INPUTS.RECORDED` per turn: input ids, kinds and counts only.
+//! Never content, paths or file names: ids are document ids, run ids, commit ids or fixed
+//! labels, and anything else is reduced to the safe characters of an id.
+//!
+//! The same table covers the local engines and the Tamma AI–driven ones: a server-dispatched
+//! step runs here and is assembled here, so it is checked here.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::error::{Result, WorkflowError};
+use crate::events::ev;
+
+/// Stable code of a turn that would run without a needed input.
+pub const INPUT_MISSING: &str = "WORKFLOW.INPUT.MISSING";
+/// The event that describes one turn's input set.
+pub const EVENT: &str = "WORKFLOW.INPUTS.RECORDED";
+
+/// What an input is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputKind {
+    /// The person's request, in their own words or as a brief.
+    Request,
+    /// The person's answers to questions asked about the request.
+    Answers,
+    /// The requirements and acceptance criteria (approved, or the draft being changed).
+    Requirements,
+    /// Research findings, a bug report or a root cause.
+    Findings,
+    /// The clarity check.
+    Ambiguity,
+    Plan,
+    TestSpec,
+    /// The interface design brief or a coding run's design notes.
+    Design,
+    /// Earlier reviews and the answers to their issues; a person's change request.
+    ReviewHistory,
+    /// The change under work or review (a diff, or the worktree at a commit).
+    Diff,
+    /// The test and lint output the workflow itself ran.
+    Checks,
+    /// Logs, traces, reproductions, experiments and other debug evidence.
+    Evidence,
+    /// Results of other stages and child runs (summaries, verification, hand-offs).
+    StageResult,
+}
+
+impl InputKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            InputKind::Request => "request",
+            InputKind::Answers => "answers",
+            InputKind::Requirements => "requirements",
+            InputKind::Findings => "findings",
+            InputKind::Ambiguity => "ambiguity",
+            InputKind::Plan => "plan",
+            InputKind::TestSpec => "test_spec",
+            InputKind::Design => "design",
+            InputKind::ReviewHistory => "review_history",
+            InputKind::Diff => "diff",
+            InputKind::Checks => "checks",
+            InputKind::Evidence => "evidence",
+            InputKind::StageResult => "stage_result",
+        }
+    }
+}
+
+/// The kind of input a typed document is.
+pub fn of_document(key: crate::documents::DocumentTypeKey) -> InputKind {
+    use crate::documents::DocumentTypeKey as K;
+    match key {
+        K::Findings => InputKind::Findings,
+        K::AmbiguityAssessment => InputKind::Ambiguity,
+        K::Clarification => InputKind::Answers,
+        K::Plan | K::Decomposition | K::SprintPlan | K::BacklogOrdering => InputKind::Plan,
+        K::TestSpec | K::TestPlan => InputKind::TestSpec,
+        K::Design | K::UxSpec => InputKind::Design,
+        K::Review => InputKind::ReviewHistory,
+        K::AcceptanceCriteria => InputKind::Requirements,
+        K::Diagnosis | K::TriageDecision | K::ThreatModel | K::Prose => InputKind::StageResult,
+    }
+}
+
+/// The input kind of an accepted stage of an ADL run (what the run has once it is accepted).
+pub fn of_stage(stage: &str) -> Option<InputKind> {
+    Some(match stage {
+        "research" => InputKind::Findings,
+        "ambiguity" => InputKind::Ambiguity,
+        "plan" => InputKind::Plan,
+        "test_spec" => InputKind::TestSpec,
+        "ux_design" => InputKind::Design,
+        _ => return None,
+    })
+}
+
+/// The workflow family a definition id belongs to (the local engine and its Tamma AI
+/// counterpart share one table).
+pub fn family(workflow: &str) -> &'static str {
+    match workflow {
+        "adl.requirements" | "desktop-requirements" => "requirements",
+        "adl.coding" | "desktop-coding" => "coding",
+        "adl.debug" | "desktop-debug" => "debug",
+        w if w == "desktop-issue-cycle" || w.starts_with("tamma-ai.") => "cycle",
+        _ => "adl",
+    }
+}
+
+/// The stage key a stage id is looked up by: a review round (`diff_review-r2`) and a diagnose
+/// attempt (`implement-diagnose-3`) share their stage's row.
+pub fn stage_key(stage: &str) -> String {
+    let (base, review) = match stage.strip_suffix(":review") {
+        Some(b) => (b, true),
+        None => (stage, false),
+    };
+    let base = if base.contains("-diagnose-") {
+        "diagnose"
+    } else {
+        match base.rsplit_once("-r") {
+            Some((b, n)) if !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()) => b,
+            _ => base,
+        }
+    };
+    if review {
+        format!("{base}:review")
+    } else {
+        base.to_owned()
+    }
+}
+
+/// What a stage needs whenever the run has it. The rows are the audit table of the stage
+/// inputs (see the workflow input audit in the PR that added this module).
+pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
+    use InputKind::*;
+    let key = stage_key(stage);
+    match (family(workflow), key.as_str()) {
+        // --- adl.issue-to-pr, adl.plan, adl.triage -------------------------------------
+        ("adl", "triage") => &[Request],
+        ("adl", "research") => &[Request, Answers, Requirements],
+        ("adl", "ambiguity") => &[Request, Answers, Requirements, Findings],
+        ("adl", "plan") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Ambiguity,
+            ReviewHistory,
+        ],
+        ("adl", "plan:review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Ambiguity,
+            Plan,
+            ReviewHistory,
+        ],
+        ("adl", "test_spec") => &[Request, Answers, Requirements, Plan, Design],
+        ("adl", "ux_design") => &[Request, Answers, Requirements, Findings, Plan],
+        ("adl", "implement:red" | "implement:green") => {
+            &[Request, Answers, Requirements, Plan, TestSpec, Design]
+        }
+        ("adl", "implement:fix-review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            TestSpec,
+            Design,
+            ReviewHistory,
+            Checks,
+        ],
+        ("adl", "implement:fix") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            TestSpec,
+            Design,
+            ReviewHistory,
+            Checks,
+            StageResult,
+        ],
+        ("adl", "diagnose") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            TestSpec,
+            Checks,
+            StageResult,
+        ],
+        ("adl", "diff_review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            TestSpec,
+            Diff,
+            Checks,
+            StageResult,
+            ReviewHistory,
+        ],
+        ("adl", "completion") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            Diff,
+            Checks,
+            ReviewHistory,
+            StageResult,
+        ],
+        // --- adl.requirements / desktop-requirements -----------------------------------
+        ("requirements", "assess") => &[Request, Answers, Requirements, ReviewHistory],
+        ("requirements", "ask") => &[Request, Answers],
+        ("requirements", "incorporate" | "write") => {
+            &[Request, Answers, Requirements, ReviewHistory]
+        }
+        // --- adl.debug / desktop-debug --------------------------------------------------
+        ("debug", "intake") => &[Request, Answers, Requirements],
+        ("debug", "gather" | "instrument" | "reproduce" | "root_cause") => {
+            &[Request, Answers, Requirements, Findings, Evidence]
+        }
+        ("debug", "hypothesize" | "experiment" | "root_cause_review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Evidence,
+            ReviewHistory,
+        ],
+        ("debug", "fix") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Evidence,
+            Diff,
+            Checks,
+            StageResult,
+            ReviewHistory,
+        ],
+        ("debug", "verify") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Evidence,
+            Diff,
+            Checks,
+            StageResult,
+        ],
+        ("debug", "review") => &[
+            Request,
+            Answers,
+            Requirements,
+            Findings,
+            Evidence,
+            Diff,
+            Checks,
+            StageResult,
+            ReviewHistory,
+        ],
+        // --- adl.coding / desktop-coding ------------------------------------------------
+        ("coding", "design") => &[Request, Requirements, Plan, TestSpec, ReviewHistory],
+        ("coding", "red") => &[
+            Request,
+            Requirements,
+            Plan,
+            TestSpec,
+            Design,
+            ReviewHistory,
+            Checks,
+        ],
+        ("coding", "green") => &[
+            Request,
+            Requirements,
+            Plan,
+            TestSpec,
+            Design,
+            ReviewHistory,
+            Checks,
+            StageResult,
+        ],
+        ("coding", "red_review") => &[Request, Requirements, Design, Diff, Checks],
+        ("coding", "refactor") => &[Request, Requirements, Design, Checks],
+        ("coding", "verify") => &[Request, Requirements, Design],
+        ("coding", "self_review") => &[
+            Request,
+            Requirements,
+            Plan,
+            Design,
+            Diff,
+            Checks,
+            ReviewHistory,
+        ],
+        // --- desktop-issue-cycle (Tamma AI): by the role a step runs as ------------------
+        ("cycle", "planner") => &[Request, Answers, Requirements],
+        ("cycle", "tester") => &[Request, Answers, Requirements, Plan],
+        ("cycle", "implementer") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            TestSpec,
+            ReviewHistory,
+        ],
+        ("cycle", "repairer") => &[Request, Requirements, Plan, Diff, Checks],
+        ("cycle", "reviewer") => &[
+            Request,
+            Answers,
+            Requirements,
+            Plan,
+            Diff,
+            Checks,
+            ReviewHistory,
+        ],
+        // Any other lifecycle stage and its review: the request and what the run settled.
+        ("adl", k) if k.ends_with(":review") => &[Request, Answers, Requirements],
+        _ => &[Request, Requirements],
+    }
+}
+
+/// One input handed to a turn.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InputRef {
+    pub id: String,
+    pub kind: InputKind,
+}
+
+/// The inputs one turn was given (ids and kinds; never their content).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputSet {
+    pub workflow: String,
+    pub stage: String,
+    pub role: String,
+    items: Vec<InputRef>,
+}
+
+/// An input id: the safe characters of an id only, bounded. A path or a file name never
+/// survives this (no `/`, `\` or `.` runs; at most 96 characters).
+pub fn safe_id(raw: &str) -> String {
+    let mut out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '@') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .take(96)
+        .collect();
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
+}
+
+impl InputSet {
+    pub fn new(workflow: &str, stage: &str, role: &str) -> Self {
+        InputSet {
+            workflow: workflow.to_owned(),
+            stage: stage.to_owned(),
+            role: role.to_owned(),
+            items: Vec::new(),
+        }
+    }
+
+    /// Records one input (an id already used for the same kind is kept once).
+    pub fn add(&mut self, kind: InputKind, id: &str) {
+        let id = safe_id(id);
+        if !self.items.iter().any(|i| i.kind == kind && i.id == id) {
+            self.items.push(InputRef { id, kind });
+        }
+    }
+
+    /// Records `kind` when `present`.
+    pub fn add_if(&mut self, present: bool, kind: InputKind, id: &str) {
+        if present {
+            self.add(kind, id);
+        }
+    }
+
+    pub fn items(&self) -> &[InputRef] {
+        &self.items
+    }
+
+    pub fn kinds(&self) -> BTreeSet<InputKind> {
+        self.items.iter().map(|i| i.kind).collect()
+    }
+
+    pub fn has(&self, kind: InputKind) -> bool {
+        self.items.iter().any(|i| i.kind == kind)
+    }
+
+    /// The needed inputs the run has (`available`) that this turn was not given.
+    pub fn missing(&self, available: &BTreeSet<InputKind>) -> Vec<InputKind> {
+        needs(&self.workflow, &self.stage)
+            .iter()
+            .copied()
+            .filter(|k| available.contains(k) && !self.has(*k))
+            .collect()
+    }
+
+    /// Fails closed when a needed input the run has was left out of the turn.
+    pub fn enforce(&self, available: &BTreeSet<InputKind>) -> Result<()> {
+        let missing = self.missing(available);
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let names: Vec<&str> = missing.iter().map(|k| k.as_str()).collect();
+        Err(WorkflowError::coded(
+            tamma_core::ErrorCode::Conflict,
+            INPUT_MISSING,
+            format!(
+                "The {} step would run without its {} input(s). Tamma stopped it instead of letting the agent guess.",
+                stage_key(&self.stage),
+                names.join(", ")
+            ),
+        )
+        .with_data(json!({"code": INPUT_MISSING, "stage": stage_key(&self.stage), "missing": names})))
+    }
+
+    /// The event payload part: ids, kinds and counts.
+    pub fn payload(&self) -> Value {
+        let mut counts: BTreeMap<&str, u64> = BTreeMap::new();
+        for i in &self.items {
+            *counts.entry(i.kind.as_str()).or_default() += 1;
+        }
+        json!({
+            "stage_id": safe_id(&self.stage),
+            "stage_key": safe_id(&stage_key(&self.stage)),
+            "role": safe_id(&self.role),
+            "inputs": self.items.iter().map(|i| json!({"id": i.id, "kind": i.kind.as_str()})).collect::<Vec<_>>(),
+            "counts": counts,
+            "total": self.items.len(),
+        })
+    }
+}
+
+/// The run a turn belongs to, for the event.
+#[derive(Debug, Clone, Copy)]
+pub struct TurnOf<'a> {
+    /// The work run (`workflow_id`), or the requirements/debug/coding run when it has none.
+    pub workflow_id: &'a str,
+    pub project_id: &'a str,
+    /// The requirements, debug or coding run the turn belongs to, when it is one.
+    pub run_id: Option<&'a str>,
+    /// Stable per logical turn (a retry reuses it).
+    pub turn_id: &'a str,
+}
+
+/// Emits `WORKFLOW.INPUTS.RECORDED` for one turn inside the caller's transaction.
+pub fn record(conn: &Connection, turn: TurnOf<'_>, set: &InputSet) -> Result<()> {
+    let mut payload = set.payload();
+    payload["workflow_id"] = json!(turn.workflow_id);
+    payload["status"] = json!("recorded");
+    payload["definition_id"] = json!(set.workflow);
+    payload["turn_id"] = json!(safe_id(turn.turn_id));
+    if let Some(run) = turn.run_id {
+        payload["run_id"] = json!(run);
+    }
+    ev(EVENT, payload)
+        .tag("workflowId", turn.workflow_id)
+        .tag("projectId", turn.project_id)
+        .emit(conn)
+}
+
+/// Text given as data: fenced, the fence's closing tag neutralised, bounded to `max` bytes
+/// (the end is kept: the end of an output is where a failure shows).
+pub(crate) fn fenced(tag: &str, text: &str, max: usize) -> String {
+    let text = text.trim();
+    let text = if text.len() > max {
+        let mut start = text.len() - max;
+        while !text.is_char_boundary(start) {
+            start += 1;
+        }
+        format!("…{}", &text[start..])
+    } else {
+        text.to_owned()
+    };
+    let safe = text.replace("</tamma-", "<\\/tamma-");
+    format!("<{tag} untrusted=\"true\">\n{safe}\n</{tag}>")
+}
+
+// --- Inputs kept on this computer for later turns ---------------------------------------------
+//
+// Some inputs exist only for a moment: a Tamma AI step's output (the server keeps its hash),
+// or why a requirements turn was sent back. They are kept in the workflow store's receipts
+// table (no schema change), under scopes of their own, on this computer only.
+
+const KEEP_PREFIX: &str = "inputs.kept.";
+
+/// Keeps `value` under `(scope, key)`, replacing an earlier one.
+pub(crate) fn keep(conn: &Connection, scope: &str, key: &str, value: &Value) -> Result<()> {
+    conn.execute(
+        "INSERT INTO receipts (scope, command_id, digest, response, created_at)
+         VALUES (?1, ?2, 'kept', ?3, ?4)
+         ON CONFLICT (scope, command_id) DO UPDATE SET response = excluded.response,
+           created_at = excluded.created_at",
+        params![
+            format!("{KEEP_PREFIX}{scope}"),
+            key,
+            serde_json::to_string(value)?,
+            tamma_core::now_rfc3339()
+        ],
+    )?;
+    Ok(())
+}
+
+/// What [`keep`] kept under `(scope, key)`.
+pub(crate) fn kept(conn: &Connection, scope: &str, key: &str) -> Result<Option<Value>> {
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT response FROM receipts WHERE scope = ?1 AND command_id = ?2",
+            params![format!("{KEEP_PREFIX}{scope}"), key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw.and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+/// Forgets what [`keep`] kept under `(scope, key)`.
+pub(crate) fn forget(conn: &Connection, scope: &str, key: &str) -> Result<()> {
+    conn.execute(
+        "DELETE FROM receipts WHERE scope = ?1 AND command_id = ?2",
+        params![format!("{KEEP_PREFIX}{scope}"), key],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use InputKind::*;
+
+    #[test]
+    fn stage_keys_fold_rounds_and_attempts() {
+        assert_eq!(stage_key("diff_review-r2"), "diff_review");
+        assert_eq!(stage_key("implement-diagnose-13"), "diagnose");
+        assert_eq!(stage_key("plan:review"), "plan:review");
+        assert_eq!(stage_key("test_spec"), "test_spec");
+        assert_eq!(stage_key("root_cause_review"), "root_cause_review");
+    }
+
+    #[test]
+    fn a_needed_input_the_run_has_is_enforced_and_one_it_lacks_is_not() {
+        let mut set = InputSet::new("adl.issue-to-pr", "implement:green", "implementer");
+        set.add(Request, "request");
+        set.add(Plan, "doc-plan");
+        let available: BTreeSet<_> = [Request, Plan, Requirements].into();
+        let err = set.enforce(&available).unwrap_err();
+        assert_eq!(err.stable_code(), Some(INPUT_MISSING));
+        assert_eq!(set.missing(&available), vec![Requirements]);
+        set.add(Requirements, "requirements-1");
+        set.enforce(&available).unwrap();
+        // Design is needed, but this run has none: nothing to enforce.
+        assert!(!available.contains(&Design));
+    }
+
+    #[test]
+    fn ids_never_carry_paths_or_file_names() {
+        assert_eq!(safe_id("/Users/me/x.rs"), "_Users_me_x_rs");
+        assert!(safe_id(&"a".repeat(500)).len() <= 96);
+        let mut set = InputSet::new("adl.debug", "fix", "implementer");
+        set.add(Checks, "C:\\repo\\out.log");
+        let p = set.payload().to_string();
+        assert!(!p.contains('/') && !p.contains('\\') && !p.contains(".log"));
+        assert_eq!(set.payload()["counts"]["checks"], 1);
+    }
+
+    #[test]
+    fn every_family_has_its_own_rows() {
+        assert!(needs("desktop-coding", "self_review").contains(&Diff));
+        assert!(needs("adl.coding", "self_review").contains(&Diff));
+        assert!(needs("desktop-issue-cycle", "reviewer").contains(&Checks));
+        assert!(needs("adl.requirements", "write").contains(&ReviewHistory));
+        assert!(needs("adl.issue-to-pr", "diff_review-r1").contains(&ReviewHistory));
+        assert!(needs("adl.plan", "plan:review").contains(&Plan));
+    }
+
+    /// For one stage: with every needed input available, leaving any one of them out of the
+    /// turn stops it, and naming them all lets it run.
+    fn each_needed_input_is_enforced(workflow: &str, stage: &str) {
+        let need = needs(workflow, stage);
+        assert!(need.contains(&Request), "{workflow} {stage}");
+        let available: BTreeSet<_> = need.iter().copied().collect();
+        for left_out in need {
+            let mut set = InputSet::new(workflow, stage, "role");
+            for k in need.iter().filter(|k| *k != left_out) {
+                set.add(*k, &format!("{}-1", k.as_str()));
+            }
+            let err = set.enforce(&available).unwrap_err();
+            assert_eq!(err.stable_code(), Some(INPUT_MISSING), "{workflow} {stage}");
+            assert_eq!(
+                set.missing(&available),
+                vec![*left_out],
+                "{workflow} {stage}"
+            );
+        }
+        let mut set = InputSet::new(workflow, stage, "role");
+        for k in need {
+            set.add(*k, "id");
+        }
+        set.enforce(&available).unwrap();
+    }
+
+    macro_rules! stage_tests {
+        ($($name:ident: $workflow:literal, $stage:literal;)*) => {$(
+            #[test]
+            fn $name() {
+                each_needed_input_is_enforced($workflow, $stage);
+            }
+        )*};
+    }
+
+    stage_tests! {
+        adl_triage: "adl.triage", "triage";
+        adl_research: "adl.issue-to-pr", "research";
+        adl_ambiguity: "adl.issue-to-pr", "ambiguity";
+        adl_plan: "adl.plan", "plan";
+        adl_plan_review: "adl.issue-to-pr", "plan:review";
+        adl_test_spec: "adl.issue-to-pr", "test_spec";
+        adl_ux_design: "adl.issue-to-pr", "ux_design";
+        adl_implement_red: "adl.issue-to-pr", "implement:red";
+        adl_implement_green: "adl.issue-to-pr", "implement:green";
+        adl_implement_fix: "adl.issue-to-pr", "implement:fix";
+        adl_implement_fix_review: "adl.issue-to-pr", "implement:fix-review";
+        adl_diagnose: "adl.issue-to-pr", "implement-diagnose-2";
+        adl_diff_review: "adl.issue-to-pr", "diff_review-r1";
+        adl_completion: "adl.issue-to-pr", "completion";
+        requirements_assess: "adl.requirements", "assess";
+        requirements_ask: "desktop-requirements", "ask";
+        requirements_incorporate: "adl.requirements", "incorporate";
+        requirements_write: "desktop-requirements", "write";
+        debug_intake: "adl.debug", "intake";
+        debug_gather: "adl.debug", "gather";
+        debug_instrument: "adl.debug", "instrument";
+        debug_reproduce: "desktop-debug", "reproduce";
+        debug_hypothesize: "adl.debug", "hypothesize";
+        debug_experiment: "adl.debug", "experiment";
+        debug_root_cause: "adl.debug", "root_cause";
+        debug_root_cause_review: "desktop-debug", "root_cause_review";
+        debug_fix: "adl.debug", "fix";
+        debug_verify: "adl.debug", "verify";
+        debug_review: "desktop-debug", "review";
+        coding_design: "adl.coding", "design";
+        coding_red: "adl.coding", "red";
+        coding_green: "desktop-coding", "green";
+        coding_red_review: "adl.coding", "red_review";
+        coding_refactor: "adl.coding", "refactor";
+        coding_verify: "adl.coding", "verify";
+        coding_self_review: "desktop-coding", "self_review";
+        cycle_planner: "desktop-issue-cycle", "planner";
+        cycle_tester: "desktop-issue-cycle", "tester";
+        cycle_implementer: "desktop-issue-cycle", "implementer";
+        cycle_repairer: "desktop-issue-cycle", "repairer";
+        cycle_reviewer: "desktop-issue-cycle", "reviewer";
+    }
+}

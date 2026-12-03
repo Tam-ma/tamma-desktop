@@ -266,6 +266,132 @@ pub struct PromptInputs {
     pub open_hypotheses: Vec<HypothesisNote>,
     /// The output of Desktop's own test run, when the stage needs it.
     pub test_output: Option<String>,
+    /// The output of Desktop's own lint run, when the stage needs it.
+    pub lint_output: Option<String>,
+    /// The change the stage reads: `(label, diff)`.
+    pub diff: Option<(String, String)>,
+    /// The commit the run's change is measured against.
+    pub base_oid: Option<String>,
+    /// What the work run that started this run settled: `(label, text)` (the approved
+    /// requirements, the person's answers, the plan, the test spec, the review to answer).
+    pub work: Vec<(String, String)>,
+}
+
+/// The documents a stage reads, newest of each earlier stage: `(stage, label, kind)`.
+pub fn stage_documents(
+    kind: Kind,
+    stage: &str,
+) -> &'static [(&'static str, &'static str, crate::inputs::InputKind)] {
+    use crate::inputs::InputKind::Checks;
+    use crate::inputs::InputKind::{Design, Evidence, Findings, ReviewHistory, StageResult};
+    const BUG: (&str, &str, crate::inputs::InputKind) = (debug::INTAKE, "Bug report", Findings);
+    const EVIDENCE: (&str, &str, crate::inputs::InputKind) = (debug::GATHER, "Evidence", Evidence);
+    const INSTRUMENTATION: (&str, &str, crate::inputs::InputKind) =
+        (debug::INSTRUMENT, "Instrumentation", Evidence);
+    const REPRO: (&str, &str, crate::inputs::InputKind) =
+        (debug::REPRODUCE, "Reproduction", Evidence);
+    const ROOT: (&str, &str, crate::inputs::InputKind) =
+        (debug::ROOT_CAUSE, "Root-cause document", Findings);
+    const DESIGN_NOTES: (&str, &str, crate::inputs::InputKind) =
+        (coding::DESIGN, "Design notes", Design);
+    match (kind, stage) {
+        (Kind::Debug, debug::INTAKE) => &[BUG],
+        (Kind::Debug, debug::GATHER) => &[
+            BUG,
+            INSTRUMENTATION,
+            (debug::GATHER, "Evidence gathered so far", Evidence),
+        ],
+        (Kind::Debug, debug::INSTRUMENT) => &[BUG, EVIDENCE],
+        (Kind::Debug, debug::REPRODUCE) => &[
+            BUG,
+            EVIDENCE,
+            INSTRUMENTATION,
+            (debug::REPRODUCE, "Your last reproduction attempt", Evidence),
+        ],
+        (Kind::Debug, debug::HYPOTHESIZE | debug::EXPERIMENT) => &[
+            BUG,
+            EVIDENCE,
+            REPRO,
+            (debug::EXPERIMENT, "Last experiment log", Evidence),
+            (
+                debug::ROOT_CAUSE_REVIEW,
+                "Review of the last root cause",
+                ReviewHistory,
+            ),
+        ],
+        (Kind::Debug, debug::ROOT_CAUSE) => &[
+            BUG,
+            EVIDENCE,
+            REPRO,
+            (debug::HYPOTHESIZE, "Hypotheses", Findings),
+            (debug::EXPERIMENT, "Experiment log", Evidence),
+            (
+                debug::ROOT_CAUSE_REVIEW,
+                "Review of the last root cause",
+                ReviewHistory,
+            ),
+        ],
+        (Kind::Debug, debug::ROOT_CAUSE_REVIEW) => &[
+            BUG,
+            EVIDENCE,
+            REPRO,
+            (debug::EXPERIMENT, "Experiment log", Evidence),
+            ROOT,
+            (debug::ROOT_CAUSE_REVIEW, "Your last review", ReviewHistory),
+        ],
+        (Kind::Debug, debug::FIX) => &[
+            BUG,
+            ROOT,
+            REPRO,
+            (debug::VERIFY, "Last verification", StageResult),
+            (debug::REVIEW, "Last review", ReviewHistory),
+        ],
+        (Kind::Debug, debug::VERIFY) => {
+            &[BUG, ROOT, REPRO, (debug::FIX, "Fix evidence", StageResult)]
+        }
+        (Kind::Debug, _) => &[
+            BUG,
+            ROOT,
+            REPRO,
+            (debug::FIX, "Fix evidence", StageResult),
+            (debug::VERIFY, "Verification", StageResult),
+            (debug::REVIEW, "Your last review", ReviewHistory),
+        ],
+        (Kind::Coding, coding::DESIGN) => &[],
+        (Kind::Coding, coding::RED_REVIEW) => {
+            &[DESIGN_NOTES, (coding::RED, "Red tests report", Checks)]
+        }
+        (Kind::Coding, coding::GREEN) => &[
+            DESIGN_NOTES,
+            (coding::SELF_REVIEW, "Last self-review", ReviewHistory),
+        ],
+        (Kind::Coding, coding::SELF_REVIEW) => &[
+            DESIGN_NOTES,
+            (coding::VERIFY, "Verification", StageResult),
+            (coding::SELF_REVIEW, "Your last self-review", ReviewHistory),
+        ],
+        (Kind::Coding, _) => &[DESIGN_NOTES],
+    }
+}
+
+/// Whether a stage reads Desktop's own test and lint output.
+pub fn reads_checks(kind: Kind, stage: &str) -> bool {
+    crate::inputs::needs(
+        match kind {
+            Kind::Debug => debug::LOCAL_WORKFLOW_ID,
+            Kind::Coding => coding::LOCAL_WORKFLOW_ID,
+        },
+        stage,
+    )
+    .contains(&crate::inputs::InputKind::Checks)
+}
+
+/// Whether a stage reads the change itself (a diff).
+pub fn reads_diff(kind: Kind, stage: &str) -> bool {
+    match kind {
+        Kind::Debug => matches!(stage, debug::FIX | debug::VERIFY | debug::REVIEW),
+        Kind::Coding => matches!(stage, coding::RED_REVIEW | coding::SELF_REVIEW),
+    }
 }
 
 fn fence(tag: &str, text: &str) -> String {
@@ -315,6 +441,16 @@ pub fn prompt(
         fence("tamma-request", &inp.request)
     ));
     let mut context = String::new();
+    // What the work run settled comes first: the approved requirements, the person's
+    // answers, the plan and test spec, and a review this run answers.
+    for (label, text) in &inp.work {
+        context.push_str(&format!("\n### {label}\n{}\n", fence("tamma-work", text)));
+    }
+    if let Some(base) = &inp.base_oid {
+        context.push_str(&format!(
+            "\n### Base commit\nThe run's change is measured against commit {base} (`git diff {base}` shows it, uncommitted edits included).\n"
+        ));
+    }
     for (label, text) in &inp.documents {
         context.push_str(&format!(
             "\n### {label}\n{}\n",
@@ -344,6 +480,26 @@ pub fn prompt(
                 fence("tamma-hypotheses", &lines.join("\n"))
             ));
         }
+        if matches!(
+            stage,
+            debug::HYPOTHESIZE | debug::EXPERIMENT | debug::ROOT_CAUSE | debug::ROOT_CAUSE_REVIEW
+        ) && !f.experiments.is_empty()
+        {
+            let lines: Vec<String> = f
+                .experiments
+                .iter()
+                .map(|e| {
+                    format!(
+                        "- round {} {}: {} (predicted: {}; evidence: {})",
+                        e.round, e.hypothesis_id, e.result, e.prediction, e.evidence
+                    )
+                })
+                .collect();
+            context.push_str(&format!(
+                "\n### Every experiment so far\n{}\n",
+                fence("tamma-experiments", &lines.join("\n"))
+            ));
+        }
         if stage == debug::EXPERIMENT && !inp.open_hypotheses.is_empty() {
             let lines: Vec<String> = inp
                 .open_hypotheses
@@ -362,6 +518,12 @@ pub fn prompt(
         }
     }
     if kind == Kind::Coding {
+        if let Some(fix) = &f.debug_fix {
+            context.push_str(&format!(
+                "\n### What the debug run changed and how it verified it\n{}\n",
+                fence("tamma-debug-fix", fix)
+            ));
+        }
         if let Some(rc) = &f.root_cause {
             context.push_str(&format!(
                 "\n### Root cause found by debugging\n{}\n",
@@ -382,6 +544,15 @@ pub fn prompt(
             "\n### Tamma's own test run\n{}\n",
             fence("tamma-test-output", out)
         ));
+    }
+    if let Some(out) = &inp.lint_output {
+        context.push_str(&format!(
+            "\n### Tamma's own lint run\n{}\n",
+            fence("tamma-lint-output", out)
+        ));
+    }
+    if let Some((label, diff)) = &inp.diff {
+        context.push_str(&format!("\n### {label}\n{}\n", fence("tamma-diff", diff)));
     }
     if let Some(n) = &f.notes {
         context.push_str(&format!(
@@ -793,5 +964,66 @@ mod tests {
             &Facts::default(),
         );
         assert_eq!(p.receipt.map(|r| r.status), Some(Status::Failed));
+    }
+    /// Every input a debug or coding stage needs has a source the driver reads for it: the
+    /// work run (requirements, answers, plan, test spec, design, the review), the run's own
+    /// documents, its checks, its diff or its hand-off (coding).
+    #[test]
+    fn every_needed_input_of_every_stage_has_a_source() {
+        use crate::inputs::{needs, InputKind as I};
+        let from_work = [
+            I::Request,
+            I::Requirements,
+            I::Answers,
+            I::Plan,
+            I::TestSpec,
+            I::Design,
+            I::ReviewHistory,
+        ];
+        let runs = [
+            (
+                Kind::Debug,
+                debug::LOCAL_WORKFLOW_ID,
+                &[
+                    debug::INTAKE,
+                    debug::GATHER,
+                    debug::INSTRUMENT,
+                    debug::REPRODUCE,
+                    debug::HYPOTHESIZE,
+                    debug::EXPERIMENT,
+                    debug::ROOT_CAUSE,
+                    debug::ROOT_CAUSE_REVIEW,
+                    debug::FIX,
+                    debug::VERIFY,
+                    debug::REVIEW,
+                ][..],
+            ),
+            (
+                Kind::Coding,
+                coding::LOCAL_WORKFLOW_ID,
+                &[
+                    coding::DESIGN,
+                    coding::RED,
+                    coding::GREEN,
+                    coding::RED_REVIEW,
+                    coding::REFACTOR,
+                    coding::VERIFY,
+                    coding::SELF_REVIEW,
+                ][..],
+            ),
+        ];
+        for (kind, workflow, list) in runs {
+            for stage in list {
+                let docs: Vec<I> = stage_documents(kind, stage).iter().map(|d| d.2).collect();
+                for need in needs(workflow, stage) {
+                    let sourced = from_work.contains(need)
+                        || docs.contains(need)
+                        || (*need == I::Checks && reads_checks(kind, stage))
+                        || (*need == I::Diff && reads_diff(kind, stage))
+                        || (*need == I::StageResult && kind == Kind::Coding);
+                    assert!(sourced, "{workflow} {stage} needs {need:?} with no source");
+                }
+            }
+        }
     }
 }

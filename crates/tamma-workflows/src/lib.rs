@@ -18,6 +18,7 @@
 
 pub mod canonical;
 mod check_pin;
+pub mod cloud_inputs;
 pub mod completion;
 pub mod db;
 pub mod decision;
@@ -31,6 +32,7 @@ pub mod error;
 pub mod events;
 pub mod governance;
 pub mod handoff;
+pub mod inputs;
 pub mod intake;
 pub mod issue_sources;
 pub mod issues;

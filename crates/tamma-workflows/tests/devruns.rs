@@ -262,6 +262,27 @@ fn assert_no_leaks(h: &Harness, forbidden: &[&str]) {
 
 // ---------------------------------------------------------------------------------------
 
+/// Every recorded turn of `stage` had at least `want` (ids and kinds only in the event).
+fn assert_stage_inputs(h: &Harness, stage: &str, want: &[&str]) {
+    let turns: Vec<Value> = h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .into_iter()
+        .filter(|e| e["stage_key"] == stage)
+        .collect();
+    assert!(!turns.is_empty(), "no {stage} turn recorded");
+    for t in &turns {
+        let kinds: Vec<&str> = t["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap())
+            .collect();
+        for w in want {
+            assert!(kinds.contains(w), "{stage} ran without {w}: {t}");
+        }
+    }
+}
+
 #[test]
 fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     let f = fx();
@@ -322,6 +343,23 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             "Design: greet",
             "/home/",
         ],
+    );
+    // What each stage was given.
+    assert_stage_inputs(&f.h, "design", &["request", "plan", "test_spec"]);
+    assert_stage_inputs(&f.h, "red", &["request", "plan", "test_spec", "design"]);
+    assert_stage_inputs(
+        &f.h,
+        "green",
+        &["request", "plan", "test_spec", "design", "checks"],
+    );
+    assert_stage_inputs(&f.h, "refactor", &["request", "design", "checks"]);
+    assert_stage_inputs(&f.h, "verify", &["request", "design"]);
+    // The run's own test and lint output reach the work run's diff review.
+    assert_stage_inputs(&f.h, "diff_review", &["diff", "checks", "stage_result"]);
+    assert_stage_inputs(
+        &f.h,
+        "self_review",
+        &["request", "plan", "design", "diff", "checks"],
     );
 }
 
@@ -681,6 +719,28 @@ fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected(
             "export.rs",
             "Which export format",
         ],
+    );
+    // What each stage was given.
+    assert_stage_inputs(&f.h, "intake", &["request"]);
+    assert_stage_inputs(&f.h, "gather", &["request", "findings", "answers"]);
+    assert_stage_inputs(&f.h, "reproduce", &["request", "findings", "evidence"]);
+    assert_stage_inputs(&f.h, "hypothesize", &["request", "findings", "evidence"]);
+    assert_stage_inputs(&f.h, "root_cause", &["request", "findings", "evidence"]);
+    assert_stage_inputs(
+        &f.h,
+        "root_cause_review",
+        &["request", "findings", "evidence"],
+    );
+    assert_stage_inputs(&f.h, "fix", &["request", "findings", "evidence"]);
+    assert_stage_inputs(
+        &f.h,
+        "verify",
+        &["request", "findings", "evidence", "stage_result", "diff"],
+    );
+    assert_stage_inputs(
+        &f.h,
+        "review",
+        &["request", "findings", "evidence", "stage_result", "diff"],
     );
 }
 
