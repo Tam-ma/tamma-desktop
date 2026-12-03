@@ -6,11 +6,15 @@ import { ensureProject } from "../stores/projection";
 
 export type AddProjectNotice = { level: "info" | "error"; message: string };
 
-/** The shell's own refusals of a typed folder path, shown in the UI's language. */
+/** Refusals of a folder (the shell's checks of a typed path, then Tamma's), in the UI's language. */
 const TYPED_PATH_ERRORS: Record<string, MessageKey> = {
   "PROJECT.PATH_EMPTY": "project.path.empty",
   "PROJECT.PATH_RELATIVE": "project.path.relative",
   "PROJECT.PATH_INVALID": "project.path.invalid",
+  // A folder without Git is added (no Git features); these folders are refused.
+  "PROJECT.NOT_REPO_ROOT": "project.add.notRepoRoot",
+  "PROJECT.FOLDER_REFUSED": "project.add.folderRefused",
+  "PROJECT.GIT_UNREADABLE": "project.add.gitUnreadable",
 };
 
 /** What registering a folder did: `added` once Tamma knows the project; `notice` to show. */

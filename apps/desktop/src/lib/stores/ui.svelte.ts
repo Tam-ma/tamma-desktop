@@ -3,7 +3,7 @@
  * presentation state (never daemon truth) and persists the user's layout
  * preferences — including the right pane's Auto-open toggle.
  */
-import { addProjectFromWindow } from "../shell/add-project-target.svelte";
+import { openAddProject } from "../shell/new-project.svelte";
 import { requestQuit } from "../shell/quit";
 import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
 import type { HandoffReceipt } from "../shell/handoff";
@@ -493,7 +493,7 @@ export class UiStore {
   dispatch(action: ShortcutAction): void {
     switch (action) {
       case "addProject":
-        void addProjectFromWindow();
+        openAddProject("folder");
         return;
       case "quit":
         void requestQuit();

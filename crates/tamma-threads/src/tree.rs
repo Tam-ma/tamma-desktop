@@ -674,10 +674,11 @@ impl Threads {
         // the thread its own managed checkout, from the fetched remote default when no base was
         // asked for; `local` works in the project folder. The project's own thread (`orch`)
         // works in the project's orch worktree. A thread that cannot have its checkout is
-        // refused, never sent to the project folder.
-        let local = repo
-            .as_deref()
-            .is_some_and(|r| self.thread_mode_is_local(std::path::Path::new(r)));
+        // refused, never sent to the project folder. A project folder without Git has no
+        // checkouts, so it works like `local`.
+        let local = repo.as_deref().is_some_and(|r| {
+            self.thread_mode_is_local(std::path::Path::new(r)) || self.without_git(r)
+        });
         let ws_mode = match (p.workspace_mode.as_deref(), &repo) {
             (Some("worktree"), None) => {
                 return Err(ThreadsError::invalid(

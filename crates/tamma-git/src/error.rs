@@ -111,4 +111,14 @@ impl GitError {
     }
 }
 
+/// Stable machine code (`data.code`) for a folder that isn't a Git checkout.
+pub const NOT_A_REPOSITORY_CODE: &str = "PROJECT.NOT_A_REPOSITORY";
+
+impl GitError {
+    /// The stable machine code for errors a client branches on, if any.
+    pub fn stable_code(&self) -> Option<&'static str> {
+        matches!(self, GitError::NotARepository { .. }).then_some(NOT_A_REPOSITORY_CODE)
+    }
+}
+
 pub type Result<T, E = GitError> = std::result::Result<T, E>;

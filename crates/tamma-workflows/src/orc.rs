@@ -1750,8 +1750,14 @@ impl Workflows {
         };
         // Project chat can propose a coding run on its first model turn. Check before
         // recording the message, and let an existing receipt replay even if Git changed.
+        // A folder without Git commits nothing, so it needs no Git identity.
         let identity_check = root.as_ref().map_or(Ok(()), |(_, path)| {
-            self.require_git_identity(Path::new(path))
+            let path = Path::new(path);
+            if self.without_git(path) {
+                Ok(())
+            } else {
+                self.require_git_identity(path)
+            }
         });
         let now = self.now();
         let (orc_id, message_id, replay) = self.tx(|tx| {

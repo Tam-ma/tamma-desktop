@@ -28,6 +28,8 @@ use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate,
 /// The review could not find a signed-in account other than the author's.
 /// Bookmark gate of the "No independent reviewer" question.
 const REVIEWER_GATE: &str = "reviewer";
+/// A coding run asked for in a project folder without Git.
+pub const NO_GIT_CODE: &str = "PROJECT.NO_GIT";
 
 /// A turn the hub suspended only because of account limits (its `waiting_on` accounts) →
 /// `{resumes_at_ms, accounts: [{id, resets_at_ms}]}` (metadata only). Waits that need a person
@@ -853,6 +855,24 @@ struct BookmarkParams {
 }
 
 impl Workflows {
+    /// Whether `repo` is a project folder without Git. Such a project has no Git features:
+    /// nothing is checked out, committed or pushed there, and Tamma never makes a repository.
+    pub(crate) fn without_git(&self, repo: &std::path::Path) -> bool {
+        let in_git = |git: &tamma_git::Git| {
+            git.cmd(repo)
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .run_allow_fail()
+                .is_ok_and(|o| o.success() && o.text() == "true")
+        };
+        match &self.cfg.ports.workspace {
+            Some(ws) => !in_git(ws.git()),
+            None => match tamma_git::Git::system() {
+                Ok(git) => !in_git(&git),
+                Err(_) => !repo.join(".git").exists(),
+            },
+        }
+    }
+
     pub(crate) fn require_git_identity(&self, repo: &std::path::Path) -> Result<()> {
         let result = match &self.cfg.ports.workspace {
             Some(ws) => ws.git().configured_identity(repo),
@@ -978,6 +998,14 @@ impl Workflows {
                     .iter()
                     .any(|s| matches!(s, StageDef::Implement { .. }))
         }) {
+            // A coding run checks out, commits and opens a pull request: it needs Git.
+            if self.without_git(repo) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    NO_GIT_CODE,
+                    "Coding runs need Git, and this project's folder has no Git repository. Tamma doesn't make one on its own.",
+                ));
+            }
             self.require_git_identity(repo)?;
         }
         let mut confirmed: Vec<Vec<String>> = [

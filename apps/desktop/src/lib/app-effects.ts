@@ -4,7 +4,7 @@
  * wiring is unit-testable and registered exactly once.
  */
 import { addProjectFromWindow } from "./shell/add-project-target.svelte";
-import { cloneProgress } from "./shell/new-project.svelte";
+import { cloneProgress, openAddProject } from "./shell/new-project.svelte";
 import { usage } from "./stores/usage.svelte";
 import { updates } from "./stores/updates.svelte";
 import type { DaemonStore } from "./stores/daemon.svelte";
@@ -75,7 +75,8 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
     case "menu":
       switch (effect.action) {
         case "add_project":
-          void addProjectFromWindow();
+          // The Add project options, on Local folder (a dropped folder still adds directly).
+          openAddProject("folder");
           return;
         case "check_updates":
           ui.showSettings("updates");

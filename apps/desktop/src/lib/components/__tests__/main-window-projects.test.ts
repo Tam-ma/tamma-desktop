@@ -60,6 +60,7 @@ it.each(["title", "sidebar plus", "sidebar empty", "empty chat", "welcome", "sho
     case "title":
       await userEvent.click(button("No project"));
       await userEvent.click(await screen.findByRole("menuitem", {name: "Add project…"}));
+      await pickInDialog();
       break;
     case "sidebar plus": await userEvent.click(button("Add project…")); await pickInDialog(); break;
     case "sidebar empty": await userEvent.click(button("Add project")); await pickInDialog(); break;
@@ -71,8 +72,9 @@ it.each(["title", "sidebar plus", "sidebar empty", "empty chat", "welcome", "sho
       }
       await userEvent.click(await screen.findByRole("button", {name: "Add a project folder"}));
       break;
-    case "macOS shortcut": await fireEvent.keyDown(window, {key:"o", metaKey:true}); break;
-    case "shortcut": await fireEvent.keyDown(window, {key:"o", ctrlKey:true}); break;
+    // The menu, the shortcut and the native menu open the Add project options on Local folder.
+    case "macOS shortcut": await fireEvent.keyDown(window, {key:"o", metaKey:true}); await pickInDialog(); break;
+    case "shortcut": await fireEvent.keyDown(window, {key:"o", ctrlKey:true}); await pickInDialog(); break;
     case "palette":
       ui.openPalette();
       await userEvent.click(await screen.findByRole("option", {name:/Add project…/}));
@@ -81,9 +83,10 @@ it.each(["title", "sidebar plus", "sidebar empty", "empty chat", "welcome", "sho
     case "File":
       await fireEvent.keyDown(window, {key:"f", altKey:true});
       await userEvent.click(await screen.findByRole("menuitem", {name:/Add project…/i}));
+      await pickInDialog();
       break;
     case "drop": deliver({kind:"shell.project_drop", tokens:["native-token"]}); break;
-    case "macOS menu": deliver({kind:"shell.menu", action:"add_project"}); break;
+    case "macOS menu": deliver({kind:"shell.menu", action:"add_project"}); await pickInDialog(); break;
   }
   await waitFor(() => expect(daemon.call).toHaveBeenCalledWith(entry === "drop"
     ? {op:"project_add", drop_token:"native-token"} : {op:"project_add"}));
@@ -161,7 +164,8 @@ it("honors rebound File commands and already-handled key events", async () => {
     expect(daemon.call).not.toHaveBeenCalledWith({op: "project_add"});
     ui.paletteOpen = false;
     await fireEvent.keyDown(window, {key: "p", ctrlKey: true});
-    expect(daemon.call).toHaveBeenCalledWith({op: "project_add"});
+    expect(addProjectDialog.open).toBe(true);
+    expect(addProjectDialog.option).toBe("folder");
   } finally {
     ui.resetBindings();
     ui.paletteOpen = false;
