@@ -60,6 +60,7 @@ pub fn run() {
             daemon_link::task_focus,
             daemon_ops::daemon_call,
             daemon_ops::pick_account_folder,
+            daemon_ops::pick_tool_binary,
             account_env::inherited_account_folders,
             connectors::gh_cli_status,
             connectors::connector_connect_gh_cli,

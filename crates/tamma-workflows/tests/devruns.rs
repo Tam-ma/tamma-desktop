@@ -973,3 +973,579 @@ fn a_stale_receipt_is_marked_and_the_step_is_not_run_again() {
     assert!(stale.stale);
     assert_eq!(stale.token, started.token);
 }
+
+// ---------------------------------------------------------------------------------------
+// On Tamma AI: the same flows with the server holding the policy. The fake server runs the
+// same policies, marks each step's brief, and records every receipt and answer it was sent.
+
+const BRIEF_MARKER: &str = "SENTINEL-devrun-brief";
+
+#[derive(Debug)]
+struct FakeBrain {
+    local: tamma_workflows::devruns::LocalBackend,
+    sent: Arc<Mutex<Vec<String>>>,
+    /// What the next `next_step` answers instead of the local policy.
+    inject: Mutex<Option<Inject>>,
+}
+
+#[derive(Debug)]
+enum Inject {
+    /// The call fails (the server is unreachable): the runtime sends it again later.
+    Fail,
+    /// The server decides this (its codes and ids unchecked).
+    Decide(tamma_workflows::devruns::DevDecision),
+}
+
+impl FakeBrain {
+    fn pair() -> (Vec<Arc<FakeBrain>>, Arc<Mutex<Vec<String>>>) {
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let make = |kind| {
+            Arc::new(FakeBrain {
+                local: tamma_workflows::devruns::LocalBackend {
+                    kind,
+                    wait_secs: 86_400,
+                },
+                sent: sent.clone(),
+                inject: Mutex::new(None),
+            })
+        };
+        (vec![make(Kind::Debug), make(Kind::Coding)], sent)
+    }
+
+    fn mark(a: tamma_workflows::devruns::DevAdvance) -> tamma_workflows::devruns::DevAdvance {
+        use tamma_workflows::devruns::DevDecision;
+        let decision = match a.decision {
+            DevDecision::Execute {
+                stage_id,
+                step_seq,
+                brief,
+                ..
+            } => DevDecision::Execute {
+                stage_id,
+                step_seq,
+                brief: format!("{brief}\n{BRIEF_MARKER}"),
+                round: 0,
+            },
+            d => d,
+        };
+        tamma_workflows::devruns::DevAdvance { decision, ..a }
+    }
+}
+
+impl tamma_workflows::devruns::DevBackend for FakeBrain {
+    fn kind(&self) -> Kind {
+        self.local.kind
+    }
+    fn workflow_id(&self) -> &'static str {
+        self.local.kind.brain_workflow_id()
+    }
+    fn engine(&self) -> &'static str {
+        "brain"
+    }
+    fn start(
+        &self,
+        run_id: &str,
+        ctx: &tamma_workflows::requirements::RunContext,
+        spec: &tamma_workflows::devruns::StartSpec,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(&(ctx, spec)).unwrap());
+        self.local
+            .start(run_id, ctx, spec, now_ms)
+            .map(Self::mark)
+            .map(|a| tamma_workflows::devruns::DevAdvance {
+                remote_run_id: Some("srv-run".into()),
+                ..a
+            })
+    }
+    fn next_step(
+        &self,
+        token: &str,
+        step_seq: u32,
+        stage_id: &str,
+        receipt: &tamma_workflows::devruns::StepReceipt,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push(serde_json::to_string(receipt).unwrap());
+        match self.inject.lock().unwrap().take() {
+            Some(Inject::Fail) => {
+                return Err(tamma_workflows::WorkflowError::conflict(
+                    "Tamma AI unreachable",
+                ))
+            }
+            Some(Inject::Decide(decision)) => {
+                return Ok(tamma_workflows::devruns::DevAdvance {
+                    token: token.to_owned(),
+                    decision,
+                    remote_run_id: None,
+                    stale: false,
+                })
+            }
+            None => {}
+        }
+        self.local
+            .next_step(token, step_seq, stage_id, receipt, now_ms)
+            .map(Self::mark)
+    }
+    fn respond(
+        &self,
+        token: &str,
+        wait_id: &str,
+        choice: &str,
+        answer: Option<&str>,
+        now_ms: i64,
+    ) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.sent
+            .lock()
+            .unwrap()
+            .push(json!({"choice": choice, "answer": answer}).to_string());
+        self.local
+            .respond(token, wait_id, choice, answer, now_ms)
+            .map(Self::mark)
+    }
+    fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.local.cancel(token).map(Self::mark)
+    }
+}
+
+impl Fx {
+    fn open_on_brain(&self, brains: &[Arc<FakeBrain>]) -> Workflows {
+        let wf = self.open();
+        for b in brains {
+            wf.set_dev_brain(b.clone());
+        }
+        wf
+    }
+}
+
+/// Every file under the workflow state folder, as bytes (the database, its WAL, and the rest).
+fn state_bytes(h: &Harness) -> Vec<u8> {
+    fn walk(dir: &Path, out: &mut Vec<u8>) {
+        for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(&p, out);
+            } else if let Ok(b) = std::fs::read(&p) {
+                out.extend_from_slice(&b);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&h.base.join("state"), &mut out);
+    out
+}
+
+fn contains(hay: &[u8], needle: &str) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+fn assert_not_sent(sent: &Arc<Mutex<Vec<String>>>, forbidden: &[&str]) {
+    let sent = sent.lock().unwrap();
+    assert!(!sent.is_empty());
+    for s in sent.iter() {
+        for (i, f) in forbidden.iter().enumerate() {
+            assert!(!s.contains(f), "forbidden #{i} was sent to Tamma AI");
+        }
+    }
+}
+
+#[test]
+fn on_tamma_ai_a_debug_hunt_runs_here_and_sends_only_closed_values() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes for dev@example.invalid in /home/dev/shop.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    // The triage label alone routes the bug to debugging.
+    let work = f.start(
+        &wf,
+        "Fix crash on export",
+        json!({"labels": [tamma_workflows::devruns::CAUSE_UNKNOWN_LABEL, "tamma:backend-bug"]}),
+    );
+    let run = run_of(&wf, "debug");
+    let id = run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(run["engine"], "brain", "{run}");
+    assert_eq!(run["workflow_id"], debug::WORKFLOW_ID);
+    assert_eq!(run["waiting_for_you"], true);
+    assert_eq!(work_status(&wf, &work), "waiting");
+    // The step ran with the server's brief, which is never stored.
+    assert!(f.agent.calls()[0].prompt.contains(BRIEF_MARKER));
+
+    // Restart at the question: the run still waits for the person, with this computer's text.
+    drop(wf);
+    let wf = f.open_on_brain(&brains);
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(
+        r["wait"]["questions"][0]["text"],
+        "Which export format crashes?"
+    );
+    // An agent never answers the run's own wait.
+    let by_agent = wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "proceed"}),
+        "agent:local",
+    );
+    assert!(by_agent.is_err());
+
+    script_debug_hunt(&f.agent, "ROOT CAUSE: the CSV writer drops the header.");
+    let answers =
+        vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "MANGO CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["summary"]["confirmed"], "h1");
+    // After the restart the next brief came from the server again, still only in memory.
+    let gather = f
+        .agent
+        .calls()
+        .into_iter()
+        .find(|c| c.stage == debug::GATHER)
+        .unwrap();
+    assert!(gather.prompt.contains(BRIEF_MARKER));
+    assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
+    assert_past_implement(&wf, &work);
+    assert_not_sent(
+        &sent,
+        &[
+            SECRET_TASK,
+            "dev@example.invalid",
+            "/home/dev",
+            "Which export format",
+            "MANGO CSV",
+            "ROOT CAUSE",
+            "greet upper-cases",
+            "src/greet.rs",
+        ],
+    );
+    assert_no_leaks(
+        &f.h,
+        &[
+            SECRET_TASK,
+            "dev@example.invalid",
+            "ROOT CAUSE",
+            BRIEF_MARKER,
+        ],
+    );
+}
+
+#[test]
+fn on_tamma_ai_the_needs_debug_retry_carries_the_root_cause_hash_not_its_text() {
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    script_debug_hunt(&f.agent, "ROOT CAUSE: greet returns the wrong case.");
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    script_coding_rest(&f.agent, 0);
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let coding_run = run_of(&wf, "coding");
+    assert_eq!(coding_run["engine"], "brain");
+    assert_eq!(coding_run["status"], "completed", "{coding_run}");
+    assert_eq!(coding_run["answered_by"], "debug_handoff");
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["engine"], "brain");
+    assert_eq!(child["parent_run_id"], coding_run["run_id"]);
+    assert_eq!(child["status"], "completed");
+    // Green's retry read the root cause here; the server got its hash only.
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .rfind(|c| c.stage == coding::GREEN)
+        .unwrap();
+    assert!(green
+        .prompt
+        .contains("ROOT CAUSE: greet returns the wrong case."));
+    let answers: Vec<Value> = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .filter(|v| v["choice"] == "retry")
+        .collect();
+    assert_eq!(answers.len(), 1, "{answers:?}");
+    let answer = answers[0]["answer"].as_str().unwrap();
+    let hex = answer.strip_prefix("root cause document sha256:").unwrap();
+    assert_eq!(hex.len(), 64);
+    // The red counts the server got are the runner's (2), not the model's claim (99).
+    let red: Value = sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|s| serde_json::from_str::<Value>(s).ok())
+        .find(|v| v["coding"]["tests_written"].is_number())
+        .unwrap();
+    assert_eq!(red["coding"]["tests_written"], 2);
+    assert_eq!(red["coding"]["tests_failed"], 2);
+    assert!(red.get("tests_passed").is_none() || red["tests_passed"] != true);
+    assert_past_implement(&wf, &work);
+    assert_not_sent(
+        &sent,
+        &[
+            SECRET_TASK,
+            "ROOT CAUSE",
+            "greet_test",
+            "Design: greet",
+            "/home/",
+        ],
+    );
+    assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
+}
+
+#[test]
+fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    let f = fx();
+    let (brains, sent) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    // The cell spawned the child: its first step and token come with the spawn.
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spec = tamma_workflows::devruns::StartSpec {
+        labels: vec!["tamma:feature".into()],
+    };
+    let spawned = brains[1].start("srv", &ctx, &spec, 0).unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    let (status, token) = wf
+        .devrun_run_child(
+            DevChild {
+                start: start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+                remote_run_id: "run-1-coding-2".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+            },
+            &|| false,
+        )
+        .unwrap();
+    assert_eq!(status, "completed");
+    assert!(!token.is_empty());
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["engine"], "brain");
+    assert_eq!(run["remote_run_id"], "run-1-coding-2");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(stages[0], "design");
+    assert!(f.agent.calls()[0].prompt.contains(BRIEF_MARKER));
+    assert!(!contains(&state_bytes(&f.h), BRIEF_MARKER));
+    assert_not_sent(&sent, &["Greet the admin", "greet_test", "/home/"]);
+}
+
+/// Spawns a coding child on the fake cell (as an issue cycle on Tamma AI would) and drives it
+/// here, with `inject` as the server's answer to its first step.
+fn spawn_child(
+    f: &Fx,
+    wf: &Workflows,
+    brain: &FakeBrain,
+    remote: &str,
+    inject: Inject,
+) -> tamma_workflows::Result<(String, String)> {
+    use tamma_workflows::devruns::{DevBackend, DevChild, DevDecision};
+    script_coding_design_red(&f.agent);
+    let ctx = tamma_workflows::requirements::RunContext {
+        device_id: "d-1".into(),
+        thread_id: "t-1".into(),
+        project_id: None,
+        request_id: None,
+        origin: "issue".into(),
+    };
+    let spec = tamma_workflows::devruns::StartSpec { labels: vec![] };
+    let spawned = brain.start("srv", &ctx, &spec, 0).unwrap();
+    let DevDecision::Execute {
+        stage_id,
+        step_seq,
+        brief,
+        ..
+    } = spawned.decision
+    else {
+        panic!("not a step");
+    };
+    *brain.inject.lock().unwrap() = Some(inject);
+    wf.devrun_run_child(
+        DevChild {
+            start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+            remote_run_id: remote.into(),
+            token: spawned.token,
+            stage_id,
+            step_seq,
+            brief,
+        },
+        &|| false,
+    )
+}
+
+fn child_run(wf: &Workflows, remote: &str) -> Value {
+    devruns(wf)
+        .into_iter()
+        .find(|r| r["remote_run_id"] == remote)
+        .unwrap_or_else(|| panic!("no child {remote}"))
+}
+
+#[test]
+fn a_coding_child_stops_with_its_cycle_and_a_restart_ends_an_orphan_instead_of_driving_it() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    // The server does not take the first step's result: the child stops short, still open.
+    let err = spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Fail).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.STOPPED"));
+    let child = child_run(&wf, "run-1-coding-2");
+    assert_eq!(child["status"], "active");
+    drop(wf);
+
+    // After a restart nothing will collect the child's result (its parent on Tamma AI was
+    // interrupted): resume ends it and runs none of its steps.
+    let wf = f.open_on_brain(&brains);
+    let calls = f.agent.calls().len();
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    let child = get(&wf, child["run_id"].as_str().unwrap());
+    assert_eq!(child["status"], "cancelled", "{child}");
+    assert_eq!(f.agent.calls().len(), calls, "the orphan was not driven");
+
+    // The issue cycle that spawned a child stops: the child stops with it.
+    spawn_child(&f, &wf, &brains[1], "run-1-coding-3", Inject::Fail).unwrap_err();
+    assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "active");
+    wf.devrun_stop_child("wf-none", "run-1-coding-3").unwrap();
+    assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "cancelled");
+}
+
+#[test]
+fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let leak = "/home/dev/shop/src/secret.rs";
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-2",
+        Inject::Decide(DevDecision::Halt {
+            code: leak.into(),
+            message: "m".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(status, "halted");
+    assert_eq!(child_run(&wf, "run-1-coding-2")["outcome_code"], "halted");
+
+    let (status, _) = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-3",
+        Inject::Decide(DevDecision::Escalate {
+            stage_id: leak.into(),
+            reason_code: format!("Bad {leak}"),
+            message: "m".into(),
+        }),
+    )
+    .unwrap();
+    assert_eq!(status, "escalated");
+    assert_eq!(child_run(&wf, "run-1-coding-3")["outcome_code"], "unknown");
+
+    // A step this computer cannot name is never run: the run halts.
+    let err = spawn_child(
+        &f,
+        &wf,
+        &brains[1],
+        "run-1-coding-4",
+        Inject::Decide(DevDecision::Execute {
+            stage_id: format!("../{leak}"),
+            step_seq: 9,
+            brief: String::new(),
+            round: 0,
+        }),
+    )
+    .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.LOST"));
+    assert_eq!(
+        child_run(&wf, "run-1-coding-4")["outcome_code"],
+        "protocol_error"
+    );
+    assert_no_leaks(&f.h, &["/home/dev", "secret.rs", "Bad "]);
+}
+
+#[test]
+fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts() {
+    use tamma_workflows::devruns::DevChild;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let child = |stage: &str| DevChild {
+        start: start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+        remote_run_id: "run-1-coding-2".into(),
+        token: "tok".into(),
+        stage_id: stage.into(),
+        step_seq: 1,
+        brief: BRIEF_MARKER.into(),
+    };
+    let err = wf
+        .devrun_run_child(child("/home/dev/shop/secret.rs"), &|| false)
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.PROTOCOL"));
+    let err = wf.devrun_run_child(child("design"), &|| true).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.STOPPED"));
+    assert!(devruns(&wf).is_empty(), "nothing was recorded");
+    assert!(f.agent.calls().is_empty(), "no step ran");
+    assert!(!f
+        .h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.event_type.starts_with("DEVRUN.")));
+}

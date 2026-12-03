@@ -181,6 +181,33 @@ pub fn pick_folder_macos(options: &PickerOptions) -> Option<PathBuf> {
     panel.URL()?.to_file_path()
 }
 
+/// The native file panel, showing hidden folders (`~/.local/bin`), for choosing a program.
+#[cfg(target_os = "macos")]
+pub fn pick_file_macos(options: &PickerOptions) -> Option<PathBuf> {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
+    use objc2_foundation::NSURL;
+    let mtm = MainThreadMarker::new()?;
+    let panel = NSOpenPanel::openPanel(mtm);
+    panel.setCanChooseFiles(true);
+    panel.setCanChooseDirectories(false);
+    panel.setAllowsMultipleSelection(false);
+    panel.setCanCreateDirectories(false);
+    // A program is usually a link (`~/.local/bin/claude`): keep the link, not where it points,
+    // so an update that moves its target still works.
+    panel.setResolvesAliases(false);
+    panel.setShowsHiddenFiles(options.shows_hidden);
+    if let Some(start) = &options.start {
+        if let Some(url) = NSURL::from_directory_path(start) {
+            panel.setDirectoryURL(Some(&url));
+        }
+    }
+    if panel.runModal() != NSModalResponseOK {
+        return None;
+    }
+    panel.URL()?.to_file_path()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

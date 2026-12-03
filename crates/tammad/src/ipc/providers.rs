@@ -339,6 +339,16 @@ fn call(
         }
         "provider.acp.agents" => hub.acp_agents(),
         "provider.detect" => hub.detect(params::<DetectSpec>(raw)?),
+        // "Check again" in Settings, and the window coming back to the front: read the tool
+        // PATH again and log each tool whose result changed.
+        "provider.tools.refresh" => {
+            let force = raw
+                .as_ref()
+                .and_then(|v| v.get("force"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Ok(crate::tool_path::refresh(force))
+        }
         "provider.account.login.terminal" => {
             let p: LoginTerminalParams = params(raw)?;
             let Some(launch) = hub

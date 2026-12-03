@@ -34,6 +34,7 @@
     "allow-set-project-completed",
     "allow-task-focus",
     "allow-pick-account-folder",
+    "allow-pick-tool-binary",
     "allow-inherited-account-folders",
     "allow-daemon-call",
     "allow-gh-cli-status",

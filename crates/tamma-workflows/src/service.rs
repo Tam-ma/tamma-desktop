@@ -271,6 +271,13 @@ pub struct Workflows {
     /// Cancelled debug and coding runs whose waiter wakes once the run's driver stops: the
     /// driver's run id → (the work run, the coding run) to wake. Changed only under `driving`.
     pub(crate) devrun_wake_on_exit: Mutex<HashMap<String, WakeTargets>>,
+    /// The step briefs of debug and coding runs on Tamma AI, by run id: RAM only (a server
+    /// directive's brief is never stored); after a restart the local policy's brief stands in.
+    pub(crate) dev_briefs: Mutex<HashMap<String, String>>,
+    /// Issue-cycle coding children this process is driving, by `work id \n work stage` → a
+    /// stop was asked. A child row that is not here after a restart is an orphan (its parent
+    /// on Tamma AI was interrupted) and `devruns.resume` ends it.
+    pub(crate) live_children: Mutex<HashMap<String, bool>>,
     pub(crate) project_folder: Mutex<Option<ProjectFolder>>,
     /// The folder of a project that is still registered (no fallback to past runs).
     pub(crate) registered_project: Mutex<Option<ProjectFolder>>,
@@ -291,6 +298,10 @@ pub struct Workflows {
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
     pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
+    /// Requirements runs whose server-side cancel is being sent right now → "asked again
+    /// meanwhile". An overlapping resume or a newer token marks the run instead of sending the
+    /// same cancel twice; the sender goes round again with the token stored then.
+    pub(crate) requirements_cancels_in_flight: Mutex<HashMap<String, bool>>,
     /// The Brain's `desktop-debug` and `desktop-coding` backends (installed when signed in).
     pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
 }
@@ -319,6 +330,8 @@ impl Workflows {
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
             devrun_wake_on_exit: Mutex::new(HashMap::new()),
+            dev_briefs: Mutex::new(HashMap::new()),
+            live_children: Mutex::new(HashMap::new()),
             project_config: Mutex::new(None),
             role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
@@ -335,6 +348,7 @@ impl Workflows {
                 crate::orc::peer::LocalOnlyPeerTransport::default(),
             )),
             requirements_brain: Mutex::new(None),
+            requirements_cancels_in_flight: Mutex::new(HashMap::new()),
             dev_brain: Mutex::new(Vec::new()),
         })
     }

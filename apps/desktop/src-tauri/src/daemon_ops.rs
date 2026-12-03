@@ -523,6 +523,11 @@ pub enum DaemonOp {
         #[serde(default)]
         binary: Option<String>,
     },
+    /// Reads the tool PATH again ("Check again", or the window coming back to the front).
+    ProviderToolsRefresh {
+        #[serde(default)]
+        force: bool,
+    },
     ProviderLoginTerminalStart {
         instance_id: String,
         #[serde(default)]
@@ -2426,6 +2431,10 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             }
             "provider.detect"
         }
+        DaemonOp::ProviderToolsRefresh { force } => {
+            m.insert("force".into(), json!(force));
+            "provider.tools.refresh"
+        }
         DaemonOp::ProviderLoginTerminalStart {
             instance_id,
             rows,
@@ -4016,6 +4025,48 @@ pub async fn pick_account_folder(
     }
 }
 
+/// "Choose the file…" for a tool Tamma didn't find: the person picks the program. Only a path
+/// comes back; it is saved through `provider_account_update` like a typed one (Desktop only).
+#[tauri::command]
+pub async fn pick_tool_binary(
+    app: tauri::AppHandle,
+) -> Result<Option<std::path::PathBuf>, CommandError> {
+    let options = crate::account_env::picker_options(&std::env::vars_os().collect::<Vec<_>>());
+    // The native panel can show hidden folders such as `~/.local/bin`; the dialog plugin cannot.
+    #[cfg(target_os = "macos")]
+    {
+        let (send, recv) = tokio::sync::oneshot::channel();
+        app.run_on_main_thread(move || {
+            let _ = send.send(crate::account_env::pick_file_macos(&options));
+        })
+        .map_err(|e| CommandError {
+            code: "DIALOG.OPEN".into(),
+            message: e.to_string(),
+        })?;
+        recv.await.map_err(|_| picker_closed())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        use tauri_plugin_dialog::DialogExt;
+        let (send, recv) = tokio::sync::oneshot::channel();
+        let mut dialog = app.dialog().file();
+        if let Some(start) = options.start {
+            dialog = dialog.set_directory(start);
+        }
+        dialog.pick_file(move |file| {
+            let _ = send.send(file);
+        });
+        let file = recv.await.map_err(|_| picker_closed())?;
+        file.map(|f| {
+            f.into_path().map_err(|e| CommandError {
+                code: "DIALOG.PATH".into(),
+                message: e.to_string(),
+            })
+        })
+        .transpose()
+    }
+}
+
 fn picker_closed() -> CommandError {
     CommandError {
         code: "DIALOG.CLOSED".into(),
@@ -4413,6 +4464,10 @@ mod tests {
             (
                 json!({"op": "provider_detect", "driver": "claudeAgent"}),
                 "provider.detect",
+            ),
+            (
+                json!({"op": "provider_tools_refresh", "force": true}),
+                "provider.tools.refresh",
             ),
             (
                 json!({"op": "provider_login_terminal_start", "instance_id": "claude-main", "rows": 24, "cols": 80}),

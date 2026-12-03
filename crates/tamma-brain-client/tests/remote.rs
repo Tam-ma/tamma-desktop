@@ -1168,6 +1168,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                     split: Some(false),
                     clarity: Some(TITLE_CANARY.into()),
                     child_count: None,
+                    cause_unknown: None,
                 }),
                 _ => Some(TriageReceipt {
                     kind: Some(BODY_CANARY.into()),

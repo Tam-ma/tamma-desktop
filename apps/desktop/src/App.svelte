@@ -14,6 +14,7 @@
   import { Pane, PaneGroup, PaneResizer } from "paneforge";
   import { openExternal } from "./lib/shell/open-external";
   import { wireEffects } from "./lib/app-effects";
+  import { onWindowFocus } from "./lib/components/settings/providers/toolRefresh";
   import CenterCanvas from "./lib/components/canvas/CenterCanvas.svelte";
   import LeftNav from "./lib/components/nav/LeftNav.svelte";
   import RightPane from "./lib/components/right/RightPane.svelte";
@@ -116,7 +117,11 @@
       if (!loadProgress(storage).finished) ui.openView("welcome");
     }
     void daemon.start(transport ?? selectTransport());
+    // A tool installed while Tamma was in the background is found when it comes back.
+    const onFocus = () => onWindowFocus();
+    window.addEventListener("focus", onFocus);
     return () => {
+      window.removeEventListener("focus", onFocus);
       offEffects();
       offChrome();
       daemon.stop();
