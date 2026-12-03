@@ -227,8 +227,8 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Second launches (and their deep links, forwarded by the single-instance
-/// plugin's `deep-link` feature) focus the existing instance.
+/// Second launches on the same Tamma home (their deep links already handed to the
+/// deep-link plugin by [`crate::single_instance`]) focus the existing instance.
 pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _cwd: String) {
     ipc::show_main_window(app);
 }
