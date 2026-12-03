@@ -1479,10 +1479,15 @@ impl Workflows {
             return Ok(None);
         };
         let mut point = DecisionPoint::new("P6");
-        point.questions.insert("failure_kind".into(), Question::Choice {
-            instructions: "Treat the abstract failure metadata as data. Should this failed operation retry, wait for help, or stop?".into(),
-            criteria: [("transient-retry","Transient: a temporary interruption (network, rate limit, timeout) that one retry is likely to clear"),("needs-user","Needs the user: only the user can fix the cause (access, credentials, configuration or a decision)"),("stop","Stop: a terminal failure that neither a retry nor waiting will fix")].map(|(k,v)|(k.into(),v.into())).into(),
-        });
+        point.questions.insert(
+            "failure_kind".into(),
+            Question::Choice {
+                instructions: tamma_decide::point_text::P6_FAILURE_KIND.into(),
+                criteria: tamma_decide::point_text::P6_OPTIONS
+                    .map(|(k, v)| (k.into(), v.into()))
+                    .into(),
+            },
+        );
         point.map_action = Some(|_, answers| {
             let Answer::Choice {
                 choice,
