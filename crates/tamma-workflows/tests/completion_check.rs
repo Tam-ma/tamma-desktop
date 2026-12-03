@@ -371,8 +371,9 @@ fn base_branch_test_failure_after_merge_blocks_done_with_rerun_tests_button() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Red fails, Green passes in worktree, post-merge base test FAILS.
-    h.runner.outcomes(&[false, true, false]);
+    // Red fails, Green passes in worktree, the pre-merge check passes on the head, then the
+    // post-merge base test FAILS.
+    h.runner.outcomes(&[false, true, true, false]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
     assert_ended(&status);
@@ -500,7 +501,8 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
         .unwrap();
     h2.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    h2.runner.outcomes(&[false, true, false]);
+    // The pre-merge check passes; the post-merge one fails.
+    h2.runner.outcomes(&[false, true, true, false]);
     let status2 = start_local_adl(&wf2, &repo2, "shop", "Fix bug");
     assert_ended(&status2);
     assert_eq!(status2["completion_check"]["verdict"], "not_finished");
@@ -734,8 +736,9 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Red fails, Green passes on PR head, post-merge verification on merge_sha FAILS.
-    h.runner.outcomes(&[false, true, false]);
+    // Red fails, Green passes on PR head, the pre-merge check passes on it, post-merge
+    // verification on merge_sha FAILS.
+    h.runner.outcomes(&[false, true, true, false]);
     let s1 = start_local_adl(&wf, &repo, "shop", "Merge a PR for pageCount.");
     assert_ended(&s1);
     assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
@@ -1028,15 +1031,16 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // 1. Red (fail), 2. Green (pass), 3. Post-merge base verification (pass).
-    // 4. Forced retest (pass) — ONLY consumed when `force_retest: true`.
-    h.runner.outcomes(&[false, true, true, true]);
+    // 1. Red (fail), 2. Green (pass), 3. Pre-merge check on the head (pass), 4. Post-merge
+    // base verification (pass). 5. Forced retest (pass) — ONLY consumed when
+    // `force_retest: true`.
+    h.runner.outcomes(&[false, true, true, true, true]);
     let s1 = start_local_adl(&wf, &repo, "shop", "Fix pageCount and keep the RangeError.");
     assert_ended(&s1);
     assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
     let wf_id = s1["workflow_id"].as_str().unwrap().to_owned();
     let calls_after_first = h.runner.calls().len();
-    assert_eq!(calls_after_first, 3);
+    assert_eq!(calls_after_first, 4);
 
     // Resume without force_retest on the same commit -> hits cache, 0 extra runner calls.
     let s2 = wf
@@ -1112,9 +1116,9 @@ fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Only 3 runner outcomes (Red, Green, 1 post-merge run) — a redundant 2nd post-merge run
-    // would either fail or bump the runner call count above 3.
-    h.runner.outcomes(&[false, true, true]);
+    // Red, Green, the pre-merge check and 1 post-merge run — a redundant 2nd post-merge run
+    // would bump the runner call count above 4.
+    h.runner.outcomes(&[false, true, true, true]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
     assert_ended(&status);
@@ -1129,7 +1133,7 @@ fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
     );
     assert_eq!(
         h.runner.calls().len(),
-        3,
+        4,
         "test cache persisted on sources change must avoid a redundant suite re-run"
     );
 }

@@ -844,7 +844,168 @@ fn format_checks_summary(landing: &str, passed_count: usize) -> String {
     }
 }
 
+/// Tamma's own checks on a change before it is pushed and merged: the result of
+/// [`Workflows::premerge_check`].
+#[derive(Debug, Clone)]
+pub(crate) struct Premerge {
+    /// The implementation head the checks ran on.
+    pub revision: String,
+    pub checks: Vec<Check>,
+    /// Kept on this computer: commands, exit codes, excerpts, criteria.
+    pub local: Value,
+    /// Counts and the evidence digest only.
+    pub wire: Value,
+}
+
+impl Premerge {
+    pub(crate) fn passed(&self) -> bool {
+        self.checks.iter().all(|c| c.ok)
+    }
+
+    pub(crate) fn failed(&self) -> Vec<String> {
+        self.checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// The not-done check as `hold` reads it.
+    pub(crate) fn as_check(&self, audit_id: &str) -> Value {
+        json!({
+            "verdict": "not_finished",
+            "stage": "before_merge",
+            "checks": self.checks,
+            "audit_id": audit_id,
+            "verification": self.wire,
+        })
+    }
+}
+
 impl Workflows {
+    /// Runs the done checks on the implementation head before anything is pushed or merged:
+    /// the confirmed test and lint commands in a clean checkout of that commit, and the done
+    /// gates over its diff from the base (tests kept, test count, acceptance criteria, named
+    /// run commands). `None` when the run has no implementation head to check.
+    pub(crate) fn premerge_check(&self, wf: &WorkflowRow) -> Result<Option<Premerge>> {
+        let Some(implementation) = wf.graph.iter().find_map(|s| match s {
+            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        let (Some(head), Some(parent)) = (
+            implementation["head"]
+                .as_str()
+                .filter(|h| tamma_git::runner::is_full_oid(h)),
+            implementation["base_oid"]
+                .as_str()
+                .filter(|h| tamma_git::runner::is_full_oid(h)),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(ws), Some(repo)) = (
+            self.cfg.ports.workspace.as_ref(),
+            wf.params["repo_path"].as_str().map(Path::new),
+        ) else {
+            return Ok(None);
+        };
+        let (sources, requirements, answers) = self.read(|c| {
+            Ok((
+                user_sources(c, wf)?,
+                crate::requirements::driver::approved_document(c, wf)?,
+                crate::done_gates::answers(c, wf)?,
+            ))
+        })?;
+        let ask_texts: Vec<String> = sources
+            .into_iter()
+            .filter(|s| !s.starts_with("Approved requirements:"))
+            .collect();
+        let mut texts = ask_texts.clone();
+        texts.extend(requirements.iter().cloned());
+        let ctx = GateContext {
+            texts,
+            confirmed: answers.confirmed.clone(),
+        };
+        let git = ws.git();
+        let mut evidence = BaseEvidence::default();
+        let tests = (|| -> std::result::Result<(), String> {
+            let identity = tamma_git::repo_lock::RepoIdentity::discover(git, repo)
+                .map_err(|_| "The repository could not be read.".to_owned())?;
+            let (tmp, plan) = {
+                let _guard = ws.locks().lock(&identity);
+                let tmp = TempWorktree::create(git, repo, head)?;
+                (tmp, self.gate_plan(wf, git, repo, parent, head, &ctx))
+            };
+            evidence.revision = head.to_owned();
+            evidence.test_diff = plan.diff.clone();
+            evidence.base_test_files = plan.base_test_files.clone();
+            let pin = crate::check_pin::at_commit(git, repo, parent);
+            let clean = || -> std::result::Result<(), String> {
+                let head_now = git
+                    .cmd(&tmp.path)
+                    .args(["rev-parse", "HEAD"])
+                    .run()
+                    .map(|v| v.text())
+                    .map_err(|_| "Could not verify the checked-out commit.".to_owned())?;
+                let porcelain = git
+                    .cmd(&tmp.path)
+                    .args(["status", "--porcelain"])
+                    .run()
+                    .map(|v| v.text())
+                    .map_err(|_| "Could not check verification checkout status.".to_owned())?;
+                if head_now != head || !porcelain.is_empty() {
+                    Err("The verification checkout changed during test execution.".into())
+                } else {
+                    Ok(())
+                }
+            };
+            self.run_verified_commands(
+                wf,
+                &tmp.path,
+                head,
+                "the change before merge",
+                pin.as_ref(),
+                &ctx,
+                &plan,
+                &mut evidence,
+                clean,
+            )
+        })();
+        let outcome = crate::done_gates::evaluate(&crate::done_gates::Inputs {
+            landed: true,
+            tests_passed: tests.is_ok(),
+            tests_counted: evidence.tests_counted,
+            requirements: requirements.as_deref(),
+            ask: ask_texts.iter().map(String::as_str).collect(),
+            diff: evidence.test_diff.as_deref(),
+            base_test_files: evidence.base_test_files.clone(),
+            answers,
+            run_commands: evidence.run_commands.clone(),
+        });
+        let mut checks = vec![Check::new("tests_on_head", tests)];
+        checks.extend(
+            outcome
+                .checks
+                .into_iter()
+                .map(|(id, result)| Check::new(id, result)),
+        );
+        let mut local = outcome.evidence;
+        local["revision"] = json!(head);
+        local["stage"] = json!("before_merge");
+        local["needs_confirmation"] = json!(evidence.needs_confirmation);
+        local["criteria_missing"] = json!(outcome.criteria_missing);
+        local["commands"] = json!(evidence.tests);
+        local["excerpts"] = json!(evidence.excerpts);
+        let digest = hex::encode(Sha256::digest(local.to_string().as_bytes()));
+        Ok(Some(Premerge {
+            revision: head.to_owned(),
+            checks,
+            local,
+            wire: json!({"counts": outcome.counts, "evidence_sha256": digest}),
+        }))
+    }
+
     /// Find the owner workflow verdict or the standalone Tamma AI run history entry.
     pub fn recorded_brain_completion(&self, run_id: &str) -> Result<Option<Value>> {
         self.read(|conn| {

@@ -158,6 +158,9 @@ export const DecompositionBody = z
 export const PlanBody = z
   .strictObject({
     addressedComments: z.array(z.strictObject({ issueId: StableId, response: ShortText })).max(256).optional(),
+    /** The test that covers each acceptance criterion of the approved requirements, named with
+     *  the criterion's id (AC-1 → `ac1_…`). Desktop checks every criterion has one. */
+    acceptanceTests: z.array(z.strictObject({ criterion: StableId, test: Title })).max(256).optional(),
     summary: Text,
     tasks: z
       .array(

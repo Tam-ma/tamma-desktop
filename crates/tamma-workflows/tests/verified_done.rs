@@ -354,7 +354,8 @@ fn tests_and_lint_run_on_the_landed_commit_and_their_evidence_stays_here() {
         .collect();
     assert_eq!(kinds, ["test", "lint"], "{ev}");
     assert!(commands.iter().all(|c| c["exit_code"] == 0), "{ev}");
-    // Both ran in a checkout of the landed commit, not the run's worktree.
+    // Both ran in a clean checkout of the change before merge, then of the landed commit,
+    // never in the run's worktree.
     let landed: Vec<Vec<String>> = h
         .runner
         .calls()
@@ -362,7 +363,15 @@ fn tests_and_lint_run_on_the_landed_commit_and_their_evidence_stays_here() {
         .filter(|(dir, _)| dir.to_string_lossy().contains("tamma-verify-"))
         .map(|(_, argv)| argv)
         .collect();
-    assert_eq!(landed, [vec!["cargo", "test"], vec!["cargo", "clippy"]]);
+    assert_eq!(
+        landed,
+        [
+            vec!["cargo", "test"],
+            vec!["cargo", "clippy"],
+            vec!["cargo", "test"],
+            vec!["cargo", "clippy"]
+        ]
+    );
     assert_eq!(
         ev["excerpts"][0]["excerpt"],
         "test result: ok. 1 passed; 0 failed"
@@ -382,8 +391,9 @@ fn a_test_failing_on_the_landed_commit_is_not_done_although_the_model_says_done(
     let wf = open(&h);
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Red fails, green passes, then the test fails on the landed commit.
-    h.runner.outcomes(&[false, true, false]);
+    // Red fails, green passes, the check before merge passes, then the test fails on the
+    // landed commit.
+    h.runner.outcomes(&[false, true, true, false]);
     let s = start(&h, &wf, &repo, Start::default());
     // ClaimsDone said every item and task is done; the run is still not done.
     assert!(s["completion_check"]["asked_items"]
@@ -424,6 +434,7 @@ fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
         &[("package.json", r#"{"scripts":{"test":"echo ok"}}"#)],
     );
     h.runner.outcomes(&[false, true]);
+    let main_before = git(&repo, &["rev-parse", "HEAD"]);
     let npm_test = json!(["npm", "run", "test"]);
     let s = start(
         &h,
@@ -435,13 +446,19 @@ fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
             ..Default::default()
         },
     );
-    let calls = h.runner.calls().len();
-    assert_eq!(
-        calls, 2,
-        "the edited check did not run on the landed commit"
-    );
-    not_done(&h, &wf, &s, &["tests_on_base"]);
-    assert!(check(&s, "tests_on_base")["reason"]
+    let checked = |h: &Harness| {
+        h.runner
+            .calls()
+            .iter()
+            .filter(|(dir, _)| dir.to_string_lossy().contains("tamma-verify-"))
+            .count()
+    };
+    assert_eq!(checked(&h), 0, "the edited check never ran as Tamma's check");
+    // Held before merge, after its one automatic fix round: nothing was merged.
+    not_done(&h, &wf, &s, &["tests_on_head"]);
+    assert_eq!(s["completion_check"]["stage"], "before_merge", "{s}");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), main_before);
+    assert!(check(&s, "tests_on_head")["reason"]
         .as_str()
         .unwrap()
         .contains("confirm"));
@@ -461,7 +478,8 @@ fn a_check_script_the_change_edited_runs_only_after_a_person_confirms_it() {
         "request_revision",
         "Confirm the new test script.",
     );
-    assert_eq!(h.runner.calls().len(), calls + 1);
+    // It runs before the merge and again on the landed commit.
+    assert_eq!(checked(&h), 2);
     all_done(&after);
 }
 
@@ -706,7 +724,8 @@ fn a_named_run_command_runs_on_the_landed_commit_under_the_same_confirmation_rul
             },
         );
         all_done(&s);
-        assert_eq!(ran_deploy(&h), 1);
+        // Before merge, then on the landed commit.
+        assert_eq!(ran_deploy(&h), 2);
         let ev = evidence(&h, &id_of(&s));
         assert_eq!(ev["run_commands"][0]["state"], "passed", "{ev}");
         assert_eq!(ev["run_commands"][0]["exit_code"], 0);
@@ -718,7 +737,8 @@ fn a_named_run_command_runs_on_the_landed_commit_under_the_same_confirmation_rul
         let wf = open(&h);
         h.implementer
             .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-        h.runner.outcomes(&[false, true, true, false]);
+        // Before merge both pass; on the landed commit the test passes and the command fails.
+        h.runner.outcomes(&[false, true, true, true, true, false]);
         let s = start(
             &h,
             &wf,
@@ -752,7 +772,7 @@ fn a_named_run_command_runs_on_the_landed_commit_under_the_same_confirmation_rul
         not_done(&h, &wf, &s, &["run_command"]);
         assert_eq!(ran_deploy(&h), 0);
         let after = answer(&wf, &id_of(&s), "request_revision", "confirm");
-        assert_eq!(ran_deploy(&h), 1);
+        assert_eq!(ran_deploy(&h), 2);
         all_done(&after);
     }
     // Confirmed, but the change edited the file the script runs: it waits for a person.
@@ -812,7 +832,7 @@ fn re_running_the_tests_from_the_card_checks_again_and_can_finish_the_run() {
     let wf = open(&h);
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    h.runner.outcomes(&[false, true, false, true]);
+    h.runner.outcomes(&[false, true, true, false, true]);
     let s = start(&h, &wf, &repo, Start::default());
     let task = not_done(&h, &wf, &s, &["tests_on_base"]);
     let after = wf

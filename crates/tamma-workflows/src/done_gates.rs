@@ -139,6 +139,79 @@ pub(crate) fn names_criterion(id: &str, text: &str) -> bool {
     criterion_pattern(id).is_some_and(|re| re.is_match(text))
 }
 
+/// The test name a criterion's acceptance test takes by convention: `AC-1` → `ac1`.
+pub(crate) fn criterion_test_prefix(id: &str) -> String {
+    id.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// What a plan must say about the approved requirements (`doc`): every acceptance criterion
+/// has an entry in `acceptanceTests` whose test is named with the criterion's id, and no entry
+/// names a criterion the requirements do not have. Each problem is a repairable violation.
+pub(crate) fn plan_acceptance_violations(
+    doc: &str,
+    plan: &Value,
+) -> Vec<crate::documents::Violation> {
+    use crate::documents::Violation;
+    let criteria = acceptance_criteria(doc);
+    if criteria.is_empty() {
+        return Vec::new();
+    }
+    let planned: Vec<(&str, &str)> = plan["acceptanceTests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["criterion"].as_str().unwrap_or_default(),
+                e["test"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    let same = |a: &str, b: &str| criterion_test_prefix(a) == criterion_test_prefix(b);
+    let mut out = Vec::new();
+    for c in &criteria {
+        let entries: Vec<&(&str, &str)> = planned.iter().filter(|(id, _)| same(id, &c.id)).collect();
+        if entries.is_empty() {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_MISSING",
+                "/acceptanceTests".into(),
+                format!(
+                    "Acceptance criterion {} has no planned test. Add {{\"criterion\": \"{}\", \"test\": \"{}_…\"}} to acceptanceTests and a task that writes that test.",
+                    c.id,
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        } else if !entries.iter().any(|(_, test)| names_criterion(&c.id, test)) {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_UNNAMED",
+                "/acceptanceTests".into(),
+                format!(
+                    "The planned test for {} must carry its id in its name, for example {}_….",
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        }
+    }
+    for (i, (id, _)) in planned.iter().enumerate() {
+        if !criteria.iter().any(|c| same(id, &c.id)) {
+            out.push(Violation::new(
+                "PLAN.UNKNOWN_CRITERION",
+                format!("/acceptanceTests/{i}/criterion"),
+                format!("The approved requirements have no acceptance criterion {id}."),
+                true,
+            ));
+        }
+    }
+    out
+}
+
 fn number_word(w: &str) -> Option<u32> {
     Some(match w.to_ascii_lowercase().as_str() {
         "a" | "an" | "one" => 1,
@@ -1026,8 +1099,14 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
 
 /// Holds a run whose completion check did not pass: it waits for the person with a not-done
 /// question instead of completing. The thread, the events and the run's status say
-/// "Not done: <checks>". Returns the message.
-pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) -> Result<String> {
+/// "Not done: <checks>". Returns the Orchestrator's wake-up to dispatch once the transaction
+/// commits ([`crate::orc::run_not_done`]).
+pub(crate) fn hold(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
     let mut failed: Vec<String> = check["checks"]
         .as_array()
         .into_iter()
@@ -1154,8 +1233,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
             params![occ, now, wf.workflow_id],
         )?;
     }
-    crate::orc::run_not_done(tx, wf, &message, now)?;
-    Ok(message)
+    crate::orc::run_not_done(tx, wf, &message, now)
 }
 
 fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
