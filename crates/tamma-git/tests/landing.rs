@@ -235,7 +235,7 @@ fn a_base_paused_mid_bisect_is_still_checked_out() {
     assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
 }
 
-// ---- #217: fast-forwarding the project root when the automation level allows a local merge.
+// ---- #217: fast-forwarding the project root once the local merge is allowed.
 
 impl Fx {
     /// Undoes the fixture's unsaved edit so the root is clean (its untracked `notes.txt` stays).
@@ -363,13 +363,13 @@ fn an_untracked_file_in_the_way_stops_and_is_left_alone() {
 }
 
 #[test]
-fn without_the_automation_level_a_clean_root_still_waits() {
+fn without_an_allowed_merge_a_clean_root_still_waits() {
     let fx = Fx::new();
     fx.clean_root();
     let (_, head) = fx.work("w1", "refs/heads/main");
     let before = fx.root_bytes();
 
-    // `land_local` is what landing uses below the local-merge level: unchanged from #199.
+    // `land_local` is what landing uses when the merge was not allowed: unchanged from #199.
     let landing = fx.ws.land_local(&fx.repo, "main", &head).unwrap();
     assert_eq!(landing, Landing::ReadyToMerge);
     assert_eq!(fx.root_bytes(), before);

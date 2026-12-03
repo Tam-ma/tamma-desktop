@@ -1084,8 +1084,8 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": ["node", "--test"]}),
     )
     .await;
-    // An uncommitted edit to a tracked file the work does not touch: even at full automation
-    // the root is not fast-forwarded (#217), so the run waits for the person to merge.
+    // An uncommitted edit to a tracked file the work does not touch: although the merge is
+    // allowed, the root is not fast-forwarded (#217), so the run waits for the person to merge.
     std::fs::write(
         repo.join("original.test.js"),
         "require('assert').equal(require('./sum')(1,2),3);\n",

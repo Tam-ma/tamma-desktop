@@ -4281,7 +4281,7 @@ impl Workflows {
                 .and_then(|s| s.lines().next())
                 .map_or_else(|| format!("Resolve {}", wf.issue_id), str::to_owned),
             previous,
-            merge_automated: false,
+            merge_allowed: false,
         };
         let now = self.now();
         let skipped = self
@@ -4306,14 +4306,9 @@ impl Workflows {
                 return Ok(step);
             }
         }
-        // A local merge may fast-forward the project root only when the automation level
-        // itself allows the merge (the gate above), not when a person approved it below that
-        // level (#217).
-        req.merge_automated = action_key == "effect:forge.pr.merge"
-            && self
-                .read(|c| crate::policy::decide(c, action_key))?
-                .decision
-                == Decision::Automated;
+        // A local merge may fast-forward the project root once the merge gate above allowed
+        // it: the automation level, or a person who approved the merge (#217).
+        req.merge_allowed = action_key == "effect:forge.pr.merge";
         let enrich = |mut v: Value| {
             if let Some(obj) = v.as_object_mut() {
                 if let Some(wt_id) = &req.worktree_id {

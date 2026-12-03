@@ -245,10 +245,10 @@ impl Forge for WorkflowForge {
             pr_prev.is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
         if req.action_key == "effect:forge.pr.merge" && !is_pr_merge {
             // The base ref moves only when nothing has it checked out. The one write in the
-            // person's checkout (#217): when the automation level allows the merge and the
+            // person's checkout (#217): when the merge gate allowed the merge and the
             // project root has the base checked out, clean, the root fast-forwards with
             // `git merge --ff-only`. Otherwise the work waits on its own branch.
-            let (landing, root) = if req.merge_automated {
+            let (landing, root) = if req.merge_allowed {
                 ws.land_local_into_root(repo, base, head)
             } else {
                 ws.land_local(repo, base, head).map(|l| (l, None))
@@ -560,7 +560,7 @@ mod tests {
                 head: Some(head_oid.clone()),
                 title: "Ship feature".into(),
                 previous: Some(json!({"mode": "local"})),
-                merge_automated: false,
+                merge_allowed: false,
             })
         };
         std::fs::write(repo.join("README.md"), "unsaved\n").unwrap();
@@ -598,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn an_automated_local_merge_fast_forwards_a_clean_root() {
+    fn an_allowed_local_merge_fast_forwards_a_clean_root() {
         let PrModeFixture {
             _dir,
             repo,
@@ -612,7 +612,7 @@ mod tests {
         } = setup_pr_mode();
         let git = ws.git();
         let short = branch.trim_start_matches("refs/heads/").to_owned();
-        let merge = |merge_automated: bool| {
+        let merge = |merge_allowed: bool| {
             forge.perform(&EffectRequest {
                 repo_path: Some(repo.clone()),
                 project_id: "proj-1".into(),
@@ -625,11 +625,11 @@ mod tests {
                 head: Some(head_oid.clone()),
                 title: "Ship feature".into(),
                 previous: Some(json!({"mode": "local"})),
-                merge_automated,
+                merge_allowed,
             })
         };
 
-        // Below the local-merge level, a clean root still waits, as in #199.
+        // Without an allowed merge, a clean root still waits, as in #199.
         let out = merge(false).unwrap();
         assert_eq!(out["ready_to_merge"], true, "{out}");
         assert!(out.get("root_fast_forward").is_none(), "{out}");
@@ -666,8 +666,11 @@ mod tests {
         assert!(out.get("ready_to_merge").is_none(), "{out}");
         assert_eq!(out["root_fast_forward"], json!({"fast_forwarded": true}));
         assert_eq!(git.head(&repo).unwrap().as_deref(), Some(head_oid.as_str()));
+        // Checked out by Git, so `core.autocrlf` may have turned the line ending into CRLF.
         assert_eq!(
-            std::fs::read_to_string(repo.join("change.txt")).unwrap(),
+            std::fs::read_to_string(repo.join("change.txt"))
+                .unwrap()
+                .replace("\r\n", "\n"),
             "feature\n"
         );
     }
@@ -706,7 +709,7 @@ mod tests {
                 "pushed": branch,
                 "head": head_oid,
             })),
-            merge_automated: false,
+            merge_allowed: false,
         };
         let pr_out = forge.perform(&pr_req).unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
@@ -724,7 +727,7 @@ mod tests {
             head: Some(head_oid.clone()),
             title: "Ship feature".into(),
             previous: Some(pr_out),
-            merge_automated: false,
+            merge_allowed: false,
         };
         let merge_out = forge.perform(&merge_req).unwrap();
         assert_eq!(
@@ -786,7 +789,7 @@ mod tests {
                     "pushed": branch,
                     "head": head_oid,
                 })),
-                merge_automated: false,
+                merge_allowed: false,
             })
             .unwrap();
         let pr_number = pr_out["pr"]["number"].as_u64().unwrap();
@@ -806,7 +809,7 @@ mod tests {
                 head: Some(head_oid.clone()),
                 title: "Ship feature".into(),
                 previous: Some(pr_out),
-                merge_automated: false,
+                merge_allowed: false,
             })
             .unwrap_err();
         assert!(

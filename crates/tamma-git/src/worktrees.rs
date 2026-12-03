@@ -232,10 +232,11 @@ impl Workspace {
 
     /// [`Self::land_local`], except that when only the project root (the checkout at `repo`)
     /// has `base` checked out, the root is fast-forwarded with `git merge --ff-only`. This is
-    /// the one place Tamma writes in the person's checkout (#217), and only when the
-    /// automation level allows a local merge. Every condition is checked right before the
-    /// merge: the root's HEAD is on `base` with no merge, rebase, cherry-pick, revert or
-    /// bisect in progress; no tracked file is changed; and `base` is an ancestor of `new`.
+    /// the one place Tamma writes in the person's checkout (#217), and only once the merge
+    /// gate allowed the local merge (the automation level, or a person's approval). Every
+    /// condition is checked right before the merge: the root's HEAD is on `base` with no
+    /// merge, rebase, cherry-pick, revert or bisect in progress; no tracked file is changed;
+    /// and `base` is an ancestor of `new`.
     /// Nothing is stashed, reset, checked out, cleaned or forced: when Git refuses (an
     /// untracked file in the way), the work waits on its branch as with [`Self::land_local`].
     ///
