@@ -162,7 +162,10 @@ fn task_respond_escalate_resolves_opens_needs_you_card_and_resumes() {
         )
         .unwrap();
     assert_eq!(resumed["resumed"], true);
-    assert_eq!(resumed["workflow"]["status"], "completed");
+    common::assert_ended(&common::status(
+        &wf,
+        resumed["workflow"]["workflow_id"].as_str().unwrap(),
+    ));
 
     let accepted = h.events_of("DOCUMENT.ACCEPT.RECORDED");
     assert!(
@@ -334,7 +337,7 @@ fn reconciled_pr_merge_after_restart_cleans_up_worktree_and_branch() {
     let report = wf.recover().unwrap();
     assert_eq!(report["resumed"].as_array().unwrap().len(), 1, "{report}");
     let status = wf.workflow_status(json!({"workflow_id": wf_id})).unwrap();
-    assert_eq!(status["status"], "completed", "{status}");
+    common::assert_ended(&status);
     assert_eq!(
         *forge.merge_calls.lock().unwrap(),
         1,

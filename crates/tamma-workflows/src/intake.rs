@@ -1234,7 +1234,7 @@ impl Workflows {
         let (ready, resumed): (Vec<String>, Vec<(String, String)>) = self.read(|c| {
             let mut stmt = c.prepare(
                 "SELECT i.workflow_id FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
-                 WHERE i.state IN ('running', 'awaiting_check') AND w.status = 'completed'
+                 WHERE i.state IN ('running', 'awaiting_check') AND (w.status = 'completed' OR (w.status = 'escalated' AND json_extract(w.escalation, '$.code') = 'not_done'))
                    AND json_extract(w.outputs, '$.completion_check.verdict') IS NOT NULL",
             )?;
             let ready = stmt
@@ -1244,7 +1244,8 @@ impl Workflows {
             let mut stmt = c.prepare(
                 "SELECT i.intake_id, w.status FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                  WHERE i.state IN ('not_done', 'stopped')
-                   AND w.status IN ('running', 'waiting', 'escalated')",
+                   AND w.status IN ('running', 'waiting', 'escalated')
+                   AND COALESCE(json_extract(w.escalation, '$.code'), '') != 'not_done'",
             )?;
             let resumed = stmt
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -1351,7 +1352,7 @@ impl Workflows {
                             json_extract(w.outputs, '$.completion_check.verdict')
                      FROM intakes i JOIN workflows w ON w.workflow_id = i.workflow_id
                      WHERE i.workflow_id = ?1 AND i.state IN ('running', 'awaiting_check')
-                       AND w.status = 'completed'",
+                       AND (w.status = 'completed' OR (w.status = 'escalated' AND json_extract(w.escalation, '$.code') = 'not_done'))",
                     [workflow_id],
                     |r| Ok((intake_row(r)?, r.get::<_, Option<String>>(9)?)),
                 )

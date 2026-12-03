@@ -1311,6 +1311,11 @@ impl Workflows {
         }
         self.tx(|tx| {
             let wf = load_workflow(tx, &p.workflow_id)?;
+            // A run held as not done checks again ("Check again", "Re-run tests").
+            if crate::done_gates::release(tx, &wf, principal, p.force_retest, &now)? {
+                crate::intake::follow_resumed_run(tx, &wf.workflow_id, &now)?;
+                return wf_event(tx, "WORKFLOW.RUN.RESUMED", &wf, "running", json!({"resumed_by": principal}));
+            }
             match wf.status.as_str() {
                 "running" | "waiting" | "escalated" => Ok(()),
                 "failed" => {
@@ -2402,6 +2407,21 @@ impl Workflows {
                 }
                 None => {}
             }
+            // The person stopped a run that was not done: it ends rejected, still not done.
+            if self.read(|c| crate::done_gates::declined(c, wf))? {
+                self.tx(|tx| {
+                    let changed = tx.execute(
+                        "UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND generation = ?4 AND status = 'running'",
+                        params![wf.workflow_id, serde_json::to_string(&json!({"reason": crate::done_gates::NOT_DONE, "stage_id": "completion"}))?, now, wf.generation],
+                    )?;
+                    if changed == 1 {
+                        wf_event(tx, "WORKFLOW.RUN.REJECTED", wf, "rejected", json!({"stage_id": "completion", "reason": crate::done_gates::NOT_DONE}))?;
+                        self.finish_occurrence(tx, wf, "rejected", &now)?;
+                    }
+                    Ok(())
+                })?;
+                return Ok(Some("rejected".into()));
+            }
             let assessment = self.completion(wf)?;
             let all_done = std::cell::Cell::new(false);
             let status = self.tx(|tx| {
@@ -2422,6 +2442,12 @@ impl Workflows {
                 }
                 let check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
                 all_done.set(check["verdict"] == "all_done");
+                if !all_done.get() {
+                    // Not verified: the run is not done and waits for the person; it never
+                    // reaches `completed`, whatever any agent said.
+                    crate::done_gates::hold(tx, wf, &check, &now)?;
+                    return Ok(Some("escalated".into()));
+                }
                 tx.execute(
                     "UPDATE workflows SET status = 'completed', updated_at = ?2
                      WHERE workflow_id = ?1 AND status = 'running' AND generation = ?3",
@@ -2441,7 +2467,7 @@ impl Workflows {
             if status.as_deref() == Some("completed") && all_done.get() {
                 self.clean_up_merged_branch(wf);
             }
-            if status.as_deref() == Some("completed") {
+            if matches!(status.as_deref(), Some("completed" | "escalated")) {
                 // An issue Tamma took on acts on the verdict just committed. The intake tick
                 // applies it later if this is cut off.
                 match self.intake_completion_checked(&wf.workflow_id) {

@@ -54,6 +54,10 @@ const CHECK_PRIORITY: &[&str] = &[
     "visual_verify",
     "landed",
     "tests_on_base",
+    "tests_kept",
+    "test_count",
+    "acceptance",
+    "run_command",
     "tasks",
     "ask_completed",
     "decision_gate",
@@ -106,6 +110,32 @@ struct BaseEvidence {
     revision: String,
     tests: Vec<Value>,
     test_cache: Option<Value>,
+    /// `git diff -U0 -M <base> <landed>` for the done gates (kept here).
+    test_diff: Option<String>,
+    /// Each command's exit code and redacted output excerpt (kept here).
+    excerpts: Vec<Value>,
+    /// The run or deploy commands the requirements name, and what became of each.
+    run_commands: Vec<Value>,
+    /// Commands that changed or are not confirmed: they wait for a person.
+    needs_confirmation: Vec<Vec<String>>,
+    /// Tests the runner counted on the landed commit.
+    tests_counted: Option<u32>,
+}
+
+/// What the done gates bring to the landed checkout: the texts that name run commands, and
+/// the commands a person confirmed (by landed commit).
+#[derive(Default)]
+struct GateContext {
+    texts: Vec<String>,
+    confirmed: Vec<(String, Vec<String>)>,
+}
+
+/// A run or deploy command the requirements name, as it would run on the landed commit.
+struct RunPlan {
+    script: String,
+    argv: Vec<String>,
+    /// Confirmed and unchanged since the base commit, or confirmed by a person for this commit.
+    allowed: bool,
 }
 
 /// Cleaned-up detached worktree used to re-run tests & lint against a landed commit without
@@ -165,6 +195,9 @@ pub(crate) struct CompletionAssessment {
     pub sources: Vec<String>,
     pub test_cache: Option<Value>,
     pub precomputed: Option<(CompletionFingerprint, (Decision, AuditEvent))>,
+    /// The done gates' local evidence (`outputs.done_evidence`) and the counts and hash that
+    /// may leave it (`verification` in the payload).
+    pub evidence: Option<(Value, Value)>,
     /// Set only when the local landing itself is what is missing: the work is on its branch
     /// and the person has not merged it yet.
     pub waiting_for_local_merge: bool,
@@ -174,6 +207,10 @@ pub(crate) struct CompletionAssessment {
 const LANDING_CHECKS: &[&str] = &[
     "landed",
     "tests_on_base",
+    "tests_kept",
+    "test_count",
+    "acceptance",
+    "run_command",
     "tasks",
     "ask_completed",
     "decision_gate",
@@ -233,6 +270,9 @@ fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
             json!({"action": "address_review", "label": label})
         }
         "tests_on_base" => json!({"action": "rerun_tests", "label": "Re-run tests"}),
+        "tests_kept" | "test_count" | "acceptance" | "run_command" => {
+            json!({"action": "answer_decision", "label": "Answer decision"})
+        }
         "nothing_waiting" => json!({"action": "answer_decision", "label": "Answer decision"}),
         "decision_gate" => json!({"action": "answer_decision", "label": "Confirm completion"}),
         _ => json!({"action": "continue", "label": "Continue"}),
@@ -411,6 +451,7 @@ pub(crate) fn commit_decision(
 ) -> Result<Value> {
     let project_id = project_id_of(wf);
     let waiting_for_local_merge = assessment.waiting_for_local_merge;
+    let gate_evidence = assessment.evidence;
     let mut checks = assessment.checks;
     let items = assessment.items;
     let missing_count = items.iter().filter(|i| !i.done).count();
@@ -487,6 +528,13 @@ pub(crate) fn commit_decision(
         });
         payload["ready_to_merge"] = ready;
     }
+    if let Some((local, verification)) = gate_evidence {
+        payload["verification"] = verification;
+        tx.execute(
+            "UPDATE workflows SET outputs = json_set(outputs, '$.done_evidence', json(?2)) WHERE workflow_id = ?1",
+            params![wf.workflow_id, local.to_string()],
+        )?;
+    }
     record(tx, wf, &payload)?;
     if let Some(cache) = assessment.test_cache {
         tx.execute(
@@ -530,6 +578,7 @@ pub(crate) fn interrupted(c: &Connection, wf: &WorkflowRow, state: &str, now: &s
         test_cache: None,
         precomputed: None,
         waiting_for_local_merge: false,
+        evidence: None,
     };
     commit_decision(c, wf, assessment, now)?;
     Ok(())
@@ -899,70 +948,242 @@ impl Workflows {
     /// each command via `clean`. Reuses a cached passing result only when the revision,
     /// commands, and environment fingerprint (lockfiles, toolchain env, binary metadata) all
     /// match and the cache entry is within [`TEST_CACHE_TTL_SECS`].
+    ///
+    /// A declared project check whose script the change edited (compared with the checks
+    /// pinned at the base commit, `pin`) does not run until a person confirms it for this
+    /// commit. Each command's exit code, counts and a redacted excerpt are kept in `evidence`.
+    /// Once the checks pass, the run or deploy commands the requirements name (`runs`) run too.
+    #[allow(clippy::too_many_arguments)]
     fn run_verified_commands(
         &self,
         wf: &WorkflowRow,
         dir: &Path,
         revision: &str,
         base_label: &str,
-        tests_out: &mut Vec<Value>,
+        pin: Option<&tamma_providers::project_checks::ProjectChecks>,
+        ctx: &GateContext,
+        runs: &[RunPlan],
+        evidence: &mut BaseEvidence,
         clean: impl Fn() -> std::result::Result<(), String>,
-    ) -> (std::result::Result<(), String>, Option<Value>) {
-        let cmds = match planned_verification_commands(wf) {
-            Ok(c) => c,
-            Err(e) => return (Err(e), None),
+    ) -> std::result::Result<(), String> {
+        let cmds = planned_verification_commands(wf)?;
+        let person_confirmed = |argv: &[String]| {
+            ctx.confirmed
+                .iter()
+                .any(|(rev, a)| rev == revision && a.as_slice() == argv)
         };
-        let env_fingerprint = verification_env_fingerprint(dir, &cmds);
+        let changed: Vec<Vec<String>> = cmds
+            .iter()
+            .filter(|argv| {
+                pin.and_then(|p| p.verify(dir, argv)).is_some_and(|v| {
+                    matches!(v, tamma_providers::project_checks::Verdict::Changed { .. })
+                }) && !person_confirmed(argv)
+            })
+            .cloned()
+            .collect();
+        for plan in runs.iter().filter(|r| !r.allowed) {
+            evidence.run_commands.push(json!({
+                "script": plan.script, "command": plan.argv, "state": "needs_confirmation",
+            }));
+            evidence.needs_confirmation.push(plan.argv.clone());
+        }
+        if !changed.is_empty() {
+            evidence.needs_confirmation.extend(changed);
+            return Err(
+                "A test or lint script was changed by this change; confirm it before its result counts."
+                    .into(),
+            );
+        }
+        let allowed: Vec<&RunPlan> = runs.iter().filter(|r| r.allowed).collect();
+        let mut key = cmds.clone();
+        key.extend(allowed.iter().map(|r| r.argv.clone()));
+        let env_fingerprint = verification_env_fingerprint(dir, &key);
         let now = self.now();
         if let Some(cached) = wf.outputs.get("completion_test_cache") {
             let cached_cmds: Option<Vec<Vec<String>>> =
                 serde_json::from_value(cached["commands"].clone()).ok();
             if cached["revision"].as_str() == Some(revision)
                 && cached["passed"] == true
-                && cached_cmds.as_deref() == Some(cmds.as_slice())
+                && cached_cmds.as_deref() == Some(key.as_slice())
                 && cached["env_fingerprint"].as_str() == Some(env_fingerprint.as_str())
                 && cache_is_fresh(cached["cached_at"].as_str(), &now)
             {
                 if let Some(results) = cached["results"].as_array() {
-                    tests_out.extend(results.iter().cloned());
-                    return (Ok(()), Some(cached.clone()));
+                    evidence.tests.extend(results.iter().cloned());
+                    evidence.excerpts = cached["excerpts"].as_array().cloned().unwrap_or_default();
+                    evidence.run_commands.extend(
+                        cached["run_commands"]
+                            .as_array()
+                            .cloned()
+                            .unwrap_or_default(),
+                    );
+                    evidence.tests_counted = cached["tests_counted"]
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok());
+                    evidence.test_cache = Some(cached.clone());
+                    return Ok(());
                 }
             }
         }
-        if let Err(e) = clean() {
-            return (Err(e), None);
-        }
-        for argv in &cmds {
+        clean()?;
+        for (i, argv) in cmds.iter().enumerate() {
+            let kind = if i == 0 { "test" } else { "lint" };
             let r = self
                 .cfg
                 .ports
                 .runner
                 .run(dir, argv, self.cfg.limits.test_timeout);
-            tests_out.push(json!({
-                "command": argv,
-                "passed": r.passed(),
-                "exit_code": r.exit_code
-            }));
-            if let Err(e) = clean() {
-                return (Err(e), None);
+            let counts = crate::devruns::trusted::parse_counts(&r);
+            if kind == "test" {
+                evidence.tests_counted = counts.total;
             }
+            evidence.tests.push(json!({
+                "command": argv,
+                "kind": kind,
+                "passed": r.passed(),
+                "exit_code": r.exit_code,
+                "timed_out": r.timed_out,
+                "total": counts.total,
+                "failed": counts.failed,
+            }));
+            evidence.excerpts.push(json!({
+                "kind": kind,
+                "exit_code": r.exit_code,
+                "excerpt": crate::done_gates::excerpt(&r.output_tail),
+            }));
+            clean()?;
         }
-        let passed = tests_out.iter().all(|r| r["passed"] == true);
-        let cache = json!({
+        let passed = evidence.tests.iter().all(|r| r["passed"] == true);
+        for plan in allowed {
+            if !passed {
+                evidence.run_commands.push(json!({
+                    "script": plan.script, "command": plan.argv, "state": "skipped",
+                }));
+                continue;
+            }
+            let r = self
+                .cfg
+                .ports
+                .runner
+                .run(dir, &plan.argv, self.cfg.limits.test_timeout);
+            evidence.run_commands.push(json!({
+                "script": plan.script,
+                "command": plan.argv,
+                "state": if r.passed() { "passed" } else { "failed" },
+                "exit_code": r.exit_code,
+                "timed_out": r.timed_out,
+            }));
+            evidence.excerpts.push(json!({
+                "kind": "run",
+                "exit_code": r.exit_code,
+                "excerpt": crate::done_gates::excerpt(&r.output_tail),
+            }));
+        }
+        let runs_passed = evidence.run_commands.iter().all(|r| r["state"] == "passed");
+        evidence.test_cache = Some(json!({
             "revision": revision,
-            "commands": cmds,
+            "commands": key,
             "env_fingerprint": env_fingerprint,
             "cached_at": self.now(),
-            "results": tests_out,
-            "passed": passed,
-        });
+            "results": evidence.tests,
+            "excerpts": evidence.excerpts,
+            "run_commands": evidence.run_commands,
+            "tests_counted": evidence.tests_counted,
+            "passed": passed && runs_passed,
+        }));
         if !passed {
-            return (
-                Err(format!("A verification command failed on {base_label}.")),
-                Some(cache),
+            return Err(format!("A verification command failed on {base_label}."));
+        }
+        Ok(())
+    }
+
+    /// The done gates' view of the landed change, read under the repository lock: the diff of
+    /// its tests against `parent`, and the run or deploy commands the requirements name.
+    fn gate_plan(
+        &self,
+        wf: &WorkflowRow,
+        git: &tamma_git::Git,
+        repo: &Path,
+        parent: &str,
+        landed: &str,
+        ctx: &GateContext,
+    ) -> (Option<String>, Vec<RunPlan>) {
+        let diff = git
+            .cmd(repo)
+            .args([
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "-U0",
+                "-M",
+                parent,
+                landed,
+            ])
+            .run()
+            .ok()
+            .map(|v| String::from_utf8_lossy(&v.stdout).into_owned());
+        let show = |oid: &str| {
+            git.cmd(repo)
+                .args(["show", &format!("{oid}:package.json")])
+                .run_allow_fail()
+                .ok()
+                .filter(|o| o.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        };
+        let landed_pkg = show(landed);
+        let landed_scripts = crate::done_gates::package_scripts(landed_pkg.as_deref());
+        let texts: Vec<&str> = ctx.texts.iter().map(String::as_str).collect();
+        let names = crate::done_gates::named_run_scripts(&texts, &landed_scripts);
+        if names.is_empty() {
+            return (diff, Vec::new());
+        }
+        let base_scripts = crate::done_gates::package_scripts(show(parent).as_deref());
+        let root_files: Vec<String> = git
+            .cmd(repo)
+            .args(["ls-tree", "--name-only", landed])
+            .run()
+            .map(|v| v.text().lines().map(str::to_owned).collect())
+            .unwrap_or_default();
+        let root_files: Vec<&str> = root_files.iter().map(String::as_str).collect();
+        let manager = crate::done_gates::manager_for(&root_files, landed_pkg.as_deref());
+        // Confirmed for this run, or confirmed in the project's settings (the same list a
+        // project's test command is confirmed in).
+        let mut confirmed: Vec<Vec<String>> =
+            serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
+        let resolve = self
+            .project_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(config) = resolve.and_then(|r| r(repo).ok()) {
+            confirmed.extend(
+                serde_json::from_value::<Vec<Vec<String>>>(config["confirmed_commands"].clone())
+                    .unwrap_or_default(),
             );
         }
-        (Ok(()), Some(cache))
+        let runs = names
+            .into_iter()
+            .map(|script| {
+                let argv = vec![manager.clone(), "run".to_owned(), script.clone()];
+                let allowed = (confirmed.contains(&argv)
+                    && crate::done_gates::script_unchanged(
+                        &base_scripts,
+                        &landed_scripts,
+                        &script,
+                    ))
+                    || ctx
+                        .confirmed
+                        .iter()
+                        .any(|(rev, a)| rev == landed && *a == argv);
+                RunPlan {
+                    script,
+                    argv,
+                    allowed,
+                }
+            })
+            .collect();
+        (diff, runs)
     }
 
     fn verified_pr<'a>(&self, wf: &'a WorkflowRow) -> Option<&'a Value> {
@@ -987,6 +1208,7 @@ impl Workflows {
         &self,
         wf: &WorkflowRow,
         run_tests: bool,
+        ctx: &GateContext,
     ) -> (BaseEvidence, std::result::Result<(), String>) {
         let mut evidence = BaseEvidence::default();
         let mut verify = || -> std::result::Result<(), String> {
@@ -1100,7 +1322,7 @@ impl Workflows {
 
                 // Acquire the repo lock ONLY for git diff and creating the detached worktree,
                 // then release it before running the test/lint suite.
-                let (diff, tmp) = {
+                let (diff, tmp, gate_diff, runs) = {
                     let _guard = ws.locks().lock(&identity);
                     let diff = git
                         .cmd(repo)
@@ -1122,10 +1344,13 @@ impl Workflows {
                     } else {
                         None
                     };
-                    (diff, tmp)
+                    let (gate_diff, runs) = self.gate_plan(wf, git, repo, parent, &landed_oid, ctx);
+                    (diff, tmp, gate_diff, runs)
                 };
                 evidence.revision = landed_oid.clone();
                 evidence.diff = diff;
+                evidence.test_diff = gate_diff;
+                let pin = crate::check_pin::at_commit(git, repo, parent);
                 let Some(tmp) = tmp else {
                     return Err("Skipped until earlier checks pass.".into());
                 };
@@ -1148,16 +1373,17 @@ impl Workflows {
                         Ok(())
                     }
                 };
-                let (res, cache) = self.run_verified_commands(
+                return self.run_verified_commands(
                     wf,
                     &tmp.path,
                     &landed_oid,
                     base_label,
-                    &mut evidence.tests,
+                    pin.as_ref(),
+                    ctx,
+                    &runs,
+                    &mut evidence,
                     clean,
                 );
-                evidence.test_cache = cache;
-                return res;
             }
 
             // Local fast-forward merge into the base branch ref.
@@ -1183,7 +1409,7 @@ impl Workflows {
             // Hold the repo lock ONLY for ref verification, diff, and creating a clean detached
             // TempWorktree at `refs/heads/{base}`. This prevents dirty working-tree files from
             // blocking verification and releases the lock before running tests/lint.
-            let (revision, diff, tmp) = {
+            let (revision, diff, tmp, gate_diff, runs) = {
                 let _guard = ws.locks().lock(&identity);
                 let run = |argv: &[&str]| {
                     git.cmd(repo)
@@ -1214,11 +1440,14 @@ impl Workflows {
                 } else {
                     None
                 };
-                (revision, diff, tmp)
+                let (gate_diff, runs) = self.gate_plan(wf, git, repo, parent, &revision, ctx);
+                (revision, diff, tmp, gate_diff, runs)
             };
             evidence.revision = revision.clone();
             evidence.summary = format!("Merged into {base}");
             evidence.diff = diff;
+            evidence.test_diff = gate_diff;
+            let pin = crate::check_pin::at_commit(git, repo, parent);
             let Some(tmp) = tmp else {
                 return Err("Skipped until earlier checks pass.".into());
             };
@@ -1241,16 +1470,17 @@ impl Workflows {
                     Ok(())
                 }
             };
-            let (res, cache) = self.run_verified_commands(
+            self.run_verified_commands(
                 wf,
                 &tmp.path,
                 &revision,
                 base,
-                &mut evidence.tests,
+                pin.as_ref(),
+                ctx,
+                &runs,
+                &mut evidence,
                 clean,
-            );
-            evidence.test_cache = cache;
-            res
+            )
         };
         let result = verify();
         (evidence, result)
@@ -1261,8 +1491,11 @@ impl Workflows {
     pub(crate) fn completion(&self, wf: &WorkflowRow) -> Result<CompletionAssessment> {
         let read_only = is_read_only_definition(wf);
         let final_deliverable_stage = deliverable_stage_for(wf);
-        let (sources, plan, deliverable, history, waiting, active) = self.read(|conn| {
+        let (sources, plan, deliverable, history, waiting, active, requirements, answers) =
+            self.read(|conn| {
             let sources = user_sources(conn, wf)?;
+            let requirements = crate::requirements::driver::approved_document(conn, wf)?;
+            let answers = crate::done_gates::answers(conn, wf)?;
             let plan = wf
                 .accepted
                 .get("plan")
@@ -1312,6 +1545,8 @@ impl Workflows {
                 crate::review_history::read(conn, wf)?,
                 waiting,
                 active,
+                requirements,
+                answers,
             ))
         })?;
         let reviews = history.as_array().map(Vec::as_slice).unwrap_or_default();
@@ -1427,6 +1662,14 @@ impl Workflows {
         let tests: std::result::Result<(), String>;
         let mut test_count = 0usize;
         let mut test_cache: Option<Value> = None;
+        let mut gate_evidence: Option<(Value, Value)> = None;
+        let mut gate_checks: Vec<Check> = Vec::new();
+        // The ask the gates read: every source but the requirements (read on their own).
+        let ask_texts: Vec<String> = sources
+            .iter()
+            .filter(|s| !s.starts_with("Approved requirements:"))
+            .cloned()
+            .collect();
 
         if read_only {
             // Read-only flows (`adl.plan`, `adl.triage`) deliver an accepted document, not a
@@ -1520,7 +1763,14 @@ impl Workflows {
                 summary = String::new();
             }
         } else {
-            let (base, mut base_tests) = self.base_evidence(wf, cheap_checks_ok);
+            let mut ctx = GateContext {
+                texts: ask_texts.clone(),
+                confirmed: answers.confirmed.clone(),
+            };
+            if let Some(doc) = &requirements {
+                ctx.texts.push(doc.clone());
+            }
+            let (base, mut base_tests) = self.base_evidence(wf, cheap_checks_ok, &ctx);
             let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
             let pr = self.verified_pr(wf);
             landed = base.landed_local || base.pr_open || base.pr_merged;
@@ -1676,6 +1926,34 @@ impl Workflows {
                     }
                 }
             }
+            // The done gates: measured over the landed change and the commands run above.
+            let gate_landed = cheap_checks_ok
+                && (base.landed_local || base.pr_open || base.pr_merged)
+                && !base.revision.is_empty();
+            let outcome = crate::done_gates::evaluate(&crate::done_gates::Inputs {
+                landed: gate_landed,
+                tests_passed: base_tests.is_ok(),
+                tests_counted: base.tests_counted,
+                requirements: requirements.as_deref(),
+                ask: ask_texts.iter().map(String::as_str).collect(),
+                diff: base.test_diff.as_deref(),
+                answers: answers.clone(),
+                run_commands: base.run_commands.clone(),
+            });
+            for (id, result) in outcome.checks {
+                gate_checks.push(Check::new(id, result));
+            }
+            let mut local = outcome.evidence;
+            local["revision"] = json!(base.revision);
+            local["needs_confirmation"] = json!(base.needs_confirmation);
+            local["criteria_missing"] = json!(outcome.criteria_missing);
+            local["commands"] = json!(base.tests);
+            local["excerpts"] = json!(base.excerpts);
+            let digest = hex::encode(Sha256::digest(local.to_string().as_bytes()));
+            gate_evidence = Some((
+                local,
+                json!({"counts": outcome.counts, "evidence_sha256": digest}),
+            ));
             tests = base_tests;
         }
 
@@ -1703,6 +1981,7 @@ impl Workflows {
         if include_visual_verify {
             checks.push(Check::new("visual_verify", visual_verify));
         }
+        checks.extend(gate_checks);
 
         // If all local checks passed and fast decisions acting is enabled, let Jev evaluate
         // strictly abstract inputs OUTSIDE the SQLite transaction.
@@ -1734,6 +2013,7 @@ impl Workflows {
             test_cache,
             precomputed,
             waiting_for_local_merge,
+            evidence: gate_evidence,
         })
     }
 }

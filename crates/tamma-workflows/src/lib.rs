@@ -25,6 +25,7 @@ pub(crate) mod design_snapshot;
 pub mod devruns;
 pub mod docs;
 pub mod documents;
+pub(crate) mod done_gates;
 pub mod engine;
 pub mod error;
 pub mod events;

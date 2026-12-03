@@ -222,6 +222,36 @@ pub fn status(wf: &Workflows, id: &str) -> Value {
     wf.workflow_status(json!({"workflow_id": id})).unwrap()
 }
 
+/// A run that went through all its stages ends `completed` only when its completion check
+/// verified it all done (or it has nothing to check); otherwise it is held as not done:
+/// `escalated`, waiting for the person, and its escalation says "Not done: …".
+#[allow(dead_code)]
+pub fn assert_ended(run: &Value) {
+    let verdict = &run["completion_check"]["verdict"];
+    if verdict.is_null() || verdict == "all_done" {
+        assert_eq!(run["status"], "completed", "{run}");
+    } else {
+        assert_eq!(run["status"], "escalated", "{run}");
+        assert_eq!(run["escalation"]["code"], "not_done", "{run}");
+        assert!(
+            run["escalation"]["message"]
+                .as_str()
+                .is_some_and(|m| m.starts_with("Not done: ")),
+            "{run}"
+        );
+    }
+}
+
+/// Drives a run and checks it ended (see [`assert_ended`]); returns its status.
+#[allow(dead_code)]
+pub fn drive_to_end(wf: &Workflows, id: &str) -> Value {
+    let driven = wf.drive(id).unwrap();
+    let run = status(wf, id);
+    assert_eq!(run["status"], driven.as_str(), "{run}");
+    assert_ended(&run);
+    run
+}
+
 impl Harness {
     pub fn clock_now(&self) -> i64 {
         use tamma_providers::clock::Clock;

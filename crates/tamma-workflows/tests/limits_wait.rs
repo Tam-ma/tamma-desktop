@@ -99,8 +99,7 @@ fn a_single_provider_run_waits_says_until_when_and_resumes_after_the_reset() {
     assert_eq!(wf.limits_tick(&hub_says(true)).unwrap(), vec![id.clone()]);
     let resumed = h.events_of("WORKFLOW.RUN.RESUMED");
     assert_eq!(resumed.last().unwrap()["resumed_by"], "limits");
-    let done = wf.drive(&id).unwrap();
-    assert_eq!(done, "completed", "{}", status(&wf, &id));
+    common::drive_to_end(&wf, &id);
     assert_eq!(triage_turns(&h), 2);
     assert!(wf.limits_tick(&hub_says(true)).unwrap().is_empty());
 }
@@ -115,7 +114,7 @@ fn an_early_reset_reported_by_the_hub_resumes_before_the_expected_time() {
     assert_eq!(status(&wf, &id)["status"], "waiting");
     // The hub's re-check found the account back early.
     assert_eq!(wf.limits_tick(&hub_says(true)).unwrap(), vec![id.clone()]);
-    assert_eq!(wf.drive(&id).unwrap(), "completed");
+    common::drive_to_end(&wf, &id);
 }
 
 #[test]
@@ -139,7 +138,7 @@ fn a_restart_while_waiting_keeps_the_wait_and_still_resumes() {
 
     h.clock.set(T0 + HOUR + 1_000);
     assert_eq!(wf.limits_tick(&hub_says(true)).unwrap(), vec![id.clone()]);
-    assert_eq!(wf.drive(&id).unwrap(), "completed");
+    common::drive_to_end(&wf, &id);
     assert_eq!(triage_turns(&h), 2);
 }
 
@@ -185,7 +184,7 @@ fn an_unknown_reset_waits_says_so_plainly_and_resumes_when_the_account_is_back()
 
     // Back: this time the step runs.
     assert_eq!(wf.limits_tick(&hub_says(true)).unwrap(), vec![id.clone()]);
-    assert_eq!(wf.drive(&id).unwrap(), "completed");
+    common::drive_to_end(&wf, &id);
     assert_eq!(triage_turns(&h), 3);
     assert!(h.events_of("WORKFLOW.RUN.FAILED").is_empty());
 }
@@ -325,7 +324,7 @@ fn with_no_read_and_no_reset_time_the_run_says_so_and_try_again_releases_it() {
         "next_task"
     );
     assert!(wf.resume_limits_wait(&id).unwrap());
-    assert_eq!(wf.drive(&id).unwrap(), "completed", "{}", status(&wf, &id));
+    common::drive_to_end(&wf, &id);
     assert_eq!(wf.oldest_limits_wait_on("glm-work").unwrap(), None);
     assert_eq!(
         h.events_of("WORKFLOW.RUN.RESUMED").last().unwrap()["resumed_by"],

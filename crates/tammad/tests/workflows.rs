@@ -119,7 +119,14 @@ async fn settle(c: &mut Client, id: &str) -> Value {
 
 async fn first_task(c: &mut Client, id: &str) -> Value {
     let inbox = call(c, "task.inbox", json!({"workflow_id": id})).await;
-    inbox["tasks"][0].clone()
+    // The not-done question a finished run may open waits for the person.
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["subject"]["kind"] != "not_done")
+        .cloned()
+        .unwrap_or(Value::Null)
 }
 
 async fn store_types(c: &mut Client) -> Vec<String> {
@@ -278,14 +285,26 @@ async fn ac2_fault_injected_bookmark_resume_after_restart() {
     };
     assert_eq!(task["kind"], "acceptance", "{task}");
     let r = call(&mut c, "task.respond", json!({"task_id": task["task_id"], "expected_revision": task["revision"], "command_id": "accept-1", "response": "accept"})).await;
-    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let run = common::assert_run_ended(&mut c, &r["workflow"]["workflow_id"]).await;
     let bms = call(
         &mut c,
         "workflow.bookmarks",
         json!({"workflow_id": id, "open_only": true}),
     )
     .await;
-    assert!(bms["bookmarks"].as_array().unwrap().is_empty());
+    // Only the not-done question stays open, when the run's own checks failed.
+    let open: Vec<&Value> = bms["bookmarks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| &b["bookmark_id"])
+        .collect();
+    let held = &run["escalation"]["user_escalation_bookmark"];
+    assert_eq!(
+        open,
+        held.as_str().map(|_| vec![held]).unwrap_or_default(),
+        "{bms}"
+    );
     let mut ops = HashMap::new();
     for call in fx.agent.calls() {
         *ops.entry(call.op_id).or_insert(0) += 1;
@@ -332,7 +351,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     );
     fx.runner.outcomes(&[false, true]);
     let s = call(&mut c, "workflow.start", base).await;
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     let performed: Vec<String> = fx
         .forge
         .performed()
@@ -560,7 +579,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     );
     assert_eq!(params["lint_command"], params["input"]["lint_command"]);
     let finished = settle(&mut c, started["workflow_id"].as_str().unwrap()).await;
-    assert_eq!(finished["status"], "completed", "{finished}");
+    common::assert_ended(&finished);
     let stage = &finished["outputs"]["implement"];
     assert_eq!(stage["red"]["passed"], false);
     assert_eq!(stage["green"]["passed"], true);
@@ -772,7 +791,9 @@ async fn ac5_dial_floor_and_competing_task_view_cas() {
     assert_eq!(loser.rpc().and_then(stable), Some("TASK.REVISION.CONFLICT"));
     let status = settle(&mut c, &id).await;
     assert!(
-        status["status"] == "completed" || status["status"] == "rejected",
+        status["status"] == "completed"
+            || status["status"] == "rejected"
+            || status["escalation"]["code"] == "not_done",
         "{status}"
     );
     let types = store_types(&mut c).await;
@@ -804,7 +825,7 @@ async fn ac6_schedule_at_most_once_recovery() {
         json!({"schedule_id": "triage-hourly", "command_id": "run-1", "wait": true}),
     )
     .await;
-    assert_eq!(ok["workflow_status"], "completed");
+    common::assert_run_ended(&mut c, &ok["workflow_id"]).await;
     // Crash right after claiming an occurrence, before it is dispatched.
     fx.faults.arm("schedule.after_claim", 1);
     let e = call_err(
@@ -973,7 +994,7 @@ async fn implementation_report(scenario: &str) {
         )
         .await;
     }
-    assert_eq!(result["status"], "completed", "{result}");
+    common::assert_ended(&result);
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
     assert_eq!(state["green"]["passed"], true);
@@ -1237,7 +1258,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         }),
     )
     .await;
-    assert_eq!(result["status"], "completed", "{result}");
+    common::assert_ended(&result);
     // `main` is checked out in the person's checkout and has uncommitted changes: the run is
     // ready to merge, not unfinished, says why, and the checkout is untouched.
     let check = &result["completion_check"];
@@ -1272,7 +1293,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         json!({"workflow_id": result["workflow_id"]}),
     )
     .await;
-    assert_eq!(result["status"], "completed", "{result}");
+    common::assert_ended(&result);
     assert_eq!(
         result["completion_check"]["verdict"], "all_done",
         "{result}"
@@ -1383,7 +1404,7 @@ async fn chat_context_reflects_live_run_status_after_completion() {
         }),
     )
     .await;
-    assert_eq!(resolved["workflow"]["status"], "completed", "{resolved}");
+    let run = common::assert_run_ended(&mut c, &resolved["workflow"]["workflow_id"]).await;
 
     // 3. Next chat turn must see live store state: 0 active runs and wf_id completed.
     call(
@@ -1398,9 +1419,15 @@ async fn chat_context_reflects_live_run_status_after_completion() {
         after.contains("0 active runs"),
         "expected 0 active runs after completion: {after}"
     );
+    // A run whose own checks failed is listed as not done, never as completed.
+    let listed = if run["status"] == "completed" {
+        "): completed ("
+    } else {
+        "): NOT done ("
+    };
     assert!(
-        after.contains(&wf_id) && after.contains("): completed ("),
-        "expected completed status for {wf_id} in live context: {after}"
+        after.contains(&wf_id) && after.contains(listed),
+        "expected {listed} for {wf_id} in live context: {after}"
     );
     assert!(
         !after.contains("active (waiting"),
@@ -1744,7 +1771,7 @@ async fn before_the_tutorial_nothing_runs_by_itself() {
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     };
-    assert_eq!(s["status"], "completed", "{s}");
+    common::assert_ended(&s);
     assert!(
         first_task(&mut c, &id).await.is_null(),
         "no stale question is left"
