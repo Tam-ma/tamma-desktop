@@ -407,7 +407,8 @@ impl RemoteWorkflowBrain {
         self.post(paths::ACTIVE, req, None).await
     }
 
-    /// `POST /v1/workflows/cancel`: ends a root run (`halt: cancelled`).
+    /// `POST /v1/workflows/cancel`: ends a root or a child run (`halt: cancelled`). Idempotent: a
+    /// run that already ended answers with how it ended.
     pub async fn cancel_run(&self, req: &CancelRunRequest) -> BrainResult<NextStepResponse> {
         self.post(paths::CANCEL, req, None).await
     }
