@@ -672,8 +672,11 @@ fn literal(word: &str) -> Option<String> {
                             n.is_ascii_alphanumeric() || b"_{(?$!#*@-".contains(n)
                         }) => {}
                         b'$' | b'`' => return None,
+                        // A backslash-newline is a line continuation: both go.
                         b'\\' if j + 1 < b.len() && b"$`\"\\\n".contains(&b[j + 1]) => {
-                            out.push(b[j + 1] as char);
+                            if b[j + 1] != b'\n' {
+                                out.push(b[j + 1] as char);
+                            }
                             j += 2;
                             continue;
                         }
@@ -690,7 +693,9 @@ fn literal(word: &str) -> Option<String> {
             }
             b'\\' => {
                 let ch = word.get(i + 1..)?.chars().next()?;
-                out.push(ch);
+                if ch != '\n' {
+                    out.push(ch);
+                }
                 i += 1 + ch.len_utf8();
             }
             b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'~' => return None,
@@ -1000,7 +1005,7 @@ impl State {
             } else if c == b'$' && !in_single {
                 if let Some(&n) = b.get(i + 1) {
                     if matches!(n, b'?' | b'!' | b'$' | b'#') {
-                        out.push('0');
+                        out.push_str(NUMBER_SENTINEL);
                         i += 2;
                         continue;
                     }
@@ -1018,9 +1023,10 @@ impl State {
                     (&word[i + 1..i + 1 + n], n + 1)
                 };
                 // A shell variable that only ever holds a number (`${PIPESTATUS[0]}`, `${?}`,
-                // `$LINENO`) reads no file and names no path.
+                // `$LINENO`) reads no file. As text it is harmless; as a path its value is not
+                // known, so it becomes a name outside the run folder that no path check accepts.
                 if len > 1 && numeric_shell_var(name) {
-                    out.push('0');
+                    out.push_str(NUMBER_SENTINEL);
                     i += len;
                     continue;
                 }
@@ -1174,7 +1180,11 @@ impl State {
         let Tok::Word(name) = toks.get(1)? else {
             return None;
         };
-        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        // A loop over a name the shell itself reads (`PATH`, `IFS`, `CDPATH`, `TMPDIR`, …) is
+        // not modelled: the command fails closed.
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+            || !assignment_is_local(name)
+        {
             return None;
         }
         let Some(Tok::Word(kw)) = toks.get(2) else {
@@ -1203,7 +1213,6 @@ impl State {
             return None;
         }
         let body = &toks[do_at + 1..toks.len().saturating_sub(1)];
-        let saved = self.vars.get(name).cloned();
         if values.is_empty() {
             values.push(String::from("''"));
         }
@@ -1216,10 +1225,10 @@ impl State {
             self.vars.insert(name.clone(), bind);
             self.seq(body, depth + 1, parts)?;
         }
-        match saved {
-            Some(s) => self.vars.insert(name.clone(), s),
-            None => self.vars.remove(name),
-        };
+        // After the loop the name holds the last word (or what the body set, or nothing if the
+        // body broke out early): it is unknown, not the value from before the loop.
+        self.overrides(name);
+        self.vars.remove(name);
         Some(())
     }
 
@@ -1244,7 +1253,7 @@ impl State {
         let mut assigns: Vec<(String, String)> = Vec::new();
         let mut redirs: Vec<(String, Option<String>)> = Vec::new();
         let mut heredocs: Vec<(bool, String)> = Vec::new();
-        let mut here_string: Option<String> = None;
+        let mut here_strings: Vec<String> = Vec::new();
         let mut k = 0;
         while k < toks.len() {
             match &toks[k] {
@@ -1296,7 +1305,8 @@ impl State {
                     redirs.push((r.clone(), target));
                 }
                 Tok::Heredoc { quoted, body } => heredocs.push((*quoted, body.clone())),
-                Tok::HereString(w) => here_string = Some(w.clone()),
+                // Every here-string counts: each is expanded, even when a later one wins.
+                Tok::HereString(w) => here_strings.push(w.clone()),
                 _ => return None,
             }
             k += 1;
@@ -1315,7 +1325,7 @@ impl State {
                 subs.extend(substitutions(t)?);
             }
         }
-        if let Some(w) = &here_string {
+        for w in &here_strings {
             subs.extend(substitutions(w)?);
         }
         // Every unquoted heredoc body is expanded by the shell, not only the last one.
@@ -1374,7 +1384,7 @@ impl State {
         let is_shell = matches!(base.as_str(), "bash" | "sh" | "zsh" | "dash");
 
         // A shell running a literal `-c` script: the script is the command.
-        let bare = assigns.is_empty() && redirs.is_empty() && here_string.is_none();
+        let bare = assigns.is_empty() && redirs.is_empty() && here_strings.is_empty();
         if is_shell && bare && heredocs.is_empty() {
             if let Some(script) = literal_c_script(&words[1..]) {
                 return self.inner(&script, depth, parts);
@@ -1395,10 +1405,17 @@ impl State {
         // A shell reading its script from exactly one heredoc, with no redirection or here-string
         // that would change where it reads or writes: the body is the script.
         if let ([(quoted, body)], true) = (heredocs.as_slice(), bare) {
+            // Only plain short option clusters that change no input: `-e`, `-u`, `-x`, `-v`,
+            // `-s`, `-n` (`-eux`). `--`, long options, `-c`, `-i`, `-l`, `-o` and any operand
+            // (`-- -run.sh`, a script file) are refused.
             let reads_script = is_shell
-                && words[1..]
-                    .iter()
-                    .all(|w| literal(w).is_some_and(|l| l.starts_with('-') && !l.contains('c')));
+                && words[1..].iter().all(|w| {
+                    literal(w).is_some_and(|l| {
+                        l.len() > 1
+                            && l.starts_with('-')
+                            && l[1..].bytes().all(|b| b"euxvsn".contains(&b))
+                    })
+                });
             if reads_script && (*quoted || !body.contains(['$', '`'])) {
                 return self.inner(body, depth, parts);
             }
@@ -1413,45 +1430,75 @@ impl State {
             text.push_str(&e);
             text.push(' ');
         }
-        // A sed or awk program's line breaks end its commands and comments; one line would read
-        // differently, so a multi-line program is not flattened.
-        let program_text = matches!(
-            base.as_str(),
-            "sed" | "gsed" | "awk" | "gawk" | "mawk" | "nawk" | "perl"
-        );
+        // A line break inside a word fails closed: in a sed, awk or perl program it ends a
+        // command or a comment, and behind a wrapper (`env`, `command`, `time`, `nice`, `exec`,
+        // `timeout`) the program is not the first word. The one exception is text that is never
+        // a program: what `echo`/`printf` print and a `git commit -m` message, with the command
+        // itself the first word. There a line break reads as a space.
         for (n, w) in words.iter().enumerate() {
             if n > 0 {
                 text.push(' ');
             }
             self.newline_value = false;
             let e = self.expand(w);
-            if program_text
-                && (self.newline_value
-                    || literal(&e).map_or(e.contains(['\n', '\r']), |l| l.contains(['\n', '\r'])))
-            {
-                return None;
+            if self.newline_value || has_line_break(&e) {
+                match (plain_text_word(&words, n), literal(&e)) {
+                    (true, Some(l)) => {
+                        text.push_str(&quote(&l.replace(['\n', '\r'], " ")));
+                        continue;
+                    }
+                    _ => return None,
+                }
             }
             if n == 0 && e.contains("$'") {
                 text.push_str(&e);
             } else {
-                text.push_str(&canonical(&e));
+                text.push_str(&canonical(&e)?);
             }
         }
         for (r, t) in &redirs {
             text.push(' ');
             text.push_str(r);
             if let Some(t) = t {
+                self.newline_value = false;
                 let e = self.expand(t);
-                text.push_str(&canonical(&e));
+                if self.newline_value || has_line_break(&e) {
+                    return None;
+                }
+                text.push_str(&canonical(&e)?);
             }
         }
-        if let Some(w) = &here_string {
+        for w in &here_strings {
             text.push_str(" <<< ");
+            self.newline_value = false;
             let e = self.expand(w);
+            if self.newline_value || has_line_break(&e) {
+                return None;
+            }
             text.push_str(&e);
         }
-        if matches!(
-            words[0],
+        self.unbind_set_names(&words);
+        self.push(parts, sep, text)
+    }
+
+    /// A builtin that sets or unsets shell variables (`read`, `mapfile`, `readarray`,
+    /// `printf -v`, `export`, `unset`, …), matched on its unquoted name after `builtin` or
+    /// `command`: every name it may set stops holding a known value. When the command name or
+    /// any of its words is not plain text, no binding is kept at all.
+    fn unbind_set_names(&mut self, words: &[&str]) {
+        let mut idx = 0;
+        while let Some(l) = words.get(idx).and_then(|w| literal(w)) {
+            match l.as_str() {
+                "builtin" | "command" | "-p" | "--" if idx + 1 < words.len() => idx += 1,
+                _ => break,
+            }
+        }
+        let Some(base) = words.get(idx).and_then(|w| literal(w)) else {
+            self.forget_all();
+            return;
+        };
+        if !matches!(
+            base.as_str(),
             "export"
                 | "readonly"
                 | "declare"
@@ -1463,37 +1510,84 @@ impl State {
                 | "readarray"
                 | "printf"
         ) {
-            // Every name these may set stops holding a known value (an option word or a printf
-            // format unbinds nothing that was bound).
-            for w in &words[1..] {
-                let n = w.split_once('=').map_or(*w, |(n, _)| n);
-                self.overrides(n);
-                self.vars.remove(n);
-            }
+            return;
         }
-        self.push(parts, sep, text)
+        // Every name these may set stops holding a known value (an option word or a printf
+        // format unbinds nothing that was bound).
+        for w in &words[idx + 1..] {
+            let Some(l) = literal(w) else {
+                self.forget_all();
+                return;
+            };
+            let n = l.split_once('=').map_or(l.as_str(), |(n, _)| n);
+            self.overrides(n);
+            self.vars.remove(n);
+        }
+    }
+
+    /// Drops every binding, including the names this pass resolves itself.
+    fn forget_all(&mut self) {
+        self.vars.clear();
+        self.tmp_overridden = true;
+        self.cwd = None;
     }
 }
 
+/// Whether `words[n]` is text a command only prints or stores, never runs or reads as a
+/// program: an argument of `echo`/`printf`, or the message after `git commit -m`/`--message`.
+fn plain_text_word(words: &[&str], n: usize) -> bool {
+    let lit = |i: usize| words.get(i).and_then(|w| literal(w));
+    match lit(0).as_deref() {
+        Some("echo" | "printf") => n > 0,
+        // `-m`, `--message`, or a cluster of plain flags ending in `m` (`-qm`, `-qam`).
+        Some("git") => {
+            lit(1).as_deref() == Some("commit")
+                && n > 2
+                && lit(n - 1).is_some_and(|o| {
+                    o == "--message"
+                        || o.strip_prefix('-')
+                            .and_then(|c| c.strip_suffix('m'))
+                            .is_some_and(|flags| {
+                                !flags.starts_with('-')
+                                    && flags.bytes().all(|b| b"aqvsn".contains(&b))
+                            })
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a word holds a line break: in its unquoted value when it has one (a quoted
+/// backslash-newline is a line continuation the shell removes), otherwise as written.
+fn has_line_break(word: &str) -> bool {
+    literal(word).map_or(word.contains(['\n', '\r']), |l| l.contains(['\n', '\r']))
+}
+
 /// A word with no expansion left, written in one plain quoting (`"a\\|b"` becomes `'a\\|b'`).
-/// A newline inside it becomes a space (the matcher reads a line break as the end of a command).
-/// That never changes what a path or plain text names; a sed, awk or perl program whose text
-/// held a line break is refused before this, in `simple`.
-fn canonical(word: &str) -> String {
-    match literal(word) {
+/// `None` for a word with a line break (the matcher reads one as the end of a command), which
+/// fails the command closed.
+fn canonical(word: &str) -> Option<String> {
+    if has_line_break(word) {
+        return None;
+    }
+    Some(match literal(word) {
         // A lone test bracket is a word of its own, never a glob.
         Some(l) if matches!(l.as_str(), "[" | "]" | "[[" | "]]") => l,
-        Some(l) => quote(&l.replace(['\n', '\r'], " ")),
+        Some(l) => quote(&l),
         None => match brace_expand(word) {
             Some(words) => words
                 .iter()
                 .map(|w| canonical(w))
-                .collect::<Vec<_>>()
+                .collect::<Option<Vec<_>>>()?
                 .join(" "),
             None => word.to_owned(),
         },
-    }
+    })
 }
+
+/// What a number-only shell variable (`$?`, `${PIPESTATUS[0]}`) becomes: plain text that, read
+/// as a path, names a file outside every run folder.
+pub(crate) const NUMBER_SENTINEL: &str = "/tamma-number";
 
 /// Most words one brace word may become here. A larger list stays as written: the matcher
 /// expands it itself, with its path budget and per-operand cache, and the map does not match it.
@@ -1811,16 +1905,19 @@ mod tests {
     #[test]
     fn literal_words_take_one_quoting() {
         assert_eq!(f(r#"grep -n "a\|b" src"#).unwrap(), r"grep -n 'a\|b' src");
-        assert_eq!(f("node -e 'a\nb'").unwrap(), "node -e 'a b'");
+        // Code with a line break is not flattened; printed text and a commit message are.
+        assert_eq!(f("node -e 'a\nb'"), None);
+        assert_eq!(f("env sed -n '1p\nw x' a"), None);
+        assert_eq!(f("echo 'a\nb'").unwrap(), "echo 'a b'");
     }
 
     #[test]
     fn unknown_variables_stay() {
         assert_eq!(f("cat $X").unwrap(), "cat $X");
-        assert_eq!(f("echo $?").unwrap(), "echo 0");
+        assert_eq!(f("echo $?").unwrap(), "echo /tamma-number");
         assert_eq!(
             f("npm test | tail -3; echo \"exit ${PIPESTATUS[0]} ${?} $LINENO\"").unwrap(),
-            "npm test | tail -3 ; echo 'exit 0 0 0'"
+            "npm test | tail -3 ; echo 'exit /tamma-number /tamma-number /tamma-number'"
         );
         // A variable that may hold a path stays as written, for the matcher to judge.
         assert!(f("echo x > \"${OUT}\"").unwrap().contains("${OUT}"));

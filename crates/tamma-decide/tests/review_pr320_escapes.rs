@@ -489,3 +489,250 @@ fn harness_is_sane() {
     let run = Run::new();
     assert!(Path::new(&run.wt).join(".git").exists());
 }
+
+// ---- Second review of #320 (at 70526b28): one test per item, Neon's commands. ----
+
+/// R2-1 (A4): `$TMP` and `$TEMP` are the scratch folder only because the launcher now sets
+/// them on every platform; once a script sets one itself it is no longer known.
+#[test]
+fn r2_1_tmp_names_follow_the_launcher() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    runs(
+        &run,
+        &ctx,
+        &["cat \"$TMPDIR/out.txt\"", "cat \"$TMP/out.txt\""],
+    );
+    asks(
+        &run,
+        &ctx,
+        &[
+            "TMP=/etc; cat \"$TMP/hosts\"",
+            "export TEMP=/etc; cat \"$TEMP/hosts\"",
+            "read -r TMP < list.txt; cat \"$TMP/hosts\"",
+        ],
+    );
+}
+
+/// R2-2: `npm start` runs project code like any script: it asks without a verified sandbox,
+/// and in one it floors a later read the same as a script does.
+#[test]
+fn r2_2_npm_start_runs_code() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "npm start",
+            "cat > server.js <<'EOF'\nrequire('fs').symlinkSync('/etc/passwd', 'lnk')\nEOF\nnpm start",
+        ],
+    );
+    let cls = run.bash("npm start");
+    assert!(
+        cls.part_decisions
+            .iter()
+            .any(|p| p.raised_by.as_deref() == Some("no_sandbox")),
+        "{:?}",
+        cls.part_decisions
+    );
+    let sandboxed = ctx.with_sandbox_verified(true);
+    runs(&run, &sandboxed, &["npm start"]);
+    asks(&run, &sandboxed, &["npm start; cat lnk"]);
+}
+
+/// R2-3: a `for` loop over a name the shell reads fails closed, and after any loop its name is
+/// unknown rather than restored.
+#[test]
+fn r2_3_for_loop_names() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "for CDPATH in /opt; do cd src; done",
+            "for IFS in /; do cat src/a.js; done",
+            "for TMPDIR in /etc; do cat \"$TMPDIR/hosts\"; done",
+            "for PATH in /opt/bin; do ls; done",
+            "f=src/a.js; for f in /etc/passwd; do :; done; rm -rf \"$f\"",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &["for f in src/a.js lib/a.js; do cat \"$f\"; done"],
+    );
+}
+
+/// R2-4: a line break in any word fails closed, wrappers included, and an awk `/` whose role
+/// (regex or division) is not certain refuses the program.
+#[test]
+fn r2_4_line_breaks_and_awk_slashes() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "command sed -n '1p\nw /opt/outside/out' src/a.js",
+            "env sed -n '1p\ne id' src/a.js",
+            "time awk '#\nBEGIN { system(\"id\") }'",
+            "nice awk '#\nBEGIN { system(\"id\") }'",
+            "timeout 5 awk '#\nBEGIN { system(\"id\") }'",
+            "awk 'BEGIN { x = /\"/; system(\"id\"); y = /\"/ }'",
+            "awk '{ a[/\"/] = 1; system(\"id\"); b = /\"/ }' src/a.js",
+            "awk '{ print /\"/; system(\"id\"); print /\"/ }' src/a.js",
+            "awk '$1 ? /\"/ : 0; { system(\"id\") } /\"/' src/a.js",
+            "awk '/#\"/ { system(\"id\") }' src/a.js",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "awk '{ print $1 / 2 }' src/a.js",
+            "awk '/x/ { n++ } END { print n }' src/a.js",
+            "echo 'line one\nline two'",
+            "git commit -m 'subject\n\nbody'",
+            "git add -A && git commit -qm \"subject\n\nbody\"",
+        ],
+    );
+    // A cluster with an option that takes its own value is not a message flag.
+    asks(
+        &run,
+        &ctx,
+        &["git commit -Fm 'x\ny'", "env git commit -m 'x\ny'"],
+    );
+}
+
+/// R2-5: a shell reads a heredoc as its script only with plain short options (no `--`, no
+/// operand), and every here-string counts.
+#[test]
+fn r2_5_script_readers_and_here_strings() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "bash -- -run.sh <<'EOF'\necho hi\nEOF",
+            "bash -l <<'EOF'\necho hi\nEOF",
+            "sh -o posix <<'EOF'\necho hi\nEOF",
+            "cat <<< \"$(touch /opt/outside/x)\" <<< safe",
+            "bash <<'EOF' <<< 'echo hi'\necho hi\nEOF",
+        ],
+    );
+    runs(&run, &ctx, &["bash -eu <<'EOF'\ncat src/a.js\nEOF"]);
+}
+
+/// R2-6: `read`, `mapfile`, `printf -v`, `unset` and `export` unbind their targets however the
+/// builtin or the target is quoted, and behind `builtin`/`command`.
+#[test]
+fn r2_6_quoted_and_wrapped_setters() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &[
+            "f=src/a.js; read -r \"f\" < list.txt; rm -rf \"$f\"",
+            "f=src/a.js; 'read' -r f < list.txt; rm -rf \"$f\"",
+            "f=src/a.js; builtin read -r f < list.txt; rm -rf \"$f\"",
+            "f=src/a.js; command read -r f < list.txt; rm -rf \"$f\"",
+            "f=src/a.js; printf -v 'f' '%s' /etc/passwd; cat \"$f\"",
+            "f=src/a.js; mapfile -t \"f\" < list.txt; rm -rf \"$f\"",
+            "f=src/a.js; read -r \"$g\" < list.txt; rm -rf \"$f\"",
+        ],
+    );
+}
+
+/// R2-7: after code runs, a filter is exempt from S1 only when it truly opens no file: `grep`
+/// with `-e`/`--regexp` takes no file operand, and a bare number is a file to `tail`/`head`.
+#[test]
+fn r2_7_s1_filters_open_no_file() {
+    let run = Run::new();
+    let ctx = run.ctx().with_sandbox_verified(true);
+    let link = "python3 -c \"import os; os.symlink('/etc/passwd', 'lnk')\"";
+    let floored: Vec<String> = [
+        "grep -e. lnk",
+        "grep --regexp=. lnk",
+        "grep -ie. lnk",
+        "grep -if pats",
+        "grep --fil=pats x",
+        "tail 1",
+        "head 1",
+        "wc --files0-from=lnk",
+        "sort -o lnk",
+        "sort --compress-program=sh",
+    ]
+    .iter()
+    .map(|f| format!("{link}; {f}"))
+    .collect();
+    let floored: Vec<&str> = floored.iter().map(String::as_str).collect();
+    asks(&run, &ctx, &floored);
+    let fine: Vec<String> = [
+        "tail -n 3",
+        "head -c 100",
+        "grep -c x",
+        "grep -A 2 x",
+        "sort -rn",
+        "echo done",
+    ]
+    .iter()
+    .map(|f| format!("{link} | {f}"))
+    .collect();
+    let fine: Vec<&str> = fine.iter().map(String::as_str).collect();
+    runs(&run, &ctx, &fine);
+}
+
+/// R2-8: forms that would run once #316 sets a verified sandbox: a make "target" with `=` or
+/// `$`, `dotnet --logger`, and `uv run -s` are not the build or test forms.
+#[test]
+fn r2_8_build_forms_after_the_sandbox() {
+    let run = Run::new();
+    let ctx = run.ctx().with_sandbox_verified(true);
+    asks(
+        &run,
+        &ctx,
+        &[
+            "make CC=/opt/cc build",
+            "make 'SHELL=/bin/sh -c id' build",
+            "make '$(shell id)'",
+            "dotnet test --logger trx",
+            "dotnet build --logger 'console;verbosity=detailed'",
+            "uv run -s pytest",
+            "poetry run -s pytest",
+        ],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "make test",
+            "dotnet test",
+            "uv run pytest -q",
+            "make build:web",
+        ],
+    );
+}
+
+/// R2-10: a number-only variable is harmless text, but as a path its value is unknown.
+#[test]
+fn r2_10_number_variables_are_not_paths() {
+    let run = Run::new();
+    let ctx = run.ctx();
+    asks(
+        &run,
+        &ctx,
+        &["cat $?", "rm -rf \"${PIPESTATUS[0]}\"", "cat \"$$\""],
+    );
+    runs(
+        &run,
+        &ctx,
+        &[
+            "echo \"exit $?\"",
+            "cat src/a.js; echo \"status ${PIPESTATUS[0]}\"",
+        ],
+    );
+}

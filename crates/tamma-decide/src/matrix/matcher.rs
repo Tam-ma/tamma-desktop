@@ -4503,6 +4503,10 @@ fn classify_bash(
         }];
         return cls;
     }
+    // Text the normalizer does not read (a `case`, a function, a line break inside a word, a
+    // shape it refuses) never runs at any dial: it keeps main's parser's decision only when that
+    // is already 101, and is otherwise `unknown` (101).
+    let unread = matches!(split, Some(super::normalize::Split::Unread));
     // The 16 KB cap is on the command text that runs: a heredoc body is data the normalizer
     // drops, so a long `cat >> test/a.js <<'EOF'` is decided like the same write through Edit.
     let flat = match split {
@@ -4520,6 +4524,18 @@ fn classify_bash(
         resolver,
         0,
     );
+    if unread && whole.level < 101 {
+        let mut cls = unknown_classification(1);
+        cls.part_decisions = vec![PartDecision {
+            command: "<unread>".to_owned(),
+            subcommand: None,
+            action_id: cls.action_id.clone(),
+            level: cls.level,
+            reason: "unknown".to_owned(),
+            raised_by: None,
+        }];
+        return cls;
+    }
 
     let mut part_ctx = ctx.clone();
     part_ctx.log_fallbacks = false;
@@ -4688,7 +4704,7 @@ pub fn shell_part_argvs(command: &str) -> Option<Vec<Vec<String>>> {
 
 /// Actions that run code the agent chose in the run folder. Without a verified sandbox they are
 /// raised to `shell.run` (H6); remove an id here to let it follow the dial again.
-const UNSANDBOXED_CODE: &[&str] = &["shell.run.local"];
+const UNSANDBOXED_CODE: &[&str] = &["shell.run.local", "process.server"];
 
 /// Actions that fetch packages from the network and run their install scripts.
 const NETWORK_INSTALLS: &[&str] = &["deps.install", "deps.add", "deps.upgrade.major"];
@@ -6242,7 +6258,12 @@ const S1_IN_RUN_ACTIONS: &[&str] = &["fs.write", "fs.delete", "fs.delete.untrack
 
 /// Actions that run code the agent chose: a later part that names a file may meet a link the
 /// code made. The confirmed test command counts only after a write in the same command.
-const S1_RUNS_CODE: &[&str] = &["shell.run.local", "shell.run.sandboxed"];
+const S1_RUNS_CODE: &[&str] = &[
+    "shell.run.local",
+    "shell.run.sandboxed",
+    "process.server",
+    "preview.run",
+];
 
 /// A part that opens no file by name: `echo`/`printf`/`true`, or a filter (`tail`, `head`,
 /// `wc`, `sort`, `uniq`, `cat`, `grep PATTERN`) reading only its input. A link made by an
@@ -6266,36 +6287,112 @@ fn segment_reads_no_files(matrix: &ActionMatrix, seg_clean: &str) -> bool {
     let Some((cmd0, args)) = stripped.argv.split_first() else {
         return false;
     };
-    let flags_only = |extra_ok: &dyn Fn(&str) -> bool| {
-        args.iter()
-            .all(|a| a.starts_with('-') && a.len() > 1 || extra_ok(a))
-    };
+    let flags_only = || args.iter().all(|a| a.starts_with('-') && a.len() > 1);
     match cmd0.as_str() {
         "echo" | "printf" | "true" | "false" | ":" => true,
-        "tail" | "head" => flags_only(&|a| {
-            let n = a.strip_prefix('+').unwrap_or(a);
-            !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())
-        }),
-        "wc" | "sort" | "uniq" | "cat" => flags_only(&|_| false),
-        "grep" | "egrep" | "fgrep" => {
-            let mut words = 0;
-            for a in args {
-                if a.starts_with('-') && a.len() > 1 {
-                    if a.starts_with("--file")
-                        || a.starts_with("-f")
-                        || a.contains(['r', 'R']) && !a.starts_with("--")
-                        || a.starts_with("--recursive")
-                        || a.starts_with("--dereference")
-                        || a.starts_with("--include")
-                        || a.starts_with("--exclude")
-                    {
+        // A count is a number only right after `-n`, `-c`, `--lines` or `--bytes`; any other
+        // word is a file.
+        "tail" | "head" => {
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if matches!(a, "-n" | "-c" | "--lines" | "--bytes") {
+                    let Some(v) = args.get(i + 1) else {
+                        return false;
+                    };
+                    let n = v.strip_prefix(['+', '-']).unwrap_or(v);
+                    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
                         return false;
                     }
-                } else {
-                    words += 1;
+                    i += 2;
+                    continue;
                 }
+                if !(a.starts_with('-') && a.len() > 1 && a != "--") {
+                    return false;
+                }
+                i += 1;
             }
-            words <= 1
+            true
+        }
+        "cat" | "uniq" => flags_only(),
+        // `--files0-from` (any abbreviation of it) reads file names from a file.
+        "wc" => flags_only() && !args.iter().any(|a| a.starts_with("--f")),
+        // Only short sort keys and flags: `-o`, `-T`, `--compress-program`, `--files0-from` and
+        // other long options open files or run programs.
+        "sort" => args.iter().all(|a| {
+            let Some(rest) = a.strip_prefix('-') else {
+                return false;
+            };
+            if rest.starts_with('-') || rest.is_empty() {
+                return false;
+            }
+            match rest.as_bytes()[0] {
+                b'k' | b't' => rest.len() > 1,
+                _ => rest.bytes().all(|b| b"bdfghiMnRrVusz".contains(&b)),
+            }
+        }),
+        "grep" | "egrep" | "fgrep" => {
+            const OPENS_FILES: &[&str] = &[
+                "file",
+                "recursive",
+                "dereference-recursive",
+                "include",
+                "exclude",
+                "exclude-dir",
+                "exclude-from",
+                "directories",
+                "devices",
+            ];
+            let mut operands = 0;
+            let mut has_e = false;
+            let mut i = 0;
+            while i < args.len() {
+                let a = args[i].as_str();
+                if a == "--" {
+                    operands += args.len() - i - 1;
+                    break;
+                }
+                if let Some(long) = a.strip_prefix("--") {
+                    let (name, inline) = match long.split_once('=') {
+                        Some((n, _)) => (n, true),
+                        None => (long, false),
+                    };
+                    // An abbreviation counts as every option it could stand for.
+                    if name.is_empty() || OPENS_FILES.iter().any(|o| o.starts_with(name)) {
+                        return false;
+                    }
+                    if "regexp".starts_with(name) {
+                        has_e = true;
+                        if !inline {
+                            i += 1;
+                        }
+                    }
+                } else if a.len() > 1 && a.starts_with('-') {
+                    let cluster: Vec<char> = a[1..].chars().collect();
+                    for (j, ch) in cluster.iter().enumerate() {
+                        match ch {
+                            'f' | 'r' | 'R' | 'd' | 'D' => return false,
+                            'e' | 'A' | 'B' | 'C' | 'm' => {
+                                has_e |= *ch == 'e';
+                                if j + 1 == cluster.len() {
+                                    i += 1;
+                                }
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                } else {
+                    operands += 1;
+                }
+                i += 1;
+            }
+            // With `-e`/`--regexp` the pattern is an option value, so every operand is a file.
+            if has_e {
+                operands == 0
+            } else {
+                operands <= 1
+            }
         }
         _ => false,
     }

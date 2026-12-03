@@ -135,7 +135,8 @@ fn a1_and_b1_b2_shell_parser_lone_amp_ansi_c_quotes_and_unbalanced_syntax() {
             ("echo x &>/dev/null", "fs.read", 1),
             ("ls 2>&1", "fs.read", 1),
             // dial-75: `|&` is not split into parts, so it is shell.opaque (101) and asks.
-            ("echo x |& cat", "shell.opaque", 101),
+            // #320: `|&` is not read by the normalizer: `unknown`, still 101.
+            ("echo x |& cat", "unknown", 101),
             ("echo a && echo b", "fs.read", 1),
         ],
     );

@@ -56,7 +56,7 @@ pub struct ReadPolicy {
     /// where project checks are expected: the implement and fix turns and the Orchestrator's.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub declared_checks: bool,
-    /// The run's own scratch folder, the agent's `TMPDIR` (and `TMP`/`TEMP` on Windows):
+    /// The run's own scratch folder, the agent's `TMPDIR`, `TMP` and `TEMP`:
     /// inside the run's data, so a shell part writing there is in the run folder. `None` when
     /// the turn has none; the real `/tmp` is always outside.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2416,7 +2416,8 @@ mod tests {
             (r#"npm test 2>&1 | grep -E "\"""#, checks),
             (r#"npm test 2>&1 | grep -E "\$(rm -rf src)""#, checks),
             (r#"npm test 2>&1 | grep -E "!!""#, checks),
-            ("npm test 2>&1 | grep -E \"^ok\nrm -rf src\"", checks),
+            // A line break inside a word is not flattened (#320 review): it asks.
+            ("npm test 2>&1 | grep -E \"^ok\nrm -rf src\"", none),
             (r#"npm test 2>&1 | grep -E "^ok" | sh"#, none),
             ("npm test 2>&1 | grep -f patterns", none),
             ("npm test 2>&1 | grep -E", none),

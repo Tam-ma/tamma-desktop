@@ -2255,7 +2255,7 @@ options = [
 ]
 positionals = { any = [{ kind = { kind = "bare_name" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["make", "make test", "make -j 8 build lint", "make -C web build"], not_match = ["make -C /opt/x build"] }
+examples = { match = ["make", "make test", "make -j 8 build lint", "make -C web build"], not_match = ["make -C /opt/x build", "make CC=/opt/cc build"] }
 
 [[form]]
 id = "pytest.run"
@@ -2483,13 +2483,13 @@ verb = ["execute"]
 where = ["in"]
 double_dash = "forbidden"
 options = [
-  { names = ["-q", "-v", "-vv", "-x", "-s", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-q", "-v", "-vv", "-x", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
   { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
 ]
 positionals = { any = [{ kind = { kind = "literal", value = "pytest" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["uv run pytest -q tests"], not_match = ["uv run rm -rf build"] }
+examples = { match = ["uv run pytest -q tests"], not_match = ["uv run rm -rf build", "uv run -s pytest"] }
 
 [[form]]
 id = "uv.run.python"
@@ -2543,7 +2543,7 @@ verb = ["execute"]
 where = ["in"]
 double_dash = "forbidden"
 options = [
-  { names = ["-q", "-v", "-vv", "-x", "-s", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
+  { names = ["-q", "-v", "-vv", "-x", "--lf", "--ff", "--last-failed", "--failed-first", "--no-header", "--disable-warnings", "--exitfirst", "--quiet", "--verbose", "--co", "--collect-only"], arity = "flag" },
   { names = ["-k", "--tb", "-r", "-n"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["--maxfail", "--durations"], arity = "separate_or_attached", value_kind = { kind = "int" } },
 ]
@@ -2637,7 +2637,7 @@ where = ["in"]
 double_dash = "forbidden"
 options = [
   { names = ["--no-restore", "--no-build", "--nologo"], arity = "flag" },
-  { names = ["-c", "--configuration", "-f", "--framework", "-v", "--verbosity", "--filter", "--logger"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-c", "--configuration", "-f", "--framework", "-v", "--verbosity", "--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["-o", "--output"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
 ]
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
@@ -2654,12 +2654,12 @@ where = ["in"]
 double_dash = "forbidden"
 options = [
   { names = ["--no-restore", "--no-build", "--nologo"], arity = "flag" },
-  { names = ["-c", "--configuration", "-f", "--framework", "-v", "--verbosity", "--filter", "--logger"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-c", "--configuration", "-f", "--framework", "-v", "--verbosity", "--filter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
   { names = ["-o", "--output"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
 ]
 positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
 guards = ["requires_cwd_in_run"]
-examples = { match = ["dotnet test --filter Category=Unit"] }
+examples = { match = ["dotnet test --filter Category=Unit"], not_match = ["dotnet test --logger trx"] }
 
 [[form]]
 id = "dotnet.restore"

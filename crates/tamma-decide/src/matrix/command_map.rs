@@ -758,13 +758,16 @@ fn check_form_contract(
 }
 
 /// A plain name: no `/`, not `.`/`..`, not an option.
+/// A plain name (a script, target, package or binary): letters, digits and `. _ - : + @` only.
+/// `=` (a make variable override), `$`, spaces, quotes, globs and paths are not names.
 pub(crate) fn bare_name_ok(value: &str) -> bool {
     !value.is_empty()
-        && !value.contains('/')
-        && !value.contains('\\')
         && !value.starts_with('-')
         && value != "."
         && value != ".."
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-:+@".contains(&b))
 }
 
 /// Whether a `sed` script only prints, deletes, substitutes and moves between lines: no command
@@ -930,6 +933,12 @@ pub(crate) fn sed_script_is_safe(script: &str) -> bool {
     commands > 0
 }
 
+/// awk words after which `/` would start a regex, not divide.
+const AWK_KEYWORDS: &[&str] = &[
+    "print", "printf", "return", "in", "getline", "case", "do", "else", "if", "while", "for",
+    "delete", "exit", "next", "nextfile", "BEGIN", "END", "function", "func",
+];
+
 /// Whether an `awk` program only reads its input and prints to standard output: no `system()`,
 /// `getline`, `close`, `fflush`, pipe (`|`), or `print`/`printf` redirection (`>`, `>>`).
 /// String and regex literals are skipped. Unknown shapes are refused.
@@ -964,19 +973,44 @@ pub(crate) fn awk_program_is_safe(prog: &str) -> bool {
             prev_sig = 'S';
             continue;
         }
-        // A regex literal starts where an operand is expected.
-        if c == '/'
-            && matches!(
+        // `/` opens a regex literal where a new operand or pattern starts, and divides right
+        // after an operand (a number, a variable, `)` or `]`). Anywhere else (after `=`, `?`,
+        // `:`, `[`, an operator, or a keyword such as `print`, `return` or `in`) its role is
+        // not certain, so the program is refused.
+        if c == '/' {
+            let regex_start = matches!(
                 prev_sig,
-                ' ' | '(' | ',' | '{' | ';' | '!' | '~' | '&' | '|' | '\n'
-            )
-        {
+                ' ' | '(' | ',' | '{' | '}' | ';' | '!' | '~' | '&' | '|' | '\n'
+            );
+            if !regex_start {
+                let last_word: String = code
+                    .trim_end()
+                    .chars()
+                    .rev()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .rev()
+                    .collect();
+                let after_operand = matches!(prev_sig, ')' | ']')
+                    || (prev_sig.is_ascii_alphanumeric() || prev_sig == '_')
+                        && !AWK_KEYWORDS.contains(&last_word.as_str());
+                if !after_operand {
+                    return false;
+                }
+                code.push(c);
+                prev_sig = c;
+                i += 1;
+                continue;
+            }
             i += 1;
             while i < b.len() && b[i] != '/' {
                 if b[i] == '\\' {
                     i += 1;
                 }
-                if i < b.len() && b[i] == '\n' {
+                // A line break, `#` or `"` inside a regex could be read as the end of the
+                // regex by one awk and as text by another: refused.
+                if i < b.len() && matches!(b[i], '\n' | '\r' | '#' | '"') {
                     return false;
                 }
                 i += 1;
