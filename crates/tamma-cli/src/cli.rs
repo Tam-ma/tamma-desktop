@@ -130,6 +130,23 @@ pub enum Command {
     },
 }
 
+/// What a parse error of `tamma unattended …` says instead of clap's message (which quotes
+/// the offending argument, possibly a secret: `--token-stdin=<secret>`).
+pub const UNATTENDED_PARSE_ERROR: &str = "invalid arguments for `tamma unattended`; secrets are \
+     never accepted on the command line (see `tamma unattended --help`)";
+
+/// Whether a parse error must be replaced by [`UNATTENDED_PARSE_ERROR`]: any real error (not
+/// `--help` / `--version`) in an invocation that names `unattended`.
+pub fn hides_parse_errors(args: &[std::ffi::OsString], e: &clap::Error) -> bool {
+    use clap::error::ErrorKind;
+    !matches!(
+        e.kind(),
+        ErrorKind::DisplayHelp
+            | ErrorKind::DisplayVersion
+            | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
+    ) && args.iter().skip(1).any(|a| a == "unattended")
+}
+
 /// Exit codes of `tamma unattended …` (shown in its `--help`).
 pub const UNATTENDED_EXIT_CODES: &str = "\
 Secrets are read from a file (--*-file PATH) or stdin (--*-stdin), the Fast-decisions key also

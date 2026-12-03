@@ -57,6 +57,7 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
     // Checked before the state root is resolved: resolving creates files in it.
     if let Some(Command::Unattended { action }) = &cli.command {
         unattended::refuse_argv_secret(action)?;
+        unattended::refuse_agent_session()?;
         let explicit = session::explicit_home(cli.home.clone());
         if matches!(action, cli::UnattendedAction::Init) {
             return unattended::init(explicit.as_deref()).map(Some);

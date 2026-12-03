@@ -102,6 +102,25 @@ async fn refused_on_the_default_home_and_on_unmarked_folders() {
         REFUSED,
     );
     assert!(!default.exists());
+    // Nor through `..` (refused outright) or a symlink to it.
+    let via = fake_home.join("x").join("..").join(".tamma");
+    expect(
+        &run(cmd(&fake_home, Some(&via), &["init"]), None).await,
+        REFUSED,
+    );
+    assert!(!default.exists() && !fake_home.join("x").exists());
+    #[cfg(unix)]
+    {
+        std::fs::create_dir(&default).unwrap();
+        let link = tmp.path().join("kit");
+        std::os::unix::fs::symlink(&default, &link).unwrap();
+        expect(
+            &run(cmd(&fake_home, Some(&link), &["init"]), None).await,
+            REFUSED,
+        );
+        assert!(!default.join(MARKER_FILE).exists());
+        std::fs::remove_dir(&default).unwrap();
+    }
 
     // Even a marker placed by hand in the default home does not count.
     std::fs::create_dir(&default).unwrap();
@@ -152,6 +171,10 @@ async fn refused_on_the_default_home_and_on_unmarked_folders() {
         &["signin", "test-seat-token-argv"][..],
         &["signin", "--token", "test-seat-token-argv"][..],
         &["decisions-key", "--key=test-seat-token-argv"][..],
+        // A value glued to a flag that takes none fails inside clap: still not echoed.
+        &["signin", "--token-stdin=test-seat-token-argv"][..],
+        &["decisions-key", "--key-stdin=test-seat-token-argv"][..],
+        &["decisions-key", "--no-verify=test-seat-token-argv"][..],
     ] {
         let out = run(cmd(&fake_home, Some(&used), args), None).await;
         expect(&out, USAGE);
@@ -199,6 +222,141 @@ async fn a_folder_desktop_opens_is_no_longer_unattended() {
         .await
         .unwrap_err();
     assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    daemon.shutdown().await;
+
+    // A Desktop launch that cannot remove the marker does not start.
+    let stuck = tmp.path().join("s");
+    expect(
+        &run(cmd(&fake_home, Some(&stuck), &["init"]), None).await,
+        0,
+    );
+    std::fs::remove_file(stuck.join(MARKER_FILE)).unwrap();
+    std::fs::create_dir_all(stuck.join(MARKER_FILE).join("x")).unwrap();
+    let cfg = tammad::DaemonConfig::new(StateRoot::open(&stuck).unwrap())
+        .with_user_session_secret(Some(tammad::UserSessionSecret::generate()));
+    assert!(matches!(
+        tammad::start(cfg).await,
+        Err(tammad::StartError::Unattended(_))
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agents_never_reach_unattended_setup() {
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+
+    // Inside an agent session every `tamma unattended` command is refused, even `init`.
+    let other = tmp.path().join("o");
+    for args in [&["init"][..], &["decisions-consent"][..]] {
+        let target = if args == ["init"] { &other } else { &home };
+        let mut c = cmd(&fake_home, Some(target), args);
+        c.env(tamma_core::AGENT_SESSION_ENV, "1");
+        let v = expect(&run(c, None).await, REFUSED);
+        assert_eq!(
+            v["error"]["daemonCode"],
+            tammad::CODE_AGENT_FORBIDDEN,
+            "{v}"
+        );
+    }
+    assert!(!other.exists());
+
+    let vault = Arc::new(MemoryVault::default());
+    let mut cfg = tammad::DaemonConfig::new(StateRoot::open(&home).unwrap());
+    cfg.connectors.vault = Some(vault.clone());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut raw = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    // Consent for a repository's file, or with another scope, is not part of setup.
+    for params in [
+        json!({"path": "decisions.consent", "value": true, "repo_path": tmp.path()}),
+        json!({"path": "decisions.consent", "value": true, "scope": "local"}),
+    ] {
+        let err = raw.call("config.set_local", params).await.unwrap_err();
+        assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    }
+    // Setup is open before any agent has run…
+    raw.call(
+        "config.set_local",
+        json!({"path": "decisions.consent", "value": true, "scope": "runtime"}),
+    )
+    .await
+    .unwrap();
+
+    // …and sealed for good by the first agent process, even after it exits.
+    drop(daemon.agent_pids().register(4_000_777));
+    assert!(home.join(tamma_core::unattended::SEALED_FILE).is_file());
+    let err = raw
+        .call("decision.key.set", json!({"key": "test-jev-key-sealed"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    let out = run(
+        cmd(&fake_home, Some(&home), &["decisions-key", "--key-stdin"]),
+        Some("test-jev-key-sealed".into()),
+    )
+    .await;
+    expect(&out, REFUSED);
+    assert!(
+        text(&out).contains("agent has already run"),
+        "{}",
+        text(&out)
+    );
+    assert!(vault.generations("jev").is_empty());
+    daemon.shutdown().await;
+    // A restarted daemon stays sealed.
+    let daemon = tammad::start(tammad::DaemonConfig::new(StateRoot::open(&home).unwrap()))
+        .await
+        .unwrap();
+    let mut raw = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let err = raw
+        .call("decision.key.verify", json!({}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    daemon.shutdown().await;
+}
+
+/// An agent's process (or anything it starts) cannot store a seat sign-in, in any folder.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agent_descendant_cannot_sign_in() {
+    let home = Home::new();
+    let daemon = home.start().await;
+    // This test process plays the agent: the `tamma` it starts is its descendant.
+    let _agent = daemon.agent_pids().register(std::process::id());
+    let out = tokio::task::spawn_blocking({
+        let p = home.path().to_path_buf();
+        move || {
+            let mut child = tamma_cmd(&p, &["ai", "login", "--token-stdin", "--json"])
+                .env_remove("TAMMA_SEAT_JWT")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"test-seat-token.e30.sig\n")
+                .unwrap();
+            child.wait_with_output().unwrap()
+        }
+    })
+    .await
+    .unwrap();
+    let v = expect(&out, REFUSED);
+    assert_eq!(
+        v["error"]["daemonCode"],
+        tammad::CODE_AGENT_FORBIDDEN,
+        "{v}"
+    );
+    assert!(!home.path().join("brain").join("session.dat").exists());
     daemon.shutdown().await;
 }
 

@@ -197,27 +197,45 @@ async fn decisions_key(
 
 /// Maps the daemon's answer to the documented `tamma unattended` exit codes.
 fn classify(mut e: CliError) -> CliError {
-    let exit = match e.daemon_code.as_deref() {
-        Some(tammad::CODE_USER_SESSION_REQUIRED) => {
-            e.message = "the running daemon does not treat this data folder as unattended \
-                         (restart it after `tamma unattended init`; a folder Tamma Desktop has \
-                         opened is never unattended)"
+    let code = e.daemon_code.clone().unwrap_or_default();
+    let exit = match code.as_str() {
+        tammad::CODE_USER_SESSION_REQUIRED => {
+            e.message = "the running daemon does not accept unattended setup here: the folder \
+                         was not unattended when it started (restart it after `tamma unattended \
+                         init`), Tamma Desktop has opened it, or an agent has already run"
                 .into();
             Exit::Governance
         }
-        Some(tammad::CODE_KEYCHAIN_UNAVAILABLE) => Exit::Keychain,
-        Some(
-            "BRAIN.INVALID_INPUT"
-            | "BRAIN.UNAUTHORIZED"
-            | "BRAIN.FORBIDDEN"
-            | "BRAIN.NOT_SIGNED_IN",
-        ) => Exit::Auth,
-        Some("BRAIN.UNREACHABLE" | "BRAIN.RATE_LIMITED" | "BRAIN.HTTP_ERROR") => Exit::Network,
+        tammad::CODE_AGENT_FORBIDDEN => Exit::Governance,
+        tammad::CODE_KEYCHAIN_UNAVAILABLE => Exit::Keychain,
+        "BRAIN.INVALID_INPUT"
+        | "BRAIN.UNAUTHORIZED"
+        | "BRAIN.FORBIDDEN"
+        | "BRAIN.NOT_SIGNED_IN" => Exit::Auth,
+        c if c.starts_with("ENTITLEMENT.") => Exit::Auth,
+        "BRAIN.UNREACHABLE" | "BRAIN.UNAVAILABLE" | "BRAIN.RATE_LIMITED" | "BRAIN.HTTP_ERROR" => {
+            Exit::Network
+        }
+        c if c.starts_with("CELL.") => Exit::Network,
         _ => return e,
     };
     e.exit = exit;
     e.retryable = exit == Exit::Network;
     e
+}
+
+/// Refuses every `tamma unattended` command inside an agent session (a process Tamma started
+/// for an agent): setup is for the kit, never for the agents it benchmarks.
+pub fn refuse_agent_session() -> Result<(), CliError> {
+    if crate::governance::is_agent_session() {
+        let mut e = CliError::new(
+            Exit::Governance,
+            "agent sessions cannot run `tamma unattended`",
+        );
+        e.daemon_code = Some(tammad::CODE_AGENT_FORBIDDEN.to_owned());
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Refuses a secret given on the command line, before anything else is checked.
@@ -321,6 +339,11 @@ mod tests {
         assert_eq!(with(tammad::CODE_KEYCHAIN_UNAVAILABLE), Exit::Keychain);
         assert_eq!(with("BRAIN.INVALID_INPUT"), Exit::Auth);
         assert_eq!(with("BRAIN.UNREACHABLE"), Exit::Network);
+        assert_eq!(with("BRAIN.UNAVAILABLE"), Exit::Network);
+        assert_eq!(with("CELL.UNAVAILABLE"), Exit::Network);
+        assert_eq!(with("CELL.UPSTREAM_ERROR"), Exit::Network);
+        assert_eq!(with("ENTITLEMENT.TAMMA_AI_REQUIRED"), Exit::Auth);
+        assert_eq!(with(tammad::CODE_AGENT_FORBIDDEN), Exit::Governance);
         assert_eq!(with("OTHER.CODE"), Exit::Internal);
     }
 }

@@ -3,12 +3,26 @@
 
 use std::process::ExitCode;
 
-use clap::Parser;
+use clap::Parser as _;
 use tamma_cli::cli::Cli;
 use tamma_cli::format::sanitize;
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let cli = match Cli::try_parse_from(&args) {
+        Ok(cli) => cli,
+        Err(e) if tamma_cli::cli::hides_parse_errors(&args, &e) => {
+            // `tamma unattended` takes secrets: never echo what was typed.
+            let err = tamma_cli::exit::CliError::usage(tamma_cli::cli::UNATTENDED_PARSE_ERROR);
+            if args.iter().any(|a| a == "--json") {
+                println!("{}", err.to_json());
+            } else {
+                eprintln!("error: {}", err.message);
+            }
+            return ExitCode::from(err.exit.code());
+        }
+        Err(e) => e.exit(),
+    };
     let json = cli.json;
     match tamma_cli::run(cli) {
         Ok(None) => ExitCode::SUCCESS,

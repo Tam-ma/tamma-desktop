@@ -298,7 +298,9 @@ pub(crate) async fn enforce_if_required(
     raw: Option<&Value>,
 ) -> Result<(), RpcError> {
     let action = required_action(method, raw);
-    let is_request_only = method == "governance.dial.request";
+    // Open to any non-agent local peer, but never to an agent: filing a dial request, and
+    // storing a seat sign-in (`tamma ai login --token-stdin`, `tamma unattended signin`).
+    let is_request_only = matches!(method, "governance.dial.request" | "brain.auth.set_session");
     if action.is_none() && !is_request_only {
         return Ok(());
     }
@@ -339,7 +341,7 @@ pub(crate) async fn enforce_if_required(
     let Some(action) = action else {
         return Ok(());
     };
-    if state.unattended && unattended_setup(method, raw) {
+    if unattended_open(state) && unattended_setup(method, raw) {
         return Ok(());
     }
     match peer.user_session {
@@ -348,15 +350,27 @@ pub(crate) async fn enforce_if_required(
     }
 }
 
+/// Whether unattended setup is still open: the folder was unattended at start, and no agent
+/// process has run since (once one has, the folder is sealed for good).
+fn unattended_open(state: &ServerState) -> bool {
+    state.unattended
+        && !state.agent_pids.ever_registered()
+        && state.extra_agent_pids_snapshot().is_empty()
+        && !tamma_core::unattended::is_sealed(state.state_root.path())
+}
+
 /// The Desktop-only calls a non-agent local client may make in an unattended data folder
 /// (`tamma unattended`): store and check the Fast-decisions key, and turn Fast-decisions
-/// consent on. Nothing else is opened, and consent can only be given, not changed otherwise.
+/// consent on for this data folder (never a repository's file). Nothing else is opened.
 fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
+    let field = |k: &str| raw.and_then(|v| v.get(k)).filter(|v| !v.is_null());
     match method {
         "decision.key.set" | "decision.key.verify" => true,
         "config.set_local" => {
-            raw.and_then(|v| v.get("path")).and_then(Value::as_str) == Some("decisions.consent")
-                && raw.and_then(|v| v.get("value")) == Some(&Value::Bool(true))
+            field("path").and_then(Value::as_str) == Some("decisions.consent")
+                && field("value") == Some(&Value::Bool(true))
+                && field("repo_path").is_none()
+                && field("scope").is_none_or(|s| s.as_str() == Some("runtime"))
         }
         _ => false,
     }

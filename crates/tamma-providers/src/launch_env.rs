@@ -69,6 +69,9 @@ const FORBIDDEN_EXACT: &[&str] = &[
     "TAMMA_USER_SESSION_SECRET",
     "TAMMA_USER_SESSION",
     "TAMMA_CONSENT_EXECUTABLE",
+    // Secrets `tamma unattended` / `tamma ai login` read (`tamma_core::unattended::SECRET_ENV`).
+    "TAMMA_JEV_KEY",
+    "TAMMA_SEAT_JWT",
     // Where agy keeps its sign-in, and whether it updates itself: Tamma sets these.
     "AGY_ACP_FORCE_FILE_STORAGE",
     "AGY_CLI_FORCE_FILE_TOKEN_STORAGE",
@@ -561,6 +564,15 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn setup_secrets_are_never_inherited_or_set_by_an_account() {
+        for var in tamma_core::unattended::SECRET_ENV {
+            assert!(is_forbidden_override(var), "{var}");
+            assert!(is_launcher_name(var), "{var}");
+            assert!(!allowed_ambient(var), "{var}");
+        }
     }
 
     #[test]
