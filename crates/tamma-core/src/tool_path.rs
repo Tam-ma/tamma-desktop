@@ -748,9 +748,18 @@ pub fn looks_like_gui_launch(path: Option<&str>) -> bool {
 
 /// Readers left waiting after their [`login_shell_path`] call returned, on a pipe a program the
 /// shell started (one that left the process group) keeps open. At most one: no new shell while
-/// one is.
+/// one is. A left reader stops after [`LEFT_READER_LIMIT`], so this always drops back to 0.
 #[cfg(unix)]
 static LEFT_READERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A login shell's output reader: still reading for its call, finished, or still reading
+/// after its call returned without the output.
+#[cfg(unix)]
+const RUNNING: u8 = 0;
+#[cfg(unix)]
+const DONE: u8 = 1;
+#[cfg(unix)]
+const LEFT: u8 = 2;
 
 /// Reads `PATH` from the person's login shell: `shell -l -c` printing only `PATH` between
 /// markers, run from the home folder with a minimal environment, stdin closed and stderr
@@ -763,16 +772,12 @@ pub fn login_shell_path(
     base_env: &[(&str, String)],
     timeout: Duration,
 ) -> LoginShell {
-    use std::io::Read;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
-    const RUNNING: u8 = 0;
-    const DONE: u8 = 1;
-    const LEFT: u8 = 2;
     if !shell.is_absolute() || !shell.is_file() {
         return LoginShell::Failed("no usable login shell");
     }
@@ -805,8 +810,7 @@ pub fn login_shell_path(
         let spawned = std::thread::Builder::new()
             .name("login-shell-path".into())
             .spawn(move || {
-                let mut buf = Vec::new();
-                let _ = stdout.take(SHELL_OUTPUT_LIMIT).read_to_end(&mut buf);
+                let buf = read_shell_output(stdout, &state);
                 // Done before the output is handed over: the caller, woken by it, must not
                 // count this reader as left behind.
                 if state.swap(DONE, Ordering::SeqCst) == LEFT {
@@ -857,6 +861,56 @@ pub fn login_shell_path(
         Some(path) => LoginShell::Found(path),
         None => LoginShell::Failed("the login shell printed no PATH"),
     }
+}
+
+/// How long a reader keeps waiting after its call returned without the output (a program the
+/// shell started left the process group and keeps the pipe open). It then stops, so such a
+/// program blocks later reads of the login shell for this long at most.
+#[cfg(unix)]
+const LEFT_READER_LIMIT: Duration = if cfg!(test) {
+    Duration::from_secs(1)
+} else {
+    Duration::from_secs(10)
+};
+
+/// Reads the shell's output until end-of-file or [`SHELL_OUTPUT_LIMIT`] bytes, or until the
+/// call it reads for has left (`state` is `LEFT`) for [`LEFT_READER_LIMIT`].
+#[cfg(unix)]
+fn read_shell_output(
+    mut stdout: std::process::ChildStdout,
+    state: &std::sync::atomic::AtomicU8,
+) -> Vec<u8> {
+    use nix::errno::Errno;
+    use nix::poll::{poll, PollFd, PollFlags};
+    use std::io::Read;
+    use std::os::fd::AsFd;
+    let limit = usize::try_from(SHELL_OUTPUT_LIMIT).unwrap_or(usize::MAX);
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut left_at: Option<std::time::Instant> = None;
+    while buf.len() < limit {
+        if state.load(std::sync::atomic::Ordering::SeqCst) == LEFT
+            && left_at
+                .get_or_insert_with(std::time::Instant::now)
+                .elapsed()
+                >= LEFT_READER_LIMIT
+        {
+            break;
+        }
+        let mut fds = [PollFd::new(stdout.as_fd(), PollFlags::POLLIN)];
+        match poll(&mut fds, 100u16) {
+            Ok(0) | Err(Errno::EINTR) => continue,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        match stdout.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n.min(limit - buf.len())]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    buf
 }
 
 #[cfg(unix)]
@@ -1419,6 +1473,46 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_left_reader_stops_even_if_a_program_keeps_the_pipe_open() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        // A program that left the shell's process group survives the group being stopped and
+        // keeps the pipe open: the reader must not wait for it for ever, or no later login
+        // shell could start.
+        let mut holder = std::process::Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a program holding the pipe");
+        let stdout = holder.stdout.take().expect("its output pipe");
+        let state = AtomicU8::new(LEFT);
+        let started = std::time::Instant::now();
+        let out = read_shell_output(stdout, &state);
+        let took = started.elapsed();
+        let _ = holder.kill();
+        let _ = holder.wait();
+        assert!(out.is_empty());
+        assert!(took >= LEFT_READER_LIMIT, "stopped early: {took:?}");
+        assert!(
+            took < LEFT_READER_LIMIT + Duration::from_secs(5),
+            "stopped late: {took:?}"
+        );
+        // A reader whose call is still waiting keeps reading to the end.
+        let mut talker = std::process::Command::new("/bin/sh")
+            .args(["-c", "/bin/sleep 1; echo late"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("start a slow program");
+        let stdout = talker.stdout.take().expect("its output pipe");
+        let state = AtomicU8::new(RUNNING);
+        let out = read_shell_output(stdout, &state);
+        let _ = talker.wait();
+        assert_eq!(out, b"late\n");
+        assert_eq!(state.load(Ordering::SeqCst), RUNNING);
     }
 
     #[test]
