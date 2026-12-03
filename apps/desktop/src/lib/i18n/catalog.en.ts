@@ -1188,6 +1188,7 @@ export const en = {
   "decision.testCommandNone": "Tamma found no test command in this project's files. Type the command that runs its tests, or decline.",
   "decision.testCommandLoading": "Checking this project's files for a test command…",
   "decision.testCommandLoadFailed": "Tamma couldn't load the test command it found. Try again, or type the command that runs its tests, or decline.",
+  "decision.testCommandCannotLoad": "Tamma couldn't load the test command it found. Type the command that runs its tests, or decline.",
   "decision.testCommandRetry": "Try again",
   "decision.testCommandPlaceholder": "For example: npm test",
   "decision.testCommandConfirm": "Confirm",

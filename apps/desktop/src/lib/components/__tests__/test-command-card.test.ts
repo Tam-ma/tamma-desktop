@@ -102,6 +102,32 @@ describe("A test command card", () => {
     expect(retry).toHaveBeenCalledWith("test-command:roombook");
   });
 
+  it("without its workflow, asks the person to type a command and offers no Try again", () => {
+    const { decision } = arrived();
+    const { workflowId: _dropped, ...withoutWorkflow } = decision;
+    render(DecisionCard, { props: { decision: withoutWorkflow } });
+    expect(screen.getByTestId("test-command-status")).toHaveTextContent("Type the command that runs its tests, or decline.");
+    expect(screen.getByTestId("test-command-status")).not.toHaveTextContent("Try again");
+    expect(screen.queryByTestId("test-command-retry")).toBeNull();
+    expect(screen.getByTestId("test-command-input")).toBeEnabled();
+  });
+
+  it("sends nothing when Enter is pressed while it loads", async () => {
+    const { decision } = arrived();
+    const answer = vi.spyOn(daemon, "answerDecision");
+    render(DecisionCard, { props: { decision: { ...decision, testCommandCandidates: undefined } } });
+    await fireEvent.submit(screen.getByTestId("test-command-form"));
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("keeps what the person typed when the found commands arrive later", async () => {
+    const { decision } = arrived();
+    const view = render(DecisionCard, { props: { decision: { ...decision, testCommandLoadFailed: true } } });
+    await fireEvent.input(screen.getByTestId("test-command-input"), { target: { value: "node --test" } });
+    await view.rerender({ decision: { ...decision, testCommandCandidates: ["npm run test", "npm run lint"] } });
+    expect(screen.getByTestId("test-command-input")).toHaveValue("node --test");
+  });
+
   it("shows the loading text in Arabic too", () => {
     i18n.setExperimental(["arabic"]);
     i18n.setLocale("ar");

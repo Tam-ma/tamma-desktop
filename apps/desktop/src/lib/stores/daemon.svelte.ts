@@ -357,14 +357,20 @@ export class DaemonStore {
   stop(): void {
     this.epoch += 1;
     if (!this.retryingNow) this.retry = null;
-    this.batcher.drain();
+    // Events still buffered are applied without a transport: nothing they ask for is read
+    // into a session that has ended.
     if (this.unsubscribe) {
       this.unsubscribe();
       this.subscriptionCount -= 1;
     }
     this.unsubscribe = null;
-    this.transport?.close();
+    const transport = this.transport;
     this.transport = null;
+    this.batcher.drain();
+    transport?.close();
+    for (const load of this.testCommandLoads.values()) load.cancel();
+    this.testCommandLoads.clear();
+    this.taskRefreshes.clear();
     this.starting = null;
     this.liveChildren = [];
     this.approvals = [];
@@ -1317,6 +1323,7 @@ export class DaemonStore {
       running.again = true;
       return running.done;
     }
+    const epoch = this.epoch;
     const entry = { again: false, done: Promise.resolve<LawhDecision[]>([]) };
     entry.done = (async () => {
       try {
@@ -1324,10 +1331,10 @@ export class DaemonStore {
         do {
           entry.again = false;
           out = await this.readTasks(opts);
-        } while (entry.again);
+        } while (entry.again && epoch === this.epoch);
         return out;
       } finally {
-        this.taskRefreshes.delete(key);
+        if (this.taskRefreshes.get(key) === entry) this.taskRefreshes.delete(key);
       }
     })();
     this.taskRefreshes.set(key, entry);
@@ -1335,7 +1342,8 @@ export class DaemonStore {
   }
 
   private readonly taskRefreshes = new Map<string, { again: boolean; done: Promise<LawhDecision[]> }>();
-  private readonly testCommandLoads = new Set<string>();
+  /** Test command loads running, by workflow; `stop()` cancels them (and their waits). */
+  private readonly testCommandLoads = new Map<string, { token: symbol; cancel: () => void }>();
 
   /** The test command cards of a workflow still waiting for their commands. */
   private testCommandCardsWaiting(workflowId: string): LawhDecision[] {
@@ -1356,24 +1364,43 @@ export class DaemonStore {
    */
   async loadTestCommandCandidates(workflowId: string): Promise<void> {
     if (this.testCommandLoads.has(workflowId) || !this.transport) return;
-    this.testCommandLoads.add(workflowId);
     const epoch = this.epoch;
+    const token = Symbol(workflowId);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let wake: (() => void) | null = null;
+    this.testCommandLoads.set(workflowId, {
+      token,
+      cancel: () => {
+        cancelled = true;
+        if (timer !== null) clearTimeout(timer);
+        wake?.();
+      },
+    });
+    const live = () => !cancelled && epoch === this.epoch && this.transport !== null;
     try {
       for (const d of this.testCommandCardsWaiting(workflowId)) if (d.testCommandLoadFailed) this.upsertConfirmedDecision({ ...d, testCommandLoadFailed: false });
       for (const delay of TEST_COMMAND_RETRY_MS) {
-        if (delay) await new Promise((r) => setTimeout(r, delay));
-        if (epoch !== this.epoch) return;
+        if (delay) {
+          await new Promise<void>((r) => {
+            wake = r;
+            timer = setTimeout(r, delay);
+          });
+          timer = null;
+          wake = null;
+        }
+        if (!live()) return;
         try {
           await this.refreshTasks({ state: "pending", workflowId });
         } catch {
           continue;
         }
-        if (epoch !== this.epoch || !this.testCommandCardsWaiting(workflowId).length) return;
+        if (!live() || !this.testCommandCardsWaiting(workflowId).length) return;
       }
-      if (epoch !== this.epoch) return;
+      if (!live()) return;
       for (const d of this.testCommandCardsWaiting(workflowId)) this.upsertConfirmedDecision({ ...d, testCommandLoadFailed: true });
     } finally {
-      this.testCommandLoads.delete(workflowId);
+      if (this.testCommandLoads.get(workflowId)?.token === token) this.testCommandLoads.delete(workflowId);
     }
   }
 

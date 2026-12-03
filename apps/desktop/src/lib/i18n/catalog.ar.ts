@@ -1189,6 +1189,7 @@ export const ar: Record<MessageKey, string> = {
   "decision.testCommandNone": "لم يجد Tamma أمر اختبار في ملفات هذا المشروع. اكتب الأمر الذي يشغّل اختباراته، أو ارفض.",
   "decision.testCommandLoading": "يبحث Tamma في ملفات هذا المشروع عن أمر اختبار…",
   "decision.testCommandLoadFailed": "تعذّر على Tamma تحميل أمر الاختبار الذي وجده. حاول مجددًا، أو اكتب الأمر الذي يشغّل اختباراته، أو ارفض.",
+  "decision.testCommandCannotLoad": "تعذّر على Tamma تحميل أمر الاختبار الذي وجده. اكتب الأمر الذي يشغّل اختباراته، أو ارفض.",
   "decision.testCommandRetry": "حاول مجددًا",
   "decision.testCommandPlaceholder": "مثال: npm test",
   "decision.testCommandConfirm": "أكّد",

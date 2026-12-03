@@ -594,6 +594,75 @@ describe("A test command card's commands", () => {
     expect(store.state.decisions).toEqual(before);
   });
 
+  it("keeps commands already loaded when a reply leaves the field out", async () => {
+    let subject: Record<string, unknown> = { kind: "test_command", candidates: ROOMBOOK };
+    const { store } = await started(() => ({ tasks: [task("task-tc1", "roombook", { subject })], pending_count: 1 }));
+    await store.refreshTasks({ state: "pending" });
+    subject = { kind: "test_command" };
+    await store.refreshTasks({ state: "pending" });
+    expect(card(store, "task-tc1")?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]);
+    store.stop();
+  });
+
+  it("loads again after a reconnect during a retry's wait, and the old wait does nothing", async () => {
+    let failing = true;
+    const answer = () => {
+      if (failing) throw new Error("daemon busy");
+      return { tasks: [task("task-tc1", "roombook")], pending_count: 1 };
+    };
+    const { t, store } = await started(answer);
+    send(t, store, [published("task-tc1", "roombook")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.inbox()).toHaveLength(1); // the first try failed; the retry waits
+
+    store.stop();
+    failing = false;
+    const t2 = new Scripted(answer);
+    await store.start(t2);
+    seq = 0;
+    t2.sink?.({ kind: "tammad.events", reset: true, highWater: "1", events: [published("task-tc1", "roombook")] as never });
+    store.flushNow();
+    await vi.waitFor(() => expect(card(store, "task-tc1")?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(t.inbox()).toHaveLength(1);
+    expect(t2.inbox()).toHaveLength(1);
+    expect(card(store, "task-tc1")?.testCommandLoadFailed).toBeFalsy();
+    store.stop();
+  });
+
+  it("asks nothing for a card still buffered when the store stops", async () => {
+    const { t, store } = await started(() => {
+      throw new Error("daemon busy");
+    });
+    t.sink?.({ kind: "tammad.events", reset: false, highWater: "1", events: [published("task-tc1", "roombook")] as never });
+    store.stop(); // applies the buffered card
+    expect(card(store, "task-tc1")).toBeDefined();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(t.inbox()).toHaveLength(0);
+    expect(card(store, "task-tc1")?.testCommandLoadFailed).toBeFalsy();
+  });
+
+  it("does not read again for a session that stopped, and a new session never joins its read", async () => {
+    let release: ((v: unknown) => void) | null = null;
+    const { t, store } = await started(() => new Promise((resolve) => (release = resolve)));
+    const old = store.refreshTasks({ state: "pending" });
+    void store.refreshTasks({ state: "pending" }); // asks for one more read
+    await vi.waitFor(() => expect(release).not.toBeNull());
+    store.stop();
+
+    const t2 = new Scripted(() => ({ tasks: [task("task-tc1", "roombook")], pending_count: 1 }));
+    await store.start(t2);
+    const fresh = await store.refreshTasks({ state: "pending" });
+    expect(fresh.map((d) => d.id)).toEqual(["task-tc1"]);
+    expect(t2.inbox()).toHaveLength(1);
+
+    release!({ tasks: [], pending_count: 0 });
+    expect(await old).toEqual([]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(t.inbox()).toHaveLength(1);
+    store.stop();
+  });
+
   it("retries a failed read twice, then lets the person try again", async () => {
     let failing = true;
     const { t, store } = await started(() => {

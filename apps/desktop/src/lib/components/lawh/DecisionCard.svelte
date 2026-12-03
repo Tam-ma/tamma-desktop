@@ -452,7 +452,7 @@
                 {testCommandLoading
                   ? i18n.t("decision.testCommandLoading")
                   : testCommandFailed
-                    ? i18n.t("decision.testCommandLoadFailed")
+                    ? i18n.t(decision.workflowId ? "decision.testCommandLoadFailed" : "decision.testCommandCannotLoad")
                     : decision.testCommandCandidates?.length
                       ? i18n.t("decision.testCommandAsk")
                       : i18n.t("decision.testCommandNone")}
