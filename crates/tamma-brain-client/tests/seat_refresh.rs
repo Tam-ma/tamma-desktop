@@ -161,25 +161,156 @@ async fn a_seat_minted_inside_the_refresh_window_is_not_refreshed_back_to_back()
 }
 
 #[tokio::test]
-async fn a_server_error_is_retried_with_backoff() {
+async fn a_busy_portal_is_retried_with_backoff() {
     let r = rig().await;
     r.svc.start_seat_refresher();
     let first_expiry = sign_in(&r.svc, &r.auth).await;
     r.auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
-    r.auth.fail_refreshes(503, "UNAVAILABLE", 2);
+    r.auth.fail_refreshes(429, "RATE_LIMITED", 2);
 
-    eventually("refreshed after two failures", || {
+    eventually("refreshed after two refusals", || {
         expiry(&r.svc) > first_expiry
     })
     .await;
     let presented = r.auth.presented_refresh();
-    assert_eq!(presented.len(), 3, "two failures, then one success");
-    // The portal never took the value, so the same one is presented again.
+    assert_eq!(presented.len(), 3, "two refusals, then one success");
+    // A 429 uses nothing up, so the same value is presented again.
     assert!(presented.iter().all(|p| p == &presented[0]));
     assert!(!r.auth.reuse_detected());
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(refreshes(&r.auth), 3);
     r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+/// The refresh value is gone after an attempt whose outcome is unknown: the seat stays usable
+/// until it expires, nothing sends the value again (background, a request near expiry, or the
+/// app after a restart).
+async fn assert_never_sent_again(r: &Rig, first_expiry: u64) {
+    eventually("one refresh attempt", || refreshes(&r.auth) == 1).await;
+    eventually("the refresh value dropped", || {
+        r.svc.status().unwrap()["seat_refreshable"] == false
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let v = r.svc.status().unwrap();
+    assert_eq!(v["signed_in"], true);
+    assert_eq!(expiry(&r.svc), first_expiry);
+    // A request with the seat near expiry doesn't send it either.
+    r.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let reopened = BrainService::open(cfg(r.dir.path(), &r.auth, false), Arc::new(Pass)).unwrap();
+    assert_eq!(reopened.status().unwrap()["seat_refreshable"], false);
+    assert_eq!(refreshes(&r.auth), 1);
+    assert_eq!(r.auth.presented_refresh().len(), 1);
+    assert!(!r.auth.reuse_detected());
+}
+
+#[tokio::test]
+async fn a_server_error_is_never_retried_with_the_same_value() {
+    let r = rig().await;
+    r.svc.start_seat_refresher();
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    for status in [500, 502, 503, 504] {
+        assert!(!tamma_brain_client::seat_refresh::is_transient(
+            &tamma_brain_client::BrainClientError::Api {
+                status,
+                code: None,
+                message: String::new(),
+                retry_after_ms: None,
+            }
+        ));
+    }
+    r.auth.fail_refreshes(503, "UNAVAILABLE", 5);
+    assert_never_sent_again(&r, first_expiry).await;
+    r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn a_lost_answer_is_never_retried_with_the_same_value() {
+    let r = rig().await;
+    r.svc.start_seat_refresher();
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    // The portal rotates the value, then the answer never arrives.
+    r.auth.lose_refresh_answers(1);
+    assert_never_sent_again(&r, first_expiry).await;
+    r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn an_unreachable_portal_keeps_the_refresh_value() {
+    let r = rig().await;
+    r.svc.start_seat_refresher();
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    // Nothing is listening: connecting fails, so nothing was sent and the value stays.
+    r.auth.stop();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let wait = first_expiry.saturating_sub(60_000).saturating_sub(now_ms()) + 500;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    let v = r.svc.status().unwrap();
+    assert_eq!(v["signed_in"], true);
+    assert_eq!(v["seat_refreshable"], true);
+    r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn tamma_ai_off_pauses_the_refresh_and_turning_it_on_wakes_it() {
+    let r = rig().await;
+    r.svc.start_seat_refresher();
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    r.auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
+    let off = |on: bool| ConfigureParams {
+        tamma_ai_enabled: Some(on),
+        brain_url: None,
+        engine: None,
+    };
+    r.svc.configure(off(false)).unwrap();
+    let wait = first_expiry.saturating_sub(60_000).saturating_sub(now_ms()) + 500;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(refreshes(&r.auth), 0);
+
+    r.svc.configure(off(true)).unwrap();
+    eventually("refreshed once Tamma AI is on", || {
+        expiry(&r.svc) > first_expiry
+    })
+    .await;
+    assert_eq!(refreshes(&r.auth), 1);
+    r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn signing_out_cancels_the_scheduled_refresh() {
+    let r = rig().await;
+    r.svc.start_seat_refresher();
+    // Started twice: still one refresher.
+    r.svc.start_seat_refresher();
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    r.svc.logout().await.unwrap();
+    let wait = first_expiry.saturating_sub(60_000).saturating_sub(now_ms()) + 500;
+    tokio::time::sleep(Duration::from_millis(wait)).await;
+    assert_eq!(refreshes(&r.auth), 0);
+    r.svc.shutdown(Duration::from_secs(3)).await;
+}
+
+#[tokio::test]
+async fn shutdown_lets_a_refresh_in_flight_finish_and_keeps_its_value() {
+    let r = rig().await;
+    r.svc.start_seat_refresher();
+    let first_expiry = sign_in(&r.svc, &r.auth).await;
+    r.auth.set_seat_lifetime_ms(LONG_LIFETIME_MS);
+    r.auth.set_refresh_delay_ms(500);
+    // The refresh starts at the due time and the portal holds it for 500 ms.
+    let due = first_expiry - 60_000;
+    tokio::time::sleep(Duration::from_millis(due.saturating_sub(now_ms()) + 200)).await;
+    assert_eq!(refreshes(&r.auth), 0, "still in flight");
+    r.svc.shutdown(Duration::from_secs(3)).await;
+
+    assert_eq!(refreshes(&r.auth), 1);
+    let reopened = BrainService::open(cfg(r.dir.path(), &r.auth, false), Arc::new(Pass)).unwrap();
+    let v = reopened.status().unwrap();
+    assert_eq!(v["seat_refreshable"], true);
+    assert!(v["seat_expires_at_ms"].as_u64().unwrap() > first_expiry);
 }
 
 #[tokio::test]

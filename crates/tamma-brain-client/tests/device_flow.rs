@@ -753,3 +753,47 @@ async fn without_borrowed_seat_a_reopened_app_signs_in_unlinks_and_signs_out_as_
     assert!(!brain_dir.join("session.dat").exists());
     assert_eq!(archived_files(&brain_dir, "device.key.revoked-").len(), 1);
 }
+
+#[tokio::test]
+async fn a_borrowed_seat_never_sends_its_refresh_value_near_expiry_or_after_a_401() {
+    // The lent session still holds a refresh value, and its seat is due for a refresh.
+    let r = rig(
+        MockAuthOptions {
+            seat_lifetime_ms: 60_300,
+            ..Default::default()
+        },
+        true,
+    )
+    .await;
+    signed_in(&r).await;
+    let brain_dir = r.dir.path().join("brain");
+    let before = seat_files(&brain_dir);
+    let svc = reopen(&r, true);
+    let status = svc.status().unwrap();
+    assert_eq!(status["seat_refreshable"], false);
+    let expires = status["seat_expires_at_ms"].as_u64().unwrap();
+    tokio::time::sleep(Duration::from_millis(
+        expires
+            .saturating_sub(60_000)
+            .saturating_sub(tamma_brain_client::device::now_ms())
+            + 100,
+    ))
+    .await;
+
+    // Near expiry: the request goes out with the current seat, unrefreshed.
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    // After a 401: no refresh either, the request fails.
+    let current = r.auth.minted_seats().last().cloned().unwrap();
+    r.brain.ledger().revoke(&current);
+    assert!(svc
+        .register_device(RegisterParams::default())
+        .await
+        .is_err());
+
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 0);
+    assert!(r.auth.presented_refresh().is_empty());
+    assert_eq!(seat_files(&brain_dir), before);
+    assert!(archived_files(&brain_dir, "device.json.revoked-").is_empty());
+}

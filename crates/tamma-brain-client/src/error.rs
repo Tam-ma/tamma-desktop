@@ -31,6 +31,11 @@ pub enum BrainClientError {
     },
     #[error("could not reach the Tamma AI Brain: {0}")]
     Transport(String),
+    /// A sign-in refresh was sent but its answer was lost (timeout, dropped connection, a
+    /// response that couldn't be read): the portal may have used up the refresh value, so it
+    /// is never sent again.
+    #[error("the Tamma Desktop sign-in service's answer was lost: {0}")]
+    OutcomeUnknown(String),
     #[error("invalid Brain URL: {0}")]
     InvalidUrl(String),
     #[error("invalid input: {0}")]
@@ -77,6 +82,7 @@ impl BrainClientError {
                 _ => "BRAIN.HTTP_ERROR".to_owned(),
             },
             BrainClientError::Transport(_) => "BRAIN.UNREACHABLE".to_owned(),
+            BrainClientError::OutcomeUnknown(_) => "BRAIN.OUTCOME_UNKNOWN".to_owned(),
             BrainClientError::InvalidUrl(_) => "BRAIN.INVALID_URL".to_owned(),
             BrainClientError::Invalid(_) => "BRAIN.INVALID_INPUT".to_owned(),
             BrainClientError::NotFound(_) => "BRAIN.NOT_FOUND".to_owned(),

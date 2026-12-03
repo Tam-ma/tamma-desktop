@@ -9,10 +9,12 @@
 //! - Runs only with Tamma AI on, signed in with a refresh value, and never with
 //!   `TAMMA_BORROWED_SEAT=1`.
 //! - Sleeps until the next deadline; sign-in, sign-out and settings changes wake it.
-//! - A transient failure (network, `429`, `5xx`) is retried with backoff, never past the
-//!   seat's expiry plus [`RETRY_GRACE_MS`]. Two refreshes are at least [`MIN_REFRESH_GAP_MS`]
-//!   apart. Any other failure (`invalid_grant`, reuse, a revoked
-//!   device…) stops it for that session; the existing handling in the refresh stays as is.
+//! - Retries, with backoff and never past the seat's expiry plus [`RETRY_GRACE_MS`], only what
+//!   provably used nothing up: a failure to connect (nothing was sent) or `429`. Any other
+//!   failure stops it for that session. After a lost answer or a `5xx` the refresh value may
+//!   be used up, so [`crate::auth_flow::SeatAuth`] has already dropped it and it is never sent
+//!   again; `invalid_grant`, reuse or a revoked device keep their existing handling.
+//! - Two refreshes are at least [`MIN_REFRESH_GAP_MS`] apart.
 
 use std::sync::{Arc, Weak};
 use std::time::Duration;
@@ -72,10 +74,10 @@ pub fn retry_delay(
     (at <= expires_ms.saturating_add(RETRY_GRACE_MS)).then_some(d)
 }
 
-/// Worth retrying with the same refresh value: the portal never answered, or answered that it
-/// was busy or broken.
+/// Safe to retry with the same refresh value: nothing was sent (a refresh maps every failure
+/// after sending to `OutcomeUnknown`), or the portal said it was too busy to look at it.
 pub fn is_transient(e: &BrainClientError) -> bool {
-    matches!(e, BrainClientError::Transport(_)) || matches!(e.http_status(), Some(429 | 500..=599))
+    matches!(e, BrainClientError::Transport(_)) || matches!(e.http_status(), Some(429))
 }
 
 /// Progress on one session, identified by its expiry.
@@ -159,7 +161,9 @@ fn next(
     backoff: &[Duration],
 ) -> Option<Track> {
     match result {
-        Ok(RefreshAhead::Refreshed) | Err(BrainClientError::NotSignedIn) => None,
+        // Tamma AI off: plan again (it is idle until turned on).
+        Ok(RefreshAhead::Refreshed | RefreshAhead::Disabled)
+        | Err(BrainClientError::NotSignedIn) => None,
         Ok(RefreshAhead::NotDue) => {
             // Not due yet under the lock (the clock moved, or a refresh with the same expiry):
             // look again shortly rather than spin.
@@ -221,17 +225,23 @@ mod tests {
     }
 
     #[test]
-    fn only_network_busy_and_server_errors_are_transient() {
+    fn only_connect_failures_and_429_are_retried() {
         let api = |status| BrainClientError::Api {
             status,
             code: None,
             message: String::new(),
             retry_after_ms: None,
         };
-        assert!(is_transient(&BrainClientError::Transport("reset".into())));
-        assert!(is_transient(&api(503)));
-        assert!(is_transient(&api(500)));
+        assert!(is_transient(&BrainClientError::Transport(
+            "connection failed".into()
+        )));
         assert!(is_transient(&api(429)));
+        for status in [500, 502, 503, 504] {
+            assert!(!is_transient(&api(status)), "{status}");
+        }
+        assert!(!is_transient(&BrainClientError::OutcomeUnknown(
+            "request timed out".into()
+        )));
         assert!(!is_transient(&api(400)));
         assert!(!is_transient(&api(401)));
         assert!(!is_transient(&BrainClientError::Protocol("x".into())));

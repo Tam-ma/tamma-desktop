@@ -43,6 +43,8 @@ pub(crate) struct DeviceSlot {
     dir: PathBuf,
     current: Arc<RwLock<Arc<DeviceIdentity>>>,
     rotate_lock: Arc<Mutex<()>>,
+    /// Another computer's device files (`TAMMA_BORROWED_SEAT=1`): never rotated.
+    borrowed: bool,
 }
 
 impl DeviceSlot {
@@ -51,7 +53,14 @@ impl DeviceSlot {
             dir,
             current: Arc::new(RwLock::new(initial)),
             rotate_lock: Arc::new(Mutex::new(())),
+            borrowed: false,
         }
+    }
+
+    /// Marks the device files as another computer's: [`Self::rotate`] then refuses.
+    pub(crate) fn borrowed(mut self, borrowed: bool) -> Self {
+        self.borrowed = borrowed;
+        self
     }
 
     pub(crate) fn current(&self) -> Arc<DeviceIdentity> {
@@ -63,6 +72,9 @@ impl DeviceSlot {
 
     /// Archives the previous `device.json` / `device.key` and swaps in a fresh identity.
     pub(crate) fn rotate(&self) -> BrainResult<Arc<DeviceIdentity>> {
+        if self.borrowed {
+            return Err(BrainClientError::BorrowedSeat);
+        }
         let _guard = self
             .rotate_lock
             .lock()
@@ -412,7 +424,7 @@ impl DeviceAuthClient {
             device_id: device.device_id(),
             key_thumbprint: &thumb,
         };
-        self.post(auth_paths::TOKEN_REFRESH, &req).await
+        self.post_single_use(auth_paths::TOKEN_REFRESH, &req).await
     }
 
     /// `POST /api/v1/token/revoke`.
@@ -432,6 +444,31 @@ impl DeviceAuthClient {
         path: &'static str,
         body: &Req,
     ) -> BrainResult<Resp> {
+        self.send(path, body, false).await
+    }
+
+    /// [`Self::post`] for a request that uses up what it carries (a refresh value): only a
+    /// failure to connect, when nothing was sent, is `Transport`. A failure after sending (a
+    /// timeout waiting for the answer, a dropped connection, an unreadable body) is
+    /// `OutcomeUnknown`, since the portal may have acted on it.
+    async fn post_single_use<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        body: &Req,
+    ) -> BrainResult<Resp> {
+        self.send(path, body, true).await
+    }
+
+    async fn send<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &'static str,
+        body: &Req,
+        single_use: bool,
+    ) -> BrainResult<Resp> {
+        let lost = |e: BrainClientError| match e {
+            BrainClientError::Transport(r) if single_use => BrainClientError::OutcomeUnknown(r),
+            e => e,
+        };
         let payload = Zeroizing::new(
             serde_json::to_vec(body).map_err(|e| BrainClientError::Invalid(e.to_string()))?,
         );
@@ -443,9 +480,20 @@ impl DeviceAuthClient {
             .body(payload.to_vec())
             .send()
             .await
-            .map_err(|e| BrainClientError::Transport(transport_reason(&e)))?;
+            .map_err(|e| {
+                let err = BrainClientError::Transport(transport_reason(&e));
+                if e.is_connect() {
+                    err
+                } else {
+                    lost(err)
+                }
+            })?;
         let status = resp.status();
-        let bytes = Zeroizing::new(read_bounded(resp, MAX_AUTH_RESPONSE_BYTES).await?);
+        let bytes = Zeroizing::new(
+            read_bounded(resp, MAX_AUTH_RESPONSE_BYTES)
+                .await
+                .map_err(lost)?,
+        );
         if status.is_success() {
             // Never echo the decoder's message: it can quote response content.
             return serde_json::from_slice(&bytes)
@@ -457,6 +505,13 @@ impl DeviceAuthClient {
 
 // ── managed seat (silent refresh) ───────────────────────────────────────────────────────────
 
+/// Whether a failed refresh left its value unused: nothing was sent (connect failure), or the
+/// portal refused it (`4xx`, `429` included). Anything else may have used it up.
+pub(crate) fn nothing_used_up(e: &BrainClientError) -> bool {
+    matches!(e, BrainClientError::Transport(_))
+        || matches!(e, BrainClientError::Api { status, .. } if (400..500).contains(status))
+}
+
 /// What a background refresh did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefreshAhead {
@@ -465,6 +520,8 @@ pub(crate) enum RefreshAhead {
     NotDue,
     /// No refresh value, or one bound to another identity portal.
     NotRefreshable,
+    /// Tamma AI is off.
+    Disabled,
 }
 
 /// The stored seat session used as a Brain bearer, refreshed silently.
@@ -555,6 +612,9 @@ impl SeatAuth {
     /// when the stored seat is due ([`SeatSession::needs_refresh`]), re-checked under the lock.
     pub(crate) async fn refresh_ahead(&self) -> BrainResult<RefreshAhead> {
         let _guard = self.refresh_lock.lock().await;
+        if !self.store.settings()?.tamma_ai_enabled {
+            return Ok(RefreshAhead::Disabled);
+        }
         let s = self.load()?;
         if !self.can_refresh(&s) {
             return Ok(RefreshAhead::NotRefreshable);
@@ -593,17 +653,40 @@ impl SeatAuth {
     }
 
     /// Rotates the session (caller holds `refresh_lock`).
+    ///
+    /// A refresh value is single-use, so it is sent at most once: while it is out, the stored
+    /// session keeps no refresh value (a crash or a lost answer then leaves nothing to send
+    /// again). It is put back only when nothing was sent (a failure to connect) or the portal
+    /// refused it (`4xx`, which uses nothing up). After any other failure (a lost answer, a
+    /// `5xx`, an unreadable `200`) the seat is kept until it expires, without a refresh value:
+    /// the person signs in again then. Every write is skipped if the session changed while the
+    /// refresh was out (sign-out, another seat).
     async fn refresh(&self, s: &SeatSession) -> BrainResult<Zeroizing<String>> {
         let (Some(auth), Some(current)) = (&self.auth, &s.refresh_token) else {
             return Err(BrainClientError::NotSignedIn);
         };
+        let gen = self.session.generation();
+        // Written without the lock (`brain.auth.*`, `brain.configure`) since the caller loaded?
+        let unchanged = self
+            .load()
+            .ok()
+            .is_some_and(|now| now.refresh_token.as_ref() == Some(current));
+        if !unchanged {
+            return Err(BrainClientError::Cancelled);
+        }
+        // Status still reports the seat as refreshable while its value is out.
+        let _out = self.session.refresh_out();
+        let Some(out_gen) = self.session.save_session_if(gen, &s.without_refresh())? else {
+            return Err(BrainClientError::Cancelled);
+        };
         let device = self.device.current();
         let mut r = match auth.refresh(current, &device).await {
             Ok(r) => r,
-            Err(e) => {
-                if rotatable_reason_from_error(&e).is_some() {
+            Err(e) if nothing_used_up(&e) => {
+                let back = self.session.save_session_if(out_gen, s)?;
+                if let (Some(back_gen), Some(_)) = (back, rotatable_reason_from_error(&e)) {
                     if let Ok(next_device) = self.device.rotate() {
-                        let _ = self.session.clear();
+                        let _ = self.session.clear_if(back_gen);
                         let _ = self.store.set_device_registered(false);
                         // The device was revoked: GitHub updates of this seat stop.
                         let _ = self.store.gh_reset();
@@ -616,10 +699,18 @@ impl SeatAuth {
                 }
                 return Err(e);
             }
+            Err(e) => {
+                tracing::warn!(
+                    code = %e.stable_code(),
+                    "seat refresh outcome unknown; its refresh value won't be sent again"
+                );
+                return Err(e);
+            }
         };
         let seat = Zeroizing::new(std::mem::take(&mut r.seat_jwt));
         let next_refresh = Zeroizing::new(std::mem::take(&mut r.refresh_token));
         if !valid_opaque(&seat) || !valid_opaque(&next_refresh) {
+            // The portal answered `200`: the presented value is used up.
             return Err(BrainClientError::Protocol(
                 "token/refresh: malformed sign-in values".into(),
             ));
@@ -640,13 +731,17 @@ impl SeatAuth {
             tamma_ai_enabled: Some(r.tamma_ai_enabled),
             email,
         };
+        // The new value is stored first, so a later local failure can't lose it.
+        if self.session.save_session_if(out_gen, &next)?.is_none() {
+            tracing::info!("session changed during a seat refresh; the refreshed seat is dropped");
+            return Err(BrainClientError::Cancelled);
+        }
         let changed = crate::github_app::seat_changed(Some(s), &s.brain_origin, &next.seat_jwt);
         if changed {
-            // The refreshed value is another seat: forget the old seat's GitHub state first,
-            // so nothing of it is ever used with the new seat.
+            // The refreshed value is another seat: the old seat's GitHub state is forgotten
+            // (it is stored under the old seat's key, so the new seat never reads it).
             self.store.gh_reset()?;
         }
-        self.session.save_session(&next)?;
         // The tier the edge router reads from the seat value picks the engine (a move between
         // free and paid voids the ordinary registration, see `BrainStore::set_seat_tier`).
         self.store
@@ -1165,5 +1260,48 @@ mod tests {
             serde_json::from_str(r#"{"status":"slow_down","interval":9}"#).unwrap();
         assert!(matches!(p, PollResponse::SlowDown { interval: Some(9) }));
         assert!(serde_json::from_str::<PollResponse>(r#"{"status":"weird"}"#).is_err());
+    }
+
+    #[test]
+    fn a_borrowed_device_is_never_rotated() {
+        let Ok(dir) = tempfile::tempdir() else { return };
+        let identity =
+            DeviceIdentity::load_or_create(dir.path()).unwrap_or_else(|_| unreachable!());
+        let id = identity.device_id().to_owned();
+        let slot = DeviceSlot::new(dir.path().to_path_buf(), Arc::new(identity)).borrowed(true);
+        let files = |d: &std::path::Path| {
+            let mut names: Vec<_> = std::fs::read_dir(d)
+                .map(|r| r.flatten().map(|e| e.file_name()).collect())
+                .unwrap_or_default();
+            names.sort();
+            names
+        };
+        let before = files(dir.path());
+        assert!(matches!(slot.rotate(), Err(BrainClientError::BorrowedSeat)));
+        assert_eq!(slot.current().device_id(), id);
+        assert_eq!(files(dir.path()), before);
+    }
+
+    #[test]
+    fn only_a_connect_failure_or_a_4xx_leaves_the_refresh_value_unused() {
+        let api = |status| BrainClientError::Api {
+            status,
+            code: None,
+            message: String::new(),
+            retry_after_ms: None,
+        };
+        assert!(nothing_used_up(&BrainClientError::Transport(
+            "connection failed".into()
+        )));
+        assert!(nothing_used_up(&api(400)));
+        assert!(nothing_used_up(&api(401)));
+        assert!(nothing_used_up(&api(429)));
+        for status in [500, 502, 503, 504] {
+            assert!(!nothing_used_up(&api(status)), "{status}");
+        }
+        assert!(!nothing_used_up(&BrainClientError::OutcomeUnknown(
+            "request timed out".into()
+        )));
+        assert!(!nothing_used_up(&BrainClientError::Protocol("x".into())));
     }
 }

@@ -635,6 +635,35 @@ async fn hello_advertises_brain_feature() {
     d.shutdown().await;
 }
 
+/// `TAMMA_BORROWED_SEAT=1`: status says so, and sign-in, sign-out, unlinking and GitHub
+/// disconnect are refused over IPC with `BRAIN.BORROWED_SEAT`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_borrowed_seat_is_reported_and_its_sign_in_actions_are_refused_over_ipc() {
+    let home = Home::new();
+    let mut cfg = home.config();
+    cfg.brain.borrowed_seat = true;
+    let d = tammad::start(cfg).await.unwrap();
+    let mut c = client(&d).await;
+
+    let st = c.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(st["borrowed_seat"], true);
+    assert_eq!(st["seat_refreshable"], false);
+    c.call("brain.configure", json!({"tamma_ai_enabled": true}))
+        .await
+        .unwrap();
+    for (method, params) in [
+        ("brain.login.start", json!({})),
+        ("brain.logout", json!({})),
+        ("brain.device.revoke", json!({})),
+        ("brain.github.disconnect", json!({})),
+    ] {
+        let e = c.call(method, params).await.unwrap_err();
+        assert_eq!(code_of(&e), "BRAIN.BORROWED_SEAT", "{method}");
+    }
+    drop(c);
+    d.shutdown().await;
+}
+
 /// Wave 16B: one-click browser sign-in over IPC. `brain.login.start` → pending (user code and
 /// link only) → the user approves at the mock identity portal → the background poller stores
 /// the seat, adopts the portal's Brain origin and registers the device with DPoP →

@@ -314,6 +314,16 @@ pub struct BrainService {
     login: LoginSlot,
     /// Wakes the background seat refresher when the session or settings change.
     seat_changed: Arc<tokio::sync::Notify>,
+    /// Whether the background refresher was started (it runs once).
+    refresher_started: std::sync::atomic::AtomicBool,
+    /// Stops the background refresher (at shutdown, or when the service is dropped).
+    refresher_cancel: CancellationToken,
+}
+
+impl Drop for BrainService {
+    fn drop(&mut self) {
+        self.refresher_cancel.cancel();
+    }
 }
 
 impl std::fmt::Debug for BrainService {
@@ -351,9 +361,12 @@ impl BrainService {
         let device = DeviceSlot::new(
             cfg.dir.clone(),
             Arc::new(DeviceIdentity::load_or_create(&cfg.dir)?),
-        );
+        )
+        .borrowed(cfg.borrowed_seat);
         let session = SessionStore::new(&cfg.dir);
         let http = build_http(&cfg.http)?;
+        let shutdown = CancellationToken::new();
+        let refresher_cancel = shutdown.child_token();
         Ok(BrainService {
             standalone_finished: None,
             engine_observer: None,
@@ -365,25 +378,32 @@ impl BrainService {
             exec: RwLock::new(exec),
             active: Arc::new(Mutex::new(HashMap::new())),
             waits: HumanWaits::default(),
-            shutdown: CancellationToken::new(),
+            shutdown,
             tasks: tokio_util::task::TaskTracker::new(),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
             login: Arc::new(Mutex::new(None)),
             seat_changed: Arc::new(tokio::sync::Notify::new()),
+            refresher_started: std::sync::atomic::AtomicBool::new(false),
+            refresher_cancel,
         })
     }
 
     /// Starts the background seat refresh ([`crate::seat_refresh`]): the stored seat is renewed
     /// about a minute before it expires. Never with `TAMMA_BORROWED_SEAT=1`. Stops at
-    /// [`Self::shutdown`] or when the service is dropped. Needs a Tokio runtime.
+    /// [`Self::shutdown`] or when the service is dropped. Needs a Tokio runtime. Starting it
+    /// again does nothing.
     pub fn start_seat_refresher(self: &Arc<Self>) {
-        if self.cfg.borrowed_seat {
+        if self.cfg.borrowed_seat
+            || self
+                .refresher_started
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
             return;
         }
         self.tasks.spawn(crate::seat_refresh::run(
             Arc::downgrade(self),
             self.seat_changed.clone(),
-            self.shutdown.child_token(),
+            self.refresher_cancel.clone(),
             self.cfg.refresh_backoff.clone(),
         ));
     }
@@ -588,9 +608,11 @@ impl BrainService {
             .as_ref()
             .is_some_and(|ss| ss.tamma_ai_enabled.unwrap_or(s.seat_tier != SeatTier::Free));
         let expires = session.as_ref().and_then(|ss| ss.expires_at_ms);
-        let refreshable = session
-            .as_ref()
-            .is_some_and(|ss| ss.refresh_token.is_some());
+        // While a refresh is out its value is not on disk; the seat is still refreshable.
+        let refreshable = !self.cfg.borrowed_seat
+            && session
+                .as_ref()
+                .is_some_and(|ss| ss.refresh_token.is_some() || self.session.refreshing());
         let email = session.as_ref().and_then(|ss| ss.email.clone());
         let signed_in = session.is_some();
         drop(session);
@@ -715,11 +737,15 @@ impl BrainService {
 
     /// The stored session as a managed bearer for the effective Brain origin: the one refresh
     /// path, shared by requests and the background refresher.
+    ///
+    /// A borrowed seat gets no portal client: its refresh value (if the files hold one) is
+    /// never sent, by a request or otherwise.
     fn seat_auth(&self) -> BrainResult<SeatAuth> {
         let (url, _) = self.brain_url()?;
         let auth = self
             .auth_url()
             .ok()
+            .filter(|_| !self.cfg.borrowed_seat)
             .map(|(a, _)| DeviceAuthClient::new(self.http.clone(), a));
         Ok(SeatAuth::new(
             self.session.clone(),

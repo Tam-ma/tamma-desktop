@@ -14,6 +14,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine as _;
@@ -357,6 +358,20 @@ impl SeatSession {
     pub fn expired(&self, now_ms: u64) -> bool {
         self.expires_at_ms.is_some_and(|e| now_ms >= e)
     }
+
+    /// The same session without its refresh value (stored while a refresh is out).
+    pub fn without_refresh(&self) -> Self {
+        SeatSession {
+            brain_origin: self.brain_origin.clone(),
+            auth_origin: self.auth_origin.clone(),
+            seat_jwt: self.seat_jwt.clone(),
+            refresh_token: None,
+            expires_at_ms: self.expires_at_ms,
+            seat_tier: self.seat_tier,
+            tamma_ai_enabled: self.tamma_ai_enabled,
+            email: self.email.clone(),
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -404,9 +419,26 @@ struct SessionDiskIn {
 ///
 /// On disk (`0600`, atomic replace) it is a small JSON document (`"v": 2`). Files written by
 /// earlier builds (`<origin>\n<bearer>`) still load as a non-refreshable session.
+///
+/// Every write and removal bumps a generation shared by the store's clones, so a refresh can
+/// store its answer only if nothing else (sign-in, sign-out, another seat) wrote the session
+/// while the refresh was out ([`SessionStore::save_session_if`]).
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     path: PathBuf,
+    generation: Arc<std::sync::Mutex<u64>>,
+    /// A refresh is out (its value is not on disk meanwhile).
+    refreshing: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Marks a refresh as out until dropped ([`SessionStore::refresh_out`]).
+#[derive(Debug)]
+pub struct RefreshOut(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for RefreshOut {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// Longest origin accepted in the session binding.
@@ -442,7 +474,54 @@ impl SessionStore {
     pub fn new(dir: &Path) -> Self {
         SessionStore {
             path: dir.join(SESSION_FILE),
+            generation: Arc::new(std::sync::Mutex::new(0)),
+            refreshing: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Marks a refresh as out until the returned guard is dropped.
+    pub fn refresh_out(&self) -> RefreshOut {
+        self.refreshing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        RefreshOut(self.refreshing.clone())
+    }
+
+    /// Whether a refresh is out right now.
+    pub fn refreshing(&self) -> bool {
+        self.refreshing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn gen_lock(&self) -> std::sync::MutexGuard<'_, u64> {
+        self.generation.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The current write generation (read before loading a session to write it back with
+    /// [`Self::save_session_if`]).
+    pub fn generation(&self) -> u64 {
+        *self.gen_lock()
+    }
+
+    /// Writes `s` only if no write or removal happened since generation `expected`; returns
+    /// the new generation, or `None` (nothing written) when the session changed meanwhile.
+    pub fn save_session_if(&self, expected: u64, s: &SeatSession) -> BrainResult<Option<u64>> {
+        let mut g = self.gen_lock();
+        if *g != expected {
+            return Ok(None);
+        }
+        self.write_session(s)?;
+        *g += 1;
+        Ok(Some(*g))
+    }
+
+    /// Removes the session only if nothing wrote it since generation `expected`.
+    pub fn clear_if(&self, expected: u64) -> BrainResult<bool> {
+        let mut g = self.gen_lock();
+        if *g != expected {
+            return Ok(false);
+        }
+        let existed = self.remove_file()?;
+        *g += 1;
+        Ok(existed)
     }
 
     /// Whether a session exists for the Brain `origin`.
@@ -457,6 +536,13 @@ impl SessionStore {
 
     /// Persists a full session (`0600`, atomic replace).
     pub fn save_session(&self, s: &SeatSession) -> BrainResult<()> {
+        let mut g = self.gen_lock();
+        self.write_session(s)?;
+        *g += 1;
+        Ok(())
+    }
+
+    fn write_session(&self, s: &SeatSession) -> BrainResult<()> {
         check_secret(s.seat_jwt.trim(), "seat sign-in value")?;
         if let Some(r) = &s.refresh_token {
             check_secret(r, "refresh value")?;
@@ -558,6 +644,13 @@ impl SessionStore {
 
     /// Removes the stored session (overwriting it first). Returns whether one existed.
     pub fn clear(&self) -> BrainResult<bool> {
+        let mut g = self.gen_lock();
+        let existed = self.remove_file()?;
+        *g += 1;
+        Ok(existed)
+    }
+
+    fn remove_file(&self) -> BrainResult<bool> {
         match fs::metadata(&self.path) {
             Ok(meta) => {
                 let len = usize::try_from(meta.len())
@@ -698,7 +791,20 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> BrainResult<()> {
         return Err(e.into());
     }
     restrict(path);
+    sync_parent(path);
     Ok(())
+}
+
+/// Makes a rename durable: the directory entry is flushed too (Unix; best effort).
+fn sync_parent(path: &Path) {
+    #[cfg(unix)]
+    if let Some(dir) = path.parent() {
+        if let Ok(d) = fs::File::open(dir) {
+            let _ = d.sync_all();
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 #[cfg(unix)]
@@ -946,5 +1052,27 @@ mod tests {
                 assert_eq!(mode, 0o600, "{}", p.display());
             }
         }
+    }
+
+    #[test]
+    fn a_conditional_write_is_skipped_once_the_session_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let other = store.clone();
+        store.save("https://brain.example", "h.seat-a.s").unwrap();
+        let gen = store.generation();
+        // Another writer (sign-out) meanwhile.
+        other.clear().unwrap();
+        let late = SeatSession::manual("https://brain.example", "h.seat-b.s");
+        assert_eq!(store.save_session_if(gen, &late).unwrap(), None);
+        assert!(store.load_any().unwrap().is_none());
+        assert!(!store.clear_if(gen).unwrap());
+
+        let gen = store.generation();
+        assert!(store.save_session_if(gen, &late).unwrap().is_some());
+        assert_eq!(
+            store.load_any().unwrap().unwrap().seat_jwt.as_str(),
+            "h.seat-b.s"
+        );
     }
 }
