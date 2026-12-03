@@ -264,7 +264,8 @@ pub fn document() -> Value {
             "preview_url": "",
             "visual_verify": "auto",
             "setup": "",
-            "setup_env": []
+            "setup_env": [],
+            "jev_reasoning": false
         },
         "config": {
             "autonomy": 75,

@@ -406,6 +406,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
     ),
 ];
 
+/// Jev as a reasoning step (benchmark setups): listed and callable only when the project sets
+/// `project.jev_reasoning = true`, and answered only with Fast decisions consent and a key.
+const JEV_DECIDE: &str = "jev.decide";
+const JEV_REASONING_KEY: &str = "jev_reasoning";
+const JEV_DECIDE_DESCRIPTION: &str = "Ask Jev, a fast decision model, an abstract question and get its answer. Never include paths, file, repository or issue names, issue text, links or secrets: describe the situation in general terms. Args: question; optional context; optional options ({\"short_id\": \"abstract description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatParams {
@@ -419,6 +425,9 @@ struct ChatParams {
     model: Option<tamma_providers::hub::ModelPin>,
     #[serde(default)]
     options: Option<tamma_providers::driver::TurnOptions>,
+    /// The run this turn's usage counts toward (a benchmark run spanning several turns).
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -843,6 +852,9 @@ impl Workflows {
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
             }
+            if configured[JEV_REASONING_KEY] == true {
+                out.push_str(&format!("- {JEV_DECIDE}: {JEV_DECIDE_DESCRIPTION}\n"));
+            }
             out.push_str("Recent context (oldest first):\n");
             let mut stmt = c.prepare(
                 "SELECT channel, kind, body, state FROM (SELECT seq, channel, kind, body, state FROM orc_messages
@@ -979,6 +991,47 @@ impl Workflows {
             }))
     }
 
+    /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
+    fn jev_reasoning_enabled(&self, root: Option<&(String, String)>) -> bool {
+        let (Some((_, path)), Some(resolve)) =
+            (root, crate::service::lock(&self.project_config).clone())
+        else {
+            return false;
+        };
+        resolve(Path::new(path)).is_ok_and(|config| config[JEV_REASONING_KEY] == true)
+    }
+
+    /// `jev.decide`: sends the model's abstract question to Jev (Fast decisions) and returns
+    /// its answer. Any failure is a typed error the model reads before carrying on without it.
+    fn orc_jev_decide(
+        &self,
+        project: &str,
+        call: &ToolCall,
+        chat: &ChatRequest,
+        root: Option<&(String, String)>,
+    ) -> Value {
+        let outcome = if self.jev_reasoning_enabled(root) {
+            tamma_decide::ReasoningRequest::parse(call.args.clone()).and_then(|request| {
+                let usage = tamma_decide::UsageScope {
+                    project_id: Some(project.to_owned()),
+                    run_id: chat.run_id.clone(),
+                };
+                self.cfg.ports.decisions.reason(&request, &usage)
+            })
+        } else {
+            Err(tamma_decide::ReasoningError::Disabled)
+        };
+        match outcome {
+            Ok(answer) => json!({"tool": JEV_DECIDE, "status": "completed", "result": answer}),
+            Err(tamma_decide::ReasoningError::Disabled) => {
+                json!({"tool": JEV_DECIDE, "status": "denied", "error": "jev.disabled", "reason": "not in the orchestrator toolset"})
+            }
+            Err(e) => {
+                json!({"tool": JEV_DECIDE, "status": "failed", "error": e.code(), "reason": format!("{e}. Continue without Jev.")})
+            }
+        }
+    }
+
     fn orc_tool(
         &self,
         orc_id: &str,
@@ -988,6 +1041,9 @@ impl Workflows {
         cloud_enabled: bool,
         root: Option<&(String, String)>,
     ) -> Value {
+        if call.tool == JEV_DECIDE {
+            return self.orc_jev_decide(project, call, chat, root);
+        }
         if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
             return self.orc_builtin_tool(orc_id, project, tool, call);
         }
@@ -1243,6 +1299,9 @@ impl Workflows {
             .clone()
             .unwrap_or_else(|| DEFAULT_PROJECT.into());
         stable_id("project_id", &project)?;
+        if let Some(run_id) = &p.run_id {
+            stable_id("run_id", run_id)?;
+        }
         let root = match root {
             Some(root) => Some(root),
             None => self
@@ -1327,6 +1386,7 @@ impl Workflows {
             normalized: Some(&normalized),
             model: p.model.clone(),
             options: p.options.clone(),
+            run_id: p.run_id.as_deref(),
             root: root.as_ref(),
             allow_cloud: true,
         })
@@ -1433,6 +1493,37 @@ impl Workflows {
         })
     }
 
+    /// The run a Tamma turn's usage (its own rows and `jev` rows) counts toward: the caller's
+    /// run id; with Jev reasoning on, the project's one active workflow, else this turn alone
+    /// (`orc-turn-<message id>`, which Activity does not list as a run); otherwise none.
+    fn orc_run_key(
+        &self,
+        project: &str,
+        message_id: &str,
+        given: Option<&str>,
+        root: Option<&(String, String)>,
+    ) -> Result<Option<String>> {
+        if let Some(run) = given {
+            return Ok(Some(run.to_owned()));
+        }
+        if !self.jev_reasoning_enabled(root) {
+            return Ok(None);
+        }
+        let active: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id FROM workflows WHERE project_id = ?1 AND status IN ('running','waiting') LIMIT 2",
+            )?;
+            let rows = stmt
+                .query_map([project], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })?;
+        Ok(Some(match active.as_slice() {
+            [one] => one.clone(),
+            _ => format!("orc-turn-{message_id}"),
+        }))
+    }
+
     /// One Tamma turn (+ governed tool calls) → one reply, for a chat message or a wake-up.
     fn orc_turn(&self, t: OrcTurn<'_>) -> Result<Value> {
         let project = t.project.to_owned();
@@ -1470,7 +1561,7 @@ impl Workflows {
             text: text.clone(),
             allowed_tools: None,
             workflow_id: None,
-            run_id: None,
+            run_id: self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?,
             model: t.model.clone(),
             options: t.options.clone(),
         };
@@ -1706,6 +1797,7 @@ impl Workflows {
             normalized: None,
             model: None,
             options: None,
+            run_id: None,
             root: root.as_ref(),
             allow_cloud: false,
         });
@@ -1748,6 +1840,8 @@ struct OrcTurn<'a> {
     /// wake-up follows the routing order.
     model: Option<tamma_providers::hub::ModelPin>,
     options: Option<tamma_providers::driver::TurnOptions>,
+    /// The caller's run key for usage; `None` defers to `Workflows::orc_run_key`.
+    run_id: Option<&'a str>,
     root: Option<&'a (String, String)>,
     /// Tamma AI planning may receive `text` as the request (only for a person's message).
     allow_cloud: bool,

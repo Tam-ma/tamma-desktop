@@ -1254,6 +1254,16 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             "expected a list of environment variable names (not TAMMA_*)",
         ));
     }
+    if v["project"]
+        .get("jev_reasoning")
+        .is_some_and(|on| !on.is_boolean())
+    {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.jev_reasoning",
+            "expected a boolean",
+        ));
+    }
     if let Some(mode) = v["project"].get("visual_verify") {
         let ok =
             mode.is_boolean() || matches!(mode.as_str(), Some("auto" | "enabled" | "disabled"));
