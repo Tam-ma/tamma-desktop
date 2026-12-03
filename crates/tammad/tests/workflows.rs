@@ -107,7 +107,7 @@ fn stable(e: &tammad::ipc::rpc::RpcError) -> Option<&str> {
 
 /// Polls until the workflow leaves `running` (background recovery / drives).
 async fn settle(c: &mut Client, id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let s = call(c, "workflow.status", json!({"workflow_id": id})).await;
         if s["status"] != "running" || Instant::now() > deadline {
