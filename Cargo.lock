@@ -3352,7 +3352,6 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "getrandom 0.2.17",
- "regex",
  "reqwest",
  "rusqlite",
  "serde",
@@ -3366,7 +3365,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "unicode-normalization",
  "uuid",
  "zeroize",
 ]
@@ -3454,6 +3452,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "time",
+ "unicode-normalization",
  "uuid",
  "windows-permissions",
 ]
