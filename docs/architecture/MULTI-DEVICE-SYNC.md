@@ -140,7 +140,7 @@ T3 makes every RPC declare its required scope. We do the same with a closed tabl
 | Class | Allowed for | Examples |
 |---|---|---|
 | `read` | Full and read-only remotes | `project.list` (new: id, name, repo identity hash; no path), `thread.list` / `get` / `read` / `messages`, `workflow.list` / `read` / `status`, `inbox.list`, `task.inbox`, `document.list` / `get`, `diff.read`, `worktree.list` / `diff`, `remote.file.read` / `remote.file.tree` (new, §6.3), `quota.read`, `provider.usage.totals`, `events.resume`, `command.status`, `requirements.list`, `devruns.list` |
-| `operate` | Full remotes only | `orc.chat` / `prompt` / `steer` / `stop`, `thread.send` / `steer` / `interrupt` / `delegate` / `respond`, `task.respond`, `provider.turn.approval.respond`, `workflow.start` / `cancel` / `resume`, `requirements.respond` / `cancel`, `devruns.respond` / `cancel`, `worktree.create` / `checkpoint` / `restore` / `integrate`, `peer.*`, the add-project methods (§6.5, §12.3), project settings (§6.6), `secret.provide` (Phase 3, §6.7), `handoff.receive` (Phase 6) |
+| `operate` | Full remotes only | `orc.chat` / `prompt` / `steer` / `stop`, `thread.send` / `steer` / `interrupt` / `delegate` / `respond`, `task.respond`, `provider.turn.approval.respond`, `workflow.start` / `cancel` / `resume`, `requirements.respond` / `cancel`, `devruns.respond` / `cancel`, `worktree.create` / `checkpoint` / `restore` / `integrate`, `peer.*`, the add-project methods and `project.remove` (§6.5, §12.3), project settings (§6.6), `secret.provide` (Phase 3, §6.7), `handoff.receive` (Phase 6) |
 | `local_only` | Never remote | See §9.4 |
 
 - **Full** is the default for a paired computer.
@@ -197,14 +197,21 @@ The options are the same as the local ones from #287, but each runs on the chose
 
 **Where the steps run**
 
-- #287 runs these steps in the Desktop shell (`apps/desktop/src-tauri/src/project_create.rs`). For a remote target, the target's `tammad` must run them instead.
-- So this phase moves into a crate that both the shell and `tammad` use:
+- #287 stays as it is: these steps run in the Desktop shell process (`apps/desktop/src-tauri/src/project_create.rs`), behind `AddProjectTarget`. For a remote target, the target's `tammad` must run them instead.
+- So Phase 2's first step moves these into a shared crate that the daemon runs. The shell calls the same crate:
   - the name, URL and root rules;
   - the git hardening (no hooks, protocol allowlist, no prompts, cleaned environment);
   - `git init`, clone, progress and cancel.
 - The projects-root setting moves into `tammad`'s config, and the shell reads it from there.
 - #287's `AddProjectTarget` seam gets a second implementation, "a paired computer", which calls the remote methods in §12.3.
 - The native folder dialog stays local-only.
+
+**Removing a project from a remote**
+
+- `project.remove` is `operate`, like adding. It removes the project from Tamma on its home, never from the disk. No remote method deletes files or folders.
+- The event records the sender's `device_id`.
+- The home shows "Windows PC removed project api from Tamma". The folder stays where it was, so the project can be added again.
+- Read-only computers can't remove projects.
 
 **Remote folder browsing**
 
@@ -435,7 +442,7 @@ These methods are `local_only`, whatever the device's setting:
 - **App-wide settings:** the autonomy dial, `provider.*` writes (including roles, routing and budgets), `config.prompt_*`, `governance.*` writes, and `config.*` writes without a project. Project settings are allowed (§6.6).
 - **Devices:** pairing, approving or revoking other devices, and `remote.config.set`.
 - **Projects:**
-  - `project.remove` (see question 1);
+  - deleting anything on disk. Removing a project from Tamma is allowed (§6.5);
   - browsing outside browse roots (§6.5);
   - any file listing for adding a project: browsing shows folders only;
   - paths outside project roots and worktrees.
@@ -686,6 +693,7 @@ The gateway owns tokens. The cell owns attribution and who a run belongs to.
 //   project.clone.done     { request_id, project_id }
 //   project.clone.failed   { request_id, code }
 // project.clone.cancel { request_id }                        → { "cancelled": true }
+// project.remove { project_id }                             → { "removed": true }   // from Tamma only; the folder stays
 ```
 
 `request_id` is a UUIDv7. A repeat with the same id returns the first result.
@@ -754,10 +762,10 @@ Phases 4 and 5 are independent and can swap order.
    - Tests: revoke closes live sessions at once; read-only refuses operate methods on the next command.
 7. Also in Phase 1: `devruns_resume` calls `/workflows/active`. That is a gap found while writing this doc.
 
-**Phase 2 steps** (after #287 merges):
+**Phase 2 steps** (after #287 merges unchanged):
 
 1. **Shared project-create crate.**
-   - Move #287's rules, git hardening, `git init`, clone, progress and cancel out of `project_create.rs` into a crate used by both the shell and `tammad`.
+   - Move #287's rules, git hardening, `git init`, clone, progress and cancel out of `project_create.rs` into a shared crate that `tammad` runs and the shell calls.
    - Move the projects root into `tammad`'s config.
    - Tests: #287's tests move with the code and pass unchanged; the shell still works.
 2. **Browse roots and `project.browse`.**
@@ -765,7 +773,7 @@ Phases 4 and 5 are independent and can swap order.
    - Listing that is folder-only, paged and confined to the root.
    - Tests: `..`, absolute paths, drive letters and symlinks out of the root are refused; dot-folders, `TAMMA_HOME` and secret paths are left out; paging; the rate limit.
 3. **Remote add methods.**
-   - `project.add.options`, `project.add_folder`, `project.new`, `project.repos.list`, `project.clone`, `project.clone.cancel`, as `operate`.
+   - `project.add.options`, `project.add_folder`, `project.new`, `project.repos.list`, `project.clone`, `project.clone.cancel` and `project.remove`, as `operate`.
    - Clone progress forwarded to the sender.
    - `added_from_device_id` and the target notification.
    - **Let other computers add projects here.**
@@ -807,4 +815,4 @@ Phases 4 and 5 are independent and can swap order.
 
 ## 16. Open product questions
 
-1. **Removing a project from a remote.** Adding projects, project settings and credentials from a remote are now settled (§6.5–§6.7). Should a remote also be able to remove a project from its home? This removes it from Tamma, not from the disk. Proposed: no in v1. `project.remove` stays `local_only` until this is answered.
+None. The owner answered every question raised in this review: sync without a seat, default access, approvals, hand-off, offline answers, settings, device limits, adding and removing projects on another computer, and credentials from a remote.
