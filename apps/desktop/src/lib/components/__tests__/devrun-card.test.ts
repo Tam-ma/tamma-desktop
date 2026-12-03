@@ -1,0 +1,139 @@
+import { cleanup, render, screen, waitFor } from "@testing-library/svelte";
+import userEvent from "@testing-library/user-event";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { DaemonOp } from "../../ipc/daemon-ops";
+import { devruns, normalizeRun } from "../../devruns/devruns.svelte";
+import { en } from "../../i18n/catalog.en";
+import { daemon } from "../../stores/daemon.svelte";
+import DevRunCard from "../canvas/DevRunCard.svelte";
+
+const sha = (c: string) => c.repeat(64);
+
+function debugRun(runId: string, waitId: string, extra: Record<string, unknown> = {}) {
+  return {
+    run_id: runId,
+    kind: "debug",
+    project_id: "shop",
+    thread_id: "orc:shop",
+    status: "active",
+    stage: "intake",
+    waiting_for: "human",
+    waiting_for_you: true,
+    wait: {
+      wait_id: waitId,
+      stage_id: "intake",
+      kind: "question",
+      reason_code: "clarifying_questions",
+      options: [{ id: "answer" }, { id: "proceed" }, { id: "escalate" }],
+      questions: [{ id: "s1q1", text: "Which format crashes?", options: ["CSV", "PDF"] }],
+    },
+    summary: {},
+    ...extra,
+  };
+}
+
+function serve(detail: (op: Extract<DaemonOp, { op: "devruns_get" }>) => unknown, sent: DaemonOp[] = []) {
+  vi.spyOn(daemon, "request").mockImplementation((async (_c: string, args: { op: DaemonOp }) => {
+    sent.push(args.op);
+    if (args.op.op === "devruns_get") return detail(args.op);
+    if (args.op.op === "devruns_list") return { runs: [] };
+    return {};
+  }) as never);
+  return sent;
+}
+
+afterEach(() => {
+  cleanup();
+  devruns.reset();
+  vi.restoreAllMocks();
+});
+
+describe("DevRunCard", () => {
+  it("never carries answers typed for one run into another with the same wait id", async () => {
+    serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });
+    await userEvent.type(screen.getByTestId("devrun-answer"), "CSV for A");
+    await rerender({ run: normalizeRun(debugRun("dbg-b", "w-1"))! });
+    await waitFor(() => expect(screen.getByTestId("devrun-answer")).toHaveValue(""));
+  });
+
+  it("answers with a suggested option, once, and offers only the wait's choices", async () => {
+    const sent = serve(() => ({ ...debugRun("dbg-a", "w-1"), hypotheses: [], experiments: [], questions: [], documents: [], children: [] }));
+    render(DevRunCard, { props: { run: normalizeRun(debugRun("dbg-a", "w-1"))! } });
+    expect(screen.getAllByTestId("devrun-choice").map((b) => b.dataset["choice"])).toEqual(["proceed", "escalate"]);
+    expect(screen.getByTestId("devrun-send")).toBeDisabled();
+    await userEvent.click(screen.getAllByTestId("devrun-suggested")[1]!);
+    await userEvent.click(screen.getByTestId("devrun-send"));
+    const responds = sent.filter((o) => o.op === "devruns_respond");
+    expect(responds).toHaveLength(1);
+    expect(responds[0]).toMatchObject({ choice: "answer", answers: [{ question_id: "s1q1", answer: "PDF" }] });
+  });
+
+  it("shows hypotheses, experiments, the root cause, the fix and a rejected masking fix", async () => {
+    const ended = {
+      ...debugRun("dbg-a", "w-1"),
+      status: "completed",
+      stage: "review",
+      wait: null,
+      waiting_for_you: false,
+      summary: { reproduced: true, masking: ["error_swallowed"], matches_root_cause: true },
+    };
+    serve(() => ({
+      ...ended,
+      hypotheses: [
+        { id: "h1", rank: 1, round: 1, text: "Old dates make the parser panic", evidence_for: "2019 invoices fail", status: "confirmed" },
+        { id: "h2", rank: 2, round: 1, text: "Missing customers drop rows", status: "ruled_out" },
+      ],
+      experiments: [{ hypothesis_id: "h1", round: 1, prediction: "2019 export fails", result: "confirmed" }],
+      questions: [],
+      documents: [
+        { stage: "root_cause", step_seq: 8, kind: "other", sha256: sha("a"), body: "ROOT-CAUSE-BODY" },
+        { stage: "fix", step_seq: 9, kind: "patch", sha256: sha("b"), body: "FIX-DIFF-BODY" },
+      ],
+      children: [],
+    }));
+    render(DevRunCard, { props: { run: normalizeRun(ended)! } });
+    await waitFor(() => expect(screen.getAllByTestId("devrun-hypothesis")).toHaveLength(2));
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.debug.completed"]);
+    expect(screen.getAllByTestId("devrun-hypothesis").map((h) => h.dataset["status"])).toEqual(["confirmed", "ruled_out"]);
+    expect(screen.getByTestId("devrun-experiment")).toHaveTextContent("2019 export fails");
+    expect(screen.getByTestId("devrun-root-cause")).toHaveTextContent("ROOT-CAUSE-BODY");
+    expect(screen.getByTestId("devrun-fix")).toHaveTextContent("FIX-DIFF-BODY");
+    expect(screen.getByTestId("devrun-masking")).toHaveTextContent(en["devruns.debug.masking"]);
+    expect(screen.getByTestId("devrun-matches")).toHaveTextContent(en["devruns.yes"]);
+    expect(screen.queryByTestId("devrun-cancel")).toBeNull();
+    await userEvent.click(screen.getByTestId("devrun-dismiss"));
+    expect(devruns.dismissed).toEqual(["dbg-a"]);
+  });
+
+  it("shows the coding run's counts, its hand-off to debugging, and a denied commit as an approval card", async () => {
+    const run = {
+      run_id: "cod-a",
+      kind: "coding",
+      project_id: "shop",
+      thread_id: "orc:shop",
+      status: "active",
+      stage: "green",
+      waiting_for: "debug",
+      waiting_for_you: false,
+      wait: { wait_id: "w-nd", stage_id: "green", kind: "question", reason_code: "needs_debug", options: [{ id: "retry" }, { id: "abort" }], questions: [] },
+      summary: { tests_written: 4, tests_failed: 4, red_tests_sha256: sha("c"), tests_passed: false, debug_runs: [{ run_id: "dbg-h", status: "active", stage: "hypothesize" }] },
+    };
+    const child = { ...debugRun("dbg-h", "w-x"), stage: "hypothesize", wait: null, waiting_for_you: false, parent_run_id: "cod-a" };
+    serve(() => ({ ...run, hypotheses: [], experiments: [], questions: [], documents: [], children: [child] }));
+    const { rerender } = render(DevRunCard, { props: { run: normalizeRun(run)! } });
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.handedOff"]);
+    expect(screen.getByTestId("devrun-tests-written")).toHaveTextContent("4");
+    expect(screen.getByTestId("devrun-tests-failed")).toHaveTextContent("4");
+    // The hand-off answers itself: the person is never asked to retry.
+    expect(screen.queryByTestId("devrun-choice")).toBeNull();
+    await waitFor(() => expect(screen.getByTestId("devrun-handoff-run")).toBeInTheDocument());
+    await userEvent.click(screen.getByTestId("devrun-handoff-open"));
+    expect(devruns.focusRun).toBe("dbg-h");
+
+    const denied = { ...run, status: "escalated", waiting_for: "none", wait: null, outcome_code: "action_denied" };
+    await rerender({ run: normalizeRun(denied)! });
+    expect(screen.getByTestId("devrun-approval")).toHaveTextContent(en["devruns.approval.deniedTitle"]);
+    expect(screen.getByTestId("devrun-status")).toHaveTextContent(en["devruns.status.coding.escalated"]);
+  });
+});

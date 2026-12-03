@@ -16,6 +16,7 @@ import { announcer } from "./a11y/announcer.svelte";
 import { affectedWorkflows } from "./policy/dial";
 import { rolesPrompt } from "./stores/rolesPrompt.svelte";
 import { requirements } from "./requirements/requirements.svelte";
+import { devruns } from "./devruns/devruns.svelte";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -45,6 +46,9 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       return;
     case "requirements.refresh":
       void requirements.refresh();
+      return;
+    case "devruns.refresh":
+      void devruns.refresh();
       return;
     case "policy": {
       const running = affectedWorkflows(daemon.state.projects);
