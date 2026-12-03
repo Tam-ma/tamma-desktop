@@ -35,6 +35,7 @@
   import type { Transport } from "./lib/ipc/transport";
   import { isMacPlatform } from "./lib/keybindings";
   import { daemon } from "./lib/stores/daemon.svelte";
+  import { tammaAi } from "./lib/brain/brain.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
   import { nativeWindowController, windowChrome, type WindowController } from "./lib/shell/window-chrome.svelte";
 
@@ -58,6 +59,11 @@
 
   $effect(() => {
     if (daemon.isLive) return daemon.watchApprovals();
+  });
+
+  // Questions and approvals paused Tamma AI runs wait on (local reads; shown in Settings).
+  $effect(() => {
+    if (daemon.isLive) return untrack(() => tammaAi.watchWaits());
   });
 
   // After an upgrade set up new kinds of work from the person's choices, say so once.

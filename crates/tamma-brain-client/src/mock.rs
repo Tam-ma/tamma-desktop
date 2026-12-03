@@ -15,6 +15,13 @@
 //! `workflow_id = "provider_turn.v1"` gets one step carrying a single restricted
 //! `ProviderTurn { allowed_tools: ["read"], max_turns: 3 }` and then `complete`.
 //!
+//! `workflow_id = "await-human.v1"` started with `protocol_version: "v2"`: `plan` → an
+//! `await_human` question (`wait_id = "wait-1"`, options `approve` / `reject`) → after
+//! `POST /v1/workflows/respond`, an `implement` step → `complete`. `"await-human-expire.v1"`
+//! asks the same question with a 100 ms expiry: once it has passed, `/v1/workflows/events`
+//! reports `run.human_wait_expired` and `run.finished` (the cell's own timer closed it).
+//! Every run records ids-only events readable through `POST /v1/workflows/events`.
+//!
 //! Any other `workflow_id` gets one default-turn step (no `exact_calls`) and then `complete`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -29,9 +36,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::device::{access_hash, b64d, now_ms, DpopClaims};
 use crate::protocol::{
-    limits, ChildOutcome, ChildRunSummary, Decision, ErrorCode, EscalationDirective, ExactCall,
-    ModelTier, NextStepRequest, ReceiptStatus, Role, RunSummary, SpawnSubWorkflows, StepDirective,
-    SubWorkflowSpawn, DPOP_HEADER, PROTOCOL_VERSION,
+    limits, AwaitHumanDirective, ChildOutcome, ChildRunSummary, Decision, ErrorCode,
+    EscalationDirective, ExactCall, HumanWaitKind, ModelTier, NextStepRequest, ReceiptStatus,
+    RespondRequest, Role, RunSummary, SpawnSubWorkflows, StepDirective, SubWorkflowSpawn,
+    WaitOption, DPOP_HEADER, PROTOCOL_VERSION, PROTOCOL_VERSION_V2,
 };
 
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -76,7 +84,7 @@ pub struct Seen {
     pub status: u16,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct RunState {
     token: String,
     counter: u32,
@@ -90,6 +98,22 @@ struct RunState {
     last_sync: Option<StepDirective>,
     sync_loops: u8,
     repair_loops: u8,
+    protocol_v2: bool,
+    /// 0: no question; 1: asks after `plan`; 2: asks with a 100 ms expiry.
+    human_scenario: u8,
+    human_asked: bool,
+    /// `(wait_id, expires_at_ms)` of the open wait.
+    waiting: Option<(String, u64)>,
+    events: Vec<Value>,
+}
+
+impl RunState {
+    fn event(&mut self, mut e: Value) {
+        let seq = self.events.len() as u64 + 1;
+        e["seq"] = json!(seq);
+        e["at_ms"] = json!(now_ms());
+        self.events.push(e);
+    }
 }
 
 #[derive(Debug, Default)]
@@ -104,6 +128,7 @@ struct State {
     fan_in_verified: bool,
     receipts: Vec<Value>,
     request_bodies: Vec<Value>,
+    request_paths: Vec<String>,
     playbooks: HashMap<String, VecDeque<StepDirective>>,
     gh: GhMock,
 }
@@ -243,6 +268,38 @@ impl MockBrain {
         self.state
             .lock()
             .map(|s| s.request_bodies.clone())
+            .unwrap_or_default()
+    }
+
+    /// Workflow API requests as `(path, JSON body)`, excluding authentication headers.
+    pub fn requests(&self) -> Vec<(String, Value)> {
+        self.state
+            .lock()
+            .map(|s| {
+                s.request_paths
+                    .iter()
+                    .cloned()
+                    .zip(s.request_bodies.iter().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Appends an event to a run's log (a test cell can misbehave this way).
+    pub fn push_event(&self, run_id: &str, event: Value) {
+        if let Ok(mut s) = self.state.lock() {
+            if let Some(r) = s.runs.get_mut(run_id) {
+                r.event(event);
+            }
+        }
+    }
+
+    /// A run's recorded events.
+    pub fn events(&self, run_id: &str) -> Vec<Value> {
+        self.state
+            .lock()
+            .ok()
+            .and_then(|s| s.runs.get(run_id).map(|r| r.events.clone()))
             .unwrap_or_default()
     }
 
@@ -487,6 +544,7 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         Err(_) => return err(400, ErrorCode::BadRequest, "malformed json"),
     };
     st.request_bodies.push(body.clone());
+    st.request_paths.push(req.path.clone());
     let proof = req.headers.get(DPOP_HEADER).cloned().unwrap_or_default();
     let register_key = if req.path == "/v1/devices/register" {
         let raw = body["public_key"]
@@ -537,6 +595,8 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         }
         "/v1/workflows/start" => start(ctx, &mut st, &body),
         "/v1/workflows/next-step" => next_step(ctx, &mut st, &body),
+        "/v1/workflows/respond" => respond(ctx, &mut st, &body),
+        "/v1/workflows/events" => run_events(&mut st, &body),
         "/v1/workflows/evaluate" => {
             // Mirrors `BrainCellBridgeService.EvaluateAsync`: any kind other than `ambiguity`
             // requires a receipt before the cell looks up the instance.
@@ -648,6 +708,7 @@ fn gh_handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
     };
     if req.method == "POST" {
         st.request_bodies.push(body.clone());
+        st.request_paths.push(req.path.clone());
     }
     let json_accept = req
         .headers
@@ -786,7 +847,12 @@ fn mint(st: &mut State, run_id: &str) -> String {
 }
 
 fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
-    let allowed = ["workflow_id", "issue", "client_request_id"];
+    let allowed = [
+        "workflow_id",
+        "issue",
+        "client_request_id",
+        "protocol_version",
+    ];
     if body
         .as_object()
         .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
@@ -795,6 +861,12 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
     }
     let Some(workflow) = body["workflow_id"].as_str() else {
         return err(400, ErrorCode::BadRequest, "workflow_id");
+    };
+    let protocol_v2 = match body.get("protocol_version") {
+        None => false,
+        Some(v) if v == PROTOCOL_VERSION => false,
+        Some(v) if v == PROTOCOL_VERSION_V2 => true,
+        Some(_) => return err(400, ErrorCode::BadRequest, "protocol_version"),
     };
     st.next_run += 1;
     let run_id = format!("run-{}", st.next_run);
@@ -816,10 +888,18 @@ fn start(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
             repeat_turn: workflow == "repeat-provider.v1",
             last_verify,
             last_sync,
-            sync_loops: 0,
-            repair_loops: 0,
+            protocol_v2,
+            human_scenario: match workflow {
+                "await-human.v1" => 1,
+                "await-human-expire.v1" => 2,
+                _ => 0,
+            },
+            ..Default::default()
         },
     );
+    if let Some(r) = st.runs.get_mut(&run_id) {
+        r.event(json!({"kind": "run.started"}));
+    }
     let token = mint(st, &run_id);
     let calls = if full {
         vec![
@@ -887,14 +967,64 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         Some(r) => (r.phase, r.scenario_full, r.parent.clone()),
         None => return err(401, ErrorCode::InvalidRunToken, "invalid run token"),
     };
+    if let Some(r) = st.runs.get_mut(&run_id) {
+        if r.waiting.is_some() {
+            return err(409, ErrorCode::Conflict, "run is waiting for an answer");
+        }
+        if let (Some(key), Some(out)) = (&req.receipt.action_key, req.receipt.action_outcome) {
+            let e = json!({"kind": "action.outcome", "stage_id": req.stage_id,
+                           "action_key": key, "action_outcome": out.as_str()});
+            r.event(e);
+        }
+        if r.human_scenario != 0 && r.protocol_v2 && !r.human_asked && req.stage_id == "plan" {
+            r.human_asked = true;
+            let expires_at_ms = if r.human_scenario == 2 {
+                now_ms() + 100
+            } else {
+                now_ms() + 600_000
+            };
+            let wait_id = "wait-1".to_owned();
+            r.waiting = Some((wait_id.clone(), expires_at_ms));
+            r.event(json!({"kind": "run.awaiting_human", "stage_id": "plan", "wait_id": wait_id}));
+            let token = mint(st, &run_id);
+            let d = Decision::AwaitHuman(AwaitHumanDirective {
+                wait_id,
+                step_seq: req.step_seq + 1,
+                stage_id: "plan".into(),
+                kind: HumanWaitKind::PlanDecision,
+                reason_code: Some("plan.confirm".into()),
+                question: format!("Go ahead with this plan? {}", ctx.marker),
+                options: vec![
+                    WaitOption {
+                        id: "approve".into(),
+                        label: "Approve".into(),
+                    },
+                    WaitOption {
+                        id: "reject".into(),
+                        label: "Reject".into(),
+                    },
+                ],
+                action_key: None,
+                expires_at_ms,
+            });
+            return (
+                200,
+                json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+            );
+        }
+    }
     let complete = |st: &mut State, run_id: &str| {
         let token = mint(st, run_id);
         let parent = st.runs.get(run_id).and_then(|r| r.parent.clone());
+        if let Some(r) = st.runs.get_mut(run_id) {
+            r.event(json!({"kind": "run.finished", "outcome": "succeeded"}));
+        }
         let d = Decision::Complete(RunSummary {
             run_id: run_id.to_owned(),
             parent_run_id: parent,
             steps_executed: 2,
             receipt_chain_hash: "c".repeat(64),
+            outcome: None,
         });
         (
             200,
@@ -1028,8 +1158,7 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                         repeat_turn: false,
                         last_verify: None,
                         last_sync: None,
-                        sync_loops: 0,
-                        repair_loops: 0,
+                        ..Default::default()
                     },
                 );
                 let token = mint(st, &child_id);
@@ -1104,4 +1233,92 @@ fn next_step(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
         }
         _ => err(409, ErrorCode::Conflict, "run already complete"),
     }
+}
+
+/// `POST /v1/workflows/respond`: answers the open wait of the run named by the token.
+fn respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
+    let req: RespondRequest = match serde_json::from_value(body.clone()) {
+        Ok(r) => r,
+        Err(_) => return err(400, ErrorCode::BadRequest, "respond"),
+    };
+    if req
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+    {
+        return err(400, ErrorCode::BadRequest, "answer too long");
+    }
+    let Some(run_id) = st
+        .runs
+        .iter()
+        .find(|(_, r)| r.token == req.run_token)
+        .map(|(id, _)| id.clone())
+    else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some(r) = st.runs.get_mut(&run_id) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    let Some((wait_id, _)) = r.waiting.clone() else {
+        return err(409, ErrorCode::Conflict, "run is not waiting");
+    };
+    if req.wait_id.as_deref() != Some(wait_id.as_str()) {
+        return err(409, ErrorCode::StaleStep, "stale wait");
+    }
+    let choice = req.choice.clone().unwrap_or_default();
+    if !matches!(choice.as_str(), "approve" | "reject") {
+        return err(400, ErrorCode::BadRequest, "choice");
+    }
+    r.waiting = None;
+    r.event(
+        json!({"kind": "run.resumed", "wait_id": wait_id, "choice": choice,
+                   "answered_by": req.answered_by}),
+    );
+    let token = mint(st, &run_id);
+    let d = Decision::Execute(directive(
+        &ctx.marker,
+        3,
+        "implement",
+        Role::Implementer,
+        vec![],
+    ));
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_token": token, "decision": d}),
+    )
+}
+
+/// `POST /v1/workflows/events`: the run's events after `after_seq`. An expired wait is closed
+/// here, as the cell's timer would.
+fn run_events(st: &mut State, body: &Value) -> (u16, Value) {
+    let allowed = ["run_token", "after_seq"];
+    if body
+        .as_object()
+        .is_some_and(|o| o.keys().any(|k| !allowed.contains(&k.as_str())))
+    {
+        return err(400, ErrorCode::BadRequest, "unknown field");
+    }
+    let token = body["run_token"].as_str().unwrap_or_default();
+    let after = body["after_seq"].as_u64().unwrap_or(0);
+    let Some((run_id, r)) = st.runs.iter_mut().find(|(_, r)| r.token == token) else {
+        return err(401, ErrorCode::InvalidRunToken, "invalid run token");
+    };
+    if let Some((wait_id, expires)) = r.waiting.clone() {
+        if now_ms() >= expires {
+            r.waiting = None;
+            r.event(json!({"kind": "run.human_wait_expired", "wait_id": wait_id}));
+            r.event(json!({"kind": "run.finished", "outcome": "wait_expired"}));
+        }
+    }
+    let events: Vec<Value> = r
+        .events
+        .iter()
+        .filter(|e| e["seq"].as_u64().is_some_and(|s| s > after))
+        .cloned()
+        .collect();
+    (
+        200,
+        json!({"protocol_version": PROTOCOL_VERSION, "run_id": run_id,
+               "workflow_version": "3", "events": events}),
+    )
 }

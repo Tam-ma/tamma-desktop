@@ -25,8 +25,9 @@ use crate::device::{now_ms, AuthorizeClaim, DeviceIdentity};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     limits, paths, ApiErrorBody, EvaluateRequest, EvaluateResponse, NextStepRequest,
-    NextStepResponse, RegisterDeviceRequest, RegisterDeviceResponse, RevokeDeviceRequest,
-    RevokeDeviceResponse, StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
+    NextStepResponse, RegisterDeviceRequest, RegisterDeviceResponse, RespondRequest,
+    RevokeDeviceRequest, RevokeDeviceResponse, RunEventsRequest, RunEventsResponse,
+    StartRunRequest, StartRunResponse, DPOP_AUTHORIZER_HEADER, DPOP_HEADER,
 };
 
 /// Largest response body accepted from the Brain.
@@ -287,6 +288,7 @@ impl RemoteWorkflowBrain {
                 workflow_id: req.workflow_id.clone(),
                 issue: crate::triage::sanitize_desktop_triage_issue(&req.issue),
                 client_request_id: req.client_request_id.clone(),
+                protocol_version: req.protocol_version.clone(),
             };
             validate_start(&safe)?;
             return self.post(paths::START, &safe, None).await;
@@ -313,6 +315,18 @@ impl RemoteWorkflowBrain {
             return self.post(paths::NEXT_STEP, &safe, None).await;
         }
         self.post(paths::NEXT_STEP, req, None).await
+    }
+
+    /// `POST /v1/workflows/respond`: answers an `await_human` wait. The answer text is sent
+    /// here and nowhere else.
+    pub async fn respond(&self, req: &RespondRequest) -> BrainResult<NextStepResponse> {
+        validate_respond(req)?;
+        self.post(paths::RESPOND, req, None).await
+    }
+
+    /// `POST /v1/workflows/events`: the run's events after `after_seq` (ids and codes only).
+    pub async fn run_events(&self, req: &RunEventsRequest) -> BrainResult<RunEventsResponse> {
+        self.post(paths::EVENTS, req, None).await
     }
 
     /// `POST /v1/workflows/evaluate`.
@@ -582,6 +596,36 @@ fn clip(s: &str, max: usize) -> String {
 }
 
 /// Client-side pre-validation mirroring the server's bounds.
+/// Client-side bounds for `respond` (the server enforces the same).
+pub fn validate_respond(req: &RespondRequest) -> BrainResult<()> {
+    let id_ok = |v: &Option<String>| {
+        v.as_deref()
+            .is_none_or(|s| !s.is_empty() && s.chars().count() <= limits::MAX_ID_CHARS)
+    };
+    if !id_ok(&req.wait_id) || !id_ok(&req.choice) || !id_ok(&req.client_request_id) {
+        return Err(BrainClientError::Invalid(format!(
+            "wait_id, choice and client_request_id must be 1-{} characters",
+            limits::MAX_ID_CHARS
+        )));
+    }
+    if req
+        .answer
+        .as_deref()
+        .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+    {
+        return Err(BrainClientError::Invalid(format!(
+            "the answer must be at most {} characters",
+            limits::MAX_ANSWER_CHARS
+        )));
+    }
+    if req.resume_state.is_none() && (req.wait_id.is_none() || req.choice.is_none()) {
+        return Err(BrainClientError::Invalid(
+            "answering a wait needs its wait_id and a choice".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
     let id_ok = |s: &str| {
         !s.is_empty()
@@ -626,6 +670,13 @@ pub fn validate_start(req: &StartRunRequest) -> BrainResult<()> {
                 "language must be 1-32 characters".into(),
             ));
         }
+    }
+    if req.protocol_version.as_deref().is_some_and(|v| {
+        v != crate::protocol::PROTOCOL_VERSION && v != crate::protocol::PROTOCOL_VERSION_V2
+    }) {
+        return Err(BrainClientError::Invalid(
+            "protocol_version must be v1 or v2".into(),
+        ));
     }
     if let Some(cid) = &req.client_request_id {
         if cid.is_empty() || cid.len() > 128 {

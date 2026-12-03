@@ -60,6 +60,46 @@ export interface BrainRun {
 }
 
 /** Guidance shown for structured Brain failures (i18n key suffixes). */
+/** One question or approval a paused Tamma AI run waits on (`brain.run.pending`). */
+export interface BrainWait {
+  runId: string;
+  waitId: string;
+  stageId: string;
+  kind: "question" | "plan_decision" | "action_approval" | "escalation";
+  question: string;
+  options: { id: string; label: string }[];
+  actionKey: string | null;
+  expiresAtMs: number | null;
+}
+
+const WAIT_KINDS = new Set(["question", "plan_decision", "action_approval", "escalation"]);
+export const MAX_ANSWER_CHARS = 4000;
+
+export function normalizeBrainWaits(v: unknown): BrainWait[] {
+  return arr(obj(v)["pending"]).flatMap((raw) => {
+    const o = obj(raw);
+    const runId = s(o["run_id"]);
+    const waitId = s(o["wait_id"]);
+    if (!WORKFLOW_ID_RE.test(runId) || !WORKFLOW_ID_RE.test(waitId)) return [];
+    const kind = s(o["kind"]);
+    return [
+      {
+        runId,
+        waitId,
+        stageId: s(o["stage_id"]),
+        kind: (WAIT_KINDS.has(kind) ? kind : "question") as BrainWait["kind"],
+        question: s(o["question"]).slice(0, 1000),
+        options: arr(o["options"])
+          .map((x) => ({ id: s(obj(x)["id"]), label: s(obj(x)["label"]).slice(0, 128) }))
+          .filter((x) => WORKFLOW_ID_RE.test(x.id))
+          .slice(0, 8),
+        actionKey: sOrNull(o["action_key"]),
+        expiresAtMs: nOrNull(o["expires_at_ms"]),
+      },
+    ];
+  });
+}
+
 export type BrainGuidance =
   | "entitlement"
   | "retired"
@@ -85,6 +125,7 @@ const TERMINAL_RUN_STATUSES = new Set(["completed", "done", "escalated", "halted
 const KNOWN_RUN_STATUSES = new Set([
   "running",
   "awaiting_children",
+  "awaiting_human",
   "completed",
   "done",
   "escalated",

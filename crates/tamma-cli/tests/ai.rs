@@ -330,6 +330,116 @@ async fn tamma_ai_free_and_paid_flows() {
     let v = ok(&tamma_async(p, &["ai", "run", "cancel", &run_id, "--json"]).await);
     assert_eq!(v["cancelled"], false);
 
+    // ── a run paused on a question, answered unattended (benchmark kit) ──────────────────
+    let v = ok(&tamma_async(
+        p,
+        &[
+            "ai",
+            "run",
+            "start",
+            "await-human.v1",
+            "--title",
+            "Pick a plan",
+            "--json",
+        ],
+    )
+    .await);
+    let paused_id = v["run_id"].as_str().unwrap().to_owned();
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let pending = loop {
+        let v = ok(&tamma_async(p, &["ai", "run", "pending", &paused_id, "--json"]).await);
+        if v["count"] == 1 {
+            break v;
+        }
+        assert!(std::time::Instant::now() < deadline, "never paused: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(pending["command"], "ai.run.pending");
+    assert_eq!(pending["status"], "awaiting_human");
+    assert_eq!(pending["pending"][0]["wait_id"], "wait-1");
+    let human = tamma_async(p, &["ai", "run", "pending"]).await;
+    let shown = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        shown.contains("wait-1") && shown.contains("approve"),
+        "{shown}"
+    );
+    // A choice that was not offered is refused and the run keeps waiting.
+    let bad = tamma_async(
+        p,
+        &[
+            "ai", "run", "respond", &paused_id, "wait-1", "maybe", "--json",
+        ],
+    )
+    .await;
+    assert_ne!(code(&bad), 0);
+    // The answer text comes from stdin, never the command line.
+    const ANSWER: &str = "CLI-ANSWER-CANARY smaller plan please";
+    let home_path = p.to_path_buf();
+    let id = paused_id.clone();
+    let out = tokio::task::spawn_blocking(move || {
+        let mut child = tamma_cmd(
+            &home_path,
+            &[
+                "ai",
+                "run",
+                "respond",
+                &id,
+                "wait-1",
+                "approve",
+                "--answer-stdin",
+                "--answered-by",
+                "auto",
+                "--json",
+            ],
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(format!("{ANSWER}\n").as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    })
+    .await
+    .unwrap();
+    let v = ok(&out);
+    assert_eq!(v["command"], "ai.run.respond");
+    assert_eq!(v["responded"], true);
+    assert!(!String::from_utf8_lossy(&out.stdout).contains("CLI-ANSWER-CANARY"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let v = ok(&tamma_async(p, &["ai", "run", "status", &paused_id, "--json"]).await);
+        if v["status"] == "completed" {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "never resumed: {v}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let responds: Vec<Value> = mock
+        .requests()
+        .into_iter()
+        .filter(|(path, _)| path == "/v1/workflows/respond")
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(responds.len(), 1);
+    assert_eq!(responds[0]["answer"], ANSWER);
+    assert_eq!(responds[0]["answered_by"], "auto");
+    let v = ok(&tamma_async(p, &["ai", "run", "events", &paused_id, "--json"]).await);
+    assert_eq!(v["command"], "ai.run.events");
+    let kinds: Vec<&str> = v["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["kind"].as_str())
+        .collect();
+    assert!(kinds.contains(&"run.resumed"), "{kinds:?}");
+    assert!(!v.to_string().contains("CLI-ANSWER-CANARY"));
+
     let cli_disable = tamma_async(p, &["ai", "disable", "--json"]).await;
     assert_eq!(code(&cli_disable), 9);
     assert_eq!(

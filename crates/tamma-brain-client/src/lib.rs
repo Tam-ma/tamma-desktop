@@ -44,15 +44,15 @@ pub use auth_flow::{
 pub use client::{validate_brain_url, HttpSettings, RemoteWorkflowBrain};
 pub use device::{DeviceIdentity, SeatSession, SessionStore};
 pub use driver::{
-    build_receipt, Artifact, CallOutcome, CallStatus, ExactCallExecutor, RemoteRunDriver,
-    RetryPolicy, RunOutcome, StepContext,
+    build_receipt, derive_action_outcome, Artifact, CallOutcome, CallStatus, ExactCallExecutor,
+    HumanAnswer, HumanWaits, PendingHuman, RemoteRunDriver, RetryPolicy, RunOutcome, StepContext,
 };
 pub use error::{BrainClientError, BrainResult, ENTITLEMENT_REQUIRED};
 pub use github_app::{GithubApp, GithubAppConfig, GithubHost, LocalRepo};
 pub use service::{
     BrainConfig, BrainService, ConfigureParams, LoginIdParams, LoginStartParams, RegisterParams,
-    RevokeParams, RunIdParams, RunListParams, RunStartParams, SetSessionParams, BRAIN_URL_ENV,
-    MODE_FREE, MODE_PAID,
+    RevokeParams, RunEventsParams, RunIdParams, RunListParams, RunPendingParams, RunRespondParams,
+    RunStartParams, SetSessionParams, BRAIN_URL_ENV, MODE_FREE, MODE_PAID,
 };
 pub use store::{BrainSettings, BrainStore, RunRecord, DEFAULT_BRAIN_URL};
 pub use triage::{

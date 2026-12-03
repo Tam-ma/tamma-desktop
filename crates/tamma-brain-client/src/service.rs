@@ -22,11 +22,14 @@ use crate::auth_flow::{
 };
 use crate::client::{build_http, validate_brain_url, HttpSettings, RemoteWorkflowBrain};
 use crate::device::{unverified_seat_tier, DeviceIdentity, SeatSession, SessionStore};
-use crate::driver::{ExactCallExecutor, RemoteRunDriver, RetryPolicy, RunOutcome};
+use crate::driver::{
+    is_wire_id, ExactCallExecutor, HumanAnswer, HumanWaits, RemoteRunDriver, RetryPolicy,
+    RunOutcome, DEFAULT_EVENT_POLL,
+};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
-    AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext, SeatTier,
-    StartRunRequest,
+    limits, AnsweredBy, AutonomyLevel, ErrorCode, EvaluateKind, EvaluateRequest, IssueContext,
+    RunEvent, RunEventsRequest, SeatTier, StartRunRequest, PROTOCOL_VERSION_V2,
 };
 use crate::scrub::scrub_request_text;
 use crate::store::{status, BrainStore, RunRecord, RunUpdate, DEFAULT_BRAIN_URL};
@@ -53,6 +56,8 @@ pub struct BrainConfig {
     pub login_poll_unit: std::time::Duration,
     pub http: HttpSettings,
     pub retry: RetryPolicy,
+    /// How often a run paused on a question reads its events (tests shrink it).
+    pub event_poll: std::time::Duration,
 }
 
 impl BrainConfig {
@@ -64,6 +69,7 @@ impl BrainConfig {
             login_poll_unit: std::time::Duration::from_secs(1),
             http: HttpSettings::default(),
             retry: RetryPolicy::default(),
+            event_poll: DEFAULT_EVENT_POLL,
         }
     }
 
@@ -180,6 +186,58 @@ pub struct RunIdParams {
     pub run_id: String,
 }
 
+/// `brain.run.respond`: answers the question or approval a paused run waits on. Ids only, plus
+/// the optional answer text, which goes to `POST /v1/workflows/respond` and nowhere else
+/// (wiped on drop, never printed by `Debug`).
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunRespondParams {
+    pub run_id: String,
+    pub wait_id: String,
+    pub choice: String,
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// `user` (default) or `auto` (answered by an automation on the person's behalf).
+    #[serde(default)]
+    pub answered_by: Option<AnsweredBy>,
+}
+
+impl std::fmt::Debug for RunRespondParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RunRespondParams")
+            .field("run_id", &self.run_id)
+            .field("wait_id", &self.wait_id)
+            .field("choice", &self.choice)
+            .field("has_answer", &self.answer.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RunRespondParams {
+    fn drop(&mut self) {
+        if let Some(a) = self.answer.as_mut() {
+            a.zeroize();
+        }
+    }
+}
+
+/// `brain.run.pending`: one run (and its child runs), or every paused run when omitted.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunPendingParams {
+    #[serde(default)]
+    pub run_id: Option<String>,
+}
+
+/// `brain.run.events`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RunEventsParams {
+    pub run_id: String,
+    #[serde(default)]
+    pub after_seq: Option<u32>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RunListParams {
@@ -204,6 +262,7 @@ pub struct BrainService {
     http: reqwest::Client,
     exec: RwLock<Arc<dyn ExactCallExecutor>>,
     active: ActiveRuns,
+    waits: HumanWaits,
     shutdown: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
     /// Serializes seat refreshes (a refresh value is single-use) and session writes.
@@ -258,6 +317,7 @@ impl BrainService {
             http,
             exec: RwLock::new(exec),
             active: Arc::new(Mutex::new(HashMap::new())),
+            waits: HumanWaits::default(),
             shutdown: CancellationToken::new(),
             tasks: tokio_util::task::TaskTracker::new(),
             refresh_lock: Arc::new(tokio::sync::Mutex::new(())),
@@ -819,11 +879,14 @@ impl BrainService {
             workflow_id,
             issue,
             client_request_id: p.client_request_id,
+            protocol_version: Some(PROTOCOL_VERSION_V2.to_owned()),
         };
         crate::client::validate_start(&req)?;
         let cancel = self.shutdown.child_token();
         let driver = RemoteRunDriver::new(self.client()?, self.store.clone(), exec, cancel.clone())
-            .with_retry(self.cfg.retry);
+            .with_retry(self.cfg.retry)
+            .with_human_waits(self.waits.clone())
+            .with_event_poll(self.cfg.event_poll);
         let (started, inserted) = driver.start(&req).await?;
         if !inserted {
             // Server replay of client_request_id. Never reset the local receipt or
@@ -906,6 +969,104 @@ impl BrainService {
         Ok(json!({
             "count": runs.len(),
             "runs": runs.iter().map(|r| self.run_json(r)).collect::<Vec<_>>(),
+        }))
+    }
+
+    /// `brain.run.pending`: the questions and approvals a run (or one of its child runs) is
+    /// waiting on, or those of every paused run. Memory only; never stored.
+    pub fn run_pending(&self, p: RunPendingParams) -> BrainResult<Value> {
+        let Some(run_id) = p.run_id else {
+            let pending = self.waits.all();
+            return Ok(json!({"count": pending.len(), "pending": pending}));
+        };
+        let r = self
+            .store
+            .run(&run_id)?
+            .ok_or_else(|| BrainClientError::NotFound(format!("brain run `{run_id}`")))?;
+        let children = self.store.runs(100, Some(&r.run_id))?;
+        let mut ids = vec![r.run_id.as_str()];
+        ids.extend(children.iter().map(|c| c.run_id.as_str()));
+        let pending = self.waits.pending(&ids);
+        Ok(json!({
+            "run_id": r.run_id,
+            "status": r.status,
+            "count": pending.len(),
+            "pending": pending,
+        }))
+    }
+
+    /// `brain.run.respond`: hands the answer to the paused run, which sends it with
+    /// `POST /v1/workflows/respond` and carries on. Returns once the Brain accepted it.
+    pub async fn run_respond(&self, mut p: RunRespondParams) -> BrainResult<Value> {
+        self.require_enabled()?;
+        if !is_wire_id(&p.run_id) || !is_wire_id(&p.wait_id) || !is_wire_id(&p.choice) {
+            return Err(BrainClientError::Invalid(
+                "run_id, wait_id and choice must be ids (1-128 of A-Z a-z 0-9 - _ . :)".into(),
+            ));
+        }
+        let answer = p
+            .answer
+            .take()
+            .map(zeroize::Zeroizing::new)
+            .filter(|a| !a.trim().is_empty());
+        if answer
+            .as_ref()
+            .is_some_and(|a| a.chars().count() > limits::MAX_ANSWER_CHARS)
+        {
+            return Err(BrainClientError::Invalid(format!(
+                "the answer must be at most {} characters",
+                limits::MAX_ANSWER_CHARS
+            )));
+        }
+        let answered_by = p.answered_by.unwrap_or(AnsweredBy::User);
+        self.waits
+            .answer(
+                &p.run_id,
+                HumanAnswer {
+                    wait_id: p.wait_id.clone(),
+                    choice: p.choice.clone(),
+                    answer,
+                    answered_by,
+                },
+            )
+            .await?;
+        Ok(json!({
+            "run_id": p.run_id,
+            "wait_id": p.wait_id,
+            "choice": p.choice,
+            "answered_by": answered_by,
+            "responded": true,
+        }))
+    }
+
+    /// `brain.run.events`: the run's events from the Brain (`POST /v1/workflows/events`).
+    /// Only id- and code-shaped values are passed on.
+    pub async fn run_events(&self, p: RunEventsParams) -> BrainResult<Value> {
+        self.check_can_run()?;
+        let r = self
+            .store
+            .run(&p.run_id)?
+            .ok_or_else(|| BrainClientError::NotFound(format!("brain run `{}`", p.run_id)))?;
+        let run_token = r.run_token.ok_or_else(|| {
+            BrainClientError::NotFound(format!("brain run `{}` has no events", p.run_id))
+        })?;
+        let resp = self
+            .client()?
+            .run_events(&RunEventsRequest {
+                run_token,
+                after_seq: p.after_seq.unwrap_or(0),
+            })
+            .await?;
+        let events: Vec<RunEvent> = resp
+            .events
+            .into_iter()
+            .take(limits::MAX_RUN_EVENTS)
+            .filter_map(ids_only_event)
+            .collect();
+        Ok(json!({
+            "run_id": r.run_id,
+            "count": events.len(),
+            "events": events,
         }))
     }
 
@@ -1009,6 +1170,29 @@ impl BrainService {
             Err(_) => Ok(CellRunPresence::Unknown),
         }
     }
+}
+
+/// Keeps an event only if its kind is id-shaped, and drops any other value that is not.
+fn ids_only_event(mut e: RunEvent) -> Option<RunEvent> {
+    if !is_wire_id(&e.kind) {
+        return None;
+    }
+    for v in [
+        &mut e.stage_id,
+        &mut e.from_stage,
+        &mut e.to_stage,
+        &mut e.action_key,
+        &mut e.action_outcome,
+        &mut e.wait_id,
+        &mut e.choice,
+        &mut e.outcome,
+        &mut e.reason_code,
+    ] {
+        if v.as_deref().is_some_and(|s| !is_wire_id(s)) {
+            *v = None;
+        }
+    }
+    Some(e)
 }
 
 fn valid_label(label: Option<String>) -> BrainResult<Option<String>> {

@@ -12,8 +12,9 @@ use tamma_brain_client::mock::MockBrain;
 use tamma_brain_client::protocol::{DocumentKind, ErrorCode, ExactCall};
 use tamma_brain_client::{
     Artifact, BrainClientError, BrainConfig, BrainService, CallOutcome, CallStatus,
-    ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunIdParams,
-    RunListParams, RunStartParams, SetSessionParams, StepContext,
+    ConfigureParams, ExactCallExecutor, RegisterParams, RetryPolicy, RevokeParams, RunEventsParams,
+    RunIdParams, RunListParams, RunPendingParams, RunRespondParams, RunStartParams,
+    SetSessionParams, StepContext,
 };
 use zeroize::Zeroizing;
 
@@ -60,6 +61,7 @@ fn config(dir: &std::path::Path) -> BrainConfig {
         base: Duration::from_millis(5),
         max: Duration::from_millis(20),
     };
+    cfg.event_poll = Duration::from_millis(20);
     cfg
 }
 
@@ -1186,6 +1188,7 @@ async fn desktop_triage_run_strips_issue_text_and_unknown_labels_on_the_wire() {
                 note: Some(format!("note {BODY_CANARY}")),
                 triage,
                 changed: None,
+                action_outcome: None,
             }
         }
     }
@@ -1438,4 +1441,462 @@ async fn cell_run_presence_reports_exists_missing_and_unknown() {
         svc.cell_run_presence("triage-run-1").await.unwrap(),
         CellRunPresence::Missing
     );
+}
+
+// ── protocol v2: await_human → respond → resume, run events, delivery outcomes ─────────────
+
+/// Polls `brain.run.pending` for `run_id` until a wait shows up.
+async fn first_wait(svc: &BrainService, run_id: &str) -> serde_json::Value {
+    for _ in 0..500 {
+        let v = svc
+            .run_pending(RunPendingParams {
+                run_id: Some(run_id.to_owned()),
+            })
+            .unwrap();
+        if v["count"] == 1 {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run never paused on a question");
+}
+
+/// Polls `brain.run.status` until the run is no longer live.
+async fn finished(svc: &BrainService, run_id: &str) -> serde_json::Value {
+    for _ in 0..800 {
+        let v = svc
+            .run_status(RunIdParams {
+                run_id: run_id.to_owned(),
+            })
+            .unwrap();
+        if v["active"] == false && v["status"] != "running" && v["status"] != "awaiting_human" {
+            return v;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("the run never finished");
+}
+
+fn respond_params(run_id: &str, wait_id: &str, choice: &str, answer: &str) -> RunRespondParams {
+    serde_json::from_value(json!({
+        "run_id": run_id, "wait_id": wait_id, "choice": choice, "answer": answer,
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn await_human_pauses_the_run_and_the_answer_resumes_it() {
+    const ANSWER: &str = "ANSWER-CANARY-5d1e go with the smaller plan";
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+
+    let started = svc
+        .run_start(start_params("await-human.v1", false))
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    let pending = first_wait(&svc, &run_id).await;
+    assert_eq!(pending["status"], "awaiting_human");
+    let wait = &pending["pending"][0];
+    assert_eq!(wait["run_id"], run_id.as_str());
+    assert_eq!(wait["wait_id"], "wait-1");
+    assert_eq!(wait["kind"], "plan_decision");
+    assert_eq!(wait["reason_code"], "plan.confirm");
+    assert!(wait["question"].as_str().unwrap().starts_with("Go ahead"));
+    assert_eq!(wait["options"][0]["id"], "approve");
+    // Listed with every other paused run too.
+    let all = svc.run_pending(RunPendingParams::default()).unwrap();
+    assert_eq!(all["count"], 1);
+
+    // A wrong wait or a choice that was not offered is refused locally; the run keeps waiting.
+    let e = svc
+        .run_respond(respond_params(&run_id, "wait-9", "approve", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::NotFound(_)), "{e:?}");
+    let e = svc
+        .run_respond(respond_params(&run_id, "wait-1", "maybe", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::Invalid(_)), "{e:?}");
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+
+    let v = svc
+        .run_respond(respond_params(&run_id, "wait-1", "approve", ANSWER))
+        .await
+        .unwrap();
+    assert_eq!(v["responded"], true);
+    assert_eq!(v["answered_by"], "user");
+    assert!(!v.to_string().contains("ANSWER-CANARY"));
+
+    let done = finished(&svc, &run_id).await;
+    assert_eq!(done["status"], "completed", "{done}");
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+
+    // The start asked for protocol v2; respond carried the ids, the choice and the answer.
+    let requests = mock.requests();
+    let start = &requests
+        .iter()
+        .find(|(p, _)| p == "/v1/workflows/start")
+        .unwrap()
+        .1;
+    assert_eq!(start["protocol_version"], "v2");
+    let responds: Vec<_> = requests
+        .iter()
+        .filter(|(p, _)| p == "/v1/workflows/respond")
+        .collect();
+    assert_eq!(responds.len(), 1);
+    let body = &responds[0].1;
+    assert_eq!(body["wait_id"], "wait-1");
+    assert_eq!(body["choice"], "approve");
+    assert_eq!(body["answer"], ANSWER);
+    assert_eq!(body["answered_by"], "user");
+    assert!(body["client_request_id"]
+        .as_str()
+        .is_some_and(|c| c.starts_with("respond-")));
+    // plan → await_human, then the step the answer released → complete.
+    assert_eq!(mock.count("/v1/workflows/next-step"), 2);
+    assert_eq!(mock.receipts().len(), 2);
+
+    // The run's events read back through the Brain, ids and outcomes only.
+    let events = svc
+        .run_events(RunEventsParams {
+            run_id: run_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    let kinds: Vec<&str> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "run.started",
+            "run.awaiting_human",
+            "run.resumed",
+            "run.finished"
+        ]
+    );
+    let resumed = &events["events"][2];
+    assert_eq!(resumed["wait_id"], "wait-1");
+    assert_eq!(resumed["choice"], "approve");
+    assert_eq!(resumed["answered_by"], "user");
+    let later = svc
+        .run_events(RunEventsParams {
+            run_id: run_id.clone(),
+            after_seq: Some(3),
+        })
+        .await
+        .unwrap();
+    assert_eq!(later["count"], 1);
+
+    // The answer went to respond and nowhere else: no other request, no event, no status.
+    for (path, body) in &requests {
+        if path != "/v1/workflows/respond" {
+            assert!(
+                !body.to_string().contains("ANSWER-CANARY"),
+                "{path}: {body}"
+            );
+        }
+    }
+    for shown in [&events, &done] {
+        assert!(!shown.to_string().contains("ANSWER-CANARY"), "{shown}");
+    }
+    drop(svc);
+    for entry in std::fs::read_dir(dir.path().join("brain")).unwrap() {
+        let path = entry.unwrap().path();
+        let bytes = std::fs::read(&path).unwrap();
+        for needle in ["ANSWER-CANARY", MARKER] {
+            assert!(
+                !bytes.windows(needle.len()).any(|w| w == needle.as_bytes()),
+                "{needle} in {}",
+                path.display()
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wait_the_cell_expires_stops_the_run_through_its_events() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = std::time::Instant::now();
+    let v = svc
+        .run_start(start_params("await-human-expire.v1", true))
+        .await
+        .unwrap();
+    // The cell's events closed it well before the local grace period would have.
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(v["status"], "halted", "{v}");
+    assert_eq!(v["escalation_code"], "wait_expired");
+    assert!(mock.count("/v1/workflows/events") >= 1);
+    assert_eq!(mock.count("/v1/workflows/respond"), 0);
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_waiting_run_closes_its_wait() {
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = paid(dir.path(), &mock, fixture, Arc::new(Recorder::default())).await;
+    let started = svc
+        .run_start(start_params("await-human.v1", false))
+        .await
+        .unwrap();
+    let run_id = started["run_id"].as_str().unwrap().to_owned();
+    first_wait(&svc, &run_id).await;
+    let c = svc
+        .run_cancel(RunIdParams {
+            run_id: run_id.clone(),
+        })
+        .unwrap();
+    assert_eq!(c["cancelled"], true);
+    let done = finished(&svc, &run_id).await;
+    assert_eq!(done["status"], "cancelled");
+    assert_eq!(
+        svc.run_pending(RunPendingParams::default()).unwrap()["count"],
+        0
+    );
+    let e = svc
+        .run_respond(respond_params(&run_id, "wait-1", "approve", ""))
+        .await
+        .unwrap_err();
+    assert!(matches!(e, BrainClientError::NotFound(_)), "{e:?}");
+}
+
+/// Delivery stages report what happened to their action: one `done`, one `needs_approval`,
+/// one `denied`, with only the action key and the outcome on the wire.
+#[tokio::test]
+async fn delivery_receipts_carry_each_action_outcome() {
+    use tamma_brain_client::protocol::Role;
+    struct Delivery;
+    impl ExactCallExecutor for Delivery {
+        fn execute(&self, _ctx: &StepContext<'_>, call: &ExactCall) -> CallOutcome {
+            match call {
+                ExactCall::GitAction { action_key } => match action_key.as_str() {
+                    "push" => CallOutcome::default(),
+                    "open_pull_request" => CallOutcome::blocked("git_action.requires_approval"),
+                    "merge" => CallOutcome::blocked("governance.denied"),
+                    _ => CallOutcome::default(),
+                },
+                _ => CallOutcome::default(),
+            }
+        }
+    }
+    let git = |k: &str| {
+        vec![ExactCall::GitAction {
+            action_key: k.into(),
+        }]
+    };
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    mock.set_playbook(
+        "deliver.v2",
+        vec![
+            ("implement", Role::Implementer, git("commit")),
+            ("push", Role::Orchestrator, git("push")),
+            (
+                "open_pull_request",
+                Role::Orchestrator,
+                git("open_pull_request"),
+            ),
+            ("merge", Role::Orchestrator, git("merge")),
+        ],
+        MARKER,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(config(dir.path()), Arc::new(Delivery)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let v = svc
+        .run_start(start_params("deliver.v2", true))
+        .await
+        .unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+    let receipts = mock.receipts();
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts[0].get("action_key").is_none(), "{}", receipts[0]);
+    assert!(receipts[0].get("action_outcome").is_none());
+    assert_eq!(
+        receipts[1],
+        json!({"status": "succeeded", "action_outcome": "done", "action_key": "push"})
+    );
+    assert_eq!(
+        receipts[2],
+        json!({"status": "blocked", "notes": "git_action.requires_approval",
+               "action_outcome": "needs_approval", "action_key": "open_pull_request"})
+    );
+    assert_eq!(
+        receipts[3],
+        json!({"status": "blocked", "notes": "governance.denied",
+               "action_outcome": "denied", "action_key": "merge"})
+    );
+    // The cell recorded one `action.outcome` event per delivery stage.
+    let run_id = v["run_id"].as_str().unwrap();
+    let outcomes: Vec<(String, String)> = mock
+        .events(run_id)
+        .iter()
+        .filter(|e| e["kind"] == "action.outcome")
+        .map(|e| {
+            (
+                e["action_key"].as_str().unwrap().to_owned(),
+                e["action_outcome"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        outcomes,
+        [
+            ("push".to_owned(), "done".to_owned()),
+            ("open_pull_request".to_owned(), "needs_approval".to_owned()),
+            ("merge".to_owned(), "denied".to_owned()),
+        ]
+    );
+}
+
+/// The leak scan over the v2 requests: next-step receipts, respond and events carry no home
+/// folder, file name, issue text, email or key, and the answer text is only in respond. Events the cell returns with a non-id value
+/// (a path) are cut down to ids before they reach the person.
+#[tokio::test]
+async fn v2_requests_and_events_never_carry_paths_names_or_emails() {
+    const EMAIL: &str = "leakprobe.person@example.test";
+    const ANSWER: &str = "ANSWER-CANARY-77aa";
+    let user = "v2leakprobeuser";
+    let home = format!("{}{user}/acme/src/billing.rs", mac_users());
+    let key = fake_key();
+    struct Noisy(String);
+    impl ExactCallExecutor for Noisy {
+        fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+            CallOutcome {
+                artifacts: vec![Artifact {
+                    kind: DocumentKind::Patch,
+                    bytes: Zeroizing::new(self.0.clone().into_bytes()),
+                    summary: self.0.clone(),
+                }],
+                note: Some(self.0.clone()),
+                action_outcome: Some(tamma_brain_client::protocol::ActionOutcome::Done),
+                ..Default::default()
+            }
+        }
+    }
+    let fixture = "h.e30.s";
+    let mock = MockBrain::start(fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let noise = format!("{home} {EMAIL} {key}");
+    let svc = BrainService::open(config(dir.path()), Arc::new(Noisy(noise))).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    svc.set_session(session(fixture)).await.unwrap();
+    svc.register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let params: RunStartParams = serde_json::from_value(json!({
+        "workflow_id": "await-human.v1",
+        "issue": {"title": format!("Fix {home}"), "summary": format!("by {EMAIL} key {key}")},
+    }))
+    .unwrap();
+    let run_id = svc.run_start(params).await.unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    first_wait(&svc, &run_id).await;
+    mock.push_event(
+        &run_id,
+        json!({"kind": "stage.changed", "from_stage": "plan", "to_stage": home,
+               "reason_code": EMAIL}),
+    );
+    let events = svc
+        .run_events(RunEventsParams {
+            run_id: run_id.clone(),
+            after_seq: None,
+        })
+        .await
+        .unwrap();
+    let changed = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "stage.changed")
+        .unwrap();
+    assert_eq!(changed["from_stage"], "plan");
+    assert!(changed.get("to_stage").is_none(), "{changed}");
+    assert!(changed.get("reason_code").is_none(), "{changed}");
+    svc.run_respond(respond_params(&run_id, "wait-1", "reject", ANSWER))
+        .await
+        .unwrap();
+    assert_eq!(finished(&svc, &run_id).await["status"], "completed");
+
+    let mut requests: Vec<serde_json::Value> = mock
+        .requests()
+        .into_iter()
+        .map(|(path, mut body)| {
+            if path == "/v1/workflows/respond" {
+                assert_eq!(body["answer"], ANSWER);
+                body["answer"] = json!("");
+            }
+            // The typed request itself goes out at start (scrubbed; covered above). Everything
+            // after it carries ids and outcomes only.
+            if path == "/v1/workflows/start" {
+                let issue = body["issue"].to_string();
+                assert!(
+                    !issue.contains(user) && !issue.contains("Zq9Zq9"),
+                    "{issue}"
+                );
+                body["issue"] = json!(null);
+            }
+            json!({"path": path, "body": body})
+        })
+        .collect();
+    assert!(requests.iter().any(|r| r["path"] == "/v1/workflows/events"));
+    let mut all = serde_json::Value::Array(std::mem::take(&mut requests));
+    blank_random_fields(&mut all);
+    let wire = all.to_string();
+    for needle in [
+        user,
+        "billing.rs",
+        "leakprobe",
+        "example.test",
+        "Zq9Zq9",
+        "ANSWER-CANARY",
+    ] {
+        assert!(!wire.contains(needle), "{needle}: {wire}");
+    }
+    // A non-delivery stage never reports an action, whatever the executor says.
+    for r in mock.receipts() {
+        assert!(r.get("action_key").is_none(), "{r}");
+        assert!(r.get("action_outcome").is_none(), "{r}");
+    }
+    assert!(!events.to_string().contains(user));
+    assert!(!events.to_string().contains(EMAIL));
 }

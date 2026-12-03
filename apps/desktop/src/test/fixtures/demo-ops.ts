@@ -417,6 +417,8 @@ export class DemoOps {
       case "brain_run_status":
       case "brain_run_list":
       case "brain_run_cancel":
+      case "brain_run_pending":
+      case "brain_run_respond":
       case "brain_login_start":
       case "brain_login_status":
       case "brain_login_cancel":

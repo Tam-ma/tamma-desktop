@@ -183,6 +183,11 @@ export class DemoBrain {
         if (live) r.status = "cancelled";
         return { run_id: r.run_id, cancelled: live };
       }
+      case "brain_run_pending":
+        // The demo Brain never pauses a run on a question.
+        return { count: 0, pending: [] };
+      case "brain_run_respond":
+        throw new TransportError("NOT_FOUND", `no question is waiting on run \`${op.run_id}\``);
       case "brain_login_start": {
         if (this.login?.status === "pending") return { ...this.login };
         this.seq += 1;
