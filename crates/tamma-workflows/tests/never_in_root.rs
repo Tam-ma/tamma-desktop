@@ -122,7 +122,47 @@ fn the_orch_worktree_moves_to_the_remote_default_only_while_clean() {
     std::fs::remove_file(path.join("stray.txt")).unwrap();
     let held = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
     assert_eq!(head(&path), landed);
-    // A second turn while the first still runs does not move it.
+
+    // Another commit lands while a turn runs: a second turn does not move the checkout.
+    std::fs::write(repo.join("later.txt"), "later\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "later"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let later = head(&repo);
     let second = tamma_workflows::orc::workdir::acquire(Some(ws), "proj", &repo);
     assert_eq!(second.path, held.path);
+    assert_eq!(head(&path), landed);
+    drop(second);
+    assert_eq!(head(&path), landed, "one turn still holds it");
+    drop(held);
+    // Released: the next turn moves it.
+    drop(tamma_workflows::orc::workdir::acquire(
+        Some(ws),
+        "proj",
+        &repo,
+    ));
+    assert_eq!(head(&path), later);
+
+    // A turn committed in it: it is left as it is from then on.
+    std::fs::write(path.join("orch.txt"), "orch\n").unwrap();
+    git(&path, &["add", "-A"]);
+    git(&path, &["commit", "-q", "--no-verify", "-m", "orch commit"]);
+    let committed = head(&path);
+    std::fs::write(repo.join("last.txt"), "last\n").unwrap();
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "--no-verify", "-m", "last"]);
+    git(&repo, &["push", "-q", "origin", "main"]);
+    drop(tamma_workflows::orc::workdir::acquire(
+        Some(ws),
+        "proj",
+        &repo,
+    ));
+    assert_eq!(head(&path), committed);
+    let rec = ws
+        .list(Some(&repo))
+        .unwrap()
+        .into_iter()
+        .find(|r| r.worktree_path == path)
+        .unwrap();
+    assert!(rec.note.is_some(), "{rec:?}");
 }

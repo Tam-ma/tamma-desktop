@@ -2039,6 +2039,20 @@ impl Workflows {
         };
         let kept = self.branch_keep_reason(ws, workflow_id, &row);
         let mut summary = json!({"worktree_id": row.worktree_id, "branch": row.branch});
+        // As in a failed run: after a turn changed the live project's Git settings, no Git
+        // command runs in any checkout of it.
+        let tampered = self
+            .read(|c| load_workflow(c, workflow_id))
+            .ok()
+            .and_then(|wf| wf.escalation)
+            .is_some_and(|e| e["code"] == crate::design_snapshot::LIVE_REPO_MODIFIED);
+        if tampered {
+            return self.record_kept_checkout(
+                workflow_id,
+                summary,
+                "the project's Git settings were changed during the run".into(),
+            );
+        }
         let cp = match ws.capture_failed(&row.worktree_id) {
             Ok(cp) => cp,
             // A checkout removed behind the runtime's back has nothing left to capture.

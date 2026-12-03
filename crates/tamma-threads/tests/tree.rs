@@ -1373,3 +1373,65 @@ fn delegated_children_and_panels_never_work_in_the_project_folder() {
         ));
     }
 }
+
+#[test]
+fn a_child_of_a_worktree_thread_keeps_the_project_folder_for_its_settings() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let root = ok(
+        &t,
+        "thread.create",
+        json!({"title": "Work", "role": "orc", "project_id": "payments", "repo_path": fx.repo_str()}),
+    );
+    assert_eq!(root["workspace_mode"], "worktree");
+    let root_wt = root["worktree_path"].as_str().unwrap().to_owned();
+    for isolation in ["worktree", "shared"] {
+        let d = ok(
+            &t,
+            "thread.delegate",
+            json!({"parent_thread_id": root["thread_id"], "role": "planner", "task": "Child", "isolation": isolation}),
+        );
+        let child = &d["thread"];
+        // Config, setup and governance resolve from the project folder, not a checkout.
+        assert!(
+            same_dir(child["repo_path"].as_str().unwrap(), &fx.repo),
+            "{d}"
+        );
+        let wt = child["worktree_path"].as_str().unwrap();
+        if isolation == "shared" {
+            // A shared child works in its parent's checkout.
+            assert_eq!(wt, root_wt);
+        } else {
+            // A stacked checkout starts from the parent's checkout.
+            assert_ne!(wt, root_wt);
+            assert_eq!(
+                common::git(std::path::Path::new(wt), &["rev-parse", "HEAD"]),
+                common::git(std::path::Path::new(&root_wt), &["rev-parse", "HEAD"])
+            );
+        }
+    }
+}
+
+#[test]
+fn a_repository_with_no_commit_gets_no_worktree() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let empty = fx.base.join("empty");
+    std::fs::create_dir_all(&empty).unwrap();
+    common::git(&empty, &["init", "-q", "-b", "main"]);
+    let v = ok(
+        &t,
+        "thread.create",
+        json!({"title": "New", "role": "orc", "project_id": "fresh", "repo_path": empty.to_string_lossy()}),
+    );
+    assert_eq!(v["workspace_mode"], "shared", "{v}");
+    assert_ne!(v["work_state"], "failed", "{v}");
+    assert!(fx.workspace.list(None).unwrap().is_empty());
+    let d = ok(
+        &t,
+        "thread.delegate",
+        json!({"parent_thread_id": v["thread_id"], "role": "implementer", "task": "Start"}),
+    );
+    assert_ne!(d["thread"]["workspace_mode"], "worktree", "{d}");
+    assert!(fx.workspace.list(None).unwrap().is_empty());
+}

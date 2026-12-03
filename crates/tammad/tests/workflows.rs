@@ -512,7 +512,12 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     for call in &calls[..2] {
         let cwd = call.cwd.as_ref().expect("the orch turn has a folder");
         assert_ne!(cwd, &folder);
-        assert!(cwd.to_string_lossy().contains("/orc-"), "{}", cwd.display());
+        assert!(
+            cwd.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+            "{}",
+            cwd.display()
+        );
     }
     assert!(calls[0]
         .prompt
@@ -854,7 +859,9 @@ async fn implementation_report(scenario: &str) {
     let calls = fake_provider::calls(home.dir.path());
     // Even the first stage runs in the run's own worktree, never in the person's checkout.
     assert_ne!(calls[0]["cwd"], json!(repo.canonicalize().unwrap()));
-    assert!(calls[0]["cwd"].as_str().unwrap().contains("/worktrees/"));
+    assert!(std::path::Path::new(calls[0]["cwd"].as_str().unwrap())
+        .components()
+        .any(|c| c.as_os_str() == "worktrees"));
     let repairs: Vec<_> = calls
         .iter()
         .filter(|t| {

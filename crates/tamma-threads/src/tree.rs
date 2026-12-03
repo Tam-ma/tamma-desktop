@@ -685,8 +685,15 @@ impl Threads {
             {
                 "worktree"
             }
-            (None | Some("shared"), Some(_)) => "shared",
-            (None, None) => "scratch",
+            // The project's own thread works in the project's orch worktree (one per project,
+            // refreshed from origin when idle), never in a checkout of its own.
+            (Some("orch"), Some(r))
+                if !self.thread_mode_is_local(std::path::Path::new(r)) && self.can_check_out(r) =>
+            {
+                "orch"
+            }
+            (None | Some("shared" | "orch"), Some(_)) => "shared",
+            (None | Some("orch"), None) => "scratch",
             _ => {
                 return Err(ThreadsError::invalid(
                     "workspace_mode must be worktree or shared",
@@ -743,13 +750,36 @@ impl Threads {
             Ok(response)
         })?;
         // The checkout is a side effect after the row committed (a restart retries it).
-        if let (Some("worktree"), Some(created)) =
-            (out["workspace_mode"].as_str(), out["thread_id"].as_str())
-        {
-            self.checkout(created);
-            return self.read(|c| load_thread(c, created)).map(|r| r.view());
+        match (out["workspace_mode"].as_str(), out["thread_id"].as_str()) {
+            (Some("worktree"), Some(created)) => self.checkout(created),
+            (Some("orch"), Some(created)) => self.attach_orch(created)?,
+            _ => return Ok(out),
         }
-        Ok(out)
+        let created = out["thread_id"].as_str().unwrap_or_default();
+        self.read(|c| load_thread(c, created)).map(|r| r.view())
+    }
+
+    /// Points the project's own thread at the project's orch worktree (made when missing).
+    fn attach_orch(&self, thread_id: &str) -> Result<()> {
+        let row = self.read(|c| load_thread(c, thread_id))?;
+        let Some(repo) = row.repo_path.as_deref() else {
+            return Ok(());
+        };
+        let held = tamma_workflows::orc::workdir::acquire(
+            self.cfg.workspace.as_deref(),
+            &row.project_id,
+            std::path::Path::new(repo),
+        );
+        let Some(path) = held.path.as_ref().map(|p| p.to_string_lossy().into_owned()) else {
+            return Ok(());
+        };
+        self.tx(|tx| {
+            tx.execute(
+                "UPDATE threads SET worktree_path = ?2, updated_at = ?3 WHERE thread_id = ?1",
+                params![thread_id, path, now()],
+            )?;
+            Ok(())
+        })
     }
 
     /// One thread's view, or `None` when there is no such thread.
@@ -1568,6 +1598,13 @@ impl Threads {
             if self.faults().hit("drive.before_turn") {
                 return Ok(());
             }
+            let _orch = intent.orch.as_ref().map(|(project, repo)| {
+                tamma_workflows::orc::workdir::acquire(
+                    self.cfg.workspace.as_deref(),
+                    project,
+                    std::path::Path::new(repo),
+                )
+            });
             let result = (|| {
                 let Some((ws, id)) = self.cfg.workspace.as_ref().zip(intent.worktree_id.as_ref())
                 else {
@@ -1740,7 +1777,14 @@ impl Threads {
                 None if row.panel_id.is_some() => row.provider_instance_id.clone().map(|i| (i, row.model_id.clone().unwrap_or_default())),
                 None => None,
             };
+            let cwd_now = match row.workspace_mode.as_str() {
+                "worktree" | "orch" => row.worktree_path.as_deref(),
+                "scratch" => None,
+                _ => row.worktree_path.as_deref().or(row.repo_path.as_deref()),
+            };
+            let orch = orch_of(tx, &row, cwd_now)?;
             Ok(Some(AttemptIntent {
+                orch,
                 message_id,
                 attempt_id,
                 ordinal,
@@ -1750,8 +1794,9 @@ impl Threads {
                 request: TurnRequest {
                     cwd: match row.workspace_mode.as_str() {
                         "worktree" => Some(row.worktree_path.as_ref().ok_or_else(|| ThreadsError::invalid("Missing delegated worktree"))?.into()),
+                        "orch" => row.worktree_path.as_ref().map(Into::into),
                         "scratch" => None,
-                        _ => row.repo_path.as_ref().map(Into::into),
+                        _ => cwd_now.map(Into::into),
                     },
                     agent_token,
                     execution,
@@ -2296,6 +2341,9 @@ impl Threads {
 /// An admitted attempt waiting for its provider turn.
 #[derive(Debug, Clone)]
 struct AttemptIntent {
+    /// `(project, project folder)` when the turn runs in the project's orch worktree: it is
+    /// held for the whole turn, so it is never refreshed under the turn.
+    orch: Option<(String, String)>,
     worktree_id: Option<String>,
     message_id: String,
     attempt_id: String,
@@ -2303,6 +2351,33 @@ struct AttemptIntent {
     generation: i64,
     thread_id: String,
     request: TurnRequest,
+}
+
+/// `(project, project folder)` when `path` is the orch worktree of `row`'s tree: the tree's
+/// root is the project's own thread (`orch` mode) and works there.
+pub(crate) fn orch_of(
+    c: &Connection,
+    row: &ThreadRow,
+    path: Option<&str>,
+) -> Result<Option<(String, String)>> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let root = if row.root_thread_id == row.thread_id {
+        row.clone()
+    } else {
+        load_thread(c, &row.root_thread_id)?
+    };
+    Ok(
+        match (
+            root.workspace_mode.as_str(),
+            root.worktree_path,
+            root.repo_path,
+        ) {
+            ("orch", Some(wt), Some(repo)) if wt == path => Some((root.project_id, repo)),
+            _ => None,
+        },
+    )
 }
 
 pub(crate) fn guard_live(row: &ThreadRow) -> Result<()> {

@@ -660,29 +660,18 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         assert_eq!(fix["verification"]["test"]["exit_code"], 0);
         assert_eq!(fix["verification"]["lint"]["exit_code"], 0);
     }
-    // No run checkout is left once the run lands. What stays belongs to the project, not the
-    // run: its reusable orch worktree (`orc-…`, detached) and the project thread's own checkout.
-    let roots = call(&mut c, "thread.list", json!({"project_id": project_id})).await;
-    let project_thread = roots["threads"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|t| t["parent_thread_id"].is_null())
-        .cloned()
-        .unwrap_or_default();
+    // No run checkout is left once the run lands. Only the project's reusable orch worktree
+    // (`orc-…`, detached, where the project thread works too) stays.
     let trees = call(&mut c, "worktree.list", json!({})).await;
     let left: Vec<_> = trees["worktrees"]
         .as_array()
         .unwrap()
         .iter()
         .filter(|w| {
-            let orch = w["workflow_id"]
+            !(w["workflow_id"]
                 .as_str()
                 .is_some_and(|id| id.starts_with("orc-"))
-                && w["mode"] == "detached";
-            let thread = !project_thread["worktree_id"].is_null()
-                && w["worktree_id"] == project_thread["worktree_id"];
-            !orch && !thread
+                && w["mode"] == "detached")
         })
         .collect();
     assert!(left.is_empty(), "{left:?}");
@@ -693,15 +682,7 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     )
     .to_path_buf();
     assert!(!wt.exists());
-    let thread_branch = project_thread["branch"]
-        .as_str()
-        .and_then(|b| b.strip_prefix("refs/heads/"))
-        .unwrap_or_default()
-        .to_owned();
-    assert!(git(&repo, &["branch", "--list", "tamma/*"])
-        .lines()
-        .map(|b| b.trim_start_matches(['*', '+', ' ']))
-        .all(|b| !thread_branch.is_empty() && b == thread_branch));
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
     if remote {
         let pr = forge.github.gh_pr("example/repo", 1).unwrap();
         assert_eq!(pr.head_sha, state["head"]);
@@ -765,7 +746,12 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         } else if prompt.contains("You are Tamma.") {
             // The orch's chat turn runs in the project's own orch worktree.
             assert_ne!(cwd, root);
-            assert!(cwd.to_string_lossy().contains("orc-"), "{}", cwd.display());
+            assert!(
+                cwd.file_name()
+                    .is_some_and(|n| n.to_string_lossy().starts_with("orc-")),
+                "{}",
+                cwd.display()
+            );
         } else {
             // Every stage, before implementation too, runs in the run's own worktree.
             assert_eq!(cwd, wt, "{}", prompt.lines().next().unwrap_or_default());

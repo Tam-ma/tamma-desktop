@@ -360,7 +360,7 @@ async fn pipeline(command: &'static str, card: bool) {
             .unwrap(),
     );
     assert_ne!(turn_cwd, repo.canonicalize().unwrap(), "{command}");
-    assert!(turn_cwd.to_string_lossy().contains("/worktrees/"));
+    assert!(turn_cwd.components().any(|c| c.as_os_str() == "worktrees"));
     let marker = std::fs::read_to_string(turn_cwd.join("approved.txt")).ok();
     if card {
         let cards = announced(&page);

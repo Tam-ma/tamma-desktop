@@ -113,7 +113,7 @@ impl Threads {
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or(id);
-        self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"command_id":format!("project-root-{id}")}), principal)?;
+        self.thread_create(json!({"project_id":id,"repo_path":path,"title":title,"workspace_mode":"orch","command_id":format!("project-root-{id}")}), principal)?;
         Ok(Some((name, path)))
     }
 
