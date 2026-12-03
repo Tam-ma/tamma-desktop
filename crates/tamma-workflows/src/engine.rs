@@ -2782,6 +2782,12 @@ impl Workflows {
             None => self.tutorial_hold(wf, stage.id())?,
             held => held,
         };
+        // Open points in the approved requirements: the person answers them before planning,
+        // implementation or a Tamma AI run starts; nothing guesses them.
+        let gated = match gated {
+            None => self.open_points_hold(wf, &stage)?,
+            held => held,
+        };
         let step = if let Some(step) = gated {
             step
         } else {
@@ -3439,6 +3445,14 @@ impl Workflows {
                 manifest.push((InputKind::Answers, a.answers_id()));
             }
         }
+        let settled = self.read(|c| crate::open_points::settled(c, &wf.workflow_id))?;
+        if let Some(line) = crate::open_points::answers_text(&settled) {
+            answers.push(line);
+            manifest.push((
+                InputKind::Answers,
+                format!("answers:open-points-{}", wf.workflow_id),
+            ));
+        }
         Ok(RequestInputs {
             request,
             answers,
@@ -3625,7 +3639,11 @@ impl Workflows {
             .and_then(crate::lifecycle::clarifications_text)
             .is_some();
         let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
+        let settled = !self
+            .read(|c| crate::open_points::settled(c, &wf.workflow_id))?
+            .is_empty();
         if clarified
+            || settled
             || approved
                 .as_ref()
                 .is_some_and(|a| a.answers_line().is_some())

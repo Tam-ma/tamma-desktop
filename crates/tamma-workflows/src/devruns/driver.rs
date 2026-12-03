@@ -1098,6 +1098,11 @@ impl Workflows {
             crate::inputs::InputSet::new(definition, &stage, stages::routing_role(kind, &stage));
         let mut available = std::collections::BTreeSet::from([InputKind::Request]);
         set.add(InputKind::Request, &format!("request-{}", row.run_id));
+        // Every coding step after design builds on the design notes: a step that needs them
+        // never runs without them.
+        if kind == Kind::Coding && stage != coding::DESIGN {
+            available.insert(InputKind::Design);
+        }
         // The newest document of each earlier stage this stage reads (see
         // `stages::stage_documents`), and the change itself for the stages that review it.
         let wanted = stages::stage_documents(kind, &stage);

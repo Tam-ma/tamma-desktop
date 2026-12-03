@@ -276,8 +276,9 @@ pub struct State {
     now_ms: i64,
 }
 
-pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs (see the debug report in the run folder). Fix that cause; do not edit the red tests.";
+pub const DEBUG_NOTE: &str = "Debugging found the root cause of the failing runs (the root cause is given below). Fix that cause; do not edit the red tests.";
 const VERIFY_FAILED_NOTE: &str = "Verification failed (build, full suite, lint, or the run checks). Fix the cause without editing the red tests.";
+const DESIGN_NOTES_MISSING_NOTE: &str = "The reply had no design notes. Give the notes in full in `document`; later steps get only what is there.";
 const RED_TESTS_EDITED_NOTE: &str = "The red tests were edited without a stated reason. Restore them and make them pass by changing the code.";
 const RED_CHANGE_REJECTED_NOTE: &str = "The reviewer did not accept the change to the red tests. Restore them and make them pass by changing the code.";
 
@@ -516,6 +517,15 @@ impl State {
         next.merge_documents(receipt);
         let c = receipt.coding.clone().unwrap_or_default();
         match stage.as_str() {
+            // The notes every later step builds on: without them the step runs again.
+            DESIGN
+                if !receipt
+                    .documents
+                    .iter()
+                    .any(|d| d.kind == DocKind::Plan && d.byte_len > 0) =>
+            {
+                next.revise(DESIGN, DESIGN, Some(DESIGN_NOTES_MISSING_NOTE), true)
+            }
             DESIGN => next.go(RED),
             RED => {
                 if self.is_revision_run && c.tests_written == Some(0) {
@@ -827,7 +837,7 @@ impl State {
 
     fn goal(&self) -> String {
         match self.stage.as_str() {
-            DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Keep the notes in the run folder (design.md) and report them as a plan document with its sha256. Change no files.".into(),
+            DESIGN => "Write the design notes for this task before any code: read the surrounding code and the project's conventions, then decide the error handling, the logging, the observability and the data handling. Give the notes in full in `document`: Tamma keeps them on this computer and gives them to every later step (red, green, refactor, review). Change no files.".into(),
             RED => {
                 let mut g = String::from("Write the failing tests for this task from the design notes: the acceptance tests, the edge cases, invalid input, the failure paths (the error handling actually works) and the logs and traces emitted where the project tests them. Run them with the project's own test command and read the output. Every new test must fail, and fail because the behaviour is missing (an assertion, or code that does not exist yet), not because the test is broken. Report coding.tests_written, coding.tests_failed (counted from the run output, never from what you wrote), coding.fail_reason (assertion | missing_code | test_error | environment), coding.red_tests_sha256 (sha256 over the red test files, sorted by path, path then content) and the run output as a test_report document. Do not report tests_passed.");
                 if self.is_revision_run {
@@ -840,7 +850,7 @@ impl State {
                 self.red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_tests_sha256.as_deref().unwrap_or(""), self.proposed_red_change_reason.as_deref().unwrap_or("")),
             REFACTOR => "Refactor the new code for clarity without changing behaviour. Keep every test green and leave the red tests unchanged (report coding.red_tests_sha256). Report tests_passed from the full run.".into(),
             VERIFY => "Run the project's own build, full test suite and linter, then run the change itself and check the real output: read the logs it produces, confirm its traces or metrics show up, and read back the data it writes (apply and revert a migration where there is one). Report tests_passed and lint_passed. Change no files.".into(),
-            SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Write the diff summary and the test list to the run folder and report them as summary and test_report documents. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
+            SELF_REVIEW => "Review the whole change (`git diff base...HEAD`) as its author against the design notes and the checklist. Give the diff summary and the test list in `document`. Report review_approved: true when nothing is left to fix, false with the findings in notes otherwise.".into(),
             _ => String::new(),
         }
     }
@@ -883,13 +893,29 @@ mod tests {
     }
 
     fn ok(stage: &str, coding: CodingReceipt) -> StepReceipt {
-        StepReceipt {
+        let mut r = StepReceipt {
             coding: Some(CodingReceipt {
                 checks: Some(checks(stage)),
                 ..coding
             }),
             ..StepReceipt::succeeded()
+        };
+        if stage == DESIGN {
+            r.documents
+                .push(DocSummary::of(DocKind::Plan, "Design notes."));
         }
+        r
+    }
+
+    #[test]
+    fn design_moves_on_only_with_its_notes() {
+        let mut bare = ok(DESIGN, CodingReceipt::default());
+        bare.documents.clear();
+        let again = State::initial(&[], 0).advance(Some(&bare), 0);
+        assert_eq!(again.stage, DESIGN);
+        assert!(again.brief().contains("The reply had no design notes."));
+        let red = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        assert_eq!(red.stage, RED);
     }
 
     fn red(written: u32, failed: u32, reason: &str) -> StepReceipt {

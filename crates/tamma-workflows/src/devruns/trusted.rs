@@ -55,6 +55,23 @@ pub fn parse_counts(outcome: &CommandOutcome) -> RunCounts {
             return counts;
         }
     }
+    // node --test (spec: "ℹ tests 7" / "ℹ fail 2"; tap: "# tests 7" / "# fail 2"). A
+    // cancelled test (its file did not load) counts as failed.
+    let node = |label: &str| {
+        text.lines().rev().find_map(|l| {
+            let t = l.trim_start();
+            let rest = t
+                .strip_prefix("ℹ ")
+                .or_else(|| t.strip_prefix("# "))?
+                .strip_prefix(label)?;
+            rest.trim().parse::<u32>().ok()
+        })
+    };
+    if let (Some(total), Some(failed)) = (node("tests "), node("fail ")) {
+        counts.total = Some(total);
+        counts.failed = Some(failed.saturating_add(node("cancelled ").unwrap_or(0)));
+        return counts;
+    }
     // pytest: "==== 2 failed, 5 passed in 0.12s ====" ; "1 error"
     if let Some(line) = text.lines().rev().find(|l| {
         l.contains(" in ")
@@ -166,7 +183,7 @@ fn number_in_parens(line: &str) -> Option<u32> {
     line[open + 1..close].trim().parse().ok()
 }
 
-/// The failing tests a run names (cargo/libtest, go, pytest, jest, vitest, dotnet). Empty when
+/// The failing tests a run names (cargo/libtest, go, pytest, jest, vitest, node, dotnet). Empty when
 /// it names none; compare the size with the run's failed count to know the list is complete.
 pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
     let text = &outcome.output_tail;
@@ -204,6 +221,15 @@ pub fn failing_tests(outcome: &CommandOutcome) -> BTreeSet<String> {
         } else if let Some(rest) = t.strip_prefix("FAIL ") {
             // vitest: "FAIL  src/a.test.ts > suite > name"
             Some(rest.trim()).filter(|n| n.contains(" > "))
+        } else if let Some(rest) = t.strip_prefix("✖ ") {
+            // node --test, spec: "✖ rejects a zero rate (1.2ms)"
+            let name = rest.rsplit_once(" (").map_or(rest, |(n, _)| n).trim();
+            Some(name).filter(|n| !n.ends_with(':'))
+        } else if let Some(rest) = t.strip_prefix("not ok ") {
+            // node --test, tap: "not ok 3 - rejects a zero rate"
+            rest.split_once(" - ")
+                .map(|(_, n)| n.trim())
+                .filter(|n| !n.contains("# TODO") && !n.contains("# SKIP"))
         } else {
             // dotnet: "Failed Name.Space.Test [12 ms]"
             t.strip_prefix("Failed ")
@@ -342,6 +368,8 @@ pub fn test_markers(text: &str) -> u32 {
             || t.starts_with("#[tokio::test")
             || t.starts_with("it(")
             || t.starts_with("test(")
+            || t.starts_with("await test(")
+            || t.starts_with("await t.test(")
             || t.starts_with("it.each")
             || t.starts_with("test.each")
             || t.starts_with("def test_")
@@ -629,6 +657,10 @@ mod tests {
         assert_eq!((go.total, go.failed), (Some(2), Some(1)));
         let junit = parse_counts(&out(1, "Tests run: 7, Failures: 1, Errors: 1, Skipped: 0"));
         assert_eq!((junit.total, junit.failed), (Some(7), Some(2)));
+        let node_spec = parse_counts(&out(1, "✔ keeps USD (0.4ms)\n✖ rejects a zero rate (1.1ms)\nℹ tests 7\nℹ suites 0\nℹ pass 5\nℹ fail 1\nℹ cancelled 1\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 41.2"));
+        assert_eq!((node_spec.total, node_spec.failed), (Some(7), Some(2)));
+        let node_tap = parse_counts(&out(1, "ok 1 - keeps USD\nnot ok 2 - rejects a zero rate\n1..2\n# tests 2\n# suites 0\n# pass 1\n# fail 1\n# cancelled 0"));
+        assert_eq!((node_tap.total, node_tap.failed), (Some(2), Some(1)));
         let none = parse_counts(&out(1, "something went wrong"));
         assert_eq!((none.total, none.failed), (None, None));
     }
@@ -754,6 +786,37 @@ mod tests {
             ..input(&base_broken, &broken, None, &unnamed)
         };
         assert_eq!(red_counts(&inp).fail_reason, "test_error");
+    }
+
+    /// The tabby case: the project's tests run on Node's own runner. Red must be measured
+    /// from that output, or every red attempt reads as "no test run" and red runs out of
+    /// retries however good the tests are.
+    #[test]
+    fn red_is_measured_from_node_test_output() {
+        let before = out(0, "✔ keeps USD (0.4ms)\n✔ splits evenly (0.2ms)\nℹ tests 2\nℹ suites 0\nℹ pass 2\nℹ fail 0\nℹ cancelled 0");
+        let after = out(1, "✔ keeps USD (0.4ms)\n✔ splits evenly (0.2ms)\n✖ rejects a zero rate (1.1ms)\n✖ converts EUR to USD cents (0.9ms)\nℹ tests 4\nℹ suites 0\nℹ pass 2\nℹ fail 2\nℹ cancelled 0\n\n✖ failing tests:\n\ntest at test/rate.test.mjs:4:1\n✖ rejects a zero rate (1.1ms)\n  AssertionError [ERR_ASSERTION]: Expected 400");
+        let added = "test('rejects a zero rate', async () => {\n});\ntest('converts EUR to USD cents', () => {\n});\n";
+        assert_eq!(test_markers(added), 2);
+        let (b, a) = (parse_counts(&before), parse_counts(&after));
+        let (bf, af) = (failing_tests(&before), failing_tests(&after));
+        assert_eq!(
+            af,
+            names(&["rejects a zero rate", "converts EUR to USD cents"])
+        );
+        let rc = red_counts(&RedInput {
+            added_markers: 2,
+            added_text: added,
+            only_tests_changed: true,
+            ..input(&b, &a, Some(&bf), &af)
+        });
+        assert_eq!(
+            rc,
+            RedCounts {
+                tests_written: Some(2),
+                tests_failed: Some(2),
+                fail_reason: "assertion"
+            }
+        );
     }
 
     #[test]

@@ -466,7 +466,91 @@ const REVIEW_RULES: &str = "How to review:\n\
 - Reply approve when no blocking or major issue remains, and still list the minor and nit issues. Reply request_changes only when at least one blocking or major issue remains.\n";
 
 /// The extra rule for a re-review: check the earlier issues first, and do not move the goal.
-pub(crate) const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity and say what is still missing. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+pub(crate) const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity, start its description with \"still open:\" and say why the answer does not fix it. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+
+/// The lifecycle's own enforcement of [`RE_REVIEW_RULES`]: an answered issue raised again
+/// without saying why the answer fails does not block.
+const REPEAT_RULE: &str = "An answered issue raised again without a \"still open:\" reason does not block: it is kept only as a follow-up.\n";
+
+/// The ids of `issues` (one reviewer's previous issues, under the ids that reviewer gave
+/// them) that `document` answers in `addressedComments` with "fixed:" or "out of scope:".
+/// A panel member's ids are stored as `prefix` + id.
+fn answered_ids(document: &Value, issues: &[Value], prefix: Option<&str>) -> HashSet<String> {
+    let previous: HashSet<&str> = issues.iter().filter_map(|i| i["id"].as_str()).collect();
+    document["addressedComments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["response"].as_str().is_some_and(is_issue_answer))
+        .filter_map(|c| {
+            let id = c["issueId"].as_str()?;
+            let id = match prefix {
+                Some(p) => id.strip_prefix(p)?,
+                None => id,
+            };
+            previous.contains(id).then(|| id.to_owned())
+        })
+        .collect()
+}
+
+/// Whether a re-raised issue says why the author's answer fails: its description starts
+/// with "still open:" and gives a reason.
+fn says_still_open(issue: &Value) -> bool {
+    let d = issue["description"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_start()
+        .to_ascii_lowercase();
+    d.strip_prefix("still open").is_some_and(|rest| {
+        rest.trim_start()
+            .strip_prefix([':', '-', '\u{2014}', '\u{2013}', '.'])
+            .is_some_and(|why| !why.trim().is_empty())
+    })
+}
+
+/// The issues of `review` that were answered (`answered`) and come back without a
+/// "still open:" reason.
+fn unexplained_repeats(review: &Value, answered: &HashSet<String>) -> Vec<String> {
+    review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["id"].as_str().is_some_and(|id| answered.contains(id)))
+        .filter(|i| !says_still_open(i))
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The repair note for a review that raised answered issues again without a reason.
+fn repeat_violations(ids: &[String]) -> Vec<Violation> {
+    ids.iter()
+        .map(|id| {
+            Violation::new(
+                "REVIEW.ANSWERED_ISSUE_REPEATED",
+                "/issues".into(),
+                format!(
+                    "issue {id} was answered in addressedComments. Drop it if the answer holds; to keep it open, start its description with \"still open:\" and say why the answer does not fix it"
+                ),
+                true,
+            )
+        })
+        .collect()
+}
+
+/// Makes each of `ids` a non-blocking follow-up (minor) and returns them, so an earlier
+/// severity is not restored for them.
+fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
+    for issue in review["issues"].as_array_mut().into_iter().flatten() {
+        if issue["id"]
+            .as_str()
+            .is_some_and(|id| ids.iter().any(|x| x == id))
+            && !matches!(issue["severity"].as_str(), Some("minor" | "nit"))
+        {
+            issue["severity"] = json!("minor");
+        }
+    }
+    ids.iter().cloned().collect()
+}
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
 /// when the review lists no issues.
@@ -1432,6 +1516,7 @@ impl Workflows {
                     run.last_review_id.as_deref().unwrap_or("review:previous"),
                 );
                 brief.push_str(RE_REVIEW_RULES);
+                brief.push_str(REPEAT_RULE);
                 brief.push_str("Issues from the previous review:\n");
                 for note in previous_issue_lines(&own_previous) {
                     brief.push_str("- ");
@@ -1471,7 +1556,11 @@ impl Workflows {
                 may_ask_person: false,
             };
             let role = req.role.clone();
-            let out = self.call_agent(
+            // The previous issues the author answered: one may come back only with a
+            // "still open:" reason.
+            let answered = answered_ids(&doc.envelope.body, &own_previous, prefix.as_deref());
+            let retry = (!answered.is_empty()).then(|| req.clone());
+            let mut out = self.call_agent(
                 &op_id,
                 &run.run_id,
                 "review",
@@ -1479,6 +1568,49 @@ impl Workflows {
                 None,
                 Some((&turn_set, &turn_available)),
             )?;
+            let valid_body = |out: &Value| -> Option<Value> {
+                let mut b = out.get("body").filter(|b| b.is_object()).cloned()?;
+                let valid = validate_body(DocumentTypeKey::Review, &b, &ReferenceSets::default())
+                    .ok
+                    && b["subject"] == subject.to_value();
+                if !valid {
+                    return None;
+                }
+                // A panel member's ids are compared as they are stored (a long one is
+                // shortened there), so a repeated long id is still recognized.
+                if spec.reviewers > 1 {
+                    for issue in b["issues"].as_array_mut().into_iter().flatten() {
+                        if let Some(id) = issue["id"].as_str() {
+                            issue["id"] = json!(panel_issue_suffix(i as usize + 1, id));
+                        }
+                    }
+                }
+                Some(b)
+            };
+            let mut body = valid_body(&out);
+            // An answered issue raised again without a reason: one repair turn asks the
+            // reviewer to drop it or say why the answer fails.
+            if let (Some(b), Some(mut again)) = (&body, retry) {
+                let repeats = unexplained_repeats(b, &answered);
+                if !repeats.is_empty() {
+                    again.op_id = format!("{op_id}:repeat");
+                    again.attempt = 1;
+                    again.previous = Some(b.clone());
+                    again.violations = repeat_violations(&repeats);
+                    let repaired = self.call_agent(
+                        &again.op_id.clone(),
+                        &run.run_id,
+                        "review",
+                        again,
+                        None,
+                        Some((&turn_set, &turn_available)),
+                    )?;
+                    if let Some(b) = valid_body(&repaired) {
+                        body = Some(b);
+                        out = repaired;
+                    }
+                }
+            }
             reviewer_routes.push(json!({
                 "role": role,
                 "account_id": out["provider_instance_id"],
@@ -1486,22 +1618,20 @@ impl Workflows {
                 "model": out["model"],
                 "reviewer_independence": out["reviewer_independence"],
             }));
-            let body = out.get("body").filter(|b| b.is_object()).cloned();
-            let valid = body.as_ref().is_some_and(|b| {
-                validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
-                    && b["subject"] == subject.to_value()
-            });
             match body {
-                Some(mut b) if valid => {
-                    // A panel member's ids are compared as they are stored (a long one is
-                    // shortened there), so a repeated long id is still recognized.
-                    if spec.reviewers > 1 {
-                        for issue in b["issues"].as_array_mut().into_iter().flatten() {
-                            if let Some(id) = issue["id"].as_str() {
-                                issue["id"] = json!(panel_issue_suffix(i as usize + 1, id));
-                            }
-                        }
-                    }
+                Some(mut b) => {
+                    // Still no reason: the repeat is a follow-up only, and its earlier
+                    // severity is not restored.
+                    let repeats = unexplained_repeats(&b, &answered);
+                    let demoted = demote_repeats(&mut b, &repeats);
+                    let prior_severity: HashMap<String, String> = prior_severity
+                        .into_iter()
+                        .filter(|(id, _)| !demoted.contains(id))
+                        .collect();
+                    let prior_blockers: HashSet<String> = prior_blockers
+                        .into_iter()
+                        .filter(|id| !demoted.contains(id))
+                        .collect();
                     keep_prior_severity(&mut b, &prior_severity);
                     approve_minor_only(&mut b, &prior_blockers);
                     let blocking = b["issues"]
@@ -1513,7 +1643,7 @@ impl Workflows {
                     )));
                     bodies.push(b);
                 }
-                _ => verdicts.push(None),
+                None => verdicts.push(None),
             }
         }
         let mut verdict = aggregate(&verdicts);

@@ -324,6 +324,17 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
         (red.role.as_str(), red.action.as_str()),
         ("tester", "write-tests")
     );
+    // The design notes are kept on this computer and given to red, green and refactor.
+    for call in &f.agent.calls()[1..4] {
+        assert!(
+            call.prompt
+                .contains("Design: greet() returns hi; errors are logged once."),
+            "{} has no design notes:\n{}",
+            call.stage,
+            call.prompt
+        );
+    }
+    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -1608,4 +1619,33 @@ fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts()
         .unwrap()
         .iter()
         .any(|e| e.event_type.starts_with("DEVRUN.")));
+}
+
+/// A design reply with no notes in `document` does not move on: the design step runs again
+/// with a note, and red starts only with the notes in hand.
+#[test]
+fn design_notes_are_required_before_red() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    assert_eq!(&stages[..3], ["design", "design", "red"], "{stages:?}");
+    assert!(
+        calls[1].prompt.contains("The reply had no design notes."),
+        "{}",
+        calls[1].prompt
+    );
+    assert!(calls[2].prompt.contains("Design: greet() returns hi"));
 }

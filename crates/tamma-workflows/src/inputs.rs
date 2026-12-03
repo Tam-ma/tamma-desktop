@@ -223,10 +223,10 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             StageResult,
         ],
         // --- adl.requirements / desktop-requirements -----------------------------------
-        ("requirements", "assess") => &[Request, Answers, Requirements, ReviewHistory],
-        ("requirements", "ask") => &[Request, Answers],
+        ("requirements", "assess") => &[Request, Answers, Requirements, ReviewHistory, StageResult],
+        ("requirements", "ask") => &[Request, Answers, StageResult],
         ("requirements", "incorporate" | "write") => {
-            &[Request, Answers, Requirements, ReviewHistory]
+            &[Request, Answers, Requirements, ReviewHistory, StageResult]
         }
         // --- adl.debug / desktop-debug --------------------------------------------------
         ("debug", "intake") => &[Request, Answers, Requirements],

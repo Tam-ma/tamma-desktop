@@ -352,9 +352,19 @@ impl ApprovedRequirements {
             "Approved by the person."
         };
         format!(
-            "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them. Name each acceptance criterion's id (AC-n) in the test that covers it.\n\n{}",
+            "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them. Name each acceptance criterion's id (AC-n) in the test that covers it.{}\n\n{}",
+            self.open_points_rule(),
             self.document
         )
+    }
+
+    /// The rule for the document's open points (empty when it leaves none open).
+    pub(crate) fn open_points_rule(&self) -> &'static str {
+        if super::stages::open_points(&self.document).is_empty() {
+            ""
+        } else {
+            " The document leaves points open. Only the person settles an open point: never decide one. Follow the person's answers to them exactly; if a point has no answer from the person, stop and ask instead of choosing. A reviewer treats a plan or change that settles an open point any other way as a blocking issue."
+        }
     }
 
     /// The document as a stage input (`acceptance-criteria`), headed by who approved it.
@@ -368,11 +378,44 @@ impl ApprovedRequirements {
             document_id: self.input_id(),
             document_type: DocumentTypeKey::AcceptanceCriteria,
             body: Value::String(format!(
-                "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.\n\n{}",
+                "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.{}\n\n{}",
+                self.open_points_rule(),
                 self.document
             )),
         }
     }
+}
+
+/// What the earlier run in the same thread left (see [`store::earlier_in_thread`]).
+fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<stages::Earlier>> {
+    let Some(id) = store::earlier_in_thread(conn, row)? else {
+        return Ok(None);
+    };
+    let Ok(d) = store::data(conn, &id) else {
+        return Ok(None);
+    };
+    let mut open_points = d.seeds.clone();
+    if let Some(doc) = &d.document {
+        for p in stages::open_points(doc) {
+            if !open_points.contains(&p) {
+                open_points.push(p);
+            }
+        }
+    }
+    Ok(Some(stages::Earlier {
+        run_id: id,
+        request: match d
+            .clarified
+            .as_deref()
+            .filter(|c| c.trim() != d.request.trim())
+        {
+            Some(c) => format!("{}\nAs clarified: {c}", d.request),
+            None => d.request.clone(),
+        },
+        qa: stages::qa_text(&d.questions, &d.answers),
+        open_points,
+        document: d.document,
+    }))
 }
 
 /// See [`approved_document`].
@@ -718,6 +761,7 @@ impl Workflows {
                 .read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
                 .and_then(|v| v["note"].as_str().map(str::to_owned))
                 .filter(|_| row.stage == WRITE),
+            earlier: self.read(|c| earlier_run(c, row))?,
         };
         // A round that comes from a change at approval is assessed with the change, never by
         // Jev from the first request alone.
@@ -962,8 +1006,14 @@ impl Workflows {
                     // own reading: the person sees those (unless they chose to skip questions).
                     let assumes = row.assumed
                         || data.document.as_deref().is_some_and(stages::states_assumptions);
-                    let on_assumptions =
-                        assumes && data.assumption_reason.as_deref() != Some("user_skipped");
+                    // A document that leaves points open is never approved by automation either:
+                    // the person sees it, and answers the points before any planning.
+                    let on_assumptions = (assumes
+                        && data.assumption_reason.as_deref() != Some("user_skipped"))
+                        || data
+                            .document
+                            .as_deref()
+                            .is_some_and(|d| !stages::open_points(d).is_empty());
                     let automated = row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions

@@ -346,6 +346,25 @@ pub(crate) struct LocalData {
     pub held_message: Option<Value>,
 }
 
+/// The latest earlier run in the same thread and project that stopped before it was
+/// approved (escalated, or halted with nobody answering): a follow-up request keeps what it
+/// settled.
+pub(crate) fn earlier_in_thread(
+    conn: &Connection,
+    row: &RequirementsRunRow,
+) -> Result<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT run_id FROM requirements_runs
+             WHERE thread_id = ?1 AND project_id = ?2 AND run_id != ?3 AND started_at_ms <= ?4
+               AND status IN ('escalated', 'halted')
+             ORDER BY started_at_ms DESC, run_id DESC LIMIT 1",
+            params![row.thread_id, row.project_id, row.run_id, row.started_at_ms],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {
     fn parse<T: serde::de::DeserializeOwned + Default>(s: String) -> T {
         serde_json::from_str(&s).unwrap_or_default()
