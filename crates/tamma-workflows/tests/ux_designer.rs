@@ -1435,6 +1435,16 @@ fn lfs_pointers_export_ignore_and_submodules_are_handled() {
     ] {
         git(&repo, &["config", &format!("filter.lfs.{setting}"), &value]);
     }
+    // An installed Git LFS sets a global `filter.lfs.process`, which wins over `smudge`: replace
+    // it with one that records where it ran and passes pointers through (no object store here).
+    let lfs = std::process::Command::new("git")
+        .args(["lfs", "version"])
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if lfs {
+        let process = format!("pwd >> '{marker}'; GIT_LFS_SKIP_SMUDGE=1 git-lfs filter-process");
+        git(&repo, &["config", "filter.lfs.process", &process]);
+    }
     // Write the working-tree files directly (a checkout would run the filter). Their timestamps
     // are newer than the index, so `git status` must look at them.
     std::fs::create_dir_all(repo.join("art")).unwrap();
