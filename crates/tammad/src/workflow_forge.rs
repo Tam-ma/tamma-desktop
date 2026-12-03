@@ -22,6 +22,7 @@ fn connector_error(e: tamma_connectors::ConnectorError) -> PortError {
         message: e.to_string(),
         retryable: false,
         outcome_unknown: e.is_uncertain(),
+        data: None,
     }
 }
 

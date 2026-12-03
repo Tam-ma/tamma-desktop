@@ -990,3 +990,27 @@ fn a_reading_by_model_group_lifts_a_turn_errors_whole_account_block() {
         .unwrap();
     assert_eq!(ag["state"], "ok", "{ag}");
 }
+
+#[test]
+fn a_fresh_read_after_the_reset_that_still_shows_it_used_up_wins() {
+    let rig = Rig::new(&["a"]);
+    let mut out = out_of_usage(Some(T0 + HOUR));
+    out.reset_source = Some(tamma_providers::limits::ResetSource::Exact);
+    rig.factory.account("a").fail_next_turn(out);
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    rig.clock.advance(HOUR + 2 * MIN);
+    // The exact reset time passed and nothing was read since: one trial is due.
+    assert!(rig.hub.ready_to_resume(&["a".into()]));
+    // A quiet read after the reset still shows the window used up: it wins, for routing,
+    // the dry run and resuming alike.
+    rig.reads("a", 100.0, T0 + HOUR);
+    rig.hub.probe("a").unwrap();
+    assert!(!rig.hub.ready_to_resume(&["a".into()]));
+    let turns = rig.factory.account("a").counters().turns;
+    assert_eq!(rig.turn("wf-1", false)["status"], "suspended");
+    assert_eq!(
+        rig.factory.account("a").counters().turns,
+        turns,
+        "no trial turn"
+    );
+}

@@ -31,7 +31,8 @@ use crate::driver::{
     ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    classify_text, claude_result_from_value, claude_usage, safe_token, HarnessDriver, HarnessSpec,
+    classify_text, claude_limit_notice_error, claude_result_after, claude_usage,
+    is_claude_limit_notice, safe_token, HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
@@ -332,6 +333,76 @@ fn tool_result_text(content: &Value) -> String {
             .join("\n"),
         Value::Null => String::new(),
         other => other.to_string(),
+    }
+}
+
+/// A plan limit Claude Code reported as used up during a turn (`rate_limit_event` with
+/// `status: rejected`): the window and, when given, its exact reset time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct LimitRejection {
+    window_id: Option<String>,
+    resets_at_ms: Option<i64>,
+}
+
+impl LimitRejection {
+    fn of(e: &TurnEvent) -> Option<Self> {
+        match e {
+            TurnEvent::RateLimitObserved {
+                status,
+                window_id,
+                resets_at_ms,
+                ..
+            } if status.eq_ignore_ascii_case("rejected") => Some(LimitRejection {
+                window_id: window_id.clone(),
+                resets_at_ms: *resets_at_ms,
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// A turn that ends after a rejected limit is out of quota, whatever the result says (Claude
+/// Code may send the limit notice as an ordinary reply). The error then carries the window and
+/// the exact reset time from the event, ahead of anything read from the notice's text.
+pub(crate) fn with_rejection(
+    parsed: Result<TurnOutcome, ProviderError>,
+    rejection: Option<&LimitRejection>,
+) -> Result<TurnOutcome, ProviderError> {
+    let Some(r) = rejection else {
+        return parsed;
+    };
+    let mut e = match parsed {
+        Err(e)
+            if matches!(
+                e.kind,
+                ErrorKind::QuotaExhausted | ErrorKind::RateLimited | ErrorKind::Unknown
+            ) =>
+        {
+            e
+        }
+        Ok(o) if is_claude_limit_notice(&o.output) => claude_limit_notice_error(&o.output),
+        other => return other,
+    };
+    e.kind = ErrorKind::QuotaExhausted;
+    if let Some(w) = r.window_id.as_deref().filter(|w| !w.is_empty()) {
+        e.window_id = Some(w.to_owned());
+        e.window_kind = Some(window_kind_of(w));
+    }
+    if let Some(at) = r.resets_at_ms {
+        e.resets_at_ms = Some(at);
+        e.reset_source = Some(crate::limits::ResetSource::Exact);
+    }
+    Err(e)
+}
+
+fn window_kind_of(window_id: &str) -> crate::usage::WindowKind {
+    use crate::usage::WindowKind;
+    match crate::limits::usage_window_word(Some(window_id), None) {
+        Some("5-hour") => WindowKind::Session,
+        Some("weekly") => WindowKind::Weekly,
+        Some("monthly") => WindowKind::Monthly,
+        Some("daily") => WindowKind::Daily,
+        _ => WindowKind::Other,
     }
 }
 
@@ -739,6 +810,8 @@ fn drive_inner(
     let mut legacy: Option<Value> = None;
     let mut interrupted_at: Option<Instant> = None;
     let mut interrupt_seq = 0_u64;
+    // A `rate_limit_event` that said `rejected`: the plan ran out during this turn.
+    let mut rejection: Option<LimitRejection> = None;
 
     loop {
         let now = Instant::now();
@@ -776,7 +849,12 @@ fn drive_inner(
         };
         for inbound in wire.decode(frame, &mut st) {
             match inbound {
-                Inbound::Event(e) => exec.sink.on_event(e),
+                Inbound::Event(e) => {
+                    if let Some(r) = LimitRejection::of(&e) {
+                        rejection = Some(r);
+                    }
+                    exec.sink.on_event(e)
+                }
                 Inbound::Approval(req) => {
                     exec.sink
                         .on_event(TurnEvent::ApprovalRequested(req.clone()));
@@ -800,7 +878,10 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
-                    let parsed = claude_result_from_value(&v);
+                    let parsed = with_rejection(
+                        claude_result_after(&v, rejection.is_some()),
+                        rejection.as_ref(),
+                    );
                     if let Ok(o) = &parsed {
                         exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
                     } else if let Some(usage) = v.get("usage") {
@@ -835,7 +916,10 @@ fn drive_inner(
     match (outcome, legacy) {
         (Some(r), _) => r,
         (None, Some(v)) => {
-            let r = claude_result_from_value(&v);
+            let r = with_rejection(
+                claude_result_after(&v, rejection.is_some()),
+                rejection.as_ref(),
+            );
             if let Ok(o) = &r {
                 exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
             }

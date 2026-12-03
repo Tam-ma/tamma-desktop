@@ -915,6 +915,7 @@ pub fn cannot_yet(what: &str) -> PortError {
         message: format!("This issue tracker can't {what} yet."),
         retryable: false,
         outcome_unknown: false,
+        data: None,
     }
 }
 
@@ -1031,6 +1032,7 @@ fn not_connected() -> PortError {
         message: "Connect GitHub or Linear in Settings → Connectors to work with issues.".into(),
         retryable: false,
         outcome_unknown: false,
+        data: None,
     }
 }
 

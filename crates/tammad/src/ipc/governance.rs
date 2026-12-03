@@ -243,6 +243,8 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         }
         // A person's pick of the account for a workflow's next turn.
         "provider.routing.select" => Some("choose which account does the next turn"),
+        // Taking the account Tamma's chat offered when its account ran out: only the person.
+        "provider.routing.switch.accept" => Some("switch Tamma's chat to another account"),
         "provider.routing.switching.set" => Some("change how Tamma switches AI accounts"),
         // A person's check of an out-of-usage account: it may send one small real request.
         "provider.limits.try_again" => Some("check whether an account is available again"),
@@ -796,6 +798,7 @@ mod tests {
             "provider.routing.chain.set",
             "provider.routing.chain.remove",
             "provider.routing.select",
+            "provider.routing.switch.accept",
             "provider.routing.switching.set",
             "provider.limits.try_again",
             "thread.switch_provider",

@@ -1647,24 +1647,31 @@ impl Workflows {
         let mut provider = None;
         let mut tokens = 0_u64;
         let mut emitted_step_text = false;
-        let (reply_text, failure) = loop {
+        let (reply_text, failure, quota) = loop {
             let reply = match self.cfg.ports.chat.reply(&req) {
                 Ok(reply) => reply,
+                // Out of usage: the real reason and reset time, and the account the person
+                // may switch to (account ids only; Desktop shows its own labels).
+                Err(e) if e.reason.as_deref() == Some(crate::ports::QUOTA_EXHAUSTED) => {
+                    break (e.message, e.reason, e.data)
+                }
                 Err(e) => {
                     break (
                         format!("Tamma could not finish this reply. {}", e.message),
                         Some(e.reason.unwrap_or_else(|| "unavailable".into())),
+                        None,
                     )
                 }
             };
             provider = reply.provider_instance_id.or(provider);
             tokens = tokens.saturating_add(reply.output_tokens);
             if reply.tool_calls.is_empty() {
-                break (reply.text, None);
+                break (reply.text, None, None);
             }
             if tool_results.len() == MAX_TOOL_CALLS {
                 break (
                     "I reached the limit for actions in this reply.".into(),
+                    None,
                     None,
                 );
             }
@@ -1750,11 +1757,11 @@ impl Workflows {
                     direction: "outbound",
                     project_id: &project,
                     kind: if failure.is_none() { "orc" } else { "orc.unavailable" },
-                    body: json!({"text": reply_text, "tool_results": tool_results.len()}),
+                    body: json!({"text": reply_text, "tool_results": tool_results.len(), "quota": quota}),
                     correlation_id: command_id,
                     causation_id: Some(&message_id),
                 }, &now)?;
-                ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "failure": failure, "messageId": id, "inReplyTo": message_id}))
+                ev("ORC.MESSAGE.APPENDED", json!({"projectId": project, "text": reply_text, "author": "orc", "failure": failure, "messageId": id, "inReplyTo": message_id, "quota": quota}))
                     .tag("projectId", &project)
                     .tag("orcId", &orc_id)
                     .emit(tx)?;

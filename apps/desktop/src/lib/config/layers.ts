@@ -131,6 +131,9 @@ export interface RouteStep {
   reasons: string[];
   chosen: boolean;
   nextEligibleAt: number | null;
+  /** Out of usage (the same state real routing uses), and when it resets when known. */
+  exhausted: boolean;
+  exhaustedUntil: number | null;
 }
 
 export interface RouteSimulation {
@@ -139,6 +142,8 @@ export interface RouteSimulation {
   steps: RouteStep[];
   selected: { account: string; model: string } | null;
   suspension: string | null;
+  /** The account the work would actually use because a higher-ranked one is out of usage. */
+  fallback: { account: string; model: string; insteadOf: string } | null;
 }
 
 export function normalizeSimulation(raw: unknown): RouteSimulation {
@@ -150,11 +155,17 @@ export function normalizeSimulation(raw: unknown): RouteSimulation {
     chainId: s(o["chain_id"]),
     selected,
     suspension: o["suspension"] ? s(obj(o["suspension"])["reason"]) || "suspended" : null,
+    fallback: sOrNull(obj(o["fallback"])["instance_id"])
+      ? { account: s(obj(o["fallback"])["instance_id"]), model: s(obj(o["fallback"])["model"]), insteadOf: s(obj(o["fallback"])["instead_of"]) }
+      : null,
     steps: arr(o["decisions"]).map((d) => {
       const x = obj(d);
       const account = s(x["instance_id"]);
       const model = s(x["model"]);
+      const out = arr(x["exclusions"]).map(obj).find((e) => s(e["reason"]) === "quota_exhausted");
       return {
+        exhausted: !!out,
+        exhaustedUntil: out ? nOrNull(out["resets_at_ms"]) : null,
         position: n(x["position"]),
         account,
         model,

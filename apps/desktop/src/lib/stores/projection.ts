@@ -12,6 +12,7 @@ import { i18n } from "../i18n/i18n.svelte";
 import {
   DEFAULT_AGENT_MESSAGING_SETTINGS,
   type AccountStatus,
+  type ChatQuotaOffer,
   type CompletionAskedItem,
   type CompletionCheck,
   type CompletionNextAction,
@@ -206,6 +207,28 @@ const bool = (p: Payload, k: string): boolean | null => (typeof p[k] === "boolea
 const strList = (v: unknown): string[] => (Array.isArray(v) ? v.filter((x): x is string => typeof x === "string") : []);
 const oneOf = <T extends string>(v: unknown, allowed: readonly T[]): T | null =>
   typeof v === "string" && (allowed as readonly string[]).includes(v) ? (v as T) : null;
+
+/** The quota notice an out-of-usage chat reply carries (`ORC.MESSAGE.APPENDED.quota`). */
+export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
+  if (!v || typeof v !== "object" || Array.isArray(v)) return null;
+  const q = v as Payload;
+  const workflowId = str(q, "workflow_id");
+  const accountId = str(q, "account_id");
+  if (!workflowId || !accountId) return null;
+  const to = q["switch_to"] && typeof q["switch_to"] === "object" ? (q["switch_to"] as Payload) : null;
+  const instanceId = to ? str(to, "instance_id") : null;
+  const offerId = to ? str(to, "offer_id") : null;
+  return {
+    workflowId,
+    accountId,
+    window: str(q, "window"),
+    resetsAt: num(q, "resets_at_ms"),
+    switchTo:
+      instanceId && offerId
+        ? { offerId, instanceId, model: (to && typeof to["model"] === "string" ? to["model"] : "") as string }
+        : null,
+  };
+}
 
 /** Formats a command argv array (e.g. `["npm","run","test"]`) into a plain command string. */
 export function formatCommandArgv(v: unknown): string | null {
@@ -809,6 +832,7 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
         kind: "message",
         id: (!orc && str(p, "commandId")) || ev.event_id,
         failure: str(p, "failure"),
+        ...(orc && p["quota"] ? { quota: parseQuotaOffer(p["quota"]) } : {}),
         role: orc ? "orc" : "user",
         author: str(p, "author") ?? (orc ? "Tamma" : "you"),
         text,

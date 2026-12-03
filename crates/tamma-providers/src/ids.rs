@@ -177,6 +177,30 @@ impl DriverKind {
         }
     }
 
+    /// The product's name in a sentence ("Claude is out of weekly usage …").
+    pub fn product_name(&self) -> String {
+        match self {
+            DriverKind::ClaudeAgent | DriverKind::AnthropicApi => "Claude".into(),
+            DriverKind::Codex | DriverKind::OpenAiApi => "Codex".into(),
+            DriverKind::Antigravity => "Antigravity".into(),
+            DriverKind::Gemini => "Gemini".into(),
+            DriverKind::Cursor => "Cursor".into(),
+            DriverKind::OpenCode => "OpenCode".into(),
+            DriverKind::OpenRouter => "OpenRouter".into(),
+            DriverKind::Ollama => "Ollama".into(),
+            DriverKind::LmStudio => "LM Studio".into(),
+            DriverKind::Pi => "Pi".into(),
+            DriverKind::AcpRegistry(slug) => match slug.as_str() {
+                "claude-acp" => "Claude".into(),
+                "codex-acp" => "Codex".into(),
+                "antigravity-acp" => "Antigravity".into(),
+                "gemini" => "Gemini".into(),
+                other => other.into(),
+            },
+            DriverKind::Unknown(raw) => raw.clone(),
+        }
+    }
+
     /// Short provider label shown in the Desktop Providers & Quotas dashboard.
     pub fn display_provider(&self) -> String {
         match self {

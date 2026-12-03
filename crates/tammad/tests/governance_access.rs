@@ -195,6 +195,11 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             "provider.routing.select",
             json!({"workflow_id": "wf-hijack", "role": "implementer", "target_instance_id": "work", "target_model": "opus"}),
         ),
+        // Taking the account Tamma's chat offered when its account ran out.
+        (
+            "provider.routing.switch.accept",
+            json!({"workflow_id": "orc-p", "offer_id": "o-1", "instance_id": "work"}),
+        ),
         (
             "provider.routing.switching.set",
             json!({"mode": "auto_within_tier", "preemptive_threshold_pct": 70.0, "auto_return_on_recovery": false}),

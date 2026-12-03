@@ -119,6 +119,40 @@ pub fn capture_local_offset() {
     if let Ok(off) = time::UtcOffset::current_local_offset() {
         set_local_offset_secs(i64::from(off.whole_seconds()));
     }
+    set_local_zone_name(read_local_zone_name().as_deref());
+}
+
+/// This machine's IANA zone name (`America/New_York`), when it could be read. A reset time
+/// printed with this name in parentheses is read with the local offset; any other name is not
+/// read at all (no zone database is linked, and the local offset would be wrong for it).
+static LOCAL_ZONE_NAME: std::sync::RwLock<Option<String>> = std::sync::RwLock::new(None);
+
+/// Sets this machine's zone name (startup, and tests).
+pub fn set_local_zone_name(name: Option<&str>) {
+    if let Ok(mut z) = LOCAL_ZONE_NAME.write() {
+        *z = name.map(str::to_owned).filter(|n| !n.is_empty());
+    }
+}
+
+/// `TZ`, else the `/etc/localtime` link (`…/zoneinfo/Europe/Berlin` → `Europe/Berlin`).
+fn read_local_zone_name() -> Option<String> {
+    let from_path = |p: &str| p.split_once("zoneinfo/").map(|(_, n)| n.to_owned());
+    if let Ok(tz) = std::env::var("TZ") {
+        let tz = tz.trim_start_matches(':');
+        if tz.contains('/') {
+            return Some(from_path(tz).unwrap_or_else(|| tz.to_owned()));
+        }
+    }
+    let target = std::fs::read_link("/etc/localtime").ok()?;
+    from_path(&target.to_string_lossy())
+}
+
+fn is_local_zone(name: &str) -> bool {
+    LOCAL_ZONE_NAME
+        .read()
+        .ok()
+        .and_then(|z| z.as_ref().map(|z| z.eq_ignore_ascii_case(name)))
+        .unwrap_or(false)
 }
 
 /// Sets the offset used for zone-less reset times (tests and hosts that know it).
@@ -141,6 +175,117 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let doy = (153 * mp + 2) / 5 + d - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     era * 146_097 + doe - 719_468
+}
+
+/// Days since 1970-01-01 → `(year, month, day)` (Howard Hinnant's inverse).
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (yoe + era * 400 + i64::from(m <= 2), m, d)
+}
+
+/// The calendar year of wall-clock milliseconds (already shifted into a zone).
+fn civil_year(wall_ms: i64) -> i64 {
+    civil_from_days(wall_ms.div_euclid(DAY_MS)).0
+}
+
+/// `Dec 5 04:59`: an instant on this machine's clock ([`capture_local_offset`]).
+pub fn local_time_label(at_ms: i64) -> String {
+    local_time_label_at(at_ms, local_offset_ms())
+}
+
+/// [`local_time_label`] with an explicit UTC offset (milliseconds east of UTC).
+pub fn local_time_label_at(at_ms: i64, local_ms: i64) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let wall = at_ms + local_ms;
+    let (_, m, d) = civil_from_days(wall.div_euclid(DAY_MS));
+    let mins = wall.rem_euclid(DAY_MS) / 60_000;
+    let month = usize::try_from(m - 1)
+        .ok()
+        .and_then(|i| MONTHS.get(i))
+        .copied()
+        .unwrap_or("?");
+    format!("{month} {d} {:02}:{:02}", mins / 60, mins % 60)
+}
+
+/// The plain name of a used-up window in a sentence (`weekly`, `5-hour`, …), when known.
+pub fn usage_window_word(
+    window_id: Option<&str>,
+    kind: Option<WindowKind>,
+) -> Option<&'static str> {
+    let id = window_id.unwrap_or_default().to_ascii_lowercase();
+    match kind {
+        Some(WindowKind::Session) => return Some("5-hour"),
+        Some(WindowKind::Daily) => return Some("daily"),
+        Some(WindowKind::Weekly) => return Some("weekly"),
+        Some(WindowKind::Monthly) => return Some("monthly"),
+        _ => {}
+    }
+    if id == "session" || id.contains("five") || id.contains("5h") {
+        Some("5-hour")
+    } else if id.contains("week") || id.contains("seven") {
+        Some("weekly")
+    } else if id.contains("month") {
+        Some("monthly")
+    } else if id.contains("day") || id.contains("daily") {
+        Some("daily")
+    } else {
+        None
+    }
+}
+
+/// What the chat says when an account is out: "Claude is out of weekly usage until Dec 5
+/// 04:59." No account name or email: the provider and the window only.
+pub fn out_of_usage_sentence(
+    provider: &str,
+    window_id: Option<&str>,
+    kind: Option<WindowKind>,
+    resets_at_ms: Option<i64>,
+    now_ms: i64,
+) -> String {
+    out_of_usage_sentence_at(
+        provider,
+        window_id,
+        kind,
+        resets_at_ms,
+        now_ms,
+        local_offset_ms(),
+    )
+}
+
+/// [`out_of_usage_sentence`] with an explicit UTC offset (milliseconds east of UTC).
+pub fn out_of_usage_sentence_at(
+    provider: &str,
+    window_id: Option<&str>,
+    kind: Option<WindowKind>,
+    resets_at_ms: Option<i64>,
+    now_ms: i64,
+    local_ms: i64,
+) -> String {
+    let provider = if provider.trim().is_empty() {
+        "This account"
+    } else {
+        provider.trim()
+    };
+    let usage = match usage_window_word(window_id, kind) {
+        Some(w) => format!("{w} usage"),
+        None => "usage".to_owned(),
+    };
+    match resets_at_ms.filter(|r| *r > now_ms) {
+        Some(at) => format!(
+            "{provider} is out of {usage} until {}.",
+            local_time_label_at(at, local_ms)
+        ),
+        None => format!("{provider} is out of {usage}; it did not say when it resets."),
+    }
 }
 
 fn days_in_month(y: i64, m: i64) -> i64 {
@@ -168,18 +313,21 @@ fn num(c: Option<regex::Match<'_>>) -> Option<i64> {
 }
 
 /// A trailing zone: optional spaces, then `Z`, `UTC`/`GMT`/`UT`, a US abbreviation
-/// (`EST`, `PDT`, …), `±HH:MM` / `±HHMM`, or an IANA name in parentheses.
-const ZONE: &str =
-    r"(?:\s*(Z|UTC|GMT|UT|[ECMP][SD]T|[+-]\d{2}:?\d{2}|\([A-Za-z_]+(?:/[A-Za-z_+-]+)+\)))?";
+/// (`EST`, `PDT`, …), `±HH:MM` / `±HHMM`, or a zone name in parentheses (`(UTC)`,
+/// `(America/New_York)`).
+const ZONE: &str = r"(?:\s*(Z|UTC|GMT|UT|[ECMP][SD]T|[+-]\d{2}:?\d{2}|\((?:UTC|GMT|UT)\)|\([A-Za-z_]+(?:/[A-Za-z0-9_+-]+)+\)))?";
 
-/// The zone's offset east of UTC in seconds, and whether it is exact. An IANA name in
-/// parentheses is the zone the tool prints its own times in — this machine's — so it is read
-/// with the local offset (estimated: daylight saving may differ on the reset day).
+/// The zone's offset east of UTC in seconds, and whether it is exact. A zone name in
+/// parentheses: `(UTC)`, `(GMT)`, `(UT)`, `(Etc/UTC)`, `(Etc/GMT)` are UTC; this machine's
+/// own zone is read with the local offset (estimated: daylight saving may differ on the reset
+/// day); any other name is not read (`None`), never with the local offset.
 fn zone_offset(raw: &str, local_ms: i64) -> Option<(i64, bool)> {
     let z = raw.trim();
     let upper = z.to_ascii_uppercase();
     let hours = match upper.as_str() {
-        "Z" | "UTC" | "GMT" | "UT" => Some(0),
+        "Z" | "UTC" | "GMT" | "UT" | "(UTC)" | "(GMT)" | "(UT)" | "(ETC/UTC)" | "(ETC/GMT)" => {
+            Some(0)
+        }
         "EST" => Some(-5),
         "EDT" | "CST" => Some(if upper == "EDT" { -4 } else { -6 }),
         "CDT" => Some(-5),
@@ -192,8 +340,8 @@ fn zone_offset(raw: &str, local_ms: i64) -> Option<(i64, bool)> {
     if let Some(h) = hours {
         return Some((h * 3600, true));
     }
-    if z.starts_with('(') {
-        return Some((local_ms / 1000, false));
+    if let Some(name) = z.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
+        return is_local_zone(name).then_some((local_ms / 1000, false));
     }
     let sign = match z.as_bytes().first()? {
         b'+' => 1,
@@ -271,6 +419,7 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
     static CONTEXT: OnceLock<Regex> = OnceLock::new();
     static ISO: OnceLock<Regex> = OnceLock::new();
     static NAMED: OnceLock<Regex> = OnceLock::new();
+    static NAMED_NO_YEAR: OnceLock<Regex> = OnceLock::new();
     static REL: OnceLock<Regex> = OnceLock::new();
     static REL_PART: OnceLock<Regex> = OnceLock::new();
     static CLOCK: OnceLock<Regex> = OnceLock::new();
@@ -333,6 +482,36 @@ fn parse_reset_text(text: &str, now_ms: i64, local_ms: i64) -> Option<ResetHint>
         // A named date is how the tool shows it to a person: never more exact than estimated.
         return with_zone(wall, c.get(7).map(|z| z.as_str()), local_ms)
             .map(|(ms, _)| hint((ms, false)));
+    }
+    // Claude Code's weekly limit: `resets Dec 5, 4:59am (America/New_York)` — no year, so the
+    // next such date: this year's, or next year's only across a real Dec → Jan rollover (within
+    // 60 days). A date just past (clock skew) or months away is not a reset time.
+    let named_no_year = format!(
+        r"(?i)\b(?:resets?|try again|available again|until)\s+(?:on\s+)?(jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\.?\s+(\d{{1,2}})(?:st|nd|rd|th)?(?:,?\s+(?:at\s+)?(\d{{1,2}})(?::(\d{{2}}))?\s*(am|pm)?)?\b{ZONE}"
+    );
+    if let Some(c) = re(&NAMED_NO_YEAR, &named_no_year).captures(text) {
+        let hour = match c.get(3) {
+            Some(h) => to_24h(h.as_str().parse().ok()?, c.get(5).map(|m| m.as_str()))?,
+            None => 0,
+        };
+        let (month, day, minute) = (
+            month_index(&c[1])?,
+            num(c.get(2))?,
+            num(c.get(4)).unwrap_or(0),
+        );
+        let zone = c.get(6).map(|z| z.as_str());
+        let off = match zone {
+            Some(z) => zone_offset(z, local_ms)?.0 * 1000,
+            None => local_ms,
+        };
+        let this_year = civil_year(now_ms + off);
+        let at = |year| civil_ms(year, month, day, hour, minute, 0).map(|wall| wall - off);
+        if let Some(at) = at(this_year).filter(|at| *at > now_ms) {
+            return Some(hint((at, false)));
+        }
+        return at(this_year + 1)
+            .filter(|at| *at > now_ms && *at - now_ms <= 60 * DAY_MS)
+            .map(|at| hint((at, false)));
     }
     if let Some(c) = re(
         &REL,
@@ -681,6 +860,123 @@ mod tests {
     }
 
     #[test]
+    fn a_named_date_without_a_year_is_the_next_such_date() {
+        set_local_zone_name(Some("America/New_York"));
+        // Claude Code's weekly limit, read on this machine's clock (UTC here).
+        let hint = reset_from_text_at(
+            "You've hit your weekly limit · resets Dec 5, 4:59am",
+            NOW,
+            0,
+        )
+        .unwrap();
+        assert_eq!(hint.resets_at_ms, Some(at("2025-12-05T04:59:00Z")));
+        assert_eq!(hint.source, ResetSource::Estimated);
+        let hint = reset_from_text_at(
+            "resets Dec 5 at 4:59 AM (America/New_York)",
+            NOW,
+            -5 * 3_600_000,
+        )
+        .unwrap();
+        assert_eq!(hint.resets_at_ms, Some(at("2025-12-05T09:59:00Z")));
+        // Across a real Dec → Jan rollover it is next year's.
+        let hint = reset_from_text_at("resets Jan 3, 10:00am", NOW, 0).unwrap();
+        assert_eq!(hint.resets_at_ms, Some(at("2026-01-03T10:00:00Z")));
+    }
+
+    #[test]
+    fn a_yearless_date_already_past_is_not_next_years() {
+        // Eleven months away is not a reset time.
+        assert_eq!(reset_from_text_at("resets Nov 2, 10:00am", NOW, 0), None);
+        // A notice read a few seconds after its own reset (clock skew) is not a year away.
+        let skewed = at("2025-12-05T04:59:05Z");
+        assert_eq!(
+            reset_from_text_at(
+                "You've hit your weekly limit · resets Dec 5, 4:59am",
+                skewed,
+                0
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn zone_names_are_utc_this_machine_or_unread() {
+        set_local_zone_name(Some("America/New_York"));
+        let now = at("2026-12-02T04:10:00Z");
+        for z in ["(UTC)", "(GMT)", "(UT)", "(Etc/UTC)", "(Etc/GMT)"] {
+            let t = format!("resets 3pm {z}");
+            // UTC, whatever this machine's offset.
+            assert_eq!(
+                reset_from_text_at(&t, now, -5 * 3_600_000)
+                    .unwrap()
+                    .resets_at_ms,
+                Some(at("2026-12-02T15:00:00Z")),
+                "{z}"
+            );
+            let t = format!("resets Dec 5, 4:59am {z}");
+            assert_eq!(
+                reset_from_text_at(&t, now, 8 * 3_600_000)
+                    .unwrap()
+                    .resets_at_ms,
+                Some(at("2026-12-05T04:59:00Z")),
+                "{z}"
+            );
+        }
+        // Another machine's zone is never read with this machine's offset.
+        for t in [
+            "resets 3pm (Asia/Tokyo)",
+            "resets Dec 5, 4:59am (Europe/Berlin)",
+            "resets at Dec 5, 2026 4:59am (Asia/Tokyo)",
+        ] {
+            assert_eq!(reset_from_text_at(t, now, -5 * 3_600_000), None, "{t}");
+        }
+        // This machine's own zone is.
+        assert_eq!(
+            reset_from_text_at("resets 3pm (America/New_York)", now, -5 * 3_600_000)
+                .unwrap()
+                .resets_at_ms,
+            Some(at("2026-12-02T20:00:00Z"))
+        );
+    }
+
+    #[test]
+    fn the_out_of_usage_sentence_names_the_window_and_the_reset_time() {
+        let resets = at("2025-12-05T04:59:00Z");
+        assert_eq!(
+            out_of_usage_sentence_at(
+                "Claude",
+                Some("weekly"),
+                Some(WindowKind::Weekly),
+                Some(resets),
+                NOW,
+                0
+            ),
+            "Claude is out of weekly usage until Dec 5 04:59."
+        );
+        assert_eq!(
+            out_of_usage_sentence_at("Codex", Some("session"), None, Some(resets), NOW, 3_600_000),
+            "Codex is out of 5-hour usage until Dec 5 05:59."
+        );
+        assert_eq!(
+            out_of_usage_sentence_at("Antigravity", None, Some(WindowKind::Other), None, NOW, 0),
+            "Antigravity is out of usage; it did not say when it resets."
+        );
+        // A reset time already past is not shown as one.
+        assert_eq!(
+            out_of_usage_sentence_at("Claude", Some("weekly"), None, Some(NOW - 1), NOW, 0),
+            "Claude is out of weekly usage; it did not say when it resets."
+        );
+        assert_eq!(
+            local_time_label_at(at("2027-01-01T00:05:00Z"), 0),
+            "Jan 1 00:05"
+        );
+        assert_eq!(
+            local_time_label_at(at("2027-01-01T00:05:00Z"), -3_600_000),
+            "Dec 31 23:05"
+        );
+    }
+
+    #[test]
     fn known_reset_messages() {
         let cases: &[(&str, Option<i64>, ResetSource)] = &[
             (
@@ -776,6 +1072,7 @@ mod tests {
             (Some(at("2026-12-04T06:39:00Z")), ResetSource::Exact)
         );
         // Claude prints the machine's own zone in parentheses: the next 3pm there.
+        set_local_zone_name(Some("America/New_York"));
         let t = "5-hour limit reached ∙ resets 3pm (America/New_York)";
         let r = reset_from_text_at(t, now, -5 * H).unwrap();
         assert_eq!(r.resets_at_ms, Some(at("2026-12-02T20:00:00Z")));

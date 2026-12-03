@@ -724,6 +724,16 @@ pub enum DaemonOp {
         #[serde(default)]
         project_id: Option<String>,
     },
+    /// The person takes the account Tamma's chat offered when its account ran out of usage
+    /// (`provider.routing.switch.accept`; the daemon allows it from Desktop only).
+    RoutingSwitchAccept {
+        workflow_id: String,
+        /// The offer's id: only the offer the person saw is taken.
+        offer_id: String,
+        instance_id: String,
+        #[serde(default)]
+        model: Option<String>,
+    },
     RoutingSimulate {
         #[serde(default)]
         role: Option<String>,
@@ -2653,6 +2663,20 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "project_id", opt_id("project_id", project_id)?);
             "orc.status"
         }
+        DaemonOp::RoutingSwitchAccept {
+            workflow_id,
+            offer_id,
+            instance_id,
+            model,
+        } => {
+            m.insert("workflow_id".into(), json!(id("workflow_id", workflow_id)?));
+            m.insert("offer_id".into(), json!(id("offer_id", offer_id)?));
+            m.insert("instance_id".into(), json!(id("instance_id", instance_id)?));
+            if let Some(model) = model.as_deref().filter(|m| !m.is_empty()) {
+                m.insert("model".into(), json!(model_id("model", model)?));
+            }
+            "provider.routing.switch.accept"
+        }
         DaemonOp::RoutingSimulate {
             role,
             project_id,
@@ -4124,6 +4148,10 @@ mod tests {
                 "provider.routing.simulate",
             ),
             (
+                json!({"op": "routing_switch_accept", "workflow_id": "orc-shop", "offer_id": "o-1", "instance_id": "claude-msd", "model": "opus"}),
+                "provider.routing.switch.accept",
+            ),
+            (
                 json!({"op": "thread_tree", "thread_id": "th-1"}),
                 "thread.tree",
             ),
@@ -5169,6 +5197,42 @@ mod tests {
             plan(&op(json!({"op":"routing_simulate","role":"reviewer"})).unwrap()).unwrap();
         assert_eq!(params, json!({"role": "reviewer"}));
         assert!(plan(&op(json!({"op":"routing_simulate","project_id":""})).unwrap()).is_err());
+    }
+
+    #[test]
+    fn accepting_the_chat_switch_names_the_offered_account_only() {
+        let (method, params) = plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"orc-shop","offer_id":"o-1","instance_id":"claude-msd","model":"opus"}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(method, "provider.routing.switch.accept");
+        assert_eq!(
+            params,
+            json!({"workflow_id": "orc-shop", "offer_id": "o-1", "instance_id": "claude-msd", "model": "opus"})
+        );
+        let (_, params) = plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"orc-shop","offer_id":"o-1","instance_id":"b","model":""}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            params,
+            json!({"workflow_id": "orc-shop", "offer_id": "o-1", "instance_id": "b"})
+        );
+        assert!(plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"","offer_id":"o-1","instance_id":"b"})).unwrap()
+        )
+        .is_err());
+        // Without the offer's id there is nothing to accept.
+        assert!(op(
+            json!({"op":"routing_switch_accept","workflow_id":"orc-shop","instance_id":"b"})
+        )
+        .is_err());
+        assert!(plan(
+            &op(json!({"op":"routing_switch_accept","workflow_id":"orc-shop","offer_id":"","instance_id":"b"})).unwrap()
+        )
+        .is_err());
     }
 
     #[test]

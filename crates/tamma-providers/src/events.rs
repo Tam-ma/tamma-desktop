@@ -35,6 +35,13 @@ pub const FAILOVER_TRIGGERED: &str = "PROVIDER.FAILOVER.TRIGGERED";
 pub const SWITCHBACK_COMPLETED: &str = "PROVIDER.SWITCHBACK.COMPLETED";
 pub const ROUTING_SELECTED: &str = "PROVIDER_FAILOVER.SELECT.SUCCEEDED";
 pub const ROUTING_SUSPENDED: &str = "PROVIDER_FAILOVER.CHAIN.EXHAUSTED";
+/// Work moved on to the next ranked account because its account ran out of usage
+/// (`mode`: `automatic`, or `accepted` when the person took Tamma's offer). Account ids,
+/// window and reset time only: never an account label or email.
+pub const QUOTA_FELL_BACK: &str = "PROVIDER_FAILOVER.QUOTA.FELL_BACK";
+/// Tamma's chat ran out of usage: it offered the next ranked account instead of switching.
+/// Account ids, window and reset time only.
+pub const QUOTA_SWITCH_OFFERED: &str = "PROVIDER_FAILOVER.QUOTA.SWITCH_OFFERED";
 pub const CHAIN_UPDATED: &str = "PROVIDER_FAILOVER.CHAIN.UPDATED";
 /// Upgrading ranked the kinds of work added since the person's choices were saved, from
 /// those choices (metadata only: which roles, how many chains, the revision).

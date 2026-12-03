@@ -302,6 +302,27 @@ pub struct HardBlock {
     pub manual_pass_for: Option<String>,
 }
 
+impl HardBlock {
+    /// Whether routing may send this block's one recovery trial now (routing, the dry run and
+    /// [`crate::hub::ProviderHub::ready_to_resume`] all ask this): its reset time has passed;
+    /// the account has no quiet usage read, or the provider gave that reset time exactly;
+    /// nothing was observed at or after the reset (a fresh read still at 100% wins); and no
+    /// trial ran for this reset time yet ([`crate::limits::RECHECK_MIN_GAP_MS`] apart).
+    pub fn recovery_trial_due(&self, probe_supported: Option<bool>, now_ms: i64) -> bool {
+        let Some(reset) = self.resets_at_ms else {
+            return false;
+        };
+        let exact = self.reset_source == Some(crate::limits::ResetSource::Exact);
+        let fresh_reset = self
+            .last_trial_ms
+            .is_none_or(|t| t < reset && now_ms - t >= crate::limits::RECHECK_MIN_GAP_MS);
+        reset <= now_ms
+            && (probe_supported == Some(false) || exact)
+            && self.observed_at_ms < reset
+            && fresh_reset
+    }
+}
+
 /// [`HardBlock::manual_pass_for`] when nothing was waiting: whichever task comes next.
 pub const ANY_WORK: &str = "*";
 
@@ -956,6 +977,17 @@ impl UsageState {
     /// The stored reset time for a limit error: the named window or a window of the same kind
     /// (as exact as the reading that stored it), else the fullest window when it is nearly used
     /// up (a guess, estimated). Only future times count.
+    /// The used-up window (at 100%, reset still ahead) that binds longest, from what the
+    /// provider reported: names the window of a limit error that did not say which.
+    pub fn used_up_window(&self, now_ms: i64) -> Option<(String, WindowKind)> {
+        self.upstream
+            .values()
+            .chain(self.passive.values())
+            .filter(|w| w.used_percent >= 100.0 && w.resets_at_ms.is_some_and(|r| r > now_ms))
+            .max_by_key(|w| w.resets_at_ms)
+            .map(|w| (w.id.clone(), w.kind))
+    }
+
     pub fn stored_reset_for(
         &self,
         window_id: Option<&str>,

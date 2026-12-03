@@ -76,6 +76,7 @@ fn port_error(e: tamma_connectors::ConnectorError) -> PortError {
         message,
         retryable: false,
         outcome_unknown: e.is_uncertain(),
+        data: None,
     }
 }
 
@@ -85,6 +86,7 @@ fn invalid(message: &str) -> PortError {
         message: message.to_owned(),
         retryable: false,
         outcome_unknown: false,
+        data: None,
     }
 }
 

@@ -39,7 +39,14 @@ pub struct PortError {
     /// The external effect may have happened (reconcile before retry).
     #[serde(default)]
     pub outcome_unknown: bool,
+    /// Structured details for the person (an account out of usage: the reset time and the
+    /// account Tamma's chat may switch to). Account ids only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
+
+/// Stable code: the chat's account is out of usage (`data`: the hub's quota notice).
+pub const QUOTA_EXHAUSTED: &str = "quota_exhausted";
 
 /// Stable code: a step could not run because every account that may do it is out of usage.
 /// The run waits for a reset instead of failing.
@@ -64,6 +71,7 @@ impl PortError {
             ),
             retryable: false,
             outcome_unknown: false,
+            data: None,
         }
     }
 
@@ -73,6 +81,7 @@ impl PortError {
             message: message.into(),
             retryable: false,
             outcome_unknown: false,
+            data: None,
         }
     }
 
@@ -82,6 +91,7 @@ impl PortError {
             message: message.into(),
             retryable: true,
             outcome_unknown: false,
+            data: None,
         }
     }
 }
@@ -1223,6 +1233,9 @@ impl ChatModel for HubChat {
         }
         spec.model = req.model.clone();
         spec.options = req.options.clone();
+        // The chat never moves to another account on its own when its account runs out: it
+        // says why and offers the next one (automatic in an unattended folder).
+        spec.quota_switch = tamma_providers::hub::QuotaSwitch::Offer;
         if req.allowed_tools.is_some() {
             spec.allowed_tools = req.allowed_tools.clone();
         }
@@ -1238,6 +1251,19 @@ impl ChatModel for HubChat {
                 ..PortError::retryable(e.message)
             })?;
         if v["status"] != "completed" {
+            // Out of usage: the real reason, the reset time and the account it may switch to.
+            if let Some(quota) = v.get("quota").filter(|q| q.is_object()) {
+                return Err(PortError {
+                    reason: Some(QUOTA_EXHAUSTED.into()),
+                    message: quota["message"]
+                        .as_str()
+                        .unwrap_or("The account is out of usage.")
+                        .to_owned(),
+                    retryable: false,
+                    outcome_unknown: v["reconcile_required"] == true,
+                    data: Some(quota.clone()),
+                });
+            }
             return Err(PortError {
                 reason: v["status"].as_str().map(str::to_owned),
                 ..PortError::retryable("The provider did not complete the reply.")

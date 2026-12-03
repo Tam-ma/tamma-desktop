@@ -424,6 +424,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
             retryable: true,
             outcome_unknown: false,
             message: format!("Stack trace in src/{MARKER}/main.rs: panic {MARKER}"),
+            data: None,
         }),
     );
     let wf_p6 = c

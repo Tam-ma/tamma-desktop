@@ -54,6 +54,8 @@
           {#if st.tier}<span class="chip !h-5 text-2xs">{st.tier}</span>{/if}
           {#if st.chosen}
             <span class="text-2xs font-semibold text-accent-2">selected</span>
+          {:else if st.exhausted}
+            <span class="max-w-[45%] truncate text-2xs text-warn" data-testid="chain-step-exhausted">out of usage{st.exhaustedUntil ? ` until ${new Date(st.exhaustedUntil).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}` : ""}</span>
           {:else if !st.eligible}
             <span class="max-w-[45%] truncate text-2xs text-faint" title={st.reasons.join(", ")}>{st.reasons.join(", ") || "excluded"}{st.nextEligibleAt ? ` · back in ${formatCountdown(st.nextEligibleAt - now)}` : ""}</span>
           {:else}
@@ -63,7 +65,7 @@
       {/each}
     </ol>
     <p class="mt-2 text-2xs text-faint" data-testid="chain-status">
-      {sim.status === "switched" ? "First choice unavailable — would continue on the next account." : sim.status === "suspended" ? `Paused: ${sim.suspension ?? "no account is available"}` : "First choice selected."}
+      {sim.fallback ? `${sim.fallback.insteadOf} is out of usage — would continue on ${sim.fallback.account}.` : sim.status === "switched" ? "First choice unavailable — would continue on the next account." : sim.status === "suspended" ? `Paused: ${sim.suspension ?? "no account is available"}` : "First choice selected."}
     </p>
   {/if}
 </section>

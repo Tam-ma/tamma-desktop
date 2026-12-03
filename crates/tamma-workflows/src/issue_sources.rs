@@ -49,6 +49,7 @@ fn invalid(message: &str) -> PortError {
         message: message.to_owned(),
         retryable: false,
         outcome_unknown: false,
+        data: None,
     }
 }
 

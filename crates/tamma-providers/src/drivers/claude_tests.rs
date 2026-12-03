@@ -1221,3 +1221,76 @@ fn advertised_options_follow_the_claude_catalog_per_model() {
     assert!(super::model_options(&json!({}), "").is_empty());
     assert!(super::model_options(&json!({"transport": "agent_sdk"}), "opus").is_empty());
 }
+
+/// Claude Code reports a used-up plan as a rejected `rate_limit_event`, then sends the limit
+/// notice as an ordinary reply: the turn is out of quota with the event's window and exact
+/// reset time.
+#[test]
+fn stream_json_a_rejected_limit_is_out_of_quota_with_its_reset_time() {
+    let (peer, _) = mock(|m| {
+        m.recv();
+        m.emit(json!({"type": "rate_limit_event", "rate_limit_info": {
+            "status": "rejected", "rateLimitType": "seven_day", "resetsAt": 1_890_000_000}}));
+        m.emit(ok_result(
+            "You've hit your weekly limit \u{b7} resets Dec 5, 4:59am",
+        ));
+        m.wait_eof();
+    });
+    let (_, exec) = collecting();
+    let wire = StreamJsonWire;
+    let e = drive_session(peer, &wire, &[wire.user_frame("go")], &exec, limits()).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.window_id.as_deref(), Some("weekly"));
+    assert_eq!(e.window_kind, Some(crate::usage::WindowKind::Weekly));
+    assert_eq!(e.resets_at_ms, Some(1_890_000_000_000));
+    assert_eq!(e.reset_source, Some(crate::limits::ResetSource::Exact));
+}
+
+#[test]
+fn a_reply_without_a_rejected_limit_stays_a_reply() {
+    let ok = || {
+        Ok(
+            crate::drivers::harness::parse_claude_result(&ok_result("quota math").to_string())
+                .unwrap(),
+        )
+    };
+    assert!(with_rejection(ok(), None).is_ok());
+    // A long ordinary reply after a rejection that is not about limits is kept.
+    let r = LimitRejection {
+        window_id: Some("session".into()),
+        resets_at_ms: Some(1),
+    };
+    assert!(with_rejection(
+        Ok(crate::drivers::harness::parse_claude_result(
+            &ok_result("Here is the plan.").to_string()
+        )
+        .unwrap()),
+        Some(&r)
+    )
+    .is_ok());
+    // After a rejection, only the exact notice becomes the limit, never with the reply text.
+    let reply = |text: &str| {
+        Ok(crate::drivers::harness::parse_claude_result(&ok_result(text).to_string()).unwrap())
+    };
+    for text in [
+        "You've hit your context limit because the prompt includes the lockfile. Trim it and retry.",
+        "You've hit your weekly limit \u{2014} that's the notice Claude Code prints.",
+        "You've hit your rate limit on the GitHub API; add a token.",
+    ] {
+        assert_eq!(with_rejection(reply(text), Some(&r)).unwrap().output, text);
+    }
+    let notice = json!({"type": "result", "is_error": false,
+        "result": "You've hit your weekly limit \u{b7} resets 5am"});
+    let e = with_rejection(
+        crate::drivers::harness::claude_result_after(&notice, true),
+        Some(&r),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.message, "Claude reported a usage limit");
+    assert_eq!(e.resets_at_ms, Some(1));
+    // An unknown failure after a rejection is the limit.
+    let e = with_rejection(Err(ProviderError::new(ErrorKind::Unknown, "x")), Some(&r)).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.window_kind, Some(crate::usage::WindowKind::Session));
+}

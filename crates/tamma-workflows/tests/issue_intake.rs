@@ -841,6 +841,7 @@ impl tamma_workflows::issues::IssueTracker for FlakyClose {
                 message: "the tracker did not answer".into(),
                 retryable: false,
                 outcome_unknown: unknown,
+                data: None,
             });
         }
         self.inner.update(ctx, issue, change, command_id, confirmed)
