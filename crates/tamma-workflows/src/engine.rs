@@ -2816,15 +2816,13 @@ impl Workflows {
             &mut review,
             wf.outputs[src].get("previous_review"),
         );
-        if review["verdict"] == "reject"
-            || (needs_changes && round >= u64::from(self.cfg.limits.max_rounds))
-        {
-            return Ok(Step::Rejected {
-                reason: format!(
-                    "Diff review: {}",
-                    review["summary"].as_str().unwrap_or_default()
-                ),
-            });
+        // A reject is a review that wants changes, like request_changes: it goes back to
+        // implementation with its findings. Once the round budget is spent, a person decides
+        // whether to grant another round; the run never ends on the reviewer's word alone.
+        if needs_changes && round >= u64::from(self.cfg.limits.max_rounds) {
+            if let Some(step) = self.review_escalation(wf, src, round, &mut review)? {
+                return Ok(step);
+            }
         }
         if !needs_changes {
             if let Some(raw_vv) = wf.outputs.get("visual_verify") {
@@ -4215,6 +4213,74 @@ impl Workflows {
                 reason: "implementation escalation rejected".into(),
             })),
         }
+    }
+
+    /// Review round budget exhausted while the reviewer still wants changes: a person may
+    /// grant one more fix round or stop the work. `Ok(None)` = granted, with the person's
+    /// feedback added to `review` for the fix round. Each exhausted round opens its own
+    /// question, so every extra round past the budget needs a person's OK.
+    fn review_escalation(
+        &self,
+        wf: &WorkflowRow,
+        src: &str,
+        round: u64,
+        review: &mut Value,
+    ) -> Result<Option<Step>> {
+        let now = self.now();
+        let revision = format!("g{}", wf.generation);
+        let subject_id = format!("{src}:review");
+        let gate = Gate {
+            workflow_id: &wf.workflow_id,
+            generation: wf.generation,
+            gate: "escalation",
+            subject_id: &subject_id,
+            subject_revision: &revision,
+            attempt: i64::try_from(round).unwrap_or(i64::MAX),
+        };
+        let verdict = review["verdict"]
+            .as_str()
+            .unwrap_or("request_changes")
+            .to_owned();
+        let summary = review["summary"].as_str().unwrap_or_default().to_owned();
+        let bm = self.tx(|tx| {
+            let (bm, fresh) = open_bookmark(tx, &gate, &json!({"outcome": LifecycleOutcome::RoundsExhausted.as_str(), "stage_id": src, "review_rounds": round, "verdict": verdict}), "escalation-decision/v1", &now)?;
+            if fresh {
+                let reviewer = if verdict == "reject" { "rejected the changes" } else { "still asks for changes" };
+                create_task(tx, &bm.bookmark_id, &NewTask {
+                    kind: "escalation",
+                    workflow_id: wf.workflow_id.clone(),
+                    issue_id: wf.issue_id.clone(),
+                    project_id: wf.project_id.clone(),
+                    title: format!("Escalated: the reviewer {reviewer} after {round} fix round(s)"),
+                    summary: format!("Review: {}. Request another fix round, or reject to stop this work.", summary.chars().take(600).collect::<String>()),
+                    subject: json!({"kind": "stage", "id": src, "review_rounds": round, "verdict": verdict, "issues": review["issues"]}),
+                    action_key: "agent-action:implement-task".into(),
+                    reason: LifecycleOutcome::RoundsExhausted.as_str().into(),
+                    always_escalate: false,
+                }, &now)?;
+                wf_event(tx, "WORKFLOW.LIFECYCLE.ESCALATED", wf, "escalated", json!({"stage_id": src, "outcome": LifecycleOutcome::RoundsExhausted.as_str(), "review_rounds": round, "verdict": verdict}))?;
+            }
+            Ok(bm)
+        })?;
+        if bm.is_open() {
+            return Ok(Some(Step::Waiting {
+                bookmark_id: bm.bookmark_id,
+                kind: "escalation".into(),
+            }));
+        }
+        let response = bm.response.unwrap_or_default();
+        if response["decision"] != "request_revision" {
+            return Ok(Some(Step::Rejected {
+                reason: format!("Diff review: {summary}"),
+            }));
+        }
+        if let Some(feedback) = response["feedback"]
+            .as_str()
+            .filter(|f| !f.trim().is_empty())
+        {
+            review[crate::ports::PERSON_FEEDBACK] = json!(crate::ports::person_feedback(feedback));
+        }
+        Ok(None)
     }
 
     /// Work that waited on its branch and the person has since merged: the checkout and
