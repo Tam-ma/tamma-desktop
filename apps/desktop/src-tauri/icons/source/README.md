@@ -1,6 +1,6 @@
 # App icon sources
 
-Every Tamma app icon (desktop, iOS, Android) is generated from two square PNGs:
+Every Tamma app icon (desktop, iOS, Android) is generated from three square PNGs:
 
 | Input | Default | Used for |
 | --- | --- | --- |
