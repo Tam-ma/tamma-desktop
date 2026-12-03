@@ -120,6 +120,30 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_saqr::EventSink {
     })
 }
 
+/// Tags that name what an event changed, most specific first, with the subject kind a remote
+/// re-fetches for each.
+const SUBJECT_TAGS: &[(&str, &str)] = &[
+    ("threadId", "thread"),
+    ("taskId", "task"),
+    ("workflowId", "workflow"),
+    ("runId", "run"),
+    ("worktreeId", "worktree"),
+    ("projectId", "project"),
+];
+
+/// What a remote should re-fetch for `e`: `{kind, id}` from its most specific id tag, or null.
+///
+/// `events.resume` is an invalidation signal, never content: a page carries each event's
+/// `seq`, `type` and this subject, and the remote re-reads the item with the `read` methods
+/// (`thread.messages`, `task.inbox`, `workflow.read`, `project.list`, ...). Payloads and other
+/// tags never leave the computer.
+pub(crate) fn event_subject(e: &tamma_core::StoredEvent) -> Value {
+    SUBJECT_TAGS
+        .iter()
+        .find_map(|(tag, kind)| e.tag(tag).map(|id| json!({"kind": kind, "id": id})))
+        .unwrap_or(Value::Null)
+}
+
 /// Commits authorized remote commands as canonical, idempotent store commands.
 #[derive(Debug)]
 pub(crate) struct StoreExecutor(
@@ -158,7 +182,7 @@ impl StoreExecutor {
                 let events: Vec<_> = page
                     .events
                     .iter()
-                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type}))
+                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type,"subject":event_subject(e)}))
                     .collect();
                 Ok(
                     json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false}),
@@ -1234,6 +1258,33 @@ pub(crate) async fn dispatch(
 #[cfg(test)]
 mod peer_tests {
     use super::*;
+
+    #[test]
+    fn event_subjects_name_the_most_specific_item_and_nothing_else() {
+        let stored = |tags: &[(&str, &str)]| {
+            serde_json::from_value::<tamma_core::StoredEvent>(json!({
+                "seq": "7",
+                "event_id": "0190a5b0-0000-7000-8000-000000000001",
+                "type": "THREAD.MESSAGE.APPENDED",
+                "schema_version": 1,
+                "recorded_at": "2026-12-03T00:00:00Z",
+                "correlation_id": "0190a5b0-0000-7000-8000-000000000002",
+                "payload": {"body": "secret text", "path": "/home/someone/x"},
+                "tags": tags.iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let e = stored(&[("projectId", "p-1"), ("threadId", "t-1")]);
+        assert_eq!(event_subject(&e), json!({"kind": "thread", "id": "t-1"}));
+        let e = stored(&[("projectId", "p-1"), ("workflowId", "wf-1")]);
+        assert_eq!(event_subject(&e), json!({"kind": "workflow", "id": "wf-1"}));
+        assert_eq!(
+            event_subject(&stored(&[("projectId", "p-1")])),
+            json!({"kind": "project", "id": "p-1"})
+        );
+        assert_eq!(event_subject(&stored(&[("repoId", "r-1")])), Value::Null);
+        assert_eq!(event_subject(&stored(&[])), Value::Null);
+    }
 
     #[test]
     fn peer_command_id_is_stable_per_message_and_distinct_across_projects() {

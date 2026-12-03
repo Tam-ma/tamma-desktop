@@ -2124,6 +2124,10 @@ async fn event_subscription_resumes_from_after_seq() {
     );
     assert_eq!(seqs(&update), vec![head + 1]);
     assert_eq!(update["events"][0]["type"], "REMOTE.INVITATION.CREATED");
+    // An invalidation signal, never content: sequence, type and subject only.
+    let mut keys: Vec<&String> = update["events"][0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["seq", "subject", "type"]);
     // Two more events: pushes arrive in order, contiguous, without duplicates, however they are batched.
     h.call("device.pair.start", json!({})).await;
     h.call("device.pair.start", json!({})).await;

@@ -29,7 +29,7 @@ Op 04 payload is concatenated u16 big-endian length-prefixed Noise records. comm
 | Diff | diff.read | workspace diff parameters per local workspace handler |
 | Quotas | quota.read | {} or {account_id} |
 | Settings | device.list, remote.ping | {} |
-| Live updates | events.resume | {storeId,after_seq} (last applied sequence). Poll sequentially with fresh command IDs. Result {storeId,seq,events:[{seq,type}],snapshot:boolean}. Refresh screen data on relevant event or snapshot. |
+| Live updates | events.resume | {storeId,after_seq} (last applied sequence). Poll sequentially with fresh command IDs. Result {storeId,seq,events:[{seq,type,subject}],snapshot:boolean}. subject is {kind,id} for the item the event changed (kind: thread, task, workflow, run, worktree or project), or null. Events carry no payload: refresh the subject's screen data, or everything on a snapshot. |
 
 Results for domain methods follow their local daemon handlers. Requests outside the allowlist fail with REMOTE.METHOD_FORBIDDEN. Terminal requests fail with REMOTE.PTY_FORBIDDEN. Sessions and approvals are live-only.
 
