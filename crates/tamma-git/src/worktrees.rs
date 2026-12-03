@@ -107,8 +107,10 @@ pub enum RootBlock {
     UncommittedChanges,
     /// The branch moved on: it is not an ancestor of the work.
     NotFastForward,
-    /// Git refused because untracked files would be overwritten.
+    /// Untracked or ignored files would be overwritten.
     UntrackedInTheWay,
+    /// The work adds, removes or changes a submodule, or changes a path's type.
+    SubmoduleOrTypeChange,
     /// Git refused for another reason.
     GitRefused,
 }
@@ -122,6 +124,7 @@ impl RootBlock {
             RootBlock::UncommittedChanges => "uncommitted_changes",
             RootBlock::NotFastForward => "not_fast_forward",
             RootBlock::UntrackedInTheWay => "untracked_in_the_way",
+            RootBlock::SubmoduleOrTypeChange => "submodule_or_type_change",
             RootBlock::GitRefused => "git_refused",
         }
     }
@@ -138,6 +141,9 @@ impl RootBlock {
             RootBlock::NotFastForward => "not a fast-forward: the target branch moved on",
             RootBlock::UntrackedInTheWay => {
                 "untracked files in the project folder would be overwritten"
+            }
+            RootBlock::SubmoduleOrTypeChange => {
+                "the work changes a submodule or replaces a file with another kind of entry"
             }
             RootBlock::GitRefused => "Git refused to fast-forward the project folder",
         }
@@ -368,8 +374,8 @@ impl Workspace {
             return blocked(RootBlock::NotFastForward);
         }
         // Git overwrites ignored files without asking, so check every path the merge creates.
-        if self.ignored_in_the_way(root, &old, new)? {
-            return blocked(RootBlock::UntrackedInTheWay);
+        if let Some(why) = self.in_the_way(root, &old, new)? {
+            return blocked(why);
         }
         // No hook runs in the person's checkout: `HEAD` is a file, so nothing can exist below
         // it on any platform.
@@ -407,19 +413,27 @@ impl Workspace {
         Ok(RootUpdate::FastForwarded)
     }
 
-    /// True when the fast-forward from `old` to `new` would write over something on disk Git
-    /// does not track: an added path that already exists, an added path below an existing
-    /// file or symlink, or a directory that becomes a file while it still holds files the
-    /// merge does not delete. Only checks whether paths exist; never reads them.
-    fn ignored_in_the_way(&self, root: &Path, old: &str, new: &str) -> Result<bool> {
+    /// Why the fast-forward from `old` to `new` could lose something on disk, if it could:
+    /// - a type change or a submodule (old or new) anywhere in the diff;
+    /// - an added path that already exists;
+    /// - an added path below an existing symlink, or below a file the merge keeps;
+    /// - a directory that becomes a file while it still holds files the merge keeps.
+    ///
+    /// Only checks whether paths exist; never reads them. Known, conservative limits: a
+    /// case-only rename on a case-insensitive disk, or a symlink the merge deletes above an
+    /// added path, blocks although the merge would be safe.
+    fn in_the_way(&self, root: &Path, old: &str, new: &str) -> Result<Option<RootBlock>> {
+        // Plumbing, so no `diff.*` or submodule setting can hide an entry.
         let out = self
             .git
             .cmd(root)
             .args([
-                "diff",
-                "--name-status",
+                "diff-tree",
+                "-r",
+                "--raw",
                 "--no-renames",
                 "-z",
+                "--ignore-submodules=none",
                 "--end-of-options",
                 old,
                 new,
@@ -428,24 +442,31 @@ impl Workspace {
         let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
         let mut added = Vec::new();
         let mut deleted = std::collections::HashSet::new();
-        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+        // Each entry is `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            let meta = String::from_utf8_lossy(meta);
+            let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            let [old_mode, new_mode, _, _, status] = parts.as_slice() else {
+                return Ok(Some(RootBlock::GitRefused));
+            };
+            if status.starts_with('T') || *old_mode == "160000" || *new_mode == "160000" {
+                return Ok(Some(RootBlock::SubmoduleOrTypeChange));
+            }
             let path = rel_path(path);
-            match status.first() {
-                Some(b'A') => added.push(path),
-                Some(b'D') => {
-                    deleted.insert(path);
-                }
-                _ => {}
+            if status.starts_with('A') {
+                added.push(path);
+            } else if status.starts_with('D') {
+                deleted.insert(path);
             }
         }
+        let in_the_way = Some(RootBlock::UntrackedInTheWay);
         for path in &added {
             let mut ancestor = path.parent();
             while let Some(a) = ancestor.filter(|a| !a.as_os_str().is_empty()) {
-                if !deleted.contains(a) {
-                    if let Ok(meta) = std::fs::symlink_metadata(root.join(a)) {
-                        if !meta.is_dir() {
-                            return Ok(true);
-                        }
+                if let Ok(meta) = std::fs::symlink_metadata(root.join(a)) {
+                    // Never look through a symlink, even one the merge deletes.
+                    if meta.file_type().is_symlink() || (!meta.is_dir() && !deleted.contains(a)) {
+                        return Ok(in_the_way);
                     }
                 }
                 ancestor = a.parent();
@@ -454,10 +475,10 @@ impl Workspace {
                 continue;
             };
             if !meta.is_dir() || holds_kept_files(root, path, &deleted)? {
-                return Ok(true);
+                return Ok(in_the_way);
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// True when the checkout at `path` is mid-rebase or mid-bisect on the branch: its HEAD is

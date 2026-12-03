@@ -613,25 +613,7 @@ fn an_assume_unchanged_edit_counts_as_uncommitted() {
 fn a_submodule_ignore_setting_does_not_hide_a_dirty_submodule() {
     let fx = Fx::new();
     fx.clean_root();
-    let lib = fx.repo.parent().unwrap().join("lib");
-    std::fs::create_dir(&lib).unwrap();
-    git(&lib, &["init", "-q", "-b", "main"]);
-    std::fs::write(lib.join("lib.txt"), "v1\n").unwrap();
-    git(&lib, &["add", "-A"]);
-    git(&lib, &["commit", "-q", "--no-verify", "-m", "lib"]);
-    git(
-        &fx.repo,
-        &[
-            "-c",
-            "protocol.file.allow=always",
-            "submodule",
-            "add",
-            "-q",
-            lib.to_str().unwrap(),
-            "lib",
-        ],
-    );
-    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "add lib"]);
+    fx.add_submodule();
     git(&fx.repo, &["config", "submodule.lib.ignore", "all"]);
     let (_, head) = fx.work("w1", "refs/heads/main");
     std::fs::write(fx.repo.join("lib/lib.txt"), "edited in place\n").unwrap();
@@ -649,4 +631,129 @@ fn a_submodule_ignore_setting_does_not_hide_a_dirty_submodule() {
         std::fs::read_to_string(fx.repo.join("lib/lib.txt")).unwrap(),
         "edited in place\n"
     );
+}
+
+impl Fx {
+    /// Adds and commits a submodule `lib` (one file, `lib/lib.txt`) on `main` in the root.
+    fn add_submodule(&self) {
+        let lib = self.repo.parent().unwrap().join("lib");
+        std::fs::create_dir(&lib).unwrap();
+        git(&lib, &["init", "-q", "-b", "main"]);
+        git(&lib, &["config", "core.autocrlf", "false"]);
+        std::fs::write(lib.join("lib.txt"), "v1\n").unwrap();
+        git(&lib, &["add", "-A"]);
+        git(&lib, &["commit", "-q", "--no-verify", "-m", "lib"]);
+        git(
+            &self.repo,
+            &[
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                "-q",
+                lib.to_str().unwrap(),
+                "lib",
+            ],
+        );
+        git(
+            &self.repo,
+            &["commit", "-q", "--no-verify", "-m", "add lib"],
+        );
+    }
+}
+
+#[test]
+fn a_submodule_replaced_by_a_file_stops() {
+    let fx = Fx::new();
+    fx.clean_root();
+    fx.add_submodule();
+    // The work replaces the submodule `lib` with a plain file: a type change.
+    let head = fx.work_with("w1", |wt| {
+        git(wt, &["rm", "-q", "--cached", "lib"]);
+        let _ = std::fs::remove_dir_all(wt.join("lib"));
+        std::fs::write(wt.join("lib"), "now a file").unwrap();
+        git(wt, &["add", "lib"]);
+    });
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::SubmoduleOrTypeChange))
+    );
+    assert_eq!(git(&fx.repo, &["rev-parse", "HEAD"]), main);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("lib/lib.txt")).unwrap(),
+        "v1\n"
+    );
+}
+
+#[test]
+fn diff_settings_cannot_hide_an_added_submodule_over_an_ignored_file() {
+    let fx = Fx::new();
+    fx.clean_root();
+    git(&fx.repo, &["config", "diff.ignoreSubmodules", "all"]);
+    std::fs::write(fx.repo.join(".git/info/exclude"), "vendor\n").unwrap();
+    std::fs::write(fx.repo.join("vendor"), "my ignored file").unwrap();
+    // The work adds a submodule entry at `vendor`.
+    let head = fx.work_with("w1", |wt| {
+        let oid = git(wt, &["rev-parse", "HEAD"]);
+        git(
+            wt,
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                &format!("160000,{oid},vendor"),
+            ],
+        );
+    });
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::SubmoduleOrTypeChange))
+    );
+    assert_eq!(fx.root_bytes(), before);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("vendor")).unwrap(),
+        "my ignored file"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_added_path_below_a_symlink_stops_even_when_the_merge_deletes_it() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let outside = fx.repo.parent().unwrap().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, fx.repo.join("link")).unwrap();
+    git(&fx.repo, &["add", "link"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "link"]);
+    // Nothing at the added path's name outside, so only the symlink itself blocks.
+    std::fs::write(outside.join("keep.txt"), "outside the root").unwrap();
+    // The work replaces the symlink `link` with a directory holding `out.txt`.
+    let head = fx.work_with("w1", |wt| {
+        git(wt, &["rm", "-q", "link"]);
+        std::fs::create_dir(wt.join("link")).unwrap();
+        std::fs::write(wt.join("link/out.txt"), "tracked").unwrap();
+        git(wt, &["add", "link/out.txt"]);
+    });
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
+    );
+    assert_eq!(
+        std::fs::read_to_string(outside.join("keep.txt")).unwrap(),
+        "outside the root"
+    );
+    assert!(!outside.join("out.txt").exists());
+    assert!(fx.repo.join("link").is_symlink());
 }
