@@ -544,9 +544,20 @@ fn activity_id(raw: &str) -> Option<&str> {
     valid.then_some(raw)
 }
 
+/// Per-turn usage keys for Tamma's own chat turns (`orc-turn-<message id>`): they group usage
+/// for one turn and are not runs, so Activity never lists them as one.
+const ORC_TURN_RUN_PREFIX: &str = "orc-turn-";
+
 fn run_id(event: &StoredEvent, p: &Map<String, Value>) -> Option<String> {
-    string(p, &["runId", "run_id", "workflowId", "workflow_id"])
-        .or_else(|| tag(event, &["runId", "workflowId"]))
+    let real = |id: &&str| !id.starts_with(ORC_TURN_RUN_PREFIX);
+    ["runId", "run_id", "workflowId", "workflow_id"]
+        .iter()
+        .find_map(|key| string(p, &[key]).filter(real))
+        .or_else(|| {
+            ["runId", "workflowId"]
+                .iter()
+                .find_map(|key| tag(event, &[key]).filter(real))
+        })
         .and_then(activity_id)
         .map(str::to_owned)
 }
@@ -2516,6 +2527,31 @@ mod tests {
             payload,
             tags: Vec::new(),
         }
+    }
+
+    #[test]
+    fn per_turn_usage_keys_are_not_runs() {
+        let id = |payload: Value, tags: &[(&str, &str)]| {
+            let mut e = stored("COST.TURN.RECORDED", payload);
+            e.tags = tags
+                .iter()
+                .map(|(k, v)| tamma_core::Tag {
+                    key: (*k).into(),
+                    value: (*v).into(),
+                })
+                .collect();
+            run_id(&e, e.payload.as_object().unwrap())
+        };
+        assert_eq!(id(json!({"run_id": "orc-turn-m1"}), &[]), None);
+        assert_eq!(
+            id(
+                json!({"runId": "orc-turn-m1", "workflowId": "orc-shop"}),
+                &[]
+            ),
+            Some("orc-shop".into())
+        );
+        assert_eq!(id(json!({}), &[("workflowId", "orc-turn-m1")]), None);
+        assert_eq!(id(json!({"run_id": "wf-7"}), &[]), Some("wf-7".into()));
     }
 
     fn payload(extra: Value) -> Value {

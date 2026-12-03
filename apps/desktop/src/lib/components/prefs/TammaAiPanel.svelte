@@ -17,6 +17,7 @@
   import { i18n } from "../../i18n/i18n.svelte";
   import type { MessageKey } from "../../i18n/catalog.en";
   import { isCompletionAllDone } from "../../workflows/completion";
+  import BrainWaitCard from "../canvas/BrainWaitCard.svelte";
   import RunCompletionCard from "../canvas/RunCompletionCard.svelte";
   import LegalLinks from "../legal/LegalLinks.svelte";
   import TammaAiSentNotice from "../legal/TammaAiSentNotice.svelte";
@@ -27,6 +28,13 @@
   });
 
   const st = $derived(tammaAi.status);
+  // Countdown clock for the wait cards.
+  let now = $state(Date.now());
+  $effect(() => {
+    if (tammaAi.waits.length === 0) return;
+    const t = setInterval(() => (now = Date.now()), 1000);
+    return () => clearInterval(t);
+  });
   const paid = $derived(st?.enabled ?? false);
   const login = $derived(tammaAi.login);
   const verifyLink = $derived(login?.verificationUriComplete ?? login?.verificationUri ?? null);
@@ -143,6 +151,14 @@
       {/if}
     </div>
 
+    {#if st.signedIn && tammaAi.waits.length > 0}
+      <div data-testid="tamma-ai-waits">
+        {#each tammaAi.waits as wait (wait.runId + "/" + wait.waitId)}
+          <BrainWaitCard {wait} {now} onRespond={(choice, answer) => tammaAi.respond(wait, choice, answer)} />
+        {/each}
+      </div>
+    {/if}
+
     {#if st.signedIn && tammaAi.lastRun}
       {@const run = tammaAi.lastRun}
       {@const completion =
@@ -157,7 +173,8 @@
         run.status === "retired" ||
         run.status === "escalated" ||
         run.status === "running" ||
-        run.status === "awaiting_children"}
+        run.status === "awaiting_children" ||
+        run.status === "awaiting_human"}
       {@const allDone = !runBlocked && isCompletionAllDone(completion)}
       {@const completionNotFinished = !runBlocked && completion?.verdict === "not_finished"}
       <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">

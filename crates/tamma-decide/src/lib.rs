@@ -175,6 +175,15 @@ pub trait DecisionEngine: Debug + Send + Sync {
         None
     }
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation;
+    /// Asks Jev an abstract reasoning question for the orchestrator (`jev.decide`) and records
+    /// its usage as a `jev` row under `usage`. Engines without Jev answer `Unavailable`.
+    fn reason(
+        &self,
+        _request: &ReasoningRequest,
+        _usage: &UsageScope,
+    ) -> Result<ReasoningAnswer, ReasoningError> {
+        Err(ReasoningError::Unavailable("no_engine".into()))
+    }
     fn noul(&self, batch: &Evaluation, name: &str) -> Option<f64> {
         batch.noul(name)
     }
@@ -211,6 +220,11 @@ mod policy;
 pub use policy::{DecisionSettings, PointPolicy, RoleModelPair};
 mod jev;
 pub use jev::{Candidate, JevEngine, KeyCheckOutcome};
+mod reasoning;
+pub use reasoning::{
+    check_abstract, ReasoningAnswer, ReasoningError, ReasoningRequest, ReasoningState, UsageScope,
+    REASONING_POINT_ID,
+};
 pub mod decision;
 pub mod env_floor;
 pub mod matrix;

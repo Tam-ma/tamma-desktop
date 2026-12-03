@@ -265,7 +265,8 @@ pub fn document() -> Value {
             "visual_verify": "auto",
             "setup": "",
             "setup_env": [],
-            "thread_mode": "worktree"
+            "thread_mode": "worktree",
+            "jev_reasoning": false
         },
         "config": {
             "autonomy": 75,

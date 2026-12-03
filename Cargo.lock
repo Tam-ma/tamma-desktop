@@ -3354,6 +3354,7 @@ dependencies = [
  "indexmap",
  "rand 0.9.5",
  "rcgen",
+ "regex",
  "rustls",
  "serde",
  "serde_json",

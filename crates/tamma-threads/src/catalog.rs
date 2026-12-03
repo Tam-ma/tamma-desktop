@@ -310,7 +310,14 @@ impl Threads {
 
     pub fn workflow_project_config(&self, repo: &Path) -> Result<Value> {
         let inputs = self.inputs(Some(repo))?;
-        let mut project = config::resolve(&inputs).value["project"].clone();
+        let resolved = config::resolve(&inputs);
+        let mut project = resolved.value["project"].clone();
+        // Jev reasoning sends model-written text to a paid service, so only Tamma-owned runtime
+        // config can switch it on, never a file a cloned repository commits; fails closed.
+        project["jev_reasoning"] = json!(
+            !resolved.has_errors()
+                && runtime_value(&inputs.runtime, "project.jev_reasoning") == Some(&json!(true))
+        );
         project["confirmed_commands"] = json!(inputs
             .runtime
             .iter()

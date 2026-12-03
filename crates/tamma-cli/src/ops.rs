@@ -1195,6 +1195,51 @@ fn read_seat_value(from_stdin: bool) -> Result<zeroize::Zeroizing<String>, CliEr
     Ok(trimmed)
 }
 
+/// Largest answer text `tamma ai run respond` reads (Tamma AI accepts 4000 characters).
+const MAX_ANSWER_BYTES: u64 = 16 * 1024;
+
+/// Reads the answer text for `tamma ai run respond` from a file or stdin (never from argv).
+fn read_answer(
+    file: Option<&Path>,
+    from_stdin: bool,
+) -> Result<Option<zeroize::Zeroizing<String>>, CliError> {
+    use std::io::Read as _;
+    let mut buf = zeroize::Zeroizing::new(String::new());
+    match (file, from_stdin) {
+        (Some(path), _) => {
+            std::fs::File::open(path)
+                .and_then(|f| f.take(MAX_ANSWER_BYTES + 1).read_to_string(&mut buf))
+                .map_err(|e| CliError::usage(format!("reading the answer file: {e}")))?;
+        }
+        (None, true) => {
+            std::io::stdin()
+                .take(MAX_ANSWER_BYTES + 1)
+                .read_to_string(&mut buf)
+                .map_err(|e| CliError::usage(format!("reading stdin: {e}")))?;
+        }
+        (None, false) => return Ok(None),
+    }
+    if buf.len() as u64 > MAX_ANSWER_BYTES {
+        return Err(CliError::usage("the answer is too long"));
+    }
+    let trimmed = zeroize::Zeroizing::new(buf.trim().to_owned());
+    Ok((!trimmed.is_empty()).then_some(trimmed))
+}
+
+fn pending_rows(pending: &[Value]) -> String {
+    table_of(
+        pending,
+        &[
+            ("RUN", &["run_id"]),
+            ("WAIT", &["wait_id"]),
+            ("KIND", &["kind"]),
+            ("STAGE", &["stage_id"]),
+            ("ACTION", &["action_key"]),
+        ],
+        "nothing is waiting",
+    )
+}
+
 fn run_rows(runs: &[Value]) -> String {
     table_of(
         runs,
@@ -1213,7 +1258,7 @@ fn run_rows(runs: &[Value]) -> String {
 
 fn run_exit(status: &str) -> Exit {
     match status {
-        "completed" | "running" | "awaiting_children" => Exit::Ok,
+        "completed" | "running" | "awaiting_children" | "awaiting_human" => Exit::Ok,
         "escalated" => Exit::Governance,
         "suspended" => Exit::Unavailable,
         "cancelled" => Exit::Interrupted,
@@ -1489,6 +1534,82 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                     format!("{} is not running", format::clean(run_id))
                 };
                 Ok(Outcome::ok("ai.run.cancel", v, human))
+            }
+            AiRunAction::Pending { run_id } => {
+                let mut p = json!({});
+                if let Some(id) = run_id {
+                    p["run_id"] = json!(id);
+                }
+                let v = s.client.call("brain.run.pending", p).await?;
+                let pending = array(&v, "pending");
+                let mut human = pending_rows(&pending);
+                for p in &pending {
+                    let _ = write!(
+                        human,
+                        "\n\n{} · {}\n{}",
+                        cell(p, &["wait_id"]),
+                        cell(p, &["kind"]),
+                        format::clean(p["question"].as_str().unwrap_or_default())
+                    );
+                    for o in array(p, "options") {
+                        let _ =
+                            write!(human, "\n  {}  {}", cell(&o, &["id"]), cell(&o, &["label"]));
+                    }
+                }
+                Ok(Outcome::ok("ai.run.pending", v, human))
+            }
+            AiRunAction::Respond {
+                run_id,
+                wait_id,
+                choice,
+                answer_file,
+                answer_stdin,
+                answered_by,
+            } => {
+                crate::governance::refuse_agent_session("answer a Tamma AI question or approval")?;
+                let answer = read_answer(answer_file.as_deref(), *answer_stdin)?;
+                let mut p = json!({
+                    "run_id": run_id,
+                    "wait_id": wait_id,
+                    "choice": choice,
+                    "answered_by": match answered_by {
+                        crate::cli::AnsweredByArg::User => "user",
+                        crate::cli::AnsweredByArg::Auto => "auto",
+                    },
+                });
+                if let Some(a) = &answer {
+                    p["answer"] = json!(a.as_str());
+                }
+                drop(answer);
+                let res = s.client.call("brain.run.respond", p).await;
+                let v = res?;
+                let human = format!(
+                    "answered {} on {} with {}",
+                    format::clean(wait_id),
+                    format::clean(run_id),
+                    format::clean(choice)
+                );
+                Ok(Outcome::ok("ai.run.respond", v, human))
+            }
+            AiRunAction::Events { run_id, after } => {
+                let mut p = json!({"run_id": run_id});
+                if let Some(a) = after {
+                    p["after_seq"] = json!(a);
+                }
+                let v = s.client.call("brain.run.events", p).await?;
+                let human = table_of(
+                    &array(&v, "events"),
+                    &[
+                        ("SEQ", &["seq"]),
+                        ("KIND", &["kind"]),
+                        ("STAGE", &["stage_id", "to_stage"]),
+                        ("ACTION", &["action_key"]),
+                        ("OUTCOME", &["action_outcome", "outcome"]),
+                        ("WAIT", &["wait_id"]),
+                    ],
+                    "no events",
+                );
+                Ok(Outcome::ok("ai.run.events", v, human))
             }
         },
     }

@@ -88,7 +88,9 @@ impl JevEngine {
         if point.mode == DecisionMode::Off {
             return Err("point_off");
         }
-        if (!POINT_IDS.contains(&point.id.as_str()) && point.id != DECISION_MODULE_POINT_ID)
+        if (!POINT_IDS.contains(&point.id.as_str())
+            && point.id != DECISION_MODULE_POINT_ID
+            && point.id != REASONING_POINT_ID)
             || point.questions.is_empty()
             || point.questions.len() > 128
         {
