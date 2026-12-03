@@ -15,7 +15,7 @@
 //! | `provider.quota.snapshot` / `probe` / `redeem` | 3-tier usage, quiet probes, explicit idempotent credit redemption (D3-3) |
 //! | `provider.routing.chain.set` / `remove` / `simulate` / `select` | Ordered chains, tiers, policies, admission and a person's one-turn pick (D3-4) |
 //! | `provider.routing.switching.set` | "When one runs out" settings on every chain, never touching rankings |
-//! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with the suggested order when none is saved |
+//! | `provider.roles.get` / `set` | Each kind of work (role) and its ranked accounts and models, with a suggested ranking per role (`suggested_by_role`, from signed-in accounts and the models they list) |
 //! | `provider.turn.run` | Fenced dispatch with automatic failover, handoff and budget admission (blocking, unchanged) |
 //! | `provider.account.setup.check` | Explicit binary / profile / auth / endpoint check with ToS-safe setup steps (Wave 13D) |
 //! | `provider.account.login.start` / `status` / `cancel` | Official sign-in in the isolated profile, tracked as `pending` / `completed` / `failed` / `cancelled` |

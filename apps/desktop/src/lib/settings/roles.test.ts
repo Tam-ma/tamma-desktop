@@ -11,6 +11,7 @@ import {
   reorderByKey,
   setEntryModel,
   suggestedRankings,
+  suggestionFor,
   WORK_ROLE_IDS,
 } from "./roles";
 import { RolesPrompt, ROLES_PAGE } from "./rolesPrompt.svelte";
@@ -98,6 +99,26 @@ describe("roles", () => {
     expect(suggested[0]!.entries).toEqual([claude, codex]);
     expect(changedRoles(view, { chat: [claude], developer: [codex, claude] })).toEqual([]);
     expect(changedRoles(view, { chat: [claude], developer: [claude, codex] })).toEqual([{ role: "developer", entries: [claude, codex] }]);
+  });
+});
+
+describe("suggestions per role", () => {
+  const opus = { instance_id: "claude-1", model: "opus" };
+
+  it("reads each role's suggestion, and falls back to the signed-in order without one", () => {
+    const view = parseRolesView(
+      raw({}, { suggested_by_role: { developer: { entries: [opus, claude], specific: true, label: "Opus 5.5", reason: "Close behind" }, pilot: { entries: [codex] } } }),
+    );
+    expect(suggestionFor(view, "developer")).toEqual({ entries: [opus, claude], specific: true, label: "Opus 5.5", reason: "Close behind" });
+    expect(suggestionFor(view, "tester")).toEqual({ entries: [claude, codex], specific: false, label: null, reason: null });
+    expect(Object.keys(view.suggestedByRole)).toEqual(["developer"]);
+  });
+
+  it("saves each unset role's own suggestion and never a saved role", () => {
+    const view = parseRolesView(raw({ developer: [codex] }, { suggested_by_role: Object.fromEntries(WORK_ROLE_IDS.map((id) => [id, { entries: [opus], specific: true }])) }));
+    const rankings = suggestedRankings(view);
+    expect(rankings.map((r) => r.role)).toEqual(WORK_ROLE_IDS.filter((id) => id !== "developer"));
+    expect(rankings.every((r) => r.entries[0]!.model === "opus")).toBe(true);
   });
 });
 

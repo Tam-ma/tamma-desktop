@@ -3,7 +3,11 @@
   and models. The first one that can take the work does it; the next takes over when it runs
   out of quota, is signed out or keeps failing. Reorder by dragging or with the arrow keys
   (Home / End jump to the ends). Each entry's model is changed in place with its own picker;
-  "Add account or model" asks for the account, then its model. A role's allow / deny rules
+  "Add account or model" asks for the account, then its model. Every model carries its cost
+  mark ($ / $$ / $$$, see `usage/costMark.ts`). Each role shows what Tamma suggests for it
+  (from the signed-in accounts and the models they list): "Use" puts it in the role's list, to
+  save like any other change; "Use all suggestions" saves them for the roles with no ranking
+  yet, never touching a saved one. A role's allow / deny rules
   are edited here too ("Edit rules"), and saved with its list to every step of the role.
 -->
 <script lang="ts">
@@ -21,6 +25,7 @@
     effectiveEntries,
     entryKey,
     entryLabel,
+    hasSuggestions,
     modelOptions,
     moveEntry,
     parseRolesView,
@@ -29,11 +34,13 @@
     roleNameKey,
     setEntryModel,
     suggestedRankings,
+    suggestionFor,
     type RoleRules,
     type RolesView,
     type WorkRoleId,
   } from "../../settings/roles";
   import { daemon } from "../../stores/daemon.svelte";
+  import { costMark, type CostMark } from "../../usage/costMark";
   import Icon from "../primitives/Icon.svelte";
 
   let view = $state<RolesView | null>(null);
@@ -74,10 +81,20 @@
   const addable = (entries: readonly SettingsEntry[]) =>
     accountChoices(choices).filter((a) => defaultModelOffered(a.instance_id, choices, entries) || modelOptions(a.instance_id, choices, entries).length > 0);
   const message = (cause: unknown) => (cause instanceof Error ? cause.message : String(cause));
+  /** The cost mark of `model` on an account (`""`: its default model). */
+  function cost(instanceId: string, model: string): CostMark {
+    const exact = choices.find((c) => c.instance_id === instanceId && c.model === model);
+    const billing = (exact ?? choices.find((c) => c.instance_id === instanceId))?.billing;
+    return costMark(exact?.price, { subscription: billing === "subscription" }, (key, params) => i18n.t(key, params));
+  }
+  /** "opus $$"; a model without a known price keeps its bare name. */
+  const marked = (name: string, mark: CostMark) => (mark.mark ? `${name} ${mark.mark}` : name);
+  const sameList = (a: readonly SettingsEntry[], b: readonly SettingsEntry[]) =>
+    a.length === b.length && a.every((e, i) => entryKey(e) === entryKey(b[i]!));
 
   function reset(next: RolesView): void {
     view = next;
-    draft = Object.fromEntries(next.roles.map((r) => [r.id, effectiveEntries(r, next.suggested)]));
+    draft = Object.fromEntries(next.roles.map((r) => [r.id, effectiveEntries(r, suggestionFor(next, r.id).entries)]));
     rulesDraft = Object.fromEntries(next.roles.map((r) => [r.id, { allow: [...(r.rules?.allow ?? [])], deny: [...(r.rules?.deny ?? [])] }]));
   }
 
@@ -174,6 +191,12 @@
     void focusIn(`[data-testid="role-${role}-add"]`);
   }
 
+  /** Puts a role's suggestion in its list; saving keeps it, like any other change. */
+  function useSuggestion(role: WorkRoleId, entries: readonly SettingsEntry[]): void {
+    setRole(role, entries.map((e) => ({ instance_id: e.instance_id, model: e.model })));
+    announcement = i18n.t("roles.suggestedUsed", { role: roleName(role) });
+  }
+
   /** Changes one entry's model where it stands: same position, same account. */
   function changeModel(role: WorkRoleId, index: number, model: string): void {
     const entries = draft[role] ?? [];
@@ -241,8 +264,9 @@
     {#if view.needsRanking}
       <section class="card flex flex-wrap items-center justify-between gap-3 border-warn/40 bg-warn/10 p-3" data-testid="roles-needs-ranking" role="status">
         <p class="text-xs text-warn">{i18n.t("roles.prompt.banner")}</p>
-        {#if view.suggested.length}
-          <button type="button" class="btn btn-sm btn-primary" disabled={saving} onclick={() => view && void persist(suggestedRankings(view))}>{i18n.t("roles.prompt.useForUnset")}</button>
+        {#if hasSuggestions(view)}
+          <!-- Saves the suggestions of the roles with no ranking only. -->
+          <button type="button" class="btn btn-sm btn-primary" disabled={saving} data-testid="roles-use-all" onclick={() => view && void persist(suggestedRankings(view))}>{i18n.t("roles.useAllSuggestions")}</button>
         {/if}
       </section>
     {/if}
@@ -251,6 +275,7 @@
       {@const entries = draft[row.id] ?? []}
       {@const listId = `roles-${row.id}-list`}
       {@const accounts = addable(entries)}
+      {@const suggestion = suggestionFor(view, row.id)}
       <section class="card flex flex-col gap-2 p-4" data-testid="role-{row.id}">
         <header class="flex flex-wrap items-baseline justify-between gap-2">
           <div class="min-w-0">
@@ -302,6 +327,31 @@
             {/each}
           </div>
         {/if}
+        {#if suggestion.entries.length}
+          {@const top = suggestion.entries[0]!}
+          {@const mark = cost(top.instance_id, top.model)}
+          <div class="flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-surface-2 px-2 py-1.5 text-xs" data-testid="role-{row.id}-suggested">
+            <span class="font-medium text-muted">{i18n.t("roles.suggested")}</span>
+            <span class="min-w-0 flex-1" data-testid="role-{row.id}-suggestion">
+              {#if suggestion.specific}
+                <span class="font-medium" title={mark.tooltip}>{suggestion.label ?? (top.model || defaultModel)}</span>
+                · {account(top)}
+                {#if mark.mark}· <span title={mark.tooltip} data-testid="cost-mark">{mark.mark}</span>{/if}
+                {#if suggestion.reason}<span class="text-muted"> — {suggestion.reason}</span>{/if}
+              {:else}
+                <span class="text-muted">{i18n.t("roles.noSpecificSuggestion")}</span> · <span title={mark.tooltip}>{marked(label(top), mark)}</span>
+              {/if}
+            </span>
+            <button
+              type="button"
+              class="btn btn-sm"
+              aria-label={i18n.t("roles.suggestedUseFor", { role: roleName(row.id) })}
+              data-testid="role-{row.id}-use-suggestion"
+              disabled={sameList(entries, suggestion.entries)}
+              onclick={() => useSuggestion(row.id, suggestion.entries)}
+            >{i18n.t("roles.suggestedUse")}</button>
+          </div>
+        {/if}
         {#if row.id === "reviewer"}<p class="text-xs text-muted">{i18n.t("roles.reviewer.rule")}</p>{/if}
         {#if !row.saved}<p class="text-xs text-warn" data-testid="role-{row.id}-unset">{i18n.t("roles.notSet")}</p>{/if}
         {#if row.olderOrders.length}<p class="text-xs text-muted" data-testid="role-{row.id}-older">{i18n.t("roles.older")}</p>{/if}
@@ -335,13 +385,18 @@
               <select
                 class="field !h-6 !w-auto max-w-[14rem] !px-1.5 text-xs"
                 aria-label={i18n.t("roles.modelOf", { name: account(entry) })}
+                title={cost(entry.instance_id, entry.model).tooltip}
                 data-testid="role-entry-model"
                 value={MODEL + entry.model}
                 onchange={(e) => changeModel(row.id, index, e.currentTarget.value.slice(MODEL.length))}
               >
-                {#if defaultModelOffered(entry.instance_id, choices, entries, entry.model)}<option value={MODEL}>{i18n.t("roles.defaultModelOption")}</option>{/if}
+                {#if defaultModelOffered(entry.instance_id, choices, entries, entry.model)}
+                  {@const mark = cost(entry.instance_id, "")}
+                  <option value={MODEL} title={mark.tooltip}>{marked(i18n.t("roles.defaultModelOption"), mark)}</option>
+                {/if}
                 {#each models as m (m)}
-                  <option value={MODEL + m}>{m}</option>
+                  {@const mark = cost(entry.instance_id, m)}
+                  <option value={MODEL + m} title={mark.tooltip}>{marked(m, mark)}</option>
                 {/each}
               </select>
               {#if ruled}<span class="chip !h-5 text-2xs text-warn">{i18n.t("roles.ruled")}</span>{/if}
@@ -378,9 +433,13 @@
                 onchange={(e) => { const v = e.currentTarget.value; if (v.startsWith(MODEL)) add(row.id, picked, v.slice(MODEL.length)); }}
               >
                 <option value="" disabled>{i18n.t("roles.pickModel")}</option>
-                {#if defaultModelOffered(picked, choices, entries)}<option value={MODEL}>{i18n.t("roles.defaultModelOption")}</option>{/if}
+                {#if defaultModelOffered(picked, choices, entries)}
+                  {@const mark = cost(picked, "")}
+                  <option value={MODEL} title={mark.tooltip}>{marked(i18n.t("roles.defaultModelOption"), mark)}</option>
+                {/if}
                 {#each modelOptions(picked, choices, entries) as m (m)}
-                  <option value={MODEL + m}>{m}</option>
+                  {@const mark = cost(picked, m)}
+                  <option value={MODEL + m} title={mark.tooltip}>{marked(m, mark)}</option>
                 {/each}
               </select>
             {/if}

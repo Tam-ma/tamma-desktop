@@ -397,7 +397,7 @@ impl<'a> Authors<'a> {
 }
 
 /// How independent `account` running `model` is from the known authors (ordering only).
-fn class_of(
+pub(crate) fn class_of(
     account: &ProviderInstance,
     model: &str,
     authors: &[Author<'_>],
