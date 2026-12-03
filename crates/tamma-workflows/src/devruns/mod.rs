@@ -296,7 +296,9 @@ impl DevBackend for LocalBackend {
                 if s.stage != stage_id || s.steps + 1 != step_seq || s.pending.is_some() {
                     return Self::stale(Self::advance_debug(&s));
                 }
-                Self::advance_debug(&s.advance(Some(receipt), now_ms))
+                // A receipt outside the cell's limits reads as unreadable (a failed step).
+                let valid = debug::receipt_valid(receipt);
+                Self::advance_debug(&s.advance(valid.then_some(receipt), now_ms))
             }
             Kind::Coding => {
                 let s: coding::State = serde_json::from_str(token).map_err(|_| unreadable())?;

@@ -450,7 +450,7 @@ fn script_debug_hunt(agent: &ScriptedDevAgent, root_cause: &str) {
         Kind::Debug,
         debug::EXPERIMENT,
         json!({"status": "succeeded", "document": "Printed greet(): HI.", "instrumentation_added": false,
-            "results": [{"id": "r0h1", "prediction": "prints HI", "variables": 1, "result": "confirmed", "evidence": "printed HI"}]}),
+            "results": [{"id": "h1", "prediction": "prints HI", "variables": 1, "result": "confirmed", "evidence": "printed HI"}]}),
     );
     agent.on(
         Kind::Debug,
@@ -587,7 +587,7 @@ fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected(
         Kind::Debug,
         debug::EXPERIMENT,
         json!({"status": "succeeded", "document": "One null row reproduces the panic.", "instrumentation_added": false,
-            "results": [{"id": "r0h1", "prediction": "a null name panics", "variables": 1, "result": "confirmed", "evidence": "panic at export.rs"}]}),
+            "results": [{"id": "h1", "prediction": "a null name panics", "variables": 1, "result": "confirmed", "evidence": "panic at export.rs"}]}),
     );
     a.on(
         Kind::Debug,
@@ -714,7 +714,7 @@ fn no_root_cause_waits_for_the_person_across_a_restart() {
             Kind::Debug,
             debug::EXPERIMENT,
             json!({"status": "succeeded", "document": "Ruled out.", "instrumentation_added": false,
-                "results": [{"id": format!("r{round}h1"), "prediction": "it fails", "variables": 1, "result": "ruled_out"}]}),
+                "results": [{"id": format!("h{}", round + 1), "prediction": "it fails", "variables": 1, "result": "ruled_out"}]}),
         );
     }
     let id = wf

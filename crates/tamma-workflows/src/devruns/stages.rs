@@ -576,8 +576,10 @@ fn read_debug(stage: &str, round: u32, v: &Value, r: &mut StepReceipt, out: &mut
                 .collect();
             hs.sort_by_key(|(rank, _)| *rank);
             let mut refs = Vec::new();
+            // The cell's opaque ids (`h1`…`h99`), numbered on across rounds.
+            let before = f.hypotheses.len();
             for (i, (_, h)) in hs.into_iter().take(debug::MAX_HYPOTHESES).enumerate() {
-                let id = format!("r{round}h{}", i + 1);
+                let id = format!("h{}", (before + i + 1).min(99));
                 let rank = u32::try_from(i + 1).unwrap_or(u32::MAX);
                 f.hypotheses.push(HypothesisNote {
                     id: id.clone(),

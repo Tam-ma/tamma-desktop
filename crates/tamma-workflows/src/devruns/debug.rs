@@ -98,6 +98,97 @@ pub const EVIDENCE_STAGES: &[&str] = &[
     VERIFY,
 ];
 
+/// Whether a hypothesis id is the cell's opaque `h1`…`h99`.
+pub fn is_hypothesis_id(id: &str) -> bool {
+    id.strip_prefix('h')
+        .is_some_and(|n| (1..=2).contains(&n.len()) && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether a receipt is inside the cell's limits (`DesktopDebugPolicy.ReceiptJsonFor`: the
+/// server answers `400` otherwise): closed values only, opaque ids, bounded lists.
+pub fn receipt_valid(receipt: &StepReceipt) -> bool {
+    if receipt
+        .documents
+        .iter()
+        .any(|d| !super::receipt::is_sha256(&d.sha256))
+    {
+        return false;
+    }
+    let Some(d) = &receipt.debug else {
+        return true;
+    };
+    let closed =
+        |v: &Option<String>, allowed: &[&str]| v.as_deref().is_none_or(|x| allowed.contains(&x));
+    let question_ok = |q: &WireQuestion| {
+        !q.text.trim().is_empty()
+            && q.text.chars().count() <= crate::requirements::policy::MAX_QUESTION_CHARS
+            && q.id.as_deref().is_none_or(|id| {
+                (1..=32).contains(&id.len())
+                    && id
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            })
+            && q.options.len() <= MAX_OPTIONS
+            && q.options.iter().all(|o| {
+                !o.trim().is_empty()
+                    && o.chars().count() <= crate::requirements::policy::MAX_OPTION_CHARS
+            })
+    };
+    let check_codes: Vec<&str> = [GATHER, INSTRUMENT, REPRODUCE, FIX, VERIFY]
+        .iter()
+        .filter_map(|s| required_checks(s))
+        .flat_map(|(report, _)| report.iter().copied())
+        .collect();
+    let hypotheses_ok = d.hypotheses.as_ref().is_none_or(|hs| {
+        let mut ids: Vec<&str> = hs.iter().map(|h| h.id.as_str()).collect();
+        let mut ranks: Vec<u32> = hs.iter().map(|h| h.rank).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ranks.sort_unstable();
+        ranks.dedup();
+        hs.len() <= MAX_HYPOTHESES
+            && ids.len() == hs.len()
+            && ranks.len() == hs.len()
+            && hs.iter().all(|h| {
+                is_hypothesis_id(&h.id)
+                    && (1..=u32::try_from(MAX_HYPOTHESES).unwrap_or(u32::MAX)).contains(&h.rank)
+            })
+    });
+    let results_ok = d.results.as_ref().is_none_or(|rs| {
+        rs.len() <= MAX_HYPOTHESES
+            && rs.iter().all(|r| {
+                is_hypothesis_id(&r.id)
+                    && RESULTS.contains(&r.result.as_str())
+                    && r.variables <= 100
+            })
+    });
+    closed(&d.verdict, &["ready", "clarify"])
+        && closed(&d.environment, ENVIRONMENTS)
+        && d.questions
+            .as_ref()
+            .is_none_or(|qs| qs.len() <= MAX_QUESTIONS && qs.iter().all(question_ok))
+        && hypotheses_ok
+        && results_ok
+        && d.masking.as_ref().is_none_or(|ms| {
+            ms.len() <= MASKING_CODES.len()
+                && ms.iter().all(|m| MASKING_CODES.contains(&m.as_str()))
+        })
+        && d.checks.as_ref().is_none_or(|cs| {
+            cs.len() <= check_codes.len()
+                && cs.iter().all(|c| {
+                    check_codes.contains(&c.check.as_str())
+                        && CHECK_STATUSES.contains(&c.status.as_str())
+                        && c.commands <= 1000
+                })
+        })
+        && closed(&d.evidence, &["enough", "thin"])
+        && closed(&d.instrumentation, &["removed", "kept"])
+        && d.sections.as_ref().is_none_or(|ss| {
+            ss.len() <= ROOT_CAUSE_SECTIONS.len()
+                && ss.iter().all(|x| ROOT_CAUSE_SECTIONS.contains(&x.as_str()))
+        })
+}
+
 /// The checks a stage must report, and which of them must have run (`done` or `failed`).
 pub fn required_checks(stage: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     Some(match stage {
@@ -1069,6 +1160,7 @@ fn brief_for(s: &State) -> String {
 mod tests {
     use super::super::receipt::{DebugCheck, DebugReceipt, HypothesisRef, Status};
     use super::*;
+    use serde_json::Value;
 
     fn doc(kind: DocKind) -> DocSummary {
         DocSummary::of(kind, "evidence text")
@@ -1386,5 +1478,41 @@ mod tests {
         let blocked =
             State::initial(0).advance(Some(&StepReceipt::with_status(Status::Blocked)), 0);
         assert_eq!(blocked.reason_code.as_deref(), Some("blocked"));
+    }
+
+    #[test]
+    fn receipts_outside_the_cells_limits_are_refused() {
+        let with = |d: Value| {
+            let mut r = StepReceipt::succeeded();
+            r.debug = serde_json::from_value(d).ok();
+            receipt_valid(&r)
+        };
+        assert!(with(
+            json!({"hypotheses": [{"id": "h1", "rank": 1}, {"id": "h12", "rank": 2}]})
+        ));
+        // Ids are the opaque h1..h99: no text rides in them.
+        assert!(!with(json!({"hypotheses": [{"id": "r0h1", "rank": 1}]})));
+        assert!(!with(
+            json!({"results": [{"id": "h100", "result": "confirmed"}]})
+        ));
+        assert!(!with(
+            json!({"hypotheses": [{"id": "h1", "rank": 1}, {"id": "h1", "rank": 2}]})
+        ));
+        assert!(!with(json!({"environment": "laptop"})));
+        assert!(!with(json!({"masking": ["hid_it"]})));
+        assert!(!with(
+            json!({"checks": [{"check": "vibes", "status": "done", "commands": 1}]})
+        ));
+        assert!(!with(
+            json!({"questions": [{"id": "a b", "text": "Which?"}]})
+        ));
+        let mut bad_doc = StepReceipt::succeeded();
+        bad_doc.documents.push(DocSummary {
+            kind: DocKind::Other,
+            sha256: "not-a-hash".into(),
+            byte_len: 1,
+            summary: String::new(),
+        });
+        assert!(!receipt_valid(&bad_doc));
     }
 }
