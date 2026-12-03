@@ -918,8 +918,13 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
     // Only a plain HTML/CSS project, with no component files or no design tokens, is grounded
     // by the class, id and element names and selector/property pairs its cited files declare.
     // A project that has components or tokens must reuse those.
-    let plain_components = project_components.is_empty();
-    let plain_tokens = project_tokens.is_empty();
+    // A cited file counts too: discovery reads only the first 64 KiB of each file and a
+    // bounded number of files, so it can miss tokens or components a cited file declares.
+    let plain_components = project_components.is_empty()
+        && !cited
+            .iter()
+            .any(|file| component_name(&file.relative).is_some());
+    let plain_tokens = project_tokens.is_empty() && cited_tokens.is_empty();
     let cited_markup = if plain_components || plain_tokens {
         CitedMarkup::from_files(
             cited
@@ -983,7 +988,8 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
             "Reuse the existing components found in this project.",
         ));
     }
-    let not_grounded_message = component_not_grounded_message(&project_components, &cited_markup);
+    let not_grounded_message =
+        component_not_grounded_message(plain_components, &project_components, &cited_markup);
     let mut grounded_names: BTreeSet<&str> = BTreeSet::new();
     for (index, component) in components.iter().enumerate() {
         let name = component.as_str().unwrap_or_default().trim();
@@ -1039,6 +1045,7 @@ fn validate_grounding(body: &Value, root: &Path, out: &mut Vec<Violation>) {
 }
 
 fn component_not_grounded_message(
+    plain_components: bool,
     project_components: &BTreeSet<String>,
     cited_markup: &CitedMarkup,
 ) -> String {
@@ -1049,7 +1056,7 @@ fn component_not_grounded_message(
             .collect::<Vec<_>>()
             .join(", ")
     };
-    if project_components.is_empty() {
+    if plain_components {
         let examples = cited_markup.examples(MAX_SUGGESTED_NAMES, suggestable);
         if examples.is_empty() {
             return NO_COMPONENT_FILES.into();
@@ -2193,5 +2200,76 @@ mod vanilla_markup_tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
         // The second token is past the per-file selector cap, so it is not grounded.
         assert_eq!(failures, vec!["UX_DESIGN.TOKEN_NOT_GROUNDED".to_owned()]);
+    }
+
+    #[test]
+    fn cited_tokens_past_the_discovery_cut_turn_selector_tokens_off() {
+        let root = tempfile::tempdir().unwrap();
+        let padding = format!("/* {} */\n", "x".repeat(70 * 1024));
+        std::fs::write(
+            root.path().join("styles.css"),
+            format!("{padding}:root {{ --ink: #222; }}\nbody {{ color: #222; }}\n"),
+        )
+        .unwrap();
+        assert!(design_tokens(&discover_project_evidence(root.path())).is_empty());
+        let mut body = json!({"designSystem": {
+            "sourceFiles": ["styles.css"],
+            "tokens": [{"name": "body color", "value": "#222"}],
+            "components": ["body"]
+        }});
+        let out = messages(root.path(), &body);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].code, "UX_DESIGN.TOKEN_NOT_GROUNDED");
+        assert!(!out[0].message.contains("body background"), "{out:?}");
+        body["designSystem"]["tokens"] = json!([{"name": "--ink", "value": "#222"}]);
+        assert_eq!(codes(root.path(), &body), Vec::<String>::new());
+    }
+
+    #[test]
+    fn cited_component_files_turn_markup_names_off() {
+        let root = tempfile::tempdir().unwrap();
+        // More design files than discovery reads, so it never sees the component.
+        for index in 0..MAX_DISCOVERY_FILES {
+            std::fs::write(root.path().join(format!("a{index:04}.css")), "").unwrap();
+        }
+        std::fs::create_dir(root.path().join("zz")).unwrap();
+        std::fs::write(
+            root.path().join("zz/Card.svelte"),
+            "<div class=\"card\"></div>",
+        )
+        .unwrap();
+        std::fs::write(root.path().join("zz/base.css"), ".card { padding: 0; }").unwrap();
+        assert!(project_components(&discover_project_evidence(root.path())).is_empty());
+        let body = json!({"designSystem": {
+            "sourceFiles": ["zz/Card.svelte", "zz/base.css"],
+            "tokens": [],
+            "components": ["card"]
+        }});
+        let out = messages(root.path(), &body);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert_eq!(out[0].code, "UX_DESIGN.COMPONENT_NOT_GROUNDED");
+        assert!(!out[0].message.contains("no component files"), "{out:?}");
+        assert!(!out[0].message.contains("`card`"), "{out:?}");
+    }
+
+    #[test]
+    fn no_accepted_names_list_when_none_can_be_suggested() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("Card Item.svelte"), "<div></div>").unwrap();
+        let body = json!({"designSystem": {
+            "sourceFiles": ["Card Item.svelte"],
+            "tokens": [],
+            "components": ["Invented"]
+        }});
+        let out = messages(root.path(), &body);
+        assert_eq!(out.len(), 1, "{out:?}");
+        assert!(
+            !out[0].message.contains("Accepted names include"),
+            "{out:?}"
+        );
+        assert!(
+            out[0].message.contains("component file you cite"),
+            "{out:?}"
+        );
     }
 }

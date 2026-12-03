@@ -92,27 +92,29 @@ fn string_end(chars: &[char], at: usize) -> usize {
     chars.len()
 }
 
-/// The index just past the `)` that closes the bracket opened at `at`, and whether it closed.
-/// Strings, escapes and nested `()`/`[]` are skipped over.
+/// The index just past the bracket that closes the `(` or `[` opened at `at`, and whether it
+/// closed. Strings, escapes and nested groups are skipped over; a closer that does not match
+/// the innermost open bracket is ignored, and inside `[…]` only `]` closes.
 fn group_end(chars: &[char], at: usize) -> (usize, bool) {
-    let mut depth = 0usize;
+    let mut open: Vec<char> = Vec::new();
     let mut index = at;
     while index < chars.len() {
-        match chars[index] {
-            '\\' => index += 2,
-            '"' | '\'' => index = string_end(chars, index),
-            '(' | '[' => {
-                depth += 1;
-                index += 1;
-            }
+        let ch = chars[index];
+        index += 1;
+        match ch {
+            '\\' => index += 1,
+            '"' | '\'' => index = string_end(chars, index - 1),
+            '(' | '[' if open.last() != Some(&'[') => open.push(ch),
             ')' | ']' => {
-                depth = depth.saturating_sub(1);
-                index += 1;
-                if depth == 0 {
-                    return (index, true);
+                let opener = if ch == ')' { '(' } else { '[' };
+                if open.last() == Some(&opener) {
+                    open.pop();
+                    if open.is_empty() {
+                        return (index, true);
+                    }
                 }
             }
-            _ => index += 1,
+            _ => {}
         }
     }
     (chars.len(), false)
@@ -368,6 +370,7 @@ fn url_end(chars: &[char], at: usize) -> usize {
     chars.len()
 }
 
+#[derive(Default)]
 struct StyleCaps {
     selectors: usize,
     declarations: usize,
@@ -378,12 +381,27 @@ impl Stylesheet {
     /// braces and comment markers inside them change nothing; `/* … */` comments (to the end
     /// of the text when unterminated) and, for SCSS and Less, `//` line comments are dropped.
     fn parse(content: &str, line_comments: bool, names: &mut MarkupNames<'_>) -> Self {
-        let chars: Vec<char> = without_bom(content).chars().collect();
         let mut sheet = Self::default();
-        let mut caps = StyleCaps {
-            selectors: 0,
-            declarations: 0,
-        };
+        let mut caps = StyleCaps::default();
+        sheet.parse_into(content, line_comments, &mut caps, names);
+        sheet
+    }
+
+    /// Adds one stylesheet's rules to this one, within the shared `caps`. `\r\n`, `\r` and
+    /// form feeds are read as newlines, as CSS does, so strings, escapes and `//` comments end
+    /// where they should.
+    fn parse_into(
+        &mut self,
+        content: &str,
+        line_comments: bool,
+        caps: &mut StyleCaps,
+        names: &mut MarkupNames<'_>,
+    ) {
+        let content = without_bom(content)
+            .replace("\r\n", "\n")
+            .replace(['\r', '\x0c'], "\n");
+        let chars: Vec<char> = content.chars().collect();
+        let sheet = self;
         let mut stack: Vec<Block> = Vec::new();
         let mut buffer = String::new();
         let mut index = 0;
@@ -416,17 +434,17 @@ impl Stylesheet {
                 '{' => {
                     let prelude = collapse_whitespace(&buffer);
                     buffer.clear();
-                    let block = sheet.open_block(&prelude, stack.last(), &mut caps, names);
+                    let block = sheet.open_block(&prelude, stack.last(), caps, names);
                     stack.push(block);
                     index += 1;
                 }
                 ';' => {
-                    sheet.declare(&buffer, stack.last(), &mut caps);
+                    sheet.declare(&buffer, stack.last(), caps);
                     buffer.clear();
                     index += 1;
                 }
                 '}' => {
-                    sheet.declare(&buffer, stack.last(), &mut caps);
+                    sheet.declare(&buffer, stack.last(), caps);
                     buffer.clear();
                     stack.pop();
                     index += 1;
@@ -437,7 +455,6 @@ impl Stylesheet {
                 }
             }
         }
-        sheet
     }
 
     fn open_block(
@@ -545,7 +562,7 @@ impl CitedMarkup {
                 let sheet = Stylesheet::parse(content, line_comments, &mut markup.names());
                 markup.sheets.push(sheet);
             } else if markup_file(path) {
-                markup.scan_html(content);
+                markup.scan_html(content, extension(path) == "xhtml");
             }
         }
         markup
@@ -560,10 +577,12 @@ impl CitedMarkup {
     }
 
     /// Reads the tag names and `class`/`id` attributes of real open tags. Comments,
-    /// declarations, closing tags and the text of raw-text elements are skipped; `<style>`
-    /// content goes to the stylesheet reader.
-    fn scan_html(&mut self, content: &str) {
+    /// declarations, closing tags, XHTML `CDATA` sections and the text of raw-text elements are
+    /// skipped; the content of every `<style>` block goes to one stylesheet with one set of caps.
+    fn scan_html(&mut self, content: &str, xhtml: bool) {
         let chars: Vec<char> = without_bom(content).chars().collect();
+        let mut styles = Stylesheet::default();
+        let mut style_caps = StyleCaps::default();
         let mut index = 0;
         let mut tags = 0usize;
         while index < chars.len() {
@@ -576,6 +595,11 @@ impl CitedMarkup {
                     find_from(&chars, index + 4, "-->", false).map_or(chars.len(), |end| end + 3);
                 continue;
             }
+            if xhtml && starts_with_at(&chars, index, "<![CDATA[", false) {
+                index =
+                    find_from(&chars, index + 9, "]]>", false).map_or(chars.len(), |end| end + 3);
+                continue;
+            }
             let next = chars.get(index + 1).copied().unwrap_or(' ');
             if matches!(next, '!' | '?' | '/') {
                 index = find_from(&chars, index + 1, ">", false).map_or(chars.len(), |end| end + 1);
@@ -585,21 +609,33 @@ impl CitedMarkup {
                 index += 1;
                 continue;
             }
-            tags += 1;
-            if tags > MAX_TAGS_PER_FILE {
-                return;
-            }
             let mut end = index + 1;
             while end < chars.len()
                 && (chars[end].is_ascii_alphanumeric() || matches!(chars[end], '-' | ':' | '_'))
             {
                 end += 1;
             }
+            // A tag name ends at whitespace, `>` or `/`; anything else (`<alice@example.com>`)
+            // is text.
+            if !chars
+                .get(end)
+                .is_some_and(|&ch| ch.is_whitespace() || ch == '>' || ch == '/')
+            {
+                index += 1;
+                continue;
+            }
+            tags += 1;
+            if tags > MAX_TAGS_PER_FILE {
+                break;
+            }
             let tag: String = chars[index + 1..end]
                 .iter()
                 .collect::<String>()
                 .to_ascii_lowercase();
-            let (after, class, id) = read_attributes(&chars, end);
+            // A tag left open at the end of the file grounds nothing.
+            let Some((after, class, id)) = read_attributes(&chars, end) else {
+                break;
+            };
             if !NON_UI_ELEMENTS.contains(&tag.as_str()) {
                 self.elements.insert(tag.clone());
                 if let Some(class) = class {
@@ -612,15 +648,16 @@ impl CitedMarkup {
             }
             index = after;
             if RAW_TEXT_ELEMENTS.contains(&tag.as_str()) {
-                let closing = format!("</{tag}");
-                let close = find_from(&chars, index, &closing, true).unwrap_or(chars.len());
+                let close = end_tag(&chars, index, &tag).unwrap_or(chars.len());
                 if tag == "style" {
                     let css: String = chars[index..close].iter().collect();
-                    let sheet = Stylesheet::parse(&css, false, &mut self.names());
-                    self.sheets.push(sheet);
+                    styles.parse_into(&css, false, &mut style_caps, &mut self.names());
                 }
                 index = find_from(&chars, close, ">", false).map_or(chars.len(), |end| end + 1);
             }
+        }
+        if !styles.rules.is_empty() {
+            self.sheets.push(styles);
         }
     }
 
@@ -693,16 +730,33 @@ impl MarkupNames<'_> {
     }
 }
 
+/// Where the end tag of raw-text element `tag` starts: `</tag` followed by whitespace, `>`,
+/// `/` or the end of the text, in any case. `</scripture>` does not end a `<script>`.
+fn end_tag(chars: &[char], from: usize, tag: &str) -> Option<usize> {
+    let opening = format!("</{tag}");
+    let length = opening.chars().count();
+    let mut index = from;
+    while let Some(start) = find_from(chars, index, &opening, true) {
+        let after = chars.get(start + length);
+        if after.is_none_or(|&ch| ch.is_whitespace() || ch == '>' || ch == '/') {
+            return Some(start);
+        }
+        index = start + 1;
+    }
+    None
+}
+
 /// Reads attributes from just after a tag name to just past the tag's `>`. Returns that index
-/// and the first `class` and `id` values. Values are taken whole: an id is never split.
-fn read_attributes(chars: &[char], from: usize) -> (usize, Option<String>, Option<String>) {
+/// and the first `class` and `id` values, or `None` when the tag never closes. Values are taken
+/// whole: an id is never split.
+fn read_attributes(chars: &[char], from: usize) -> Option<(usize, Option<String>, Option<String>)> {
     let mut class = None;
     let mut id = None;
     let mut index = from;
     while index < chars.len() {
         let ch = chars[index];
         if ch == '>' {
-            return (index + 1, class, id);
+            return Some((index + 1, class, id));
         }
         if ch.is_whitespace() || ch == '/' {
             index += 1;
@@ -760,7 +814,7 @@ fn read_attributes(chars: &[char], from: usize) -> (usize, Option<String>, Optio
             _ => {}
         }
     }
-    (chars.len(), class, id)
+    None
 }
 
 #[cfg(test)]
@@ -1032,5 +1086,110 @@ mod tests {
         html(&"<a ".repeat(200_000));
         html(&"<!--".repeat(200_000));
         assert!(started.elapsed() < std::time::Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_raw_text_element_ends_only_at_its_own_end_tag() {
+        let page = html("<script>x = \"</scripture><div class='ghost'>\";</script ><div class=\"real\"></div><style>.a { color: red; }</STYLE><p class=\"after-style\"></p>");
+        assert!(!page.has_component("ghost"));
+        assert!(page.has_component("real"));
+        assert!(page.has_component("a"));
+        assert!(page.has_component("after-style"));
+        let page = html("<script>const s = '<b class=\"ghost\">';</script");
+        assert!(!page.has_component("ghost"));
+    }
+
+    #[test]
+    fn mismatched_closers_do_not_end_a_group() {
+        for source in [
+            "div[data-x=a) .ghost] { color: red; }",
+            "li:nth-child(2n] .ghost) { color: red; }",
+            "a[title=\"(\"] , b[data-x=a) , .ghost] { color: red; }",
+        ] {
+            let sheet = css(source);
+            assert!(!sheet.has_component("ghost"), "{source}");
+            assert_eq!(values(&sheet, ".ghost color"), None, "{source}");
+        }
+        let sheet = css("li:nth-child(2n], .ghost) { color: red; }");
+        assert_eq!(
+            values(&sheet, "li:nth-child(2n], .ghost) color"),
+            Some(vec!["red".into()])
+        );
+        assert!(sheet.has_component("li"));
+        assert!(!sheet.has_component("ghost"));
+    }
+
+    #[test]
+    fn carriage_returns_and_form_feeds_are_newlines() {
+        let sheet = css(".a { content: \"x\\\r\ny\"; }\r\n.after { color: red; }");
+        assert!(sheet.has_component("after"));
+        assert_eq!(values(&sheet, ".after color"), Some(vec!["red".into()]));
+        assert_eq!(values(&sheet, ".a content"), Some(vec!["\"x\\ y\"".into()]));
+        for newline in ["\r", "\x0c", "\r\n"] {
+            let sheet = scss(&format!(
+                ".a {{ color: red; }} // .ghost {{ }}{newline}.b {{ color: blue; }}"
+            ));
+            assert!(sheet.has_component("b"), "{newline:?}");
+            assert!(!sheet.has_component("ghost"), "{newline:?}");
+            let sheet = css(&format!(
+                ".a {{ content: \"open{newline}; }} .b {{ color: blue; }}"
+            ));
+            assert!(sheet.has_component("b"), "{newline:?}");
+        }
+    }
+
+    #[test]
+    fn double_slashes_are_not_comments_in_plain_css() {
+        let source = ".a { color: red; } // .b { color: blue; }";
+        let plain = css(source);
+        assert!(plain.has_component("a"));
+        assert!(plain.has_component("b"));
+        let scss = scss(source);
+        assert!(scss.has_component("a"));
+        assert!(!scss.has_component("b"));
+    }
+
+    #[test]
+    fn tag_names_end_at_whitespace_or_the_tag_end() {
+        let page = html("Mail <alice@example.com> or <bob.smith class=\"ghost\"> and <x-card/><nav\tclass=\"menu\">");
+        for name in ["alice", "bob", "bob.smith", "ghost"] {
+            assert!(!page.has_component(name), "{name}");
+        }
+        assert!(page.has_component("x-card"));
+        assert!(page.has_component("nav"));
+        assert!(page.has_component("menu"));
+
+        let page = html("<main class=\"real\"></main><div class=\"ghost\" id=\"open\"");
+        assert!(page.has_component("real"));
+        for name in ["ghost", "open", "div"] {
+            assert!(!page.has_component(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn xhtml_cdata_sections_are_skipped_whole() {
+        let source = "<svg><![CDATA[ a > b <div class=\"ghost\"> ]]></svg><p class=\"real\"/>";
+        let page = CitedMarkup::from_files([("page.xhtml", source)]);
+        assert!(!page.has_component("ghost"));
+        assert!(!page.has_component("div"));
+        assert!(page.has_component("real"));
+        let page = CitedMarkup::from_files([("page.xhtml", "<![CDATA[ <div class=\"ghost\">")]);
+        assert!(!page.has_component("ghost"));
+    }
+
+    #[test]
+    fn style_blocks_in_one_page_share_one_stylesheet_and_cap() {
+        let block = |prefix: &str| {
+            let selectors: Vec<String> = (0..5_000).map(|n| format!(".{prefix}{n}")).collect();
+            format!("<style>{} {{ color: red; }}</style>", selectors.join(","))
+        };
+        let page = html(&format!("{}<p></p>{}", block("a"), block("b")));
+        assert_eq!(page.sheets.len(), 1);
+        assert!(page.sheets[0].by_selector.len() <= MAX_SELECTORS_PER_FILE);
+        assert!(page.has_component("a4999"));
+        assert!(page.has_component("b0"));
+        assert!(!page.has_component("b4999"));
+        assert_eq!(values(&page, ".b0 color"), Some(vec!["red".into()]));
+        assert_eq!(values(&page, ".b4999 color"), None);
     }
 }
