@@ -121,13 +121,19 @@ mod tests {
             classify_chat("Can you also rename the CLI?", policy::ASK),
             ChatRoute::Ask
         );
-        assert_eq!(classify_chat("work on issue #12", policy::ASK), ChatRoute::Ask);
+        assert_eq!(
+            classify_chat("work on issue #12", policy::ASK),
+            ChatRoute::Ask
+        );
         assert_eq!(classify_chat("   ", policy::ASK), ChatRoute::Ask);
     }
 
     #[test]
     fn at_approval_a_reply_approves_or_asks_for_a_change() {
-        assert_eq!(classify_chat("Looks good!", policy::APPROVE), ChatRoute::Approve);
+        assert_eq!(
+            classify_chat("Looks good!", policy::APPROVE),
+            ChatRoute::Approve
+        );
         assert_eq!(classify_chat("موافق", policy::APPROVE), ChatRoute::Approve);
         assert_eq!(
             classify_chat("Drop the CSV criterion, keep JSON only.", policy::APPROVE),

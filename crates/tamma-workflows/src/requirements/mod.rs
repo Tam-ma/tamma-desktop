@@ -225,8 +225,13 @@ pub trait RequirementsBackend: Send + Sync + std::fmt::Debug {
     fn workflow_id(&self) -> &'static str;
     /// `local` or `brain`.
     fn engine(&self) -> &'static str;
-    fn start(&self, run_id: &str, ctx: &RunContext, max_rounds: u32, now_ms: i64)
-        -> Result<Advance>;
+    fn start(
+        &self,
+        run_id: &str,
+        ctx: &RunContext,
+        max_rounds: u32,
+        now_ms: i64,
+    ) -> Result<Advance>;
     fn next_step(
         &self,
         token: &str,

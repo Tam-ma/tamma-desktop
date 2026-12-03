@@ -278,8 +278,7 @@ pub struct Workflows {
     pub(crate) limits: Mutex<Option<Arc<dyn crate::tools::LimitsSource>>>,
     pub(crate) peer_transport: Mutex<Arc<dyn crate::orc::peer::PeerTransport>>,
     /// The Brain's `desktop-requirements` backend (installed by the host when signed in).
-    pub(crate) requirements_brain:
-        Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
+    pub(crate) requirements_brain: Mutex<Option<Arc<dyn crate::requirements::RequirementsBackend>>>,
 }
 
 impl std::fmt::Debug for Workflows {

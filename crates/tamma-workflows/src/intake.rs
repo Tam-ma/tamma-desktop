@@ -1023,9 +1023,12 @@ impl Workflows {
                 });
                 // The issue gathers its requirements before planning, in the project's thread.
                 if self.requirements_gate_enabled() {
-                    let origin = if tracker == "linear" { "connector" } else { "issue" };
-                    start["requirements"] =
-                        json!({"origin": origin, "request_id": format!("{}-{}", row.intake_id, row.attempt)});
+                    let origin = if tracker == "linear" {
+                        "connector"
+                    } else {
+                        "issue"
+                    };
+                    start["requirements"] = json!({"origin": origin, "request_id": format!("{}-{}", row.intake_id, row.attempt)});
                 }
                 self.workflow_start(start, &caller.principal())
             } else {

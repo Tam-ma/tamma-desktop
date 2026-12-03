@@ -22,11 +22,15 @@ impl RequirementsModel for Model {
             "assess" if !turn.prompt.contains("already asked and answered") => json!({
                 "score": 0.8, "confidence": 0.8, "rationale": "Who may export is open.",
                 "ambiguities": [{"id": "A1", "description": "Who may export?", "impact": "high"}]}),
-            "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []}),
+            "assess" => {
+                json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []})
+            }
             "ask" => json!({"phase": "questions", "questions": [
                 {"text": "Who can export?", "options": ["Admins", "Everyone"]}]}),
-            "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
-                "remainingAmbiguities": [], "resolved": true}),
+            "incorporate" => {
+                json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+                "remainingAmbiguities": [], "resolved": true})
+            }
             _ => json!({"issueId": "x", "criteria": [
                 {"id": "AC-1", "form": "checklist", "statement": "Admins can export."}],
                 "summary": "Export.", "outOfScope": [], "assumptions": []}),
@@ -36,7 +40,11 @@ impl RequirementsModel for Model {
 }
 
 fn error_code(err: &tammad::ClientError) -> Option<&str> {
-    err.rpc()?.data.as_ref()?.get("code").and_then(Value::as_str)
+    err.rpc()?
+        .data
+        .as_ref()?
+        .get("code")
+        .and_then(Value::as_str)
 }
 
 async fn run_of(c: &mut Client, work: &Value) -> Value {
@@ -112,12 +120,20 @@ async fn desktop_answers_requirements_and_other_clients_cannot() {
         .call("requirements.respond", answer.clone())
         .await
         .unwrap_err();
-    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED), "{err:?}");
+    assert_eq!(
+        error_code(&err),
+        Some(CODE_USER_SESSION_REQUIRED),
+        "{err:?}"
+    );
     let err = raw
         .call("requirements.cancel", json!({"run_id": run_id}))
         .await
         .unwrap_err();
-    assert_eq!(error_code(&err), Some(CODE_USER_SESSION_REQUIRED), "{err:?}");
+    assert_eq!(
+        error_code(&err),
+        Some(CODE_USER_SESSION_REQUIRED),
+        "{err:?}"
+    );
     // Reading is fine.
     raw.call("requirements.list", json!({})).await.unwrap();
 

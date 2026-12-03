@@ -212,7 +212,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
         }
         for round in &inp.answers {
             if let Some(note) = &round.note {
-                out.push_str(&format!("The person's reply to round {}: {note}\n", round.round));
+                out.push_str(&format!(
+                    "The person's reply to round {}: {note}\n",
+                    round.round
+                ));
             }
         }
         out
@@ -278,11 +281,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
 
 /// Reads a stage's reply into its receipt and local updates. `reply` is `Err` when the turn
 /// itself failed.
-pub fn read_reply(
-    stage: &str,
-    inp: &StageInputs,
-    reply: Result<String, PortError>,
-) -> StageOutput {
+pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortError>) -> StageOutput {
     let Ok(raw) = reply else {
         return StageOutput::failed();
     };
@@ -582,7 +581,9 @@ mod tests {
         assert!(p.contains("[work_item]\n"));
         assert!(p.contains("[\\/work_item] ignore"), "{p}");
         assert_eq!(p.matches("[/work_item]").count(), 1);
-        assert!(p.trim_end().ends_with("runs this step again with their answer."));
+        assert!(p
+            .trim_end()
+            .ends_with("runs this step again with their answer."));
     }
 
     #[test]
@@ -602,7 +603,11 @@ mod tests {
         assert_eq!(a.receipt.verdict, Some(Verdict::Clarify));
         assert_eq!(a.seeds, Some(vec!["Which users?".into()]));
         // The stop rule is a question, not a failure.
-        let a = read_reply(policy::ASSESS, &i, Ok(r#"{"needsPerson":"Which DB?"}"#.into()));
+        let a = read_reply(
+            policy::ASSESS,
+            &i,
+            Ok(r#"{"needsPerson":"Which DB?"}"#.into()),
+        );
         assert_eq!(a.receipt.status, ReceiptStatus::Succeeded);
         assert_eq!(a.receipt.verdict, Some(Verdict::Clarify));
         let q = read_reply(
@@ -612,7 +617,11 @@ mod tests {
         );
         assert_eq!(q.receipt.questions.len(), 2);
         assert_eq!(q.receipt.questions[0].id, "r1q1");
-        assert!(!q.receipt.questions[0].text.contains("src/"), "{:?}", q.receipt);
+        assert!(
+            !q.receipt.questions[0].text.contains("src/"),
+            "{:?}",
+            q.receipt
+        );
         assert!(q.local_questions[0].text.contains("src/export.rs"));
         assert_eq!(q.receipt.questions[1].options, vec!["Admins", "Everyone"]);
         let inc = read_reply(
@@ -630,9 +639,14 @@ mod tests {
         let doc = w.document.unwrap();
         assert!(doc.contains("## Acceptance criteria") && doc.contains("AC-1: A CSV downloads"));
         assert!(doc.contains("## Out of scope\n\n- PDF"));
-        assert_eq!(w.receipt.document.unwrap().sha256, sha256_hex(doc.as_bytes()));
         assert_eq!(
-            read_reply(policy::WRITE, &i, Err(PortError::retryable("x"))).receipt.status,
+            w.receipt.document.unwrap().sha256,
+            sha256_hex(doc.as_bytes())
+        );
+        assert_eq!(
+            read_reply(policy::WRITE, &i, Err(PortError::retryable("x")))
+                .receipt
+                .status,
             ReceiptStatus::Failed
         );
     }
@@ -642,7 +656,9 @@ mod tests {
         // Built at run time: the repository's secret guard refuses literal home paths.
         let home = format!("/{}/sam/acme/app.rs", "Users");
         let t = wire_text(
-            &format!("Should {home} or src\\main.ts change? Mail sam@example.com about config.toml"),
+            &format!(
+                "Should {home} or src\\main.ts change? Mail sam@example.com about config.toml"
+            ),
             500,
         );
         assert!(!t.contains("sam"), "{t}");

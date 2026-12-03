@@ -63,11 +63,15 @@ impl Model {
 
     fn default_reply(stage: &str) -> Value {
         match stage {
-            "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []}),
+            "assess" => {
+                json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []})
+            }
             "ask" => json!({"phase": "questions", "questions": [
                 {"text": "Who can export?", "options": ["Admins", "Everyone"]},
             ]}),
-            "incorporate" => json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices as CSV.", "remainingAmbiguities": [], "resolved": true}),
+            "incorporate" => {
+                json!({"phase": "resolution", "clarifiedRequirement": "Admins export invoices as CSV.", "remainingAmbiguities": [], "resolved": true})
+            }
             "write" => json!({"issueId": "local", "criteria": [
                 {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
             ], "summary": "Invoice export for admins.", "outOfScope": ["Importing invoices"], "assumptions": []}),
@@ -236,7 +240,12 @@ impl RequirementsBackend for FakeBrain {
 // ---------------------------------------------------------------------------------------
 // Harness helpers.
 
-fn open(h: &Harness, model: &Arc<Model>, brain: Option<&Arc<FakeBrain>>, max_rounds: u32) -> Workflows {
+fn open(
+    h: &Harness,
+    model: &Arc<Model>,
+    brain: Option<&Arc<FakeBrain>>,
+    max_rounds: u32,
+) -> Workflows {
     let mut cfg = h.config();
     cfg.ports.requirements = model.clone();
     cfg.requirements.gate_work = true;
@@ -273,8 +282,7 @@ fn start(wf: &Workflows, request: &str) -> (String, String) {
 }
 
 fn run_of(wf: &Workflows, work: &str) -> Value {
-    wf.requirements_list(json!({"open_only": false}))
-        .unwrap()["runs"]
+    wf.requirements_list(json!({"open_only": false})).unwrap()["runs"]
         .as_array()
         .unwrap()
         .iter()
@@ -343,10 +351,13 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
         let wf = open(&h, &model, brain.as_ref(), 3);
         set_dial(&wf, 0);
         model.push("assess", vague());
-        model.push("ask", json!({"phase": "questions", "questions": [
-            {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
-            {"text": "Which format?", "options": ["CSV", "PDF"]},
-        ]}));
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [
+                {"text": "Who can export invoices?", "options": ["Admins", "Everyone"]},
+                {"text": "Which format?", "options": ["CSV", "PDF"]},
+            ]}),
+        );
         let (work, run) = start(&wf, "Let people export invoices");
 
         // The questions wait in the project's thread; nothing of the work has run.
@@ -361,7 +372,10 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
         assert_eq!(questions[0]["text"], "Who can export invoices?");
         assert_eq!(questions[0]["options"], json!(["Admins", "Everyone"]));
         assert_eq!(work_status(&wf, &work), "waiting");
-        assert!(h.agent.calls().is_empty(), "planning waits for the requirements");
+        assert!(
+            h.agent.calls().is_empty(),
+            "planning waits for the requirements"
+        );
         let expected_engine = if brain.is_some() { "brain" } else { "local" };
         assert_eq!(r["engine"], expected_engine);
 
@@ -371,12 +385,21 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
         assert_eq!(r["stage"], "approve", "{r}");
         assert_eq!(r["waiting_for_you"], true);
         let doc = r["document"].as_str().unwrap();
-        assert!(doc.contains("## Acceptance criteria") && doc.contains("AC-1"), "{doc}");
-        assert!(doc.contains("## Out of scope") && doc.contains("## Assumptions"), "{doc}");
+        assert!(
+            doc.contains("## Acceptance criteria") && doc.contains("AC-1"),
+            "{doc}"
+        );
+        assert!(
+            doc.contains("## Out of scope") && doc.contains("## Assumptions"),
+            "{doc}"
+        );
         assert!(model
             .last_prompt("incorporate")
             .contains("Answer: Admins only, CSV"));
-        assert_eq!(model.stages(), ["assess", "ask", "incorporate", "assess", "write"]);
+        assert_eq!(
+            model.stages(),
+            ["assess", "ask", "incorporate", "assess", "write"]
+        );
 
         // Approved: the work plans from the document.
         set_dial(&wf, 100);
@@ -421,7 +444,10 @@ fn a_clear_request_skips_the_questions() {
         let model = Model::new();
         let wf = open(&h, &model, brain.as_ref(), 3);
         set_dial(&wf, 100);
-        let (work, run) = start(&wf, "Add a CSV export button to the invoices page for admins");
+        let (work, run) = start(
+            &wf,
+            "Add a CSV export button to the invoices page for admins",
+        );
         let r = get(&wf, &run);
         assert_eq!(r["status"], "completed", "{r}");
         assert_eq!(model.stages(), ["assess", "write"], "no questions");
@@ -454,21 +480,34 @@ fn a_follow_up_round_comes_only_when_the_answers_open_a_new_question() {
     let wf = open(&h, &model, None, 3);
     set_dial(&wf, 0);
     model.push("assess", vague());
-    model.push("incorporate", json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
-        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}));
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}),
+    );
     model.push("assess", vague());
-    model.push("ask", json!({"phase": "questions", "questions": [{"text": "Who can export?"}]}));
-    model.push("ask", json!({"phase": "questions", "questions": [
-        {"text": "Who can export?"},
-        {"text": "Include archived invoices?", "options": ["Yes", "No"]},
-    ]}));
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Who can export?"}]}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "Who can export?"},
+            {"text": "Include archived invoices?", "options": ["Yes", "No"]},
+        ]}),
+    );
     let (_, run) = start(&wf, "Let people export invoices");
     answer_all(&wf, &run, "Admins");
     let r = get(&wf, &run);
     assert_eq!(r["stage"], "ask", "{r}");
     assert_eq!(r["round"], 2);
     let qs = r["wait"]["questions"].as_array().unwrap();
-    assert_eq!(qs.len(), 1, "an asked question is never asked again: {qs:?}");
+    assert_eq!(
+        qs.len(),
+        1,
+        "an asked question is never asked again: {qs:?}"
+    );
     assert_eq!(qs[0]["text"], "Include archived invoices?");
     answer_all(&wf, &run, "No");
     assert_eq!(get(&wf, &run)["stage"], "approve");
@@ -481,8 +520,11 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
     let wf = open(&h, &model, None, 1);
     set_dial(&wf, 0);
     model.push("assess", vague());
-    model.push("incorporate", json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
-        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}));
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}),
+    );
     model.push("assess", vague());
     let (_, run) = start(&wf, "Let people export invoices");
     answer_all(&wf, &run, "Admins");
@@ -627,8 +669,15 @@ fn chat_during_a_wait_is_the_answer_and_a_new_request_is_asked_about() {
         )
         .unwrap();
     assert_eq!(asked["requirements"]["route"], "ask", "{asked}");
-    assert_eq!(asked["reply"], "Answer to the open questions, or a new request?");
-    assert_eq!(h.chat.calls().len(), chat_calls, "no Tamma turn, no second flow");
+    assert_eq!(
+        asked["reply"],
+        "Answer to the open questions, or a new request?"
+    );
+    assert_eq!(
+        h.chat.calls().len(),
+        chat_calls,
+        "no Tamma turn, no second flow"
+    );
     assert_eq!(events(&h, "REQUIREMENTS.ROUTE.ASKED").len(), 1);
     let held = get(&wf, &run_id)["held_messages"].clone();
     assert_eq!(held.as_array().unwrap().len(), 1);
@@ -736,10 +785,14 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
     model.push("ask", json!({"phase": "questions", "questions": [
         {"text": "Should src/billing/export_service.rs change, or ask sam@example.com?", "options": ["Change it"]},
     ]}));
-    model.push("write", json!({"issueId": "x", "criteria": [
+    model.push(
+        "write",
+        json!({"issueId": "x", "criteria": [
         {"id": "AC-1", "form": "checklist", "statement": "KIWI-DOC export works."}],
-        "summary": "KIWI-DOC summary.", "outOfScope": [], "assumptions": []}));
-    let request = "ZEBRA-REQUEST: export invoices from src/billing/export_service.rs; mail sam@example.com";
+        "summary": "KIWI-DOC summary.", "outOfScope": [], "assumptions": []}),
+    );
+    let request =
+        "ZEBRA-REQUEST: export invoices from src/billing/export_service.rs; mail sam@example.com";
     let (_, run) = start(&wf, request);
     // This computer shows its own wording.
     let r = get(&wf, &run);
@@ -770,10 +823,19 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         "sam@example.com",
         "src/billing",
     ] {
-        assert!(!sent.contains(secret), "{secret} reached the server: {sent}");
-        assert!(!events.contains(secret), "{secret} reached an event: {events}");
+        assert!(
+            !sent.contains(secret),
+            "{secret} reached the server: {sent}"
+        );
+        assert!(
+            !events.contains(secret),
+            "{secret} reached an event: {events}"
+        );
     }
     // Only opaque ids for the thread, project and request.
-    assert!(!sent.contains("orc:proj") && !sent.contains("msg-1"), "{sent}");
+    assert!(
+        !sent.contains("orc:proj") && !sent.contains("msg-1"),
+        "{sent}"
+    );
     assert!(sent.contains("\"sha256\""), "the document's hash is sent");
 }

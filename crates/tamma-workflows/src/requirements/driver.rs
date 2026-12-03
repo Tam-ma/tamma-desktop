@@ -104,8 +104,10 @@ fn wire_id(salt: &str, kind: &str, value: &str) -> String {
 fn salt(conn: &Connection) -> Result<String> {
     const KEY: &str = "requirements.salt";
     let read = |c: &Connection| -> Result<Option<String>> {
-        Ok(c.query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))
-            .optional()?)
+        Ok(
+            c.query_row("SELECT value FROM meta WHERE key = ?1", [KEY], |r| r.get(0))
+                .optional()?,
+        )
     };
     if let Some(s) = read(conn)? {
         return Ok(s);
@@ -216,7 +218,10 @@ fn event(
     ev(event_type, payload)
         .tag("projectId", &row.project_id)
         .tag("runId", &row.run_id)
-        .tag("workflowId", row.work_workflow_id.as_deref().unwrap_or_default())
+        .tag(
+            "workflowId",
+            row.work_workflow_id.as_deref().unwrap_or_default(),
+        )
         .emit(tx)
 }
 
@@ -793,7 +798,12 @@ impl Workflows {
         let p: ListParams = parse(raw)?;
         let limit = p.limit.unwrap_or(50).clamp(1, 200);
         self.read(|c| {
-            let rows = store::list(c, p.project_id.as_deref(), p.open_only.unwrap_or(true), limit)?;
+            let rows = store::list(
+                c,
+                p.project_id.as_deref(),
+                p.open_only.unwrap_or(true),
+                limit,
+            )?;
             let runs = rows
                 .iter()
                 .filter(|r| p.thread_id.as_deref().is_none_or(|t| t == r.thread_id))
@@ -857,13 +867,7 @@ impl Workflows {
             .map(|n| clip(n, MAX_ANSWER_CHARS))
             .filter(|n| !n.is_empty());
         let response = self.requirements_answer(
-            &p.run_id,
-            &p.wait_id,
-            &p.choice,
-            answers,
-            note,
-            change,
-            "person",
+            &p.run_id, &p.wait_id, &p.choice, answers, note, change, "person",
         )?;
         if let Some(cid) = &p.command_id {
             self.tx(|tx| {
@@ -904,7 +908,9 @@ impl Workflows {
                 if row.pending_choice.as_deref() == Some(choice.as_str()) {
                     return Ok(json!({"run_id": run_id, "replayed": true}));
                 }
-                return Err(WorkflowError::conflict("This question was already answered."));
+                return Err(WorkflowError::conflict(
+                    "This question was already answered.",
+                ));
             }
             if row.phase != phase::HUMAN {
                 return Err(WorkflowError::conflict(
@@ -924,7 +930,9 @@ impl Workflows {
                 .iter()
                 .any(|a| !wait.questions.iter().any(|q| q.id == a.question_id))
             {
-                return Err(WorkflowError::invalid("An answer names an unknown question."));
+                return Err(WorkflowError::invalid(
+                    "An answer names an unknown question.",
+                ));
             }
             let mut data = store::data(tx, run_id)?;
             let count = answers.len() + usize::from(note.is_some());
@@ -1045,7 +1053,11 @@ impl Workflows {
                 on_brain
                     .first()
                     .map(|r| r.wire_thread_id.clone())
-                    .filter(|_| on_brain.iter().all(|r| r.wire_thread_id == on_brain[0].wire_thread_id))
+                    .filter(|_| {
+                        on_brain
+                            .iter()
+                            .all(|r| r.wire_thread_id == on_brain[0].wire_thread_id)
+                    })
             });
             let server = self
                 .requirements_backend("brain")
@@ -1059,9 +1071,7 @@ impl Workflows {
                             .and_then(|id| active.iter().find(|a| a.remote_run_id == id));
                         match found {
                             Some(a) => self.requirements_reconcile(row, a)?,
-                            None if row.remote_run_id.is_some()
-                                && row.phase == phase::HUMAN =>
-                            {
+                            None if row.remote_run_id.is_some() && row.phase == phase::HUMAN => {
                                 ended.push(row.run_id.clone());
                             }
                             None => {}
@@ -1092,7 +1102,10 @@ impl Workflows {
         let now_ms = self.now_ms();
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
-            if r.status != status::ACTIVE || r.phase == phase::RESPOND || r.pending_receipt.is_some() {
+            if r.status != status::ACTIVE
+                || r.phase == phase::RESPOND
+                || r.pending_receipt.is_some()
+            {
                 return Ok(());
             }
             let data = store::data(tx, &row.run_id)?;
@@ -1135,7 +1148,12 @@ impl Workflows {
             row.outcome_code = Some("ended_on_server".into());
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
-            event(tx, "REQUIREMENTS.RUN.HALTED", &row, json!({"code": "ended_on_server"}))?;
+            event(
+                tx,
+                "REQUIREMENTS.RUN.HALTED",
+                &row,
+                json!({"code": "ended_on_server"}),
+            )?;
             Ok(match row.work_workflow_id.clone() {
                 Some(w) => WorkAfter::Cancel(w, "The requirements run ended on Tamma AI."),
                 None => WorkAfter::Nothing,
@@ -1183,13 +1201,47 @@ impl Workflows {
             let clipped = Some(clip(text, MAX_ANSWER_CHARS));
             let outcome = match route {
                 ChatRoute::Answer => self
-                    .requirements_answer(&row.run_id, &wait_id, policy::CHOICE_ANSWER, Vec::new(), clipped, None, "person")
-                    .map(|_| ("Thanks. Tamma is adding your answer to the request.", "answer")),
+                    .requirements_answer(
+                        &row.run_id,
+                        &wait_id,
+                        policy::CHOICE_ANSWER,
+                        Vec::new(),
+                        clipped,
+                        None,
+                        "person",
+                    )
+                    .map(|_| {
+                        (
+                            "Thanks. Tamma is adding your answer to the request.",
+                            "answer",
+                        )
+                    }),
                 ChatRoute::Approve => self
-                    .requirements_answer(&row.run_id, &wait_id, policy::CHOICE_APPROVE, Vec::new(), None, None, "person")
-                    .map(|_| ("Approved. The work goes ahead with these requirements.", "approve")),
+                    .requirements_answer(
+                        &row.run_id,
+                        &wait_id,
+                        policy::CHOICE_APPROVE,
+                        Vec::new(),
+                        None,
+                        None,
+                        "person",
+                    )
+                    .map(|_| {
+                        (
+                            "Approved. The work goes ahead with these requirements.",
+                            "approve",
+                        )
+                    }),
                 ChatRoute::Change => self
-                    .requirements_answer(&row.run_id, &wait_id, policy::CHOICE_CHANGE, Vec::new(), None, clipped, "person")
+                    .requirements_answer(
+                        &row.run_id,
+                        &wait_id,
+                        policy::CHOICE_CHANGE,
+                        Vec::new(),
+                        None,
+                        clipped,
+                        "person",
+                    )
                     .map(|_| ("Tamma is changing the requirements as you asked.", "change")),
                 ChatRoute::Ask => Ok((ROUTE_QUESTION, "ask")),
             };
@@ -1214,9 +1266,18 @@ impl Workflows {
                 store::save_data(tx, &row.run_id, &data)?;
             }
             if route_name == "ask" {
-                event(tx, "REQUIREMENTS.ROUTE.ASKED", &row, json!({"messageId": message_id, "waitId": wait_id}))?;
+                event(
+                    tx,
+                    "REQUIREMENTS.ROUTE.ASKED",
+                    &row,
+                    json!({"messageId": message_id, "waitId": wait_id}),
+                )?;
             }
-            let kind = if route_name == "ask" { "requirements.route" } else { "reply" };
+            let kind = if route_name == "ask" {
+                "requirements.route"
+            } else {
+                "reply"
+            };
             let reply_id = crate::orc::record_message(
                 tx,
                 &crate::orc::OrcMessage {
@@ -1274,7 +1335,9 @@ impl Workflows {
             ));
         }
         if !matches!(p.route.as_str(), "answer" | "new_request") {
-            return Err(WorkflowError::invalid("`route` must be answer or new_request"));
+            return Err(WorkflowError::invalid(
+                "`route` must be answer or new_request",
+            ));
         }
         let (row, text) = self.tx(|tx| {
             let row = store::load(tx, &p.run_id)?;
@@ -1300,9 +1363,25 @@ impl Workflows {
                 .unwrap_or_default();
             let clipped = Some(clip(&text, MAX_ANSWER_CHARS));
             if row.stage == APPROVE {
-                self.requirements_answer(&row.run_id, &wait_id, policy::CHOICE_CHANGE, Vec::new(), None, clipped, "person")?;
+                self.requirements_answer(
+                    &row.run_id,
+                    &wait_id,
+                    policy::CHOICE_CHANGE,
+                    Vec::new(),
+                    None,
+                    clipped,
+                    "person",
+                )?;
             } else {
-                self.requirements_answer(&row.run_id, &wait_id, policy::CHOICE_ANSWER, Vec::new(), clipped, None, "person")?;
+                self.requirements_answer(
+                    &row.run_id,
+                    &wait_id,
+                    policy::CHOICE_ANSWER,
+                    Vec::new(),
+                    clipped,
+                    None,
+                    "person",
+                )?;
             }
             self.kick_requirements(&row.run_id);
         }

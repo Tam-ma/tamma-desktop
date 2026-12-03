@@ -228,7 +228,7 @@ impl State {
             ASK => {
                 let fresh = next.fresh_questions(&receipt.questions);
                 if fresh.is_empty() {
-                    next.to_write("no_new_questions")
+                    next.into_write("no_new_questions")
                 } else {
                     next.pause_for_answers(fresh, now_ms)
                 }
@@ -275,8 +275,10 @@ impl State {
                 next.is_change = false;
                 next.go(INCORPORATE)
             }
-            (ASK, CHOICE_PROCEED) => next.to_write("user_skipped"),
-            (APPROVE, CHOICE_APPROVE) => next.terminal(COMPLETE, "approved", "Requirements approved."),
+            (ASK, CHOICE_PROCEED) => next.into_write("user_skipped"),
+            (APPROVE, CHOICE_APPROVE) => {
+                next.terminal(COMPLETE, "approved", "Requirements approved.")
+            }
             (APPROVE, CHOICE_CHANGE) => {
                 next.changes += 1;
                 next.is_change = true;
@@ -304,10 +306,10 @@ impl State {
     /// opened a new question; otherwise writes the document on stated assumptions.
     fn after_clarify(self) -> State {
         if self.rounds >= self.max_rounds {
-            return self.to_write("round_cap");
+            return self.into_write("round_cap");
         }
         if self.rounds > 0 && !self.new_questions {
-            return self.to_write("no_new_questions");
+            return self.into_write("no_new_questions");
         }
         self.go(ASK)
     }
@@ -317,7 +319,7 @@ impl State {
         self
     }
 
-    fn to_write(mut self, reason: &str) -> State {
+    fn into_write(mut self, reason: &str) -> State {
         self.stage = WRITE.into();
         self.assumed = true;
         if self.assumption_reason.is_none() {
@@ -390,7 +392,10 @@ impl State {
             question: if questions.len() == 1 {
                 "Tamma has a question about this request.".into()
             } else {
-                format!("Tamma has {} questions about this request.", questions.len())
+                format!(
+                    "Tamma has {} questions about this request.",
+                    questions.len()
+                )
             },
             options: vec![
                 WaitChoice::new(CHOICE_ANSWER, "Answer the questions"),
@@ -422,7 +427,8 @@ impl State {
     }
 
     fn expiry(&self, now_ms: i64) -> i64 {
-        now_ms.saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX))
+        now_ms
+            .saturating_add(i64::try_from(self.wait_secs.saturating_mul(1000)).unwrap_or(i64::MAX))
     }
 }
 
@@ -505,7 +511,10 @@ mod tests {
         let s = s.advance(&doc(), 0);
         assert_eq!(s.stage, APPROVE);
         let s = s.apply_human(Some(CHOICE_APPROVE));
-        assert!(matches!(s.decision(), ReqDecision::Complete { assumed: false, .. }));
+        assert!(matches!(
+            s.decision(),
+            ReqDecision::Complete { assumed: false, .. }
+        ));
     }
 
     #[test]
@@ -602,7 +611,10 @@ mod tests {
     #[test]
     fn question_keys_ignore_case_and_punctuation() {
         assert_eq!(question_key("Which users, exactly?"), "which users exactly");
-        assert_eq!(question_key("  which USERS exactly "), "which users exactly");
+        assert_eq!(
+            question_key("  which USERS exactly "),
+            "which users exactly"
+        );
         assert_eq!(question_key("أي المستخدمين؟"), "أي المستخدمين");
     }
 }
