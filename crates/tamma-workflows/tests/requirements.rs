@@ -825,7 +825,8 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         .map(|e| format!("{} {} {:?}", e.event_type, e.payload, e.tags))
         .collect();
     let events = events.join("\n");
-    for secret in [
+    // Failure messages name the canary by position only: the payloads are never printed.
+    for (i, canary) in [
         "ZEBRA-REQUEST",
         "MANGO-ANSWER",
         "KIWI-DOC",
@@ -835,20 +836,17 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         // The question's own wording and its options stay here too.
         "Should",
         "Change it",
-    ] {
-        assert!(
-            !sent.contains(secret),
-            "{secret} reached the server: {sent}"
-        );
-        assert!(
-            !events.contains(secret),
-            "{secret} reached an event: {events}"
-        );
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!sent.contains(canary), "canary #{i} reached the server");
+        assert!(!events.contains(canary), "canary #{i} reached an event");
     }
     // Only opaque ids for the thread, project and request.
     assert!(
         !sent.contains("orc:proj") && !sent.contains("msg-1"),
-        "{sent}"
+        "a local id reached the server"
     );
     assert!(sent.contains("\"sha256\""), "the document's hash is sent");
 }
