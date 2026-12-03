@@ -122,7 +122,7 @@
         <p class="mb-3 flex items-start gap-1.5 rounded-lg border border-warn/40 bg-warn/10 px-2.5 py-2" data-testid="dial-tutorial-paused">
           <Icon name="shield" size={13} class="mt-px shrink-0 text-warn" />
           <span class="min-w-0 flex-1">{i18n.t("tutorial.dial.paused")}</span>
-          <button type="button" class="btn btn-sm" onclick={() => { ui.dialOpen = false; settingsOpen = false; tutorial.open(); }}>{i18n.t("tutorial.banner.start")}</button>
+          <button data-testid="dial-open-tutorial" type="button" class="btn btn-sm" onclick={() => { ui.dialOpen = false; settingsOpen = false; tutorial.open(); }}>{i18n.t("tutorial.banner.start")}</button>
         </p>
       {/if}
       <Slider.Root
@@ -148,8 +148,8 @@
 
       <form class="mt-2 flex items-center gap-2" onsubmit={onTyped}>
         <label class="text-2xs text-muted" for="dial-typed">{i18n.t("dial.typed")}</label>
-        <input id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
-        <button type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
+        <input data-testid="dial-typed" id="dial-typed" class="field !h-7 !w-16 font-mono" inputmode="numeric" bind:value={typed} onfocus={() => (draft = draft ?? committed)} onblur={() => (draft = null)} />
+        <button data-testid="dial-typed-apply" type="submit" class="btn btn-sm">{i18n.t("dial.set")}</button>
       </form>
 
       {#if summary.unavailable}
@@ -187,7 +187,7 @@
         <span>{i18n.t("dial.midRun")}{#if running.length} {i18n.t("dial.runningNow", { list: running.join(", ") })}{/if}</span>
       </p>
 
-      <button type="button" class="btn btn-sm btn-ghost mt-2" aria-expanded={showHistory} onclick={() => (showHistory = !showHistory)}>
+      <button data-testid="dial-history-toggle" type="button" class="btn btn-sm btn-ghost mt-2" aria-expanded={showHistory} onclick={() => (showHistory = !showHistory)}>
         <Icon name="clock" size={13} />{i18n.t("dial.history", { count: daemon.state.policyHistory.length })}
       </button>
       {#if showHistory}

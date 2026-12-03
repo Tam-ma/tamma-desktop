@@ -152,7 +152,8 @@ export interface DaemonState {
   /** Monotonic bump whenever a `DEVICE.*` or `REMOTE.*` event updates mobile state. */
   deviceSyncVersion: number;
   /** Live tammad link (null before discovery). */
-  live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null } | null;
+  /** `code` is the stable `START.*` code for `reason`, when the host sent one. */
+  live: { state: LiveConnectionState; daemon: DaemonInfo | null; reason: string | null; code?: string | null } | null;
   /** Bounded raw DCB log + cursor (live sessions). */
   dcb: StoredEvent[];
   lastSeq: string;
@@ -757,7 +758,7 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       });
       return;
     case "tammad.connection":
-      state.live = { state: event.state, daemon: event.daemon ?? state.live?.daemon ?? null, reason: event.reason ?? null };
+      state.live = { state: event.state, daemon: event.daemon ?? state.live?.daemon ?? null, reason: event.reason ?? null, code: event.code ?? null };
       if (event.state === "disconnected") {
         effects.push({ type: "notice", level: "error", message: `Tamma lost its connection${event.reason ? `: ${event.reason}` : ""}` });
       }

@@ -259,7 +259,7 @@
     <p class="px-1 text-xs text-muted">…</p>
   {:else if loadError}
     <p class="px-1 text-xs text-danger" role="alert">{loadError}</p>
-    <button type="button" class="btn btn-sm self-start" onclick={() => void load()}>{i18n.t("roles.retry")}</button>
+    <button type="button" class="btn btn-sm self-start" onclick={() => void load()} data-testid="roles-retry">{i18n.t("roles.retry")}</button>
   {:else if view}
     {#if choices.length === 0}
       <p class="card p-3 text-xs text-muted" role="status">{i18n.t("roles.noAccounts")}</p>
@@ -323,11 +323,12 @@
               <div class="flex flex-wrap items-center gap-1.5">
                 <span class="w-12 text-2xs {kind === 'allow' ? 'text-ok' : 'text-warn'}">{listName}</span>
                 {#each rules[kind] as rule (rule)}
-                  <button type="button" class="chip !h-6 hover:line-through" aria-label={i18n.t("roles.removeRule", { rule })} onclick={() => setRule(row.id, kind, rules[kind].filter((r) => r !== rule))}>{rule} ×</button>
+                  <button type="button" class="chip !h-6 hover:line-through" aria-label={i18n.t("roles.removeRule", { rule })} data-testid="role-{row.id}-{kind}-remove-{rule}" onclick={() => setRule(row.id, kind, rules[kind].filter((r) => r !== rule))}>{rule} ×</button>
                 {/each}
                 <select
                   class="field !h-6 !w-auto !px-1.5 text-xs"
                   aria-label={i18n.t("roles.addRule", { list: listName, role: roleName(row.id) })}
+                  data-testid="role-{row.id}-{kind}-add"
                   value=""
                   onchange={(e) => { const v = e.currentTarget.value; if (v && !rules[kind].includes(v)) setRule(row.id, kind, [...rules[kind], v]); e.currentTarget.value = ""; }}
                 >
@@ -413,9 +414,9 @@
                 {/each}
               </select>
               {#if ruled}<span class="chip !h-5 text-2xs text-warn">{i18n.t("roles.ruled")}</span>{/if}
-              <button type="button" class="btn-ghost h-6 px-1.5" aria-label={i18n.t("roles.moveUp", { name: label(entry) })} disabled={index === 0} onclick={() => void move(row.id, index, index - 1)}>↑</button>
-              <button type="button" class="btn-ghost h-6 px-1.5" aria-label={i18n.t("roles.moveDown", { name: label(entry) })} disabled={index === entries.length - 1} onclick={() => void move(row.id, index, index + 1)}>↓</button>
-              <button type="button" class="btn-ghost h-6 px-1.5" aria-label={i18n.t("roles.remove", { name: label(entry) })} onclick={() => remove(row.id, index)}>×</button>
+              <button type="button" class="btn-ghost h-6 px-1.5" aria-label={i18n.t("roles.moveUp", { name: label(entry) })} data-testid="role-{row.id}-up-{index}" disabled={index === 0} onclick={() => void move(row.id, index, index - 1)}>↑</button>
+              <button type="button" class="btn-ghost h-6 px-1.5" aria-label={i18n.t("roles.moveDown", { name: label(entry) })} data-testid="role-{row.id}-down-{index}" disabled={index === entries.length - 1} onclick={() => void move(row.id, index, index + 1)}>↓</button>
+              <button type="button" class="btn-ghost h-6 px-1.5" aria-label={i18n.t("roles.remove", { name: label(entry) })} data-testid="role-{row.id}-remove-{index}" onclick={() => remove(row.id, index)}>×</button>
             </li>
           {/each}
         </ol>
@@ -456,7 +457,7 @@
                 {/each}
               </select>
             {/if}
-            <button type="button" class="btn-ghost h-7 px-2 text-xs" onclick={() => cancelAdd(row.id)}>{i18n.t("roles.cancelAdd")}</button>
+            <button type="button" class="btn-ghost h-7 px-2 text-xs" onclick={() => cancelAdd(row.id)} data-testid="role-{row.id}-add-cancel">{i18n.t("roles.cancelAdd")}</button>
           </div>
         {:else if accounts.length}
           <button
@@ -472,7 +473,7 @@
 
     <div class="sticky bottom-0 flex flex-wrap items-center justify-end gap-2 bg-bg py-2">
       {#if error}<p class="me-auto text-xs text-danger" role="alert">{error}</p>{:else if status}<p class="me-auto text-xs text-ok" role="status">{status}</p>{/if}
-      <button type="button" class="btn btn-sm btn-ghost" disabled={saving || changes.length === 0} onclick={() => view && reset(view)}>{i18n.t("roles.discard")}</button>
+      <button type="button" class="btn btn-sm btn-ghost" disabled={saving || changes.length === 0} onclick={() => view && reset(view)} data-testid="roles-discard">{i18n.t("roles.discard")}</button>
       <button type="button" class="btn btn-sm btn-primary" disabled={saving || changes.length === 0} data-testid="roles-save" onclick={() => void persist(changes)}>{i18n.t("roles.save")}</button>
     </div>
   {/if}

@@ -467,7 +467,7 @@
 
             <label class="flex flex-col gap-1 text-xs font-medium">
               {i18n.t("providers.acpAgents")}
-              <select class="field" value={selectedDriver.startsWith("acpRegistry:") ? selectedDriver : ""}
+              <select data-testid="add-provider-registry-select" class="field" value={selectedDriver.startsWith("acpRegistry:") ? selectedDriver : ""}
                 onchange={(event) => { selectedDriver = event.currentTarget.value as ProviderDriverKind; resetFolder(selectedDriver); }}>
                 <option value="" disabled>{i18n.t("providers.chooseAgent")}</option>
                 {#each agents as agent (agent.driverKind)}
@@ -607,7 +607,7 @@
 
       <div class="flex items-center justify-between gap-2 border-t border-line px-5 py-3">
         {#if step === 0}
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
+          <button data-testid="add-provider-close" type="button" class="btn btn-sm btn-ghost" onclick={() => (open = false)}>Cancel</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"
@@ -617,7 +617,7 @@
             Continue
           </button>
         {:else if step === 1}
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>Back</button>
+          <button data-testid="add-provider-start-over" type="button" class="btn btn-sm btn-ghost" onclick={() => navigateTo(0)}>Back</button>
           <button
             type="button"
             class="btn btn-sm btn-primary"

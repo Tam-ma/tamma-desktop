@@ -90,7 +90,7 @@
         </p>
       {/if}
     {/if}
-    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction}>{item.proposalId ? "Approve and start" : "View run"}</button>{/if}
+    {#if item.proposalId || item.runId}<button class="btn btn-sm" disabled={busy} onclick={openAction} data-testid="orc-row-action">{item.proposalId ? "Approve and start" : "View run"}</button>{/if}
     {#if actionText}<p class="whitespace-pre-wrap">{actionText}</p>{/if}
   </div>
 {:else if item.kind === "divider"}
@@ -138,7 +138,7 @@
           <ReviewThread workflowId={decision.workflowId} kind={decision.documentType === "plan" ? "plan" : "diff"} documentId={decision.documentId} />
         {/if}
       </div>
-      <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }}><Icon name="vote" size={13} />Review and decide</button>
+      <button type="button" class="btn btn-sm shrink-0" onclick={() => { ui.focusDecision = item.decisionId; ui.openRight("lawh"); }} data-testid="orc-row-review"><Icon name="vote" size={13} />Review and decide</button>
     </div>
   </div>
 {/if}

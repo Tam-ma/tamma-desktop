@@ -63,6 +63,7 @@ import {
   type SubThread,
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
+import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
 import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
@@ -76,6 +77,19 @@ export interface ConnectionState {
   daemonVersion: string | null;
   capabilities: string[];
   error: string | null;
+  /** The transport's error code when `connect()` itself failed. */
+  errorCode?: string | null;
+}
+
+/**
+ * The last Retry or Reconnect the person asked for (#241): progress while it
+ * runs, then its result, so every surface can show what happened.
+ */
+export interface RetryState {
+  phase: "running" | "connected" | "failed";
+  /** The new failure's code when `phase` is `failed`. */
+  code: StartErrorCode | null;
+  at: number;
 }
 
 export type EffectListener = (effect: Effect) => void;
@@ -115,7 +129,9 @@ export class DaemonStore {
     daemonVersion: null,
     capabilities: [],
     error: null,
+    errorCode: null,
   });
+  retry = $state<RetryState | null>(null);
 
   activeProject = $derived(this.state.projects.find((p) => p.id === this.state.activeProjectId) ?? null);
   activeThread = $derived(this.state.activeProjectId ? (this.state.threads[this.state.activeProjectId] ?? []) : []);
@@ -192,7 +208,7 @@ export class DaemonStore {
         this.state.live = info.daemonStatus?.connected
           ? { state: "connected", daemon: info.daemonStatus.daemon, reason: null }
           : info.daemonStatus || info.handshake.outcome === "rejected"
-            ? { state: "disconnected", daemon: null, reason: info.daemonStatus?.reason ?? info.note }
+            ? { state: "disconnected", daemon: null, reason: info.daemonStatus?.reason ?? info.note, code: info.daemonStatus?.errorCode ?? null }
             : null;
         if (info.handshake.outcome === "accepted") {
           this.connection.daemonVersion = info.handshake.daemon.version;
@@ -210,8 +226,10 @@ export class DaemonStore {
           void this.loadChatProvider().catch(() => {});
         }
       } catch (e) {
+        const err = toTransportError(e);
         this.connection.phase = "error";
-        this.connection.error = toTransportError(e).message;
+        this.connection.error = err.message;
+        this.connection.errorCode = err.code;
       }
     })();
     return this.starting;
@@ -221,7 +239,26 @@ export class DaemonStore {
   async reconnect(transport: Transport): Promise<void> {
     this.stop();
     this.connection.error = null;
+    this.connection.errorCode = null;
     await this.start(transport);
+  }
+
+  /**
+   * Retry / Reconnect as the person sees it: records progress, reconnects,
+   * then records the result (connected, or the new failure's code). A second
+   * press while one is running is ignored. Resolves true when connected.
+   */
+  async retryConnection(transport: Transport): Promise<boolean> {
+    if (this.retry?.phase === "running") return false;
+    this.retry = { phase: "running", code: null, at: Date.now() };
+    try {
+      await this.reconnect(transport);
+    } catch {
+      // `start` records its own failure; the result below reads it.
+    }
+    const ok = this.isLive;
+    this.retry = { phase: ok ? "connected" : "failed", code: ok ? null : (startErrorCode(this.connection, this.state.live) ?? "START.UNKNOWN"), at: Date.now() };
+    return ok;
   }
 
   /**

@@ -222,7 +222,7 @@
     data-testid="provider-list-item-{instance.instanceId}"
     data-selected={selected ? "true" : "false"}
   >
-    <button
+    <button data-testid="provider-select-{instance.instanceId}"
       type="button"
       class="flex min-w-0 flex-1 items-center gap-2.5 text-left"
       aria-current={selected ? "true" : undefined}
@@ -309,7 +309,7 @@
           >
             {busy === "remove" ? "Removing…" : "Confirm remove"}
           </button>
-          <button type="button" class="btn btn-sm btn-ghost" onclick={() => (confirmRemove = false)}>
+          <button data-testid="provider-remove-cancel-{instance.instanceId}" type="button" class="btn btn-sm btn-ghost" onclick={() => (confirmRemove = false)}>
             Cancel
           </button>
         {:else}
@@ -349,7 +349,7 @@
 
     <div class="grid gap-1.5 px-4 py-2">
       <label class="text-xs font-medium" for={"model-" + instance.instanceId}>{i18n.t("accountModel.label")}</label>
-      <select class="field" id={"model-" + instance.instanceId} disabled={daemonOffline || busy === "model"} value={instance.defaultModel ?? ""}
+      <select data-testid="provider-default-model-{instance.instanceId}" class="field" id={"model-" + instance.instanceId} disabled={daemonOffline || busy === "model"} value={instance.defaultModel ?? ""}
         onchange={(e) => {
           const model = e.currentTarget.value;
           e.currentTarget.value = instance.defaultModel ?? "";
@@ -364,8 +364,8 @@
       </select>
       {#if addingDefault}
         <form class="flex gap-2" onsubmit={(e) => { e.preventDefault(); const model = newModel.trim(); if (model) void chooseModel(model); }}>
-          <input class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
-          <button class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
+          <input data-testid="provider-add-model-input-{instance.instanceId}" class="field" required maxlength="128" aria-label={i18n.t("accountModel.id")} placeholder={i18n.t("accountModel.id")} bind:value={newModel} />
+          <button data-testid="provider-add-model-save-{instance.instanceId}" class="btn btn-sm" disabled={busy === "model"}>{i18n.t("accountModel.save")}</button>
         </form>
       {/if}
       {#if instance.enabled && instance.discoveredAtMs === undefined && !daemonOffline}
@@ -500,7 +500,7 @@
           onblur={() => void commitBinaryPath()}
         />
         {#if instance.binaryPath}
-          <button
+          <button data-testid="provider-binary-reset-{instance.instanceId}"
             type="button"
             class="btn btn-sm btn-ghost !h-8 text-xs text-muted"
             disabled={daemonOffline || busy === "binary"}

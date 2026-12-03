@@ -174,7 +174,7 @@
               bind:value={code}
               data-testid="github-app-code"
             />
-            <button type="submit" class="btn btn-sm btn-primary" disabled={busy || !code.trim()}>Confirm</button>
+            <button data-testid="github-app-code-submit" type="submit" class="btn btn-sm btn-primary" disabled={busy || !code.trim()}>Confirm</button>
           </form>
           <p class="text-muted">Never give this code to anyone. It connects GitHub to your Tamma account.</p>
         {:else}
@@ -243,7 +243,7 @@
           </p>
           <div class="flex flex-wrap gap-2">
             <button type="button" class="btn btn-sm btn-danger" disabled={busy} onclick={disconnect} data-testid="github-app-disconnect-yes">Disconnect</button>
-            <button type="button" class="btn btn-sm" onclick={() => (confirmingDisconnect = false)}>Keep updates</button>
+            <button data-testid="github-app-disconnect-cancel" type="button" class="btn btn-sm" onclick={() => (confirmingDisconnect = false)}>Keep updates</button>
           </div>
         </div>
       {:else}

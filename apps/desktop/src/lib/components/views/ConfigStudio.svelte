@@ -217,7 +217,7 @@
       <h3 class="text-sm font-semibold">{title}</h3>
       <p class="text-xs text-muted">{hint}</p>
     </div>
-    <button type="button" class="btn btn-sm btn-ghost" onclick={() => reset(section)} title="Reset this section to the preset default">
+    <button type="button" class="btn btn-sm btn-ghost" onclick={() => reset(section)} title="Reset this section to the preset default" data-testid="config-reset-{section}">
       <Icon name="rotateCcw" size={13} />Reset
     </button>
   </div>
@@ -227,10 +227,10 @@
   <!-- Toolbar -->
   <div class="flex flex-wrap items-center gap-2">
     <div class="inline-flex rounded-lg border border-line bg-surface p-0.5" role="tablist" aria-label="Editor mode" hidden={page !== undefined}>
-      <button type="button" role="tab" aria-selected={mode === "simple"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'simple' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("simple")}>
+      <button type="button" role="tab" aria-selected={mode === "simple"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'simple' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("simple")} data-testid="config-mode-simple">
         <Icon name="sliders" size={14} />Simple Mode
       </button>
-      <button type="button" role="tab" aria-selected={mode === "power"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'power' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("power")}>
+      <button type="button" role="tab" aria-selected={mode === "power"} class="flex h-7 items-center gap-1.5 rounded-md px-3 text-xs font-medium {mode === 'power' ? 'bg-raised text-fg' : 'text-muted hover:text-fg'}" onclick={() => setMode("power")} data-testid="config-mode-power">
         <Icon name="code" size={14} />Power TOML
       </button>
     </div>
@@ -238,11 +238,11 @@
       {dirty ? `${changes.length} unapplied change${changes.length === 1 ? "" : "s"}` : "All changes saved"}
     </span>
     <div class="ml-auto flex items-center gap-2">
-      <button type="button" class="btn btn-sm" disabled={history.length === 0 || applying} onclick={() => void undo()} title="Re-apply the config before your last change">
+      <button type="button" class="btn btn-sm" disabled={history.length === 0 || applying} onclick={() => void undo()} title="Re-apply the config before your last change" data-testid="config-undo">
         <Icon name="undo" size={13} />Undo
       </button>
-      <button type="button" class="btn btn-sm" disabled={!dirty} onclick={() => (draft = cloneConfig(committed))}>Discard</button>
-      <button type="button" class="btn btn-sm btn-primary" disabled={!ready || revision < 0 || !dirty || issues.length > 0 || applying || (mode === "power" && tomlIssues.length > 0)} onclick={() => void apply(draft)}>
+      <button type="button" class="btn btn-sm" disabled={!dirty} onclick={() => (draft = cloneConfig(committed))} data-testid="config-discard">Discard</button>
+      <button type="button" class="btn btn-sm btn-primary" disabled={!ready || revision < 0 || !dirty || issues.length > 0 || applying || (mode === "power" && tomlIssues.length > 0)} onclick={() => void apply(draft)} data-testid="config-apply">
         <Icon name="check" size={13} stroke={2.25} />{applying ? "Applying…" : "Apply"}
       </button>
     </div>
@@ -260,6 +260,7 @@
         type="button"
         role="radio"
         aria-checked={selected}
+        data-testid="config-preset-{id}"
         class="card flex flex-col items-start gap-1 p-3 text-left transition-colors hover:border-border {selected ? '!border-accent ring-1 ring-accent' : ''}"
         onclick={() => choosePreset(id)}
       >
@@ -288,15 +289,15 @@
           <!-- In Settings the autonomy level has one home: Agents → Autonomy. -->
           <label class="block" hidden={page !== undefined}>
             <span class="mb-1 flex items-center justify-between text-[13px]">Autonomy dial <span class="font-mono font-semibold tabular-nums">{draft.autonomy}</span></span>
-            <input type="range" min="0" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
+            <input type="range" min="0" max="100" step="1" value={draft.autonomy} aria-label="Autonomy" data-testid="config-autonomy" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.autonomy = Number(e.currentTarget.value)))} />
           </label>
-          <Toggle label="Humans approve breaking changes" hint="A person is always asked about breaking changes, whatever the autonomy level." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
+          <Toggle testId="config-human-on-breaking" label="Humans approve breaking changes" hint="A person is always asked about breaking changes, whatever the autonomy level." checked={draft.review.humanOnBreaking} onchange={(v) => edit((c) => (c.review.humanOnBreaking = v))} />
           <div class="flex items-center justify-between gap-4 py-1.5">
             <span class="text-[13px]">Required review approvals</span>
             <div class="flex items-center gap-1">
-              <button type="button" class="icon-btn !h-7 !w-7" aria-label="Fewer approvals" disabled={draft.review.minApprovals <= 0} onclick={() => edit((c) => (c.review.minApprovals -= 1))}><Icon name="arrowDown" size={14} /></button>
+              <button type="button" class="icon-btn !h-7 !w-7" aria-label="Fewer approvals" data-testid="config-approvals-fewer" disabled={draft.review.minApprovals <= 0} onclick={() => edit((c) => (c.review.minApprovals -= 1))}><Icon name="arrowDown" size={14} /></button>
               <span class="w-6 text-center font-mono tabular-nums" aria-live="polite">{draft.review.minApprovals}</span>
-              <button type="button" class="icon-btn !h-7 !w-7" aria-label="More approvals" disabled={draft.review.minApprovals >= 3} onclick={() => edit((c) => (c.review.minApprovals += 1))}><Icon name="arrowUp" size={14} /></button>
+              <button type="button" class="icon-btn !h-7 !w-7" aria-label="More approvals" data-testid="config-approvals-more" disabled={draft.review.minApprovals >= 3} onclick={() => edit((c) => (c.review.minApprovals += 1))}><Icon name="arrowUp" size={14} /></button>
             </div>
           </div>
         </section>
@@ -305,11 +306,11 @@
         {#if show("fallback")}
         <section class="card p-4" aria-label="Model switching">
           {@render sectionHead("Model switching", i18n.t("routing.switchingScope"), "switching")}
-          <Toggle label="Switch only between compatible models" hint="When switching providers, use models in the same group." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
-          <Toggle label={i18n.t("routing.return")} hint="" checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
+          <Toggle testId="config-switch-within-tier" label="Switch only between compatible models" hint="When switching providers, use models in the same group." checked={draft.switching.autoWithinTier} onchange={(v) => edit((c) => (c.switching.autoWithinTier = v))} />
+          <Toggle testId="config-return-on-recovery" label={i18n.t("routing.return")} hint="" checked={draft.switching.autoReturnOnRecovery} onchange={(v) => edit((c) => (c.switching.autoReturnOnRecovery = v))} />
           <label class="mt-1 block">
             <span class="mb-1 flex items-center justify-between text-[13px]">{i18n.t("routing.threshold")} <span class="font-mono font-semibold tabular-nums">{draft.switching.failoverAtPct}%</span></span>
-            <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label={i18n.t("routing.threshold")} class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
+            <input type="range" min="50" max="100" step="1" value={draft.switching.failoverAtPct} aria-label={i18n.t("routing.threshold")} data-testid="config-failover-at" class="w-full accent-[var(--color-accent)]" oninput={(e) => edit((c) => (c.switching.failoverAtPct = Number(e.currentTarget.value)))} />
           </label>
         </section>
         {/if}
@@ -319,19 +320,20 @@
 
         <section class="card p-4" aria-label="Desktop app">
           <h3 class="mb-2 text-sm font-semibold">Desktop app</h3>
-          <Toggle label="Auto-open the right pane" hint="On new decisions, previews and simulators (never in focus mode)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+          <Toggle testId="config-auto-open" label="Auto-open the right pane" hint="On new decisions, previews and simulators (never in focus mode)." checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
         </section>
         {/if}
       {:else}
         <section class="card flex min-h-[28rem] flex-col p-0" aria-label="Power TOML">
           <div class="flex items-center gap-2 border-b border-line px-4 py-2 text-xs text-muted">
             <Icon name="code" size={14} />desktop layer · two-way synced with Simple Mode
-            <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={syncToml}><Icon name="refresh" size={13} />Re-generate</button>
+            <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={syncToml} data-testid="config-toml-regenerate"><Icon name="refresh" size={13} />Re-generate</button>
           </div>
           <textarea
             class="min-h-[22rem] flex-1 resize-y bg-bg p-4 font-mono text-xs leading-relaxed outline-none"
             spellcheck="false"
             aria-label="Config TOML"
+            data-testid="config-toml"
             aria-invalid={tomlIssues.length > 0}
             value={tomlText}
             oninput={(e) => onToml(e.currentTarget.value)}
@@ -370,7 +372,7 @@
         </div>
         <label class="mb-2 flex items-center gap-2 text-xs">
           <span class="w-12 text-muted">Task</span>
-          <select class="field !h-7" aria-label="Simulated task" bind:value={simTask}>
+          <select class="field !h-7" aria-label="Simulated task" data-testid="config-sim-task" bind:value={simTask}>
             {#each TASK_KINDS as k (k)}
               <option value={k}>{TASK_LABEL[k]}</option>
             {/each}
@@ -393,8 +395,8 @@
 
       <form class="card flex flex-col gap-2 p-4" onsubmit={(event) => { event.preventDefault(); void askTamma(); }}>
         <label class="block text-sm font-semibold" for="settings-question">{i18n.t("routing.ask")}</label>
-        <textarea id="settings-question" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
-        <button type="submit" class="btn btn-sm self-end" disabled={asking || !question.trim() || !daemon.chatProjectId}>
+        <textarea id="settings-question" data-testid="config-ask-input" class="field min-h-16" bind:value={question} placeholder={i18n.t("routing.askHint")}></textarea>
+        <button type="submit" class="btn btn-sm self-end" disabled={asking || !question.trim() || !daemon.chatProjectId} data-testid="config-ask-submit">
           {i18n.t(asking ? "routing.asking" : "routing.ask")}
         </button>
         {#if answer}<p class="whitespace-pre-wrap text-sm" role="status">{answer}</p>{/if}

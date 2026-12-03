@@ -128,7 +128,7 @@
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
       {#if showFilter}
-        <input
+        <input data-testid="provider-models-filter"
           type="search"
           class="field !h-7 w-44 text-xs"
           placeholder="Filter models…"
@@ -143,7 +143,7 @@
         {#if hiddenCount > 0} · {hiddenCount} hidden{/if}
       </span>
       {#if builtInModels.length > 0}
-        <button
+        <button data-testid="provider-models-toggle-all"
           type="button"
           class="btn btn-sm btn-ghost !h-6 text-2xs text-muted"
           onclick={() => onHiddenModelsChange(nextHiddenModelsForBulkToggle(models, hiddenModels))}
@@ -197,7 +197,7 @@
         data-testid="custom-model-input"
       />
       <button type="submit" class="btn btn-sm btn-primary !h-7" data-testid="custom-model-submit">Add</button>
-      <button
+      <button data-testid="provider-models-add-cancel"
         type="button"
         class="btn btn-sm btn-ghost !h-7"
         onclick={() => {
@@ -242,7 +242,7 @@
           class="flex items-center gap-2 px-2.5 py-1.5 text-xs hover:bg-hover {isHid ? 'opacity-55' : ''}"
           data-model-slug={model.slug}
         >
-          <button
+          <button data-testid="provider-model-favorite-{model.slug}"
             type="button"
             class="icon-btn !size-6 {isFav ? 'text-warn' : 'text-faint hover:text-fg'}"
             aria-label={isFav ? `Remove ${model.name} from favorites` : `Add ${model.name} to favorites`}
@@ -261,7 +261,7 @@
           {/if}
 
           {#if !isHid && !isFiltering}
-            <button
+            <button data-testid="provider-model-up-{model.slug}"
               type="button"
               class="icon-btn !size-6"
               disabled={!canUp}
@@ -270,7 +270,7 @@
             >
               <Icon name="arrowUp" size={11} />
             </button>
-            <button
+            <button data-testid="provider-model-down-{model.slug}"
               type="button"
               class="icon-btn !size-6"
               disabled={!canDown}
@@ -282,7 +282,7 @@
           {/if}
 
           {#if model.isCustom}
-            <button
+            <button data-testid="provider-model-remove-{model.slug}"
               type="button"
               class="icon-btn !size-6 text-muted hover:text-danger"
               aria-label="Remove custom model {model.slug}"
@@ -291,7 +291,7 @@
               <Icon name="x" size={12} />
             </button>
           {:else}
-            <button
+            <button data-testid="provider-model-visible-{model.slug}"
               type="button"
               role="switch"
               aria-checked={!isHid}

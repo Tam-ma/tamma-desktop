@@ -278,6 +278,8 @@ pub struct DaemonStatus {
     pub endpoint: String,
     pub endpoint_present: bool,
     pub reason: Option<String>,
+    /// Stable start-failure code (`START.*`) whenever `reason` is set.
+    pub error_code: Option<&'static str>,
     pub lifecycle: LifecycleState,
     /// Negotiated daemon identity; `None` unless `connected`.
     pub daemon: Option<DaemonInfo>,
@@ -338,6 +340,7 @@ pub async fn daemon_status<R: Runtime>(
         endpoint: status.endpoint,
         endpoint_present: status.endpoint_present,
         reason: status.reason,
+        error_code: status.error_code,
         lifecycle: state.lifecycle(),
         daemon: status.daemon,
     })

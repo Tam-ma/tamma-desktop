@@ -1,4 +1,4 @@
-<!-- Accessible switch (role="switch") with a visible label. -->
+<!-- Accessible switch (role="switch") with a visible label and a stable test id (#240). -->
 <script lang="ts">
   let {
     checked,
@@ -6,7 +6,8 @@
     hint = undefined,
     onchange,
     disabled = false,
-  }: { checked: boolean; label: string; hint?: string; onchange: (v: boolean) => void; disabled?: boolean } = $props();
+    testId,
+  }: { checked: boolean; label: string; hint?: string; onchange: (v: boolean) => void; disabled?: boolean; testId: string } = $props();
 </script>
 
 <label class="flex cursor-pointer items-start justify-between gap-4 py-1.5 {disabled ? 'opacity-50' : ''}">
@@ -19,6 +20,7 @@
     role="switch"
     aria-checked={checked}
     aria-label={label}
+    data-testid={testId}
     {disabled}
     class="relative mt-0.5 inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors {checked ? 'bg-accent' : 'bg-surface-2 ring-1 ring-border'}"
     onclick={() => onchange(!checked)}

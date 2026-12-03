@@ -38,6 +38,70 @@ pub const HYDRATE_CAP: u64 = 5_000;
 // Wire shapes for the UI
 // ---------------------------------------------------------------------------
 
+/// Stable codes for why Tamma could not start or stay connected. The UI shows
+/// the code with its own catalog text, never the raw message (which can carry
+/// paths or tool output).
+pub mod start_code {
+    /// `TAMMA_HOME` is set but is not an absolute path.
+    pub const BAD_HOME: &str = "START.BAD_HOME";
+    /// The bundled service binary is not in the installation.
+    pub const MISSING_PART: &str = "START.MISSING_PART";
+    /// The operating system refused to launch the service.
+    pub const LAUNCH_FAILED: &str = "START.LAUNCH_FAILED";
+    /// The service was launched but never answered in time.
+    pub const TIMEOUT: &str = "START.TIMEOUT";
+    /// Nothing is running and starting one automatically is turned off.
+    pub const NOT_RUNNING: &str = "START.NOT_RUNNING";
+    /// The service answered but refused this app's connection.
+    pub const REFUSED: &str = "START.REFUSED";
+    /// Any other failure to connect.
+    pub const CONNECT_FAILED: &str = "START.CONNECT_FAILED";
+    /// A working connection ended.
+    pub const CONNECTION_LOST: &str = "START.CONNECTION_LOST";
+    /// A restart stopped the service but could not bring it back.
+    pub const RESTART_FAILED: &str = "START.RESTART_FAILED";
+}
+
+/// Why `spawn_tammad` could not launch the service.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SpawnError {
+    pub code: &'static str,
+    pub message: String,
+}
+
+impl std::fmt::Display for SpawnError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+/// Classify a failed connect attempt. `spawn` is the launch failure, if any;
+/// `spawned` is true when this attempt launched the service itself.
+pub(crate) fn start_failure_code(
+    spawn: Option<&SpawnError>,
+    spawned: bool,
+    error: &ClientError,
+) -> &'static str {
+    if let Some(se) = spawn {
+        return se.code;
+    }
+    match error {
+        ClientError::Rpc(_) | ClientError::Endpoint(_) => start_code::REFUSED,
+        ClientError::Io(io)
+            if !spawned
+                && matches!(
+                    io.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) =>
+        {
+            start_code::NOT_RUNNING
+        }
+        _ if spawned => start_code::TIMEOUT,
+        ClientError::Timeout => start_code::TIMEOUT,
+        _ => start_code::CONNECT_FAILED,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DaemonInfo {
@@ -78,6 +142,9 @@ pub enum BridgeEvent {
         daemon: Option<DaemonInfo>,
         #[serde(skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// A [`start_code`] when the connection ended or never started.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        code: Option<&'static str>,
     },
     /// Committed DCB events in seq order. `reset` replaces the UI's live
     /// projection (first hydration page, or after a daemon snapshot).
@@ -164,6 +231,8 @@ struct Inner {
     endpoint: Option<Endpoint>,
     endpoint_display: Option<String>,
     last_error: Option<String>,
+    /// The [`start_code`] for `last_error`.
+    last_error_code: Option<&'static str>,
     exiting: bool,
     restarting: bool,
     child: Option<std::process::Child>,
@@ -179,6 +248,8 @@ pub struct LinkStatus {
     pub endpoint: String,
     pub endpoint_present: bool,
     pub reason: Option<String>,
+    /// A [`start_code`] whenever `reason` is set.
+    pub error_code: Option<&'static str>,
     pub daemon: Option<DaemonInfo>,
 }
 
@@ -244,9 +315,11 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 fn spawn_tammad(
     root: &std::path::Path,
     secret: &UserSessionSecret,
-) -> Result<std::process::Child, String> {
-    let bin = find_tammad_binary().ok_or_else(|| {
-        "A part of Tamma is missing from this installation. Reinstalling should fix it".to_owned()
+) -> Result<std::process::Child, SpawnError> {
+    let bin = find_tammad_binary().ok_or_else(|| SpawnError {
+        code: start_code::MISSING_PART,
+        message: "A part of Tamma is missing from this installation. Reinstalling should fix it"
+            .to_owned(),
     })?;
     let _ = std::fs::create_dir_all(root);
 
@@ -273,9 +346,11 @@ fn spawn_tammad(
         cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("failed to start {}: {e}", bin.display()))?;
+    // The message never names the binary's path: it is shown as a detail.
+    let mut child = cmd.spawn().map_err(|e| SpawnError {
+        code: start_code::LAUNCH_FAILED,
+        message: format!("failed to start the Tamma service: {e}"),
+    })?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write as _;
         let _ = stdin.write_all(secret.as_str().as_bytes());
@@ -343,6 +418,11 @@ impl DaemonLink {
             } else {
                 g.last_error.clone()
             },
+            error_code: if live.is_some() || g.last_error.is_none() {
+                None
+            } else {
+                Some(g.last_error_code.unwrap_or(start_code::CONNECT_FAILED))
+            },
             daemon: live.and_then(|c| info_for(c, g.endpoint.as_ref())),
         }
     }
@@ -390,6 +470,7 @@ impl DaemonLink {
         let Some(root) = ipc::tamma_home(env.as_deref(), home.as_deref()) else {
             let mut g = self.inner.lock().await;
             g.last_error = Some("TAMMA_HOME is not an absolute path".into());
+            g.last_error_code = Some(start_code::BAD_HOME);
             drop(g);
             return self.status().await;
         };
@@ -400,7 +481,8 @@ impl DaemonLink {
             existing_secret.as_ref().map(UserSessionSecret::as_str),
         )
         .await;
-        let mut spawn_err: Option<String> = None;
+        let mut spawn_err: Option<SpawnError> = None;
+        let mut spawned = false;
 
         let mut g = self.inner.lock().await;
         if let Some(child) = &mut g.child {
@@ -413,6 +495,7 @@ impl DaemonLink {
             let secret = UserSessionSecret::generate();
             match spawn_tammad(&root, &secret) {
                 Ok(child) => {
+                    spawned = true;
                     g.child = Some(child);
                     g.user_session_secret = Some(secret.clone());
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
@@ -448,6 +531,7 @@ impl DaemonLink {
                 g.client = Some(client.clone());
                 g.notes = Some(notes);
                 g.last_error = None;
+                g.last_error_code = None;
                 let info = info_for(&client, g.endpoint.as_ref());
                 drop(g);
                 self.spawn_watchdog(app.clone(), client);
@@ -457,6 +541,7 @@ impl DaemonLink {
                         state: ConnectionState::Connected,
                         daemon: info,
                         reason: None,
+                        code: None,
                     },
                 );
             }
@@ -473,6 +558,7 @@ impl DaemonLink {
                 }
                 let missing = matches!(&e, ClientError::Io(io)
                     if matches!(io.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused));
+                g.last_error_code = Some(start_failure_code(spawn_err.as_ref(), spawned, &e));
                 g.last_error = Some(match spawn_err {
                     Some(se) => format!("Tamma isn't running ({se})"),
                     None if missing => "Tamma isn't running".into(),
@@ -683,7 +769,8 @@ impl DaemonLink {
             Err(e) => {
                 g.restarting = false;
                 g.last_error = Some(format!("Tamma could not restart ({e})"));
-                return Err(err("DAEMON.RESTART_FAILED", e));
+                g.last_error_code = Some(start_code::RESTART_FAILED);
+                return Err(err("DAEMON.RESTART_FAILED", e.message));
             }
         };
         g.child = Some(child);
@@ -715,6 +802,7 @@ impl DaemonLink {
                 g.client = Some(client.clone());
                 g.notes = None;
                 g.last_error = None;
+                g.last_error_code = None;
                 g.restarting = false;
                 let info = info_for(&client, g.endpoint.as_ref()).ok_or_else(|| {
                     err("DAEMON.RESTART_FAILED", "Tamma did not finish connecting")
@@ -731,6 +819,7 @@ impl DaemonLink {
                         state: ConnectionState::Connected,
                         daemon: Some(info.clone()),
                         reason: None,
+                        code: None,
                     },
                 );
                 Ok(RestartOutcome::Restarted { daemon: info })
@@ -739,6 +828,7 @@ impl DaemonLink {
                 g.restarting = false;
                 let msg = format!("Tamma could not reconnect after restart ({e})");
                 g.last_error = Some(msg.clone());
+                g.last_error_code = Some(start_code::RESTART_FAILED);
                 Err(err("DAEMON.RESTART_FAILED", msg))
             }
         }
@@ -757,6 +847,7 @@ impl DaemonLink {
                     g.client = None;
                     g.notes = None;
                     g.last_error = Some("Tamma closed the connection".into());
+                    g.last_error_code = Some(start_code::CONNECTION_LOST);
                 }
                 r
             };
@@ -772,6 +863,7 @@ impl DaemonLink {
                     state: ConnectionState::Disconnected,
                     daemon: None,
                     reason: Some("Tamma closed the connection".into()),
+                    code: Some(start_code::CONNECTION_LOST),
                 },
             );
         });
@@ -846,6 +938,7 @@ fn disconnected_event(e: &ClientError) -> BridgeEvent {
         state: ConnectionState::Disconnected,
         daemon: None,
         reason: Some(e.to_string()),
+        code: Some(start_code::CONNECTION_LOST),
     }
 }
 
@@ -948,6 +1041,7 @@ async fn forward<R: Runtime>(
                         state: ConnectionState::Disconnected,
                         daemon: None,
                         reason: Some(message),
+                        code: Some(start_code::CONNECTION_LOST),
                     },
                 );
             }
@@ -1154,9 +1248,45 @@ mod tests {
             state: ConnectionState::Draining,
             daemon: None,
             reason: None,
+            code: None,
         })
         .unwrap();
         assert_eq!(v, json!({"kind": "tammad.connection", "state": "draining"}));
+        let v = serde_json::to_value(disconnected_event(&ClientError::Closed)).unwrap();
+        assert_eq!(v["code"], "START.CONNECTION_LOST");
+    }
+
+    #[test]
+    fn start_failures_map_to_stable_codes() {
+        let io = |kind| ClientError::Io(std::io::Error::from(kind));
+        let launch = SpawnError {
+            code: start_code::LAUNCH_FAILED,
+            message: "failed".into(),
+        };
+        assert_eq!(
+            start_failure_code(Some(&launch), false, &io(std::io::ErrorKind::NotFound)),
+            start_code::LAUNCH_FAILED
+        );
+        assert_eq!(
+            start_failure_code(None, false, &io(std::io::ErrorKind::ConnectionRefused)),
+            start_code::NOT_RUNNING
+        );
+        assert_eq!(
+            start_failure_code(None, true, &io(std::io::ErrorKind::NotFound)),
+            start_code::TIMEOUT
+        );
+        assert_eq!(
+            start_failure_code(None, false, &ClientError::Timeout),
+            start_code::TIMEOUT
+        );
+        assert_eq!(
+            start_failure_code(None, true, &ClientError::Endpoint("bad".into())),
+            start_code::REFUSED
+        );
+        assert_eq!(
+            start_failure_code(None, false, &ClientError::Closed),
+            start_code::CONNECT_FAILED
+        );
     }
 
     #[cfg(unix)]

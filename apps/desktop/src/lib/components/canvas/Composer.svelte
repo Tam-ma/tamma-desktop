@@ -192,7 +192,7 @@
     {#if consentFor && consentFor === projectId && tammaAi.status?.enabled && !tammaAi.status.workflowConsent}
       <section class="card mb-2 p-3 text-sm" aria-live="polite">
         <TammaAiSentNotice place="composer-consent" />
-        <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)}>{i18n.t("tammaAi.acceptSend")}</button>
+        <button class="btn btn-sm mt-2" type="button" disabled={sending || !draft.trim()} onclick={() => void send(true)} data-testid="composer-accept-send">{i18n.t("tammaAi.acceptSend")}</button>
       </section>
     {/if}
     {#if ui.usageCard}
@@ -201,8 +201,8 @@
           <Icon name="usage" size={14} class="text-faint" />
           <span class="text-[13px] font-semibold">Usage limits</span>
           <span class="font-mono text-2xs text-faint">/usage-limits</span>
-          <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")}>Open full view</button>
-          <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)}><Icon name="x" size={14} /></button>
+          <button type="button" class="btn btn-sm btn-ghost ml-auto" onclick={() => ui.openUsage("limits")} data-testid="usage-card-open">Open full view</button>
+          <button type="button" class="icon-btn" aria-label="Dismiss usage limits card" onclick={() => (ui.usageCard = false)} data-testid="usage-card-dismiss"><Icon name="x" size={14} /></button>
         </div>
         <div class="max-h-72 overflow-y-auto"><LimitsSnapshot showContext /></div>
       </section>
@@ -214,6 +214,7 @@
             type="button"
             role="option"
             aria-selected={i === menuIndex}
+            data-testid="slash-command-{c.name.replace('/', '')}"
             class="flex w-full items-center gap-2 rounded-control px-2.5 py-1.5 text-start text-[13px] {i === menuIndex ? 'bg-active' : 'hover:bg-hover'}"
             onclick={() => runLocal(c.name)}
           >
@@ -227,6 +228,7 @@
       <textarea
         bind:this={box}
         id="workflow-composer"
+        data-testid="composer-input"
         rows="1"
         class="block max-h-60 min-h-11 w-full resize-none bg-transparent px-4 pt-3 pb-1 text-sm leading-6 placeholder:text-faint focus:outline-none disabled:cursor-not-allowed"
         placeholder={placeholder ?? i18n.t("chat.message")}
@@ -237,16 +239,17 @@
         disabled={!projectId}
       ></textarea>
       <div class="flex items-center gap-1 ps-2 pe-2 pb-2 text-2xs text-muted">
-        <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands}><Icon name="slash" size={15} /></button>
+        <button type="button" class="icon-btn" aria-label="Commands" title={draft ? "Clear the message to use a command" : "Commands · type /"} disabled={!projectId || draft.length > 0} onclick={openCommands} data-testid="composer-commands"><Icon name="slash" size={15} /></button>
         <ComposerModelPicker {projectId} fallbackLabel={providerLabel || i18n.t("chat.chooseProvider")} disabled={!projectId || sending} />
         {#if error}<span class="ms-1 min-w-0 truncate text-danger" role="alert">{error}</span>{/if}
         <span class="ms-auto hidden shrink-0 sm:inline"><span class="kbd">{SEND_HINT}</span> to send</span>
-        {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel}><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}
+        {#if session}<button class="btn btn-sm ms-1.5 shrink-0 !rounded-full" type="button" onclick={cancel} data-testid="composer-stop"><Icon name="stop" size={11} />{i18n.t("chat.stop")}</button>{/if}
         <button
           type="submit"
           class="ms-1.5 flex size-8 shrink-0 items-center justify-center rounded-full bg-accent text-on-accent transition-colors hover:bg-accent-2 disabled:cursor-not-allowed disabled:bg-raised disabled:text-faint"
           aria-label={sending ? i18n.t("chat.thinking") : i18n.t("chat.send")}
           aria-busy={sending}
+          data-testid="composer-send"
           title="{i18n.t("chat.send")} · {SEND_HINT}"
           disabled={!draft.trim() || sending || !!session || !projectId}
         ><Icon name="arrowUp" size={16} stroke={2.25} /></button>

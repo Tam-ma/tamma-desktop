@@ -25,7 +25,7 @@
           {#if ui.view === "orc"}<OrcThread />{:else}<GlobalView />{/if}
         </Pane>
         {#if showDock}
-          <PaneResizer />
+          <PaneResizer aria-label="Resize sub-agent panel" data-testid="resize-dock" />
           <Pane order={2} defaultSize={dockPct} minSize={12} maxSize={75}>
             <SubThreadDock />
           </Pane>

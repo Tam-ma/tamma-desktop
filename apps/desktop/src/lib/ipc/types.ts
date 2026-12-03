@@ -89,6 +89,8 @@ export interface DaemonStatus {
   endpoint: string;
   endpointPresent: boolean;
   reason: string | null;
+  /** Stable `START.*` code whenever `reason` is set (see `welcome/start-error.ts`). */
+  errorCode?: string | null;
   lifecycle: LifecycleState;
   daemon: DaemonInfo | null;
 }
@@ -824,7 +826,7 @@ export type DaemonEvent =
       timedOut: boolean;
       at?: number;
     }
-  | { kind: "tammad.connection"; state: LiveConnectionState; daemon?: DaemonInfo; reason?: string }
+  | { kind: "tammad.connection"; state: LiveConnectionState; daemon?: DaemonInfo; reason?: string; code?: string }
   | { kind: "tammad.events"; events: StoredEvent[]; highWater: string; reset: boolean }
   | { kind: "shell.lifecycle"; state: LifecycleState }
   | { kind: "shell.deep_link"; route: DeepLinkRoute; requiresConfirmation: boolean }

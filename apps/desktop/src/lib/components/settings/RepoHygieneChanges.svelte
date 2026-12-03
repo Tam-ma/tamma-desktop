@@ -63,10 +63,10 @@
     {#if untrack.length}
       <p class="font-medium">{i18n.t("hygiene.untrackList")}</p>
       <ul class="flex flex-col gap-1" data-testid="repo-hygiene-untrack">
-        {#each untrack as path (path)}
+        {#each untrack as path, i (path)}
           <li class="flex items-center gap-2">
             <span class="min-w-0 flex-1 truncate font-mono text-2xs" dir="ltr">{path}</span>
-            <button type="button" class="text-xs" onclick={() => void keep(path)}>{i18n.t("hygiene.keep")}</button>
+            <button data-testid="repo-hygiene-keep-{i}" type="button" class="text-xs" onclick={() => void keep(path)}>{i18n.t("hygiene.keep")}</button>
           </li>
         {/each}
       </ul>

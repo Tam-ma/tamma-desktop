@@ -36,6 +36,7 @@
     type="button"
     class="flex w-full items-start gap-2.5 rounded-control px-2 py-1.5 text-start {project.scratch ? '' : 'group-focus-within:pe-9 group-hover:pe-9'} transition-colors {active ? 'bg-active' : 'hover:bg-hover'}"
     aria-current={active ? "page" : undefined}
+    data-testid="project-row-{project.id}"
     onclick={() => {
       daemon.selectProject(project.id);
       ui.closeView();
@@ -77,6 +78,7 @@
       aria-label={project.completed ? `Re-activate ${project.name}` : `Mark ${project.name} completed`}
       title={project.completed ? "Re-activate (move back to Active)" : "Mark completed"}
       disabled={busy}
+      data-testid="project-complete-{project.id}"
       onclick={() => void toggleCompleted()}
     ><Icon name={project.completed ? "rotateCcw" : "checkCircle"} size={16} /></button>
   {/if}

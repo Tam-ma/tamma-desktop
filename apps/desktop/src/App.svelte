@@ -135,7 +135,7 @@
         <Pane id="zone-left" order={1} defaultSize={leftPct} minSize={10} maxSize={35}>
           <div class="h-full" data-focus-region="left" aria-label="Left navigation" role="region" tabindex="-1"><LeftNav /></div>
         </Pane>
-        <PaneResizer />
+        <PaneResizer aria-label="Resize sidebar" data-testid="resize-left" />
       {/if}
       <Pane id="zone-main" order={2} minSize={mainMinPct}>
         <div class="flex h-full min-h-0 min-w-0 flex-col">
@@ -205,7 +205,7 @@
                 <CenterCanvas heightPx={innerHeight} />
               </Pane>
               {#if ui.showRight}
-                <PaneResizer />
+                <PaneResizer aria-label="Resize side panel" data-testid="resize-right" />
                 <Pane id="zone-right" order={2} defaultSize={rightPct} minSize={15} maxSize={55}>
                   <div class="h-full" data-focus-region="right" aria-label="Right inspector" role="region" tabindex="-1"><RightPane /></div>
                 </Pane>

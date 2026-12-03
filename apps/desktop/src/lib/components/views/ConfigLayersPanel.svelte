@@ -73,7 +73,7 @@
 <section class="card p-4" aria-label="Layers and provenance" data-testid="config-layers">
   <div class="mb-2 flex items-center gap-2">
     <h3 class="flex items-center gap-1.5 text-sm font-semibold"><Icon name="layers" size={14} class="text-faint" />Layers &amp; provenance</h3>
-    <button type="button" class="icon-btn ml-auto" aria-label="Reload resolved config" onclick={() => void load()}><Icon name="refresh" size={13} /></button>
+    <button type="button" class="icon-btn ml-auto" aria-label="Reload resolved config" onclick={() => void load()} data-testid="layers-reload"><Icon name="refresh" size={13} /></button>
   </div>
   <ol class="mb-2 flex flex-wrap items-center gap-1 text-2xs" aria-label="Layer order, lowest first">
     {#each LAYERS as l, i (l)}
@@ -93,7 +93,7 @@
     {/each}
   </ul>
   <div class="mt-3 border-t border-line pt-3">
-    <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()}><Icon name="shield" size={13} />Check this configuration</button>
+    <button type="button" class="btn btn-sm" disabled={validating || !toml} onclick={() => void validate()} data-testid="layers-validate"><Icon name="shield" size={13} />Check this configuration</button>
     {#if validation}
       {#if validation.valid && validation.diagnostics.length === 0}
         <p class="mt-1.5 text-xs text-ok" data-testid="daemon-validation">This configuration is valid</p>
@@ -112,10 +112,10 @@
 <section class="card p-4" aria-label="Dry-run routing" data-testid="dry-run">
   <h3 class="mb-2 flex items-center gap-1.5 text-sm font-semibold"><Icon name="route" size={14} class="text-faint" />Dry-run routing</h3>
   <div class="flex items-center gap-2">
-    <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={simRole} aria-label="Role to simulate">
+    <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={simRole} aria-label="Role to simulate" data-testid="layers-sim-role">
       <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="planner">planner</option>
     </select>
-    <button type="button" class="btn btn-sm" onclick={() => void simulate()}>Simulate</button>
+    <button type="button" class="btn btn-sm" onclick={() => void simulate()} data-testid="layers-simulate">Simulate</button>
   </div>
   {#if sim && current}
     <div class="mt-2 rounded-lg bg-surface-2 p-2 text-xs" data-testid="dry-run-step">
@@ -124,8 +124,8 @@
       <p class={current.chosen ? "text-accent-2" : current.eligible ? "text-ok" : "text-faint"}>{current.chosen ? "Selected — routing stops here" : current.eligible ? "Eligible" : `Skipped: ${current.reasons.join(", ") || "excluded"}`}</p>
     </div>
     <div class="mt-2 flex gap-1.5">
-      <button type="button" class="btn btn-sm" disabled={simStep === 0} onclick={() => (simStep -= 1)}>Back</button>
-      <button type="button" class="btn btn-sm" disabled={simStep >= sim.steps.length - 1} onclick={() => (simStep += 1)}>Next step</button>
+      <button type="button" class="btn btn-sm" disabled={simStep === 0} onclick={() => (simStep -= 1)} data-testid="layers-sim-back">Back</button>
+      <button type="button" class="btn btn-sm" disabled={simStep >= sim.steps.length - 1} onclick={() => (simStep += 1)} data-testid="layers-sim-next">Next step</button>
       <span class="ml-auto self-center text-2xs text-faint">{sim.status}</span>
     </div>
   {/if}
@@ -134,7 +134,7 @@
 <section class="card p-4" aria-label="Legacy import">
   <h3 class="mb-1 text-sm font-semibold">Legacy Export v1</h3>
   <p class="mb-2 text-xs text-muted">Bring projects, roles and settings from a signed v1 export.</p>
-  <button type="button" class="btn btn-sm" onclick={() => (importOpen = true)}><Icon name="upload" size={13} />Import…</button>
+  <button type="button" class="btn btn-sm" onclick={() => (importOpen = true)} data-testid="layers-import"><Icon name="upload" size={13} />Import…</button>
 </section>
 
 <LegacyImportModal bind:open={importOpen} />

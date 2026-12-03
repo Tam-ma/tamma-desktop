@@ -383,7 +383,7 @@
           {daemon.state.live?.reason ?? i18n.t("devices.daemonOfflineBody")}
         </p>
       </div>
-      <button
+      <button data-testid="devices-reconnect"
         type="button"
         class="btn btn-sm btn-primary"
         disabled={reconnecting}
@@ -402,7 +402,7 @@
     >
       <Icon name="alert" size={14} class="shrink-0" />
       <span class="flex-1">{loadError}</span>
-      <button
+      <button data-testid="devices-dismiss-error"
         type="button"
         class="icon-btn !size-6"
         aria-label={i18n.t("devices.dismissError")}
@@ -692,7 +692,7 @@
                   <Icon name={copiedUri ? "check" : "link"} size={13} />
                   {copiedUri ? i18n.t("devices.pair.copied") : i18n.t("devices.pair.copyUri")}
                 </button>
-                <button
+                <button data-testid="devices-start-pairing-secondary"
                   type="button"
                   class="btn btn-sm btn-ghost"
                   disabled={startingPair || daemonOffline}
@@ -726,6 +726,7 @@
     <div class="card divide-y divide-line overflow-hidden">
       <div class="px-4 py-2.5">
         <Toggle
+          testId="devices-lan-toggle"
           label={i18n.t("devices.transport.lanLabel")}
           hint={i18n.t("devices.transport.lanHint")}
           checked={daemon.state.remoteSettings.lanEnabled}
@@ -736,6 +737,7 @@
 
       <div class="px-4 py-2.5">
         <Toggle
+          testId="devices-relay-toggle"
           label={i18n.t("devices.transport.relayLabel")}
           hint={i18n.t("devices.transport.relayHint")}
           checked={daemon.state.remoteSettings.relayEnabled}
@@ -881,7 +883,7 @@
 
     {#if revokedDevices.length > 0}
       <details class="card overflow-hidden" data-testid="revoked-devices-details">
-        <summary class="cursor-pointer px-4 py-2.5 text-xs font-medium text-muted hover:text-fg">
+        <summary class="cursor-pointer px-4 py-2.5 text-xs font-medium text-muted hover:text-fg" aria-label={i18n.t("devices.list.revokedHeading", { count: revokedDevices.length })} data-testid="revoked-devices-toggle">
           {i18n.t("devices.list.revokedHeading", { count: revokedDevices.length })}
         </summary>
         <div class="divide-y divide-line border-t border-line">

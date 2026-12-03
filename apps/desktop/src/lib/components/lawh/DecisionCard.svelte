@@ -242,7 +242,7 @@
 
   {#if detailRows.length > 0}
     <details class="mt-2.5 text-2xs text-muted" data-testid="decision-details">
-      <summary class="cursor-pointer select-none hover:text-fg">{i18n.t("decision.details")}</summary>
+      <summary class="cursor-pointer select-none hover:text-fg" aria-label={i18n.t("decision.details")} data-testid="decision-details-toggle">{i18n.t("decision.details")}</summary>
       <dl class="mt-1.5 grid grid-cols-[auto_1fr] gap-x-3 gap-y-0.5 rounded-md border border-line bg-surface-2 px-2.5 py-1.5 font-mono text-2xs">
         {#each detailRows as row (row.label)}
           <dt class="text-faint">{row.label}</dt>

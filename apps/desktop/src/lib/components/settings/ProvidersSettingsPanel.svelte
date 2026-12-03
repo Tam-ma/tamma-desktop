@@ -364,7 +364,7 @@
           Reconnect to add, edit, or sign in to providers.
         </p>
       </div>
-      <button
+      <button data-testid="providers-reconnect"
         type="button"
         class="btn btn-sm btn-primary"
         disabled={reconnecting}
@@ -383,7 +383,7 @@
     >
       <Icon name="alert" size={14} class="shrink-0" />
       <span class="flex-1">{loadError}</span>
-      <button type="button" class="icon-btn !size-6" aria-label="Dismiss error" onclick={() => (loadError = null)}>
+      <button data-testid="providers-dismiss-error" type="button" class="icon-btn !size-6" aria-label="Dismiss error" onclick={() => (loadError = null)}>
         <Icon name="x" size={12} />
       </button>
     </div>
@@ -397,10 +397,10 @@
           ? t("provider.inheritedNotice", { variable: folder.variable, folder: folder.folder, defaultFolder: folder.defaultFolder })
           : t("provider.inheritedNoticeNoDefault", { variable: folder.variable, folder: folder.folder, tool: TOOL_FOLDER_DRIVERS[folder.variable]?.name ?? folder.variable })}
       </p>
-      <button type="button" class="btn btn-sm btn-primary" disabled={daemonOffline} onclick={() => addInherited(folder)}>
+      <button data-testid="providers-inherited-add" type="button" class="btn btn-sm btn-primary" disabled={daemonOffline} onclick={() => addInherited(folder)}>
         {t("provider.inheritedAdd", { folder: folder.folder })}
       </button>
-      <button type="button" class="btn btn-sm btn-ghost" onclick={() => closeInherited(folder)}>{t("provider.inheritedDismiss")}</button>
+      <button data-testid="providers-inherited-dismiss" type="button" class="btn btn-sm btn-ghost" onclick={() => closeInherited(folder)}>{t("provider.inheritedDismiss")}</button>
     </div>
   {/each}
 

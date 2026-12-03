@@ -72,17 +72,17 @@
   {#if !showNotifications}
   {#if showWindow && daemon.connection.native}
     <label class="card flex cursor-pointer items-center gap-3 p-4 text-[13px] font-medium">
-      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
+      <input type="checkbox" class="size-4 accent-[var(--color-accent)]" data-testid="prefs-keep-running" checked={keepRunning} disabled={!loaded} onchange={(e) => void setBackground(e.currentTarget.checked)} />
       {i18n.t("app.keepOnClose")}
     </label>
   {/if}
   {#if page === "window"}
     <section class="card px-4 py-2.5" data-testid="prefs-panels">
-      <Toggle label="Open the side panel by itself" hint={autoOpenHint} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
+      <Toggle testId="toggle-auto-open" label="Open the side panel by itself" hint={autoOpenHint} checked={ui.autoOpen} onchange={(v) => ui.setAutoOpen(v)} />
     </section>
     <section class="card flex items-center justify-between gap-4 p-4">
       <span class="text-[13px]">Go through the first-run setup again</span>
-      <button type="button" class="btn btn-sm" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
+      <button type="button" class="btn btn-sm" onclick={() => ui.openView("welcome")} data-testid="prefs-rerun-welcome"><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>
     </section>
   {/if}
   {#if showTheme}
@@ -90,10 +90,10 @@
     <h2 id="prefs-theme" class="text-[13px] font-semibold">{i18n.t("prefs.theme")}</h2>
     <div class="seg self-start" role="radiogroup" aria-label={i18n.t("prefs.theme")}>
       {#each THEMES as th (th)}
-        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)}>{i18n.t(`prefs.theme.${th}`)}</button>
+        <button type="button" role="radio" aria-checked={ui.theme === th} onclick={() => ui.setTheme(th)} data-testid="prefs-theme-{th}">{i18n.t(`prefs.theme.${th}`)}</button>
       {/each}
     </div>
-    {#if page === undefined}<button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")}><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>{/if}
+    {#if page === undefined}<button type="button" class="btn btn-sm btn-ghost self-start" onclick={() => ui.openView("welcome")} data-testid="prefs-rerun-welcome-footer"><Icon name="sparkles" size={13} />{i18n.t("palette.welcome")}</button>{/if}
   </section>
 
   <section class="card flex flex-col gap-2.5 p-4" aria-labelledby="prefs-lang">
@@ -136,7 +136,7 @@
       </table>
     </div>
     <div class="flex items-center gap-2">
-      <select class="field !h-7 !w-auto" bind:value={previewLevel} aria-label={i18n.t("prefs.previewLevel")}>
+      <select class="field !h-7 !w-auto" bind:value={previewLevel} aria-label={i18n.t("prefs.previewLevel")} data-testid="prefs-preview-level">
         {#each VERBOSITIES as v (v)}
 <option value={v}>{i18n.t(`prefs.verbosity.${v}`)}</option>{/each}
       </select>

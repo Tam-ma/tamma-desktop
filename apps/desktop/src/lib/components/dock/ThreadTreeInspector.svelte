@@ -123,12 +123,12 @@
   <div class="flex min-w-0 flex-1 flex-col">
     <div class="flex h-9 shrink-0 items-center gap-2 border-b border-line px-2 text-xs">
       <Icon name="threads" size={14} class="text-faint" />
-      <select class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
+      <select data-testid="tree-root-select" class="field !h-7 !w-auto max-w-64 !py-0 text-xs" bind:value={rootId} onchange={() => void loadTree()} aria-label="Root thread">
         {#each roots as r (r.id)}
           <option value={r.id}>{r.title}</option>
         {/each}
       </select>
-      <button type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadRoots()}><Icon name="refresh" size={14} /></button>
+      <button data-testid="tree-refresh" type="button" class="icon-btn ml-auto" aria-label="Refresh thread tree" onclick={() => void loadRoots()}><Icon name="refresh" size={14} /></button>
     </div>
     {#if error}<p class="px-3 py-1 text-xs text-danger" role="alert">{error}</p>{/if}
     {#if notice}<p class="px-3 py-1 text-xs text-ok" role="status">{notice}</p>{/if}
@@ -139,11 +139,11 @@
         <li role="treeitem" aria-selected={ui.treeSelection === r.node.id} aria-expanded={r.hasChildren ? !collapsed.has(r.node.id) : undefined} data-testid="tree-node" data-thread={r.node.id}>
           <div class="group flex items-center gap-1.5 py-1 pr-2 text-xs {ui.treeSelection === r.node.id ? 'bg-active' : 'hover:bg-hover'}" style:padding-left="{8 + r.depth * 16}px">
             {#if r.hasChildren}
-              <button type="button" class="text-faint" aria-label="{collapsed.has(r.node.id) ? 'Expand' : 'Collapse'} {r.node.title}" onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} /></button>
+              <button data-testid="tree-toggle-{r.node.id}" type="button" class="text-faint" aria-label="{collapsed.has(r.node.id) ? 'Expand' : 'Collapse'} {r.node.title}" onclick={() => toggle(r.node.id)}><Icon name={collapsed.has(r.node.id) ? "chevronRight" : "chevronDown"} size={12} /></button>
             {:else}
               <span class="w-3"></span>
             {/if}
-            <button
+            <button data-testid="tree-select-{r.node.id}"
               type="button"
               class="flex min-w-0 flex-1 items-center gap-1.5 truncate text-left"
               onclick={() => {
@@ -177,25 +177,25 @@
               {/if}
             </span>
             <span class="flex gap-0.5">
-              <button type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
-              <button type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
-              <button type="button" class="icon-btn !size-6" disabled={!a.cancel} aria-label="Cancel {r.node.title}" title="Cancel" onclick={() => void act(`Cancelled ${r.node.title}`, { op: "thread_cancel", thread_id: r.node.id, reason: "cancelled from desktop" })}><Icon name="stop" size={13} /></button>
+              <button data-testid="tree-fork-{r.node.id}" type="button" class="icon-btn !size-6" disabled={!a.fork} aria-label="Fork {r.node.title}" title="Fork" onclick={() => (forkFor = forkFor === r.node.id ? null : r.node.id)}><Icon name="fork" size={13} /></button>
+              <button data-testid="tree-merge-{r.node.id}" type="button" class="icon-btn !size-6" disabled={!a.mergeBack} aria-label="Merge back {r.node.title}" title="Merge back into parent" onclick={() => void act(`Merged ${r.node.title} back`, { op: "thread_merge_back", thread_id: r.node.id })}><Icon name="merge" size={13} /></button>
+              <button data-testid="tree-cancel-{r.node.id}" type="button" class="icon-btn !size-6" disabled={!a.cancel} aria-label="Cancel {r.node.title}" title="Cancel" onclick={() => void act(`Cancelled ${r.node.title}`, { op: "thread_cancel", thread_id: r.node.id, reason: "cancelled from desktop" })}><Icon name="stop" size={13} /></button>
             </span>
           </div>
           {#if forkFor === r.node.id}
             <form class="flex items-center gap-1.5 py-1 pr-2" style:padding-left="{28 + r.depth * 16}px" onsubmit={(e) => void fork(e, r.node.id)} aria-label="Fork {r.node.title}">
-              <select class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
+              <select data-testid="tree-fork-role" class="field !h-7 !w-auto !py-0 text-xs" bind:value={forkRole} aria-label="Fork role">
                 <option value="coder">coder</option><option value="reviewer">reviewer</option><option value="tester">tester</option><option value="researcher">researcher</option>
               </select>
-              <input class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
-              <button type="submit" class="btn btn-sm">Fork</button>
+              <input data-testid="tree-fork-task" class="field !h-7 flex-1 text-xs" placeholder="Task for the fork" bind:value={forkTask} aria-label="Fork task" />
+              <button data-testid="tree-fork-submit" type="submit" class="btn btn-sm">Fork</button>
             </form>
           {/if}
         </li>
       {/each}
       {#each daemon.projectSubThreads.filter(s => s.workflowStage) as sub (sub.id)}
         <li class="px-3 py-1 text-xs">
-          <button type="button" class="inline-flex items-center gap-1.5" onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>
+          <button data-testid="tree-open-subthread-{sub.id}" type="button" class="inline-flex items-center gap-1.5" onclick={() => {ui.dockTab = sub.id; ui.setDockPanel("threads");}}>
             <span>{sub.title}</span>
             <span aria-hidden="true">·</span>
             {#if sub.status === "done"}

@@ -633,6 +633,7 @@
       data-testid="fast-decisions-act-card"
     >
       <Toggle
+        testId="fast-decisions-act-toggle"
         label={i18n.t("fastDecisions.act.title")}
         hint={canLetAct ? i18n.t("fastDecisions.act.description") : i18n.t("fastDecisions.act.requiresSetup")}
         checked={canLetAct && settings.actEnabled}
@@ -655,7 +656,7 @@
     {#if !settings.consent}
       <div class="rounded-card border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-muted" data-testid="fast-decisions-consent-gate-notice">
         Accept consent in
-        <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
+        <button data-testid="fast-decisions-open-setup" type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
           Setup & consent
         </button>
         before turning on any decision point.
@@ -663,7 +664,7 @@
     {:else if keyPresent === false}
       <div class="rounded-card border border-line bg-surface-2 px-3.5 py-2.5 text-xs text-muted" data-testid="fast-decisions-missing-key-notice">
         No TypeSafe key is saved yet. Your choices below are stored, and nothing will contact TypeSafe until you add a key in
-        <button type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
+        <button data-testid="fast-decisions-open-setup-key" type="button" class="font-medium text-accent underline underline-offset-2" onclick={() => (activeTab = "setup")}>
           Setup & consent
         </button>.
       </div>
@@ -683,6 +684,7 @@
           <div class="flex flex-wrap items-center justify-between gap-2">
             <div class="min-w-0 flex-1">
               <Toggle
+                testId="fast-decisions-point-toggle-{point.id}"
                 label={point.label}
                 hint={point.description}
                 checked={enabled}
@@ -737,7 +739,7 @@
                   {#each Object.entries(policy.role_models) as [role, pair] (role)}
                     <li class="flex items-center justify-between gap-2 rounded bg-surface px-2 py-1 text-2xs" data-testid="fast-decision-p3-pair-{role}">
                       <span class="truncate"><strong class="font-medium">{role}</strong>: {pair.small} / {pair.large}</span>
-                      <button
+                      <button data-testid="fast-decision-p3-pair-remove-{role}"
                         type="button"
                         class="text-danger hover:underline"
                         disabled={!settings.consent || busy}

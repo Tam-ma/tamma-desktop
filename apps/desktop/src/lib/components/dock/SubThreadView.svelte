@@ -92,7 +92,7 @@
   {#if sub.failure}
     <div class="px-4 py-2 text-xs" role="alert">
       <p>{sub.failure.message}</p>
-      <details><summary>Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
+      <details><summary aria-label="Details" data-testid="subthread-failure-details">Details</summary><code>{sub.failure.code}</code><pre class="whitespace-pre-wrap">{JSON.stringify(sub.failure.details, null, 2)}</pre></details>
     </div>
   {/if}
   {#if sub.workflowId && reviewKind}
@@ -116,9 +116,10 @@
       class="h-8 min-w-0 flex-1 rounded-full border border-border bg-surface px-3.5 text-xs transition-colors placeholder:text-faint hover:border-border-strong focus:border-steer focus:outline-none"
       placeholder={i18n.t("chat.direct", { agent: sub.agent })}
       aria-label={i18n.t("chat.direct", { agent: sub.agent })}
+      data-testid="subthread-direct-input"
       bind:value={text}
     />
-    <button type="submit" aria-label={i18n.t("chat.sendDirect", { agent: sub.agent })} class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim() || sending}><Icon name="send" size={13} />{i18n.t("chat.send")}</button>
+    <button type="submit" data-testid="subthread-direct-send" aria-label={i18n.t("chat.sendDirect", { agent: sub.agent })} class="flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-steer/15 px-3.5 text-xs font-medium text-steer transition-colors hover:bg-steer/25 disabled:opacity-40" disabled={!text.trim() || sending}><Icon name="send" size={13} />{i18n.t("chat.send")}</button>
   </form>
   {#if error}<p class="px-4 pb-1 text-2xs text-danger" role="alert">{error}</p>{/if}
 </div>

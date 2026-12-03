@@ -162,20 +162,20 @@
 <div class="flex h-full min-h-0 flex-col" data-testid="terminal-pane">
   <div class="flex h-9 shrink-0 items-center gap-1 border-b border-line px-2" role="tablist" aria-label="Terminals">
     {#each terminals as t (t.id)}
-      <button type="button" role="tab" aria-selected={activeId === t.id} class="flex h-7 max-w-48 items-center gap-1.5 rounded-md px-2 text-xs {activeId === t.id ? 'bg-raised text-fg' : 'text-muted hover:bg-hover'}" onclick={() => (activeId = t.id)} title="{t.program} · {t.cwdLabel}">
+      <button data-testid="terminal-tab-{t.id}" type="button" role="tab" aria-selected={activeId === t.id} class="flex h-7 max-w-48 items-center gap-1.5 rounded-md px-2 text-xs {activeId === t.id ? 'bg-raised text-fg' : 'text-muted hover:bg-hover'}" onclick={() => (activeId = t.id)} title="{t.program} · {t.cwdLabel}">
         <Icon name="terminal" size={13} /><span class="truncate">{t.program}</span>
         {#if t.exited}<span class="text-2xs text-faint">exited</span>{/if}
       </button>
     {/each}
-    <button type="button" class="icon-btn" aria-label="New terminal" title="New terminal" onclick={() => void spawn()}><Icon name="plus" size={15} /></button>
+    <button data-testid="terminal-new" type="button" class="icon-btn" aria-label="New terminal" title="New terminal" onclick={() => void spawn()}><Icon name="plus" size={15} /></button>
     {#if active}
       <span class="chip ml-auto !h-6 text-2xs {BADGE[lease]?.cls}" data-testid="lease-badge" data-lease={lease}><Icon name="key" size={11} />{BADGE[lease]?.label}</span>
       {#if lease === "mine"}
-        <button type="button" class="btn btn-sm btn-ghost" onclick={() => void release()}>Release</button>
+        <button data-testid="terminal-release" type="button" class="btn btn-sm btn-ghost" onclick={() => void release()}>Release</button>
       {:else if lease === "other"}
-        <button type="button" class="btn btn-sm" onclick={() => void acquire(true)}>Take Over</button>
+        <button data-testid="terminal-take-over" type="button" class="btn btn-sm" onclick={() => void acquire(true)}>Take Over</button>
       {:else}
-        <button type="button" class="btn btn-sm" onclick={() => void acquire(false)}>Acquire</button>
+        <button data-testid="terminal-acquire" type="button" class="btn btn-sm" onclick={() => void acquire(false)}>Acquire</button>
       {/if}
     {/if}
   </div>
@@ -190,7 +190,7 @@
     </div>
     <form class="flex shrink-0 items-center gap-2 border-t border-line px-2 py-1.5" onsubmit={send}>
       <span class="font-mono text-2xs text-faint">{active.cwdLabel}</span>
-      <input class="field !h-7 flex-1 font-mono text-xs" bind:value={input} disabled={lease !== "mine" || active.exited} placeholder={lease === "mine" ? "Type a command, Enter to send" : "Acquire the writer lease to type"} aria-label="Terminal input" spellcheck="false" autocomplete="off" />
+      <input data-testid="terminal-input" class="field !h-7 flex-1 font-mono text-xs" bind:value={input} disabled={lease !== "mine" || active.exited} placeholder={lease === "mine" ? "Type a command, Enter to send" : "Acquire the writer lease to type"} aria-label="Terminal input" spellcheck="false" autocomplete="off" />
     </form>
   {:else if !listError}
     <div class="flex flex-1 flex-col items-center justify-center gap-2 text-xs text-muted"><Icon name="terminal" size={22} class="text-faint" />No terminals yet. Start one with +.</div>

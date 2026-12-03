@@ -231,7 +231,7 @@
           {/each}
         </ul>
         <details class="text-xs" data-testid="tutorial-always-ask">
-          <summary class="cursor-pointer text-muted select-none">{t("tutorial.s6.all", { count: all.length })}</summary>
+          <summary class="cursor-pointer text-muted select-none" aria-label={t("tutorial.s6.all", { count: all.length })} data-testid="tutorial-always-ask-toggle">{t("tutorial.s6.all", { count: all.length })}</summary>
           <ul class="mt-2 flex flex-col gap-1">
             {#each all as a (a.id)}
               <li class="flex items-start gap-2" data-action={a.id}><Icon name={a.locked ? "lock" : "inbox"} size={12} class="mt-0.5 shrink-0 text-faint" /><span>{plainAbout(a.about)}</span></li>

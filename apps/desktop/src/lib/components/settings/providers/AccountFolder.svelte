@@ -134,7 +134,7 @@
   {#if signIns.length === 0 || choice === "other"}
     <label class="flex flex-col gap-1">
       {t("provider.folder")}
-      <select class="field" value={typeof home === "string" ? home : "custom"}
+      <select data-testid="account-folder-mode" class="field" value={typeof home === "string" ? home : "custom"}
         aria-describedby={normalInUse ? `${uid}-in-use` : undefined}
         onchange={(e) => selectMode(e.currentTarget.value)}>
         {#if normalInUse}
@@ -159,9 +159,9 @@
     {/if}
     {#if typeof home === "object"}
       <div class="flex gap-2">
-        <input class="field flex-1 font-mono" aria-label={t("provider.path")} value={home.custom}
+        <input data-testid="account-folder-path" class="field flex-1 font-mono" aria-label={t("provider.path")} value={home.custom}
           oninput={(e) => { home = {custom: e.currentTarget.value}; onPick?.(); }} />
-        <button type="button" class="btn btn-sm" onclick={browse}>{t("provider.browse")}</button>
+        <button data-testid="account-folder-browse" type="button" class="btn btn-sm" onclick={browse}>{t("provider.browse")}</button>
       </div>
       {#if pickerHidesDotFolders}<p class="text-muted">{t("provider.hiddenFolderHint")}</p>{/if}
     {/if}

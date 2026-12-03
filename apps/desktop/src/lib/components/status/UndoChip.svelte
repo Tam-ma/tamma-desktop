@@ -30,7 +30,7 @@
     onfocusout={() => reversible.resumeUndo()}
   >
     <span>{message}</span>
-    <button type="button" class="btn btn-sm" onclick={() => reversible.undoNow()}><Icon name="undo" size={13} />{i18n.t("undo.action")}</button>
-    <button type="button" class="icon-btn !size-6" aria-label={i18n.t("common.dismiss")} onclick={() => reversible.dismissUndo()}><Icon name="x" size={13} /></button>
+    <button data-testid="undo-now" type="button" class="btn btn-sm" onclick={() => reversible.undoNow()}><Icon name="undo" size={13} />{i18n.t("undo.action")}</button>
+    <button data-testid="undo-dismiss" type="button" class="icon-btn !size-6" aria-label={i18n.t("common.dismiss")} onclick={() => reversible.dismissUndo()}><Icon name="x" size={13} /></button>
   </div>
 {/if}
