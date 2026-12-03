@@ -168,6 +168,10 @@ struct RunContext {
     /// They advance `round` (so turn ids stay unique) but do not spend the review budget.
     #[serde(default, skip_serializing_if = "is_zero")]
     needs_person_rounds: u32,
+    /// The round from which the review budget counts. A person who asks for another revision
+    /// after the budget ran out starts a new one; the reviewer's open issues stay.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    review_budget_from: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -359,6 +363,107 @@ fn agent_input(d: &StoredDocument) -> AgentInput {
         document_type: d.envelope.document_type,
         body: d.envelope.body.clone(),
     }
+}
+
+/// Prefix of the review note that carries the person's own words when they ask for another
+/// revision after the review rounds ran out.
+const PERSON_NOTE: &str = "The person asked for another revision: ";
+
+/// How the reviewer of a document judges it. Without these rules a fresh reviewer each
+/// round found new hardening to ask for (limits, old data, more tests) and the plan never
+/// converged.
+const REVIEW_RULES: &str = "How to review:\n\
+- Judge the document against the request, the person's answers and any approved requirements above, and the repository as it is. Do not ask for work the request does not ask for.\n\
+- Use blocking or major only for a problem within the request that would make the result wrong, unsafe or incomplete: a requested behaviour missing or wrong, a correctness or security defect in what is planned, or a plan that cannot be carried out.\n\
+- Everything else is minor or nit, including hardening beyond the request (extreme or theoretical limits, old data the request does not mention, extra tests, rare edge cases). List these as follow-ups; they do not block.\n\
+- Reply approve when no blocking or major issue remains, and still list the minor and nit issues. Reply request_changes only when at least one blocking or major issue remains.\n";
+
+/// The extra rule for a re-review: check the earlier issues first, and do not move the goal.
+const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's addressedComments and the document; keep the same id for one that is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+
+/// One review note per issue (`id [severity] description → proposed action`), or the summary
+/// when the review lists no issues.
+fn review_issue_notes(review: &Value) -> Vec<String> {
+    let notes: Vec<String> = review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|i| {
+            format!(
+                "{} [{}] {} → {}",
+                i["id"].as_str().unwrap_or_default(),
+                i["severity"].as_str().unwrap_or("note"),
+                i["description"].as_str().unwrap_or_default(),
+                i["proposedAction"].as_str().unwrap_or_default()
+            )
+        })
+        .collect();
+    if notes.is_empty() {
+        return review["summary"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| vec![s.to_owned()])
+            .unwrap_or_default();
+    }
+    notes
+}
+
+/// A `request_changes` review whose issues are all minor or nit asks for nothing that blocks:
+/// it approves, and its issues stay on the review as follow-ups. Blocking and major issues,
+/// and a `request_changes` with no issues at all, still ask for another round.
+fn approve_minor_only(review: &mut Value) {
+    let Some(issues) = review["issues"].as_array() else {
+        return;
+    };
+    if review["verdict"] == "request_changes"
+        && !issues.is_empty()
+        && issues
+            .iter()
+            .all(|i| matches!(i["severity"].as_str(), Some("minor" | "nit")))
+    {
+        review["verdict"] = json!("approve");
+    }
+}
+
+/// The person's clarification answers as a brief line for later stages, or `None` when there
+/// are none. Each answer is paired with its question; a reply in their own words is kept as is.
+pub(crate) fn clarifications_text(c: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    for a in c["answers"].as_array().into_iter().flatten() {
+        let answer = a["answer"].as_str().map(str::trim).unwrap_or_default();
+        if answer.is_empty() {
+            continue;
+        }
+        match a["question"]
+            .as_str()
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+        {
+            Some(q) => lines.push(format!("- Question: {q}\n  Answer: {answer}")),
+            None => lines.push(format!(
+                "- {}: {answer}",
+                a["questionId"].as_str().unwrap_or("Answer")
+            )),
+        }
+    }
+    if let Some(text) = c["clarified_requirement"]
+        .as_str()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
+        lines.push(format!("- Clarified requirement: {text}"));
+    }
+    for reply in c["replies"].as_array().into_iter().flatten() {
+        if let Some(text) = reply.as_str().map(str::trim).filter(|t| !t.is_empty()) {
+            lines.push(format!("- In their own words: {text}"));
+        }
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "The person's answers to the clarity check (they decide these points; follow them):\n{}",
+            lines.join("\n")
+        )
+    })
 }
 
 fn lifecycle_event(
@@ -982,6 +1087,41 @@ impl Workflows {
         let mut bodies: Vec<Value> = Vec::new();
         // Run history: which account and model reviewed, and how independent it was.
         let mut reviewer_routes: Vec<Value> = Vec::new();
+        // The reviewer sees what was asked (the request, the person's answers, approved
+        // requirements), the producer's own inputs, and on a re-review the issues it raised.
+        let mut brief = format!(
+            "Review the {} document against its contract and the request below.",
+            spec.document_type.name()
+        );
+        for line in &ctx.brief_extra {
+            brief.push('\n');
+            brief.push_str(line);
+        }
+        brief.push('\n');
+        brief.push_str(REVIEW_RULES);
+        let previous_issues = match &run.last_review_id {
+            Some(id) if run.round > 0 => self
+                .read(|c| get_document(c, id))?
+                .map(|r| review_issue_notes(&r.envelope.body))
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if !previous_issues.is_empty() {
+            brief.push_str(RE_REVIEW_RULES);
+            brief.push_str("Issues from the previous review:\n");
+            for issue in &previous_issues {
+                brief.push_str("- ");
+                brief.push_str(issue);
+                brief.push('\n');
+            }
+        }
+        let mut inputs = vec![agent_input(&doc)];
+        inputs.extend(
+            ctx.inputs
+                .iter()
+                .filter(|d| d.envelope.document_id != doc.envelope.document_id)
+                .map(agent_input),
+        );
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             let req = AgentRequest {
@@ -1004,11 +1144,8 @@ impl Workflows {
                 },
                 action: "review".into(),
                 document_type: DocumentTypeKey::Review,
-                brief: format!(
-                    "Review the {} document against its contract and the issue.",
-                    spec.document_type.name()
-                ),
-                inputs: vec![agent_input(&doc)],
+                brief: brief.clone(),
+                inputs: inputs.clone(),
                 previous: None,
                 violations: Vec::new(),
                 review_notes: Vec::new(),
@@ -1033,7 +1170,8 @@ impl Workflows {
                     && b["subject"] == subject.to_value()
             });
             match body {
-                Some(b) if valid => {
+                Some(mut b) if valid => {
+                    approve_minor_only(&mut b);
                     let blocking = b["issues"]
                         .as_array()
                         .is_some_and(|is| is.iter().any(|x| x["severity"] == "blocking"));
@@ -1213,8 +1351,10 @@ impl Workflows {
                         json!({"review_id": env.document_id, "round": run.round + 1}),
                     )?;
                     // Rounds spent on a producer's questions are not review revisions.
-                    let review_rounds =
-                        run.round.saturating_sub(run.context.needs_person_rounds);
+                    let review_rounds = run
+                        .round
+                        .saturating_sub(run.context.review_budget_from)
+                        .saturating_sub(run.context.needs_person_rounds);
                     if review_rounds >= self.cfg.limits.max_rounds {
                         return self.escalate(
                             tx,
@@ -1228,25 +1368,9 @@ impl Workflows {
                     }
                     run.round += 1;
                     run.context.previous = Some(doc.envelope.body.clone());
-                    run.context.notes = issues
-                        .iter()
-                        .map(|i| {
-                            format!(
-                                "{} [{}] {} → {}",
-                                i["id"].as_str().unwrap_or_default(),
-                                i["severity"].as_str().unwrap_or("note"),
-                                i["description"].as_str().unwrap_or_default(),
-                                i["proposedAction"].as_str().unwrap_or_default()
-                            )
-                        })
-                        .collect();
+                    run.context.notes = review_issue_notes(&review_body);
                     if run.context.notes.is_empty() {
-                        run.context.notes.push(
-                            review_body["summary"]
-                                .as_str()
-                                .unwrap_or_default()
-                                .to_owned(),
-                        );
+                        run.context.notes.push(String::new());
                     }
                     run.phase = Phase::Produce;
                     save_run(tx, &run, None, &now)
@@ -1647,9 +1771,33 @@ impl Workflows {
                     run.phase = Phase::Done;
                 }
                 ("clarification", "accept") => {
+                    let questions = bm.request["questions"].as_array();
+                    let answers: Vec<Value> = response["answers"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|a| {
+                            let mut a = a.clone();
+                            let question = questions
+                                .into_iter()
+                                .flatten()
+                                .find(|q| q["questionId"] == a["questionId"])
+                                .and_then(|q| q["question"].as_str());
+                            if let (Some(q), Some(o)) = (question, a.as_object_mut()) {
+                                o.entry("question").or_insert_with(|| json!(q));
+                            }
+                            a
+                        })
+                        .collect();
+                    let replies = run
+                        .context
+                        .clarifications
+                        .as_ref()
+                        .map_or(Value::Null, |c| c["replies"].clone());
                     run.context.clarifications = Some(json!({
-                        "answers": response["answers"],
+                        "answers": answers,
                         "clarified_requirement": response["clarified_requirement"],
+                        "replies": replies,
                     }));
                     run.phase = if spec.reviewers > 0 {
                         Phase::Review
@@ -1685,6 +1833,20 @@ impl Workflows {
                     run.round += 1;
                     run.repair_attempt = 0;
                     run.context.violations.clear();
+                    if gate == "clarification" {
+                        // A reply in the person's own words answers the clarity check: it
+                        // reaches the planner as they wrote it, not only through the analyst's
+                        // rewrite.
+                        if let Some(text) =
+                            feedback.as_deref().map(str::trim).filter(|t| !t.is_empty())
+                        {
+                            let c = run.context.clarifications.get_or_insert_with(|| json!({}));
+                            match c["replies"].as_array_mut() {
+                                Some(replies) => replies.push(json!(text)),
+                                None => c["replies"] = json!([text]),
+                            }
+                        }
+                    }
                     if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
                         // The answer to a stop reply goes back with the question it answers,
                         // after the notes the step already had (earlier answers, or the
@@ -1700,6 +1862,27 @@ impl Workflows {
                                 .iter()
                                 .map(|a| format!("{}{a}", crate::ports::PERSON_ANSWERED)),
                         );
+                    } else if gate == "escalation"
+                        && bm.request["outcome"] == LifecycleOutcome::RoundsExhausted.as_str()
+                    {
+                        // The person wants another try after the review rounds ran out: the
+                        // reviewer's open issues stay in front of the author (their note comes
+                        // after them, not instead of them), and the person's decision starts a
+                        // new review budget.
+                        let review = match bm.request["evidence"]["review_id"].as_str() {
+                            Some(id) => get_document(tx, id)?,
+                            None => match &run.last_review_id {
+                                Some(id) => get_document(tx, id)?,
+                                None => None,
+                            },
+                        };
+                        let mut notes = review
+                            .map(|r| review_issue_notes(&r.envelope.body))
+                            .unwrap_or_default();
+                        notes.extend(feedback.iter().map(|f| format!("{PERSON_NOTE}{f}")));
+                        run.context.notes = notes;
+                        run.context.review_budget_from = run.round;
+                        run.context.needs_person_rounds = 0;
                     } else {
                         run.context.notes = feedback.clone().into_iter().collect();
                     }

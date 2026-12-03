@@ -1046,6 +1046,10 @@ export const ar: Record<MessageKey, string> = {
   "decision.details": "التفاصيل",
   "decision.confirmDestructive": "هل تؤكد {label}؟",
   "decision.confirmAction": "تأكيد",
+  "decision.clarifyIntro": "أجب عن الأسئلة التي تستطيع الإجابة عنها. يخطط Tamma وفق إجاباتك.",
+  "decision.clarifyPlaceholder": "إجابتك",
+  "decision.clarifySubmit": "أرسل الإجابات",
+  "decision.clarifyReply": "رد بكلماتك",
   "review.reviewerFallback": "المراجع",
 
   "stamp.done": "تمّ",

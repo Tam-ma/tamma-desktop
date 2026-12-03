@@ -41,6 +41,7 @@
   let conflict = $state<string | null>(null);
   let ack = $state(false);
   let askConflict = $state<number | null>(null);
+  let answers = $state<Record<string, string>>({});
 
   const total = $derived(decision.options.reduce((n, o) => n + o.votes, 0));
   const locked = $derived(decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
@@ -48,6 +49,15 @@
   const quorum = $derived(decision.quorum ?? 1);
   const isMultiVoter = $derived(!isTask && quorum > 1);
   const selected = $derived(draft ?? decision.myVote);
+  // A clarity check's questions are answered one by one; "Accept" alone has no answers to send.
+  const questions = $derived(isTask && decision.taskKind === "clarification" ? (decision.questions ?? []) : []);
+  const answered = $derived(
+    questions.flatMap((q) => {
+      const answer = (answers[q.id] ?? "").trim();
+      return answer ? [{ questionId: q.id, answer }] : [];
+    }),
+  );
+  const visibleOptions = $derived(questions.length ? decision.options.filter((o) => o.id !== "accept") : decision.options);
   const needsFeedback = $derived(isTask && (isMultiVoter ? selected === "request_revision" : pendingOption === "request_revision"));
   const project = $derived(daemon.state.projects.find((p) => p.id === decision.projectId)?.name ?? decision.projectId);
   const headerLabel = $derived(formatDecisionHeader(decision, project));
@@ -99,6 +109,7 @@
       draft = null;
       pendingOption = null;
       feedback = "";
+      answers = {};
     }
   });
 
@@ -134,13 +145,15 @@
     conflict = null;
     try {
       const notes = feedback.trim();
+      const withAnswers = optionId === "accept" && answered.length ? { answers: answered } : {};
       const r = decision.escalated
         ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}) })
-        : await daemon.answerDecision(decision.id, optionId, notes ? { notes } : {});
+        : await daemon.answerDecision(decision.id, optionId, { ...(notes ? { notes } : {}), ...withAnswers });
       if (r.state === "committed") {
         draft = null;
         pendingOption = null;
         feedback = "";
+        answers = {};
         if (r.settled) {
           announcer.announce("decision", { title: displayTitle, state: i18n.t("decision.locked") });
         }
@@ -368,8 +381,43 @@
             {i18n.t("decision.ack")}
           </label>
         {/if}
+        {#if questions.length}
+          <form
+            class="mb-2.5 flex flex-col gap-2"
+            data-testid="clarification-answers"
+            onsubmit={(e) => {
+              e.preventDefault();
+              if (answered.length) void submit("accept");
+            }}
+          >
+            <p class="text-2xs text-muted">{i18n.t("decision.clarifyIntro")}</p>
+            {#each questions as q (q.id)}
+              <label class="flex flex-col gap-1 text-2xs text-muted">
+                <span class="text-xs text-fg">{q.text}</span>
+                <textarea
+                  rows="2"
+                  class="field h-auto w-full resize-y py-1.5 text-xs"
+                  placeholder={i18n.t("decision.clarifyPlaceholder")}
+                  bind:value={answers[q.id]}
+                  disabled={busy || blockedByCliDaemon}
+                  data-testid="clarification-answer-{q.id}"
+                ></textarea>
+              </label>
+            {/each}
+            <div class="flex justify-end">
+              <button
+                type="submit"
+                class="btn btn-sm btn-primary"
+                disabled={busy || !ackSatisfied || blockedByCliDaemon || answered.length === 0}
+                data-testid="clarification-submit"
+              >
+                {busy && submittingId === "accept" ? i18n.t("decision.recording") : i18n.t("decision.clarifySubmit")}
+              </button>
+            </div>
+          </form>
+        {/if}
         <div class="flex flex-wrap items-center gap-2" role="group" aria-label={i18n.t("decision.options", { title: displayTitle })} data-testid="decision-actions">
-          {#each decision.options as o (o.id)}
+          {#each visibleOptions as o (o.id)}
             {@const primary = !needsTwoStep(o) && (o.recommended || o.id === "accept")}
             {@const activePending = pendingOption === o.id}
             <button
@@ -380,7 +428,11 @@
               data-testid="decision-option-{o.id}"
               onclick={() => clickSingleOption(o)}
             >
-              {busy && submittingId === o.id ? i18n.t("decision.recording") : o.label}
+              {busy && submittingId === o.id
+                ? i18n.t("decision.recording")
+                : questions.length && o.id === "request_revision"
+                  ? i18n.t("decision.clarifyReply")
+                  : o.label}
             </button>
           {/each}
         </div>
