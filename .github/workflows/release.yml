@@ -13,6 +13,11 @@ on:
 
 permissions: {}
 
+# Compiled into `tammad` and the app alike: the app replaces a service it launched from another
+# build instead of attaching to it.
+env:
+  TAMMA_BUILD_ID: ${{ github.sha }}
+
 jobs:
   build-cli:
     name: CLI & Daemon (${{ matrix.platform }})

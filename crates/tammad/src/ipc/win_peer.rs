@@ -9,13 +9,16 @@ use std::collections::HashMap;
 use std::os::windows::io::AsRawHandle;
 
 use tokio::net::windows::named_pipe::NamedPipeServer;
-use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, FILETIME, HANDLE, INVALID_HANDLE_VALUE, WAIT_TIMEOUT,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
 use windows_sys::Win32::System::Threading::{
-    GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetProcessTimes, OpenProcess, WaitForSingleObject, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE,
 };
 
 use super::governance::SnapshotError;
@@ -154,4 +157,47 @@ pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
         return None;
     }
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
+}
+
+/// Whether the process `pid`, created at `created` (as [`process_creation_time`] reads it), is
+/// still running. A process another program keeps a handle to stays readable after it exits, so
+/// its creation time alone is not enough: an exited process's handle is signaled.
+pub(crate) fn process_running(pid: u32, created: u64) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: `OpenProcess` takes no pointers and returns either a valid handle or NULL.
+    let Some(handle) = OwnedHandle::from_raw(unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+            0,
+            pid,
+        )
+    }) else {
+        return false;
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: `handle.raw()` is a valid process handle and all four `FILETIME` pointers are
+    // valid writable stack locals.
+    let ok = unsafe {
+        GetProcessTimes(
+            handle.raw(),
+            &mut creation,
+            &mut exit,
+            &mut kernel,
+            &mut user,
+        )
+    };
+    if ok == 0
+        || (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime) != created
+    {
+        return false;
+    }
+    // SAFETY: `handle.raw()` is a valid process handle opened with `SYNCHRONIZE`; a zero timeout
+    // only polls its state.
+    unsafe { WaitForSingleObject(handle.raw(), 0) == WAIT_TIMEOUT }
 }
