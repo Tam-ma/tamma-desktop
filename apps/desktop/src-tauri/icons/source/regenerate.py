@@ -41,12 +41,23 @@ GLYPH_BELOW = 128
 SS = 4  # supersampling for masks
 
 
+SOURCE_PX = 1024
+
+
 def load_square(path: Path) -> Image.Image:
-    im = Image.open(path).convert("RGB")
-    w, h = im.size
-    if w != h:
-        sys.exit(f"{path} must be square, got {w}x{h}")
-    return im
+    """Opaque RGB at SOURCE_PX, so a rerun from the stored copy renders identically."""
+    with Image.open(path) as src:
+        w, h = src.size
+        if w != h:
+            sys.exit(f"{path} must be square, got {w}x{h}")
+        im = src.convert("RGB")
+        if im.size != (SOURCE_PX, SOURCE_PX):
+            im = im.resize((SOURCE_PX, SOURCE_PX), Image.LANCZOS)
+    # A fresh image drops metadata such as a PNG tRNS colour, which would
+    # otherwise make some pixels of the "opaque" iOS icon transparent.
+    clean = Image.new("RGB", im.size)
+    clean.paste(im)
+    return clean
 
 
 def squircle_mask(size: int, inset: float, n: float = 5.0) -> Image.Image:
@@ -197,10 +208,10 @@ def main() -> None:
     args = p.parse_args()
     master = load_square(args.master)
     glyph = load_square(args.glyph)
-    # Keep the committed sources in step with what generated the icons.
-    for given, name in ((args.master, "master.png"), (args.glyph, "glyph.png")):
-        if given.resolve() != (HERE / name).resolve():
-            (master if name == "master.png" else glyph).resize((1024, 1024), Image.LANCZOS).save(HERE / name)
+    # Store exactly what the icons are rendered from, so a rerun with no flags
+    # reproduces them byte for byte.
+    master.save(HERE / "master.png", optimize=True)
+    glyph.save(HERE / "glyph.png", optimize=True)
     write_desktop(master, glyph)
     write_ios(master)
     write_android(master)

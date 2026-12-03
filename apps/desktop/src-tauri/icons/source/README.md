@@ -21,8 +21,12 @@ apps/desktop/src-tauri/icons/source/regenerate.sh --master new-master.png --glyp
 ```
 
 The wrapper makes a throwaway venv with Pillow and numpy and runs
-`regenerate.py`. When you pass `--master` or `--glyph`, those files are copied
-over `master.png` and `glyph.png`, so the sources here stay in step with the icons.
+`regenerate.py`. Inputs are scaled to 1024 px and saved over `master.png` and
+`glyph.png`, so the sources here always match the icons and a rerun with no
+flags reproduces them.
+
+Circular Android launchers show only the central circle of the master
+(64 dp art, 36 dp radius), so keep lettering and marks out of the corners.
 
 ## What it writes
 
