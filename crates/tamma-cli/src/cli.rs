@@ -121,8 +121,9 @@ pub enum Command {
     /// Serve governed control-plane tools over MCP stdio using the running daemon.
     Mcp(McpArgs),
     /// Set up a new, empty data folder without Tamma Desktop (benchmark kits, CI): seat
-    /// sign-in, the Fast-decisions key and Fast-decisions consent. Only in a folder marked by
-    /// `tamma unattended init`; never the default ~/.tamma.
+    /// sign-in, the Fast-decisions key and consent, the automation level, rankings, the
+    /// tutorial and Tamma AI, and answer approvals. Only in a folder marked by `tamma
+    /// unattended init`; never the default ~/.tamma.
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     Unattended {
         #[command(subcommand)]
@@ -155,7 +156,8 @@ Tamma Desktop does; they are never printed or logged.
 
 Exit codes:
   0   success
-  9   refused: not an unattended data folder (or the default ~/.tamma)
+  9   refused: not an unattended data folder (or the default ~/.tamma), or setup is
+      closed because an agent has run (answering approvals stays open)
   4   bad seat token or Fast-decisions key
   13  network error (the key could not be checked)
   14  OS keychain unavailable
@@ -200,6 +202,76 @@ pub enum UnattendedAction {
     /// Give Fast-decisions consent.
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     DecisionsConsent,
+    /// Set the automation level (0-100), as Tamma Desktop's automation dial does.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    AutomationLevel {
+        /// The automation level.
+        #[arg(value_name = "0-100")]
+        level: u32,
+    },
+    /// Save the suggested account and model order for every kind of work without one.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Ranking {
+        /// Accept the suggested order (the only choice here).
+        #[arg(long, required = true)]
+        accept_suggested: bool,
+    },
+    /// Mark the automation tutorial finished, as finishing it in Tamma Desktop does.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Tutorial {
+        /// Finish the tutorial (the only choice here).
+        #[arg(long, required = true)]
+        complete: bool,
+        /// The starting automation level it sets (default: the current level).
+        #[arg(long, value_name = "0-100")]
+        level: Option<u32>,
+    },
+    /// Turn Tamma AI (the paid remote workflow Brain) on or off for this data folder.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    BrainConfigure {
+        #[arg(long, value_enum, value_name = "on|off")]
+        tamma_ai: OnOff,
+    },
+    /// Accept the Tamma AI cloud workflow notice (workflow consent).
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    WorkflowConsent,
+    /// List or answer what is waiting for a person: tool approvals and workflow gates (push,
+    /// pull request, merge). Also after runs have started.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Approvals {
+        #[command(subcommand)]
+        action: UnattendedApprovalsAction,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum OnOff {
+    On,
+    Off,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum UnattendedApprovalsAction {
+    /// What is waiting for an answer.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    List,
+    /// Allow or deny one waiting approval (its id from `list`).
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Answer {
+        /// The approval's id, as `list` shows it.
+        id: String,
+        #[arg(value_enum)]
+        decision: AllowDeny,
+        /// Why (recorded with a denial).
+        #[arg(long, short = 'm')]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum AllowDeny {
+    Allow,
+    Deny,
 }
 
 #[derive(Debug, Args)]

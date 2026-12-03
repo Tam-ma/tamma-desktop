@@ -62,7 +62,12 @@ pub fn run(cli: Cli) -> Result<Option<Outcome>, CliError> {
         if matches!(action, cli::UnattendedAction::Init) {
             return unattended::init(explicit.as_deref()).map(Some);
         }
-        unattended::check(explicit.as_deref())?;
+        if matches!(action, cli::UnattendedAction::Approvals { .. }) {
+            // Answering stays open once runs have started (the folder is sealed).
+            unattended::check_origin(explicit.as_deref())?;
+        } else {
+            unattended::check(explicit.as_deref())?;
+        }
     }
     let root = session::resolve_root(cli.home.clone())?;
     if let Some(Command::Mcp(args)) = &cli.command {

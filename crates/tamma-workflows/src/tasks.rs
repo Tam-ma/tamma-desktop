@@ -582,7 +582,15 @@ pub(crate) struct RespondParams {
     pub choice: Option<String>,
 }
 
+/// Task kind of a CLI automation-level request (`governance.dial.request`).
+pub const GOVERNANCE_CHANGE_TASK: &str = "governance_change";
+
 impl Workflows {
+    /// The kind of task `task_id` (`None` when there is no such task).
+    pub fn task_kind(&self, task_id: &str) -> Result<Option<String>> {
+        self.read(|c| Ok(get_task(c, task_id)?.map(|t| t.kind)))
+    }
+
     /// `task.inbox`: the same projection backs listing, counts and badges.
     pub fn task_inbox(&self, raw: Value) -> Result<Value> {
         let p: InboxParams = parse(raw)?;

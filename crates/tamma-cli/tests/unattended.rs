@@ -25,6 +25,23 @@ const BAD_SECRET: i32 = 4;
 const NETWORK: i32 = 13;
 const KEYCHAIN: i32 = 14;
 const USAGE: i32 = 2;
+const NOT_FOUND: i32 = 6;
+
+/// The #216 setup commands (each allowed only while setup is open).
+const SETUP: [&[&str]; 6] = [
+    &["automation-level", "90"],
+    &["ranking", "--accept-suggested"],
+    &["tutorial", "--complete"],
+    &["brain-configure", "--tamma-ai", "on"],
+    &["workflow-consent"],
+    &["decisions-consent"],
+];
+
+/// Answering what waits for a person (allowed after sealing too).
+const ANSWERING: [&[&str]; 2] = [
+    &["approvals", "list"],
+    &["approvals", "answer", "task-missing", "allow"],
+];
 
 /// `tamma unattended …` with `HOME` pointed at `fake_home` (so the default `~/.tamma` is a
 /// throwaway folder) and `--home` only when given.
@@ -262,7 +279,7 @@ async fn agents_never_reach_unattended_setup() {
 
     // Inside an agent session every `tamma unattended` command is refused, even `init`.
     let other = tmp.path().join("o");
-    for args in [&["init"][..], &["decisions-consent"][..]] {
+    for args in [&["init"][..]].into_iter().chain(SETUP).chain(ANSWERING) {
         let target = if args == ["init"] { &other } else { &home };
         let mut c = cmd(&fake_home, Some(target), args);
         c.env(tamma_core::AGENT_SESSION_ENV, "1");
@@ -576,7 +593,14 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
             "config.set_local",
             json!({"path": "decisions.act_enabled", "value": true}),
         ),
-        ("governance.dial.set", json!({"value": 100})),
+        (
+            "governance.dial.set",
+            json!({"value": 100, "document_overrides": []}),
+        ),
+        (
+            "brain.configure",
+            json!({"brain_url": "https://elsewhere.example"}),
+        ),
     ] {
         let err = raw.call(method, params).await.unwrap_err();
         assert!(
@@ -622,4 +646,177 @@ async fn a_fresh_marked_folder_is_set_up_without_desktop_and_leaks_nothing() {
     // The seat payload (which identifies the seat) is not in the log either.
     let log_text = std::fs::read_to_string(&log).unwrap();
     assert!(!log_text.contains("eyJzZWF0X3RpZXIiOiJwcm8ifQ"));
+}
+
+/// #216: automation level, rankings, tutorial, Tamma AI and workflow consent are set while
+/// setup is open; once an agent has run, setup is refused but answering still works.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn setup_runs_while_open_and_answering_outlives_the_seal() {
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    // Scripted provider drivers: a signed-in account without binaries or network.
+    let mut cfg = tammad::DaemonConfig::new(StateRoot::open(&home).unwrap());
+    cfg.inject_tamma_mcp = false;
+    cfg.providers = tamma_providers::HubConfig {
+        providers_dir: home.join("providers"),
+        factory: tamma_providers::drivers::ScriptedFactory::new(),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        default_mcp_servers: Vec::new(),
+        env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let step = |args: &'static [&'static str]| run(cmd(&fake_home, Some(&home), args), None);
+
+    // Automation level: only the levels the dial allows.
+    let v = expect(&step(&["automation-level", "90"]).await, 0);
+    assert_eq!(v["value"], 90);
+    expect(&step(&["automation-level", "101"]).await, USAGE);
+    let dial = kit.call("governance.dial.get", json!({})).await.unwrap();
+    assert_eq!(dial["value"], 90);
+
+    // The tutorial keeps the level just set.
+    let v = expect(&step(&["tutorial", "--complete"]).await, 0);
+    assert_eq!(v["completed"], true);
+    assert_eq!(v["value"], 90);
+    let status = kit
+        .call("governance.tutorial.status", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(status["completed"], true);
+
+    // Tamma AI on, and the workflow notice accepted.
+    let v = expect(&step(&["brain-configure", "--tamma-ai", "on"]).await, 0);
+    assert_eq!(v["tamma_ai_enabled"], true);
+    let v = expect(&step(&["workflow-consent"]).await, 0);
+    assert_eq!(v["accepted"], true);
+    let brain = kit.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(brain["tamma_ai_enabled"], true);
+    assert_eq!(brain["workflow_consent"], true);
+
+    // Rankings: nothing to rank without an account; then the suggested order for every role.
+    expect(&step(&["ranking", "--accept-suggested"]).await, 3);
+    kit.call(
+        "provider.account.register",
+        json!({"instance_id": "work", "driver": "claude", "account": "work", "models": ["opus"]}),
+    )
+    .await
+    .unwrap();
+    let v = expect(&step(&["ranking", "--accept-suggested"]).await, 0);
+    assert_eq!(
+        v["saved"].as_array().unwrap().len(),
+        tamma_providers::roles::WORK_ROLES.len()
+    );
+    let roles = kit.call("provider.roles.get", json!({})).await.unwrap();
+    assert_eq!(roles["needs_ranking"], false);
+    let v = expect(&step(&["ranking", "--accept-suggested"]).await, 0);
+    assert_eq!(v["saved"], json!([]));
+
+    // Nothing waits yet. An automation-level request is not an approval: never listed.
+    kit.call(
+        "governance.dial.request",
+        json!({"value": 100, "surface": "cli", "command_id": tamma_core::CommandId::generate().to_string()}),
+    )
+    .await
+    .unwrap();
+    let v = expect(&step(&["approvals", "list"]).await, 0);
+    assert_eq!(v["approvals"], json!([]));
+
+    // An agent runs: the folder is sealed.
+    drop(daemon.agent_pids().register(4_000_778));
+    assert!(home.join(tamma_core::unattended::SEALED_FILE).is_file());
+    for (n, args) in SETUP.iter().enumerate() {
+        let out = step(args).await;
+        expect(&out, REFUSED);
+        assert!(text(&out).contains("has already run"), "setup row #{n}");
+    }
+    // The daemon refuses setup too, whatever the client.
+    let err = kit
+        .call("governance.dial.set", json!({"value": 50}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    // Answering still works.
+    let v = expect(&step(&["approvals", "list"]).await, 0);
+    assert_eq!(v["approvals"], json!([]));
+    expect(
+        &step(&["approvals", "answer", "task-missing", "deny"]).await,
+        NOT_FOUND,
+    );
+    daemon.shutdown().await;
+}
+
+/// #216: a folder that is not unattended (an ordinary one, or one Desktop opened) refuses
+/// every new command, setup and answering alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_folders_refuse_setup_and_answering() {
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let ordinary = Home::new();
+    let daemon = ordinary.start().await;
+    for (n, args) in SETUP.iter().chain(&ANSWERING).enumerate() {
+        let out = run(cmd(&fake_home, Some(ordinary.path()), args), None).await;
+        let v = expect(&out, REFUSED);
+        assert!(v["error"].is_object(), "row #{n}");
+    }
+    // Nor without --home (the default home).
+    for args in SETUP.iter().chain(&ANSWERING) {
+        expect(&run(cmd(&fake_home, None, args), None).await, REFUSED);
+    }
+    // The daemon keeps Desktop's gate for plain clients.
+    let mut raw = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    for (n, (method, params)) in [
+        ("governance.dial.set", json!({"value": 90, "surface": "cli"})),
+        ("brain.configure", json!({"tamma_ai_enabled": true})),
+        ("brain.workflow_consent", json!({})),
+        (
+            "provider.roles.set",
+            json!({"roles": [{"role": "chat", "entries": [{"instance_id": "work", "model": "opus"}]}]}),
+        ),
+        (
+            "task.respond",
+            json!({"task_id": "task-missing", "expected_revision": 1, "command_id": tamma_core::CommandId::generate().to_string(), "response": "accept"}),
+        ),
+        (
+            "provider.turn.approval.respond",
+            json!({"turn_id": "turn-missing", "request_id": "req-1", "decision": "allow_once"}),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let err = raw.call(method, params).await.unwrap_err();
+        assert!(
+            format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED),
+            "row #{n}"
+        );
+    }
+    daemon.shutdown().await;
+
+    // A folder Desktop opened is no longer unattended, sealed or not.
+    let opened = tmp.path().join("d");
+    expect(
+        &run(cmd(&fake_home, Some(&opened), &["init"]), None).await,
+        0,
+    );
+    tamma_core::unattended::seal(&opened).unwrap();
+    let cfg = tammad::DaemonConfig::new(StateRoot::open(&opened).unwrap())
+        .with_user_session_secret(Some(tammad::UserSessionSecret::generate()));
+    tammad::start(cfg).await.unwrap().shutdown().await;
+    for args in SETUP.iter().chain(&ANSWERING) {
+        expect(
+            &run(cmd(&fake_home, Some(&opened), args), None).await,
+            REFUSED,
+        );
+    }
 }

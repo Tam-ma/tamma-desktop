@@ -349,7 +349,7 @@ pub(crate) async fn enforce_if_required(
     }
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
-        UserSessionKind::None if unattended_answer_allowed(state, method) => Ok(()),
+        UserSessionKind::None if unattended_answer_allowed(state, method, raw) => Ok(()),
         UserSessionKind::None => Err(user_session_required(action)),
     }
 }
@@ -364,10 +364,15 @@ fn unattended_open(state: &ServerState) -> bool {
 }
 
 /// The Desktop-only calls a non-agent local client may make in an unattended data folder
-/// (`tamma unattended`): store and check the Fast-decisions key, and turn Fast-decisions
-/// consent on for this data folder (never a repository's file). Nothing else is opened.
+/// (`tamma unattended`), each only in the shape Tamma Desktop (or the command) sends and only
+/// for this data folder (never a repository's file). Nothing else is opened.
 fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
     let field = |k: &str| raw.and_then(|v| v.get(k)).filter(|v| !v.is_null());
+    let level = |k: &str| {
+        field(k)
+            .and_then(Value::as_u64)
+            .is_some_and(|n| n <= u64::from(tamma_workflows::governance::DIAL_MAX))
+    };
     match method {
         "decision.key.set" | "decision.key.verify" => true,
         "config.set_local" => {
@@ -376,16 +381,83 @@ fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
                 && field("repo_path").is_none()
                 && field("scope").is_none_or(|s| s.as_str() == Some("runtime"))
         }
+        // `tamma unattended automation-level <n>`: the global level only (no per-document
+        // overrides).
+        "governance.dial.set" => {
+            only_keys(raw, &["value", "surface"])
+                && level("value")
+                && field("surface").is_none_or(|s| s.as_str() == Some("cli"))
+        }
+        // `tamma unattended tutorial --complete`; the daemon checks the ticks themselves.
+        "governance.tutorial.complete" => {
+            only_keys(raw, &["version", "level", "ticks"])
+                && level("level")
+                && field("ticks").is_some_and(Value::is_array)
+        }
+        // `tamma unattended ranking --accept-suggested`: rankings only, never allow / deny
+        // rules, as Desktop's "Use the suggested order" sends them.
+        "provider.roles.set" => {
+            only_keys(raw, &["roles", "expected_revision"])
+                && field("roles")
+                    .and_then(Value::as_array)
+                    .is_some_and(|roles| {
+                        roles.iter().all(|r| {
+                            only_keys(Some(r), &["role", "entries"])
+                                && r["entries"].as_array().is_some_and(|entries| {
+                                    entries
+                                        .iter()
+                                        .all(|e| only_keys(Some(e), &["instance_id", "model"]))
+                                })
+                        })
+                    })
+        }
+        // `tamma unattended brain-configure --tamma-ai on|off`: Tamma AI on or off, as Desktop
+        // sends it; never the Brain URL.
+        "brain.configure" => {
+            only_keys(raw, &["tamma_ai_enabled"])
+                && field("tamma_ai_enabled").is_some_and(Value::is_boolean)
+        }
+        // `tamma unattended workflow-consent`.
+        "brain.workflow_consent" => only_keys(raw, &[]),
         _ => false,
     }
 }
 
+/// `raw` is absent or an object whose keys are all in `allowed`.
+fn only_keys(raw: Option<&Value>, allowed: &[&str]) -> bool {
+    match raw {
+        None | Some(Value::Null) => true,
+        Some(Value::Object(m)) => m.keys().all(|k| allowed.contains(&k.as_str())),
+        Some(_) => false,
+    }
+}
+
 /// Whether a plain local client, already known not to be an agent process (checked above),
-/// may answer a Tamma AI question without Tamma Desktop (#207): only when this daemon started
-/// in a data folder of unattended origin (the benchmark kit, before or after its runs
-/// started). Decided at start ([`ServerState::unattended_origin`]), never from files now.
-fn unattended_answer_allowed(state: &ServerState, method: &str) -> bool {
-    method == "brain.run.respond" && state.unattended_origin
+/// may answer without Tamma Desktop (#207, #216): a Tamma AI question (`brain.run.respond`),
+/// a tool approval (`provider.turn.approval.respond`) or a workflow gate such as push, PR or
+/// merge (`task.respond`). Only when this daemon started in a data folder of unattended
+/// origin (the benchmark kit, before or after its runs started), decided at start
+/// ([`ServerState::unattended_origin`]), never from files now. An automation-level request is
+/// not an approval: changing the level is setup, so it still needs Tamma Desktop.
+fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Value>) -> bool {
+    if !state.unattended_origin {
+        return false;
+    }
+    match method {
+        "brain.run.respond" | "provider.turn.approval.respond" => true,
+        "task.respond" => {
+            let Some(task_id) = raw.and_then(|r| r["task_id"].as_str()) else {
+                // Malformed: let the method itself say so.
+                return true;
+            };
+            state.workflows.as_ref().is_some_and(|wf| {
+                wf.task_kind(task_id).is_ok_and(|kind| {
+                    kind.as_deref() != Some(tamma_workflows::tasks::GOVERNANCE_CHANGE_TASK)
+                })
+            })
+        }
+        _ => false,
+    }
 }
 
 fn user_session_required(action: &str) -> RpcError {
@@ -1345,5 +1417,87 @@ mod tests {
         }
         // Reading what is waiting stays open.
         assert!(required_action("brain.run.pending", None).is_none());
+    }
+
+    /// #216: the setup calls open in an unattended folder only in the shape `tamma
+    /// unattended` (and Desktop) sends; anything more still needs Tamma Desktop.
+    #[test]
+    fn unattended_setup_takes_only_the_shapes_the_kit_sends() {
+        let entry = json!({"instance_id": "work", "model": "opus"});
+        let ticks =
+            json!([{"screen": 2, "statement": "ai-mistakes/1", "at": "2026-12-01T00:00:00Z"}]);
+        let allowed = [
+            (
+                "governance.dial.set",
+                json!({"value": 90, "surface": "cli"}),
+            ),
+            ("governance.dial.set", json!({"value": 0})),
+            ("governance.dial.set", json!({"value": 100})),
+            (
+                "governance.tutorial.complete",
+                json!({"version": 1, "level": 75, "ticks": ticks}),
+            ),
+            (
+                "provider.roles.set",
+                json!({"roles": [{"role": "developer", "entries": [entry]}], "expected_revision": 3}),
+            ),
+            ("brain.configure", json!({"tamma_ai_enabled": true})),
+            ("brain.configure", json!({"tamma_ai_enabled": false})),
+            ("brain.workflow_consent", json!({})),
+        ];
+        for (n, (method, params)) in allowed.iter().enumerate() {
+            assert!(unattended_setup(method, Some(params)), "allowed row #{n}");
+        }
+        assert!(unattended_setup("brain.workflow_consent", None));
+        let refused = [
+            ("governance.dial.set", json!({"value": 101})),
+            ("governance.dial.set", json!({"value": -1})),
+            (
+                "governance.dial.set",
+                json!({"value": 90, "surface": "desktop"}),
+            ),
+            (
+                "governance.dial.set",
+                json!({"value": 90, "document_overrides": []}),
+            ),
+            ("governance.dial.set", json!({"document_overrides": []})),
+            (
+                "governance.tutorial.complete",
+                json!({"version": 1, "level": 101, "ticks": ticks}),
+            ),
+            (
+                "governance.tutorial.complete",
+                json!({"version": 1, "level": 75, "ticks": ticks, "extra": true}),
+            ),
+            (
+                "provider.roles.set",
+                json!({"roles": [{"role": "developer", "entries": [entry], "rules": {"allow": [], "deny": []}}]}),
+            ),
+            (
+                "provider.roles.set",
+                json!({"roles": [{"role": "developer", "entries": [{"instance_id": "work", "model": "opus", "allow_roles": ["x"]}]}]}),
+            ),
+            ("provider.roles.set", json!({"roles": "developer"})),
+            (
+                "provider.roles.set",
+                json!({"roles": [], "project_id": "p"}),
+            ),
+            (
+                "brain.configure",
+                json!({"tamma_ai_enabled": true, "brain_url": "https://elsewhere.example"}),
+            ),
+            (
+                "brain.configure",
+                json!({"brain_url": "https://elsewhere.example"}),
+            ),
+            ("brain.configure", json!({"tamma_ai_enabled": "yes"})),
+            ("brain.workflow_consent", json!({"accepted": true})),
+            ("provider.roles.get", json!({})),
+            ("governance.environments.set", json!({"targets": []})),
+            ("task.respond", json!({"task_id": "t"})),
+        ];
+        for (n, (method, params)) in refused.iter().enumerate() {
+            assert!(!unattended_setup(method, Some(params)), "refused row #{n}");
+        }
     }
 }
