@@ -493,8 +493,9 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     daemon.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() {
+/// One `tamma-ai.issue-to-pr` run whose cloud reviewer approves with `issue`, every card
+/// accepted. Returns the finished run and the provider calls it made.
+async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     use tamma_brain_client::mock::MockBrain;
     const MARKER: &str = "CLOUD-REVIEW-ISSUES-MARKER";
     let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
@@ -504,7 +505,6 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     let verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'CLOUD-REVIEW-ISSUES-MARKER');";
     let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
-    // `main` stays checked out: an open review comment is reported, not the merge.
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
@@ -522,7 +522,7 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
             {"match":"## verify","reply":{"summary":MARKER}},
             {"match":"## review","reply":{
                 "verdict":"approve",
-                "issues":[{"id":"minor-1","severity":"minor","description":"Clarify error message."}]
+                "issues":[issue]
             }}
         ]}),
         "claude",
@@ -562,6 +562,17 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     })
     .await
     .unwrap();
+    let calls = fake_provider::calls(home.dir.path());
+    daemon.shutdown().await;
+    (run, calls)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() {
+    let (run, calls) = cloud_run_approved_with(
+        json!({"id":"minor-1","severity":"minor","description":"Clarify error message."}),
+    )
+    .await;
     assert_eq!(run["status"], "completed", "{run}");
     let check = &run["completion_check"];
     assert_eq!(check["verdict"], "not_finished", "{check}");
@@ -570,7 +581,6 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     assert_eq!(check["next_step"]["label"], "Address 1 review comment");
 
     // Verify the cloud reviewer prompt actually asked for the `issues` schema.
-    let calls = fake_provider::calls(home.dir.path());
     let review_call = calls
         .iter()
         .find(|t| {
@@ -584,7 +594,20 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
         review_prompt.contains("\"issues\"") && review_prompt.contains("\"severity\""),
         "cloud reviewer prompt must request issues schema: {review_prompt}"
     );
-    daemon.shutdown().await;
+}
+
+/// A nit on an approved cloud review is accepted as optional polish: the run reaches
+/// `all_done`, as a local run does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_review_approved_with_a_nit_reaches_all_done() {
+    let (run, _) = cloud_run_approved_with(
+        json!({"id":"ISSUE-1","severity":"nit","description":"Optional polish."}),
+    )
+    .await;
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["outputs"]["cloud_review"]["open_comments"], 0, "{run}");
+    let check = &run["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
 }
 
 fn sync_playbook(

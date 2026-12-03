@@ -845,15 +845,22 @@ fn reviewer_verdict_details(bytes: &[u8]) -> Option<(bool, usize)> {
     let text = std::str::from_utf8(bytes).ok()?;
     let doc = tamma_workflows::ports::extract_json_object(text)?;
     let issues = doc["issues"].as_array();
-    let open_comments = issues.map_or(0, Vec::len);
     if issues.is_some_and(|list| list.iter().any(|i| i["severity"] == "blocking")) {
-        return Some((false, open_comments));
+        return Some((false, issues.map_or(0, Vec::len)));
     }
     let approved = match doc["verdict"].as_str()? {
         "approve" => true,
         "request_changes" | "reject" => false,
         _ => return None,
     };
+    // A nit on a review that approved is accepted as optional polish, as in a local run's
+    // completion check. Every other issue, and any issue on a review that did not approve,
+    // still needs a response.
+    let open_comments = issues
+        .into_iter()
+        .flatten()
+        .filter(|i| !(approved && i["severity"] == "nit"))
+        .count();
     Some((approved, open_comments))
 }
 
@@ -1117,6 +1124,33 @@ mod tests {
                 br#"{"verdict":"approve","issues":[{"severity":"minor","description":"nit"}]}"#
             ),
             Some((true, 1))
+        );
+    }
+
+    #[test]
+    fn a_nit_on_an_approved_review_is_not_an_open_comment() {
+        let details = |json: &str| reviewer_verdict_details(json.as_bytes());
+        assert_eq!(
+            details(r#"{"verdict":"approve","issues":[{"id":"ISSUE-1","severity":"nit"}]}"#),
+            Some((true, 0))
+        );
+        // Every other issue next to it still counts, including an unlabelled one.
+        assert_eq!(
+            details(
+                r#"{"verdict":"approve","issues":[{"severity":"nit"},{"severity":"minor"},{"severity":"major"},{"description":"no severity"}]}"#
+            ),
+            Some((true, 3))
+        );
+        // A nit on a review that did not approve still needs a response.
+        assert_eq!(
+            details(r#"{"verdict":"request_changes","issues":[{"severity":"nit"}]}"#),
+            Some((false, 1))
+        );
+        assert_eq!(
+            details(
+                r#"{"verdict":"approve","issues":[{"severity":"nit"},{"severity":"blocking"}]}"#
+            ),
+            Some((false, 2))
         );
     }
 
