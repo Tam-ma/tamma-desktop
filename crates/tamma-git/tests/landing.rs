@@ -442,3 +442,211 @@ fn a_root_on_another_branch_while_a_worktree_holds_the_target_stops() {
     assert_eq!(fx.root_bytes(), before);
     assert_eq!(git(&other, &["rev-parse", "HEAD"]), main);
 }
+
+impl Fx {
+    /// A managed worktree from `main` whose one commit is made by `change` (run in it).
+    fn work_with(&self, wf: &str, change: impl FnOnce(&Path)) -> String {
+        let rec = self
+            .ws
+            .create(&CreateRequest {
+                repo_path: self.repo.clone(),
+                workflow_id: wf.into(),
+                base_ref: "refs/heads/main".into(),
+                mode: CheckoutMode::Branch,
+                start_from_origin: false,
+            })
+            .unwrap();
+        let wt = &rec.worktree_path;
+        change(wt);
+        git(wt, &["commit", "-q", "--no-verify", "-m", "feature"]);
+        git(wt, &["rev-parse", "HEAD"])
+    }
+
+    /// Commits on `main` in the root, then cleans the root.
+    fn commit_in_root(&self, files: &[(&str, &str)]) {
+        for (path, body) in files {
+            let path = self.repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+        }
+        git(&self.repo, &["add", "-A"]);
+        git(&self.repo, &["commit", "-q", "--no-verify", "-m", "setup"]);
+    }
+}
+
+#[test]
+fn an_ignored_file_at_an_added_path_is_never_overwritten() {
+    let fx = Fx::new();
+    fx.clean_root();
+    std::fs::write(fx.repo.join(".git/info/exclude"), ".env\n").unwrap();
+    let secret = b"LOCAL_ONLY=1\r\nkept as is\n";
+    std::fs::write(fx.repo.join(".env"), secret).unwrap();
+    // The work force-adds a tracked `.env`.
+    let head = fx.work_with("w1", |wt| {
+        std::fs::write(wt.join(".env"), "from the work\n").unwrap();
+        git(wt, &["add", "-f", ".env"]);
+    });
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
+    );
+    assert_eq!(fx.root_bytes(), before);
+    assert!(std::fs::read(fx.repo.join(".env")).unwrap() == secret);
+}
+
+#[test]
+fn a_directory_that_becomes_a_file_keeps_its_ignored_files() {
+    let fx = Fx::new();
+    fx.clean_root();
+    fx.commit_in_root(&[("data/a.txt", "tracked")]);
+    std::fs::write(fx.repo.join(".git/info/exclude"), "*.log\n").unwrap();
+    // The work replaces the directory `data/` with a file `data`.
+    let head = fx.work_with("w1", |wt| {
+        git(wt, &["rm", "-q", "-r", "data"]);
+        std::fs::write(wt.join("data"), "now a file").unwrap();
+        git(wt, &["add", "data"]);
+    });
+
+    // An ignored file still inside `data/`: blocked, and it stays.
+    std::fs::write(fx.repo.join("data/local.log"), "mine").unwrap();
+    let before = fx.root_bytes();
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
+    );
+    assert_eq!(fx.root_bytes(), before);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("data/local.log")).unwrap(),
+        "mine"
+    );
+
+    // Only tracked files the merge deletes: it fast-forwards.
+    std::fs::remove_file(fx.repo.join("data/local.log")).unwrap();
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(root, Some(RootUpdate::FastForwarded));
+    assert_eq!(landing, Landing::Merged);
+    assert!(fx.repo.join("data").is_file());
+}
+
+#[test]
+fn an_ignored_file_where_the_work_needs_a_directory_stops() {
+    let fx = Fx::new();
+    fx.clean_root();
+    std::fs::write(fx.repo.join(".git/info/exclude"), "build\n").unwrap();
+    std::fs::write(fx.repo.join("build"), "my build output").unwrap();
+    let head = fx.work_with("w1", |wt| {
+        std::fs::create_dir(wt.join("build")).unwrap();
+        std::fs::write(wt.join("build/out.txt"), "tracked").unwrap();
+        git(wt, &["add", "-f", "build/out.txt"]);
+    });
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UntrackedInTheWay))
+    );
+    assert_eq!(fx.root_bytes(), before);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("build")).unwrap(),
+        "my build output"
+    );
+}
+
+#[test]
+fn no_hook_runs_in_the_root() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    let hook = fx.repo.join(".git/hooks/post-merge");
+    std::fs::write(&hook, "#!/bin/sh\necho ran > hook-ran\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::Merged);
+    assert_eq!(root, Some(RootUpdate::FastForwarded));
+    assert!(
+        !fx.repo.join("hook-ran").exists(),
+        "the post-merge hook ran"
+    );
+
+    // The hook itself works: Git runs it for a merge of its own.
+    git(&fx.repo, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+    git(&fx.repo, &["merge", "-q", "--ff-only", "main"]);
+    assert!(fx.repo.join("hook-ran").exists());
+}
+
+#[test]
+fn an_assume_unchanged_edit_counts_as_uncommitted() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    git(
+        &fx.repo,
+        &["update-index", "--assume-unchanged", "README.md"],
+    );
+    std::fs::write(fx.repo.join("README.md"), "hidden edit\n").unwrap();
+    assert_eq!(git(&fx.repo, &["status", "--porcelain=v1", "-uno"]), "");
+    let before = fx.root_bytes();
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UncommittedChanges))
+    );
+    assert_eq!(fx.root_bytes(), before);
+}
+
+#[test]
+fn a_submodule_ignore_setting_does_not_hide_a_dirty_submodule() {
+    let fx = Fx::new();
+    fx.clean_root();
+    let lib = fx.repo.parent().unwrap().join("lib");
+    std::fs::create_dir(&lib).unwrap();
+    git(&lib, &["init", "-q", "-b", "main"]);
+    std::fs::write(lib.join("lib.txt"), "v1\n").unwrap();
+    git(&lib, &["add", "-A"]);
+    git(&lib, &["commit", "-q", "--no-verify", "-m", "lib"]);
+    git(
+        &fx.repo,
+        &[
+            "-c",
+            "protocol.file.allow=always",
+            "submodule",
+            "add",
+            "-q",
+            lib.to_str().unwrap(),
+            "lib",
+        ],
+    );
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "add lib"]);
+    git(&fx.repo, &["config", "submodule.lib.ignore", "all"]);
+    let (_, head) = fx.work("w1", "refs/heads/main");
+    std::fs::write(fx.repo.join("lib/lib.txt"), "edited in place\n").unwrap();
+    assert_eq!(git(&fx.repo, &["status", "--porcelain=v1", "-uno"]), "");
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+
+    let (landing, root) = fx.ws.land_local_into_root(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(
+        root,
+        Some(RootUpdate::Blocked(RootBlock::UncommittedChanges))
+    );
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+    assert_eq!(
+        std::fs::read_to_string(fx.repo.join("lib/lib.txt")).unwrap(),
+        "edited in place\n"
+    );
+}

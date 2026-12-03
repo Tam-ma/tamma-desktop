@@ -332,25 +332,62 @@ impl Workspace {
         {
             return blocked(RootBlock::OperationInProgress);
         }
+        // Submodule `ignore` settings must not hide a dirty submodule.
         let status = self
             .git
             .cmd(root)
-            .args(["status", "--porcelain=v1", "-z", "--untracked-files=no"])
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=no",
+                "--ignore-submodules=untracked",
+            ])
             .run()?;
         if !status.stdout.is_empty() {
+            return blocked(RootBlock::UncommittedChanges);
+        }
+        // Edits to assume-unchanged (lowercase tag) or skip-worktree (`S`) files do not show in
+        // status, so any such entry counts as uncommitted.
+        let flagged = self
+            .git
+            .cmd(root)
+            .args(["ls-files", "-v", "-z"])
+            .run()?
+            .stdout
+            .split(|b| *b == 0)
+            .any(|e| {
+                e.first()
+                    .is_some_and(|t| t.is_ascii_lowercase() || *t == b'S')
+            });
+        if flagged {
             return blocked(RootBlock::UncommittedChanges);
         }
         let old = self.git.resolve_commit(root, full)?.oid;
         if !self.git.is_ancestor(root, &old, new)? {
             return blocked(RootBlock::NotFastForward);
         }
+        // Git overwrites ignored files without asking, so check every path the merge creates.
+        if self.ignored_in_the_way(root, &old, new)? {
+            return blocked(RootBlock::UntrackedInTheWay);
+        }
+        // No hook runs in the person's checkout: `HEAD` is a file, so nothing can exist below
+        // it on any platform.
+        let no_hooks = dir.join("HEAD").join("no-hooks");
         let out = self
             .git
             .cmd(root)
+            .arg("-c")
+            .arg({
+                let mut v = std::ffi::OsString::from("core.hooksPath=");
+                v.push(no_hooks.as_os_str());
+                v
+            })
             .args([
                 "merge",
                 "--ff-only",
                 "--no-autostash",
+                "--no-verify",
                 "--quiet",
                 "--end-of-options",
                 new,
@@ -361,11 +398,66 @@ impl Workspace {
             // root as it was. Its message names files, so only the kind of refusal is kept.
             return blocked(if out.stderr.contains("untracked working tree files") {
                 RootBlock::UntrackedInTheWay
+            } else if out.stderr.contains("local changes to the following files") {
+                RootBlock::UncommittedChanges
             } else {
                 RootBlock::GitRefused
             });
         }
         Ok(RootUpdate::FastForwarded)
+    }
+
+    /// True when the fast-forward from `old` to `new` would write over something on disk Git
+    /// does not track: an added path that already exists, an added path below an existing
+    /// file or symlink, or a directory that becomes a file while it still holds files the
+    /// merge does not delete. Only checks whether paths exist; never reads them.
+    fn ignored_in_the_way(&self, root: &Path, old: &str, new: &str) -> Result<bool> {
+        let out = self
+            .git
+            .cmd(root)
+            .args([
+                "diff",
+                "--name-status",
+                "--no-renames",
+                "-z",
+                "--end-of-options",
+                old,
+                new,
+            ])
+            .run()?;
+        let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
+        let mut added = Vec::new();
+        let mut deleted = std::collections::HashSet::new();
+        while let (Some(status), Some(path)) = (fields.next(), fields.next()) {
+            let path = rel_path(path);
+            match status.first() {
+                Some(b'A') => added.push(path),
+                Some(b'D') => {
+                    deleted.insert(path);
+                }
+                _ => {}
+            }
+        }
+        for path in &added {
+            let mut ancestor = path.parent();
+            while let Some(a) = ancestor.filter(|a| !a.as_os_str().is_empty()) {
+                if !deleted.contains(a) {
+                    if let Ok(meta) = std::fs::symlink_metadata(root.join(a)) {
+                        if !meta.is_dir() {
+                            return Ok(true);
+                        }
+                    }
+                }
+                ancestor = a.parent();
+            }
+            let Ok(meta) = std::fs::symlink_metadata(root.join(path)) else {
+                continue;
+            };
+            if !meta.is_dir() || holds_kept_files(root, path, &deleted)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// True when the checkout at `path` is mid-rebase or mid-bisect on the branch: its HEAD is
@@ -1355,6 +1447,41 @@ pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
 }
 
 /// Path equality that tolerates aliases (canonicalizes when both exist).
+/// A repository-relative path from Git's `-z` output.
+fn rel_path(raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+/// True when the directory `rel` under `root` holds a file or symlink, at any depth, that is
+/// not in `deleted`.
+fn holds_kept_files(
+    root: &Path,
+    rel: &Path,
+    deleted: &std::collections::HashSet<PathBuf>,
+) -> Result<bool> {
+    for entry in std::fs::read_dir(root.join(rel))? {
+        let entry = entry?;
+        let child = rel.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if holds_kept_files(root, &child, deleted)? {
+                return Ok(true);
+            }
+        } else if !deleted.contains(&child) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
