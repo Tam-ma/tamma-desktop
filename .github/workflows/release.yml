@@ -46,6 +46,23 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check the tag matches every version (#218)
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          want="${TAG#v}"
+          ws=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"/\1/p;}' Cargo.toml)
+          host=$(sed -n '1,5{s/^version = "\(.*\)"/\1/p;}' apps/desktop/src-tauri/Cargo.toml)
+          pkg=$(node -p 'require("./apps/desktop/package.json").version')
+          conf=$(node -p 'require("./apps/desktop/src-tauri/tauri.conf.json").version')
+          echo "tag=$want workspace=$ws host=$host package=$pkg tauri=$conf"
+          for v in "$ws" "$host" "$pkg" "$conf"; do
+            if [ "$v" != "$want" ]; then
+              echo "::error::Version $v does not match tag $TAG"
+              exit 1
+            fi
+          done
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
