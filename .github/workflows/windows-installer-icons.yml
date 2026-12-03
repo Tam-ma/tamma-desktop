@@ -1,10 +1,10 @@
 name: Windows installer icons
 
 # Builds the Windows installers (debug, unsigned) and checks that every exe they install embeds
-# the app icon. Then it installs v0.1.24, updates it to this build (NSIS and MSI) and checks
-# each shortcut's target, icon and AppUserModelID, to test the icon refresh hooks.
+# the app icon. Then, in a separate job, installs v0.1.24, updates it to this build (NSIS and
+# MSI) and checks each shortcut's target, icon and AppUserModelID.
 # A full bundle build is slow, so it runs only when the icon, the installer hooks or the icon
-# embedding changes. Release builds run the same icon check (release.yml).
+# code changes. Release builds run the same icon check (release.yml).
 on:
   pull_request:
     paths:
@@ -30,7 +30,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  installers:
+  build:
     name: Installer icons (windows-latest)
     runs-on: windows-latest
     timeout-minutes: 60
@@ -41,6 +41,8 @@ jobs:
       BUILD_TARGET: x86_64-pc-windows-msvc
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Test the icon checker
         run: python scripts/test-check-windows-exe-icons.py
@@ -57,6 +59,7 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
+      # This job never runs an installer, so nothing it saves to the cache comes from one.
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
@@ -90,16 +93,47 @@ jobs:
         shell: pwsh
         run: ./scripts/check-windows-bundle-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -Ico apps/desktop/src-tauri/icons/icon.ico
 
-      # The last release before the Neon C icon: the update path people actually take.
-      - name: Download the v0.1.24 Windows installers
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-icons-bundle
+          path: |
+            apps/desktop/src-tauri/target/debug/bundle/nsis/*-setup.exe
+            apps/desktop/src-tauri/target/debug/bundle/msi/*.msi
+          if-no-files-found: error
+          retention-days: 3
+
+  update-from-v0-1-24:
+    name: Update from v0.1.24 (windows-latest)
+    needs: [build]
+    # No cache and no toolchain: this job runs installers, so it saves nothing for other runs.
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-icons-bundle
+          path: bundle
+
+      # The last release before the Neon C icon: the update path people actually take. Pinned
+      # to the hashes in that release's SHA256SUMS.txt; nothing runs unless they match.
+      - name: Download and verify the v0.1.24 Windows installers
+        shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           gh release download v0.1.24 --repo "$GITHUB_REPOSITORY" --dir old-release \
             --pattern TammaDesktop-windows-x64-setup.exe --pattern TammaDesktop-windows-x64.msi
-          ls -l old-release
+          cd old-release
+          sha256sum --check --strict - <<'EOF'
+          ad92e2de679e86cd0687e27d814a3aac8edff837eba3abde57a36a47aa1d1485  TammaDesktop-windows-x64-setup.exe
+          a9d37286268952c2908d183e1fa89cdd5693da10b77edad23d74163952094fb4  TammaDesktop-windows-x64.msi
+          EOF
 
       - name: Update from v0.1.24, check shortcuts, uninstall (NSIS and MSI)
         shell: pwsh
-        run: ./scripts/test-windows-installer-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -OldDir old-release -Ico apps/desktop/src-tauri/icons/icon.ico
+        run: ./scripts/test-windows-installer-icons.ps1 -BundleDir bundle -OldDir old-release -Ico apps/desktop/src-tauri/icons/icon.ico

@@ -48,9 +48,7 @@
         "installerHooks": "./windows/installer-hooks.nsh"
       },
       "wix": {
-        "upgradeCode": "b47674c8-aa31-52a1-b7a2-8c5012e6eaaa",
-        "fragmentPaths": ["./windows/shell-icon-refresh.wxs"],
-        "componentGroupRefs": ["TammaShellIconRefresh"]
+        "upgradeCode": "b47674c8-aa31-52a1-b7a2-8c5012e6eaaa"
       }
     }
   },
