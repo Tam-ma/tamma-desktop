@@ -1558,7 +1558,8 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             )
         }
         "WORKFLOW.COMPLETION.CHECKED" => {
-            let done = p.get("verdict").and_then(Value::as_str) == Some("all_done");
+            let verdict = p.get("verdict").and_then(Value::as_str);
+            let done = verdict == Some("all_done");
             let checks = p
                 .get("checks")
                 .and_then(Value::as_array)
@@ -1569,10 +1570,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 run,
                 Some("orchestrator".into()),
                 ActivityCategory::Completion,
-                if done {
-                    "Done — everything you asked for is finished"
-                } else {
-                    "Completion checked — some work remains"
+                match verdict {
+                    Some("all_done") => "Done — everything you asked for is finished",
+                    Some("ready_to_merge") => "Ready to merge — your work is on its branch",
+                    _ => "Completion checked — some work remains",
                 },
                 Some(format!("{checks} completion checks recorded")),
             );

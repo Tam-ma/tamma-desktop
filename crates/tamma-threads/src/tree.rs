@@ -2258,7 +2258,8 @@ impl Threads {
         let target = child.options["target_branch"]
             .as_str()
             .or(parent.branch.as_deref());
-        let oid = ws.merge_back(id, std::path::Path::new(parent_path), target)?;
+        let merged = ws.merge_back(id, std::path::Path::new(parent_path), target)?;
+        let oid = merged.commit;
         let rec = ws.get(id)?;
         let paths = ws
             .git()
@@ -2280,7 +2281,8 @@ impl Threads {
             .collect();
         Ok(
             json!({"workspace_mode":"worktree","commit":oid,"branch":rec.branch,
-            "base_oid":rec.resolved_base_oid,"files_changed":shown.len()+files.count(),"files":shown}),
+            "base_oid":rec.resolved_base_oid,"files_changed":shown.len()+files.count(),"files":shown,
+            "landing":merged.landing.as_str(),"message":merged.message}),
         )
     }
 }

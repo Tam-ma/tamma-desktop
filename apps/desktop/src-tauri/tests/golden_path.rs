@@ -606,13 +606,42 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         call(&mut c,"task.respond",json!({"task_id":task["task_id"],"expected_revision":task["revision"],"command_id":"accept-merge","response":"accept"})).await;
         expected_cards.push(task["task_id"].clone());
     }
-    let result = loop {
+    let mut result = loop {
         let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
         if s["status"] != "running" {
             break s;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
+    if !remote {
+        // `main` is checked out in the person's checkout, so Tamma never merges into it: the
+        // run is ready to merge and the checkout is untouched.
+        assert_eq!(result["status"], "completed", "{result}");
+        let check = &result["completion_check"];
+        assert_eq!(check["verdict"], "ready_to_merge", "{check}");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "main"]),
+            "baseline"
+        );
+        let branch = check["ready_to_merge"]["branch"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert_eq!(
+            check["ready_to_merge"]["command"],
+            format!("git merge {branch}")
+        );
+        progress("merging the branch as the person, then checking again");
+        git(&repo, &["merge", "-q", "--ff-only", &branch]);
+        call(&mut c, "workflow.resume", json!({"workflow_id":id})).await;
+        result = loop {
+            let s = call(&mut c, "workflow.status", json!({"workflow_id":id})).await;
+            if s["status"] != "running" {
+                break s;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        };
+    }
     let check = &result["completion_check"];
     assert_eq!(result["status"], "completed", "{result}");
     if let Some(failed) = failure {

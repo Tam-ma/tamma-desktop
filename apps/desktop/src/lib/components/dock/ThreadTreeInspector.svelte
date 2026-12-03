@@ -18,6 +18,7 @@
   import { dockStatusLabel, formatStatusLabel, isCompletionAllDone, isLeadAllDone, plainDockErrorReason } from "../../workflows/completion";
   import Icon from "../primitives/Icon.svelte";
   import TamStamp from "../primitives/TamStamp.svelte";
+  import MergeCommand from "../canvas/MergeCommand.svelte";
 
   let roots = $state<{ id: string; title: string; projectId: string }[]>([]);
   let rootId = $state<string | null>(null);
@@ -25,6 +26,8 @@
   let collapsed = $state<Set<string>>(new Set());
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
+  /** A merge-back into the person's own checkout waits on the child's branch. */
+  let readyToMerge = $state<{ message: string; command: string } | null>(null);
   let forkFor = $state<string | null>(null);
   let forkTask = $state("");
   let forkRole = $state("coder");
@@ -82,13 +85,23 @@
 
   async function act(label: string, op: Parameters<typeof daemon.request<"daemon_call">>[1]["op"]): Promise<void> {
     notice = null;
+    readyToMerge = null;
     error = null;
     try {
       const result = await daemon.request("daemon_call", { op });
       const diff = obj(obj(result)["diff"]);
-      notice = op.op === "thread_merge_back" && Array.isArray(diff["files"])
-        ? `${label} · ${diff["files_changed"]} files · ${diff["files"].join(", ")}`
-        : label;
+      const branch = typeof diff["branch"] === "string" ? diff["branch"].replace(/^refs\/heads\//, "") : "";
+      if (op.op === "thread_merge_back" && diff["landing"] === "ready_to_merge" && branch) {
+        readyToMerge = {
+          message: typeof diff["message"] === "string" ? diff["message"] : "",
+          command: `git merge ${branch}`,
+        };
+      }
+      notice = readyToMerge
+        ? null
+        : op.op === "thread_merge_back" && Array.isArray(diff["files"])
+          ? `${label} · ${diff["files_changed"]} files · ${diff["files"].join(", ")}`
+          : label;
       await loadTree();
     } catch (e) {
       error = e instanceof Error ? e.message : String(e);
@@ -119,6 +132,7 @@
     </div>
     {#if error}<p class="px-3 py-1 text-xs text-danger" role="alert">{error}</p>{/if}
     {#if notice}<p class="px-3 py-1 text-xs text-ok" role="status">{notice}</p>{/if}
+    {#if readyToMerge}<div class="px-3 py-1 text-xs"><MergeCommand message={readyToMerge.message} command={readyToMerge.command} /></div>{/if}
     <ul class="min-h-0 flex-1 overflow-y-auto py-1" role="tree" aria-label="Thread tree">
       {#each rows as r (r.node.id)}
         {@const a = actionsFor(r.node, r.depth === 0)}
