@@ -136,6 +136,15 @@ export const PROJECTED_TYPES = [
   "REQUIREMENTS.RUN.HALTED",
   "REQUIREMENTS.RUN.CANCELLED",
   "REQUIREMENTS.ROUTE.ASKED",
+  "DEVRUN.RUN.STARTED",
+  "DEVRUN.RUN.STEPPED",
+  "DEVRUN.RUN.WAITING",
+  "DEVRUN.RUN.ANSWERED",
+  "DEVRUN.RUN.COMPLETED",
+  "DEVRUN.RUN.ESCALATED",
+  "DEVRUN.RUN.HALTED",
+  "DEVRUN.RUN.CANCELLED",
+  "DEVRUN.HANDOFF.STARTED",
   "WORKFLOW.RUN.STARTED",
   "WORKFLOW.RUN.WAITING",
   "WORKFLOW.RUN.ESCALATED",
@@ -852,6 +861,20 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       // Events carry ids, stages and counts only: the run itself is read from tammad.
       const projectId = str(p, "projectId") ?? tag(ev, "projectId");
       if (projectId) effects.push({ type: "requirements.refresh", projectId });
+      return;
+    }
+    case "DEVRUN.RUN.STARTED":
+    case "DEVRUN.RUN.STEPPED":
+    case "DEVRUN.RUN.WAITING":
+    case "DEVRUN.RUN.ANSWERED":
+    case "DEVRUN.RUN.COMPLETED":
+    case "DEVRUN.RUN.ESCALATED":
+    case "DEVRUN.RUN.HALTED":
+    case "DEVRUN.RUN.CANCELLED":
+    case "DEVRUN.HANDOFF.STARTED": {
+      // Debug and coding runs: events carry ids, stages and counts only; the run is read from tammad.
+      const projectId = str(p, "projectId") ?? tag(ev, "projectId");
+      if (projectId) effects.push({ type: "devruns.refresh", projectId });
       return;
     }
     case "ORC.MESSAGE.SUBMITTED":

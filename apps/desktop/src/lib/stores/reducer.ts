@@ -90,6 +90,8 @@ export type Effect =
   | { type: "lawh.refresh" }
   /** A requirements run changed: reload the open runs (and the thread's card). */
   | { type: "requirements.refresh"; projectId: string }
+  /** A debug or coding run changed: reload the runs (and the thread's cards). */
+  | { type: "devruns.refresh"; projectId: string }
   /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */
   | { type: "peer.hydrate"; projectId: string }
   /** A signed-in account was appended as the last fallback of saved roles: say so once, refresh Roles. */
