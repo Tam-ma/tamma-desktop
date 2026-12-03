@@ -1495,8 +1495,13 @@ fn canonical(word: &str) -> String {
     }
 }
 
+/// Most words one brace word may become here. A larger list stays as written: the matcher
+/// expands it itself, with its path budget and per-operand cache, and the map does not match it.
+const MAX_BRACE_WORDS: usize = 8;
+
 /// Bash brace expansion of an unquoted word with one `{a,b}` list (`src/{a,b}.js`), as the
-/// words it becomes. `None` for quotes, expansions, ranges, nesting or more than 64 words.
+/// words it becomes. `None` for quotes, expansions, ranges, nesting or more than
+/// [`MAX_BRACE_WORDS`] words.
 fn brace_expand(word: &str) -> Option<Vec<String>> {
     // `~` inside a list may expand once the list does (`{src,~}`).
     if word.contains(['\'', '"', '\\', '$', '`', '~']) {
@@ -1517,7 +1522,7 @@ fn brace_expand(word: &str) -> Option<Vec<String>> {
             None if next.contains(['{', '}']) => return None,
             None => out.push(next),
         }
-        if out.len() > 64 {
+        if out.len() > MAX_BRACE_WORDS {
             return None;
         }
     }

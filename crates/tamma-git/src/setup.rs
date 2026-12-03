@@ -118,6 +118,7 @@ impl Workspace {
             Ok(meta) if meta.file_type().is_dir() => {}
             Ok(_) => return Err(crate::GitError::UnsafePath(dir.display().to_string())),
             Err(_) => {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = std::fs::DirBuilder::new();
                 #[cfg(unix)]
                 {
