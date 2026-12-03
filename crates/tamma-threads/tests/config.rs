@@ -720,4 +720,68 @@ fn jev_reasoning_is_a_project_setting_set_by_project_id() {
     }
     assert_eq!(get(&t), json!(false));
     assert_eq!(fx.count("PROJECT.JEV_REASONING.CHANGED"), 2);
+
+    // A project whose settings are already broken: turning it on is refused (it would only
+    // store a value that silently takes effect once the files are fixed); off still works.
+    write(&fx.repo.join(".tamma/config.toml"), "autonomy = [\n");
+    assert_eq!(
+        err_code(
+            &t,
+            "project.jev_reasoning.set",
+            json!({"project_id": project, "enabled": true})
+        ),
+        "CONFIG.VALIDATION_FAILED"
+    );
+    assert_eq!(fx.count("PROJECT.JEV_REASONING.CHANGED"), 2, "no event");
+    let off = ok(
+        &t,
+        "project.jev_reasoning.set",
+        json!({"project_id": project, "enabled": false}),
+    );
+    assert_eq!(off["enabled"], false);
+    std::fs::remove_file(fx.repo.join(".tamma/config.toml")).unwrap();
+    // Nothing was stored while it was broken: fixing the files does not turn it on.
+    assert_eq!((get(&t), effective(&t)), (json!(false), json!(false)));
+}
+
+/// #245: the event commits with the write, under the config lock, so concurrent changes from
+/// Settings and the CLI can never leave the last event disagreeing with what is stored.
+#[test]
+fn jev_reasoning_events_follow_the_stored_order() {
+    let fx = Fx::new();
+    let t = std::sync::Arc::new(fx.threads());
+    let project = ok(&t, "project.add", json!({"path": fx.repo_str()}))["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let writers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|on| {
+            let t = t.clone();
+            let project = project.clone();
+            std::thread::spawn(move || {
+                for _ in 0..15 {
+                    t.call(
+                        "project.jev_reasoning.set",
+                        "test",
+                        json!({"project_id": project, "enabled": on}),
+                    )
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    let stored = ok(
+        &t,
+        "project.jev_reasoning.get",
+        json!({"project_id": project}),
+    )["enabled"]
+        .clone();
+    let events = fx.events_of("PROJECT.JEV_REASONING.CHANGED");
+    assert_eq!(events.len(), 30);
+    assert_eq!(events.last().unwrap()["enabled"], stored);
+    assert!(fx.rejected().is_empty(), "{:?}", fx.rejected());
 }

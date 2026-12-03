@@ -161,6 +161,8 @@ Exit codes:
   4   bad seat token or Fast-decisions key
   13  network error (the key could not be checked)
   14  OS keychain unavailable
+  3   the project's Tamma settings have errors (jev-reasoning on)
+  6   no project has that id (jev-reasoning)
   2   usage error, including a secret given on the command line
   5   daemon unavailable";
 

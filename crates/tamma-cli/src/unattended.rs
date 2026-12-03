@@ -189,6 +189,13 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 )
                 .await
                 .map_err(|e| classify(e.into()))?;
+            // Never report success for a switch that is not in the state asked for.
+            if v["enabled"] != json!(on) {
+                return Err(CliError::new(
+                    Exit::Config,
+                    "Jev reasoning did not change: the project's Tamma settings have errors",
+                ));
+            }
             Ok(Outcome::ok(
                 "unattended.jev_reasoning",
                 json!({"project_id": v["project_id"], "enabled": v["enabled"]}),
@@ -568,6 +575,8 @@ fn classify(mut e: CliError) -> CliError {
             Exit::Governance
         }
         tammad::CODE_AGENT_FORBIDDEN => Exit::Governance,
+        // `jev-reasoning on` for a project whose Tamma settings have errors.
+        c if c.starts_with("CONFIG.") => Exit::Config,
         tammad::CODE_KEYCHAIN_UNAVAILABLE => Exit::Keychain,
         "BRAIN.INVALID_INPUT"
         | "BRAIN.UNAUTHORIZED"
@@ -722,6 +731,7 @@ mod tests {
         assert_eq!(with("CELL.UPSTREAM_ERROR"), Exit::Network);
         assert_eq!(with("ENTITLEMENT.TAMMA_AI_REQUIRED"), Exit::Auth);
         assert_eq!(with(tammad::CODE_AGENT_FORBIDDEN), Exit::Governance);
+        assert_eq!(with("CONFIG.VALIDATION_FAILED"), Exit::Config);
         assert_eq!(with("OTHER.CODE"), Exit::Internal);
     }
 }

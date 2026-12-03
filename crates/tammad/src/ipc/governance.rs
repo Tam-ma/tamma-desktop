@@ -302,6 +302,8 @@ fn submit_contains_governance_event(raw: Option<&Value>) -> bool {
             || ty.starts_with("ACTION.POLICY.")
             || ty.starts_with("APPROVAL.RESPOND.")
             || ty.starts_with("TASK.GATE.")
+            // Only the daemon records a project's Jev reasoning change (#245).
+            || ty.starts_with("PROJECT.JEV_REASONING.")
     })
 }
 
@@ -878,6 +880,11 @@ mod tests {
         assert!(required_action(
             "command.submit",
             Some(&json!({"events": [{"type": "POLICY.AUTONOMY.CHANGED"}]}))
+        )
+        .is_some());
+        assert!(required_action(
+            "command.submit",
+            Some(&json!({"events": [{"type": "PROJECT.JEV_REASONING.CHANGED"}]}))
         )
         .is_some());
         assert!(required_action(

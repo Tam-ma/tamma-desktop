@@ -5,6 +5,7 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
+use crate::catalog::runtime_value;
 use crate::{events::ev, Result, Threads, ThreadsError};
 
 /// Read-only link between a managed worktree and its owning thread (if any).
@@ -244,7 +245,27 @@ impl Threads {
             ));
         }
         let (id, folder) = self.registered_folder(&raw)?;
-        let applied = self.apply(
+        let effective = std::cell::Cell::new(false);
+        // Under the config lock, in the write's own transaction.
+        let hook = |after: &crate::config::Resolved, runtime: &[(String, Value)]| {
+            // A broken config keeps Jev reasoning off: turning it on now would only store a
+            // value that silently takes effect once someone fixes the files.
+            if enabled && after.has_errors() {
+                return Err(ThreadsError::invalid_coded(
+                    crate::error::codes::CONFIG_INVALID,
+                    "this project's Tamma settings have errors; fix them before turning Jev \
+                     reasoning on",
+                ));
+            }
+            let on = runtime_value(runtime, JEV_REASONING_PATH) == Some(&json!(true));
+            effective.set(on && !after.has_errors());
+            Ok(vec![ev(
+                "PROJECT.JEV_REASONING.CHANGED",
+                json!({"project_id": id, "projectId": id, "enabled": effective.get()}),
+            )
+            .tag("projectId", &id)])
+        };
+        let applied = self.apply_hooked(
             Some(&folder),
             Some("runtime"),
             vec![crate::catalog::Edit {
@@ -252,16 +273,10 @@ impl Threads {
                 value: Some(json!(enabled)),
             }],
             None,
+            &[],
+            Some(&hook),
         )?;
-        let effective = self.workflow_project_config(&folder)?["jev_reasoning"] == true;
-        self.tx(|tx| {
-            ev(
-                "PROJECT.JEV_REASONING.CHANGED",
-                json!({"project_id": id, "projectId": id, "enabled": effective}),
-            )
-            .tag("projectId", &id)
-            .emit(tx)
-        })?;
+        let effective = effective.get();
         Ok(json!({
             "project_id": id,
             "enabled": effective,

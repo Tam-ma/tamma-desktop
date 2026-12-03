@@ -1199,7 +1199,23 @@ async fn jev_reasoning_is_set_without_desktop_while_setup_is_open() {
     );
     // Stored in Tamma's own settings, never in the repository.
     assert!(!repo.join(".tamma").exists());
+    // A project whose Tamma settings have errors: `on` fails (exit 3) and changes nothing;
+    // `off` still works.
+    std::fs::create_dir_all(repo.join(".tamma")).unwrap();
+    std::fs::write(repo.join(".tamma/config.toml"), "autonomy = [\n").unwrap();
+    let out = step(switch("on")).await;
+    let v = expect(&out, 3);
+    assert_eq!(v["error"]["daemonCode"], "CONFIG.VALIDATION_FAILED", "{v}");
     expect(&step(switch("off")).await, 0);
+    std::fs::remove_dir_all(repo.join(".tamma")).unwrap();
+    assert_eq!(
+        enabled(
+            kit.call("project.jev_reasoning.get", get.clone())
+                .await
+                .unwrap()
+        ),
+        json!(false)
+    );
     expect(&step(switch("on")).await, 0);
     // An unknown project.
     let mut unknown = switch("on");

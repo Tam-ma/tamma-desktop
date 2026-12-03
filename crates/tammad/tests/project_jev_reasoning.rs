@@ -149,6 +149,20 @@ async fn set_in_settings_the_daemon_and_the_next_chat_use_it() {
     assert_eq!(code(&err).as_deref(), Some(CODE_USER_SESSION_REQUIRED));
     // Reading it is open.
     assert_eq!(enabled(&mut plain, &project).await, json!(true));
+    // Nor can a client forge the event Desktop reads the switch again on.
+    let err = plain
+        .call(
+            "command.submit",
+            json!({
+                "command_id": tamma_core::CommandId::generate().to_string(),
+                "events": [{"type": "PROJECT.JEV_REASONING.CHANGED",
+                    "payload": {"project_id": project, "projectId": project, "enabled": false},
+                    "tags": []}],
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(code(&err).as_deref(), Some(CODE_USER_SESSION_REQUIRED));
 
     // An agent process is refused even with the Desktop session.
     let agent = daemon.agent_pids().register(std::process::id());

@@ -8,6 +8,7 @@
   import { openExternal } from "../../shell/open-external";
   import { i18n } from "../../i18n/i18n.svelte";
   import { formatWorktreeSize, groupWorktreesByProject, normalizeWorktrees, shortWorktreeBranch } from "../../inspect/pr";
+  import { untrack } from "svelte";
   import { daemon } from "../../stores/daemon.svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
@@ -59,21 +60,44 @@
   // Jev reasoning per project (`project.jev_reasoning`): read from the daemon, which keeps it
   // in Tamma's own settings only. Consent and a key are still needed for Jev to answer.
   let jev = $state<Record<string, boolean>>({});
-  let jevBusy = $state<string | null>(null);
+  let jevBusy = $state<Record<string, boolean>>({});
+  let jevLoadError = $state<Record<string, string>>({});
+  // A per-project request generation: each read or change bumps it, and an answer that comes
+  // back after a newer read or change started is dropped, so it can't undo the newer one.
+  const jevGeneration: Record<string, number> = {};
+  const nextJevGeneration = (id: string) => (jevGeneration[id] = (jevGeneration[id] ?? 0) + 1);
+  const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  async function loadJev(id: string) {
+    const generation = nextJevGeneration(id);
+    try {
+      const on = await daemon.projectJevReasoning(id);
+      if (jevGeneration[id] !== generation) return;
+      jev[id] = on;
+      delete jevLoadError[id];
+    } catch (e) {
+      if (jevGeneration[id] === generation) jevLoadError[id] = message(e);
+    }
+  }
+  // Only a change to which projects are registered (not every status update) reads again; so
+  // does the daemon recording a change, from Settings or `tamma unattended jev-reasoning`.
+  const registeredIds = $derived(projects.filter((p) => p.registered).map((p) => p.id).join("\n"));
   $effect(() => {
     if (show === "worktrees" || daemon.connection.phase !== "connected") return;
-    for (const p of projects.filter((p) => p.registered)) {
-      const id = p.id;
-      void daemon.projectJevReasoning(id).then((on) => { jev[id] = on; }).catch(() => {});
+    for (const id of registeredIds.split("\n").filter(Boolean)) {
+      void daemon.state.jevReasoningRevision[id];
+      untrack(() => void loadJev(id));
     }
   });
   async function setJev(projectId: string, input: HTMLInputElement) {
     error = "";
-    jevBusy = projectId;
-    try { jev[projectId] = await daemon.setProjectJevReasoning(projectId, input.checked); }
-    catch (e) { error = e instanceof Error ? e.message : String(e); }
+    const generation = nextJevGeneration(projectId);
+    jevBusy[projectId] = true;
+    try {
+      const on = await daemon.setProjectJevReasoning(projectId, input.checked);
+      if (jevGeneration[projectId] === generation) jev[projectId] = on;
+    } catch (e) { error = message(e); }
     finally {
-      jevBusy = null;
+      delete jevBusy[projectId];
       // Show what is in effect, also when the change was refused.
       input.checked = jev[projectId] === true;
     }
@@ -150,7 +174,8 @@
             <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="project-jev-reasoning-row-{project.id}">
               <label class="flex items-center gap-2">
                 <input type="checkbox" role="switch" checked={jev[project.id] === true} aria-checked={jev[project.id] === true}
-                  disabled={!daemon.isLive || jevBusy === project.id}
+                  disabled={!daemon.isLive || jevBusy[project.id] === true || jev[project.id] === undefined}
+                  aria-busy={jev[project.id] === undefined && !jevLoadError[project.id]}
                   aria-label={i18n.t("project.jevReasoningLabel", { name: project.name })}
                   aria-describedby="project-jev-reasoning-hint-{project.id}"
                   onchange={(e) => void setJev(project.id, e.currentTarget)}
@@ -158,6 +183,11 @@
                 <span class="text-muted">{i18n.t("project.jevReasoning")}</span>
               </label>
               <span id="project-jev-reasoning-hint-{project.id}" class="text-faint">{i18n.t("project.jevReasoningHint")}</span>
+              {#if jevLoadError[project.id]}
+                <span role="alert" class="text-danger" data-testid="project-jev-reasoning-error-{project.id}">{i18n.t("project.jevReasoningLoadFailed", { reason: jevLoadError[project.id] ?? "" })}</span>
+                <button type="button" class="text-xs" disabled={!daemon.isLive} aria-label={i18n.t("project.jevReasoningRetry", { name: project.name })}
+                  onclick={() => void loadJev(project.id)} data-testid="project-jev-reasoning-retry-{project.id}">{i18n.t("project.jevReasoningRetryShort")}</button>
+              {/if}
             </div>
             <div class="flex basis-full items-center gap-2 text-xs" data-testid="repo-hygiene-{project.id}" data-outcome={h?.outcome ?? "none"}>
               <span class="text-muted">{i18n.t("hygiene.title")}</span>
