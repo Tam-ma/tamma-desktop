@@ -3397,6 +3397,7 @@ dependencies = [
  "hex",
  "indexmap",
  "keyring",
+ "nix 0.28.0",
  "rand 0.9.5",
  "serde",
  "serde_json",

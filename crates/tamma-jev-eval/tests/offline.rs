@@ -698,15 +698,18 @@ fn live_client_speaks_the_production_wire_format() {
 fn key_comes_from_env_then_keychain_never_argv() {
     let env_value = ["ts", "_env_", "fixture"].concat();
     let chain_value = ["ts", "_chain_", "fixture"].concat();
-    let (secret, source) =
-        key::resolve(Some(env_value.clone()), || panic!("keychain not consulted")).expect("env");
+    let (secret, source) = key::resolve(None, Some(env_value.clone()), || {
+        panic!("keychain not consulted")
+    })
+    .expect("env");
     assert!(secret.expose() == env_value, "env key used");
     assert_eq!(source, key::KeySource::Env);
     let chain = chain_value.clone();
-    let (secret, source) = key::resolve(Some("  ".into()), move || Ok(Some(chain))).expect("kc");
+    let (secret, source) =
+        key::resolve(None, Some("  ".into()), move || Ok(Some(chain))).expect("kc");
     assert!(secret.expose() == chain_value, "keychain key used");
     assert_eq!(source, key::KeySource::Keychain);
-    assert!(key::resolve(None, || Ok(None)).is_err());
+    assert!(key::resolve(None, None, || Ok(None)).is_err());
     // The account matches the daemon's: SHA-256 of the canonical state root.
     assert_eq!(
         key::keychain_account(std::path::Path::new("/home/tester/.tamma")),

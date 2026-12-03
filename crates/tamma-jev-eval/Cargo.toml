@@ -24,6 +24,9 @@ tamma-core.workspace = true
 tamma-decide.workspace = true
 time.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+nix = { workspace = true, features = ["user"] }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3.6", features = ["apple-native"] }
 [target.'cfg(windows)'.dependencies]

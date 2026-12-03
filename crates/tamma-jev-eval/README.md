@@ -76,14 +76,22 @@ CARGO_BUILD_BUILD_DIR=target CARGO_INCREMENTAL=0 cargo run -p tamma-jev-eval -- 
 To run live against the real Jev API:
 
 ```sh
-# The key comes from TAMMA_JEV_KEY, or else from the OS keychain entry Tamma saves
-# (Settings → Fast decisions). There is no flag, file or stdin option for it.
+# The key file must be a regular file you own, mode 0600 (or 0400), not a symlink, holding
+# the key alone on one line.
 CARGO_BUILD_BUILD_DIR=target CARGO_INCREMENTAL=0 cargo run --release -p tamma-jev-eval -- run --live \
+  --key-file /path/to/jev.key \
   --max-cost 0.50 \
   --report jev-report.json \
   --records jev-calls.jsonl \
   --thresholds-out jev-thresholds.json
 ```
+
+Where the key comes from, first match wins:
+1. `--key-file <path>`. A file that is missing, a symlink, not a regular file, owned by someone else, or readable or writable by group or others is refused, and the run stops. It never falls back to the next source. Errors never name the path or show the contents.
+2. `TAMMA_JEV_KEY`.
+3. The OS keychain entry Tamma saves (Settings → Fast decisions).
+
+There is no flag that takes the key itself.
 
 Other options:
 - `--state-root <dir>` picks which Tamma data folder's keychain entry to use. The default is `$TAMMA_HOME` or `~/.tamma`. For an unattended benchmark folder, pass that folder.
@@ -91,9 +99,9 @@ Other options:
 - `--points P4,borderline` runs some points only (`--points jev` for `jev.decide`).
 - `--shuffles`, `--seed`, `--target-precision` and `--min-support` tune the run.
 
-A summary table goes to stderr. Cost is reported in total and per point. `--max-cost` stops the run before the next call once the total reaches the cap. Thresholds are never frozen from a run that stopped early, or from an offline run.
+A summary table goes to stderr. Cost is reported in total and per point. `--max-cost` is checked before each call against what the run has already spent (the input tokens Jev reports, at the price production records). The run stops once the total reaches the cap. Nothing is estimated up front, so a run can go over the cap by at most one call. A full run over the built-in suite (both modes, 5 shuffles) is 1,257 calls of about 0.9 KB each. Thresholds are never frozen from a run that stopped early, or from an offline run.
 
-Records and reports hold case ids, option ids, actions and numbers only. They never hold the state, the text or the key.
+Records and reports hold case ids, option ids, actions and numbers only. They never hold the state, the text, the key or the key file's path.
 
 ## Tests
 
