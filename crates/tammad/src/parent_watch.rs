@@ -247,14 +247,17 @@ pub fn spawn(shutdown: CancellationToken, expected: Option<u32>) -> tokio::task:
     tokio::spawn(watch(probe, shutdown, POLL_INTERVAL, &PARENT))
 }
 
-/// Unix: drains once the app's end of the parent-death pipe closes.
+/// Unix: drains once the app's end of the parent-death pipe closes (end-of-file). A read error
+/// says nothing about the app: the pid watch carries on alone.
 #[cfg(unix)]
 fn watch_pipe(pipe: std::os::fd::OwnedFd, shutdown: CancellationToken, seen: &'static AtomicU8) {
     let watching = std::thread::Builder::new()
         .name("tammad-parent-pipe".into())
-        .spawn(move || {
-            crate::parent_pipe::wait_closed(pipe);
-            app_gone(&shutdown, seen, GONE_MESSAGE);
+        .spawn(move || match crate::parent_pipe::wait_closed(pipe) {
+            Ok(()) => app_gone(&shutdown, seen, GONE_MESSAGE),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot read the app's pipe; watching its process only");
+            }
         });
     if let Err(e) = watching {
         tracing::warn!(error = %e, "cannot watch the app's pipe; watching its process only");
@@ -275,7 +278,8 @@ async fn watch(
         );
         return;
     };
-    seen.store(ALIVE, Ordering::SeqCst);
+    // Never over a `GONE` the pipe already reported.
+    let _ = seen.compare_exchange(NOT_WATCHING, ALIVE, Ordering::SeqCst, Ordering::SeqCst);
     tracing::info!(
         parent = probe.pid(),
         "watching the app that launched this service"
@@ -412,6 +416,20 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        assert_eq!(SEEN.load(Ordering::SeqCst), GONE);
+    }
+
+    /// The pid watch starting late never turns a `GONE` (from the pipe) back into `ALIVE`.
+    #[tokio::test]
+    async fn the_pid_watch_never_overwrites_gone() {
+        static SEEN: AtomicU8 = AtomicU8::new(GONE);
+        let probe = ParentProbe::current(None).expect("parent");
+        let token = CancellationToken::new();
+        let task = tokio::spawn(watch(Some(probe), token.clone(), FAST, &SEEN));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(SEEN.load(Ordering::SeqCst), GONE);
+        token.cancel();
+        task.await.unwrap();
         assert_eq!(SEEN.load(Ordering::SeqCst), GONE);
     }
 

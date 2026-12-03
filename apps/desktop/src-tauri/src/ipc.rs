@@ -390,10 +390,24 @@ pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoi
 }
 
 /// Exits the app. Exiting goes through the main thread's event loop; if that is stuck, the
-/// process still ends [`EXIT_GRACE`] later (and the service it launched stops on its own).
+/// process still ends [`EXIT_GRACE`] later (and the service it launched stops on its own),
+/// unless an update is being installed.
 pub fn exit_app<R: Runtime>(app: &AppHandle<R>) {
-    exit_after(EXIT_GRACE);
+    let installing = app
+        .try_state::<Arc<DaemonLink>>()
+        .is_some_and(|link| link.installing());
+    if !installing && claim_exit_timer(&EXIT_TIMER) {
+        exit_after(EXIT_GRACE);
+    }
     app.exit(0);
+}
+
+/// Set once the forced-exit timer runs: repeated quits start only one.
+static EXIT_TIMER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this caller is the first to start the forced-exit timer.
+fn claim_exit_timer(timer: &std::sync::atomic::AtomicBool) -> bool {
+    !timer.swap(true, std::sync::atomic::Ordering::SeqCst)
 }
 
 fn exit_after(grace: Duration) {
@@ -579,6 +593,14 @@ pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_forced_exit_timer_starts() {
+        let timer = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_exit_timer(&timer));
+        assert!(!claim_exit_timer(&timer));
+        assert!(!claim_exit_timer(&timer));
+    }
 
     #[test]
     fn default_close_goes_to_background_wherever_there_is_a_way_back() {

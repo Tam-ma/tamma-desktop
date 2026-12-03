@@ -400,6 +400,25 @@ pub struct DaemonLink {
     /// Serializes connection attempts so startup and the first `daemon_status`
     /// share one dial instead of racing two.
     connecting: Mutex<()>,
+    /// An update is being installed ([`Self::install_when_ready`]): Quit waits for it instead of
+    /// exiting midway.
+    installing: std::sync::atomic::AtomicBool,
+}
+
+/// Marks an update install for as long as it lives.
+struct Installing<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Installing<'a> {
+    fn start(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Installing(flag)
+    }
+}
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn user_home() -> Option<PathBuf> {
@@ -475,7 +494,10 @@ pub(crate) struct ParentLink {
 }
 
 /// A pipe with both ends close-on-exec, so nothing else this app starts inherits either; the
-/// service's launch clears the flag on the read end in the child only.
+/// service's launch clears the flag on the read end in the child only. Linux creates it that way
+/// atomically (`pipe2`). macOS has no `pipe2`: the flag is set right after `pipe`, and a process
+/// another thread starts in between could keep the write end open. The app's spawners share no
+/// lock to prevent that; the service's pid watch still sees this app exit.
 #[cfg(unix)]
 fn parent_death_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
     use std::os::fd::{FromRawFd as _, OwnedFd};
@@ -559,6 +581,11 @@ fn spawn_tammad_bin(
     cmd.env("TAMMA_DESKTOP_PID", std::process::id().to_string());
     #[cfg(unix)]
     let pipe = pass_parent_pipe(&mut cmd);
+    // Without a pipe of its own, the service must never adopt a descriptor this app inherited.
+    #[cfg(unix)]
+    if pipe.is_none() {
+        cmd.env_remove(PARENT_PIPE_ENV);
+    }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         // Kept (bounded) so an immediate exit can be explained; see `classify_early_exit`.
@@ -634,6 +661,11 @@ fn owned_instance(
 }
 
 impl DaemonLink {
+    /// Whether an update is being installed right now.
+    pub fn installing(&self) -> bool {
+        self.installing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub async fn client(&self) -> Option<Arc<DaemonClient>> {
         let g = self.inner.lock().await;
         g.client.clone().filter(|c| !c.is_closed())
@@ -901,8 +933,9 @@ impl DaemonLink {
     /// our child (possibly from an earlier launch) receives shutdown.
     ///
     /// Bounded by [`QUIT_BUDGET`]: a service that does not answer or stop in time, or a startup
-    /// that holds the link that long, never keeps the app from quitting. `Some(count)` asks the
-    /// person first; `None` means exit now.
+    /// that holds the link that long, never keeps the app from quitting. An update being
+    /// installed is the exception: Quit waits for it to finish. `Some(count)` asks the person
+    /// first; `None` means exit now.
     pub async fn quit(&self, confirmed: bool) -> Option<i64> {
         self.quit_within(confirmed, QUIT_BUDGET).await
     }
@@ -921,9 +954,15 @@ impl DaemonLink {
             g.exiting = count.is_none();
             count
         };
+        tokio::pin!(stop);
         // A moment past the deadline, for ending a child that ignored the request.
-        match tokio::time::timeout_at(deadline + Duration::from_secs(2), stop).await {
+        match tokio::time::timeout_at(deadline + Duration::from_secs(2), &mut stop).await {
             Ok(count) => count,
+            // Exiting now could leave a half-installed app.
+            Err(_) if self.installing() => {
+                eprintln!("Tamma: quitting once the update is installed");
+                stop.await
+            }
             Err(_) => {
                 eprintln!("Tamma: the background service did not stop in time; quitting anyway");
                 None
@@ -936,6 +975,8 @@ impl DaemonLink {
         confirmed: bool,
         install: impl FnOnce() -> Result<(), ()>,
     ) -> Result<Option<i64>, ()> {
+        // Set before taking the link, so a Quit that times out waiting for it knows why.
+        let _installing = Installing::start(&self.installing);
         let _attempt = self.connecting.lock().await;
         let mut g = self.inner.lock().await;
         if g.exiting {
@@ -1923,6 +1964,38 @@ exit 0
         assert!(g.exiting);
         drop(g);
         let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    /// Quit during an update install waits for the install instead of exiting midway, then exits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quit_waits_for_an_update_being_installed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let link = Arc::new(DaemonLink::default());
+        let installed = Arc::new(AtomicBool::new(false));
+        let install = {
+            let (link, installed) = (link.clone(), installed.clone());
+            tokio::spawn(async move {
+                link.install_when_ready(true, || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    installed.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            })
+        };
+        while !link.installing() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            link.quit_within(true, Duration::from_millis(100)).await,
+            None
+        );
+        assert!(
+            installed.load(Ordering::SeqCst),
+            "Quit returned before the install finished"
+        );
+        assert_eq!(install.await.unwrap(), Ok(None));
+        assert!(!link.installing());
     }
 
     /// A startup or reconnect that holds the link past the budget does not keep the app open.

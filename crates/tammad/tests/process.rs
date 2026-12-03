@@ -484,3 +484,101 @@ async fn the_parent_death_pipe_alone_stops_a_desktop_child() {
     let _ = parent.kill();
     let _ = parent.wait();
 }
+
+/// Starts `tammad run <extra…>` under an `sh` parent that stays alive, with
+/// `TAMMA_DESKTOP_PIPE_FD` naming the parent's `stdin` (inherited as descriptor 3).
+// The parent is returned to the caller, which kills and waits for it.
+#[allow(clippy::zombie_processes)]
+async fn spawn_naming_fd(home: &Home, fd3: Stdio, extra: &[&str]) -> (Child, u32) {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(
+            r#"h="$1"; shift
+exec 3<&0 </dev/null
+TAMMA_DESKTOP_PIPE_FD=3 "$0" run --home "$h" "$@" 2>/dev/null &
+exec 3<&-
+exec sleep 600"#,
+        )
+        .arg(env!("CARGO_BIN_EXE_tammad"))
+        .arg(home.dir.path())
+        .args(extra)
+        .env_remove("TAMMA_HOME")
+        .env_remove("TAMMA_DESKTOP_PID")
+        .stdin(fd3)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let mut parent = cmd.spawn().unwrap();
+    drop(cmd);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(info) = tammad::lock::read_pid_info(&home.root) {
+            let hello = tokio::time::timeout(
+                Duration::from_secs(2),
+                Client::connect_and_hello(&info.endpoint, "test"),
+            )
+            .await;
+            if matches!(hello, Ok(Ok(_))) {
+                return (parent, info.pid);
+            }
+        }
+        if Instant::now() >= deadline {
+            let _ = parent.kill();
+            let _ = parent.wait();
+            panic!("service never answered");
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Only a Desktop service watches the named pipe, and only a real pipe read end: a
+/// command-line daemon ignores a closed pipe, and a Desktop service handed something else
+/// (`/dev/null`, a write end) keeps running on its pid watch instead of reading "app gone".
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pipe_variable_is_ignored_unless_it_names_a_desktop_childs_read_end() {
+    let closed_pipe = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(writer);
+        Stdio::from(reader)
+    };
+    let write_end = || {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        Stdio::from(writer)
+    };
+    let cases: [(&str, Stdio, &[&str]); 3] = [
+        ("command line, closed pipe", closed_pipe(), &[]),
+        (
+            "desktop child, /dev/null",
+            Stdio::null(),
+            &["--desktop-child"],
+        ),
+        (
+            "desktop child, write end",
+            write_end(),
+            &["--desktop-child"],
+        ),
+    ];
+    for (case, fd3, extra) in cases {
+        let home = Home::new();
+        let (mut parent, pid) = spawn_naming_fd(&home, fd3, extra).await;
+        std::thread::sleep(Duration::from_secs(3));
+        assert!(running(pid), "{case}: still serving");
+        let status = {
+            let mut c = Client::connect_and_hello(&home.root.socket_path(), "test")
+                .await
+                .unwrap();
+            c.call("daemon.status", json!({})).await.unwrap()
+        };
+        let desktop = !extra.is_empty();
+        assert_eq!(
+            status["parent_alive"],
+            if desktop { json!(true) } else { Value::Null },
+            "{case}: {status}"
+        );
+        signal(u64::from(pid), "-TERM");
+        wait_gone(pid, Duration::from_secs(20));
+        assert!(!home.root.pid_path().exists(), "{case}");
+        let _ = parent.kill();
+        let _ = parent.wait();
+    }
+}

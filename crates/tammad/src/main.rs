@@ -114,6 +114,11 @@ fn print_json(value: serde_json::Value) {
 }
 
 fn main() -> ExitCode {
+    // The very first thing, while this process is single-threaded: take the variable naming
+    // Desktop's parent-death pipe, so no thread races its removal and no process this one starts
+    // sees it. Its descriptor is adopted (or left alone) below, before any child is started.
+    #[cfg(unix)]
+    let desktop_pipe = tammad::parent_pipe::take_env();
     // First, before anything else starts: `agy` runs this program as its `BROWSER` while a
     // separate Antigravity account signs in (`TAMMA_AGY_SIGN_IN_LINK` set, the link as its one
     // argument). Then it only reports a sign-in link, or exits with a usage error and prints
@@ -165,15 +170,19 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_USAGE);
         }
     };
+    let serves = !matches!(args.command.as_str(), "status" | "stop");
+    // A Desktop service claims its parent-death pipe before any thread or child process starts
+    // (finding tools below runs a login shell), making it close-on-exec. Any other run leaves the
+    // descriptor alone.
+    #[cfg(unix)]
+    let parent_pipe = desktop_pipe
+        .filter(|_| serves && args.desktop_child)
+        .map(|value| tammad::parent_pipe::adopt(&value));
     // Before any thread starts (it sets this process's own PATH): on a Mac started from the
     // Dock, find the person's tools as their terminal does.
-    let tool_path = (!matches!(args.command.as_str(), "status" | "stop"))
+    let tool_path = serves
         .then(|| tammad::tool_path::init(root.path()))
         .flatten();
-    // Also before any thread starts: claims the pipe Desktop passes and clears its variable, so
-    // no process this one starts inherits either.
-    #[cfg(unix)]
-    let parent_pipe = tammad::parent_pipe::adopt_from_env();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
@@ -185,12 +194,21 @@ fn main() -> ExitCode {
             return ExitCode::from(EXIT_SOFTWARE);
         }
     };
-    let code = match args.command.as_str() {
-        "status" => runtime.block_on(remote(&root, "daemon.status")),
-        "stop" => runtime.block_on(remote(&root, "daemon.shutdown")),
+    let (code, lock) = match args.command.as_str() {
+        "status" => (runtime.block_on(remote(&root, "daemon.status")), None),
+        "stop" => (runtime.block_on(remote(&root, "daemon.shutdown")), None),
         _ => {
             if let Err(e) = logging::init(&root, args.log_stderr) {
                 eprintln!("warning: logging disabled: {e}");
+            }
+            #[cfg(unix)]
+            match parent_pipe {
+                Some(Ok(pipe)) => tammad::parent_watch::adopt_pipe(pipe),
+                Some(Err(bad)) => tracing::warn!(
+                    reason = bad.reason(),
+                    "the app's parent pipe is unusable; watching its process only"
+                ),
+                None => {}
             }
             tammad::tool_path::log_state(
                 tool_path
@@ -219,13 +237,11 @@ fn main() -> ExitCode {
                 None
             };
             if args.desktop_child {
-                #[cfg(unix)]
-                if let Some(pipe) = parent_pipe {
-                    tammad::parent_watch::adopt_pipe(pipe);
-                }
                 tammad::parent_watch::exit_if_drain_stalls(root.clone());
             }
+            // `main` releases the state root once the runtime has stopped.
             let config = DaemonConfig::new(root)
+                .with_lock_held_after_drain()
                 .with_native_consent_executable(args.consent_executable)
                 .with_user_session_secret(user_session_secret)
                 .with_desktop_child(args.desktop_child);
@@ -243,6 +259,10 @@ fn main() -> ExitCode {
     // Dropping the runtime would wait for every blocking task, however long: a stopped daemon
     // whose provider turn was still blocked kept running after it released the state root.
     runtime.shutdown_timeout(EXIT_GRACE);
+    // Only now, with nothing of this daemon left running, may a successor take the state root.
+    if let Some(lock) = lock {
+        lock.release();
+    }
     code
 }
 
@@ -345,10 +365,12 @@ async fn shutdown_signal() {
     }
 }
 
-async fn run(config: DaemonConfig) -> ExitCode {
+/// Runs the daemon until it has drained. Returns the still-held state root lock, which `main`
+/// releases once the runtime has stopped.
+async fn run(config: DaemonConfig) -> (ExitCode, Option<lock::InstanceLock>) {
     let daemon = match start_or_attach(config).await {
         Ok(d) => d,
-        Err(code) => return code,
+        Err(code) => return (code, None),
     };
     print_json(json!({
         "status": "ready",
@@ -371,8 +393,8 @@ async fn run(config: DaemonConfig) -> ExitCode {
     // (on a thread of its own), so the app never needs to signal a numeric pid. Does nothing for
     // a command-line daemon.
     tammad::parent_watch::arm_exit_deadline();
-    daemon.wait().await;
-    ExitCode::SUCCESS
+    let lock = daemon.wait_holding_lock().await;
+    (ExitCode::SUCCESS, lock)
 }
 
 #[cfg(test)]
