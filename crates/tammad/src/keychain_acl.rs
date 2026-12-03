@@ -1,25 +1,42 @@
-//! Re-saves Tamma's macOS keychain items that other programs can read without asking.
+//! Tamma's macOS keychain items: saved, read and deleted through the Security framework, and
+//! saved again when programs other than Tamma can read them without asking.
 //!
-//! An item Tamma saves through the Security framework trusts only the program that saved it.
+//! An item Tamma adds through the Security framework trusts only the program that added it.
 //! Clicking "Always Allow" when `security find-generic-password -w` asks for an item, or
 //! writing the item with `security add-generic-password -T /usr/bin/security`, adds the
-//! `security` tool to its access list and `apple-tool:` to its partition list. From then on
-//! any process running as the person can print the value with no prompt.
+//! `security` tool to its access list and `apple-tool:` to its partition list. From then on any
+//! process running as the person can print the value with no prompt. Updating such an item in
+//! place keeps that access list, so saving a value over an exposed item replaces the item.
 //!
-//! At start, the daemon looks at the access list of its own Fast-decisions (Jev) key and its
-//! provider accounts' secret variables (attributes only: no value is read, nothing is shown).
-//! When one trusts `/usr/bin/security`, any program, or the `apple-tool:` partition, the value
-//! is read in-process through the Security framework (the OS may ask the person; that prompt
-//! is never bypassed), the item is deleted, and it is added again, so the new item trusts only
-//! this program. The value is never logged or written anywhere else, and its buffers are zeroed.
+//! **Exposed** means: an access-list entry that hands out the value or changes the access list
+//! (`decrypt`, `export`, `any`, `change_acl`, `change_owner`) trusts any program, or a program
+//! other than this one; or the partition list holds an Apple partition (`apple-tool:`,
+//! `apple:`). An item this program added is never exposed, so nothing is re-saved twice.
+//!
+//! **Replacing** never leaves the value with no item: a copy is added under
+//! `<account>.migrating` (trusting only this program), then the old item is deleted, the new
+//! one added, and the copy deleted. A copy left by a crash is restored before the account is
+//! next read, saved or checked.
+//!
+//! **At start**, once the daemon accepts connections, it checks its own items (the
+//! Fast-decisions key and the provider accounts' secret variables; access lists only, no
+//! value). Every Tamma keychain read waits for that check ([`wait_ready`]), so nothing reads an
+//! item before it is fixed. An exposed item's value is read in-process from the item checked;
+//! the OS may ask the person, and that prompt is never bypassed. With no one to answer (an
+//! unattended run, no window session), or for the Fast-decisions key without consent, prompts
+//! are turned off for the check: an item that would need one is left as it is, with a warning.
+//! Values are never logged or written anywhere else, and their buffers are zeroed. Log lines
+//! name the service, never an account.
 //!
 //! One of the modules in `tammad` that use `unsafe` (Security framework FFI, macOS only): every
 //! other module inherits `#![deny(unsafe_code)]` from the crate root.
 
 #![allow(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::{Condvar, Mutex};
 
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, TCFType};
@@ -42,6 +59,13 @@ type SecTrustedApplicationRef = *const c_void;
 #[link(name = "Security", kind = "framework")]
 extern "C" {
     fn SecKeychainItemCopyAccess(item: SecKeychainItemRef, access: *mut SecAccessRef) -> OSStatus;
+    fn SecKeychainItemCopyContent(
+        item: SecKeychainItemRef,
+        item_class: *mut u32,
+        attributes: *mut c_void,
+        length: *mut u32,
+        data: *mut *mut c_void,
+    ) -> OSStatus;
     fn SecAccessCopyACLList(access: SecAccessRef, list: *mut CFArrayRef) -> OSStatus;
     fn SecACLCopyAuthorizations(acl: SecAclRef) -> CFArrayRef;
     fn SecACLCopyContents(
@@ -54,72 +78,108 @@ extern "C" {
         app: SecTrustedApplicationRef,
         data: *mut CFDataRef,
     ) -> OSStatus;
+    fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> OSStatus;
 }
 
 /// The `security` command-line tool.
 const SECURITY_TOOL: &str = "/usr/bin/security";
-/// The partition of Apple's command-line tools, `security` among them.
-const APPLE_TOOL_PARTITION: &str = "apple-tool:";
-/// Access-list rights that hand out the value.
-const READ_RIGHTS: [&str; 3] = [
+/// Rights that hand out the value or let a program change who gets it.
+const CHECKED_RIGHTS: [&str; 6] = [
     "ACLAuthorizationDecrypt",
     "ACLAuthorizationExportClear",
+    "ACLAuthorizationExportWrapped",
     "ACLAuthorizationAny",
+    "ACLAuthorizationChangeACL",
+    "ACLAuthorizationChangeOwner",
 ];
 const PARTITION_RIGHT: &str = "ACLAuthorizationPartitionID";
 /// `kSecKeychainPromptRequirePassphrase`: the entry asks for the keychain password.
 const PROMPT_REQUIRE_PASSPHRASE: u16 = 0x0001;
+/// `errSecInteractionNotAllowed`: the read needed a prompt while prompts were off.
+const INTERACTION_NOT_ALLOWED: OSStatus = -25308;
+/// The account suffix of the copy kept while an item is replaced.
+const STAGING_SUFFIX: &str = ".migrating";
+/// `callerSecuritySession` and `sessionHasGraphicAccess` (Security/AuthSession.h).
+const CALLER_SECURITY_SESSION: u32 = u32::MAX;
+const SESSION_HAS_GRAPHIC_ACCESS: u32 = 0x0010;
 
-/// Who an item's access list lets read its value. Never holds the value.
+// -- The start-up check gate ----------------------------------------------------------------
+
+static CHECKING: Mutex<bool> = Mutex::new(false);
+static CHECKED: Condvar = Condvar::new();
+
+/// Holds every Tamma keychain read ([`wait_ready`]) until dropped: the start-up check.
+#[derive(Debug)]
+pub(crate) struct Hold(());
+
+/// Starts holding Tamma keychain reads. Dropping the hold (also on a panic) releases them.
+pub(crate) fn hold() -> Hold {
+    *CHECKING.lock().unwrap_or_else(|p| p.into_inner()) = true;
+    Hold(())
+}
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        *CHECKING.lock().unwrap_or_else(|p| p.into_inner()) = false;
+        CHECKED.notify_all();
+    }
+}
+
+/// Waits while the start-up check runs, so no Tamma item is read before it is fixed.
+pub(crate) fn wait_ready() {
+    let mut checking = CHECKING.lock().unwrap_or_else(|p| p.into_inner());
+    while *checking {
+        checking = CHECKED.wait(checking).unwrap_or_else(|p| p.into_inner());
+    }
+}
+
+// -- Access lists -----------------------------------------------------------------------------
+
+/// Who an item's access list trusts. Never holds the value.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct ItemAccess {
-    /// One entry per access-list entry that hands out the value without asking: the programs
-    /// it trusts, or `None` for any program.
-    pub readers: Vec<Option<Vec<String>>>,
+    /// One per access-list entry granting a checked right without asking for the keychain
+    /// password: the programs it trusts, or `None` for any program.
+    pub entries: Vec<Option<Vec<String>>>,
     /// The item's partition list (`teamid:…`, `cdhash:…`, `apple-tool:`, …).
     pub partitions: Vec<String>,
 }
 
 impl ItemAccess {
-    /// Why programs other than Tamma can read the value without a prompt, if they can.
-    pub fn exposure(&self) -> Option<&'static str> {
-        if self.partitions.iter().any(|p| p == APPLE_TOOL_PARTITION) {
-            return Some("the apple-tool: partition");
+    /// Why programs other than `own` (this program's paths) can read the value or change who
+    /// can, if they can.
+    pub fn exposure(&self, own: &[String]) -> Option<&'static str> {
+        if self.partitions.iter().any(|p| p.starts_with("apple")) {
+            return Some("an Apple partition");
         }
-        for readers in &self.readers {
-            match readers {
-                None => return Some("any program"),
-                Some(apps) if apps.iter().any(|a| a == SECURITY_TOOL) => {
-                    return Some("the security tool")
-                }
-                Some(_) => {}
+        for entry in &self.entries {
+            let Some(apps) = entry else {
+                return Some("any program");
+            };
+            if apps.iter().any(|a| a == SECURITY_TOOL) {
+                return Some("the security tool");
+            }
+            if apps.iter().any(|a| !own.contains(a)) {
+                return Some("another program");
             }
         }
         None
     }
 }
 
-/// What [`migrate`] did with one item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Outcome {
-    Missing,
-    /// Only Tamma can read it; left alone.
-    Clean,
-    /// Saved again with an access list that trusts only this program.
-    Resaved,
-}
-
-/// A failed step. Carries the OS status, never a value.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Failure {
-    /// The access list could not be read.
-    Inspect(OSStatus),
-    /// The value could not be read (the person may have said no); the item is unchanged.
-    Read(OSStatus),
-    /// The old item could not be deleted; it is unchanged.
-    Delete(OSStatus),
-    /// The old item is deleted but the new one could not be added: the value is gone.
-    Add(OSStatus),
+/// This program's paths, as an access list names it.
+pub(crate) fn own_identity() -> Vec<String> {
+    let mut own = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        own.push(exe.to_string_lossy().into_owned());
+        if let Ok(real) = exe.canonicalize() {
+            let real = real.to_string_lossy().into_owned();
+            if !own.contains(&real) {
+                own.push(real);
+            }
+        }
+    }
+    own
 }
 
 fn status(code: OSStatus) -> Result<(), OSStatus> {
@@ -170,15 +230,22 @@ fn access(item: &SecKeychainItem) -> Result<ItemAccess, OSStatus> {
     let mut list: CFArrayRef = ptr::null();
     // SAFETY: `access` is valid; the list comes back retained.
     status(unsafe { SecAccessCopyACLList(access.as_concrete_TypeRef(), &mut list) })?;
-    // SAFETY: returned retained above.
+    if list.is_null() {
+        return Ok(ItemAccess::default());
+    }
+    // SAFETY: non-null and returned retained above.
     let list: CFArray<CFType> = unsafe { CFArray::wrap_under_create_rule(list) };
     let mut out = ItemAccess::default();
     for acl in list.iter() {
         let acl = acl.as_CFTypeRef();
-        // SAFETY: each element of the list is a SecACL; the array comes back retained.
-        let rights: CFArray<CFString> =
-            unsafe { CFArray::wrap_under_create_rule(SecACLCopyAuthorizations(acl)) };
-        let rights: Vec<String> = rights.iter().map(|r| r.to_string()).collect();
+        // SAFETY: each element of the list is a SecACL; the array comes back retained or null.
+        let rights = unsafe { SecACLCopyAuthorizations(acl) };
+        // Unknown rights count as all of them.
+        let rights: Option<Vec<String>> = (!rights.is_null()).then(|| {
+            // SAFETY: non-null and retained.
+            let rights: CFArray<CFString> = unsafe { CFArray::wrap_under_create_rule(rights) };
+            rights.iter().map(|r| r.to_string()).collect()
+        });
         let mut apps: CFArrayRef = ptr::null();
         let mut description: CFStringRef = ptr::null();
         let mut prompt: u16 = 0;
@@ -190,21 +257,25 @@ fn access(item: &SecKeychainItem) -> Result<ItemAccess, OSStatus> {
         let description = (!description.is_null())
             // SAFETY: non-null and retained.
             .then(|| unsafe { CFString::wrap_under_create_rule(description) });
-        if rights.iter().any(|r| r == PARTITION_RIGHT) {
+        let has = |right: &str| rights.as_ref().is_none_or(|r| r.iter().any(|x| x == right));
+        if rights
+            .as_ref()
+            .is_some_and(|r| r.iter().any(|x| x == PARTITION_RIGHT))
+        {
             if let Some(description) = description {
                 out.partitions
                     .extend(partitions_from_description(&description.to_string()));
             }
             continue;
         }
-        if !rights.iter().any(|r| READ_RIGHTS.contains(&r.as_str())) {
+        if !CHECKED_RIGHTS.iter().any(|r| has(r)) {
             continue;
         }
         match apps {
-            None if prompt & PROMPT_REQUIRE_PASSPHRASE == 0 => out.readers.push(None),
+            None if prompt & PROMPT_REQUIRE_PASSPHRASE == 0 => out.entries.push(None),
             None => {}
             Some(apps) => out
-                .readers
+                .entries
                 .push(Some(apps.iter().filter_map(|a| app_path(&a)).collect())),
         }
     }
@@ -217,7 +288,8 @@ fn app_path(app: &CFType) -> Option<String> {
     // SAFETY: each element of an ACL's application list is a SecTrustedApplication.
     let code = unsafe { SecTrustedApplicationCopyData(app.as_CFTypeRef(), &mut data) };
     if code != 0 || data.is_null() {
-        return None;
+        // Unreadable: never this program.
+        return Some(String::new());
     }
     // SAFETY: returned retained.
     let data = unsafe { CFData::wrap_under_create_rule(data) };
@@ -230,7 +302,7 @@ fn app_path(app: &CFType) -> Option<String> {
 /// `{Partitions: [...]}`.
 pub(crate) fn partitions_from_description(description: &str) -> Vec<String> {
     let Some(bytes) = hex::decode(description.trim()).ok() else {
-        return apple_tool_in(description);
+        return apple_partitions_in(description);
     };
     let parsed = core_foundation::propertylist::create_with_data(CFData::from_buffer(&bytes), 0)
         .ok()
@@ -254,38 +326,33 @@ pub(crate) fn partitions_from_description(description: &str) -> Vec<String> {
         });
     match parsed {
         Some(list) => list,
-        None => apple_tool_in(&String::from_utf8_lossy(&bytes)),
+        None => apple_partitions_in(&String::from_utf8_lossy(&bytes)),
     }
 }
 
-/// `apple-tool:` when the text names it: an unknown encoding still catches that partition.
-fn apple_tool_in(text: &str) -> Vec<String> {
-    if text.contains(APPLE_TOOL_PARTITION) {
-        vec![APPLE_TOOL_PARTITION.to_owned()]
-    } else {
-        Vec::new()
-    }
+/// Apple partitions named in text of an unknown encoding.
+fn apple_partitions_in(text: &str) -> Vec<String> {
+    ["apple-tool:", "apple:"]
+        .into_iter()
+        .filter(|p| text.contains(p))
+        .map(str::to_owned)
+        .collect()
 }
 
-/// Reads a value in-process. The OS may ask the person first.
-fn read_value(
-    keychain: &SecKeychain,
-    service: &str,
-    account: &str,
-) -> Result<Zeroizing<Vec<u8>>, OSStatus> {
+// -- Values -----------------------------------------------------------------------------------
+
+/// Reads the value of the item in hand. The OS may ask the person first.
+fn read_item(item: &SecKeychainItem) -> Result<Zeroizing<Vec<u8>>, OSStatus> {
     let mut len: u32 = 0;
     let mut data: *mut c_void = ptr::null_mut();
-    // SAFETY: the strings outlive the call; `len` and `data` receive the value.
+    // SAFETY: a valid item; `len` and `data` receive the value.
     status(unsafe {
-        SecKeychainFindGenericPassword(
-            keychain.as_CFTypeRef(),
-            service.len() as u32,
-            service.as_ptr().cast(),
-            account.len() as u32,
-            account.as_ptr().cast(),
+        SecKeychainItemCopyContent(
+            item.as_concrete_TypeRef(),
+            ptr::null_mut(),
+            ptr::null_mut(),
             &mut len,
             &mut data,
-            ptr::null_mut(),
         )
     })?;
     if data.is_null() {
@@ -300,38 +367,170 @@ fn read_value(
     Ok(value)
 }
 
-/// Re-saves one item when other programs can read it without a prompt.
+/// Adds an item trusting only this program (and its own partition).
+fn add(keychain: &SecKeychain, service: &str, account: &str, value: &[u8]) -> Result<(), OSStatus> {
+    keychain
+        .add_generic_password(service, account, value)
+        .map_err(|e| e.code())
+}
+
+fn delete_item(item: &SecKeychainItem) -> Result<(), OSStatus> {
+    // SAFETY: a valid item; deleting it does not release our reference.
+    status(unsafe { SecKeychainItemDelete(item.as_concrete_TypeRef()) })
+}
+
+/// Deletes an account's item if there is one.
+fn delete_account(keychain: &SecKeychain, service: &str, account: &str) -> Result<(), OSStatus> {
+    match find_item(keychain, service, account)? {
+        Some(item) => delete_item(&item),
+        None => Ok(()),
+    }
+}
+
+fn staging(account: &str) -> String {
+    format!("{account}{STAGING_SUFFIX}")
+}
+
+/// A failed step. Carries the OS status, never a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Failure {
+    /// An item or its access list could not be looked up.
+    Inspect(OSStatus),
+    /// The value could not be read (it needed a prompt, or the person said no). Unchanged.
+    Read(OSStatus),
+    /// The copy could not be added. Unchanged.
+    Stage(OSStatus),
+    /// The old item could not be deleted. Unchanged; the copy is removed.
+    Delete(OSStatus),
+    /// The new item could not be added. The value is kept in the copy and restored before the
+    /// account is next used.
+    Add(OSStatus),
+    /// Saved, but the copy could not be deleted; it is removed before the account is next used.
+    Cleanup(OSStatus),
+}
+
+/// Restores an account from a copy a crash left behind, then deletes the copy.
+fn recover(keychain: &SecKeychain, service: &str, account: &str) -> Result<(), Failure> {
+    let Some(copy) = find_item(keychain, service, &staging(account)).map_err(Failure::Inspect)?
+    else {
+        return Ok(());
+    };
+    if find_item(keychain, service, account)
+        .map_err(Failure::Inspect)?
+        .is_none()
+    {
+        let value = read_item(&copy).map_err(Failure::Read)?;
+        add(keychain, service, account, &value).map_err(Failure::Add)?;
+    }
+    delete_item(&copy).map_err(Failure::Cleanup)
+}
+
+/// Replaces `old` with a new item holding `value`. There is always an item holding the value.
+fn replace(
+    keychain: &SecKeychain,
+    service: &str,
+    account: &str,
+    old: &SecKeychainItem,
+    value: &[u8],
+) -> Result<(), Failure> {
+    let copy = staging(account);
+    delete_account(keychain, service, &copy).map_err(Failure::Stage)?;
+    add(keychain, service, &copy, value).map_err(Failure::Stage)?;
+    if let Err(code) = delete_item(old) {
+        let _ = delete_account(keychain, service, &copy);
+        return Err(Failure::Delete(code));
+    }
+    add(keychain, service, account, value).map_err(Failure::Add)?;
+    delete_account(keychain, service, &copy).map_err(Failure::Cleanup)
+}
+
+/// What [`migrate`] did with one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Missing,
+    /// Only this program can use it; left alone.
+    Clean,
+    /// Saved again with an access list that trusts only this program.
+    Resaved,
+}
+
+/// Replaces an account's item when other programs can read it or change who can.
 pub(crate) fn migrate(
     keychain: &SecKeychain,
     service: &str,
     account: &str,
+    own: &[String],
 ) -> Result<Outcome, Failure> {
+    recover(keychain, service, account)?;
     let Some(item) = find_item(keychain, service, account).map_err(Failure::Inspect)? else {
         return Ok(Outcome::Missing);
     };
     if access(&item)
         .map_err(Failure::Inspect)?
-        .exposure()
+        .exposure(own)
         .is_none()
     {
         return Ok(Outcome::Clean);
     }
-    let value = read_value(keychain, service, account).map_err(Failure::Read)?;
-    // SAFETY: a valid item; deleting it does not release our reference.
-    status(unsafe { SecKeychainItemDelete(item.as_concrete_TypeRef()) })
-        .map_err(Failure::Delete)?;
-    drop(item);
-    // A new item trusts only the program that adds it (this one), with its own partition.
-    let added = keychain
-        .add_generic_password(service, account, &value)
-        .or_else(|_| keychain.add_generic_password(service, account, &value));
-    drop(value);
-    added.map_err(|e| Failure::Add(e.code()))?;
+    let value = read_item(&item).map_err(Failure::Read)?;
+    replace(keychain, service, account, &item, &value)?;
     Ok(Outcome::Resaved)
 }
 
-/// Accounts of the items under `service` in `keychain` (attributes only).
-fn accounts(keychain: &SecKeychain, service: &str) -> Result<Vec<String>, OSStatus> {
+/// Reads an account's value; `None` when there is no item.
+pub(crate) fn get(
+    keychain: &SecKeychain,
+    service: &str,
+    account: &str,
+) -> Result<Option<Zeroizing<Vec<u8>>>, Failure> {
+    recover(keychain, service, account)?;
+    match find_item(keychain, service, account).map_err(Failure::Inspect)? {
+        Some(item) => read_item(&item).map(Some).map_err(Failure::Read),
+        None => Ok(None),
+    }
+}
+
+/// Saves an account's value. An item only this program uses is updated in place; an exposed
+/// one is replaced, so the new value never inherits its access list.
+pub(crate) fn save(
+    keychain: &SecKeychain,
+    service: &str,
+    account: &str,
+    value: &[u8],
+    own: &[String],
+) -> Result<(), Failure> {
+    recover(keychain, service, account)?;
+    match find_item(keychain, service, account).map_err(Failure::Inspect)? {
+        None => add(keychain, service, account, value).map_err(Failure::Add),
+        Some(mut item) => {
+            if access(&item)
+                .map_err(Failure::Inspect)?
+                .exposure(own)
+                .is_none()
+            {
+                item.set_password(value).map_err(|e| Failure::Add(e.code()))
+            } else {
+                replace(keychain, service, account, &item, value)
+            }
+        }
+    }
+}
+
+/// Deletes an account's item and any copy. A missing item is fine.
+pub(crate) fn delete(keychain: &SecKeychain, service: &str, account: &str) -> Result<(), Failure> {
+    delete_account(keychain, service, account).map_err(Failure::Delete)?;
+    delete_account(keychain, service, &staging(account)).map_err(Failure::Cleanup)
+}
+
+/// The person's login keychain (the default user keychain).
+pub(crate) fn login() -> Result<SecKeychain, OSStatus> {
+    SecKeychain::default_for_domain(SecPreferencesDomain::User).map_err(|e| e.code())
+}
+
+// -- The start-up check -----------------------------------------------------------------------
+
+/// Accounts under `service` (attributes only), copies folded into their account.
+fn accounts(keychain: &SecKeychain, service: &str) -> Result<BTreeSet<String>, OSStatus> {
     let found = ItemSearchOptions::new()
         .class(ItemClass::generic_password())
         .keychains(std::slice::from_ref(keychain))
@@ -343,73 +542,114 @@ fn accounts(keychain: &SecKeychain, service: &str) -> Result<Vec<String>, OSStat
         Ok(results) => Ok(results
             .iter()
             .filter_map(|r| r.simplify_dict()?.remove("acct"))
+            .map(|a| match a.strip_suffix(STAGING_SUFFIX) {
+                Some(base) => base.to_owned(),
+                None => a,
+            })
             .collect()),
-        Err(e) if e.code() == errSecItemNotFound => Ok(Vec::new()),
+        Err(e) if e.code() == errSecItemNotFound => Ok(BTreeSet::new()),
         Err(e) => Err(e.code()),
     }
 }
 
-/// The items of one state root: the Jev key (account `scope`) and the provider accounts'
-/// secret variables (accounts `scope/…`).
+/// Which services one state root's check covers, and whether each may show a prompt.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Plan<'a> {
+    /// The Fast-decisions key (account `scope`).
+    pub jev: Option<(&'a str, bool)>,
+    /// The provider accounts' secret variables (accounts `scope/…`).
+    pub env: Option<(&'a str, bool)>,
+}
+
+/// Checks (and where needed replaces) one state root's items. Items that don't exist are not
+/// touched. Without leave to prompt, prompts are off while the item is handled.
 pub(crate) fn sweep(
     keychain: &SecKeychain,
     scope: &str,
-    jev_service: Option<&str>,
-    env_service: Option<&str>,
+    plan: Plan<'_>,
+    own: &[String],
 ) -> Vec<(String, Result<Outcome, Failure>)> {
-    let mut items: Vec<(&str, String)> = Vec::new();
-    if let Some(service) = jev_service {
-        items.push((service, scope.to_owned()));
+    let mut items: Vec<(&str, String, bool)> = Vec::new();
+    if let Some((service, prompts)) = plan.jev {
+        items.push((service, scope.to_owned(), prompts));
     }
-    if let Some(service) = env_service {
+    if let Some((service, prompts)) = plan.env {
         let prefix = format!("{scope}/");
         match accounts(keychain, service) {
             Ok(found) => items.extend(
                 found
                     .into_iter()
                     .filter(|a| a.starts_with(&prefix))
-                    .map(|a| (service, a)),
+                    .map(|a| (service, a, prompts)),
             ),
-            Err(code) => tracing::warn!(code, "could not list provider keychain items"),
+            Err(code) => tracing::warn!(service, code, "could not list Tamma keychain items"),
         }
     }
     items
         .into_iter()
-        .map(|(service, account)| {
-            let outcome = migrate(keychain, service, &account);
-            (service.to_owned(), outcome)
+        .filter_map(|(service, account, prompts)| {
+            let _quiet = if prompts {
+                None
+            } else {
+                match SecKeychain::disable_user_interaction() {
+                    Ok(lock) => Some(lock),
+                    Err(e) => return Some((service.to_owned(), Err(Failure::Inspect(e.code())))),
+                }
+            };
+            let outcome = migrate(keychain, service, &account, own);
+            (outcome != Ok(Outcome::Missing)).then(|| (service.to_owned(), outcome))
         })
         .collect()
 }
 
-/// Runs [`sweep`] on the person's login keychain and logs what happened (never a value).
-pub(crate) fn sweep_login(scope: &str, jev: bool, provider_env: bool) {
-    tamma_core::os_keychain::forbid_in_tests("keychain access-list migration");
-    let keychain = match SecKeychain::default_for_domain(SecPreferencesDomain::User) {
+/// Whether someone can answer a keychain prompt: this process's security session has a
+/// window server.
+fn has_window_session() -> bool {
+    let mut id = 0u32;
+    let mut attributes = 0u32;
+    // SAFETY: out-pointers are valid.
+    let code = unsafe { SessionGetInfo(CALLER_SECURITY_SESSION, &mut id, &mut attributes) };
+    code == 0 && attributes & SESSION_HAS_GRAPHIC_ACCESS != 0
+}
+
+/// The start-up check on the person's login keychain. `jev` is `Some(consent)` when the
+/// Fast-decisions key is in the keychain. Logs name the service, never an account or a value.
+pub(crate) fn sweep_login(scope: &str, jev: Option<bool>, env: bool, unattended: bool) {
+    tamma_core::os_keychain::forbid_in_tests("keychain access-list check");
+    let keychain = match login() {
         Ok(keychain) => keychain,
-        Err(e) => {
-            tracing::warn!(code = e.code(), "login keychain unavailable");
+        Err(code) => {
+            tracing::warn!(code, "login keychain unavailable");
             return;
         }
     };
-    let jev = jev.then_some(crate::decisions::keychain::SERVICE);
-    let env = provider_env.then_some(crate::provider_keychain::SERVICE);
-    for (service, outcome) in sweep(&keychain, scope, jev, env) {
+    let prompts = !unattended && has_window_session();
+    let plan = Plan {
+        jev: jev.map(|consent| (crate::decisions::keychain::SERVICE, prompts && consent)),
+        env: env.then_some((crate::provider_keychain::SERVICE, prompts)),
+    };
+    for (service, outcome) in sweep(&keychain, scope, plan, &own_identity()) {
         match outcome {
             Ok(Outcome::Resaved) => tracing::warn!(
                 service,
-                "a keychain item other programs could read was saved again for Tamma alone"
+                "a Tamma keychain item other programs could read was saved again for Tamma alone"
             ),
             Ok(_) => {}
+            Err(Failure::Read(INTERACTION_NOT_ALLOWED)) => tracing::warn!(
+                service,
+                "a Tamma keychain item other programs can read was left as it is: saving it again \
+                 needs a keychain prompt, and none can be shown now"
+            ),
             Err(Failure::Add(code)) => tracing::error!(
                 service,
                 code,
-                "a keychain item was removed but could not be saved again; save it again in Settings"
+                "a Tamma keychain item could not be saved again; its value is kept in a copy and \
+                 restored before it is next used"
             ),
             Err(failure) => tracing::warn!(
                 service,
                 ?failure,
-                "a keychain item other programs can read was left as it is"
+                "a Tamma keychain item other programs can read was left as it is"
             ),
         }
     }
@@ -424,34 +664,51 @@ mod tests {
     const SERVICE: &str = "app.tamma.desktop.test-acl";
     const FAKE: &[u8] = b"fake-value-for-the-acl-test";
 
+    fn own() -> Vec<String> {
+        own_identity()
+    }
+
     #[test]
-    fn exposure_flags_the_security_tool_any_program_and_the_apple_tool_partition() {
-        let tamma = || {
-            Some(vec![
-                "/Applications/Tamma.app/Contents/MacOS/tammad".to_owned()
-            ])
-        };
+    fn only_this_program_is_trusted_everything_else_is_exposed() {
+        let me = vec!["/Applications/Tamma.app/Contents/MacOS/tammad".to_owned()];
         let clean = ItemAccess {
-            readers: vec![tamma()],
+            entries: vec![Some(me.clone()), Some(Vec::new())],
             partitions: vec!["teamid:ABCDE12345".into()],
         };
-        assert_eq!(clean.exposure(), None);
-        assert_eq!(ItemAccess::default().exposure(), None);
+        assert_eq!(clean.exposure(&me), None);
+        assert_eq!(ItemAccess::default().exposure(&me), None);
 
-        let mut tool = clean.clone();
-        tool.readers = vec![Some(vec![
-            "/Applications/Tamma.app/Contents/MacOS/tammad".into(),
-            SECURITY_TOOL.into(),
-        ])];
-        assert_eq!(tool.exposure(), Some("the security tool"));
+        for (other, why) in [
+            (SECURITY_TOOL, "the security tool"),
+            ("/usr/bin/python3", "another program"),
+            (
+                "/Applications/Other.app/Contents/MacOS/Other",
+                "another program",
+            ),
+            (
+                "/repo/target/debug/deps/d12_8-0123456789abcdef",
+                "another program",
+            ),
+            ("", "another program"),
+        ] {
+            let mut item = clean.clone();
+            item.entries = vec![Some(vec![me[0].clone(), other.to_owned()])];
+            assert_eq!(item.exposure(&me), Some(why), "{other}");
+        }
 
         let mut anyone = clean.clone();
-        anyone.readers.push(None);
-        assert_eq!(anyone.exposure(), Some("any program"));
+        anyone.entries.push(None);
+        assert_eq!(anyone.exposure(&me), Some("any program"));
 
-        let mut partition = clean.clone();
-        partition.partitions.push(APPLE_TOOL_PARTITION.into());
-        assert_eq!(partition.exposure(), Some("the apple-tool: partition"));
+        for partition in ["apple-tool:", "apple:"] {
+            let mut item = clean.clone();
+            item.partitions.push(partition.into());
+            assert_eq!(
+                item.exposure(&me),
+                Some("an Apple partition"),
+                "{partition}"
+            );
+        }
     }
 
     #[test]
@@ -468,6 +725,23 @@ mod tests {
             partitions_from_description("partitions apple-tool:,teamid:X"),
             vec!["apple-tool:".to_owned()]
         );
+    }
+
+    #[test]
+    fn reads_wait_while_the_start_up_check_holds_them() {
+        wait_ready();
+        let held = hold();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            wait_ready();
+            tx.send(()).unwrap();
+        });
+        assert!(rx
+            .recv_timeout(std::time::Duration::from_millis(200))
+            .is_err());
+        drop(held);
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        reader.join().unwrap();
     }
 
     /// A keychain in a temporary folder with a random password, deleted on drop. Never the
@@ -500,16 +774,27 @@ mod tests {
             self.path.to_str().unwrap_or_default()
         }
 
-        fn access(&self, account: &str) -> ItemAccess {
+        fn exposure(&self, account: &str) -> Option<&'static str> {
             let item = find_item(&self.keychain, SERVICE, account)
                 .unwrap()
                 .expect("item");
-            access(&item).unwrap()
+            access(&item).unwrap().exposure(&own())
         }
 
-        /// Writes an item the way a script would: `security add-generic-password -T
-        /// /usr/bin/security`, also trusting this test program so it can read it unasked.
-        fn add_with_security_tool(&self, account: &str) {
+        fn value(&self, account: &str) -> Option<Vec<u8>> {
+            let item = find_item(&self.keychain, SERVICE, account).unwrap()?;
+            Some(read_item(&item).unwrap().to_vec())
+        }
+
+        fn exists(&self, account: &str) -> bool {
+            find_item(&self.keychain, SERVICE, account)
+                .unwrap()
+                .is_some()
+        }
+
+        /// Writes an item the way a script would, trusting `trusted` and this test program
+        /// (so the test reads it without a prompt).
+        fn add_with_security_tool(&self, account: &str, value: &[u8], trusted: &str) {
             let exe = std::env::current_exe().unwrap();
             assert!(security(&[
                 "add-generic-password",
@@ -518,9 +803,9 @@ mod tests {
                 "-a",
                 account,
                 "-w",
-                std::str::from_utf8(FAKE).unwrap(),
+                std::str::from_utf8(value).unwrap(),
                 "-T",
-                SECURITY_TOOL,
+                trusted,
                 "-T",
                 exe.to_str().unwrap(),
                 self.path(),
@@ -545,64 +830,94 @@ mod tests {
     }
 
     #[test]
-    fn exposed_items_in_a_temporary_keychain_are_saved_again_for_this_program_alone() {
+    fn exposed_items_in_a_temporary_keychain_are_replaced_and_never_lost() {
         let Some(kc) = TempKeychain::new() else {
             return;
         };
         // A read that would need a prompt fails instead, so the test never waits on a dialog.
         let _no_prompts = SecKeychain::disable_user_interaction().unwrap();
+        let k = &kc.keychain;
+        let own = own();
 
-        // Saved through the Security framework: only this program reads it unasked. Left alone.
-        kc.keychain
-            .add_generic_password(SERVICE, "framework", FAKE)
-            .unwrap();
-        let fresh = kc.access("framework");
-        assert_eq!(fresh.exposure(), None, "{fresh:?}");
-        let exe = std::env::current_exe().unwrap();
-        assert_eq!(
-            fresh.readers,
-            vec![Some(vec![exe.to_string_lossy().into_owned()])]
-        );
-        assert_eq!(
-            migrate(&kc.keychain, SERVICE, "framework"),
-            Ok(Outcome::Clean)
-        );
-        assert_eq!(
-            migrate(&kc.keychain, SERVICE, "absent"),
-            Ok(Outcome::Missing)
-        );
+        // Added through the Security framework: only this program. Left alone, every time.
+        add(k, SERVICE, "framework", FAKE).unwrap();
+        assert_eq!(kc.exposure("framework"), None);
+        assert_eq!(migrate(k, SERVICE, "framework", &own), Ok(Outcome::Clean));
+        assert_eq!(migrate(k, SERVICE, "absent", &own), Ok(Outcome::Missing));
 
-        // Written by the `security` tool trusting itself: re-saved, same value, tool gone.
-        kc.add_with_security_tool("cli");
-        assert_eq!(kc.access("cli").exposure(), Some("the security tool"));
-        assert_eq!(migrate(&kc.keychain, SERVICE, "cli"), Ok(Outcome::Resaved));
-        let after = kc.access("cli");
-        assert_eq!(after.exposure(), None, "{after:?}");
-        assert_eq!(&read_value(&kc.keychain, SERVICE, "cli").unwrap()[..], FAKE);
+        // Trusting the `security` tool, or any other program: replaced, same value, no copy.
+        for (account, other, why) in [
+            ("tool", SECURITY_TOOL, "the security tool"),
+            ("other", "/bin/ls", "another program"),
+        ] {
+            kc.add_with_security_tool(account, FAKE, other);
+            assert_eq!(kc.exposure(account), Some(why));
+            assert_eq!(migrate(k, SERVICE, account, &own), Ok(Outcome::Resaved));
+            assert_eq!(kc.exposure(account), None);
+            assert_eq!(kc.value(account).as_deref(), Some(FAKE));
+            assert!(!kc.exists(&staging(account)));
+            assert_eq!(migrate(k, SERVICE, account, &own), Ok(Outcome::Clean));
+        }
 
-        // The sweep takes this scope's Jev account and its `scope/…` variables only.
-        kc.add_with_security_tool("scope");
-        kc.add_with_security_tool("scope/acct/nonce/KEY/1");
-        kc.add_with_security_tool("other/acct/nonce/KEY/1");
-        let swept = sweep(&kc.keychain, "scope", Some(SERVICE), Some(SERVICE));
+        // A crash after the old item was deleted: the copy is restored on the next read.
+        add(k, SERVICE, &staging("crashed"), FAKE).unwrap();
         assert_eq!(
-            swept,
-            vec![
-                (SERVICE.to_owned(), Ok(Outcome::Resaved)),
-                (SERVICE.to_owned(), Ok(Outcome::Resaved)),
-            ]
+            get(k, SERVICE, "crashed")
+                .unwrap()
+                .as_deref()
+                .map(|v| &v[..]),
+            Some(FAKE)
         );
-        assert_eq!(kc.access("scope").exposure(), None);
-        assert_eq!(kc.access("scope/acct/nonce/KEY/1").exposure(), None);
+        assert!(!kc.exists(&staging("crashed")));
+        // A crash before that: the item is still there; the copy is just dropped.
+        add(k, SERVICE, &staging("framework"), b"stale").unwrap();
+        assert_eq!(migrate(k, SERVICE, "framework", &own), Ok(Outcome::Clean));
+        assert_eq!(kc.value("framework").as_deref(), Some(FAKE));
+        assert!(!kc.exists(&staging("framework")));
+
+        // Saving over an exposed item replaces it; over a clean one, updates it in place.
+        kc.add_with_security_tool("saved", b"old-fake", SECURITY_TOOL);
+        save(k, SERVICE, "saved", b"new-fake", &own).unwrap();
+        assert_eq!(kc.exposure("saved"), None);
+        assert_eq!(kc.value("saved").as_deref(), Some(&b"new-fake"[..]));
+        save(k, SERVICE, "saved", b"newer-fake", &own).unwrap();
+        assert_eq!(kc.value("saved").as_deref(), Some(&b"newer-fake"[..]));
+        save(k, SERVICE, "fresh", FAKE, &own).unwrap();
+        assert_eq!(kc.exposure("fresh"), None);
+
+        // Deleting removes the item and any copy.
+        add(k, SERVICE, &staging("fresh"), FAKE).unwrap();
+        delete(k, SERVICE, "fresh").unwrap();
+        assert!(!kc.exists("fresh") && !kc.exists(&staging("fresh")));
+        delete(k, SERVICE, "fresh").unwrap();
+
+        // The sweep takes this scope's key and its `scope/…` variables (a copy folded in), and
+        // leaves other scopes and missing items alone.
+        kc.add_with_security_tool("scope", FAKE, SECURITY_TOOL);
+        kc.add_with_security_tool("scope/acct/nonce/KEY/1", FAKE, SECURITY_TOOL);
+        add(k, SERVICE, &staging("scope/acct/nonce/KEY/2"), FAKE).unwrap();
+        kc.add_with_security_tool("other/acct/nonce/KEY/1", FAKE, SECURITY_TOOL);
+        let plan = Plan {
+            jev: Some((SERVICE, true)),
+            env: Some((SERVICE, true)),
+        };
+        let swept = sweep(k, "scope", plan, &own);
+        let resaved = (SERVICE.to_owned(), Ok(Outcome::Resaved));
+        let restored = (SERVICE.to_owned(), Ok(Outcome::Clean));
+        assert_eq!(swept, vec![resaved.clone(), resaved, restored]);
+        assert_eq!(kc.exposure("scope"), None);
+        assert_eq!(kc.exposure("scope/acct/nonce/KEY/1"), None);
+        assert_eq!(kc.value("scope/acct/nonce/KEY/2").as_deref(), Some(FAKE));
         assert_eq!(
-            kc.access("other/acct/nonce/KEY/1").exposure(),
+            kc.exposure("other/acct/nonce/KEY/1"),
             Some("the security tool")
         );
+        assert!(sweep(k, "nobody", plan, &own).is_empty());
     }
 
     #[test]
     #[should_panic(expected = "real OS keychain")]
     fn the_login_keychain_is_refused_in_tests() {
-        sweep_login("scope", true, true);
+        sweep_login("scope", Some(true), true, false);
     }
 }

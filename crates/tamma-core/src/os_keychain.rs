@@ -5,16 +5,33 @@
 //! that reaches the real OS credential store (the macOS login keychain, Windows Credential
 //! Manager, the Secret Service) would leave items there that belong to a throwaway binary, so
 //! every OS store calls [`forbid_in_tests`] first, and daemon configs pick in-memory stores
-//! when [`is_test_harness`] is true.
+//! when [`is_test_harness`] is true. A test that spawns `tammad` or `tamma` sets
+//! [`TEST_NO_OS_KEYCHAIN_ENV`] on the child; only debug builds honour it.
 
 use std::path::Path;
 
-/// Whether this process is a Cargo test binary (unit or integration test).
+/// Set to `1` by tests on the `tammad` / `tamma` programs they spawn. Honoured only by debug
+/// builds: a release build ignores it, so a shipped program can't be talked out of the keychain.
+pub const TEST_NO_OS_KEYCHAIN_ENV: &str = "TAMMA_TEST_NO_OS_KEYCHAIN";
+
+/// Whether this process is a test: a Cargo test binary (unit or integration test), or a debug
+/// build of a Tamma program a test spawned with [`TEST_NO_OS_KEYCHAIN_ENV`].
 pub fn is_test_harness() -> bool {
     cfg!(test)
         || std::env::current_exe()
             .ok()
             .is_some_and(|exe| is_test_binary_path(&exe))
+        || env_switch_honoured(
+            cfg!(debug_assertions),
+            std::env::var(TEST_NO_OS_KEYCHAIN_ENV).ok().as_deref(),
+        )
+}
+
+/// The spawned-test switch: on only in a debug build and only when set to `1`. `debug` is
+/// `cfg!(debug_assertions)` at the call site, a compile-time constant, so a release build
+/// passes `false` and never reads the switch as on.
+pub fn env_switch_honoured(debug: bool, value: Option<&str>) -> bool {
+    debug && value == Some("1")
 }
 
 /// A Cargo test binary's path: `…/deps/<name>-<16 hex digits>[.exe]`.
@@ -70,6 +87,15 @@ mod tests {
         ] {
             assert!(!is_test_binary_path(Path::new(program)), "{program}");
         }
+    }
+
+    #[test]
+    fn the_spawned_test_switch_is_ignored_by_release_builds() {
+        assert!(env_switch_honoured(true, Some("1")));
+        assert!(!env_switch_honoured(false, Some("1")), "release ignores it");
+        assert!(!env_switch_honoured(true, None));
+        assert!(!env_switch_honoured(true, Some("0")));
+        assert!(!env_switch_honoured(true, Some("true")));
     }
 
     #[test]

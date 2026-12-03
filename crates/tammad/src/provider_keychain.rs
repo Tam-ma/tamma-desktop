@@ -1,10 +1,12 @@
 //! The OS keychain behind provider accounts' secret variables (API keys for an account's
-//! agent). Same mechanism as the Fast-decisions key ([`crate::decisions`]): the `keyring` crate
-//! with macOS Keychain, Windows Credential Manager or the Linux Secret Service. Entries are
+//! agent). Same store as the Fast-decisions key ([`crate::os_store`]): the macOS Keychain
+//! through the Security framework, Windows Credential Manager or the Linux Secret Service. Entries are
 //! scoped to this daemon's state root, so two Tamma homes on one computer never share them.
 //! Errors never include a value.
 use tamma_providers::env_secrets::{keychain_unavailable, EnvSecretKey, EnvSecretStore};
 use tamma_providers::HubError;
+
+use crate::os_store::StoreError;
 
 pub(crate) const SERVICE: &str = "app.tamma.desktop.provider-env";
 /// Windows Credential Manager keeps at most 2,560 bytes per entry, and values are stored as
@@ -39,10 +41,8 @@ impl ProviderKeychain {
         }
     }
 
-    fn entry(&self, key: &EnvSecretKey) -> Result<keyring::Entry, HubError> {
-        tamma_core::os_keychain::forbid_in_tests(SERVICE);
-        keyring::Entry::new(SERVICE, &format!("{}/{}", self.scope, key.entry_name()))
-            .map_err(|_| keychain_unavailable())
+    fn account(&self, key: &EnvSecretKey) -> String {
+        format!("{}/{}", self.scope, key.entry_name())
     }
 }
 
@@ -53,26 +53,21 @@ impl EnvSecretStore for ProviderKeychain {
 
     fn set(&self, key: &EnvSecretKey, value: &str) -> Result<(), HubError> {
         check_size(&key.var, value, cfg!(windows))?;
-        self.entry(key)?.set_password(value).map_err(|e| match e {
+        crate::os_store::set(SERVICE, &self.account(key), value).map_err(|e| match e {
             // A size limit, not a missing keychain. The error names the field, not the value.
-            keyring::Error::TooLong(..) => too_long(&key.var),
-            _ => keychain_unavailable(),
+            StoreError::TooLong => too_long(&key.var),
+            StoreError::Unavailable => keychain_unavailable(),
         })
     }
 
     fn get(&self, key: &EnvSecretKey) -> Result<Option<String>, HubError> {
-        match self.entry(key)?.get_password() {
-            Ok(v) => Ok(Some(v)),
-            Err(keyring::Error::NoEntry) => Ok(None),
-            Err(_) => Err(keychain_unavailable()),
-        }
+        crate::os_store::get(SERVICE, &self.account(key))
+            .map(|v| v.map(|v| v.as_str().to_owned()))
+            .map_err(|_| keychain_unavailable())
     }
 
     fn delete(&self, key: &EnvSecretKey) -> Result<(), HubError> {
-        match self.entry(key)?.delete_credential() {
-            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
-            Err(_) => Err(keychain_unavailable()),
-        }
+        crate::os_store::delete(SERVICE, &self.account(key)).map_err(|_| keychain_unavailable())
     }
 }
 

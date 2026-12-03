@@ -249,6 +249,41 @@ impl DaemonConfig {
     }
 }
 
+/// The macOS start-up check of this daemon's own keychain items ([`crate::keychain_acl`]), when
+/// they are in the keychain. Holds Tamma's keychain reads from now until it has run.
+#[cfg(target_os = "macos")]
+fn keychain_check(
+    config: &DaemonConfig,
+    consent: bool,
+    unattended: bool,
+) -> Option<Box<dyn FnOnce() + Send>> {
+    let jev = config.connectors.vault.is_none() && config.decision_vault.is_none();
+    let env = config.providers.env_secrets.backend() == "os-keychain";
+    if !(jev || env) {
+        return None;
+    }
+    let scope = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(
+            config.state_root.path().as_os_str().as_encoded_bytes(),
+        ))
+    };
+    let hold = crate::keychain_acl::hold();
+    Some(Box::new(move || {
+        crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), env, unattended);
+        drop(hold);
+    }))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn keychain_check(
+    _config: &DaemonConfig,
+    _consent: bool,
+    _unattended: bool,
+) -> Option<Box<dyn FnOnce() + Send>> {
+    None
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StartError {
     #[error("tammad is already running for this state root")]
@@ -468,39 +503,36 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
         install_worktree_setup(ws, threads, &store);
     }
+    // Runs once the daemon accepts connections (macOS keychain check, then the key load).
+    let mut after_ready: Option<Box<dyn FnOnce() + Send>> = None;
     if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
         service.attach_catalog(catalog);
         let load = config.decision_engine.is_none() && service.has_consent();
-        // Before the key is first read: Tamma's keychain items that other programs can read
-        // without a prompt are saved again for Tamma alone (macOS).
-        #[cfg(target_os = "macos")]
-        let resave = {
-            let jev = config.decision_vault.is_none() && config.connectors.vault.is_none();
-            let env = config.providers.env_secrets.backend() == "os-keychain";
-            let scope = {
-                use sha2::{Digest, Sha256};
-                hex::encode(Sha256::digest(
-                    config.state_root.path().as_os_str().as_encoded_bytes(),
-                ))
-            };
-            (jev || env).then_some(move || crate::keychain_acl::sweep_login(&scope, jev, env))
-        };
-        #[cfg(not(target_os = "macos"))]
-        let resave: Option<fn()> = None;
-        if load || resave.is_some() {
-            let svc = service.clone();
-            let ran = tokio::task::spawn_blocking(move || {
-                if let Some(resave) = resave {
-                    resave();
-                }
-                if load {
-                    svc.initialize();
-                }
-            })
-            .await;
-            if ran.is_err() {
-                tracing::warn!("decision key unavailable");
+        match keychain_check(
+            &config,
+            service.has_consent(),
+            server_state.unattended_origin,
+        ) {
+            // Tamma's keychain reads wait for the check, so the key loads after it.
+            Some(check) => {
+                let svc = service.clone();
+                after_ready = Some(Box::new(move || {
+                    check();
+                    if load {
+                        svc.initialize();
+                    }
+                }));
             }
+            None if load => {
+                let svc = service.clone();
+                if tokio::task::spawn_blocking(move || svc.initialize())
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!("decision key unavailable");
+                }
+            }
+            None => {}
         }
     }
     if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {
@@ -666,6 +698,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
     }
     let task = tokio::spawn(serve(state, listener, lock, config));
+    if let Some(work) = after_ready {
+        // Its own thread: a keychain prompt never holds up start-up or shutdown.
+        if let Err(e) = std::thread::Builder::new()
+            .name("tammad-keychain-check".into())
+            .spawn(work)
+        {
+            tracing::warn!(error = %e, "keychain check not started");
+        }
+    }
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,

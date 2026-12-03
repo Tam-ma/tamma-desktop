@@ -205,13 +205,16 @@ impl DecisionService {
             Err(e) => Err(e),
         }
     }
+    /// Loads the key into the cache unless a save, clear or use already filled it.
     pub fn initialize(&self) {
         let loaded = self.key().ok().flatten();
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = match loaded {
-            Some(secret) => KeyCache::Loaded(secret),
-            None => KeyCache::Absent,
-        };
+        if matches!(*cache, KeyCache::Unloaded) {
+            *cache = match loaded {
+                Some(secret) => KeyCache::Loaded(secret),
+                None => KeyCache::Absent,
+            };
+        }
     }
     fn cached_key(&self) -> Option<Secret> {
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
