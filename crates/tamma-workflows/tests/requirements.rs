@@ -109,6 +109,8 @@ struct FakeBrain {
     by_client: Mutex<HashMap<String, String>>,
     received: Mutex<Vec<String>>,
     offline: AtomicBool,
+    /// The next cancel says it arrived, then waits until the test lets it go on.
+    cancel_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeBrain {
@@ -203,6 +205,11 @@ impl RequirementsBackend for FakeBrain {
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         self.record(json!({"cancel": token}))?;
+        let hold = self.cancel_hold.lock().unwrap().take();
+        if let Some((arrived, go)) = hold {
+            arrived.send(()).unwrap();
+            go.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        }
         let state = self.state(token).cancel();
         Ok(self.advance(token, state))
     }
@@ -1287,6 +1294,46 @@ fn a_run_and_its_work_left_half_ended_by_a_crash_are_settled_on_resume() {
     assert_eq!(get(&wf, &run_b)["status"], "cancelled");
     assert_eq!(get(&wf, &run_a)["status"], "cancelled");
     let _ = work_b;
+}
+
+#[test]
+fn a_resume_that_asks_for_a_cancel_being_sent_leaves_it_to_the_one_sender() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    let cancels = || {
+        brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("\"cancel\""))
+            .count()
+    };
+    let (arrived, heard) = std::sync::mpsc::channel();
+    let (release, go) = std::sync::mpsc::channel();
+    *brain.cancel_hold.lock().unwrap() = Some((arrived, go));
+    std::thread::scope(|s| {
+        let canceller = s.spawn(|| wf.requirements_cancel(json!({"run_id": run}), "local:test"));
+        heard
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        // A resume while the cancel is out only marks the run.
+        wf.requirements_resume(json!({})).unwrap();
+        assert_eq!(cancels(), 1);
+        release.send(()).unwrap();
+        canceller.join().unwrap().unwrap();
+    });
+    // The sender went round again and found the end confirmed: nothing more was sent, and it
+    // gave its place up.
+    assert_eq!(cancels(), 1);
+    assert_eq!(wf.remote_cancels_in_flight(), 0);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(cancels(), 1);
 }
 
 #[test]

@@ -377,3 +377,31 @@ async fn a_hand_off_stays_on_the_full_brain() {
     assert_eq!(used[0].engine, Engine::Full);
     assert_eq!(used[0].requested, Engine::Full);
 }
+
+#[tokio::test]
+async fn a_repeat_requirements_cancel_answers_halt_again_with_either_token() {
+    use tamma_brain_client::protocol::{Decision, ErrorCode};
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let started = s.svc.requirements_start(context(), "req-c").await.unwrap();
+    let first = s.svc.requirements_cancel(&started.run_token).await.unwrap();
+    assert!(matches!(first.decision, Decision::Halt(_)));
+    // A repeat, with the new token or with the one whose answer was lost: the same end.
+    for token in [&first.run_token, &started.run_token] {
+        let again = s.svc.requirements_cancel(token).await.unwrap();
+        assert!(matches!(again.decision, Decision::Halt(_)));
+    }
+    assert_eq!(s.mock.count("/v1/workflows/cancel"), 3);
+    // An old gateway's answer stays reachable for the fallback tests.
+    s.mock
+        .inject("/v1/workflows/cancel", 409, ErrorCode::InstanceFinished);
+    let e = s
+        .svc
+        .requirements_cancel(&first.run_token)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(ErrorCode::InstanceFinished));
+}

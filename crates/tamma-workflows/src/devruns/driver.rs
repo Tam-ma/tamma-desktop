@@ -23,6 +23,7 @@ use crate::docs::parse;
 use crate::engine::load_workflow;
 use crate::error::{Result, WorkflowError};
 use crate::events::ev;
+use crate::remote_cancel::send_cancel;
 use crate::requirements::driver::{is_agent_principal, project_thread, salt, wire_id};
 use crate::requirements::policy::question_key;
 use crate::requirements::{ReqQuestion, RunContext};
@@ -1775,22 +1776,38 @@ impl Workflows {
                     }
                 }
             }
-            After::CancelRemote(run_id, kind, engine, token) => {
-                match self
-                    .dev_backend(kind, &engine)
-                    .and_then(|b| b.cancel(&token))
-                {
-                    Ok(_) => {
-                        if let Err(e) = self.tx(|tx| store::forget_token(tx, &run_id, &token)) {
-                            tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
+            After::CancelRemote(run_id, kind, engine, _token) => {
+                // See `remote_cancel`: one sender per run, until the server confirms the end.
+                let unconfirmed = || {
+                    self.read(|c| store::load(c, &run_id)).ok().and_then(|row| {
+                        (row.status != status::ACTIVE)
+                            .then_some(row.bookmark_token)
+                            .flatten()
+                    })
+                };
+                let send = |token: &str| {
+                    match self
+                        .dev_backend(kind, &engine)
+                        .and_then(|b| b.cancel(token))
+                    {
+                        // The run's end: `halt` for this cancel, or how it had already ended.
+                        Ok(a) if a.decision.is_terminal() => {
+                            if let Err(e) = self.tx(|tx| store::forget_token(tx, &run_id, token)) {
+                                tracing::warn!(run_id = %run_id, error = %e, "could not record the server's end");
+                            }
                         }
+                        Ok(_) => tracing::warn!(
+                            run_id = %run_id,
+                            "the server did not end a cancelled run; trying again on resume"
+                        ),
+                        Err(e) => tracing::warn!(
+                            run_id = %run_id,
+                            code = e.stable_code().unwrap_or("unknown"),
+                            "could not end a cancelled run on the server; trying again on resume"
+                        ),
                     }
-                    Err(e) => tracing::warn!(
-                        run_id = %run_id,
-                        code = e.stable_code().unwrap_or("unknown"),
-                        "could not end a cancelled run on the server; trying again on resume"
-                    ),
-                }
+                };
+                send_cancel(&self.devrun_cancels_in_flight, &run_id, unconfirmed, send);
             }
         }
     }
