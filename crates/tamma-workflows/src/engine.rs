@@ -3412,6 +3412,9 @@ impl Workflows {
             scratch_dir,
             // Set from the project's monthly spend when the turn starts (B11).
             spend_over_limit: false,
+            // #316 sets this once the turn's OS sandbox is checked to have applied. Until
+            // then, code the run wrote or passed inline asks (owner decision, dial 75).
+            sandbox_verified: false,
         })
     }
 

@@ -65,6 +65,12 @@ pub struct ReadPolicy {
     /// also carries `spend.over_limit`, which always asks.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub spend_over_limit: bool,
+    /// The turn's shell runs inside an OS sandbox that was checked to have applied (#316).
+    /// Until then it is false, and code the run itself wrote or passed inline (`python -c`,
+    /// `node -e`, heredoc scripts, write-then-run, unpinned `npm run`) asks at `shell.run`'s
+    /// level, 85: the owner's decision for dial 75. Only Tamma sets it; never the project.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sandbox_verified: bool,
 }
 
 impl ReadPolicy {
@@ -144,7 +150,8 @@ impl ReadPolicy {
             (Some(r), None) => MatchContext::for_run(r),
             _ => MatchContext::default(),
         }
-        .with_test_commands(self.commands.clone());
+        .with_test_commands(self.commands.clone())
+        .with_sandbox_verified(self.sandbox_verified);
 
         let mut shape_parts: Vec<PartDecision> = Vec::new();
         let (entry, mut abstract_view) = match req.tool_name.as_str() {
@@ -566,7 +573,8 @@ impl ReadPolicy {
         let scratch = self.scratch();
         let mut ctx = MatchContext::for_run(root)
             .with_cwd(cwd)
-            .with_test_commands(self.confirmed_commands(root));
+            .with_test_commands(self.confirmed_commands(root))
+            .with_sandbox_verified(self.sandbox_verified);
         if let Some(s) = &scratch {
             ctx = ctx.with_scratch_root(s);
         }
@@ -2655,6 +2663,31 @@ mod tests {
                 "{command}"
             );
         }
+    }
+
+    /// The owner's dial-75 rule: inline code asks until the OS sandbox (#316) is checked to
+    /// have applied. The policy's one flag is the hook that lets it run inside the sandbox.
+    #[test]
+    fn inline_code_asks_until_the_sandbox_is_verified() {
+        let root = tempfile::tempdir().unwrap();
+        // An editing turn: code it runs may change files in the run folder.
+        let without = ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            ..Default::default()
+        };
+        let with = ReadPolicy {
+            sandbox_verified: true,
+            ..without.clone()
+        };
+        for command in [r#"python3 -c "print(1)""#, r#"node -e "console.log(1)""#] {
+            let req = bash(command, Some(root.path()));
+            assert!(!without.allows(Some(root.path()), &req), "{command}");
+            assert!(with.allows(Some(root.path()), &req), "{command}");
+        }
+        // The flag never opens what asks for another reason.
+        let outside = bash(r#"python3 -c "print(1)" > /etc/x"#, Some(root.path()));
+        assert!(!with.allows(Some(root.path()), &outside));
     }
 }
 
