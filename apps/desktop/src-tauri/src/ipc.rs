@@ -375,6 +375,12 @@ pub enum QuitChoice {
     Background,
 }
 
+/// How long the app may take to exit once it decided to, before the process ends anyway.
+pub const EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Quits: stops the service this app launched ([`DaemonLink::quit`], bounded by
+/// [`crate::daemon_link::QUIT_BUDGET`]), then exits. With running work and no `choice` yet it
+/// asks the person first.
 pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoice>) {
     if matches!(choice, Some(QuitChoice::Background)) {
         if let Some(w) = app.get_webview_window("main") {
@@ -382,13 +388,44 @@ pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoi
         }
         return;
     }
-    let link = app.state::<Arc<DaemonLink>>();
+    let link = app.state::<Arc<DaemonLink>>().inner().clone();
     if let Some(count) = link.quit(choice.is_some()).await {
         show_main_window(&app);
         emit(&app, &ShellEvent::QuitPrompt { count });
     } else {
-        app.exit(0);
+        exit_app(&app);
     }
+}
+
+/// Exits the app. Exiting goes through the main thread's event loop; if that is stuck, the
+/// process still ends [`EXIT_GRACE`] later (and the service it launched stops on its own),
+/// unless an update is being installed.
+pub fn exit_app<R: Runtime>(app: &AppHandle<R>) {
+    let installing = app
+        .try_state::<Arc<DaemonLink>>()
+        .is_some_and(|link| link.installing());
+    if !installing && claim_exit_timer(&EXIT_TIMER) {
+        exit_after(EXIT_GRACE);
+    }
+    app.exit(0);
+}
+
+/// Set once the forced-exit timer runs: repeated quits start only one.
+static EXIT_TIMER: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether this caller is the first to start the forced-exit timer.
+fn claim_exit_timer(timer: &std::sync::atomic::AtomicBool) -> bool {
+    !timer.swap(true, std::sync::atomic::Ordering::SeqCst)
+}
+
+fn exit_after(grace: Duration) {
+    let _ = std::thread::Builder::new()
+        .name("tamma-exit".into())
+        .spawn(move || {
+            std::thread::sleep(grace);
+            eprintln!("Tamma: the app did not exit in time; ending it");
+            std::process::exit(0);
+        });
 }
 
 #[tauri::command]
@@ -564,6 +601,14 @@ pub fn focus_main_window<R: Runtime>(app: AppHandle<R>) -> FocusResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_one_forced_exit_timer_starts() {
+        let timer = std::sync::atomic::AtomicBool::new(false);
+        assert!(claim_exit_timer(&timer));
+        assert!(!claim_exit_timer(&timer));
+        assert!(!claim_exit_timer(&timer));
+    }
 
     #[test]
     fn default_close_goes_to_background_wherever_there_is_a_way_back() {
