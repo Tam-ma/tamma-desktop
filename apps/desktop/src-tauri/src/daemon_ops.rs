@@ -758,6 +758,14 @@ pub enum DaemonOp {
     ProjectRemove {
         project_id: String,
     },
+    /// Whether a project's Tamma may ask Jev while it reasons (`project.jev_reasoning`).
+    ProjectJevReasoningGet {
+        project_id: String,
+    },
+    ProjectJevReasoningSet {
+        project_id: String,
+        enabled: bool,
+    },
     /// The latest repository check for a project (enums and counts only).
     RepoHygieneStatus {
         project_id: String,
@@ -2701,6 +2709,18 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.remove"
         }
+        DaemonOp::ProjectJevReasoningGet { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.jev_reasoning.get"
+        }
+        DaemonOp::ProjectJevReasoningSet {
+            project_id,
+            enabled,
+        } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            m.insert("enabled".into(), json!(enabled));
+            "project.jev_reasoning.set"
+        }
         DaemonOp::RepoHygieneStatus { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "repo.hygiene.status"
@@ -3965,6 +3985,14 @@ mod tests {
             (
                 json!({"op":"project_tamma_model_clear","project_id":"p"}),
                 "provider.routing.chain.remove",
+            ),
+            (
+                json!({"op":"project_jev_reasoning_get","project_id":"p"}),
+                "project.jev_reasoning.get",
+            ),
+            (
+                json!({"op":"project_jev_reasoning_set","project_id":"p","enabled":true}),
+                "project.jev_reasoning.set",
             ),
             (json!({"op":"roles_get"}), "provider.roles.get"),
             (

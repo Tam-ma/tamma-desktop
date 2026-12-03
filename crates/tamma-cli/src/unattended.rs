@@ -8,8 +8,9 @@
 //! OS keychain) and `config.set_local decisions.consent`; and, in the shape Desktop sends
 //! them, `governance.dial.set` (automation level), `provider.roles.set` (the suggested
 //! rankings), `governance.tutorial.complete`, `brain.configure` (Tamma AI on or off) and
-//! `brain.workflow_consent`. Secrets come from a file, stdin or (the key) `TAMMA_JEV_KEY`,
-//! never argv, and are never printed.
+//! `brain.workflow_consent`, and `project.jev_reasoning.set` (a project's Jev reasoning
+//! switch, as Settings → Projects sends it). Secrets come from a file, stdin or (the key)
+//! `TAMMA_JEV_KEY`, never argv, and are never printed.
 //!
 //! `tamma unattended approvals` answers what waits for a person (tool approvals via
 //! `provider.turn.approval.respond`, workflow gates such as push, PR and merge via
@@ -171,6 +172,30 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 "unattended.workflow_consent",
                 json!({"accepted": true}),
                 "Tamma AI workflow consent given".into(),
+            ))
+        }
+        UnattendedAction::JevReasoning { project, state } => {
+            let project = project.trim();
+            if project.is_empty() {
+                return Err(CliError::usage("give the project's id with --project"));
+            }
+            let on = *state == OnOff::On;
+            let mut s = ctx.session().await?;
+            let v = s
+                .client
+                .call(
+                    "project.jev_reasoning.set",
+                    json!({"project_id": project, "enabled": on}),
+                )
+                .await
+                .map_err(|e| classify(e.into()))?;
+            Ok(Outcome::ok(
+                "unattended.jev_reasoning",
+                json!({"project_id": v["project_id"], "enabled": v["enabled"]}),
+                format!(
+                    "Jev reasoning {} for project {project}",
+                    if v["enabled"] == true { "on" } else { "off" }
+                ),
             ))
         }
         UnattendedAction::Approvals { action } => approvals(ctx, action).await,
@@ -586,6 +611,7 @@ pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
         | UnattendedAction::Tutorial { .. }
         | UnattendedAction::BrainConfigure { .. }
         | UnattendedAction::WorkflowConsent
+        | UnattendedAction::JevReasoning { .. }
         | UnattendedAction::Approvals { .. } => Ok(()),
     }
 }

@@ -174,6 +174,8 @@ export type DaemonOp =
   | { op: "project_add"; drop_token?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
+  | { op: "project_jev_reasoning_get"; project_id: string }
+  | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "repo_hygiene_status"; project_id: string }
   | { op: "repo_hygiene_run"; project_id: string; trigger: "project-opened" | "chat-request" }
   | { op: "repo_hygiene_proposal"; workflow_id: string }

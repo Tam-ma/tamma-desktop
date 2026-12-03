@@ -56,6 +56,28 @@
       } catch { choices = []; }
     })();
   });
+  // Jev reasoning per project (`project.jev_reasoning`): read from the daemon, which keeps it
+  // in Tamma's own settings only. Consent and a key are still needed for Jev to answer.
+  let jev = $state<Record<string, boolean>>({});
+  let jevBusy = $state<string | null>(null);
+  $effect(() => {
+    if (show === "worktrees" || daemon.connection.phase !== "connected") return;
+    for (const p of projects.filter((p) => p.registered)) {
+      const id = p.id;
+      void daemon.projectJevReasoning(id).then((on) => { jev[id] = on; }).catch(() => {});
+    }
+  });
+  async function setJev(projectId: string, input: HTMLInputElement) {
+    error = "";
+    jevBusy = projectId;
+    try { jev[projectId] = await daemon.setProjectJevReasoning(projectId, input.checked); }
+    catch (e) { error = e instanceof Error ? e.message : String(e); }
+    finally {
+      jevBusy = null;
+      // Show what is in effect, also when the change was refused.
+      input.checked = jev[projectId] === true;
+    }
+  }
   // The repository check: an outcome and counts per project (never file names).
   $effect(() => {
     if (show === "worktrees" || daemon.connection.phase !== "connected") return;
@@ -125,6 +147,18 @@
           {#if project.registered}
             {@const h = daemon.state.repoHygiene[project.id]}
             {@const meta = h ? HYGIENE[h.outcome] : undefined}
+            <div class="flex basis-full flex-wrap items-center gap-x-2 gap-y-0.5 text-xs" data-testid="project-jev-reasoning-row-{project.id}">
+              <label class="flex items-center gap-2">
+                <input type="checkbox" role="switch" checked={jev[project.id] === true} aria-checked={jev[project.id] === true}
+                  disabled={!daemon.isLive || jevBusy === project.id}
+                  aria-label={i18n.t("project.jevReasoningLabel", { name: project.name })}
+                  aria-describedby="project-jev-reasoning-hint-{project.id}"
+                  onchange={(e) => void setJev(project.id, e.currentTarget)}
+                  data-testid="project-jev-reasoning-{project.id}" />
+                <span class="text-muted">{i18n.t("project.jevReasoning")}</span>
+              </label>
+              <span id="project-jev-reasoning-hint-{project.id}" class="text-faint">{i18n.t("project.jevReasoningHint")}</span>
+            </div>
             <div class="flex basis-full items-center gap-2 text-xs" data-testid="repo-hygiene-{project.id}" data-outcome={h?.outcome ?? "none"}>
               <span class="text-muted">{i18n.t("hygiene.title")}</span>
               {#if meta}<span class="chip !h-5 text-2xs {meta.cls}" data-testid="repo-hygiene-chip">{i18n.t(meta.key)}</span>{/if}

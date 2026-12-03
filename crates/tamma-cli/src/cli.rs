@@ -237,6 +237,17 @@ pub enum UnattendedAction {
     /// Accept the Tamma AI cloud workflow notice (workflow consent).
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     WorkflowConsent,
+    /// Let a project's Tamma ask Jev (Fast decisions) while it reasons, as the switch in
+    /// Tamma Desktop's Settings → Projects does. Jev still answers only with Fast-decisions
+    /// consent and a key.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    JevReasoning {
+        /// The project's id (`tamma project add <path>` prints it).
+        #[arg(long, value_name = "ID")]
+        project: String,
+        #[arg(value_enum, value_name = "on|off")]
+        state: OnOff,
+    },
     /// List or answer what is waiting for a person: tool approvals and workflow gates (push,
     /// pull request, merge). Also after runs have started.
     #[command(after_help = UNATTENDED_EXIT_CODES)]

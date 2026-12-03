@@ -201,3 +201,71 @@ impl Threads {
         })
     }
 }
+
+/// The project setting `project.jev_reasoning` (#245).
+const JEV_REASONING_PATH: &str = "project.jev_reasoning";
+
+impl Threads {
+    /// The registered folder of `project_id`, or `NOT_FOUND`.
+    fn registered_folder(&self, raw: &Value) -> Result<(String, std::path::PathBuf)> {
+        let id = raw["project_id"]
+            .as_str()
+            .filter(|v| !v.trim().is_empty())
+            .ok_or_else(|| ThreadsError::invalid("project_id is required"))?;
+        let path = self
+            .project_path(id)?
+            .ok_or_else(|| ThreadsError::not_found("Unknown project"))?;
+        Ok((id.to_owned(), std::path::PathBuf::from(path)))
+    }
+
+    /// `project.jev_reasoning.get {project_id}`: whether the project's Tamma may ask Jev
+    /// (`jev.decide`). The effective value: Tamma-owned runtime config only, never a file in
+    /// the repository, and off when the config is broken. Answering still needs Fast decisions
+    /// consent and a key.
+    pub(crate) fn project_jev_reasoning_get(&self, raw: Value) -> Result<Value> {
+        let (id, folder) = self.registered_folder(&raw)?;
+        let enabled = self.workflow_project_config(&folder)?["jev_reasoning"] == true;
+        Ok(json!({"project_id": id, "enabled": enabled}))
+    }
+
+    /// `project.jev_reasoning.set {project_id, enabled}`: writes the project's runtime row
+    /// (never a repository file) and records `PROJECT.JEV_REASONING.CHANGED` with the project
+    /// id and the new value only (no paths, no text).
+    pub(crate) fn project_jev_reasoning_set(&self, raw: Value) -> Result<Value> {
+        let enabled = raw["enabled"]
+            .as_bool()
+            .ok_or_else(|| ThreadsError::invalid("enabled must be true or false"))?;
+        if raw.as_object().is_some_and(|m| {
+            m.keys()
+                .any(|k| !matches!(k.as_str(), "project_id" | "enabled"))
+        }) {
+            return Err(ThreadsError::invalid(
+                "only project_id and enabled may be given",
+            ));
+        }
+        let (id, folder) = self.registered_folder(&raw)?;
+        let applied = self.apply(
+            Some(&folder),
+            Some("runtime"),
+            vec![crate::catalog::Edit {
+                path: JEV_REASONING_PATH.into(),
+                value: Some(json!(enabled)),
+            }],
+            None,
+        )?;
+        let effective = self.workflow_project_config(&folder)?["jev_reasoning"] == true;
+        self.tx(|tx| {
+            ev(
+                "PROJECT.JEV_REASONING.CHANGED",
+                json!({"project_id": id, "projectId": id, "enabled": effective}),
+            )
+            .tag("projectId", &id)
+            .emit(tx)
+        })?;
+        Ok(json!({
+            "project_id": id,
+            "enabled": effective,
+            "generation": applied["generation"],
+        }))
+    }
+}

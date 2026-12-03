@@ -76,6 +76,8 @@ export class DemoOps {
   private promptEdits = new Map<string, string>();
   /** Per-project prompt edits Tamma keeps in its own settings, by `repo\0role/action`. */
   private projectPromptEdits = new Map<string, string>();
+  /** `project.jev_reasoning` per project (off by default). */
+  readonly jevReasoning = new Map<string, boolean>();
   private decisionKeyPresent = false;
   private decisionKeyLast4: string | null = null;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
@@ -537,6 +539,11 @@ export class DemoOps {
         return { present: false, last4: null };
       case "decision_key_check":
         return { present: this.decisionKeyPresent, last4: this.decisionKeyLast4 };
+      case "project_jev_reasoning_get":
+        return { project_id: op.project_id, enabled: this.jevReasoning.get(op.project_id) ?? false };
+      case "project_jev_reasoning_set":
+        this.jevReasoning.set(op.project_id, op.enabled);
+        return { project_id: op.project_id, enabled: op.enabled, generation: 1 };
       case "decision_key_verify":
         return this.decisionKeyPresent
           ? { valid: true, status: "valid" }

@@ -186,6 +186,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "config.set_local" | "config.reset_section" => {
             Some("change configuration or consent settings")
         }
+        // Jev reasoning sends model-written text to a paid service: only the person (Desktop,
+        // or `tamma unattended jev-reasoning` while setup is open), never an agent.
+        "project.jev_reasoning.set" => Some("turn Jev reasoning on or off for a project"),
         // An agent must never rewrite the prompts other agents run with.
         "config.prompt_set" | "config.prompt_reset" => Some("change agent prompts"),
         "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {
@@ -439,6 +442,15 @@ fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
         }
         // `tamma unattended workflow-consent`.
         "brain.workflow_consent" => only_keys(raw, &[]),
+        // `tamma unattended jev-reasoning --project <id> on|off`: one registered project's
+        // switch, as Desktop's Settings sends it (stored in Tamma's own runtime config).
+        "project.jev_reasoning.set" => {
+            only_keys(raw, &["project_id", "enabled"])
+                && field("project_id")
+                    .and_then(Value::as_str)
+                    .is_some_and(|id| !id.trim().is_empty())
+                && field("enabled").is_some_and(Value::is_boolean)
+        }
         _ => false,
     }
 }
@@ -846,6 +858,12 @@ mod tests {
             Some("change agent prompts")
         );
         assert_eq!(required_action("config.prompts", None), None);
+        // Reading a project's Jev reasoning switch is open; changing it is not.
+        assert_eq!(
+            required_action("project.jev_reasoning.set", None),
+            Some("turn Jev reasoning on or off for a project")
+        );
+        assert_eq!(required_action("project.jev_reasoning.get", None), None);
 
         assert!(required_action(
             "command.submit",
@@ -1482,6 +1500,14 @@ mod tests {
             ("brain.configure", json!({"tamma_ai_enabled": true})),
             ("brain.configure", json!({"tamma_ai_enabled": false})),
             ("brain.workflow_consent", json!({})),
+            (
+                "project.jev_reasoning.set",
+                json!({"project_id": "shop", "enabled": true}),
+            ),
+            (
+                "project.jev_reasoning.set",
+                json!({"project_id": "shop", "enabled": false}),
+            ),
         ];
         for (n, (method, params)) in allowed.iter().enumerate() {
             assert!(unattended_setup(method, Some(params)), "allowed row #{n}");
@@ -1536,6 +1562,25 @@ mod tests {
             ),
             ("brain.configure", json!({"tamma_ai_enabled": "yes"})),
             ("brain.workflow_consent", json!({"accepted": true})),
+            // Jev reasoning: one project's switch only, never a repository path or other keys.
+            ("project.jev_reasoning.set", json!({"project_id": "shop"})),
+            (
+                "project.jev_reasoning.set",
+                json!({"project_id": "shop", "enabled": "on"}),
+            ),
+            (
+                "project.jev_reasoning.set",
+                json!({"project_id": "", "enabled": true}),
+            ),
+            ("project.jev_reasoning.set", json!({"enabled": true})),
+            (
+                "project.jev_reasoning.set",
+                json!({"project_id": "shop", "enabled": true, "repo_path": "/srv/x"}),
+            ),
+            (
+                "config.set_local",
+                json!({"path": "project.jev_reasoning", "value": true, "repo_path": "/srv/x", "scope": "runtime"}),
+            ),
             ("provider.roles.get", json!({})),
             ("governance.environments.set", json!({"targets": []})),
             ("task.respond", json!({"task_id": "t"})),
