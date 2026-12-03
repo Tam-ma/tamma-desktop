@@ -44,6 +44,8 @@ pub const PROTOCOL_MINOR: u16 = 0;
 pub const REPLAY_WINDOW: usize = 128;
 /// Default per-request timeout.
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a chat turn may run before the app stops waiting for it.
+pub const CHAT_TURN_TIMEOUT: Duration = Duration::from_secs(3600);
 
 /// How long a request may take. Most answer at once; a few run a tool or read the web.
 pub fn call_timeout(method: &str) -> Duration {
@@ -55,6 +57,9 @@ pub fn call_timeout(method: &str) -> Duration {
         // agy is asked its version (8 s at most), then the updater service and, when it doesn't
         // answer, the public changelog are read (10 s at most each).
         "provider.account.agy.hint" => Duration::from_secs(45),
+        // A chat turn (and a held message routed as a new request, which runs one) runs a
+        // model and may start a workflow: it can take minutes.
+        "orc.chat" | "requirements.route" => CHAT_TURN_TIMEOUT,
         _ => CALL_TIMEOUT,
     }
 }
@@ -872,6 +877,10 @@ pub(crate) mod tests {
             Duration::from_secs(75)
         );
         assert_eq!(call_timeout("provider.list"), CALL_TIMEOUT);
+        // Every caller (the app's own command and `execute_with_client`) waits as long for a
+        // chat turn.
+        assert_eq!(call_timeout("orc.chat"), CHAT_TURN_TIMEOUT);
+        assert_eq!(call_timeout("requirements.route"), CHAT_TURN_TIMEOUT);
     }
 
     #[test]
