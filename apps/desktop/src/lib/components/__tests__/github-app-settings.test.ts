@@ -1,7 +1,8 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/svelte";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { tammaAi } from "../../brain/brain.svelte";
 import { ago, safeInstallUrl } from "../../brain/github-app";
+import { normalizeBrainStatus } from "../../brain/tamma-ai";
 import type { DaemonOp } from "../../ipc/daemon-ops";
 import { daemon } from "../../stores/daemon.svelte";
 import GithubAppPanel from "../settings/GithubAppPanel.svelte";
@@ -29,6 +30,21 @@ const connected = (extra: Record<string, unknown> = {}) => ({
   problem: null,
   connect: null,
   ...extra,
+});
+
+/** Signed in, Tamma AI on, this computer linked and the notice accepted: GitHub can connect. */
+const READY = normalizeBrainStatus({
+  tamma_ai_enabled: true,
+  workflow_consent: true,
+  device_registered: true,
+  signed_in: true,
+  seat_tier: "pro",
+  tamma_ai_entitled: true,
+  seat_refreshable: true,
+});
+
+beforeEach(() => {
+  tammaAi.status = READY;
 });
 
 /** Answers ops from a script: each op name maps to a queue of answers (the last repeats). */

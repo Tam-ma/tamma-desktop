@@ -1157,6 +1157,18 @@ impl ActiveTurnRegistry {
         }
     }
 
+    /// Cancels the running turns of one sub-thread of a workflow; the workflow's own drive
+    /// and its other turns go on.
+    pub fn cancel_sub_thread(&self, workflow: &str, sub_thread: &str) {
+        for turn in self
+            .lock()
+            .values()
+            .filter(|t| t.workflow_id == workflow && t.sub_thread_id.as_deref() == Some(sub_thread))
+        {
+            turn.control.cancel();
+        }
+    }
+
     /// `provider.turn.cancel`.
     pub fn cancel(&self, turn_id: &str) -> Result<Value, HubError> {
         let turn = self.get(turn_id)?;

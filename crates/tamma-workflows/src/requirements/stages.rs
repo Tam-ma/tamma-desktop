@@ -231,7 +231,7 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str(&asked_with_answers());
             }
             contract.push_str(&format!(
-                "Score the requirement below. Reply with one JSON object: score, confidence, rationale and ambiguities as the guidance says. Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. When the requirement reports a bug whose cause is not known, add \"causeUnknown\": true. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}.\n"
+                "Score the requirement below. Reply with one JSON object: score, confidence, rationale and ambiguities as the guidance says. Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. When the requirement reports a bug whose cause is not known, add \"causeUnknown\": true. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
         }
         policy::ASK => {
@@ -266,6 +266,12 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             }
             if inp.assumed {
                 findings.push_str("Some questions were not answered: state every assumption you made in their place.\n");
+            }
+            if !inp.seeds.is_empty() {
+                findings.push_str("Open points the person has not settled: state the reading you take for each under assumptions, where the person sees it before approving.\n");
+                for s in &inp.seeds {
+                    findings.push_str(&format!("Open point: {s}\n"));
+                }
             }
             contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made; empty when none).\n");
             contract.push_str(&format!(
@@ -309,9 +315,10 @@ pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortErro
 }
 
 /// The assessment from Jev P2 when it acts (`plan` | `clarify` | `escalate`).
+/// Jev may send the request to the questions or to a person, never past them: on `plan` the
+/// assessment still runs, so a decision that changes the tested behaviour is still asked.
 pub fn assess_from_jev(action: &str, inp: &StageInputs) -> Option<StageOutput> {
     let verdict = match action {
-        "plan" => Verdict::Proceed,
         "clarify" => Verdict::Clarify,
         "escalate" => Verdict::Escalate,
         _ => return None,
@@ -351,26 +358,49 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
     let Some(score) = body["score"].as_f64().filter(|s| (0.0..=1.0).contains(s)) else {
         return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
     };
-    let seeds: Vec<String> = body["ambiguities"]
+    // (the point, whether it changes what is built or tested)
+    let points: Vec<(String, bool)> = body["ambiguities"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(|a| {
-            a["recommendation"]
+            let decisive = changes_the_work(a);
+            let text = a["recommendation"]
                 .as_str()
                 .filter(|r| !r.trim().is_empty())
                 .or_else(|| a["description"].as_str())
                 .map(|s| clip(s, 1000))
+                .filter(|s| !s.is_empty());
+            // A point that changes the work is asked even when its entry has no wording.
+            let text = match text {
+                Some(t) => t,
+                None if decisive => clip(
+                    &format!(
+                        "Settle the open point the assessment found: {}",
+                        body["rationale"]
+                            .as_str()
+                            .unwrap_or("the request leaves a decision open.")
+                    ),
+                    1000,
+                ),
+                None => return None,
+            };
+            Some((text, decisive))
         })
-        .filter(|s| !s.is_empty())
         .collect();
+    let decisive = points.iter().any(|(_, d)| *d);
+    // A point that changes the tested behaviour is the person's to decide: it is asked
+    // whatever the overall score, never settled by the writer as an assumption.
     let verdict = if body["escalate"] == true {
         Verdict::Escalate
-    } else if score < CLEAR_BELOW || seeds.is_empty() {
+    } else if decisive {
+        Verdict::Clarify
+    } else if score < CLEAR_BELOW || points.is_empty() {
         Verdict::Proceed
     } else {
         Verdict::Clarify
     };
+    let seeds: Vec<String> = points.into_iter().map(|(s, _)| s).collect();
     let cause_unknown = inp.is_bug.then_some(body["causeUnknown"] == true);
     let mut out = StageOutput::of(ReqReceipt {
         verdict: Some(verdict),
@@ -379,6 +409,16 @@ fn read_assess(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOu
     });
     out.seeds = Some(seeds);
     out
+}
+
+/// Whether an ambiguity changes what is built or tested: every one not marked low (the
+/// `impact` spelling too). One with no severity counts as changing it.
+fn changes_the_work(ambiguity: &Value) -> bool {
+    let severity = ambiguity["severity"]
+        .as_str()
+        .or_else(|| ambiguity["impact"].as_str())
+        .map(|s| s.trim().to_ascii_lowercase());
+    severity.as_deref() != Some("low")
 }
 
 fn read_ask(inp: &StageInputs, body: &Value, stop: Option<String>) -> StageOutput {
@@ -463,23 +503,58 @@ fn read_incorporate(inp: &StageInputs, body: &Value, stop: Option<String>) -> St
     else {
         return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
     };
-    let asked: std::collections::BTreeSet<String> = inp
+    // Only a question the person answered is settled: one left blank stays open.
+    let answered: std::collections::BTreeSet<String> = inp
         .asked
         .iter()
+        .filter(|q| answered_question(inp, q))
         .map(|q| policy::question_key(&q.text))
         .collect();
     let remaining: Vec<String> = strings(&body["remainingAmbiguities"])
         .into_iter()
-        .filter(|r| !asked.contains(&policy::question_key(r)))
+        .filter(|r| !answered.contains(&policy::question_key(r)))
         .collect();
     let resolved = body["resolved"].as_bool().unwrap_or(remaining.is_empty());
+    // A round asks at most MAX_QUESTIONS: open points it could not fit need another round even
+    // when the answers opened nothing new.
+    let asked_now = inp
+        .asked
+        .iter()
+        .filter(|q| q.id.starts_with(&format!("r{}q", inp.round)))
+        .count();
+    let unasked = !inp.is_change && inp.seeds.len() > asked_now;
     let mut out = StageOutput::of(ReqReceipt {
-        new_questions: Some(!resolved && !remaining.is_empty()),
+        new_questions: Some((!resolved && !remaining.is_empty()) || unasked),
         ..ReqReceipt::succeeded()
     });
     out.seeds = Some(remaining);
     out.clarified = Some(clip(clarified, 16_000));
     out
+}
+
+/// Whether the person answered `q`: an answer with text, or a reply to its whole round.
+fn answered_question(inp: &StageInputs, q: &ReqQuestion) -> bool {
+    inp.answers.iter().any(|round| {
+        round
+            .answers
+            .iter()
+            .any(|a| a.question_id == q.id && !a.answer.trim().is_empty())
+            || (round.note.as_deref().is_some_and(|n| !n.trim().is_empty())
+                && q.id.starts_with(&format!("r{}q", round.round)))
+    })
+}
+
+/// Whether a requirements document states any assumption (its `## Assumptions` section lists
+/// something other than `None`).
+pub fn states_assumptions(document: &str) -> bool {
+    let Some((_, rest)) = document.split_once("\n## Assumptions\n") else {
+        return false;
+    };
+    let section = rest.split("\n## ").next().unwrap_or_default();
+    section
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("- "))
+        .any(|item| item.trim() != "None")
 }
 
 fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
@@ -594,6 +669,134 @@ mod tests {
         assert!(p
             .trim_end()
             .ends_with("runs this step again with their answer."));
+    }
+
+    /// A low overall score does not let the writer settle a point that changes the tested
+    /// behaviour: any ambiguity not marked low (or not marked at all) is asked.
+    #[test]
+    fn a_point_that_changes_the_work_is_asked_whatever_the_score() {
+        let i = inputs();
+        let verdict = |ambiguities: &str| {
+            read_reply(
+                policy::ASSESS,
+                &i,
+                Ok(format!(r#"{{"score":0.3,"ambiguities":{ambiguities}}}"#)),
+            )
+        };
+        let a = verdict(
+            r#"[{"description":"d1","severity":"low","recommendation":"Which label?"},
+                {"description":"d2","severity":"high","recommendation":"How is the total rounded?"}]"#,
+        );
+        assert_eq!(a.receipt.verdict, Some(Verdict::Clarify));
+        assert_eq!(
+            a.seeds,
+            Some(vec![
+                "Which label?".into(),
+                "How is the total rounded?".into()
+            ])
+        );
+        let a = verdict(r#"[{"description":"d","impact":"medium"}]"#);
+        assert_eq!(a.receipt.verdict, Some(Verdict::Clarify));
+        let a = verdict(r#"[{"description":"no severity given"}]"#);
+        assert_eq!(a.receipt.verdict, Some(Verdict::Clarify));
+        let a =
+            verdict(r#"[{"description":"d","severity":"Low","recommendation":"Which label?"}]"#);
+        assert_eq!(a.receipt.verdict, Some(Verdict::Proceed));
+        // The low point left open is the writer's to state as an assumption.
+        let w = prompt(
+            policy::WRITE,
+            None,
+            &StageInputs {
+                seeds: a.seeds.unwrap(),
+                ..inputs()
+            },
+        );
+        assert!(w.contains("Open point: Which label?"), "{w}");
+        assert!(w.contains("under assumptions"), "{w}");
+        let e = verdict(r#"[{"description":"d","severity":"high"}],"escalate":true"#);
+        assert_eq!(e.receipt.verdict, Some(Verdict::Escalate));
+    }
+
+    #[test]
+    fn no_shortcut_settles_a_decision_without_the_person() {
+        let i = inputs();
+        // Jev never skips the assessment; it may still send the request to the questions.
+        assert!(assess_from_jev("plan", &i).is_none());
+        assert_eq!(
+            assess_from_jev("clarify", &i).unwrap().receipt.verdict,
+            Some(Verdict::Clarify)
+        );
+        // A high-severity entry with no wording is still asked, worded from the rationale.
+        let a = read_reply(
+            policy::ASSESS,
+            &i,
+            Ok(r#"{"score":0.3,"rationale":"The rounding rule is unspecified.","ambiguities":[{"severity":"high"}]}"#.into()),
+        );
+        assert_eq!(a.receipt.verdict, Some(Verdict::Clarify));
+        assert!(a.seeds.unwrap()[0].contains("The rounding rule is unspecified."));
+        let a = read_reply(
+            policy::ASSESS,
+            &i,
+            Ok(r#"{"score":0.3,"ambiguities":[{"severity":"low"}]}"#.into()),
+        );
+        assert_eq!(a.receipt.verdict, Some(Verdict::Proceed));
+    }
+
+    #[test]
+    fn an_unanswered_or_unasked_point_keeps_the_questions_going() {
+        let q = |id: &str, text: &str| ReqQuestion {
+            id: id.into(),
+            text: text.into(),
+            options: Vec::new(),
+        };
+        let reply = r#"{"phase":"resolution","clarifiedRequirement":"Admins export.","remainingAmbiguities":["How are totals rounded?"],"resolved":false}"#;
+        let mut i = StageInputs {
+            round: 1,
+            asked: vec![
+                q("r1q1", "Who can export?"),
+                q("r1q2", "How are totals rounded?"),
+            ],
+            answers: vec![AnswerRound {
+                round: 1,
+                answers: vec![
+                    Answer {
+                        question_id: "r1q1".into(),
+                        answer: "Admins".into(),
+                    },
+                    Answer {
+                        question_id: "r1q2".into(),
+                        answer: "  ".into(),
+                    },
+                ],
+                note: None,
+            }],
+            seeds: vec!["Who?".into(), "Rounding?".into()],
+            ..inputs()
+        };
+        // The blank answer leaves its question open.
+        let out = read_reply(policy::INCORPORATE, &i, Ok(reply.into()));
+        assert_eq!(out.receipt.new_questions, Some(true));
+        assert_eq!(out.seeds, Some(vec!["How are totals rounded?".to_owned()]));
+        // Answered: settled, and with every open point asked, no new round.
+        i.answers[0].answers[1].answer = "Half up".into();
+        let out = read_reply(policy::INCORPORATE, &i, Ok(reply.into()));
+        assert_eq!(out.seeds, Some(Vec::new()));
+        assert_eq!(out.receipt.new_questions, Some(false));
+        // More open points than the round could ask: another round.
+        i.seeds.push("Display format?".into());
+        let out = read_reply(policy::INCORPORATE, &i, Ok(reply.into()));
+        assert_eq!(out.receipt.new_questions, Some(true));
+    }
+
+    #[test]
+    fn a_document_states_assumptions_only_when_it_lists_some() {
+        let inp = inputs();
+        let doc = |assumptions: &[String]| {
+            document_text("s", &["AC-1: x".into()], &[], assumptions, &inp)
+        };
+        assert!(!states_assumptions(&doc(&[])));
+        assert!(states_assumptions(&doc(&["Totals round half up.".into()])));
+        assert!(!states_assumptions("# Requirements\n"));
     }
 
     #[test]
