@@ -1345,6 +1345,7 @@ mod tests {
                 PERSON_FEEDBACK: person_feedback(&raw),
             })),
             attempt: 0,
+            role_prompt: None,
         };
         let prompt = request.render_prompt();
         // One fence, opened and closed once, at the very end: the text cannot close it early.
