@@ -699,6 +699,38 @@ describe("Tam golden completion stamp", () => {
     expect(unfinishedCard).toHaveTextContent("Not finished: No project-bound merge or pull request receipt.");
     unfinishedAi.unmount();
 
+    // A completed run whose work waits on its branch shows "Ready to merge", not "Completed".
+    tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-4", status: "completed" };
+    applyStoredEvents(
+      daemon.state,
+      [
+        storedEv("WORKFLOW.COMPLETION.CHECKED", {
+          workflow_id: "brain-run-ai-4",
+          verdict: "ready_to_merge",
+          checks: [{ id: "landed", ok: false, reason: "Your work is on branch tamma/run-ai-4." }],
+          asked_items: [],
+          summary: "Your work is on branch tamma/run-ai-4.",
+          next_step: { label: "Merge tamma/run-ai-4", action: "merge_branch", command: "git merge tamma/run-ai-4" },
+          ready_to_merge: {
+            branch: "tamma/run-ai-4",
+            base: "main",
+            command: "git merge tamma/run-ai-4",
+            message: "Your work is on branch tamma/run-ai-4.",
+          },
+        }),
+      ],
+      false,
+      [],
+    );
+    const readyAi = render(TammaAiPanel);
+    const readyChip = within(screen.getByTestId("tamma-ai-run-status")).getByTestId("tamma-ai-run-state");
+    expect(readyChip).toHaveAttribute("data-status", "ready_to_merge");
+    expect(readyChip).toHaveTextContent("Ready to merge");
+    expect(within(screen.getByTestId("tamma-ai-run-status")).getByTestId("ready-to-merge-command")).toHaveTextContent(
+      "git merge tamma/run-ai-4",
+    );
+    readyAi.unmount();
+
     // Standalone historical / completed Tamma AI run with NO completion event recorded shows
     // neither "Not finished" nor the stamp.
     tammaAi.lastRun = { ...tammaAi.lastRun, runId: "run-ai-history", status: "completed" };

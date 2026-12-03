@@ -142,11 +142,10 @@ impl Workspace {
     pub fn land_local(&self, repo: &Path, base: &str, new: &str) -> Result<Landing> {
         let short = base.strip_prefix("refs/heads/").unwrap_or(base);
         let full = format!("refs/heads/{short}");
-        if self
-            .git_worktrees(repo)?
-            .iter()
-            .any(|e| e.branch.as_deref() == Some(full.as_str()))
-        {
+        if self.git_worktrees(repo)?.iter().any(|e| {
+            e.branch.as_deref() == Some(full.as_str())
+                || (e.detached && !e.bare && self.paused_on(&e.path, short, &full))
+        }) {
             return Ok(Landing::ReadyToMerge);
         }
         let old = self.git.resolve_commit(repo, &full)?.oid;
@@ -162,6 +161,28 @@ impl Workspace {
                 .run()?;
         }
         Ok(Landing::Merged)
+    }
+
+    /// True when the checkout at `path` is mid-rebase or mid-bisect on the branch: its HEAD is
+    /// detached, but Git writes the branch back when the operation ends.
+    fn paused_on(&self, path: &Path, short: &str, full: &str) -> bool {
+        let Some(dir) = self
+            .git
+            .cmd(path)
+            .args(["rev-parse", "--absolute-git-dir"])
+            .run_allow_fail()
+            .ok()
+            .filter(|o| o.success())
+            .map(|o| PathBuf::from(o.text()))
+        else {
+            return false;
+        };
+        let read = |rel: &str| std::fs::read_to_string(dir.join(rel)).unwrap_or_default();
+        let bisect = read("BISECT_START");
+        ["rebase-merge/head-name", "rebase-apply/head-name"]
+            .iter()
+            .any(|f| read(f).trim() == full)
+            || [short, full].contains(&bisect.trim())
     }
 
     fn create_checkout(&self, req: &CreateRequest) -> Result<(WorktreeRecord, PathBuf)> {

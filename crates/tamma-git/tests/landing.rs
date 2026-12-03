@@ -174,3 +174,59 @@ fn merge_back_into_the_root_leaves_it_untouched() {
         .unwrap_err();
     assert!(err.to_string().contains("changed since the fork"), "{err}");
 }
+
+/// Runs git expecting it to stop (non-zero), as a paused rebase does.
+fn git_stops(dir: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(dir)
+        .args(args)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_INDEX_FILE")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "git {args:?} was expected to stop");
+}
+
+#[test]
+fn a_base_paused_mid_rebase_is_still_checked_out() {
+    let fx = Fx::new();
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "wip"]);
+    // Pause a rebase of `main` after its first step: HEAD is detached until it ends.
+    git_stops(&fx.repo, &["rebase", "-q", "--exec", "false", "HEAD~1"]);
+    assert_eq!(
+        git(&fx.repo, &["status", "--porcelain=v1", "--branch"])
+            .lines()
+            .next(),
+        Some("## HEAD (no branch)")
+    );
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+    let (_, head) = fx.work("w1", "refs/heads/main");
+
+    let landing = fx.ws.land_local(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+    git(&fx.repo, &["rebase", "--abort"]);
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+}
+
+#[test]
+fn a_base_paused_mid_bisect_is_still_checked_out() {
+    let fx = Fx::new();
+    git(&fx.repo, &["add", "-A"]);
+    git(&fx.repo, &["commit", "-q", "--no-verify", "-m", "wip"]);
+    git(&fx.repo, &["bisect", "start"]);
+    git(&fx.repo, &["checkout", "-q", "--detach", "HEAD~1"]);
+    let main = git(&fx.repo, &["rev-parse", "main"]);
+    let (_, head) = fx.work("w1", "refs/heads/main");
+
+    let landing = fx.ws.land_local(&fx.repo, "main", &head).unwrap();
+    assert_eq!(landing, Landing::ReadyToMerge);
+    assert_eq!(git(&fx.repo, &["rev-parse", "main"]), main);
+}

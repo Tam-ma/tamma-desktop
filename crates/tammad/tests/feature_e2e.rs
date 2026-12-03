@@ -499,8 +499,7 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     let verify = "const value = require('fs').readFileSync('change.txt','utf8');
                   require('node:assert/strict').equal(value,'CLOUD-REVIEW-ISSUES-MARKER');";
     let repo = project(&home, &[("change.txt", "before"), ("verify.js", verify)]);
-    // The person works on another branch, so landing on `main` moves only its ref.
-    git(&repo, &["checkout", "-q", "-b", "side"]);
+    // `main` stays checked out: an open review comment is reported, not the merge.
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     let daemon = tammad::start(cfg).await.unwrap();
@@ -535,7 +534,7 @@ async fn cloud_reviewer_prompt_requests_issues_and_minor_comments_block_stamp() 
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
-        "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+        "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
     })).await;
     let workflow = started["workflow_id"].as_str().unwrap();
     let run = tokio::time::timeout(Duration::from_secs(45), async {
