@@ -391,8 +391,14 @@ impl LaunchEnv {
         for (k, v) in ambient {
             let ku = upper(k);
             if allowed_ambient(&ku) && !v.contains('\0') {
+                // A relative PATH entry would be looked up from the turn's worktree.
+                let v = if ku == "PATH" {
+                    tamma_core::tool_path::sanitize(v)
+                } else {
+                    v.clone()
+                };
                 // Normalize the key so a mixed-case duplicate cannot shadow the canonical one.
-                vars.insert(ku, v.clone());
+                vars.insert(ku, v);
             }
         }
         if instance.account_home == crate::registry::AccountHome::Isolated {
@@ -491,6 +497,36 @@ mod tests {
         .iter()
         .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
         .collect()
+    }
+
+    /// A turn runs in a worktree: a relative PATH entry (`.`, `bin`, `node_modules/.bin`)
+    /// would find a program an agent put there. Such entries never reach the child.
+    #[cfg(unix)]
+    #[test]
+    fn a_child_path_has_no_relative_or_project_entries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let layout = ProfileLayout::new(tmp.path().to_path_buf()).unwrap();
+        let mut reg = Registry::default();
+        let inst = reg
+            .create(
+                InstanceSpec {
+                    instance_id: "claude-work".into(),
+                    driver: "claude".into(),
+                    ..InstanceSpec::default()
+                },
+                1,
+            )
+            .unwrap()
+            .clone();
+        let id = ProviderInstanceId::parse("claude-work").unwrap();
+        let profile = layout.ensure(&id, &inst.driver).unwrap();
+        let ambient = vec![(
+            "PATH".to_owned(),
+            ".:bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/home/dev/.local/bin:/usr/bin"
+                .to_owned(),
+        )];
+        let env = LaunchEnv::build(&inst, &profile, &ambient, None);
+        assert_eq!(env.get("PATH"), Some("/home/dev/.local/bin:/usr/bin"));
     }
 
     #[test]

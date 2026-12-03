@@ -2722,9 +2722,10 @@ impl ProviderHub {
         }
     }
 
-    /// [`Self::ambient_vars`], read again with a fresh tool `PATH` when none of `names` is found
-    /// in it: a tool installed or moved since the last read is found before a run or a check,
-    /// without restarting Tamma.
+    /// [`Self::ambient_vars`], with the tool `PATH` refreshed when none of `names` is found in
+    /// it: a tool installed since is found before a run or a check, without restarting Tamma.
+    /// Never waits for the login shell (callers may hold the hub's lock): the install folders
+    /// are merged again at once, and the shell is read again in the background for next time.
     fn ambient_finding(&self, names: &[&str]) -> Vec<(String, String)> {
         let ambient = self.ambient_vars();
         let found = names.iter().any(|n| {
@@ -2733,10 +2734,9 @@ impl ProviderHub {
         if found || names.is_empty() || !matches!(self.ambient, AmbientEnv::Process) {
             return ambient;
         }
-        match tamma_core::tool_path::refresh(tamma_core::tool_path::CACHE_AGE) {
-            Some(r) if r.fresh => self.ambient_vars(),
-            _ => ambient,
-        }
+        tamma_core::tool_path::refresh_without_waiting();
+        // Read again either way: another caller may have refreshed it meanwhile.
+        self.ambient_vars()
     }
 
     /// `provider.signins.detect`: sign-ins already on this computer that a new account can use

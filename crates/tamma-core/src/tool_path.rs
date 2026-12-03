@@ -156,12 +156,24 @@ fn read_alias(nvm: &Path, name: &str) -> Option<String> {
         return None;
     }
     use std::io::Read;
+    let path = nvm.join("alias").join(name);
+    // A plain file only: never a link (it could point at any file) or a pipe (it would block).
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+        return None;
+    }
+    let mut open = std::fs::OpenOptions::new();
+    open.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = open.open(&path).ok()?;
+    if !file.metadata().is_ok_and(|m| m.is_file()) {
+        return None;
+    }
     let mut raw = String::new();
-    std::fs::File::open(nvm.join("alias").join(name))
-        .ok()?
-        .take(128)
-        .read_to_string(&mut raw)
-        .ok()?;
+    file.take(128).read_to_string(&mut raw).ok()?;
     let line = raw.lines().next()?.trim();
     (!line.is_empty()).then(|| line.to_owned())
 }
@@ -177,8 +189,55 @@ pub fn usable_entry(entry: &Path, excluded: &[PathBuf]) -> bool {
         && !entry
             .components()
             .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-        && !excluded.iter().any(|x| entry.starts_with(x))
+        && !inside_any(entry, excluded)
         && !anyone_can_write(entry)
+}
+
+/// Whether `path`, as written or with its links resolved, is inside one of `roots` (each also
+/// taken as written and resolved): a link into a worktree counts as the worktree.
+pub fn inside_any(path: &Path, roots: &[PathBuf]) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    let real = std::fs::canonicalize(path).ok();
+    roots.iter().any(|root| {
+        let real_root = std::fs::canonicalize(root).ok();
+        [Some(path), real.as_deref()]
+            .into_iter()
+            .flatten()
+            .any(|p| p.starts_with(root) || real_root.as_ref().is_some_and(|r| p.starts_with(r)))
+    })
+}
+
+/// A program found by name may be run: neither it nor where its link points is inside the
+/// folders no tool comes from (Tamma's data folder, with its worktrees).
+pub fn usable_program(path: &Path) -> bool {
+    !inside_any(path, &excluded_roots())
+}
+
+/// The folders no tool comes from, for this process (empty when no cache was installed).
+pub fn excluded_roots() -> Vec<PathBuf> {
+    global()
+        .map(|c| c.resolver.excluded.clone())
+        .unwrap_or_default()
+}
+
+/// A `PATH` value for a process Tamma starts, with only [`usable_entry`] entries: a relative
+/// entry would otherwise be looked up from the process's working folder (a worktree). Unix
+/// only; Windows keeps its `PATH` as it is.
+pub fn sanitize(path: &str) -> String {
+    if cfg!(windows) {
+        return path.to_owned();
+    }
+    let excluded = excluded_roots();
+    let kept: Vec<PathBuf> = split(path)
+        .into_iter()
+        .filter(|p| usable_entry(p, &excluded))
+        .collect();
+    std::env::join_paths(kept)
+        .ok()
+        .and_then(|s| s.into_string().ok())
+        .unwrap_or_default()
 }
 
 #[cfg(unix)]
@@ -262,8 +321,19 @@ pub fn login_shell_path(
     use std::process::{Command, Stdio};
     use std::time::Instant;
 
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    // Readers left waiting after their call returned, on a pipe a program the shell started
+    // (one that left the process group) keeps open. At most one: no new shell while one is.
+    static LEFT_READERS: AtomicUsize = AtomicUsize::new(0);
+    const RUNNING: u8 = 0;
+    const DONE: u8 = 1;
+    const LEFT: u8 = 2;
     if !shell.is_absolute() || !shell.is_file() {
         return LoginShell::Failed("no usable login shell");
+    }
+    if LEFT_READERS.load(Ordering::SeqCst) > 0 {
+        return LoginShell::Failed("an earlier login shell is still running");
     }
     let script = format!("printf '\\n%s%s%s\\n' '{BEGIN}' \"$PATH\" '{END}'");
     let mut cmd = Command::new(shell);
@@ -284,13 +354,33 @@ pub fn login_shell_path(
         return LoginShell::Failed("the login shell could not start");
     };
     let (send, recv) = std::sync::mpsc::channel();
+    let reader = Arc::new(AtomicU8::new(DONE));
     if let Some(stdout) = child.stdout.take() {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.take(SHELL_OUTPUT_LIMIT).read_to_end(&mut buf);
-            let _ = send.send(buf);
-        });
+        reader.store(RUNNING, Ordering::SeqCst);
+        let state = reader.clone();
+        let spawned = std::thread::Builder::new()
+            .name("login-shell-path".into())
+            .spawn(move || {
+                let mut buf = Vec::new();
+                let _ = stdout.take(SHELL_OUTPUT_LIMIT).read_to_end(&mut buf);
+                let _ = send.send(buf);
+                if state.swap(DONE, Ordering::SeqCst) == LEFT {
+                    LEFT_READERS.fetch_sub(1, Ordering::SeqCst);
+                }
+            });
+        if spawned.is_err() {
+            reader.store(DONE, Ordering::SeqCst);
+        }
     }
+    // However this call ends: a reader still waiting is counted until it finishes.
+    let leave = |reader: &AtomicU8| {
+        if reader
+            .compare_exchange(RUNNING, LEFT, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            LEFT_READERS.fetch_add(1, Ordering::SeqCst);
+        }
+    };
     let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -303,6 +393,9 @@ pub fn login_shell_path(
     };
     let Some(status) = status else {
         stop_group(&mut child);
+        // Killing the group closes the pipe unless a program left it.
+        let _ = recv.recv_timeout(Duration::from_millis(200));
+        leave(&reader);
         return LoginShell::TimedOut;
     };
     // The shell has exited; a program it left running may still hold the pipe.
@@ -310,6 +403,7 @@ pub fn login_shell_path(
         .recv_timeout(Duration::from_millis(200))
         .unwrap_or_default();
     stop_group(&mut child);
+    leave(&reader);
     if !status.success() {
         return LoginShell::Failed("the login shell exited with an error");
     }
@@ -498,6 +592,40 @@ impl ToolPathCache {
         }
     }
 
+    /// Merges again with the last login-shell `PATH`, without running the shell: picks up an
+    /// install folder created since, at once. Never waits: when a read is in progress, does
+    /// nothing. Returns whether the `PATH` changed.
+    pub fn quick_refresh(&self) -> bool {
+        let Ok(mut last) = self.last.try_lock() else {
+            return false;
+        };
+        let Some((at, old)) = last.as_ref() else {
+            return false;
+        };
+        let login = match &old.login_shell {
+            LoginShell::Found(p) => Some(p.as_str()),
+            _ => None,
+        };
+        let entries = merge(
+            login,
+            self.resolver.inherited.as_deref(),
+            &self.resolver.known_dirs(),
+            &self.resolver.excluded,
+        );
+        if entries == old.entries {
+            return false;
+        }
+        let path = ToolPath {
+            entries,
+            login_shell: old.login_shell.clone(),
+        };
+        if let Some(joined) = path.joined() {
+            *self.current.write().unwrap_or_else(|e| e.into_inner()) = Some(joined);
+        }
+        *last = Some((*at, path));
+        true
+    }
+
     /// The known install folders that exist now: the ones watched for new tools.
     pub fn watched_dirs(&self) -> Vec<PathBuf> {
         let mut dirs: Vec<PathBuf> = Vec::new();
@@ -527,6 +655,30 @@ pub fn refresh(max_age: Duration) -> Option<Refreshed> {
     global().map(|c| c.refresh(max_age))
 }
 
+/// For a caller that must not wait (it may hold a lock): merges again at once
+/// ([`ToolPathCache::quick_refresh`]) and reads the login shell again on another thread (one at
+/// a time), for the next caller. Returns whether the `PATH` changed now.
+pub fn refresh_without_waiting() -> bool {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static READING: AtomicBool = AtomicBool::new(false);
+    let Some(cache) = global() else {
+        return false;
+    };
+    let changed = cache.quick_refresh();
+    if !READING.swap(true, Ordering::SeqCst) {
+        let spawned = std::thread::Builder::new()
+            .name("tool-path-refresh".into())
+            .spawn(move || {
+                cache.refresh(CACHE_AGE);
+                READING.store(false, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            READING.store(false, Ordering::SeqCst);
+        }
+    }
+    changed
+}
+
 /// An inherited variable for a process Tamma starts: `PATH` is the latest resolved one, when
 /// there is one; anything else is this process's own.
 pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
@@ -538,11 +690,23 @@ pub fn var_os(key: &str) -> Option<std::ffi::OsString> {
     std::env::var_os(key)
 }
 
-/// Replaces `PATH` in an inherited environment with the latest resolved one, when there is one.
+/// The latest resolved `PATH`, when this process has one.
+pub fn current_path() -> Option<String> {
+    global().and_then(ToolPathCache::current)
+}
+
+/// Replaces `PATH` in an inherited environment with the latest resolved one, when there is one,
+/// and keeps only [`usable_entry`] entries ([`sanitize`]).
 pub fn apply_to_vars(vars: &mut Vec<(String, String)>) {
-    if let Some(path) = global().and_then(ToolPathCache::current) {
+    let path = current_path().or_else(|| {
+        vars.iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case("PATH"))
+            .map(|(_, v)| v.clone())
+    });
+    if let Some(path) = path {
         vars.retain(|(k, _)| !k.eq_ignore_ascii_case("PATH"));
-        vars.push(("PATH".to_owned(), path));
+        vars.push(("PATH".to_owned(), sanitize(&path)));
     }
 }
 
@@ -739,7 +903,12 @@ mod tests {
         let known = tmp.path().join("known");
         std::fs::create_dir_all(&known).unwrap();
         assert_eq!(
-            merge(None, Some("/usr/bin:/bin"), std::slice::from_ref(&known), &[]),
+            merge(
+                None,
+                Some("/usr/bin:/bin"),
+                std::slice::from_ref(&known),
+                &[]
+            ),
             vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin"), known]
         );
     }
@@ -809,5 +978,81 @@ mod tests {
             .path
             .entries
             .contains(&PathBuf::from("/home/dev/old/bin")));
+    }
+
+    #[test]
+    fn quick_refresh_adds_a_new_folder_without_reading_the_shell_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shell = tmp.path().join("counting-shell");
+        let count = tmp.path().join("count");
+        write_exec(
+            &shell,
+            &format!(
+                "#!/bin/sh\necho x >> '{}'\nPATH=/home/dev/login/bin:/usr/bin\nexport PATH\nexec /bin/sh -c \"$3\"\n",
+                count.display()
+            ),
+        );
+        let cache = ToolPathCache::new(test_resolver(tmp.path(), Some(shell)));
+        // Nothing read yet: nothing to merge with.
+        assert!(!cache.quick_refresh());
+        cache.refresh(Duration::ZERO);
+        assert!(!cache.quick_refresh());
+        let local = tmp.path().join(".local/bin");
+        std::fs::create_dir_all(&local).unwrap();
+        assert!(cache.quick_refresh());
+        let current = cache.current().unwrap();
+        assert!(current.starts_with("/home/dev/login/bin:"), "{current}");
+        assert!(current.contains(&*local.to_string_lossy()));
+        assert_eq!(std::fs::read_to_string(&count).unwrap().lines().count(), 1);
+    }
+
+    #[test]
+    fn an_nvm_alias_that_is_a_link_or_a_pipe_is_never_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let versions = home.join(".nvm/versions/node");
+        for v in ["v20.11.0", "v22.1.0"] {
+            std::fs::create_dir_all(versions.join(v).join("bin")).unwrap();
+        }
+        std::fs::create_dir_all(home.join(".nvm/alias")).unwrap();
+        let elsewhere = home.join("secret");
+        std::fs::write(&elsewhere, "v20.11.0").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, home.join(".nvm/alias/default")).unwrap();
+        // The link is ignored: the newest installed one.
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v22.1.0/bin")));
+        std::fs::remove_file(home.join(".nvm/alias/default")).unwrap();
+        nix::unistd::mkfifo(
+            &home.join(".nvm/alias/default"),
+            nix::sys::stat::Mode::from_bits_truncate(0o600),
+        )
+        .unwrap();
+        let started = std::time::Instant::now();
+        assert_eq!(nvm_default_bin(home), Some(versions.join("v22.1.0/bin")));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn a_link_into_an_excluded_folder_counts_as_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("tamma/worktrees/w1/bin");
+        std::fs::create_dir_all(&worktree).unwrap();
+        let link = tmp.path().join("innocent-bin");
+        std::os::unix::fs::symlink(&worktree, &link).unwrap();
+        let excluded = vec![tmp.path().join("tamma")];
+        assert!(inside_any(&link, &excluded));
+        assert!(!usable_entry(&link, &excluded));
+        assert!(inside_any(&link.join("claude"), &excluded) || !link.join("claude").exists());
+        let mine = tmp.path().join("mine");
+        std::fs::create_dir_all(&mine).unwrap();
+        assert!(!inside_any(&mine, &excluded));
+        assert!(!inside_any(&mine, &[]));
+    }
+
+    #[test]
+    fn a_child_path_keeps_only_usable_entries() {
+        assert_eq!(
+            sanitize(".:bin:/usr/bin:node_modules/.bin:/home/dev/app/node_modules/.bin:/bin"),
+            "/usr/bin:/bin"
+        );
     }
 }

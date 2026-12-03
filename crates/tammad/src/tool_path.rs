@@ -16,6 +16,9 @@ use tamma_core::tool_path::{self, Refreshed, Resolver, ToolPathCache};
 /// again (an installer writes several files).
 pub const WATCH_DEBOUNCE: Duration = Duration::from_secs(1);
 
+/// How often the watcher looks for an install folder created since (nothing reports that).
+const RESCAN: Duration = Duration::from_secs(60);
+
 /// Builds the tool `PATH` for this process and makes it the one every process Tamma starts
 /// gets. Called once from `main`, before any other thread starts (it sets this process's own
 /// `PATH`, for programs started without Tamma's environment). `None` off macOS.
@@ -114,9 +117,18 @@ pub fn watch(
     std::thread::Builder::new()
         .name("tool-path-watch".into())
         .spawn(move || {
-            while recv.recv().is_ok() {
-                // Wait for the folders to be quiet.
-                while recv.recv_timeout(debounce).is_ok() {}
+            use std::sync::mpsc::RecvTimeoutError;
+            loop {
+                match recv.recv_timeout(RESCAN) {
+                    Ok(()) => {
+                        // Wait for the folders to be quiet.
+                        while recv.recv_timeout(debounce).is_ok() {}
+                    }
+                    // A folder no event can report yet: one created for the first time.
+                    Err(RecvTimeoutError::Timeout) if cache.watched_dirs() != watched => {}
+                    Err(RecvTimeoutError::Timeout) => continue,
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
                 let r = cache.refresh(Duration::ZERO);
                 rewatch(&mut watcher, &mut watched);
                 on_change(&r);

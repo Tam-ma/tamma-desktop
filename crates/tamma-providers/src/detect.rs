@@ -319,7 +319,10 @@ pub fn resolve_executable_in_env(
     for dir in search_dirs(env, is_windows) {
         for name in &candidates {
             let candidate = dir.join(name);
-            if is_executable_file(&candidate, is_windows, &pathext) {
+            // A link into a worktree is the worktree's program.
+            if is_executable_file(&candidate, is_windows, &pathext)
+                && tamma_core::tool_path::usable_program(&candidate)
+            {
                 return Some(candidate);
             }
         }
@@ -340,8 +343,9 @@ pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
         .map(|raw| raw.trim().trim_matches('"'))
         .filter(|e| !e.is_empty())
         .map(PathBuf::from);
+    let excluded = tamma_core::tool_path::excluded_roots();
     for dir in path_entries.chain(extra_search_dirs(env, is_windows)) {
-        if tamma_core::tool_path::usable_entry(&dir, &[]) && !dirs.contains(&dir) {
+        if tamma_core::tool_path::usable_entry(&dir, &excluded) && !dirs.contains(&dir) {
             dirs.push(dir);
         }
     }
@@ -351,27 +355,41 @@ pub fn search_dirs(env: &[(String, String)], is_windows: bool) -> Vec<PathBuf> {
 /// Logs where a tool was found, or that it wasn't and every folder looked in, once per change
 /// (detection runs each time Settings opens). Only the program's name, its path and the
 /// folders searched: no other variable, no email, nothing read from a file.
-pub fn log_lookup(tool: &str, driver: &str, found: Option<&Path>, searched: &[PathBuf]) {
+pub fn log_lookup(tool: &str, driver: &str, found: Option<&Path>, searched: &[PathBuf]) -> bool {
+    let Some(line) = lookup_line(tool, driver, found, searched) else {
+        return false;
+    };
+    match found {
+        Some(_) => tracing::info!(tool, driver, path = %line, "tool found"),
+        None => tracing::warn!(tool, driver, searched = %line, "tool not found"),
+    }
+    true
+}
+
+/// What [`log_lookup`] logs (the path, or the folders looked in joined like `PATH`), or `None`
+/// when it is the same as last time for this tool.
+fn lookup_line(
+    tool: &str,
+    driver: &str,
+    found: Option<&Path>,
+    searched: &[PathBuf],
+) -> Option<String> {
     static LAST: std::sync::Mutex<BTreeMap<String, String>> =
         std::sync::Mutex::new(BTreeMap::new());
-    let key = match found {
-        Some(p) => format!("found:{}", p.display()),
-        None => format!("missing:{}", join_dirs(searched)),
-    };
-    {
-        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        let slot = format!("{driver}/{tool}");
-        if last.get(&slot) == Some(&key) {
-            return;
-        }
-        last.insert(slot, key);
-    }
-    match found {
-        Some(path) => tracing::info!(tool, driver, path = %path.display(), "tool found"),
+    let (key, line) = match found {
+        Some(p) => (format!("found:{}", p.display()), p.display().to_string()),
         None => {
-            tracing::warn!(tool, driver, searched = %join_dirs(searched), "tool not found");
+            let dirs = join_dirs(searched);
+            (format!("missing:{dirs}"), dirs)
         }
+    };
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    let slot = format!("{driver}/{tool}");
+    if last.get(&slot) == Some(&key) {
+        return None;
     }
+    last.insert(slot, key);
+    Some(line)
 }
 
 fn join_dirs(dirs: &[PathBuf]) -> String {
@@ -1061,49 +1079,94 @@ example   small-model  16K      4K       no        no";
         );
     }
 
+    /// Started from the Dock: launchd's bare PATH, and Claude Code, Antigravity (`agy`, a plain
+    /// file) and Codex in `~/.local/bin`. All three are found there, by the names each tool's
+    /// detection expects (`agy`, never an app bundle).
+    #[cfg(unix)]
+    #[test]
+    fn claude_agy_and_codex_in_local_bin_are_found_with_the_bare_gui_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        for name in ["claude", "agy", "codex"] {
+            let p = local_bin.join(name);
+            // Answers `--version`; anything else (a status check) fails without writing.
+            std::fs::write(
+                &p,
+                "#!/bin/sh\n[ \"$1\" = --version ] && { echo 1.5.22; exit 0; }\nexit 1\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let env = vec![
+            ("HOME".to_owned(), home.display().to_string()),
+            (
+                "PATH".to_owned(),
+                "/usr/bin:/bin:/usr/sbin:/sbin".to_owned(),
+            ),
+        ];
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        for (driver, name) in [
+            (DriverKind::ClaudeAgent, "claude"),
+            (DriverKind::Antigravity, "agy"),
+            (DriverKind::Codex, "codex"),
+        ] {
+            assert_eq!(driver_binary_candidates(&driver)[0], name);
+            let found = detect_driver(&driver, None, &env, None, 0, &pids);
+            assert!(found.installed, "{name}: {found:?}");
+            assert_eq!(found.binary_name, name);
+            assert_eq!(
+                found.binary_path.as_deref(),
+                Some(&*local_bin.join(name).to_string_lossy())
+            );
+            assert_eq!(found.version.as_deref(), Some("1.5.22"), "{name}");
+            assert!(found.searched.is_empty());
+        }
+        // Nothing was created in the fake home besides the programs.
+        let mut entries: Vec<_> = std::fs::read_dir(&home)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, [".local"]);
+    }
+
     /// A tool not found logs every folder looked in, once per change.
     #[test]
     fn not_found_is_logged_with_the_folders_looked_in_once() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Buf(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Buf {
-            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(b);
-                Ok(b.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        let buf = Buf::default();
-        let writer = buf.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_ansi(false)
-            .finish();
         let searched = vec![
             PathBuf::from("/usr/bin"),
             PathBuf::from("/home/dev/.local/bin"),
         ];
-        tracing::subscriber::with_default(subscriber, || {
-            log_lookup("not-a-real-tool", "claudeAgent", None, &searched);
-            log_lookup("not-a-real-tool", "claudeAgent", None, &searched);
-            log_lookup(
-                "not-a-real-tool",
-                "claudeAgent",
-                Some(Path::new("/home/dev/.local/bin/not-a-real-tool")),
-                &[],
-            );
-        });
-        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert_eq!(out.matches("tool not found").count(), 1, "{out}");
-        assert!(out.contains("/usr/bin:/home/dev/.local/bin"), "{out}");
-        assert!(out.contains("tool found"), "{out}");
-        assert!(
-            out.contains("path=/home/dev/.local/bin/not-a-real-tool"),
-            "{out}"
+        let found = Path::new("/home/dev/.local/bin/not-a-real-tool");
+        let line =
+            |f: Option<&Path>, s: &[PathBuf]| lookup_line("not-a-real-tool", "claudeAgent", f, s);
+        let sep = if cfg!(windows) { ";" } else { ":" };
+        assert_eq!(
+            line(None, &searched),
+            Some(format!("/usr/bin{sep}/home/dev/.local/bin"))
         );
+        // The same result again: not logged again.
+        assert_eq!(line(None, &searched), None);
+        assert_eq!(
+            line(Some(found), &[]),
+            Some("/home/dev/.local/bin/not-a-real-tool".to_owned())
+        );
+        assert_eq!(line(Some(found), &[]), None);
+        assert!(!log_lookup(
+            "not-a-real-tool",
+            "claudeAgent",
+            Some(found),
+            &[]
+        ));
+        assert!(log_lookup(
+            "not-a-real-tool",
+            "claudeAgent",
+            None,
+            &searched
+        ));
     }
 
     #[test]

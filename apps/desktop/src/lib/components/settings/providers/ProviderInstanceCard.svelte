@@ -149,17 +149,20 @@
     }
   }
 
-  async function commitBinaryPath(nextValue?: string): Promise<void> {
+  /** Saves the path; whether it was saved. */
+  async function commitBinaryPath(nextValue?: string): Promise<boolean> {
     const trimmed = (nextValue ?? binaryPathDraft).trim();
     const current = (instance.binaryPath ?? "").trim();
-    if (trimmed === current) return;
+    if (trimmed === current) return true;
     busy = "binary";
     sectionError = null;
     try {
       await onUpdateBinaryPath(trimmed);
       binaryPathDraft = trimmed;
+      return true;
     } catch (e) {
       sectionError = e instanceof Error ? e.message : String(e);
+      return false;
     } finally {
       busy = null;
     }
@@ -171,9 +174,8 @@
     try {
       const path = await invoke<string | null>("pick_tool_binary");
       if (!path) return;
-      binaryPathDraft = path;
-      await commitBinaryPath(path);
-      await onRefreshDetection();
+      // Saving checks the chosen program; a failed save keeps the saved path in the field.
+      if (!(await commitBinaryPath(path))) binaryPathDraft = instance.binaryPath ?? "";
     } catch (e) {
       sectionError = toTransportError(e).message;
     }
