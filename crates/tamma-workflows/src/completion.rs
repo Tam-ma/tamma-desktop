@@ -204,6 +204,14 @@ fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<V
     })
 }
 
+/// A `nit` on a review that approved: the reviewer accepted the work with it as optional
+/// polish, and the lifecycle moved on without a revision that could answer it. Every other
+/// issue still needs a response: any issue on a review that did not approve, and a
+/// `blocking`, `major` or `minor` issue even on one that did.
+fn accepted_nit(review: &Value, issue: &Value) -> bool {
+    review["verdict"] == "approve" && issue["severity"] == "nit"
+}
+
 fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
     match failure.id.as_str() {
         "review" => {
@@ -1300,6 +1308,7 @@ impl Workflows {
                     .as_array()
                     .into_iter()
                     .flatten()
+                    .filter(move |issue| !accepted_nit(r, issue))
                     .filter(move |issue| {
                         !r["responses"]
                             .as_array()
@@ -1384,8 +1393,19 @@ impl Workflows {
         let cheap_checks_ok = end && nothing_waiting_ok && review.is_ok() && visual_verify.is_ok();
 
         let mut items = Vec::new();
-        let mut tasks = Err("Plan task completion has not been verified.".into());
-        let mut ask = Err("Tamma could not verify every requested item.".into());
+        // Tamma's item check verifies the plan tasks and the ask. It runs only once the cheap
+        // checks pass, so until then both say they were skipped, not that they failed.
+        let skipped = || Err("Skipped until earlier checks pass.".to_owned());
+        let mut tasks = if cheap_checks_ok {
+            Err("Plan task completion has not been verified.".into())
+        } else {
+            skipped()
+        };
+        let mut ask = if cheap_checks_ok {
+            Err("Tamma could not verify every requested item.".into())
+        } else {
+            skipped()
+        };
         let mut landed;
         let mut waiting_for_local_merge = false;
         let mut landed_reason = "The requested change has no verified landing receipt.".to_owned();
@@ -1959,5 +1979,25 @@ mod tests {
         let out = report("wf-1", checks, vec![], 1, "", None, None);
         assert_eq!(out["summary"], "1 review comment still needs a response.");
         assert_eq!(out["next_step"]["action"], "address_review");
+    }
+
+    #[test]
+    fn only_a_nit_on_an_approved_review_is_accepted() {
+        let issue = |severity: &str| json!({"id": "c-1", "severity": severity});
+        let review = |verdict: &str| json!({"verdict": verdict});
+        assert!(accepted_nit(&review("approve"), &issue("nit")));
+        // A review that did not approve: even its nits need a response.
+        for verdict in ["request_changes", "reject", "comment", ""] {
+            assert!(!accepted_nit(&review(verdict), &issue("nit")), "{verdict}");
+        }
+        assert!(!accepted_nit(&json!({}), &issue("nit")));
+        // An approved review's real findings still need a response.
+        for severity in ["blocking", "major", "minor", "should-fix", ""] {
+            assert!(
+                !accepted_nit(&review("approve"), &issue(severity)),
+                "{severity}"
+            );
+        }
+        assert!(!accepted_nit(&review("approve"), &json!({"id": "c-1"})));
     }
 }

@@ -1348,3 +1348,169 @@ fn visual_verify_blocking_finding_prevents_stamp_in_completion_check() {
         "expected passing visual_verify check after acceptance: {checks2:?}"
     );
 }
+
+fn review_issue(id: &str, severity: &str) -> Value {
+    json!({
+        "id": id,
+        "severity": severity,
+        "category": "style",
+        "description": "Optional polish.",
+        "proposedAction": "Consider tidying this."
+    })
+}
+
+fn failed_check_ids(check: &Value) -> Vec<String> {
+    check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] == false)
+        .map(|c| c["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+/// The v0.1.22 benchmark run: an approved plan review with one nit, an approved diff review
+/// with one nit, and a local merge the person approved at automation level 75. The reviewers
+/// accepted both nits as optional polish, so they are not unanswered comments: the check,
+/// run after the merge is recorded, reaches `all_done`.
+#[test]
+fn approved_reviews_with_nits_and_an_approved_local_merge_reach_all_done() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![review_issue("verify-files-list", "nit")],
+        },
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![review_issue("ISSUE-1", "nit")],
+        },
+    );
+
+    let started = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    let id = started["workflow_id"].as_str().unwrap().to_owned();
+    let mut st = common::status(&wf, &id);
+    let mut merge_approved = false;
+    for _ in 0..32 {
+        if st["status"] != "waiting" {
+            break;
+        }
+        let task = common::pending_task(&wf, &id);
+        merge_approved |= task["action_key"] == "effect:forge.pr.merge";
+        common::respond(&wf, &task, "accept", json!({}));
+        st = common::status(&wf, &id);
+    }
+    assert!(merge_approved, "the person approved the merge at dial 75");
+    assert_eq!(st["status"], "completed", "{st}");
+    assert_eq!(st["outputs"]["merge"]["mode"], "local", "{st}");
+    assert_eq!(st["outputs"]["merge"]["merged"], true, "{st}");
+    assert_eq!(
+        git(&repo, &["rev-parse", "main"]),
+        st["outputs"]["implement"]["head"].as_str().unwrap()
+    );
+
+    assert_eq!(
+        h.events_of(tamma_workflows::completion::EVENT).len(),
+        1,
+        "one completion check"
+    );
+    let check = &st["completion_check"];
+    assert_eq!(check["verdict"], "all_done", "{check}");
+    assert_eq!(failed_check_ids(check), Vec::<String>::new(), "{check}");
+    assert!(check.get("next_step").is_none(), "{check}");
+
+    // The check ran after the merge was recorded, never before it.
+    let order: Vec<(String, Value)> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|e| (e.event_type.clone(), e.payload.clone()))
+        .collect();
+    let merged_at = order
+        .iter()
+        .position(|(ty, p)| {
+            ty == "WORKFLOW.EFFECT.COMPLETED" && p["action_key"] == "effect:forge.pr.merge"
+        })
+        .expect("merge recorded");
+    let stage_done_at = order
+        .iter()
+        .position(|(ty, p)| ty == "WORKFLOW.STAGE.COMPLETED" && p["stage_id"] == "merge")
+        .expect("merge stage completed");
+    let checked_at = order
+        .iter()
+        .position(|(ty, _)| ty == tamma_workflows::completion::EVENT)
+        .expect("completion checked");
+    assert!(
+        merged_at < stage_done_at && stage_done_at < checked_at,
+        "{order:?}"
+    );
+}
+
+/// Only a nit on an approved review is accepted. A `minor` issue next to it on the same
+/// approved review still needs a response, and is the only one counted.
+#[test]
+fn an_approved_reviews_minor_issue_still_blocks_beside_an_accepted_nit() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = open_with_local_forge(&h, None, Some(CompletionChat::all_done()));
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(&[false, true, true]);
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![review_issue("plan-nit", "nit")],
+        },
+    );
+    h.agent.push(
+        K::Review,
+        Scripted::Review {
+            verdict: "approve".into(),
+            issues: vec![
+                review_issue("diff-nit", "nit"),
+                review_issue("diff-minor", "minor"),
+            ],
+        },
+    );
+
+    let st = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
+    assert_eq!(st["status"], "completed", "{st}");
+    let check = &st["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{check}");
+    assert_eq!(check["summary"], "1 review comment still needs a response.");
+    assert_eq!(check["next_step"]["action"], "address_review");
+    // Tamma's item check never ran: the plan tasks and the ask say they were skipped.
+    let reasons: BTreeMap<String, String> = check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] == false)
+        .map(|c| {
+            (
+                c["id"].as_str().unwrap().to_owned(),
+                c["reason"].as_str().unwrap_or_default().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        reasons.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["ask_completed", "review", "tasks", "tests_on_base"],
+        "{check}"
+    );
+    for id in ["tasks", "ask_completed", "tests_on_base"] {
+        assert_eq!(reasons[id], "Skipped until earlier checks pass.", "{check}");
+    }
+}
