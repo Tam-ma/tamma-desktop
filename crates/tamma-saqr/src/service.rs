@@ -112,8 +112,11 @@ pub trait CommandExecutor: Send + Sync {
 /// Saqr runtime settings.
 #[derive(Clone)]
 pub struct SaqrConfig {
-    /// State directory (`saqr.sqlite`, `saqr.key`).
+    /// State directory (`saqr.sqlite`).
     pub dir: PathBuf,
+    /// Where the root key lives (the OS keychain). `None`: [`Saqr::open`] refuses, since the
+    /// key is never kept in a file.
+    pub root_key: Option<Arc<dyn crate::root_key::RootKeyStore>>,
     /// Route hints advertised in pairing QRs and managed by the route selector.
     pub routes: Vec<RouteHint>,
     pub pairing_ttl_ms: u64,
@@ -146,6 +149,7 @@ impl SaqrConfig {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
         SaqrConfig {
             dir: dir.into(),
+            root_key: None,
             routes: Vec::new(),
             pairing_ttl_ms: PAIRING_TTL_MS,
             max_attempts_per_invitation: 5,
@@ -457,7 +461,11 @@ impl Saqr {
     pub fn open(cfg: SaqrConfig, sink: EventSink) -> Result<Saqr> {
         std::fs::create_dir_all(&cfg.dir)?;
         restrict_dir(&cfg.dir);
-        let root = RootKey::load_or_create(&cfg.dir)?;
+        let keys = cfg
+            .root_key
+            .clone()
+            .ok_or_else(|| SaqrError::internal("no keychain for the Saqr root key"))?;
+        let root = RootKey::load(&cfg.dir, keys.as_ref())?;
         let conn = store::open(&cfg.dir.join("saqr.sqlite"))?;
         let now = (cfg.clock)();
         let identity = match conn
@@ -732,7 +740,7 @@ impl Saqr {
         Ok(())
     }
 
-    /// Stores a shared per-device envelope secret (wrapped under `saqr.key`) for a paired desktop
+    /// Stores a shared per-device envelope secret (wrapped under the root key) for a paired desktop
     /// peer, allowing this computer to seal `Purpose::DesktopPeer` envelopes and open receipts
     /// from that peer.
     pub fn store_peer_envelope_secret(

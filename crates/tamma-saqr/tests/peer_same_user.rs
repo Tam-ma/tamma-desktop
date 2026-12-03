@@ -31,6 +31,7 @@ impl CommandExecutor for Capture {
 fn open_host(dir: &std::path::Path, owner: Option<&str>) -> (Saqr, Arc<Capture>) {
     let clock = Arc::new(AtomicU64::new(T0));
     let mut cfg = SaqrConfig::new(dir);
+    cfg.root_key = Some(Arc::new(tamma_saqr::MemoryRootKeyStore::default()));
     cfg.clock = Arc::new(move || clock.load(Ordering::SeqCst));
     cfg.backup_params = KdfParams::MIN;
     let saqr = Saqr::open(cfg, null_sink()).unwrap();
@@ -400,6 +401,7 @@ fn session_open_and_envelope_ingest_enforce_per_minute_attempt_budgets() {
     let now = Arc::new(AtomicU64::new(1_764_324_000_000));
     let clock_now = now.clone();
     let mut cfg = SaqrConfig::new(dir.path());
+    cfg.root_key = Some(Arc::new(tamma_saqr::MemoryRootKeyStore::default()));
     cfg.session_attempts_per_minute = 2;
     cfg.envelope_attempts_per_minute = 3;
     cfg.clock = Arc::new(move || clock_now.load(Ordering::SeqCst));

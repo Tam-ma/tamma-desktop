@@ -63,6 +63,10 @@ pub struct DaemonConfig {
     /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
     /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
     pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
+    /// Where the Saqr root key is kept when `saqr.root_key` is unset; `None`: the OS keychain.
+    /// Never a file: with no readable keychain, remote access stays off. A test binary gets an
+    /// in-memory store from [`DaemonConfig::new`].
+    pub saqr_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
     /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
     /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
     /// binds its provider hub, Git workspace and D4 governance when they are open.
@@ -208,6 +212,10 @@ impl DaemonConfig {
             Arc::new(tamma_connectors::vault::MemoryVault::new())
                 as Arc<dyn tamma_connectors::vault::SecretVault>
         });
+        let saqr_vault = test_harness.then(|| {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        });
         DaemonConfig {
             decision_engine: None,
             store: StoreConfig::default(),
@@ -232,6 +240,7 @@ impl DaemonConfig {
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
             decision_vault,
+            saqr_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
@@ -980,13 +989,22 @@ async fn open_connectors(
 
 /// Binds the Saqr host to the store. When Saqr state already exists (remote access was used
 /// before) the runtime opens now so restart recovery and outbox redelivery run before any
-/// request; otherwise no identity is minted until the first Saqr call. A corrupt Saqr state
-/// is logged and retried on the next call instead of failing the daemon.
+/// request; otherwise no identity is minted until the first Saqr call. Opening reads the root
+/// key from the OS keychain (moving an older `saqr.key` file into it once). A corrupt Saqr state
+/// or a keychain that can't be read (locked, headless) is logged and retried on the next call
+/// instead of failing the daemon; remote access stays off meanwhile.
 async fn open_saqr(store: &Store, config: &DaemonConfig) -> Option<Arc<crate::ipc::SaqrHost>> {
-    let host = Arc::new(crate::ipc::SaqrHost::new(
-        config.saqr.clone(),
-        store.clone(),
-    ));
+    let mut saqr = config.saqr.clone();
+    if saqr.root_key.is_none() {
+        // The root key lives in the OS keychain, scoped to this state root.
+        let vault = config.saqr_vault.clone().unwrap_or_else(|| {
+            Arc::new(crate::decisions::keychain::Keychain::saqr(
+                crate::decisions::keychain::scope(config.state_root.path()),
+            ))
+        });
+        saqr.root_key = Some(Arc::new(crate::saqr_key::VaultRootKey(vault)));
+    }
+    let host = Arc::new(crate::ipc::SaqrHost::new(saqr, store.clone()));
     if host.provisioned() {
         let h = host.clone();
         match tokio::task::spawn_blocking(move || h.runtime().map(|_| ())).await {

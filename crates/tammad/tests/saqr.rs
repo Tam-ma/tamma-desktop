@@ -417,6 +417,9 @@ async fn saqr_release_demo() {
     let status = call(&mut c, "remote.status", json!({})).await;
     assert_eq!(status["hostId"], json!(host_id));
     assert_eq!(status["devices"]["revoked"], json!(1));
+    // The root key lives in the keychain (here its stand-in), never in a file.
+    assert_eq!(home.saqr_vault.generations("saqr"), vec![1]);
+    assert!(!home.root.path().join("saqr").join("saqr.key").exists());
     let lan_url_after = wait_lan_url(&mut c).await;
     assert_eq!(
         ws_once(&lan_url_after, 6, &frame).await.unwrap_err(),
@@ -478,6 +481,57 @@ async fn saqr_release_demo() {
     assert_eq!(
         after["identityEpoch"].as_u64(),
         before["identityEpoch"].as_u64().map(|e| e + 1)
+    );
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_old_root_key_file_moves_into_the_keychain_at_start() {
+    use tamma_connectors::vault::{SecretRef, SecretVault};
+    let home = Home::new();
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    let host_id = call(&mut c, "remote.status", json!({})).await["hostId"].clone();
+    assert!(host_id.is_string());
+    drop(c);
+    daemon.shutdown().await;
+
+    // As an older build left it: the key in `saqr/saqr.key`, nothing in the keychain.
+    let slot = SecretRef {
+        backend: "memory".into(),
+        account_id: "saqr".into(),
+        generation: 1,
+    };
+    let key = home.saqr_vault.resolve("saqr", &slot).unwrap();
+    let file = home.root.path().join("saqr").join("saqr.key");
+    std::fs::write(&file, hex::decode(key.expose()).unwrap()).unwrap();
+    home.saqr_vault.prune("saqr", None).unwrap();
+
+    // The daemon reads the key at start, so the file is gone before any remote call.
+    let daemon = start(&home).await;
+    assert!(!file.exists());
+    assert_eq!(home.saqr_vault.resolve("saqr", &slot).unwrap(), key);
+    let mut c = client(&daemon).await;
+    let status = call(&mut c, "remote.status", json!({})).await;
+    assert_eq!(status["hostId"], host_id, "same host identity");
+    drop(c);
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_locked_keychain_keeps_remote_access_off_without_a_file() {
+    let home = Home::new();
+    home.saqr_vault.set_locked(true);
+    let daemon = start(&home).await;
+    let mut c = client(&daemon).await;
+    assert!(try_call(&mut c, "remote.status", json!({})).await.is_err());
+    assert!(!home.root.path().join("saqr").join("saqr.key").exists());
+    home.saqr_vault.set_locked(false);
+    let status = call(&mut c, "remote.status", json!({})).await;
+    assert!(
+        status["hostId"].is_string(),
+        "opens once the keychain can be read"
     );
     drop(c);
     daemon.shutdown().await;
