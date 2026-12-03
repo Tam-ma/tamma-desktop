@@ -399,8 +399,9 @@ fn base_branch_test_failure_after_merge_blocks_done_with_rerun_tests_button() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Red fails, Green passes in worktree, post-merge base test FAILS.
-    h.runner.outcomes(&[false, true, false]);
+    // Red fails, Green passes in worktree, the pre-merge check passes on the head, then the
+    // post-merge base test FAILS.
+    h.runner.outcomes(&[false, true, true, false]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
     assert_ended(&status);
@@ -528,34 +529,62 @@ fn jev_only_sees_abstract_inputs_and_can_only_tighten_completion() {
         .unwrap();
     h2.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    h2.runner.outcomes(&[false, true, false]);
+    // The pre-merge check passes; the post-merge one fails.
+    h2.runner.outcomes(&[false, true, true, false]);
     let status2 = start_local_adl(&wf2, &repo2, "shop", "Fix bug");
     assert_ended(&status2);
     assert_eq!(status2["completion_check"]["verdict"], "not_finished");
 }
 
 #[test]
-fn standalone_tamma_ai_run_records_completion_check_and_decision_audit() {
+fn standalone_tamma_ai_runs_are_checked_locally_even_when_the_server_says_completed() {
     let h = Harness::new();
     let wf = h.open();
-    // N-D: completed standalone runs must return None and emit no bogus `not_finished` verdict.
-    assert_eq!(
-        wf.standalone_completion("run-completed-1", "completed")
-            .unwrap(),
-        None
-    );
+    // The server marking a standalone run completed is not evidence: with no project folder
+    // holding the run's work, Tamma has nothing to check, so the run is not done.
+    let completed = wf
+        .standalone_completion("run-completed-1", "completed", None)
+        .unwrap()
+        .expect("a server-completed standalone run is checked too");
+    assert_eq!(completed["verdict"], "not_finished");
+    let failed: Vec<&str> = completed["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["ok"] != true)
+        .map(|c| c["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(failed, ["tests_on_head"], "{completed}");
     assert_eq!(
         wf.recorded_brain_completion("run-completed-1").unwrap(),
-        None
+        Some(completed.clone())
     );
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert_eq!(not_done.len(), 1, "{not_done:?}");
+    assert_eq!(not_done[0]["workflow_id"], "brain-run-completed-1");
+    assert_eq!(not_done[0]["server_status"], "completed");
+    assert_eq!(not_done[0]["failed_checks"], json!(failed));
+    assert_eq!(
+        not_done[0]["message"],
+        format!("Not done: {}", failed.join(", "))
+    );
+    // Checking again returns the same verdict and emits nothing new.
+    assert_eq!(
+        wf.standalone_completion("run-completed-1", "completed", None)
+            .unwrap(),
+        Some(completed)
+    );
+    assert_eq!(h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 1);
 
     let check = wf
-        .standalone_completion("run-remote-1", "failed")
+        .standalone_completion("run-remote-1", "failed", None)
         .unwrap()
         .expect("failed standalone run should record a completion check");
     assert_eq!(check["workflow_id"], "brain-run-remote-1");
     assert_eq!(check["verdict"], "not_finished");
     assert!(check["audit_id"].as_str().is_some());
+    // A run that did not complete is failed, not "not done": no not-done event.
+    assert_eq!(h.events_of("WORKFLOW.RUN.NOT_DONE").len(), 1);
 
     let recorded = wf.recorded_brain_completion("run-remote-1").unwrap();
     assert_eq!(recorded, Some(check));
@@ -564,6 +593,74 @@ fn standalone_tamma_ai_run_records_completion_check_and_decision_audit() {
     assert!(audits
         .iter()
         .any(|a| a["decisionKind"] == "completion" && a["runId"] == "brain-run-remote-1"));
+}
+
+/// A standalone run's work in the project folder is done only when the project's confirmed
+/// commands pass on it there; a command whose file the run changed waits for a person.
+#[test]
+fn a_standalone_run_is_done_only_when_the_confirmed_commands_pass_on_its_work() {
+    let (h, repo) = Harness::new().with_git();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    let config = |test: Value| {
+        Arc::new(move |_: &Path| {
+            Ok(json!({"test_command": test.clone(), "confirmed_commands": [["node", "check.js"]]}))
+        })
+    };
+    // No confirmed test command: nothing to verify.
+    wf.set_project_config(config(json!(["node", "other.js"])));
+    let none = wf
+        .standalone_completion("run-a", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(none["verdict"], "not_finished", "{none}");
+    assert!(none.to_string().contains("Nothing to verify"), "{none}");
+
+    // The run's work passes the confirmed command: done, and no not-done event.
+    wf.set_project_config(config(json!(["node", "check.js"])));
+    std::fs::write(repo.join("feature.txt"), "work\n").unwrap();
+    h.runner.outcomes(&[true]);
+    let done = wf
+        .standalone_completion("run-b", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(done["verdict"], "all_done", "{done}");
+    assert_eq!(h.runner.calls().last().unwrap().0, repo);
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert!(
+        not_done.iter().all(|e| e["run_id"] != "run-b"),
+        "{not_done:?}"
+    );
+
+    // It fails there: not done.
+    h.runner.outcomes(&[false]);
+    let failing = wf
+        .standalone_completion("run-c", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(failing["verdict"], "not_finished", "{failing}");
+    assert!(h
+        .events_of("WORKFLOW.RUN.NOT_DONE")
+        .iter()
+        .any(|e| e["run_id"] == "run-c" && e["failed_checks"] == json!(["tests_on_head"])));
+
+    // The run edited the check script itself: not run, waits for a person.
+    std::fs::write(repo.join("check.js"), "process.exit(0)\n").unwrap();
+    let calls = h.runner.calls().len();
+    let edited = wf
+        .standalone_completion("run-d", "completed", Some(&repo))
+        .unwrap()
+        .unwrap();
+    assert_eq!(edited["verdict"], "not_finished", "{edited}");
+    assert_eq!(h.runner.calls().len(), calls, "the edited check is not run");
+    // Nothing local leaks into the events: no folder path.
+    let path = repo.to_string_lossy().into_owned();
+    assert!(h
+        .events_of("WORKFLOW.RUN.NOT_DONE")
+        .iter()
+        .chain(h.events_of("WORKFLOW.COMPLETION.CHECKED").iter())
+        .all(|e| !e.to_string().contains(&path)));
 }
 
 #[derive(Debug)]
@@ -762,8 +859,9 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Red fails, Green passes on PR head, post-merge verification on merge_sha FAILS.
-    h.runner.outcomes(&[false, true, false]);
+    // Red fails, Green passes on PR head, the pre-merge check passes on it, post-merge
+    // verification on merge_sha FAILS.
+    h.runner.outcomes(&[false, true, true, false]);
     let s1 = start_local_adl(&wf, &repo, "shop", "Merge a PR for pageCount.");
     assert_ended(&s1);
     assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
@@ -807,6 +905,150 @@ fn pr_mode_verifies_landed_merge_commit_and_fails_closed_when_unresolvable() {
         .unwrap()
         .iter()
         .any(|c| c["id"] == "tests_on_base" && c["ok"] == false));
+}
+
+/// GitHub forge whose base branch on `origin` gains someone else's commit (writing `file`)
+/// once the pull request is open, before the merge.
+#[derive(Debug)]
+struct MovingBaseForge {
+    other: std::path::PathBuf,
+    file: &'static str,
+    merges: Mutex<usize>,
+}
+
+impl Forge for MovingBaseForge {
+    fn reconcile(&self, _effect_key: &str) -> Option<Value> {
+        None
+    }
+
+    fn perform(&self, req: &EffectRequest) -> Result<Value, PortError> {
+        let head = req.head.as_deref().unwrap();
+        match req.action_key.as_str() {
+            "effect:git.push" => Ok(json!({"mode": "github", "head": head})),
+            "effect:forge.pr.create" => {
+                git(&self.other, &["pull", "-q", "origin", "main"]);
+                let path = self.other.join(self.file);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, "someone else\n").unwrap();
+                git(&self.other, &["add", "-A"]);
+                git(
+                    &self.other,
+                    &["commit", "-q", "--no-verify", "-m", "other work"],
+                );
+                git(&self.other, &["push", "-q", "origin", "HEAD:main"]);
+                Ok(
+                    json!({"mode": "github", "pr": {"number": 7, "state": "open", "merged": false, "head_sha": head, "base_ref": "main"}}),
+                )
+            }
+            "effect:forge.pr.merge" => {
+                *self.merges.lock().unwrap() += 1;
+                Err(PortError::fatal("the test stops at the merge"))
+            }
+            other => Err(PortError::fatal(format!("unexpected action {other}"))),
+        }
+    }
+}
+
+/// A run whose base branch moved while its pull request was open: `file` is what the other
+/// commit writes. Returns the run, the merge calls and the runner's call count.
+fn run_with_moving_base(file: &'static str, outcomes: &[bool]) -> (Value, usize, usize) {
+    let (h, repo) = Harness::new().with_git();
+    let origin = repo.parent().unwrap().join("origin.git");
+    git(
+        repo.parent().unwrap(),
+        &[
+            "init",
+            "-q",
+            "--bare",
+            "-b",
+            "main",
+            origin.to_str().unwrap(),
+        ],
+    );
+    git(
+        &repo,
+        &["remote", "add", "origin", origin.to_str().unwrap()],
+    );
+    git(&repo, &["push", "-q", "origin", "main"]);
+    let other = repo.parent().unwrap().join("other");
+    git(
+        repo.parent().unwrap(),
+        &[
+            "clone",
+            "-q",
+            origin.to_str().unwrap(),
+            other.to_str().unwrap(),
+        ],
+    );
+    git(&other, &["config", "user.name", "Other"]);
+    git(&other, &["config", "user.email", "other@example.invalid"]);
+    git(&other, &["config", "commit.gpgsign", "false"]);
+    let forge = Arc::new(MovingBaseForge {
+        other,
+        file,
+        merges: Mutex::new(0),
+    });
+    let mut cfg = h.config();
+    cfg.ports.forge = forge.clone();
+    cfg.ports.chat = Arc::new(CompletionChat {
+        landing_goal: "pr_merge".into(),
+        missing_item: None,
+        fail_task_index: None,
+    });
+    let events = h.events.clone();
+    let wf = common::open_after_tutorial(
+        cfg,
+        Arc::new(move |e: &WorkflowEvent| {
+            events.lock().unwrap().push(e.clone());
+            Ok(())
+        }),
+    )
+    .unwrap();
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.implementer
+        .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
+    h.runner.outcomes(outcomes);
+    let s = start_local_adl(&wf, &repo, "shop", "Merge a PR for pageCount.");
+    let merges = *forge.merges.lock().unwrap();
+    (s, merges, h.runner.calls().len())
+}
+
+#[test]
+fn a_base_that_moved_before_a_github_merge_is_checked_merged_with_the_change() {
+    // Someone else's commit lands on main while the PR is open. The checks run again on the
+    // change merged with it, and when they fail nothing is merged.
+    let (s, merges, calls) = run_with_moving_base("NOTES.md", &[false, true, true, false]);
+    assert_eq!(merges, 0, "{s}");
+    assert_eq!(calls, 4, "the merged result was checked: {s}");
+    assert_eq!(s["status"], "escalated", "{s}");
+    assert_eq!(s["escalation"]["code"], "not_done", "{s}");
+    let premerge = &s["outputs"]["premerge_check"];
+    assert_eq!(premerge["passed"], false, "{s}");
+    assert!(premerge["base"].is_string(), "{premerge}");
+    assert_eq!(
+        premerge["failed_checks"],
+        json!(["tests_on_head"]),
+        "{premerge}"
+    );
+    // Something was already pushed: no automatic fix round, straight to the person.
+    assert!(s["outputs"]["fix_rounds"].is_null(), "{s}");
+
+    // When the merged result passes, the merge goes ahead.
+    let (s, merges, _) = run_with_moving_base("NOTES.md", &[false, true, true, true]);
+    assert_eq!(merges, 1, "{s}");
+    assert_eq!(s["outputs"]["premerge_check"]["passed"], true, "{s}");
+
+    // When the two don't merge cleanly, the run waits for the person without merging.
+    let (s, merges, calls) = run_with_moving_base("src/lib.rs", &[false, true, true]);
+    assert_eq!(merges, 0, "{s}");
+    assert_eq!(calls, 3, "{s}");
+    assert_eq!(s["escalation"]["code"], "not_done", "{s}");
+    assert_eq!(
+        s["outputs"]["premerge_check"]["failed_checks"],
+        json!(["base_current"]),
+        "{s}"
+    );
 }
 
 #[test]
@@ -1056,15 +1298,16 @@ fn cached_base_test_results_skip_redundant_rerun_until_forced() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // 1. Red (fail), 2. Green (pass), 3. Post-merge base verification (pass).
-    // 4. Forced retest (pass) — ONLY consumed when `force_retest: true`.
-    h.runner.outcomes(&[false, true, true, true]);
+    // 1. Red (fail), 2. Green (pass), 3. Pre-merge check on the head (pass), 4. Post-merge
+    // base verification (pass). 5. Forced retest (pass) — ONLY consumed when
+    // `force_retest: true`.
+    h.runner.outcomes(&[false, true, true, true, true]);
     let s1 = start_local_adl(&wf, &repo, "shop", "Fix pageCount and keep the RangeError.");
     assert_ended(&s1);
     assert_eq!(s1["completion_check"]["verdict"], "not_finished", "{s1}");
     let wf_id = s1["workflow_id"].as_str().unwrap().to_owned();
     let calls_after_first = h.runner.calls().len();
-    assert_eq!(calls_after_first, 3);
+    assert_eq!(calls_after_first, 4);
 
     // Resume without force_retest on the same commit -> hits cache, 0 extra runner calls.
     let s2 = wf
@@ -1140,9 +1383,9 @@ fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
         .unwrap();
     h.implementer
         .on(ImplementPhase::Green, &[("src/lib.rs", "pub fn ok() {}\n")]);
-    // Only 3 runner outcomes (Red, Green, 1 post-merge run) — a redundant 2nd post-merge run
-    // would either fail or bump the runner call count above 3.
-    h.runner.outcomes(&[false, true, true]);
+    // Red, Green, the pre-merge check and 1 post-merge run — a redundant 2nd post-merge run
+    // would bump the runner call count above 4.
+    h.runner.outcomes(&[false, true, true, true]);
 
     let status = start_local_adl(&wf, &repo, "shop", "Fix pageCount.");
     assert_ended(&status);
@@ -1157,7 +1400,7 @@ fn drive_loop_persists_test_cache_when_sources_change_mid_completion() {
     );
     assert_eq!(
         h.runner.calls().len(),
-        3,
+        4,
         "test cache persisted on sources change must avoid a redundant suite re-run"
     );
 }

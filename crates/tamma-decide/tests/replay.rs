@@ -50,7 +50,7 @@ fn sample_state() -> DecisionState {
         line_count_bucket: SizeBucket::Tiny,
     })
 }
-const OK: &str = r#"{"model":"jev-1.14.0","answers":{"gap":{"type":"noul","noul":0.3},"intent":{"type":"choice","choice":"chat","confidence":0.9,"probabilities":{"work":0.1,"chat":0.9}},"none_fits":{"type":"noul","noul":0.1},"level":{"type":"score","score":0.2,"confidence":0.7,"probabilities":{"0":0.8,"1":0.2}}},"usage":{"input_tokens":120,"output_tokens":12}}"#;
+const OK: &str = r#"{"model":"jev-1.14.0","answers":{"gap":{"type":"noul","noul":0.3},"intent":{"type":"choice","choice":"chat","confidence":0.8,"probabilities":{"work":0.1,"chat":0.9}},"none_fits":{"type":"noul","noul":0.1},"level":{"type":"score","score":0.2,"confidence":0.7,"probabilities":{"0":0.8,"1":0.2}}},"usage":{"input_tokens":120,"output_tokens":12}}"#;
 
 fn replay(point: &DecisionPoint, script: &[(u16, u64, Option<&str>)]) -> (Evaluation, Vec<String>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -207,13 +207,9 @@ fn mapped_action_requires_supporting_threshold() {
     let mut p = point();
     p.mode = DecisionMode::Act;
     p.map_action = Some(|_, answers| match &answers["intent"] {
-        Answer::Choice {
-            confidence,
-            probabilities,
-            ..
-        } => Some(Candidate {
+        Answer::Choice { probabilities, .. } => Some(Candidate {
             action: "answer".into(),
-            probability: confidence.min(probabilities["chat"]),
+            probability: probabilities["chat"],
         }),
         _ => None,
     });
@@ -268,15 +264,159 @@ fn d12_choice_requires_winner() {
 }
 
 #[test]
-fn choice_confidence_must_match_its_probability() {
-    for (confidence, reason) in [("0.885", None), ("0.85", Some("confidence_mismatch"))] {
+fn choice_confidence_must_match_the_documented_formula() {
+    // Two options: confidence = 2p - 1 = 0.8 for p = 0.9. Within rounding passes; the raw
+    // probability (the pre-fix expectation) and a far-off value fail closed.
+    for (confidence, reason) in [
+        ("0.8", None),
+        ("0.815", None),
+        ("0.9", Some("confidence_mismatch")),
+        ("0.5", Some("confidence_mismatch")),
+    ] {
         let response = OK.replace(
-            r#""confidence":0.9,"#,
+            r#""confidence":0.8,"#,
             &format!(r#""confidence":{confidence},"#),
         );
         let (e, calls) = scripted(&point(), vec![HttpResponse::new(200, response)]);
         assert_eq!((e.fallback_reason.as_deref(), calls), (reason, 1));
         assert_eq!(e.answers.is_empty(), reason.is_some());
+    }
+}
+
+/// The Choice answers TypeSafe documents for `jev-1.14.0`
+/// (<https://docs.typesafe.ai/primitives/choice>, "complex ticket" example; formula at
+/// <https://docs.typesafe.ai/confidence>). Choices, confidences and probabilities are as
+/// documented; `return_reason`'s zero-probability option ids are stand-ins. Each `confidence` is the top probability rescaled
+/// from the even spread, so all but the certain one differ from it by far more than the
+/// tolerance: the check before this fix rejected them as `confidence_mismatch`.
+const DOCUMENTED_CHOICES: &str = r#"{
+  "department": {"type": "choice", "choice": "billing", "confidence": 0.31,
+    "probabilities": {"returns": 0.35, "shipping": 0.11, "billing": 0.54}},
+  "return_reason": {"type": "choice", "choice": "wrong_size", "confidence": 1.0,
+    "probabilities": {"wrong_size": 1.0, "damaged": 0.0, "not_as_described": 0.0}},
+  "shipping_issue": {"type": "choice", "choice": "delayed", "confidence": 0.56,
+    "probabilities": {"not_delivered": 0.0, "delayed": 0.65, "wrong_address": 0.0,
+      "damaged_in_transit": 0.0, "other": 0.35}},
+  "requested_resolution": {"type": "choice", "choice": "refund", "confidence": 0.28,
+    "probabilities": {"exchange": 0.25, "refund": 0.46, "replacement": 0.26, "information": 0.03}},
+  "tone": {"type": "choice", "choice": "frustrated", "confidence": 0.66,
+    "probabilities": {"calm": 0.0, "frustrated": 0.77, "angry": 0.23}}
+}"#;
+
+/// A point asking the documented questions, with the documented option ids.
+fn documented_point(answers: &Value) -> DecisionPoint {
+    let mut p = DecisionPoint::new("P3");
+    p.mode = DecisionMode::Observe;
+    for (name, answer) in answers.as_object().unwrap() {
+        let criteria = answer["probabilities"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), format!("Option {k}")))
+            .collect();
+        p.questions.insert(
+            name.clone(),
+            Question::Choice {
+                instructions: "Classify the ticket".into(),
+                criteria,
+            },
+        );
+    }
+    p
+}
+
+fn documented_reply(answers: &Value) -> HttpResponse {
+    HttpResponse::json(
+        200,
+        &json!({"model": MODEL, "answers": answers, "usage": {"input_tokens": 357, "output_tokens": 38}}),
+    )
+}
+
+#[test]
+fn documented_jev_1_14_choice_answers_pass() {
+    let answers: Value = serde_json::from_str(DOCUMENTED_CHOICES).unwrap();
+    let p = documented_point(&answers);
+    let (e, _) = scripted(&p, vec![documented_reply(&answers)]);
+    assert_eq!(e.fallback_reason, None);
+    assert_eq!(e.engine, "jev");
+    assert_eq!(e.choice("department"), Some("billing"));
+    assert_eq!(e.choice("tone"), Some("frustrated"));
+    // Each one alone too, so no answer is let through by another's shape.
+    for (name, answer) in answers.as_object().unwrap() {
+        let one = json!({ name.clone(): answer.clone() });
+        let (e, _) = scripted(&documented_point(&one), vec![documented_reply(&one)]);
+        assert_eq!(e.fallback_reason, None, "{name}");
+        // The old check: confidence within the tolerance of the chosen probability.
+        let chosen = answer["probabilities"][answer["choice"].as_str().unwrap()]
+            .as_f64()
+            .unwrap();
+        let confidence = answer["confidence"].as_f64().unwrap();
+        assert_eq!(
+            (confidence - chosen).abs() <= CONFIDENCE_TOLERANCE,
+            name == "return_reason",
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn malformed_documented_answers_still_fail_closed() {
+    let answers: Value = serde_json::from_str(DOCUMENTED_CHOICES).unwrap();
+    let department = |edit: &dyn Fn(&mut Value)| {
+        let mut one = json!({"department": answers["department"].clone()});
+        edit(&mut one["department"]);
+        let (e, _) = scripted(&documented_point(&one), vec![documented_reply(&one)]);
+        assert!(e.answers.is_empty());
+        e.fallback_reason
+    };
+    // The raw top probability where the rescaled value belongs.
+    assert_eq!(
+        department(&|a| a["confidence"] = json!(0.54)).as_deref(),
+        Some("confidence_mismatch")
+    );
+    // Not the argmax.
+    assert_eq!(
+        department(&|a| a["choice"] = json!("returns")).as_deref(),
+        Some("choice_not_argmax")
+    );
+    // Probabilities that do not sum to one, an unknown option, confidence out of range.
+    for edit in [
+        &(|a: &mut Value| a["probabilities"]["billing"] = json!(0.9)) as &dyn Fn(&mut Value),
+        &|a| a["choice"] = json!("other"),
+        &|a| a["confidence"] = json!(1.2),
+        &|a| a["confidence"] = json!(-0.1),
+    ] {
+        assert_eq!(department(edit).as_deref(), Some("invalid_response"));
+    }
+}
+
+#[test]
+fn choice_confidence_follows_the_documented_formula() {
+    // The documented examples, to their two decimals.
+    for (p, n, documented) in [
+        (0.54, 3, 0.31),
+        (0.65, 5, 0.56),
+        (0.46, 4, 0.28),
+        (0.77, 3, 0.66),
+        (1.0, 3, 1.0),
+    ] {
+        let c = choice_confidence(p, n).unwrap();
+        assert!((c - documented).abs() <= 0.005 + 1e-9, "{p} {n} {c}");
+    }
+    assert_eq!(choice_confidence(0.5, 2), Some(0.0));
+    // One option: undefined, so not compared.
+    assert_eq!(choice_confidence(1.0, 1), None);
+}
+
+/// Why abstract-context answers were rejected more often: the gap between confidence and the
+/// top probability is `(1 - p) / (n - 1)`, so the old check passed a three-option answer only
+/// when `p >= 0.96`. Less context means flatter answers, so more of them failed.
+#[test]
+fn the_old_check_rejected_every_uncertain_answer() {
+    for (p, n) in [(0.95, 3), (0.9, 2), (0.7, 3), (0.6, 3)] {
+        let gap = p - choice_confidence(p, n).unwrap();
+        assert!(gap > CONFIDENCE_TOLERANCE, "{p} {n}");
+        assert!((gap - (1.0 - p) / (n as f64 - 1.0)).abs() < 1e-9);
     }
 }
 
@@ -296,7 +436,7 @@ fn choice_points_carry_a_none_fits_companion() {
     let mut p = point();
     p.questions.remove("intent");
     let response = OK.replace(
-        r#""intent":{"type":"choice","choice":"chat","confidence":0.9,"probabilities":{"work":0.1,"chat":0.9}},"none_fits":{"type":"noul","noul":0.1},"#,
+        r#""intent":{"type":"choice","choice":"chat","confidence":0.8,"probabilities":{"work":0.1,"chat":0.9}},"none_fits":{"type":"noul","noul":0.1},"#,
         "",
     );
     let wire = Arc::new(Scripted::new());
@@ -456,7 +596,7 @@ fn invalid_retry_ms_uses_seconds_and_terminal_statuses_never_retry() {
 fn rounded_choice_tie_is_accepted() {
     let response = OK
         .replace(r#""work":0.1,"chat":0.9"#, r#""work":0.502,"chat":0.498"#)
-        .replace(r#""confidence":0.9,"#, r#""confidence":0.5,"#);
+        .replace(r#""confidence":0.8,"#, r#""confidence":0.0,"#);
     let (e, _) = scripted(&point(), vec![HttpResponse::new(200, response)]);
     assert_eq!(e.choice("intent"), Some("chat"));
 }
@@ -480,7 +620,7 @@ fn shuffled_option_order_maps_back_by_id() {
     let response = json!({
         "model": MODEL,
         "usage": {"input_tokens": 10},
-        "answers": {"pick": {"type": "choice", "choice": "c", "confidence": 0.5,
+        "answers": {"pick": {"type": "choice", "choice": "c", "confidence": 0.4,
             "probabilities": probabilities}},
     });
     let mut orders = std::collections::BTreeSet::new();

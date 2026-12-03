@@ -1238,6 +1238,19 @@ impl Workflows {
                     }
                 }
             }
+            // Every acceptance criterion of the approved requirements has a planned test named
+            // with its id: the implementation writes it and the done check looks for it.
+            if report.ok && spec.document_type == DocumentTypeKey::Plan {
+                if let (Some(b), Some(doc)) = (
+                    &body,
+                    ctx.requirements.as_ref().and_then(|r| r.body.as_str()),
+                ) {
+                    let missing = crate::done_gates::plan_acceptance_violations(doc, b);
+                    if !missing.is_empty() {
+                        report = ValidationReport::from_violations(missing);
+                    }
+                }
+            }
             if !report.ok {
                 op_annotate(tx, &op_id, &report.violations, None)?;
                 let codes: Vec<&str> = report.violations.iter().map(|v| v.code.as_str()).collect();

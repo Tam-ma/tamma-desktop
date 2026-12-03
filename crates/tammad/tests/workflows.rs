@@ -952,7 +952,8 @@ async fn implementation_report(scenario: &str) {
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     for (key, cmd) in [
         ("project.test_command", json!(["node", "--test"])),
-        ("project.lint_command", json!(["node", "--check", "sum.js"])),
+        // A lint that names no file the change edits: Tamma's own check counts it as is.
+        ("project.lint_command", json!(["git", "diff", "--check"])),
     ] {
         call(
             &mut c,
@@ -994,7 +995,12 @@ async fn implementation_report(scenario: &str) {
         )
         .await;
     }
+    // Its own checks pass before the merge, so it merges (main moves, checked below).
     common::assert_ended(&result);
+    assert_eq!(
+        result["outputs"]["premerge_check"]["passed"], true,
+        "{result}"
+    );
     let state = &result["outputs"]["implement"];
     assert_eq!(state["red"]["passed"], false);
     assert_eq!(state["green"]["passed"], true);
