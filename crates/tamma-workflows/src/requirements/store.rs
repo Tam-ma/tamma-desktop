@@ -39,6 +39,8 @@ CREATE TABLE IF NOT EXISTS requirements_runs (
     bookmark_token TEXT,
     pending_receipt TEXT,
     pending_choice TEXT,
+    choice_at_ms INTEGER,
+    choice_command_id TEXT,
     answered_by TEXT,
     outcome_code TEXT,
     next_workflow_id TEXT,
@@ -118,6 +120,12 @@ pub struct RequirementsRunRow {
     pub pending_receipt: Option<String>,
     #[serde(skip)]
     pub pending_choice: Option<String>,
+    /// When the person's choice was accepted (a replay after a restart uses this time).
+    #[serde(skip)]
+    pub choice_at_ms: Option<i64>,
+    /// The command or chat message that made the choice (a retry of it is a replay).
+    #[serde(skip)]
+    pub choice_command_id: Option<String>,
     #[serde(skip)]
     pub answered_by: Option<String>,
     pub outcome_code: Option<String>,
@@ -134,7 +142,8 @@ const SELECT: &str = "SELECT run_id, workflow_id, engine, work_workflow_id, remo
     project_id, thread_id, wire_thread_id, wire_project_id, request_id, origin, status, phase,
     stage, step_seq, waiting_for, wait, round, max_rounds, bookmark_token, pending_receipt,
     pending_choice, answered_by, outcome_code, next_workflow_id, assumed, cause_unknown,
-    document_sha256, last_error, started_at_ms, updated_at_ms FROM requirements_runs";
+    document_sha256, last_error, started_at_ms, updated_at_ms, choice_at_ms, choice_command_id
+    FROM requirements_runs";
 
 fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
     let wait: Option<String> = r.get(16)?;
@@ -170,6 +179,8 @@ fn row(r: &Row<'_>) -> rusqlite::Result<RequirementsRunRow> {
         last_error: r.get(28)?,
         started_at_ms: r.get(29)?,
         updated_at_ms: r.get(30)?,
+        choice_at_ms: r.get(31)?,
+        choice_command_id: r.get(32)?,
     })
 }
 
@@ -184,6 +195,19 @@ pub(crate) fn by_work(conn: &Connection, work_id: &str) -> Result<Option<Require
         .query_row(
             &format!("{SELECT} WHERE work_workflow_id = ?1 ORDER BY started_at_ms DESC LIMIT 1"),
             [work_id],
+            row,
+        )
+        .optional()?)
+}
+
+pub(crate) fn by_remote(
+    conn: &Connection,
+    remote_run_id: &str,
+) -> Result<Option<RequirementsRunRow>> {
+    Ok(conn
+        .query_row(
+            &format!("{SELECT} WHERE remote_run_id = ?1 ORDER BY started_at_ms DESC LIMIT 1"),
+            [remote_run_id],
             row,
         )
         .optional()?)
@@ -334,7 +358,7 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             step_seq = ?6, waiting_for = ?7, wait = ?8, round = ?9, bookmark_token = ?10,
             pending_receipt = ?11, pending_choice = ?12, answered_by = ?13, outcome_code = ?14,
             next_workflow_id = ?15, assumed = ?16, cause_unknown = ?17, document_sha256 = ?18,
-            last_error = ?19, updated_at_ms = ?20
+            last_error = ?19, updated_at_ms = ?20, choice_at_ms = ?21, choice_command_id = ?22
          WHERE run_id = ?1",
         params![
             r.run_id,
@@ -357,6 +381,8 @@ pub(crate) fn save(conn: &Connection, r: &RequirementsRunRow) -> Result<()> {
             r.document_sha256,
             r.last_error,
             r.updated_at_ms,
+            r.choice_at_ms,
+            r.choice_command_id,
         ],
     )?;
     Ok(())

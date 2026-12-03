@@ -1508,6 +1508,7 @@ impl Workflows {
             allow_cloud: true,
             wake: WakeRules::default(),
         })?;
+        self.requirements_drop_held(&row.run_id, &message_id)?;
         Ok(json!({"route": "new_request", "run_id": row.run_id, "turn": turn}))
     }
 
@@ -1603,10 +1604,21 @@ impl Workflows {
                    AND (SELECT COUNT(*) FROM workflows WHERE project_id = ?1 AND status IN ('running', 'waiting')) = 1",
                 params![project, id, text, now],
             )?;
-            ev(
-                "ORC.MESSAGE.SUBMITTED",
-                json!({"projectId": project, "text": text, "author": "user", "messageId": id, "commandId": p.command_id}),
-            )
+            // A message to a thread with an open requirements run is an answer (or is held until
+            // the person says): its text stays out of events, the thread shows it from the run.
+            let requirements_run = crate::requirements::driver::open_thread_run(
+                tx,
+                &project,
+                &crate::requirements::driver::project_thread(&project),
+            )?
+            .map(|r| r.run_id);
+            let submitted = match &requirements_run {
+                Some(run_id) => json!({"projectId": project, "author": "user", "messageId": id,
+                    "commandId": p.command_id, "requirementsRunId": run_id}),
+                None => json!({"projectId": project, "text": text, "author": "user", "messageId": id,
+                    "commandId": p.command_id}),
+            };
+            ev("ORC.MESSAGE.SUBMITTED", submitted)
             .tag("projectId", &project)
             .tag("orcId", &orc_id)
             .emit(tx)?;

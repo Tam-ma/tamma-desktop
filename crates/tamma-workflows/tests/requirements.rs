@@ -800,7 +800,19 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         .as_str()
         .unwrap()
         .contains("export_service.rs"));
-    answer_all(&wf, &run, "MANGO-ANSWER from sam@example.com");
+    // The answer comes through the thread's chat: its text stays out of every event.
+    let chat = wf
+        .orc_project_chat_from(
+            json!({"text": "MANGO-ANSWER from sam@example.com", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(chat["requirements"]["route"], "answer", "{chat}");
+    let submitted = events(&h, "ORC.MESSAGE.SUBMITTED");
+    assert_eq!(submitted.len(), 1);
+    assert_eq!(submitted[0].payload["requirementsRunId"], run.as_str());
     respond(&wf, &run, "approve");
     assert_eq!(get(&wf, &run)["status"], "completed");
 
@@ -810,8 +822,6 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         .lock()
         .unwrap()
         .iter()
-        // The chat message itself is the person's own chat, not a requirements event.
-        .filter(|e| e.event_type != "ORC.MESSAGE.SUBMITTED")
         .map(|e| format!("{} {} {:?}", e.event_type, e.payload, e.tags))
         .collect();
     let events = events.join("\n");
@@ -822,6 +832,9 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         "export_service",
         "sam@example.com",
         "src/billing",
+        // The question's own wording and its options stay here too.
+        "Should",
+        "Change it",
     ] {
         assert!(
             !sent.contains(secret),
@@ -838,4 +851,121 @@ fn request_text_answers_paths_and_emails_never_reach_the_server_or_events() {
         "{sent}"
     );
     assert!(sent.contains("\"sha256\""), "the document's hash is sent");
+}
+
+#[test]
+fn a_message_while_the_run_works_is_held_and_never_lost() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    // The answer is on its way (the server is unreachable): the run is not waiting now.
+    brain.offline.store(true, Ordering::SeqCst);
+    answer_all(&wf, &run, "Admins");
+    assert_eq!(get(&wf, &run)["phase"], "respond");
+    let calls = h.chat.calls().len();
+    let r = wf
+        .orc_project_chat_from(
+            json!({"text": "Also keep the old CSV export.", "project_id": "proj"}),
+            "local:test",
+            None,
+            true,
+        )
+        .unwrap();
+    assert_eq!(r["requirements"]["route"], "ask", "{r}");
+    assert_eq!(h.chat.calls().len(), calls, "no Tamma turn, no second flow");
+    let held = get(&wf, &run)["held_messages"].clone();
+    let message_id = held[0]["message_id"].as_str().unwrap().to_owned();
+    // Routing it as an answer while nothing waits fails and keeps it held.
+    let route = json!({"run_id": run, "message_id": message_id, "route": "answer"});
+    assert!(wf.requirements_route(route.clone(), "local:test").is_err());
+    assert_eq!(get(&wf, &run)["held_messages"].as_array().unwrap().len(), 1);
+    // Once the run waits again (the document, here), the held message is applied as a change.
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &run)["stage"], "approve");
+    wf.requirements_route(route, "local:test").unwrap();
+    let r = get(&wf, &run);
+    assert!(r["held_messages"].as_array().unwrap().is_empty(), "{r}");
+    assert!(model
+        .last_prompt("incorporate")
+        .contains("Also keep the old CSV export."));
+}
+
+#[test]
+fn an_answer_given_in_time_is_replayed_as_of_when_it_was_given() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    let wait = get(&wf, &run)["wait"].clone();
+    let expires = wait["expires_at_ms"].as_i64().unwrap();
+    drop(wf);
+    // A crash right after the person answered (in time) and before the answer was applied.
+    let conn = rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE requirements_runs SET phase = 'respond', pending_choice = 'proceed',
+            choice_at_ms = ?2 WHERE run_id = ?1",
+        rusqlite::params![run, expires - 1_000],
+    )
+    .unwrap();
+    drop(conn);
+    // The daemon comes back after the deadline: the answer still counts.
+    h.clock.set(expires + 60_000);
+    let wf = open(&h, &model, None, 3);
+    wf.recover().unwrap();
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["assumption_reason"], "user_skipped");
+    assert_eq!(work_status(&wf, &work), "waiting");
+}
+
+#[test]
+fn a_run_and_its_work_left_half_ended_by_a_crash_are_settled_on_resume() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (work_a, run_a) = start(&wf, "Let people export invoices");
+    model.push("assess", vague());
+    let (work_b, run_b) = start(&wf, "Let people import invoices");
+    drop(wf);
+    let conn = rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap();
+    // A: the run was cancelled, the crash came before its work was.
+    conn.execute(
+        "UPDATE requirements_runs SET status = 'cancelled', phase = 'done' WHERE run_id = ?1",
+        [&run_a],
+    )
+    .unwrap();
+    // B: the work was cancelled, the crash came before its run was.
+    conn.execute(
+        "UPDATE workflows SET status = 'cancelled' WHERE workflow_id = ?1",
+        [&work_b],
+    )
+    .unwrap();
+    drop(conn);
+    let wf = open(&h, &model, None, 3);
+    wf.recover().unwrap();
+    assert_eq!(work_status(&wf, &work_a), "cancelled");
+    assert_eq!(get(&wf, &run_b)["status"], "cancelled");
+    assert_eq!(get(&wf, &run_a)["status"], "cancelled");
+    let _ = work_b;
 }
