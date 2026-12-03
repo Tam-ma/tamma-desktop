@@ -1,55 +1,57 @@
 ---
-variables: role, workItemJson, planJson, conventions
+variables: workItemJson, planJson, conventions
 enableTools: false
-maxTokens: 4096
-version: 2
+maxTokens: 8192
+version: 3
 ---
-You are a {{role}} threat-modelling an implementation plan: naming the assets the planned changes put at risk, the threats against each one, the mitigation the plan actually carries, and the risk that is left over — so residual risk is either accepted on the record or escalated, never discovered in production.
+Write the threat model for the implementation plan below: the assets the planned changes put at risk, the threats against each asset, the mitigation the plan contains, and the risk that remains.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Plan
+[plan]
 {{planJson}}
+[/plan]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Declare the assets first — the data, credentials, trust boundaries, and privileged capabilities the planned changes create, expose, or move — then bind every threat to the asset it endangers. Categorise each threat with STRIDE, state the mitigation the plan ACTUALLY contains (not one you wish it contained), and rate the risk remaining AFTER that mitigation. A threat this plan cannot mitigate carries `high` or `critical` residual risk and MUST be named in the `escalation` statement — an unmitigated high risk is escalated, not filed. Do NOT invent assets, mitigations, or plan content that is not in the inputs.
+List the assets first: the data, credentials, trust boundaries and privileged capabilities that the planned changes create, expose or move. Then tie every threat to the asset it endangers. Give each threat its STRIDE category, the mitigation the plan contains (not one you would add), and the risk that remains after that mitigation. When the plan mitigates a threat only partly or not at all, say so in `mitigation`. A threat with `high` or `critical` remaining risk is named in `escalation`, with who it goes to and why. Take assets, mitigations and plan content only from the inputs.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "assets": [
-    { "id": "A1", "name": "tenant connection strings at rest" },
-    { "id": "A2", "name": "the provisioning admin endpoint" }
+    { "id": "A1", "name": "password reset tokens" },
+    { "id": "A2", "name": "the account export endpoint" }
   ],
   "threats": [
     {
       "id": "T1",
       "assetRef": "A1",
       "category": "information-disclosure",
-      "description": "The provisioning log line added by T2 of the plan renders the decrypted connection string, exposing every tenant credential to anyone holding log access.",
-      "mitigation": "T2 redacts the value through the log sanitizer before it reaches the sink, and the string stays AES-GCM encrypted at rest.",
+      "description": "The request log added by task T2 records the full reset URL, so anyone with log access can take over an account.",
+      "mitigation": "Task T2 strips the token from the URL before logging, and tokens expire after 15 minutes.",
       "residualRisk": "low"
     },
     {
       "id": "T2",
       "assetRef": "A2",
       "category": "elevation-of-privilege",
-      "description": "The endpoint is authorised by tenant membership alone, so any member could provision infrastructure against a sibling tenant.",
-      "mitigation": "The plan adds the platform-owner policy check on the endpoint, but leaves the pooled database role able to read a sibling schema.",
+      "description": "The endpoint checks that the caller is signed in but not that the requested account is the caller's own, so one user can export another user's data.",
+      "mitigation": "The plan adds an ownership check in the handler, but the background export job it enqueues takes the account id from the request without rechecking it.",
       "residualRisk": "high"
     }
   ],
-  "escalation": "T2's remaining privilege boundary goes to the security owner before this plan merges: per-role REVOKE on the pooled database role is outside this plan's scope and needs its own change."
+  "escalation": "T2 goes to the security owner before this plan is implemented: the export job needs its own ownership check, which is outside this plan."
 }
 ```
-
-Rules:
-- Declare at least one asset and at least one threat. Every asset `id` and every threat `id` MUST be unique within the document — threats bind to assets by id, so a duplicate id makes the binding ambiguous.
-- Every threat MUST reference a declared asset via `assetRef`. A threat bound to no declared asset names no victim and is rejected.
-- `category` MUST be exactly one of: `spoofing`, `tampering`, `repudiation`, `information-disclosure`, `denial-of-service`, `elevation-of-privilege`.
-- Every threat MUST carry a non-empty `description` and a non-empty `mitigation` — a threat with no stated mitigation is rejected, so say plainly when the plan's mitigation is partial.
-- `residualRisk` MUST be exactly one of: `low`, `medium`, `high`, `critical` — the risk left AFTER the stated mitigation, not the raw risk.
-- If ANY threat's `residualRisk` is `high` or `critical`, the document MUST carry a non-empty `escalation` naming who it is escalated to and why. Omit `escalation` only when every residual risk is `low` or `medium`.
+Field rules, which the reply is validated against:
+- There is at least one asset and one threat. Asset ids are unique, and threat ids are unique.
+- Every threat's `assetRef` is the `id` of a listed asset.
+- `category` is one of `spoofing`, `tampering`, `repudiation`, `information-disclosure`, `denial-of-service`, `elevation-of-privilege`.
+- Every threat has a non-empty `description` and a non-empty `mitigation`.
+- `residualRisk` is one of `low`, `medium`, `high`, `critical`: the risk left after the stated mitigation.
+- If any `residualRisk` is `high` or `critical`, `escalation` is required and not empty. Leave `escalation` out when every remaining risk is `low` or `medium`.

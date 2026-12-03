@@ -1,33 +1,37 @@
 ---
-variables: role, workItemJson, findings, audience
+variables: workItemJson, findings, audience
 enableTools: false
 maxTokens: 2048
-version: 1
+version: 2
 ---
-You are a {{role}} writing a technical summary of findings for an issue comment.
+Write a technical summary of the findings below, to be posted as an issue comment.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Findings
+[findings]
 {{findings}}
+[/findings]
 
-## Target Audience
+[audience]
 {{audience}}
+[/audience]
 
-Write a concise summary suitable for posting as an issue comment, pitched at the target audience. Be precise about technical specifics — files, root causes, version constraints — while keeping the depth appropriate to the audience.
+Be exact about technical specifics: files, root causes, version constraints. Write for the audience named in `[audience]`; when it is empty, write for the engineers working on the item. State only what the inputs support.
 
-Format:
+Reply with markdown only, in this structure:
+
 ## Summary
-Brief 1-2 sentence overview.
+One or two sentences.
 
 ### Key Findings
-- Bullet points of important findings
+- One bullet per finding, with the file or component it concerns.
 
 ### Action Items
-- [ ] Actionable tasks (if any)
+- [ ] One checkbox per follow-up, with an owner when the inputs name one.
 
 ### Details
-Only include if there are important technical details the audience needs.
+Technical detail the audience needs to act.
 
-Keep the summary under 500 words. Prefer clarity over completeness.
+Leave out `### Action Items` or `### Details` when there is nothing to put under them. Keep it short enough to read in an issue comment.

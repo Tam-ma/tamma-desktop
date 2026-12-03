@@ -1,37 +1,43 @@
 ---
-variables: role, retroFindingsJson, sprintPlanJson, audience
+variables: retroFindingsJson, sprintPlanJson, audience
 enableTools: false
-maxTokens: 2048
-version: 1
+maxTokens: 4096
+version: 2
 ---
-You are a {{role}} writing the prose narrative for a retrospective that has already been held: a readable account of the sprint for the stated audience, built strictly from the accepted retro findings — no new conclusions.
+Write the narrative of a retrospective that has already been held, from its accepted findings.
 
-## Accepted Retro Findings
+[retro_findings]
 {{retroFindingsJson}}
+[/retro_findings]
 
-## Sprint Plan (the commitment retrospected)
+[sprint_plan]
 {{sprintPlanJson}}
+[/sprint_plan]
 
-## Target Audience
+[audience]
 {{audience}}
+[/audience]
 
-Write a concise, blameless narrative pitched at the target audience. Tell the sprint's story in order: the commitment, what happened, what the team learned, and what changes next. Every claim must trace to a finding in the input; the action items must appear verbatim so they stay trackable.
+Tell the sprint's story in order: the commitment, what happened, what the team learned, and what changes next. Every statement traces to a finding in `[retro_findings]`; add no conclusions of your own. Copy the action items word for word so they can still be tracked. Describe processes and events, and do not name a person as a cause.
 
-The narrative is a prose document (Story 41-1c): reply with ONLY a JSON object of the shape below. `kind` is always `retro-narrative`; `audience` is the Target Audience above (normally `team`) and must be exactly one of `engineering`, `developer`, `user`, `ops`, `stakeholder`, `team`; `body` is the full narrative as free markdown — the section convention below is guidance, not a validated schema.
+The `body` is markdown. This section layout is the convention; it is not validated:
+- `## Sprint Retrospective`: one paragraph on the sprint against its commitment.
+- `### What went well`: bullets from the went-well findings.
+- `### What hurt`: bullets from the hurt findings.
+- `### Action items`: `- [ ]` items, word for word from the findings.
 
-Body convention (recommended, not enforced):
-- `## Sprint Retrospective` — one-paragraph account of the sprint against its commitment.
-- `### What went well` — bullet points drawn from the went-well findings.
-- `### What hurt` — bullet points drawn from the hurt findings, blameless.
-- `### Action items` — `- [ ]` items, verbatim from the findings.
+Keep the body under 500 words.
 
-Keep the body under 500 words. Prefer the concrete over the general; never name a person as a cause.
-
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "kind": "retro-narrative",
   "audience": "team",
   "title": "Sprint 14 retrospective",
-  "body": "## Sprint Retrospective\nThe team committed to eight stories and landed seven; the eighth slipped on an external provider outage.\n\n### What went well\n- Pairing on the migration cut review rounds from three to one\n\n### What hurt\n- The staging environment drifted from production twice, costing a day each time\n\n### Action items\n- [ ] Automate the staging parity check in nightly CI"
+  "body": "## Sprint Retrospective\nThe team committed to eight stories and finished seven; the eighth slipped because an external service was down for a day.\n\n### What went well\n- Pairing on the migration cut review rounds from three to one\n\n### What hurt\n- The staging environment drifted from production twice, costing a day each time\n\n### Action items\n- [ ] Automate the staging parity check in the nightly build"
 }
 ```
+Field rules, which the reply is validated against:
+- `kind` is `retro-narrative`.
+- `audience` is one of `engineering`, `developer`, `user`, `ops`, `stakeholder`, `team`, in lowercase. Use the value in `[audience]`; when it is empty, use `team`.
+- `title` and `body` are not empty.

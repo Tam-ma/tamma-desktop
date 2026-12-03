@@ -1,30 +1,34 @@
 ---
-variables: role, workItemJson, contextFindings, repository, conventions
+variables: workItemJson, contextFindings, repository, conventions
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
-You are a {{role}} proposing a technical design for the complex requirement below, for human review and approval.
+Propose a technical design for the requirement in the work item below. A person reviews and approves the proposal before any work is planned.
 
-## Requirement / Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Constraints
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Repository
+[repository]
 {{repository}}
+[/repository]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Propose a system design: a summary of the recommended approach, at least two genuine alternatives with their trade-offs, a recommendation naming the preferred alternative and why, and an evaluation of how the design satisfies (or trades away) each stated constraint. Ground the design in the repository and constraints provided — do NOT invent requirements or constraints that are not there.
+Describe the recommended approach, give at least two alternatives that differ in a way that matters with the trade-offs of each, say which one you recommend and why, and evaluate how the design meets or trades away each constraint stated in the inputs. Take requirements and constraints only from the inputs. When the inputs leave a design question open, name it in `constraintEvaluation` instead of assuming an answer.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
-  "summary": "concise description of the proposed design and how it satisfies the requirement",
-  "recommendation": "which alternative is recommended and why",
+  "summary": "the proposed design and how it satisfies the requirement",
+  "recommendation": "which alternative is recommended and why it wins the trade-offs",
   "recommendedAlternativeId": "A1",
   "constraintEvaluation": "how the design meets or trades off each stated constraint",
   "alternatives": [
@@ -41,9 +45,7 @@ Return ONLY a single JSON object (no markdown fences, no prose outside it) of th
   ]
 }
 ```
-
-Requirements (the downstream parser fails closed if these are not met):
-- `summary` MUST be a non-empty description of the design — it is load-bearing; an empty value fails the workflow.
-- `alternatives` MUST contain at least two entries, each with a unique `id` and a non-empty `name` and `tradeoffs`.
-- `recommendedAlternativeId` MUST be the `id` of one of the listed alternatives — the recommendation must reference an alternative that actually appears in the list.
-- `recommendation` and `constraintEvaluation` MUST be non-empty strings.
+Field rules, which the reply is validated against:
+- `summary`, `recommendation` and `constraintEvaluation` are non-empty.
+- `alternatives` has at least two entries, each with a unique `id` and non-empty `name` and `tradeoffs`.
+- `recommendedAlternativeId` is the `id` of one listed alternative.

@@ -1,33 +1,46 @@
 ---
-variables: role, workItemJson, findings, audience
+variables: workItemJson, devFindings, qaFindings, securityFindings, devopsFindings, architectFindings, contextIds
 enableTools: false
-maxTokens: 2048
-version: 1
+maxTokens: 4096
+version: 2
 ---
-You are a {{role}} writing a stakeholder-facing status update on the work item below.
+Summarise for stakeholders what the team's context scans found about the work item below.
 
-## Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Findings
-{{findings}}
+[developer_findings]
+{{devFindings}}
+[/developer_findings]
 
-## Target Audience
-{{audience}}
+[tester_findings]
+{{qaFindings}}
+[/tester_findings]
 
-Write a concise status update suitable for posting as an issue comment, pitched at the target audience — lead with outcomes, risks, and decisions needed, not implementation detail.
+[security_findings]
+{{securityFindings}}
+[/security_findings]
 
-Format:
-## Summary
-Brief 1-2 sentence overview.
+[devops_findings]
+{{devopsFindings}}
+[/devops_findings]
 
-### Key Findings
-- Bullet points of important findings
+[architect_findings]
+{{architectFindings}}
+[/architect_findings]
 
-### Action Items
-- [ ] Actionable tasks (if any)
+[context_ids]
+{{contextIds}}
+[/context_ids]
 
-### Details
-Only include if there are important technical details the audience needs.
+Write the summary for readers who decide scope and priority and do not read code: what the work involves, what it touches, the main risks, and any decision the team needs from them. Combine findings that say the same thing, and where two scans disagree, say so. Keep file paths and identifiers only where a stakeholder would act on them. A findings block that is empty means that scan did not run; do not describe it as finding nothing.
 
-Keep the summary under 500 words. Prefer clarity over completeness.
+Reply with one JSON object of this shape:
+```json
+{
+  "summary": "the stakeholder summary as markdown, under 300 words",
+  "links": ["an id from [context_ids] that the summary draws on"]
+}
+```
+`summary` is a single string. `links` lists only ids that appear in `[context_ids]`, and is `[]` when there are none.

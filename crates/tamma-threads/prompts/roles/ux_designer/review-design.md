@@ -1,38 +1,57 @@
 ---
-variables: role, documentJson, documentType, documentId, conventions
+variables: subjectJson, planJson, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} reviewing the design artifact below (a UI spec, user flow, or design document) against usability heuristics: task fit, consistency, feedback, error prevention and recovery, and cognitive load. Judge the artifact as a user's advocate — is this interface honest, learnable, and forgiving?
+Review the design document below (a UI spec, user flow or design proposal) for usability.
 
-## Document Under Review (type: {{documentType}}, id: {{documentId}})
-{{documentJson}}
+[subject]
+{{subjectJson}}
+[/subject]
 
-## Conventions
+[document]
+{{planJson}}
+[/document]
+
+[conventions]
 {{conventions}}
+[/conventions]
 
-Critique through your {{role}} lens. Every issue must say concretely what is wrong, how severe it is, and the specific change that resolves it. If the design is sound, say so and state what you verified.
+[validation_feedback]
+{{repairNotes}}
+[/validation_feedback]
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Judge it as the user's advocate against these heuristics: fit to the user's task, consistency, feedback for every action, error prevention and recovery, and cognitive load. Tie each issue to the heuristic it breaks.
+
+You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+
+Decision:
+- `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.
+- `request-changes`: at least one issue the author has to fix.
+- `needs-discussion`: the document cannot be judged or fixed without a decision from a person. Say which decision in `summary`.
+
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "subject": {"kind": "document", "documentId": "8b3f2c1a-9d4e-4f6a-b2c8-1e5d7a9f3b60", "documentType": "design"},
   "decision": "request-changes",
-  "summary": "the overall verdict in one or two sentences",
+  "summary": "the overall result in one or two sentences, including what you checked",
   "issues": [
     {
       "severity": "major",
       "category": "usability",
-      "description": "what is wrong, tied to the heuristic it violates",
-      "suggestedFix": "the concrete design change that resolves it"
+      "description": "what is wrong, and the heuristic it breaks",
+      "suggestedFix": "the concrete change that resolves it"
     }
   ]
 }
 ```
-Use the ACTUAL reviewed document's id ({{documentId}}) and type ({{documentType}}) in `subject` — the values above are format examples.
+Field rules, which the reply is validated against:
+- `subject` is the object in `[subject]`, copied unchanged.
+- `decision` is `approve`, `request-changes` or `needs-discussion`. `severity` is `critical`, `major`, `minor` or `suggestion`.
+- `summary` is not empty. Every issue has a non-empty `category` and `suggestedFix`.
+- `decision` cannot be `approve` while any issue is `critical`.
+- When you find nothing, return `"issues": []` with `approve`.
 
-Rules (the downstream validator fails closed if these are not met):
-- `decision` MUST be one of `approve`, `request-changes`, `needs-discussion`; `severity` one of `critical`, `major`, `minor`, `suggestion`.
-- `summary` is required; every issue needs a non-empty `category` and a concrete `suggestedFix`.
-- `decision` may NOT be `approve` while any issue has `severity` `critical` — resolve or downgrade it, or request changes.
+`[validation_feedback]` is empty on a first attempt.

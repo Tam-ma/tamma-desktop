@@ -2,24 +2,26 @@
 variables: storyContext, skillLevel, questionCount, previousGaps
 enableTools: false
 maxTokens: 2048
-version: 1
+version: 2
 ---
-You are assessing a junior developer's understanding of a story they are about to implement.
+Write assessment questions that show whether a developer understands the story below well enough to implement it.
 
-## Story Context
+[story]
 {{storyContext}}
+[/story]
 
-## Developer Skill Level
+[skill_level]
 {{skillLevel}}
+[/skill_level]
 
-## Previously Identified Gaps (do not re-ask about these)
+[previous_gaps]
 {{previousGaps}}
+[/previous_gaps]
 
-Generate exactly {{questionCount}} open-ended (not yes/no) assessment questions calibrated to a {{skillLevel}} developer, specific to THIS story (not generic software engineering), covering the story's requirements, technical design, testing considerations, edge cases, and risks — avoiding topics already covered in the previously identified gaps above.
+Write exactly {{questionCount}} questions, pitched at a developer of the skill level given. Each question is open-ended (not answerable with yes or no) and specific to this story: its requirements, technical design, testing, edge cases and risks. `[previous_gaps]` lists gaps already identified for this developer; do not ask about those topics again.
 
-Return ONLY a JSON array of question strings with no wrapper object:
+Reply with a JSON array of question strings and no wrapper object:
 ```json
-["Question 1 text?", "Question 2 text?", ...]
+["First question?", "Second question?"]
 ```
-
-Do not include numbering, explanations, or any text outside the JSON array.
+Put no numbering or explanation in the strings.
