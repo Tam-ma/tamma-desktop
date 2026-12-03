@@ -47,6 +47,9 @@ impl Fx {
         let repo = base.join("repo");
         std::fs::create_dir(&repo).unwrap();
         git(&repo, &["init", "-q", "-b", "main"]);
+        // The helper skips the system config and Tamma's git does not; pin line endings in the
+        // repo so both read files the same way (Windows sets `core.autocrlf=true` system-wide).
+        git(&repo, &["config", "core.autocrlf", "false"]);
         git(&repo, &["config", "user.name", "Test"]);
         git(&repo, &["config", "user.email", "test@example.invalid"]);
         git(&repo, &["config", "commit.gpgsign", "false"]);

@@ -327,6 +327,10 @@ async fn verify_completion(
     let repo = home.dir.path().join("example");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // This helper skips the system config, but Tamma's git reads it (on Windows it sets
+    // `core.autocrlf=true`). The repo's own setting keeps both sides reading files the same
+    // way, so a racily clean file Tamma checked out does not look modified here.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(
         repo.join("page.js"),
         "module.exports = (n,s) => Math.floor(n/s);",
