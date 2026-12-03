@@ -10,6 +10,16 @@ pub const DECISION_EVENT_TYPE: &str = "DECISION.EVALUATE.COMPLETED";
 pub const DEFAULT_NOUL_CERTAINTY: f64 = 0.7;
 pub const MAX_DEADLINE: Duration = Duration::from_millis(1500);
 pub const MODEL: &str = "jev-1.14.0";
+/// Name of the companion Noul the engine adds to every point that asks a Choice question:
+/// "ask a person / none of these options fits". A confident yes makes the evaluation fall
+/// back with [`NONE_FITS`], so the caller asks a person or keeps its normal rule.
+pub const NONE_FITS_QUESTION: &str = "none_fits";
+/// Fallback reason when the companion Noul says none of the options fits.
+pub const NONE_FITS: &str = "none_fits";
+/// Largest gap allowed between a Choice answer's confidence and its chosen probability.
+pub const CONFIDENCE_TOLERANCE: f64 = 0.02;
+/// Longest server-requested wait (`retry-after-ms` / `Retry-After`) honoured before one retry.
+pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
 /// Active TypeSafe Jev decision points. P1 (chat intent/flow) and P2 (clarity check)
 /// stay permanently local so user messages and issue text never leave the device.
 pub const POINT_IDS: [&str; 5] = ["P3", "P4", "P5", "P6", "P7"];
@@ -159,6 +169,11 @@ impl Evaluation {
             Answer::Score { score, .. } => Some(*score),
             _ => None,
         }
+    }
+    /// Jev said none of the offered options fits: ask a person where there is one,
+    /// otherwise keep the normal rule (the evaluation already fell back).
+    pub fn none_fits(&self) -> bool {
+        self.fallback_reason.as_deref() == Some(NONE_FITS)
     }
 }
 /// Object-safe port shared by provider and workflow callers. Accessors read the same batch without additional I/O.

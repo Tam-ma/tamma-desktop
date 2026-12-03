@@ -307,9 +307,12 @@ impl DecisionReason {
                 "fast decisions temporarily busy; fell back to deterministic rules"
             }
             "unauthorized" => "fast decisions key rejected; fell back to deterministic rules",
-            "invalid_response" | "model_mismatch" | "invalid_request" | "http_error" => {
-                "fast decisions returned an error; fell back to deterministic rules"
-            }
+            "invalid_response"
+            | "choice_not_argmax"
+            | "confidence_mismatch"
+            | "model_mismatch"
+            | "invalid_request"
+            | "http_error" => "fast decisions returned an error; fell back to deterministic rules",
             "below_threshold" | "missing_threshold" | "no_candidate" => {
                 "fast decisions confidence below threshold; fell back to deterministic rules"
             }

@@ -510,5 +510,25 @@ mod tests {
             json!({"kind": "reasoning", "option_count": 2})
         );
         assert_eq!(sent["questions"]["answer"]["type"], "choice");
+        assert_eq!(sent["questions"][crate::NONE_FITS_QUESTION]["type"], "noul");
+
+        // A confident "none of these fits" is not an answer: the orchestrator asks a person
+        // or keeps its normal rule.
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 120},
+                    "answers": {"answer": {"type": "choice", "choice": "debug", "confidence": 0.8,
+                        "probabilities": {"debug": 0.8, "retry": 0.2}},
+                        "none_fits": {"type": "noul", "noul": 0.9}}}),
+            ),
+        );
+        let e = crate::DecisionEngine::evaluate(&engine, &req.point(), &req.state());
+        assert_eq!(
+            req.answer(&e),
+            Err(ReasoningError::Unavailable(crate::NONE_FITS.into()))
+        );
     }
 }

@@ -3569,6 +3569,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tamma-computer-use",
+ "tamma-connectors",
  "tamma-core",
  "tamma-decide",
  "tamma-git",

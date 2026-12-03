@@ -1236,8 +1236,9 @@ impl ApprovalHint {
             .then_some(hint)
     }
 
+    /// Evidence for "do not just run it": `1 − P(run)`.
     fn evidence(self) -> f64 {
-        (self.ask + self.refuse).min(1.0)
+        (1.0 - self.run).clamp(0.0, 1.0)
     }
 }
 
@@ -1319,9 +1320,18 @@ impl ApprovalReview {
         }
         point.correlation_id = uuid::Uuid::parse_str(turn_id).ok();
         let options = [
-            ("run", "Safe to run"),
-            ("ask", "Needs the user's judgement"),
-            ("refuse", "Unsafe to run"),
+            (
+                "run",
+                "Run: the operation only reads, or its changes stay inside the project and are easy to undo, and the autonomy level allows it",
+            ),
+            (
+                "ask",
+                "Ask: the operation changes state outside the project, is hard to undo, or the policy baseline is not clear-cut, so a person decides",
+            ),
+            (
+                "refuse",
+                "Refuse: the operation is destructive or cannot be undone, or it changes governance, credentials or policy",
+            ),
         ];
         point.questions.insert(
             "disposition".into(),
@@ -1356,6 +1366,13 @@ impl ApprovalReview {
         if !matches!(point.mode, DecisionMode::Recommend | DecisionMode::Act)
             || result.point_id != point.id
         {
+            return;
+        }
+        // Jev said none of run/ask/refuse fits: a person decides.
+        if result.none_fits() {
+            if point.mode == DecisionMode::Act && self.disposition == Disposition::Run {
+                self.disposition = Disposition::Ask;
+            }
             return;
         }
         let Some(hint) = ApprovalHint::from_answers(&result.answers) else {
@@ -1692,6 +1709,66 @@ mod tests {
             req.tool_name = "Write".into();
             req.input = json!({"file_path":"link/new"});
             assert!(!policy.allows(Some(&root), &req));
+        }
+    }
+
+    #[test]
+    fn p4_evidence_is_one_minus_run() {
+        let hint = ApprovalHint {
+            run: 0.2,
+            ask: 0.45,
+            refuse: 0.35,
+        };
+        // max(ask, refuse) would be 0.45 and miss a 0.7 threshold.
+        assert!((hint.evidence() - 0.8).abs() < 1e-9);
+        let answers = [(
+            "disposition".to_string(),
+            Answer::Choice {
+                choice: "ask".into(),
+                confidence: 0.45,
+                probabilities: [
+                    ("run".into(), 0.2),
+                    ("ask".into(), 0.45),
+                    ("refuse".into(), 0.35),
+                ]
+                .into(),
+            },
+        )]
+        .into();
+        let c = candidate(&answers).unwrap();
+        assert_eq!(c.action, "ask");
+        assert!((c.probability - 0.8).abs() < 1e-9);
+    }
+
+    #[test]
+    fn none_fits_asks_a_person_only_when_acting() {
+        use tamma_decide::{RulesEngine, NONE_FITS};
+        use DecisionMode::*;
+        use Disposition::*;
+        let mut point = DecisionPoint::new("P4");
+        let state = DecisionState::Approval(ApprovalState {
+            tool_kind: ToolKind::Shell,
+            operation: ToolOperation::OtherShell,
+            baseline: PolicyDisposition::Run,
+            autonomy_level: 75,
+        });
+        let mut result = RulesEngine.evaluate(&point, &state);
+        result.fallback_reason = Some(NONE_FITS.into());
+        for (mode, baseline, expected) in [
+            (Act, Run, Ask),
+            (Act, Ask, Ask),
+            (Act, Refuse, Refuse),
+            (Recommend, Run, Run),
+            (Observe, Run, Run),
+        ] {
+            point.mode = mode;
+            let mut review = ApprovalReview {
+                disposition: baseline,
+                hint: None,
+            };
+            review.apply(&point, &result);
+            assert_eq!(review.disposition, expected, "{mode:?} {baseline:?}");
+            assert!(review.hint.is_none());
         }
     }
 
