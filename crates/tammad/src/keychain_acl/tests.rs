@@ -21,7 +21,7 @@ const REQ: &str = "identifier \"app.tamma.tammad\" and anchor apple generic and 
 fn me() -> Identity {
     Identity {
         paths: [TAMMAD.to_owned()].into(),
-        team: Some("ABCDE12345".into()),
+        requirements: [REQ.to_owned()].into(),
     }
 }
 
@@ -69,11 +69,11 @@ fn only_tamma_is_trusted_everything_else_is_exposed() {
 }
 
 #[test]
-fn tamma_signed_with_its_team_at_another_path_is_tamma() {
+fn only_tammas_exact_designated_requirement_counts_at_another_path() {
     let me = me();
-    // The CLI's `tamma`, or Tamma moved or updated: another path, same signing team.
+    // The CLI's `tamma`, or Tamma moved or updated: another path, our exact requirement.
     let moved = TrustedApp {
-        path: "/Users/x/Applications/TammaDesktop.app/Contents/MacOS/tamma".into(),
+        path: "/opt/elsewhere/TammaDesktop.app/Contents/MacOS/tamma".into(),
         requirement: Some(REQ.into()),
     };
     assert!(me.owns(&moved));
@@ -83,22 +83,30 @@ fn tamma_signed_with_its_team_at_another_path_is_tamma() {
     };
     assert_eq!(item.exposure(&me), None);
 
-    // Fails closed: another team, no team, an `or`, no Apple anchor, unsigned us, the tool.
+    // Anything but our exact text is another program, however close.
     for requirement in [
-        REQ.replace("ABCDE12345", "ZZZZZ99999"),
-        REQ.replace(" and certificate leaf[subject.OU] = ABCDE12345", ""),
+        // Every Apple-signed program except Tamma.
+        "anchor apple generic and !(certificate leaf[subject.OU] = ABCDE12345)".to_owned(),
+        "anchor apple generic and not certificate leaf[subject.OU] = ABCDE12345".to_owned(),
+        // Our OU clause inside a quoted string.
+        "anchor apple generic and certificate leaf[subject.CN] = \"certificate leaf[subject.OU] = ABCDE12345\"".to_owned(),
         format!("{REQ} or identifier \"evil\""),
-        REQ.replace("anchor apple generic", "anchor trusted"),
+        format!("({REQ}) or anchor apple generic"),
+        REQ.replace("ABCDE12345", "ZZZZZ99999"),
+        format!("{REQ} and info[CFBundleVersion] = \"1\""),
+        REQ.replace("identifier \"app.tamma.tammad\"", "identifier \"evil\""),
+        format!(" {REQ}"),
         "cdhash H\"0123\"".to_owned(),
+        String::new(),
     ] {
         let other = TrustedApp {
-            path: "/elsewhere/tool".into(),
+            path: "/opt/elsewhere/tool".into(),
             requirement: Some(requirement.clone()),
         };
         assert!(!me.owns(&other), "{requirement}");
     }
     let unsigned = Identity {
-        team: None,
+        requirements: BTreeSet::new(),
         ..me.clone()
     };
     assert!(!unsigned.owns(&moved));
@@ -107,11 +115,17 @@ fn tamma_signed_with_its_team_at_another_path_is_tamma() {
         requirement: Some(REQ.into()),
     };
     assert!(!me.owns(&tool));
-    assert!(requirement_pins_team(
-        &REQ.replace("= ABCDE12345", "= \"ABCDE12345\""),
-        "ABCDE12345"
-    ));
-    assert!(!requirement_pins_team(REQ, ""));
+}
+
+#[test]
+fn a_signed_programs_designated_requirement_is_read_as_text() {
+    let url = CFURL::from_path("/bin/ls", false).unwrap();
+    let code = SecStaticCode::from_path(&url, Flags::NONE).unwrap();
+    let text = designated_requirement(code.as_CFTypeRef()).expect("requirement");
+    assert!(
+        text.contains("com.apple.ls") && text.contains("anchor apple"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -127,6 +141,8 @@ fn this_program_and_the_tamma_programs_beside_it_are_tamma() {
         );
     }
     assert!(!own.owns(&app(&dir.join("tamma-jev-eval").to_string_lossy())));
+    // Ad-hoc test builds match by path only: no code-hash requirement is taken as ours.
+    assert!(own.requirements.iter().all(|r| !r.starts_with("cdhash ")));
 }
 
 #[test]

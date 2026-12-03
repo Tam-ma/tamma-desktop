@@ -13,7 +13,8 @@
 //! not proven to be Tamma; or the partition list holds an Apple partition (`apple-tool:`,
 //! `apple:`). Tamma is [`Identity`]: this program, the `tammad` and `tamma` beside it (the
 //! installed `tamma` command is a link to the bundled one), and, for a signed build, any program
-//! whose recorded code requirement pins Tamma's own Team ID. Anything else fails closed.
+//! whose recorded code requirement is exactly the designated requirement of one of those.
+//! Anything else fails closed.
 //!
 //! **Replacing** never leaves the value with no item: a copy is added under
 //! `<account>.migrating` (trusting only this program), then the old item is deleted, the new
@@ -45,11 +46,12 @@ use std::time::{Duration, Instant};
 use core_foundation::array::{CFArray, CFArrayRef};
 use core_foundation::base::{CFType, TCFType};
 use core_foundation::data::{CFData, CFDataRef};
-use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+use core_foundation::dictionary::CFDictionary;
 use core_foundation::string::{CFString, CFStringRef};
+use core_foundation::url::CFURL;
 use security_framework::item::{ItemClass, ItemSearchOptions, Limit};
 use security_framework::os::macos::access::SecAccess;
-use security_framework::os::macos::code_signing::{Flags, SecCode};
+use security_framework::os::macos::code_signing::{Flags, SecCode, SecStaticCode};
 use security_framework::os::macos::keychain::{SecKeychain, SecPreferencesDomain};
 use security_framework::os::macos::keychain_item::SecKeychainItem;
 use security_framework_sys::base::{errSecItemNotFound, SecAccessRef, SecKeychainItemRef};
@@ -93,12 +95,11 @@ extern "C" {
         flags: u32,
         text: *mut CFStringRef,
     ) -> OSStatus;
-    fn SecCodeCopySigningInformation(
+    fn SecCodeCopyDesignatedRequirement(
         code: *const c_void,
         flags: u32,
-        information: *mut CFDictionaryRef,
+        requirement: *mut SecRequirementRef,
     ) -> OSStatus;
-    static kSecCodeInfoTeamIdentifier: CFStringRef;
     fn SessionGetInfo(session: u32, session_id: *mut u32, attributes: *mut u32) -> OSStatus;
 }
 
@@ -121,8 +122,6 @@ const INTERACTION_NOT_ALLOWED: OSStatus = -25308;
 /// `errSecDuplicateItem`.
 #[cfg(test)]
 const DUPLICATE_ITEM: OSStatus = -25299;
-/// `kSecCSSigningInformation`.
-const SIGNING_INFORMATION: u32 = 1 << 1;
 /// The account suffix of the copy kept while an item is replaced.
 const STAGING_SUFFIX: &str = ".migrating";
 /// `callerSecuritySession` and `sessionHasGraphicAccess` (Security/AuthSession.h).
@@ -259,61 +258,38 @@ pub(crate) struct TrustedApp {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Identity {
     pub paths: BTreeSet<String>,
-    /// The Team ID this program is signed with (none for ad-hoc and unsigned builds).
-    pub team: Option<String>,
+    /// The designated requirements of this program and the `tammad`/`tamma` beside it, as the
+    /// Security framework prints them. Signed builds only: an ad-hoc or unsigned build matches
+    /// by path alone.
+    pub requirements: BTreeSet<String>,
 }
 
 impl Identity {
-    /// Whether `app` is proven to be Tamma. Fails closed.
+    /// Whether `app` is proven to be Tamma: its path is one of ours, or its recorded code
+    /// requirement is, byte for byte, the designated requirement of one of our programs.
+    /// Nothing is parsed, so nothing else ever counts. Fails closed.
     pub fn owns(&self, app: &TrustedApp) -> bool {
         if app.path == SECURITY_TOOL {
             return false;
         }
-        if self.paths.contains(&app.path) {
-            return true;
-        }
-        match (&self.team, &app.requirement) {
-            (Some(team), Some(requirement)) => requirement_pins_team(requirement, team),
-            _ => false,
-        }
+        self.paths.contains(&app.path)
+            || app
+                .requirement
+                .as_ref()
+                .is_some_and(|r| self.requirements.contains(r))
     }
-}
-
-/// Whether a code requirement admits only programs signed with Apple-issued certificates for
-/// `team`: it anchors on Apple, names `team` as the leaf certificate's OU, and has no `or`.
-pub(crate) fn requirement_pins_team(requirement: &str, team: &str) -> bool {
-    if team.is_empty() || !requirement.contains("anchor apple generic") {
-        return false;
-    }
-    if requirement
-        .split_whitespace()
-        .any(|w| w == "or" || w == "||")
-    {
-        return false;
-    }
-    let Some((_, rest)) = requirement.split_once("certificate leaf[subject.OU]") else {
-        return false;
-    };
-    let Some(value) = rest.trim_start().strip_prefix('=') else {
-        return false;
-    };
-    let value = value
-        .trim_start()
-        .split(|c: char| c.is_whitespace() || c == ')')
-        .next()
-        .unwrap_or_default()
-        .trim_matches('"');
-    value == team
 }
 
 /// This program's identity: its own path and the `tammad`/`tamma` beside it (as given and as
-/// resolved), and its Team ID when signed.
+/// resolved), and the designated requirements of those programs when they are signed.
 pub(crate) fn own_identity() -> Identity {
     let mut paths = BTreeSet::new();
+    let mut programs = Vec::new();
     let mut add = |p: &std::path::Path| {
         paths.insert(p.to_string_lossy().into_owned());
         if let Ok(real) = p.canonicalize() {
             paths.insert(real.to_string_lossy().into_owned());
+            programs.push(real);
         }
     };
     if let Ok(exe) = std::env::current_exe() {
@@ -332,34 +308,49 @@ pub(crate) fn own_identity() -> Identity {
             }
         }
     }
+    let mut requirements = BTreeSet::new();
+    if let Ok(me) = SecCode::for_self(Flags::NONE) {
+        requirements.extend(designated_requirement(me.as_CFTypeRef()));
+    }
+    for program in programs {
+        let Some(url) = CFURL::from_path(&program, false) else {
+            continue;
+        };
+        if let Ok(code) = SecStaticCode::from_path(&url, Flags::NONE) {
+            requirements.extend(designated_requirement(code.as_CFTypeRef()));
+        }
+    }
+    // An ad-hoc build's requirement is its code hash: such builds match by path only.
+    requirements.retain(|r| !r.is_empty() && !r.starts_with("cdhash "));
     Identity {
         paths,
-        team: own_team(),
+        requirements,
     }
 }
 
-/// The Team ID this program is signed with.
-fn own_team() -> Option<String> {
-    let code = SecCode::for_self(Flags::NONE).ok()?;
-    let mut info: CFDictionaryRef = ptr::null();
-    // SAFETY: a valid code object; the dictionary comes back retained.
-    let code_status = unsafe {
-        SecCodeCopySigningInformation(code.as_CFTypeRef(), SIGNING_INFORMATION, &mut info)
-    };
-    if code_status != 0 || info.is_null() {
+/// The designated requirement of a code object (`SecCode` or `SecStaticCode`), as text.
+fn designated_requirement(code: *const c_void) -> Option<String> {
+    let mut requirement: SecRequirementRef = ptr::null();
+    // SAFETY: `code` is a valid code object; the requirement comes back retained or null.
+    let status = unsafe { SecCodeCopyDesignatedRequirement(code, 0, &mut requirement) };
+    if status != 0 || requirement.is_null() {
+        return None;
+    }
+    requirement_string(requirement)
+}
+
+/// A retained requirement's text (`SecRequirementCopyString`, default flags). Releases it.
+fn requirement_string(requirement: SecRequirementRef) -> Option<String> {
+    // SAFETY: non-null and retained by the caller's copy call.
+    let requirement = unsafe { CFType::wrap_under_create_rule(requirement) };
+    let mut text: CFStringRef = ptr::null();
+    // SAFETY: a valid requirement; the string comes back retained or null.
+    let status = unsafe { SecRequirementCopyString(requirement.as_CFTypeRef(), 0, &mut text) };
+    if status != 0 || text.is_null() {
         return None;
     }
     // SAFETY: non-null and retained.
-    let info: CFDictionary = unsafe { CFDictionary::wrap_under_create_rule(info) };
-    // SAFETY: a constant key exported by the framework.
-    let key = unsafe { kSecCodeInfoTeamIdentifier };
-    let value = info.find(key.cast())?;
-    // SAFETY: a value held by the dictionary.
-    let value = unsafe { CFType::wrap_under_get_rule(*value) };
-    value
-        .downcast::<CFString>()
-        .map(|s| s.to_string())
-        .filter(|t| !t.is_empty())
+    Some(unsafe { CFString::wrap_under_create_rule(text) }.to_string())
 }
 
 // -- Access lists -----------------------------------------------------------------------------
@@ -494,16 +485,7 @@ fn requirement_text(app: &CFType) -> Option<String> {
     if code != 0 || requirement.is_null() {
         return None;
     }
-    // SAFETY: non-null and retained.
-    let requirement = unsafe { CFType::wrap_under_create_rule(requirement) };
-    let mut text: CFStringRef = ptr::null();
-    // SAFETY: a valid requirement; the string comes back retained or null.
-    let code = unsafe { SecRequirementCopyString(requirement.as_CFTypeRef(), 0, &mut text) };
-    if code != 0 || text.is_null() {
-        return None;
-    }
-    // SAFETY: non-null and retained.
-    Some(unsafe { CFString::wrap_under_create_rule(text) }.to_string())
+    requirement_string(requirement)
 }
 
 /// The partition list stored in an ACL description: a hex-encoded property list
