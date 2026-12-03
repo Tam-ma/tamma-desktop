@@ -44,6 +44,10 @@ hex.workspace = true
 # on Windows).
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
+# Embeds the app icon on Windows (build-support/windows_resources.rs); a no-op elsewhere.
+[build-dependencies]
+embed-resource.workspace = true
+
 # The parent-death pipe Tamma Desktop passes its service (`parent_pipe`).
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
