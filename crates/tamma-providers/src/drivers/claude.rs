@@ -233,6 +233,7 @@ fn spawn_peer(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     cmd.current_dir(ctx.cwd.as_ref().unwrap_or(&ctx.profile_root));
+    ProviderError::seal_before_launch(&ctx.agent_pids)?;
     let mut child = cmd.spawn().map_err(|e| {
         let msg = if e.kind() == std::io::ErrorKind::NotFound {
             format!("`{program}` is not installed on the isolated PATH")

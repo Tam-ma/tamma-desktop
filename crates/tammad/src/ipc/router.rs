@@ -118,9 +118,10 @@ pub struct ServerState {
     /// The data folder passed [`tamma_core::unattended::check`] at start and Desktop did not
     /// launch this daemon: Fast-decisions setup may then come from a plain local client.
     pub unattended: bool,
-    /// A benchmark data folder (unattended, sealed or not), decided once at start: benchmark
-    /// runs may set per-run Jev act thresholds and context mode.
-    pub benchmark: bool,
+    /// The data folder was of unattended origin at start (`tamma_core::unattended::origin`:
+    /// a benchmark kit's marker or seal) and Desktop did not launch this daemon. Read once,
+    /// never per request: a seal file written later (even forged) changes nothing.
+    pub unattended_origin: bool,
     /// Per-daemon registry of live provider/agent/runner child PIDs (isolated per daemon instance).
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     /// Extra tracked agent PIDs (used in tests alongside `agent_pids`).
@@ -177,7 +178,7 @@ impl ServerState {
             native_consent_executable: None,
             user_session_secret: super::UserSessionSecret::generate(),
             unattended: false,
-            benchmark: false,
+            unattended_origin: false,
             agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,

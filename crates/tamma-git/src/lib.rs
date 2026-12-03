@@ -43,8 +43,8 @@ pub use runner::{Git, ResolvedRef};
 pub use setup::{port_base, SetupNotifier, SetupPlan, SetupResolver, SetupStatus};
 pub use sync::BranchSyncOutcome;
 pub use worktrees::{
-    dir_size_excluding_git, CreateRequest, RemoveOptions, RemoveOutcome, WorktreeSize,
-    WorktreeStatus, MAX_SIZE_WALK_ENTRIES,
+    dir_size_excluding_git, ready_to_merge_message, CreateRequest, Landing, MergeBack,
+    RemoveOptions, RemoveOutcome, WorktreeSize, WorktreeStatus, MAX_SIZE_WALK_ENTRIES,
 };
 
 use registry::{Layout, Manifest};

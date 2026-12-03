@@ -272,6 +272,7 @@ impl RpcLauncher for ProcessLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let program = &launch.program;
+        ProviderError::seal_before_launch(&launch.agent_pids)?;
         let mut child = cmd.spawn().map_err(|e| {
             let msg = if e.kind() == std::io::ErrorKind::NotFound {
                 format!("`{program}` is not installed on the isolated PATH")

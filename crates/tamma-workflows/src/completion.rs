@@ -50,9 +50,9 @@ pub(crate) const COMPLETION_ACTION_KEY: &str = "platform-task:workflow.control";
 const CHECK_PRIORITY: &[&str] = &[
     "end_state",
     "nothing_waiting",
-    "landed",
     "review",
     "visual_verify",
+    "landed",
     "tests_on_base",
     "tasks",
     "ask_completed",
@@ -94,6 +94,9 @@ pub(crate) struct CompletionFingerprint {
 #[derive(Default)]
 struct BaseEvidence {
     landed_local: bool,
+    /// The work waits on its branch for the person to merge it (a `ready_to_merge` receipt
+    /// whose head is not on the base yet).
+    waiting_for_local_merge: bool,
     pr_open: bool,
     pr_merged: bool,
     pr_number: Option<u64>,
@@ -162,6 +165,43 @@ pub(crate) struct CompletionAssessment {
     pub sources: Vec<String>,
     pub test_cache: Option<Value>,
     pub precomputed: Option<(CompletionFingerprint, (Decision, AuditEvent))>,
+    /// Set only when the local landing itself is what is missing: the work is on its branch
+    /// and the person has not merged it yet.
+    pub waiting_for_local_merge: bool,
+}
+
+/// Checks that cannot pass until the work is on the base branch.
+const LANDING_CHECKS: &[&str] = &[
+    "landed",
+    "tests_on_base",
+    "tasks",
+    "ask_completed",
+    "decision_gate",
+];
+
+/// The `ready_to_merge` block for a run whose work waits on its branch for the person to
+/// merge: the local landing is the one thing missing, and every check that does not need the
+/// work landed passed.
+fn ready_to_merge(wf: &WorkflowRow, checks: &[Check], waiting: bool) -> Option<Value> {
+    if !waiting {
+        return None;
+    }
+    let receipt = wf
+        .outputs
+        .get("merge")
+        .filter(|m| m["mode"] == "local" && m["ready_to_merge"] == true)?;
+    let branch = receipt["branch"].as_str()?;
+    let only_landing = checks
+        .iter()
+        .all(|c| c.ok || LANDING_CHECKS.contains(&c.id.as_str()));
+    only_landing.then(|| {
+        json!({
+            "branch": branch,
+            "base": receipt["base"],
+            "command": format!("git merge {branch}"),
+            "message": receipt["message"],
+        })
+    })
 }
 
 fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
@@ -352,6 +392,7 @@ pub(crate) fn commit_decision(
     now: &str,
 ) -> Result<Value> {
     let project_id = project_id_of(wf);
+    let waiting_for_local_merge = assessment.waiting_for_local_merge;
     let mut checks = assessment.checks;
     let items = assessment.items;
     let missing_count = items.iter().filter(|i| !i.done).count();
@@ -389,8 +430,11 @@ pub(crate) fn commit_decision(
         checks.push(Check::new("decision_gate", Err(reason)));
     }
 
+    let ready = ready_to_merge(wf, &checks, waiting_for_local_merge);
     let verdict = if all_local_ok && governed_done {
         "all_done"
+    } else if ready.is_some() {
+        "ready_to_merge"
     } else {
         "not_finished"
     };
@@ -403,7 +447,7 @@ pub(crate) fn commit_decision(
         &audit,
         now,
     )?;
-    let payload = report(
+    let mut payload = report(
         &wf.workflow_id,
         checks,
         items,
@@ -412,6 +456,19 @@ pub(crate) fn commit_decision(
         Some(&audit.audit_id),
         Some(&tamma),
     );
+    if let Some(ready) = ready {
+        // Not unfinished: the work is done and waits for the person to merge its branch.
+        payload["verdict"] = json!("ready_to_merge");
+        if let Some(message) = ready["message"].as_str() {
+            payload["summary"] = json!(message);
+        }
+        payload["next_step"] = json!({
+            "action": "merge_branch",
+            "label": format!("Merge {}", ready["branch"].as_str().unwrap_or_default()),
+            "command": ready["command"],
+        });
+        payload["ready_to_merge"] = ready;
+    }
     record(tx, wf, &payload)?;
     if let Some(cache) = assessment.test_cache {
         tx.execute(
@@ -454,6 +511,7 @@ pub(crate) fn interrupted(c: &Connection, wf: &WorkflowRow, state: &str, now: &s
         sources: vec![],
         test_cache: None,
         precomputed: None,
+        waiting_for_local_merge: false,
     };
     commit_decision(c, wf, assessment, now)?;
     Ok(())
@@ -1087,7 +1145,9 @@ impl Workflows {
                 .ok_or_else(missing)?;
             let base = receipt["base"].as_str().ok_or_else(missing)?;
             let branch = format!("refs/heads/{base}");
-            if receipt["merged"] != true
+            // A ready-to-merge receipt counts once the person merged the branch themselves;
+            // the ancestry check below proves it.
+            if (receipt["merged"] != true && receipt["ready_to_merge"] != true)
                 || implementation["head"] != head
                 || implementation["base_branch"] != branch
             {
@@ -1110,7 +1170,12 @@ impl Workflows {
                         .map(|v| v.text())
                         .map_err(|_| missing())
                 };
-                run(&["merge-base", "--is-ancestor", head, &branch])?;
+                if run(&["merge-base", "--is-ancestor", head, &branch]).is_err() {
+                    evidence.waiting_for_local_merge = receipt["ready_to_merge"] == true;
+                    return Err(missing());
+                }
+                // On the base: landed, even if a later step of this check fails.
+                evidence.landed_local = true;
                 let revision = run(&["rev-parse", &branch])?;
                 let diff = run(&[
                     "diff",
@@ -1130,7 +1195,6 @@ impl Workflows {
                 (revision, diff, tmp)
             };
             evidence.revision = revision.clone();
-            evidence.landed_local = true;
             evidence.summary = format!("Merged into {base}");
             evidence.diff = diff;
             let Some(tmp) = tmp else {
@@ -1297,10 +1361,9 @@ impl Workflows {
         // Evaluate cheap checks before running any heavy post-merge test/lint suite or Tamma turn.
         let (working, pending_approval) = self.cfg.ports.agent.outstanding(&wf.workflow_id);
         let nothing_waiting_ok = !waiting && !pending_approval;
-        let is_local_merge_receipt = wf
-            .outputs
-            .get("merge")
-            .is_some_and(|m| m["mode"] == "local" && m["merged"] == true);
+        let is_local_merge_receipt = wf.outputs.get("merge").is_some_and(|m| {
+            m["mode"] == "local" && (m["merged"] == true || m["ready_to_merge"] == true)
+        });
         let end = !working
             && wf.stage_index == wf.graph.len()
             && !active
@@ -1324,6 +1387,7 @@ impl Workflows {
         let mut tasks = Err("Plan task completion has not been verified.".into());
         let mut ask = Err("Tamma could not verify every requested item.".into());
         let mut landed;
+        let mut waiting_for_local_merge = false;
         let mut landed_reason = "The requested change has no verified landing receipt.".to_owned();
         let mut summary;
         let tests: std::result::Result<(), String>;
@@ -1426,6 +1490,16 @@ impl Workflows {
             let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
             let pr = self.verified_pr(wf);
             landed = base.landed_local || base.pr_open || base.pr_merged;
+            waiting_for_local_merge = base.waiting_for_local_merge;
+            // Ask the person to merge only work that passed everything checked before landing.
+            if let Some(msg) = wf
+                .outputs
+                .get("merge")
+                .filter(|_| waiting_for_local_merge && cheap_checks_ok)
+                .and_then(|m| m["message"].as_str())
+            {
+                landed_reason = msg.to_owned();
+            }
             summary = base.summary.clone();
             test_count = base.tests.len();
             test_cache = base.test_cache.clone();
@@ -1625,6 +1699,7 @@ impl Workflows {
             sources,
             test_cache,
             precomputed,
+            waiting_for_local_merge,
         })
     }
 }
@@ -1807,5 +1882,82 @@ mod tests {
             deliverable_stage_for(&wf),
             Some(("plan".to_owned(), DocumentTypeKey::Plan))
         );
+    }
+
+    fn local_ready_run() -> WorkflowRow {
+        let mut outputs = serde_json::Map::new();
+        outputs.insert(
+            "merge".into(),
+            json!({"mode": "local", "merged": false, "ready_to_merge": true, "branch": "tamma/wf-1",
+                   "base": "main", "message": "Your work is on branch tamma/wf-1."}),
+        );
+        WorkflowRow {
+            workflow_id: "wf-1".into(),
+            definition_id: "adl.issue-to-pr".into(),
+            definition_version: 1,
+            issue_id: "issue-1".into(),
+            project_id: "shop".into(),
+            correlation_id: "corr-1".into(),
+            status: "running".into(),
+            stage_index: 0,
+            generation: 1,
+            dry_run: false,
+            params: json!({}),
+            graph: vec![],
+            accepted: Default::default(),
+            outputs,
+            escalation: None,
+            occurrence_id: None,
+            created_at: "2026-06-01T12:00:00.000Z".into(),
+            updated_at: "2026-06-01T12:00:00.000Z".into(),
+        }
+    }
+
+    #[test]
+    fn ready_to_merge_only_while_the_local_merge_is_the_one_thing_missing() {
+        let wf = local_ready_run();
+        let failing = |ids: &[&str]| -> Vec<Check> {
+            [
+                "end_state",
+                "review",
+                "visual_verify",
+                "landed",
+                "tests_on_base",
+                "tasks",
+                "ask_completed",
+            ]
+            .iter()
+            .map(|id| {
+                if ids.contains(id) {
+                    Check::new(id, Err("no".into()))
+                } else {
+                    Check::new(id, Ok(()))
+                }
+            })
+            .collect()
+        };
+        let landing = failing(&["landed", "tests_on_base", "tasks", "ask_completed"]);
+        let ready = ready_to_merge(&wf, &landing, true).unwrap();
+        assert_eq!(ready["command"], "git merge tamma/wf-1");
+        // Already merged (not waiting): its failures are reported, never hidden.
+        assert!(ready_to_merge(&wf, &landing, false).is_none());
+        // A failing review or screen check is not ready to merge.
+        assert!(ready_to_merge(&wf, &failing(&["landed", "review"]), true).is_none());
+        assert!(ready_to_merge(&wf, &failing(&["landed", "visual_verify"]), true).is_none());
+    }
+
+    #[test]
+    fn an_open_review_is_reported_before_the_merge() {
+        let mut checks = vec![
+            Check::new("landed", Err("Merge it into main when ready".into())),
+            Check::new(
+                "review",
+                Err("1 review comment still needs a response.".into()),
+            ),
+        ];
+        checks.push(Check::new("visual_verify", Ok(())));
+        let out = report("wf-1", checks, vec![], 1, "", None, None);
+        assert_eq!(out["summary"], "1 review comment still needs a response.");
+        assert_eq!(out["next_step"]["action"], "address_review");
     }
 }

@@ -713,25 +713,21 @@ async fn project_conversation_fork_review_and_merge() {
     )
     .await;
     assert!(diff.to_string().contains("from child"), "{diff}");
-    std::fs::write(fx.repo.join("child.txt"), "from parent").unwrap();
-    git(&fx.repo, &["add", "child.txt"]);
-    git(&fx.repo, &["commit", "-m", "Independent parent change"]);
-    let conflict = c
-        .call("thread.merge_back", json!({"thread_id":thread}))
-        .await
-        .unwrap_err();
-    assert!(conflict.rpc().unwrap().message.contains("child.txt"));
-    assert_eq!(
-        std::fs::read_to_string(fx.repo.join("child.txt")).unwrap(),
-        "from parent"
-    );
-    git(&fx.repo, &["revert", "--no-edit", "HEAD"]);
+    // The parent is the person's own checkout: merging back never writes there, even when it
+    // has uncommitted edits. The work waits on the child's branch.
+    std::fs::write(fx.repo.join("README.md"), "an unsaved edit\n").unwrap();
     let receipt = call(&mut c, "thread.merge_back", json!({"thread_id":thread})).await;
     assert_eq!(receipt["diff"]["files"][0], "child.txt");
-    git(&fx.repo, &["cat-file", "-e", "HEAD:child.txt"]);
+    assert_eq!(receipt["diff"]["landing"], "ready_to_merge", "{receipt}");
+    assert!(!fx.repo.join("child.txt").exists());
     assert_eq!(
-        std::fs::read_to_string(fx.repo.join("child.txt")).unwrap(),
-        "from child"
+        std::fs::read_to_string(fx.repo.join("README.md")).unwrap(),
+        "an unsaved edit\n"
+    );
+    let branch = receipt["diff"]["branch"].as_str().unwrap();
+    git(
+        &fx.repo,
+        &["cat-file", "-e", &format!("{branch}:child.txt")],
     );
     assert_eq!(
         call(&mut c, "thread.merge_back", json!({"thread_id":thread})).await["replayed"],

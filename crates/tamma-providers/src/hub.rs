@@ -4790,6 +4790,13 @@ impl ProviderHub {
         spec: TurnSpec,
         exec: Option<&TurnExecutionContext>,
     ) -> Result<Value, HubError> {
+        // Every turn, with or without a subprocess (`http_api`), seals an unattended data
+        // folder before it is admitted; refuse when that fails.
+        self.agent_pids.ensure_sealed().map_err(|e| {
+            HubError::internal(format!(
+                "cannot close unattended setup before starting a turn: {e}"
+            ))
+        })?;
         if spec.workflow_id.is_empty() || spec.workflow_id.len() > 128 {
             return Err(HubError::invalid("workflow_id must be 1-128 bytes"));
         }
@@ -7043,6 +7050,43 @@ mod account_reuse_tests {
 
     fn hub(dir: &std::path::Path) -> Arc<ProviderHub> {
         hub_with(dir, crate::drivers::ScriptedFactory::new())
+    }
+
+    /// Every turn takes the pre-launch seal step first, even one that would start no
+    /// subprocess (here: no account at all), and a failed seal refuses the turn.
+    #[test]
+    fn every_turn_seals_first_and_a_failed_seal_refuses_it() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        let runs = Arc::new(AtomicUsize::new(0));
+        let fail = Arc::new(AtomicBool::new(true));
+        let (r, f) = (runs.clone(), fail.clone());
+        hub.agent_pids.set_seal_hook(move || {
+            r.fetch_add(1, Ordering::SeqCst);
+            if f.load(Ordering::SeqCst) {
+                Err(std::io::Error::other("read-only folder"))
+            } else {
+                Ok(())
+            }
+        });
+        let spec = || -> TurnSpec {
+            serde_json::from_value(
+                json!({"workflow_id": "wf", "input": "hi", "role": "implementer"}),
+            )
+            .unwrap()
+        };
+        let refused = hub.run_turn(spec()).unwrap_err();
+        assert!(refused.message.contains("unattended setup"), "{refused:?}");
+        assert!(hub.agent_pids.ever_registered());
+        fail.store(false, Ordering::SeqCst);
+        let later = hub.run_turn(spec()).unwrap_err();
+        assert!(!later.message.contains("unattended setup"), "{later:?}");
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
+        assert!(hub.agent_pids.snapshot().is_empty());
+        // Sealed now: later turns skip the step.
+        let _ = hub.run_turn(spec());
+        assert_eq!(runs.load(Ordering::SeqCst), 2);
     }
 
     fn hub_with(

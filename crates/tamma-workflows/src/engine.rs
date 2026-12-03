@@ -1293,7 +1293,7 @@ impl Workflows {
                         .outputs
                         .get("completion_check")
                         .and_then(|c| c["verdict"].as_str())
-                        == Some("not_finished") =>
+                        .is_some_and(|v| v == "not_finished" || v == "ready_to_merge") =>
                 {
                     let sql = if p.force_retest {
                         "UPDATE workflows SET status = 'running', escalation = NULL, outputs = json_remove(outputs, '$.completion_check', '$.completion_test_cache'), updated_at = ?2 WHERE workflow_id = ?1"
@@ -2302,6 +2302,7 @@ impl Workflows {
                 None => {}
             }
             let assessment = self.completion(wf)?;
+            let all_done = std::cell::Cell::new(false);
             let status = self.tx(|tx| {
                 let cur = load_workflow(tx, &wf.workflow_id)?;
                 if cur.status != "running" || cur.generation != wf.generation {
@@ -2318,7 +2319,8 @@ impl Workflows {
                     }
                     return Ok(None);
                 }
-                let _check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
+                let check = crate::completion::commit_decision(tx, wf, assessment, &now)?;
+                all_done.set(check["verdict"] == "all_done");
                 tx.execute(
                     "UPDATE workflows SET status = 'completed', updated_at = ?2
                      WHERE workflow_id = ?1 AND status = 'running' AND generation = ?3",
@@ -2334,6 +2336,9 @@ impl Workflows {
                 self.finish_occurrence(tx, wf, "completed", &now)?;
                 Ok(Some("completed".into()))
             })?;
+            if status.as_deref() == Some("completed") && all_done.get() {
+                self.clean_up_merged_branch(wf);
+            }
             if status.as_deref() == Some("completed") {
                 // An issue Tamma took on acts on the verdict just committed. The intake tick
                 // applies it later if this is cut off.
@@ -4131,6 +4136,28 @@ impl Workflows {
             _ => Ok(Some(Step::Rejected {
                 reason: "implementation escalation rejected".into(),
             })),
+        }
+    }
+
+    /// Work that waited on its branch and the person has since merged: the checkout and
+    /// branch are removed the same way an immediate local merge removes them.
+    fn clean_up_merged_branch(&self, wf: &WorkflowRow) {
+        let Some(receipt) = wf
+            .outputs
+            .get("merge")
+            .filter(|m| m["mode"] == "local" && m["ready_to_merge"] == true)
+        else {
+            return;
+        };
+        if let (Some(ws), Some(id), Some(base), Some(head)) = (
+            &self.cfg.ports.workspace,
+            receipt["worktree_id"].as_str(),
+            receipt["base"].as_str(),
+            receipt["head"].as_str(),
+        ) {
+            if let Err(e) = ws.remove_merged(id, &format!("refs/heads/{base}"), head) {
+                tracing::warn!(error = %e, "merged run checkout was not removed");
+            }
         }
     }
 

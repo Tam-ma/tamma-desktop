@@ -95,6 +95,13 @@ fn worktree_child_runs_merges_back_and_cancel_preserves_dirty_edits() {
         .unwrap()
         .iter()
         .any(|f| f == "ledger.rs"));
+    // The parent is the person's own checkout on that branch: it is never written.
+    assert_eq!(m["diff"]["landing"], "ready_to_merge", "{m}");
+    assert!(m["diff"]["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Your work is on branch tamma/"));
+    assert!(!fx.repo.join("ledger.rs").exists());
     let again = ok(&t, "thread.merge_back", json!({"thread_id": child}));
     assert_eq!(again["replayed"], true);
     assert_eq!(again["transfer_id"], m["transfer_id"]);

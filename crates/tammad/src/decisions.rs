@@ -119,8 +119,8 @@ pub(crate) struct DecisionService {
     catalog: std::sync::OnceLock<std::sync::Weak<tamma_threads::Threads>>,
     key_cache: Mutex<KeyCache>,
     pricing: tamma_providers::pricing::Pricing,
-    /// Decided once at daemon start: this is a benchmark (unattended) data folder. Never
-    /// re-read from the folder's files.
+    /// Decided once at daemon start: this is a benchmark data folder (unattended origin,
+    /// `ServerState::unattended_origin`, sealed or not). Never re-read from the folder's files.
     benchmark: bool,
     runs: Mutex<BenchmarkRuns>,
 }

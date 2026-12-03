@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock, Weak};
 
 use serde_json::{json, Value};
 use tamma_connectors::Connectors;
-use tamma_git::{repo_lock::RepoIdentity, GitError, Workspace};
+use tamma_git::{repo_lock::RepoIdentity, GitError, Landing, Workspace};
 use tamma_workflows::ports::{EffectRequest, Forge, PortError};
 
 #[derive(Debug)]
@@ -244,24 +244,16 @@ impl Forge for WorkflowForge {
         let is_pr_merge =
             pr_prev.is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
         if req.action_key == "effect:forge.pr.merge" && !is_pr_merge {
-            let target = git
-                .cmd(repo)
-                .args(["symbolic-ref", "--short", "HEAD"])
-                .run()
-                .map_err(git_error)?
-                .text();
-            if target != base {
-                return Err(PortError::fatal(format!(
-                    "check out the pinned base branch {base} to merge locally"
-                )));
+            // Never writes in the person's checkout: the base ref moves only when nothing has
+            // it checked out, else the work waits on its own branch.
+            let landing = ws.land_local(repo, base, head).map_err(git_error)?;
+            let mut out = json!({"worktree_id":wt_id, "worktree_path":wt, "merged": landing == Landing::Merged, "mode": "local", "base": base, "head": head});
+            if landing == Landing::ReadyToMerge {
+                out["ready_to_merge"] = json!(true);
+                out["branch"] = json!(branch.trim_start_matches("refs/heads/"));
+                out["message"] = json!(tamma_git::ready_to_merge_message(branch, base));
             }
-            git.cmd(repo)
-                .args(["merge", "--ff-only", head])
-                .run()
-                .map_err(git_error)?;
-            return Ok(
-                json!({"worktree_id":wt_id, "worktree_path":wt, "merged": true, "mode": "local", "base": base, "head": head}),
-            );
+            return Ok(out);
         }
         // A later binding change must never publish a PR for an unpushed branch.
         let push = req
@@ -524,6 +516,70 @@ mod tests {
             base_oid,
             head_oid,
         }
+    }
+
+    #[test]
+    fn local_merge_never_writes_in_the_checkout() {
+        let PrModeFixture {
+            _dir,
+            repo,
+            ws,
+            forge,
+            wt_id,
+            branch,
+            base_oid,
+            head_oid,
+            ..
+        } = setup_pr_mode();
+        let git = ws.git();
+        let short = branch.trim_start_matches("refs/heads/").to_owned();
+        let merge = || {
+            forge.perform(&EffectRequest {
+                repo_path: Some(repo.clone()),
+                project_id: "proj-1".into(),
+                base_branch: Some("refs/heads/main".into()),
+                worktree_id: Some(wt_id.clone()),
+                effect_key: "wf-pr-1:merge:g1".into(),
+                action_key: "effect:forge.pr.merge".into(),
+                workflow_id: "wf-pr-1".into(),
+                branch: Some(branch.clone()),
+                head: Some(head_oid.clone()),
+                title: "Ship feature".into(),
+                previous: Some(json!({"mode": "local"})),
+            })
+        };
+        std::fs::write(repo.join("README.md"), "unsaved\n").unwrap();
+        let untouched = |head: &str| {
+            assert_eq!(git.head(&repo).unwrap().as_deref(), Some(head));
+            assert_eq!(
+                std::fs::read_to_string(repo.join("README.md")).unwrap(),
+                "unsaved\n"
+            );
+            assert!(!repo.join("change.txt").exists());
+        };
+
+        // `main` is checked out in the person's checkout: the work waits on its branch.
+        let out = merge().unwrap();
+        assert_eq!(out["merged"], false, "{out}");
+        assert_eq!(out["ready_to_merge"], true);
+        assert_eq!(
+            out["message"],
+            format!(
+                "Your work is on branch {short}. Merge it into main when ready: git merge {short}"
+            )
+        );
+        untouched(&base_oid);
+
+        // Once nothing has `main` checked out, only its ref fast-forwards.
+        git.cmd(&repo)
+            .args(["checkout", "-q", "-b", "side"])
+            .run()
+            .unwrap();
+        let out = merge().unwrap();
+        assert_eq!(out["merged"], true, "{out}");
+        let main = git.resolve_commit(&repo, "refs/heads/main").unwrap().oid;
+        assert_eq!(main, head_oid);
+        untouched(&base_oid);
     }
 
     #[test]

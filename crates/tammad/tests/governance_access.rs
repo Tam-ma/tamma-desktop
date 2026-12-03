@@ -384,6 +384,39 @@ async fn non_desktop_pty_spawn_carries_agent_marker_and_strips_session_secrets()
     sup.shutdown();
 }
 
+/// A terminal never starts when the pre-launch seal of an unattended folder fails.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_failed_seal_refuses_the_terminal() {
+    let dir = tempfile::tempdir().unwrap();
+    let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+    pids.set_seal_hook(|| Err(std::io::Error::other("read-only folder")));
+    let sup = tamma_pty::PtySupervisor::new(tamma_pty::SupervisorConfig::default(), pids.clone());
+    let marker = dir.path().join("started");
+    let err = sup
+        .spawn(
+            dir.path().to_path_buf(),
+            tamma_pty::SpawnRequest {
+                argv: Some(vec![
+                    "/bin/sh".into(),
+                    "-c".into(),
+                    format!("touch '{}'", marker.display()),
+                ]),
+                env: vec![],
+                size: None,
+                workflow_id: None,
+                worktree_id: None,
+                user_opened: false,
+            },
+        )
+        .unwrap_err();
+    assert!(err.to_string().contains("unattended setup"), "{err}");
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert!(!marker.exists(), "the terminal must not have started");
+    assert!(pids.ever_registered() && pids.snapshot().is_empty());
+    sup.shutdown();
+}
+
 /// CLI change requests (`governance.dial.request`) create a pending approval card with Allow/Deny
 /// options; only a Desktop capability session can approve/apply or deny it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
