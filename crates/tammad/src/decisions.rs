@@ -1,5 +1,5 @@
 //! Local decision service. Credential operations and evaluation run on blocking workers.
-mod keychain;
+pub(crate) mod keychain;
 use crate::{
     ipc::{
         router::{params, ServerState},
@@ -134,6 +134,7 @@ impl DecisionService {
             .connectors
             .vault
             .clone()
+            .or_else(|| config.decision_vault.clone())
             .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
         Self {
             vault,

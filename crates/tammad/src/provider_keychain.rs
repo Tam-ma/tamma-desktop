@@ -6,7 +6,7 @@
 use tamma_providers::env_secrets::{keychain_unavailable, EnvSecretKey, EnvSecretStore};
 use tamma_providers::HubError;
 
-const SERVICE: &str = "app.tamma.desktop.provider-env";
+pub(crate) const SERVICE: &str = "app.tamma.desktop.provider-env";
 /// Windows Credential Manager keeps at most 2,560 bytes per entry, and values are stored as
 /// UTF-16: 1,280 characters.
 const WINDOWS_MAX_CHARS: usize = 1280;
@@ -40,6 +40,7 @@ impl ProviderKeychain {
     }
 
     fn entry(&self, key: &EnvSecretKey) -> Result<keyring::Entry, HubError> {
+        tamma_core::os_keychain::forbid_in_tests(SERVICE);
         keyring::Entry::new(SERVICE, &format!("{}/{}", self.scope, key.entry_name()))
             .map_err(|_| keychain_unavailable())
     }

@@ -5401,12 +5401,15 @@ name = "tammad"
 version = "0.1.25"
 dependencies = [
  "bytes",
+ "core-foundation 0.10.1",
  "futures-util",
  "hex",
  "if-addrs",
  "keyring",
  "mdns-sd",
  "notify",
+ "security-framework 3.7.0",
+ "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.10.9",

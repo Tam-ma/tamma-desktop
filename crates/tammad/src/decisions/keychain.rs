@@ -4,6 +4,8 @@ use tamma_connectors::{
     ConnectorError, Result,
 };
 use tamma_core::ErrorCode;
+/// The keychain service of the Fast-decisions (Jev) key; the account is the state-root scope.
+pub(crate) const SERVICE: &str = "app.tamma.desktop.jev";
 #[derive(Debug)]
 pub(super) struct Keychain(pub String);
 impl Keychain {
@@ -13,7 +15,8 @@ impl Keychain {
                 "invalid decision credential reference",
             ));
         }
-        keyring::Entry::new("app.tamma.desktop.jev", &self.0).map_err(error)
+        tamma_core::os_keychain::forbid_in_tests(SERVICE);
+        keyring::Entry::new(SERVICE, &self.0).map_err(error)
     }
 }
 fn error(e: keyring::Error) -> ConnectorError {

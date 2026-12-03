@@ -60,6 +60,9 @@ pub struct DaemonConfig {
     /// uses HTTPS unless TAMMA_CONNECTORS_OFFLINE=1; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
+    /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
+    /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
+    pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
     /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
     /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
     /// binds its provider hub, Git workspace and D4 governance when they are open.
@@ -185,6 +188,26 @@ impl DaemonConfig {
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
+        // A test binary never reaches the real keychain: its secrets stay in memory.
+        let test_harness = tamma_core::os_keychain::is_test_harness();
+        let env_secrets: Arc<dyn tamma_providers::env_secrets::EnvSecretStore> = if test_harness {
+            Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default())
+        } else {
+            // Accounts' secret variables live in the OS keychain, never in a file.
+            Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
+                state_root.path(),
+            ))
+        };
+        let sign_in_keychain: Arc<dyn tamma_providers::sign_ins::KeychainItems> = if test_harness {
+            Arc::new(tamma_providers::sign_ins::NoKeychainItems)
+        } else {
+            // Detecting existing sign-ins only checks that a keychain item exists.
+            Arc::new(tamma_providers::sign_ins::SystemKeychainItems)
+        };
+        let decision_vault = test_harness.then(|| {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        });
         DaemonConfig {
             decision_engine: None,
             store: StoreConfig::default(),
@@ -195,12 +218,8 @@ impl DaemonConfig {
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
             providers: tamma_providers::HubConfig {
-                // Accounts' secret variables live in the OS keychain, never in a file.
-                env_secrets: Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
-                    state_root.path(),
-                )),
-                // Detecting existing sign-ins only checks that a keychain item exists.
-                sign_in_keychain: Arc::new(tamma_providers::sign_ins::SystemKeychainItems),
+                env_secrets,
+                sign_in_keychain,
                 ..tamma_providers::HubConfig::for_state_root(&state_root)
             },
             // Placeholder registry on the config template; `tammad::start` always binds
@@ -212,6 +231,7 @@ impl DaemonConfig {
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
+            decision_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
@@ -450,12 +470,35 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     }
     if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
         service.attach_catalog(catalog);
-        if config.decision_engine.is_none() && service.has_consent() {
+        let load = config.decision_engine.is_none() && service.has_consent();
+        // Before the key is first read: Tamma's keychain items that other programs can read
+        // without a prompt are saved again for Tamma alone (macOS).
+        #[cfg(target_os = "macos")]
+        let resave = {
+            let jev = config.decision_vault.is_none() && config.connectors.vault.is_none();
+            let env = config.providers.env_secrets.backend() == "os-keychain";
+            let scope = {
+                use sha2::{Digest, Sha256};
+                hex::encode(Sha256::digest(
+                    config.state_root.path().as_os_str().as_encoded_bytes(),
+                ))
+            };
+            (jev || env).then_some(move || crate::keychain_acl::sweep_login(&scope, jev, env))
+        };
+        #[cfg(not(target_os = "macos"))]
+        let resave: Option<fn()> = None;
+        if load || resave.is_some() {
             let svc = service.clone();
-            if tokio::task::spawn_blocking(move || svc.initialize())
-                .await
-                .is_err()
-            {
+            let ran = tokio::task::spawn_blocking(move || {
+                if let Some(resave) = resave {
+                    resave();
+                }
+                if load {
+                    svc.initialize();
+                }
+            })
+            .await;
+            if ran.is_err() {
                 tracing::warn!("decision key unavailable");
             }
         }

@@ -52,7 +52,10 @@ impl Home {
         ambient.push(("HOME".into(), home.clone()));
         ambient.push(("USERPROFILE".into(), home));
         config.providers.ambient = tamma_providers::AmbientEnv::Fixed(ambient);
-        // Tests never touch the real system keychain.
+        // Tests never touch the real system keychain (the OS stores panic in a test binary).
+        config.decision_vault = Some(std::sync::Arc::new(
+            tamma_connectors::vault::MemoryVault::new(),
+        ));
         config.providers.env_secrets =
             std::sync::Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default());
         config.providers.sign_in_keychain =
