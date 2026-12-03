@@ -184,6 +184,31 @@ describe("main screens: every interactive control is named and tagged", () => {
     expect(problems).toEqual([]);
   });
 
+  it("Add project, before any project: the dialog button, the typed path field and its button", async () => {
+    await renderShell({ firstRun: true });
+    // No project yet: Welcome offers Add project (#243).
+    daemon.state.projects.splice(0, daemon.state.projects.length, ...daemon.state.projects.filter((p) => p.scratch));
+    flushSync();
+    const welcome = screen.getByTestId("welcome");
+    const pathField = await within(welcome).findByTestId("add-project-path");
+    const addPath = within(welcome).getByTestId("add-project-path-submit");
+    expect(within(welcome).getByTestId("add-project-prompt")).toBeInTheDocument();
+    expect(report("add project", welcome)).toEqual([]);
+    expect(pathField).toHaveAccessibleName(en["project.path.label"]);
+    expect(addPath).toHaveAccessibleName(en["project.path.add"]);
+    i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale("ar");
+      flushSync();
+      expect(pathField).toHaveAccessibleName(ar["project.path.label"]);
+      expect(addPath).toHaveAccessibleName(ar["project.path.add"]);
+      expect(report("add project (ar)", welcome)).toEqual([]);
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
+
   it("Settings, every page", async () => {
     await renderShell();
     const problems: string[] = [];
