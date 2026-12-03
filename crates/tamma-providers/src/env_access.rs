@@ -318,7 +318,15 @@ pub(crate) fn state_root_reach(
     state_root: &Path,
     read_roots: &[PathBuf],
 ) -> Reach {
-    let real_roots = [lexical(state_root), landing(state_root)];
+    // Every spelling of the root: as given, with links followed, and (on Windows) without a
+    // `\\?\` prefix. The daemon's root comes from `std::fs::canonicalize`, which gives
+    // `\\?\C:\…` there, while tool paths and canonical folders here are `C:\…`; the plain form
+    // matches them even when the root does not exist yet, so the floor never misses it.
+    let real_roots = [
+        lexical(state_root),
+        landing(state_root),
+        lexical(tamma_core::paths::simplified(state_root)),
+    ];
     let inside = |p: &PathBuf| real_roots.iter().any(|r| p.starts_with(r) && p != r);
     // The run's own folder when it lives inside the state root (a worktree or scratch folder).
     let own = place.project.map(landing).filter(inside);
@@ -1133,6 +1141,56 @@ mod tests {
         }
         assert_eq!(tool_path(r"\home\x", true, None), None);
         assert_eq!(tool_path(r"\\?\x", false, None), one(r"\\?\x"));
+    }
+
+    /// `std::fs::canonicalize` spells a Windows folder `\\?\C:\…`. A read root or state root
+    /// given that way is the same folder as its `C:\…` spelling: the run reads its evidence in
+    /// either spelling, and nothing else of Tamma's in either.
+    #[cfg(windows)]
+    #[test]
+    fn verbatim_windows_paths_name_the_same_folders() {
+        use std::path::{Component, Prefix};
+        let r = run("run-verbatim");
+        let verbatim = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let evidence = verbatim(&r.evidence);
+        assert!(
+            matches!(
+                evidence.components().next(),
+                Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::VerbatimDisk(_))
+            ),
+            "{}",
+            evidence.display()
+        );
+        let policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            read_roots: vec![evidence.clone()],
+            revisions: vec![r.base.into(), r.head.into()],
+            ..Default::default()
+        };
+        let file = |d: &Path| d.join("checks").join("implement-test.txt");
+        for q in [
+            read(&file(&evidence)),
+            read(&file(&r.evidence)),
+            req(
+                "Grep",
+                json!({"pattern": "failed", "path": evidence.to_string_lossy()}),
+            ),
+        ] {
+            assert!(runs(&policy, &r.wt, &q), "{:?}", q.input);
+        }
+        for q in [read(&file(&verbatim(&r.other))), read(&verbatim(&r.store))] {
+            assert!(policy.refused(Some(&r.wt), &q), "{:?}", q.input);
+            assert!(!runs(&policy, &r.wt, &q), "{:?}", q.input);
+        }
+        // A `\\?\` state root that does not exist yet still covers its plain spelling.
+        let missing = r.state.join("not-yet");
+        let root = PathBuf::from(format!(r"\\?\{}", missing.display()));
+        let place = Place {
+            project: Some(&r.wt),
+            cwd: Some(&r.wt),
+        };
+        let store = read(&missing.join("workflows.sqlite"));
+        assert_eq!(state_root_reach(&store, place, &root, &[]), Reach::Refuse);
     }
 
     /// A repo whose config names a text conversion or external diff program: plain git diff,

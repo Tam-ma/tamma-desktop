@@ -789,13 +789,20 @@ impl ReadPolicy {
     /// do not hold the turn's root, and that hold only plain files (each with one name) and
     /// folders. A root with anything else in it (a link, a second name for some other file,
     /// a device) is left out whole, so nothing reached through it is read.
+    ///
+    /// Each root comes back in the canonical spelling every other path here is compared in.
+    /// On Windows a root may be given in the `\\?\C:\…` form `std::fs::canonicalize` returns;
+    /// it is the same folder as `C:\…`, so both spellings are kept as that one folder. Any
+    /// other difference from the canonical path (a link, `..`, a short name) drops the root.
     fn readable_roots(&self, root: &Path) -> Vec<PathBuf> {
         self.read_roots
             .iter()
-            .filter(|r| r.is_absolute() && clean_tree(r))
-            .filter(|r| tamma_core::paths::canonicalize(r).is_ok_and(|c| &c == *r))
-            .filter(|r| !root.starts_with(r))
-            .cloned()
+            .filter(|r| r.is_absolute())
+            .filter_map(|r| {
+                let real = tamma_core::paths::canonicalize(r).ok()?;
+                (real == tamma_core::paths::simplified(r)).then_some(real)
+            })
+            .filter(|r| clean_tree(r) && !root.starts_with(r))
             .collect()
     }
 
