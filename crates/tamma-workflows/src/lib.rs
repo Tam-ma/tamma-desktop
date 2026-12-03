@@ -58,6 +58,8 @@ pub mod watch;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};
+/// Whether a principal is Tamma itself, a schedule or an agent rather than the person.
+pub use requirements::driver::is_agent_principal;
 pub use service::{
     Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, WorktreeWorkflowLink, FAULT_POINTS,
 };

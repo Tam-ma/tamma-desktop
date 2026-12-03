@@ -13,6 +13,8 @@ pub mod agent_pids;
 pub mod command;
 pub mod error;
 pub mod event;
+pub mod homes;
+pub mod origin;
 pub mod paths;
 pub mod protocol;
 pub mod redact;

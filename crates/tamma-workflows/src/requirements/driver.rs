@@ -142,12 +142,20 @@ enum WorkAfter {
 
 /// One answer to a wait (see [`Workflows::requirements_answer`]).
 #[derive(Debug)]
+/// Who wrote a chat message: whether it is the person, and the device they wrote it on.
+pub(crate) struct ChatAuthor {
+    pub person: bool,
+    pub device: Option<String>,
+}
+
 struct AnswerInput<'a> {
     choice: &'a str,
     answers: Vec<Answer>,
     note: Option<String>,
     change: Option<String>,
     by: &'a str,
+    /// The computer or phone the answer came from.
+    on_device: Option<String>,
     command_id: Option<&'a str>,
     held: Option<&'a str>,
 }
@@ -201,7 +209,7 @@ struct RouteParams {
 
 /// Principals that are never the person: Tamma itself, schedules and agents. They cannot
 /// answer a requirements question (an agent never answers its own `await_human`).
-pub(crate) fn is_agent_principal(principal: &str) -> bool {
+pub fn is_agent_principal(principal: &str) -> bool {
     crate::orc::parse_principal(principal).is_some()
         || ["schedule:", "agent:", "requirements", "tamma:"]
             .iter()
@@ -1045,6 +1053,8 @@ impl Workflows {
                         row.pending_choice = Some(policy::CHOICE_APPROVE.into());
                         row.choice_at_ms = Some(now_ms);
                         row.answered_by = Some("automation".into());
+                        // No computer answered this round; an earlier person's device is stale.
+                        row.answered_on_device_id = None;
                         event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_APPROVE, "answeredBy": "automation", "answers": 0}))?;
                     }
                 }
@@ -1262,6 +1272,7 @@ impl Workflows {
                 note,
                 change,
                 by: "person",
+                on_device: self.device_of(principal),
                 command_id: p.command_id.as_deref(),
                 held: None,
             },
@@ -1292,6 +1303,7 @@ impl Workflows {
             note,
             change,
             by,
+            on_device,
             command_id,
             held,
         } = answer;
@@ -1368,6 +1380,7 @@ impl Workflows {
             row.choice_at_ms = Some(now_ms);
             row.choice_command_id = command_id.map(str::to_owned);
             row.answered_by = Some(by.into());
+            row.answered_on_device_id.clone_from(&on_device);
             row.updated_at_ms = now_ms;
             store::save(tx, &row)?;
             store::save_data(tx, run_id, &data)?;
@@ -1375,7 +1388,8 @@ impl Workflows {
                 tx,
                 "REQUIREMENTS.RUN.ANSWERED",
                 &row,
-                json!({"waitId": wait_id, "choice": choice, "answeredBy": by, "answers": count}),
+                json!({"waitId": wait_id, "choice": choice, "answeredBy": by,
+                       "answeredOnDeviceId": on_device, "answers": count}),
             )?;
             Ok(json!({"run_id": run_id, "replayed": false}))
         })
@@ -1697,7 +1711,7 @@ impl Workflows {
         orc_id: &str,
         message_id: &str,
         text: &str,
-        person: bool,
+        author: ChatAuthor,
         command_id: Option<&str>,
         normalized: &Value,
     ) -> Result<Option<Value>> {
@@ -1719,7 +1733,7 @@ impl Workflows {
             ChatRoute::Ask
         };
         let mut answered = false;
-        let (reply, route_name) = if !person {
+        let (reply, route_name) = if !author.person {
             (
                 "Tamma is waiting for the person's answers in this thread, so this message was not taken as an answer.".to_owned(),
                 "refused",
@@ -1732,6 +1746,7 @@ impl Workflows {
                 note: None,
                 change: None,
                 by: "person",
+                on_device: author.device.clone(),
                 command_id: Some(message_id),
                 held: None,
             };
@@ -1788,7 +1803,7 @@ impl Workflows {
                     Some(Value::Array(a)) => a,
                     _ => Vec::new(),
                 };
-                held.push(json!({"message_id": message_id, "text": text, "person": person}));
+                held.push(json!({"message_id": message_id, "text": text, "person": author.person}));
                 data.held_message = Some(Value::Array(held));
                 store::save_data(tx, &row.run_id, &data)?;
             }
@@ -1901,6 +1916,7 @@ impl Workflows {
                     note: if approve { None } else { clipped.clone() },
                     change: if approve { clipped } else { None },
                     by: "person",
+                    on_device: self.device_of(principal),
                     command_id: Some(&p.message_id),
                     held: Some(&p.message_id),
                 },
