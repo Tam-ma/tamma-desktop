@@ -320,6 +320,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+      # Tamma drops folders other accounts can change from the PATH it gives the programs it
+      # starts. The runner's tool cache is one (under C:\, Authenticated Users may modify it),
+      # so the fake provider's `python` and the fixture checks' `node` run from per-user copies,
+      # as a person's installs in Program Files or their profile would.
+      - name: Run node and python from per-user folders
+        shell: pwsh
+        run: |
+          foreach ($tool in 'node', 'python') {
+            $from = Split-Path (Get-Command $tool).Source
+            # Already in the runner's profile: nothing to copy.
+            if ($from -like "$env:USERPROFILE*") { continue }
+            $to = Join-Path $env:LOCALAPPDATA "Tamma CI\$tool"
+            Copy-Item $from $to -Recurse
+            $to >> $env:GITHUB_PATH
+          }
       - name: Format, Clippy & Test (incl. live socket round-trip)
         working-directory: apps/desktop/src-tauri
         run: |
