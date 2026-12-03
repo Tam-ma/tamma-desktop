@@ -367,6 +367,7 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
     // Restart while both wait: nothing moves on its own.
     drop(wf);
     let wf = f.open();
+    wf.set_local_device(Arc::new(|| Some("dev-here".to_owned())));
     wf.devruns_resume(json!({})).unwrap();
     assert_eq!(get(&wf, &coding_id)["waiting_for"], "debug");
     let child_id = child["run_id"].as_str().unwrap().to_owned();
@@ -394,6 +395,9 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
 
     let child = get(&wf, &child_id);
     assert_eq!(child["status"], "completed", "{child}");
+    // The person answered on this computer.
+    assert_eq!(child["answered_by"], "person");
+    assert_eq!(child["answered_on_device_id"], "dev-here");
     let coding_run = get(&wf, &coding_id);
     assert_eq!(coding_run["status"], "completed", "{coding_run}");
     assert_eq!(coding_run["answered_by"], "debug_handoff");

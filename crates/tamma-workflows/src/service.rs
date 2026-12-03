@@ -307,6 +307,8 @@ pub struct Workflows {
     pub(crate) requirements_cancels_in_flight: Mutex<HashMap<String, bool>>,
     /// The Brain's `desktop-debug` and `desktop-coding` backends (installed when signed in).
     pub(crate) dev_brain: Mutex<Vec<Arc<dyn crate::devruns::DevBackend>>>,
+    /// This computer's device id, for answers given here (installed by the host).
+    local_device: Mutex<Option<tamma_core::origin::LocalDeviceId>>,
 }
 
 impl std::fmt::Debug for Workflows {
@@ -353,7 +355,19 @@ impl Workflows {
             requirements_brain: Mutex::new(None),
             requirements_cancels_in_flight: Mutex::new(HashMap::new()),
             dev_brain: Mutex::new(Vec::new()),
+            local_device: Mutex::new(None),
         })
+    }
+
+    /// Installs how to read this computer's device id, recorded with answers given here.
+    pub fn set_local_device(&self, local: tamma_core::origin::LocalDeviceId) {
+        *lock(&self.local_device) = Some(local);
+    }
+
+    /// The device an action by `principal` came from (see [`tamma_core::origin::device_of`]).
+    pub(crate) fn device_of(&self, principal: &str) -> Option<String> {
+        let local = lock(&self.local_device).clone();
+        tamma_core::origin::device_of(principal, local.as_ref())
     }
 
     pub fn set_peer_transport(&self, transport: Arc<dyn crate::orc::peer::PeerTransport>) {

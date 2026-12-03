@@ -1241,8 +1241,14 @@ impl Threads {
 
     // -------------------------------------------------------------- approvals
 
-    pub(crate) fn thread_respond(&self, raw: Value, _principal: &str) -> Result<Value> {
+    pub(crate) fn thread_respond(&self, raw: Value, principal: &str) -> Result<Value> {
         let normalized = raw.clone();
+        let answered_by = if tamma_workflows::is_agent_principal(principal) {
+            "tamma"
+        } else {
+            "person"
+        };
+        let on_device = self.device_of(principal);
         let p: RespondParams = parse(raw)?;
         if !matches!(p.decision.as_str(), "approve" | "reject") {
             return Err(ThreadsError::invalid("decision must be approve or reject"));
@@ -1286,12 +1292,21 @@ impl Threads {
             let mut row = load_thread(tx, &thread_id)?;
             let resolved = if p.decision == "approve" { "approved" } else { "rejected" };
             tx.execute(
-                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4 WHERE approval_id = ?1",
-                params![approval_id, resolved, p.response.as_deref().map(|r| clip(r, 2000)), now()],
+                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4,
+                    answered_by = ?5, answered_on_device_id = ?6 WHERE approval_id = ?1",
+                params![
+                    approval_id,
+                    resolved,
+                    p.response.as_deref().map(|r| clip(r, 2000)),
+                    now(),
+                    answered_by,
+                    on_device
+                ],
             )?;
             ev(
                 "THREAD.APPROVAL.RESOLVED",
-                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved}),
+                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved,
+                       "answeredBy": answered_by, "answeredOnDeviceId": on_device}),
             )
             .tag("threadId", &thread_id)
             .tag("projectId", &row.project_id)

@@ -1311,3 +1311,39 @@ fn a_cancel_the_server_missed_is_sent_again_and_brain_waits_are_never_automated(
         .iter()
         .any(|r| r.contains("\"respond\"")));
 }
+
+#[test]
+fn an_answer_records_the_computer_or_phone_it_came_from() {
+    for (principal, expected) in [("device:phone-1", "phone-1"), ("local:test", "dev-here")] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        wf.set_local_device(Arc::new(|| Some("dev-here".to_owned())));
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+        );
+        let (_, run) = start(&wf, "Let people export invoices");
+        let r = get(&wf, &run);
+        let answers: Vec<Value> = r["wait"]["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| json!({"question_id": q["id"], "answer": "CSV"}))
+            .collect();
+        wf.requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+            principal,
+        )
+        .unwrap();
+        let answered = events(&h, "REQUIREMENTS.RUN.ANSWERED");
+        assert_eq!(answered.len(), 1);
+        assert_eq!(answered[0].payload["answeredBy"], "person");
+        assert_eq!(
+            answered[0].payload["answeredOnDeviceId"], expected,
+            "{principal}"
+        );
+    }
+}
