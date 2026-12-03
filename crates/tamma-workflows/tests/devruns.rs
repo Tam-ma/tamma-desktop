@@ -1358,14 +1358,17 @@ fn an_issue_cycles_coding_child_runs_here_from_the_step_it_was_spawned_at() {
         panic!("not a step");
     };
     let (status, token) = wf
-        .devrun_run_child(DevChild {
-            start: start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
-            remote_run_id: "run-1-coding-2".into(),
-            token: spawned.token,
-            stage_id,
-            step_seq,
-            brief,
-        })
+        .devrun_run_child(
+            DevChild {
+                start: start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+                remote_run_id: "run-1-coding-2".into(),
+                token: spawned.token,
+                stage_id,
+                step_seq,
+                brief,
+            },
+            &|| false,
+        )
         .unwrap();
     assert_eq!(status, "completed");
     assert!(!token.is_empty());
@@ -1410,14 +1413,17 @@ fn spawn_child(
         panic!("not a step");
     };
     *brain.inject.lock().unwrap() = Some(inject);
-    wf.devrun_run_child(DevChild {
-        start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
-        remote_run_id: remote.into(),
-        token: spawned.token,
-        stage_id,
-        step_seq,
-        brief,
-    })
+    wf.devrun_run_child(
+        DevChild {
+            start: start_spec(f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+            remote_run_id: remote.into(),
+            token: spawned.token,
+            stage_id,
+            step_seq,
+            brief,
+        },
+        &|| false,
+    )
 }
 
 fn child_run(wf: &Workflows, remote: &str) -> Value {
@@ -1492,7 +1498,7 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
     assert_eq!(child_run(&wf, "run-1-coding-3")["outcome_code"], "unknown");
 
     // A step this computer cannot name is never run: the run halts.
-    let (status, _) = spawn_child(
+    let err = spawn_child(
         &f,
         &wf,
         &brains[1],
@@ -1504,11 +1510,42 @@ fn codes_and_ids_from_tamma_ai_reach_events_only_when_they_are_closed_values() {
             round: 0,
         }),
     )
-    .unwrap();
-    assert_eq!(status, "halted");
+    .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.LOST"));
     assert_eq!(
         child_run(&wf, "run-1-coding-4")["outcome_code"],
         "protocol_error"
     );
     assert_no_leaks(&f.h, &["/home/dev", "secret.rs", "Bad "]);
+}
+
+#[test]
+fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts() {
+    use tamma_workflows::devruns::DevChild;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let child = |stage: &str| DevChild {
+        start: start_spec(&f, Kind::Coding, Some(vec!["cargo".into(), "test".into()])),
+        remote_run_id: "run-1-coding-2".into(),
+        token: "tok".into(),
+        stage_id: stage.into(),
+        step_seq: 1,
+        brief: BRIEF_MARKER.into(),
+    };
+    let err = wf
+        .devrun_run_child(child("/home/dev/shop/secret.rs"), &|| false)
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.PROTOCOL"));
+    let err = wf.devrun_run_child(child("design"), &|| true).unwrap_err();
+    assert_eq!(err.stable_code(), Some("DEVRUN.CHILD.STOPPED"));
+    assert!(devruns(&wf).is_empty(), "nothing was recorded");
+    assert!(f.agent.calls().is_empty(), "no step ran");
+    assert!(!f
+        .h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|e| e.event_type.starts_with("DEVRUN.")));
 }
