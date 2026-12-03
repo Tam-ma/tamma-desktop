@@ -127,6 +127,14 @@ pub struct Suspension {
     /// in, budget, approval, a role or tier rule), which never resumes on its own.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub waiting_on: Vec<String>,
+    /// [`SWITCH_OFFERED`]: this offer's id. Accepting names it, so only the offer the person
+    /// saw is taken; the same offer made again (another message while it stands) keeps it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer_id: Option<String>,
+    /// [`SWITCH_OFFERED`]: the stopped turn's output cap, so accepting checks the offered
+    /// account's budget the way that turn would have.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<u64>,
 }
 
 /// Per-workflow routing state.
@@ -560,7 +568,10 @@ pub const SWITCH_OFFERED: &str = "switch_offered";
 #[serde(deny_unknown_fields)]
 pub struct AcceptSwitchSpec {
     pub workflow_id: String,
+    /// The offer's id (`quota.switch_to.offer_id`): only that offer is taken.
+    pub offer_id: String,
     pub instance_id: String,
+    /// The offered model; missing is the empty model, never "any".
     #[serde(default)]
     pub model: Option<String>,
 }
@@ -1191,6 +1202,8 @@ fn suspension(
         decisions: decisions.to_vec(),
         at_ms: now,
         waiting_on,
+        offer_id: None,
+        max_output_tokens: None,
     }
 }
 
@@ -1734,7 +1747,7 @@ impl HubState {
             });
         let started_here = start.is_some();
 
-        let outcome = if let Some(pos) = start {
+        let mut outcome = if let Some(pos) = start {
             let d = &plain[pos];
             match current {
                 Some(c) if c.position == pos => Outcome::Kept {
@@ -1897,6 +1910,30 @@ impl HubState {
                 .preferred(plain.iter())
                 .or_else(|| plain.iter().find(|d| d.hard_eligible()))
             {
+                // Tamma's chat on its first turn, with a used-up account ranked ahead: the same
+                // offer as when it was already on that account; the person decides.
+                Some(d)
+                    if inp.offer_switch
+                        && plain[..d.position]
+                            .iter()
+                            .any(|x| quota_exclusion(x).is_some()) =>
+                {
+                    let out = plain[..d.position]
+                        .iter()
+                        .find(|x| quota_exclusion(x).is_some())
+                        .map(sel_of);
+                    Outcome::Suspended {
+                        suspension: suspension(
+                            SWITCH_OFFERED,
+                            &chain.id,
+                            &plain,
+                            Some(sel_of(d)),
+                            now,
+                        ),
+                        newly: !was_suspended,
+                        blocked: out,
+                    }
+                }
                 Some(d) => Outcome::Switched(SwitchInfo {
                     from: None,
                     to: Some(sel_of(d)),
@@ -1915,6 +1952,24 @@ impl HubState {
                 },
             }
         };
+
+        if let Outcome::Suspended {
+            suspension: offer,
+            blocked,
+            ..
+        } = &mut outcome
+        {
+            if offer.reason == SWITCH_OFFERED {
+                offer.max_output_tokens = inp.max_output_tokens;
+                let same = prev
+                    .as_ref()
+                    .filter(|r| r.current.as_ref() == blocked.as_ref())
+                    .and_then(|r| r.suspended.as_ref())
+                    .filter(|p| p.reason == SWITCH_OFFERED && p.proposed == offer.proposed)
+                    .and_then(|p| p.offer_id.clone());
+                offer.offer_id = Some(same.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()));
+            }
+        }
 
         // A turn pinned from the message box is a one-off: it never becomes the conversation's
         // route, so the next unpinned turn re-resolves the configured order (and the pick
@@ -2011,7 +2066,7 @@ impl HubState {
         account: &str,
         window: Option<String>,
         resets_at_ms: Option<i64>,
-        switch_to: Option<&Selection>,
+        switch_to: Option<(&Selection, &str)>,
         now: i64,
     ) -> Value {
         let inst = self.registry.get(account);
@@ -2032,7 +2087,7 @@ impl HubState {
             "window_word": crate::limits::usage_window_word(window.as_deref(), kind),
             "resets_at_ms": resets_at_ms,
             "message": crate::limits::out_of_usage_sentence(&provider, window.as_deref(), kind, resets_at_ms, now),
-            "switch_to": switch_to.map(|t| json!({"instance_id": t.instance_id, "model": t.model, "position": t.position})),
+            "switch_to": switch_to.map(|(t, offer_id)| json!({"instance_id": t.instance_id, "model": t.model, "position": t.position, "offer_id": offer_id})),
         })
     }
 
@@ -2064,7 +2119,12 @@ impl HubState {
             })?;
         let (window, resets_at) = quota_exclusion(out)?;
         let offer = (suspension.reason == SWITCH_OFFERED)
-            .then_some(suspension.proposed.as_ref())
+            .then(|| {
+                suspension
+                    .proposed
+                    .as_ref()
+                    .zip(suspension.offer_id.as_deref())
+            })
             .flatten();
         Some(self.quota_notice(
             &e.workflow_id,
@@ -3998,8 +4058,8 @@ impl ProviderHub {
     }
 
     /// Whether work waiting on these accounts (a suspension's `waiting_on`) may try again now:
-    /// one of them can run — no limit holds it back, or its reset time passed and it has no
-    /// quiet usage read (so routing will try it once). Unknown, removed, signed-out or disabled
+    /// one of them can run — no limit holds it back, or routing will try it once now
+    /// ([`crate::usage::HardBlock::recovery_trial_due`]). Unknown, removed, signed-out or disabled
     /// accounts never count. Call after [`ProviderHub::recheck_stale`] so readings are fresh.
     pub fn ready_to_resume(&self, accounts: &[String]) -> bool {
         let inner = self.lock();
@@ -4019,13 +4079,7 @@ impl ProviderHub {
             }
             match &u.hard_block {
                 None => true,
-                Some(b) => {
-                    b.resets_at_ms.is_some_and(|r| r <= now)
-                        && u.probe_supported == Some(false)
-                        && b.last_trial_ms.zip(b.resets_at_ms).is_none_or(|(t, r)| {
-                            t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
-                        })
-                }
+                Some(b) => b.recovery_trial_due(u.probe_supported, now),
             }
         })
     }
@@ -5128,29 +5182,36 @@ impl ProviderHub {
             HubError::conflict(detail.to_owned())
                 .with_data(json!({"reason": "switch_offer_changed"}))
         };
-        let route = {
+        // The offer this conversation stands on, when it is the one the person saw (its id,
+        // account and exact model): the account it offers and the stopped turn's output cap.
+        let standing =
+            |route: Option<&WorkflowRoute>| -> Result<(Selection, Option<u64>), HubError> {
+                let offer = route
+                    .and_then(|r| r.suspended.as_ref())
+                    .filter(|s| s.reason == SWITCH_OFFERED)
+                    .ok_or_else(|| {
+                        changed("No account switch is waiting for this conversation.")
+                    })?;
+                let offered = offer.proposed.clone().ok_or_else(|| {
+                    changed("No account switch is waiting for this conversation.")
+                })?;
+                if offer.offer_id.as_deref() != Some(spec.offer_id.as_str())
+                    || !offered.instance_id.eq_ignore_ascii_case(&spec.instance_id)
+                    || spec.model.as_deref().unwrap_or("") != offered.model
+                {
+                    return Err(changed(
+                        "Tamma now offers a different account; check the latest message.",
+                    ));
+                }
+                Ok((offered, offer.max_output_tokens))
+            };
+        let request = {
             let inner = self.lock();
-            inner.state.routes.get(&spec.workflow_id).cloned()
+            let route = inner.state.routes.get(&spec.workflow_id);
+            standing(route)?;
+            route.map(|r| r.request.clone())
         };
-        let Some(route) = route else {
-            return Err(changed(
-                "No account switch is waiting for this conversation.",
-            ));
-        };
-        let offered = route
-            .suspended
-            .as_ref()
-            .filter(|s| s.reason == SWITCH_OFFERED)
-            .and_then(|s| s.proposed.clone())
-            .ok_or_else(|| changed("No account switch is waiting for this conversation."))?;
-        if !offered.instance_id.eq_ignore_ascii_case(&spec.instance_id)
-            || spec.model.as_ref().is_some_and(|m| *m != offered.model)
-        {
-            return Err(changed(
-                "Tamma now offers a different account; check the latest message.",
-            ));
-        }
-        let fallback = self.default_chain(&route.request);
+        let fallback = request.as_ref().and_then(|r| self.default_chain(r));
         let now = self.now();
         let mut guard = self.lock();
         let inner = &mut *guard;
@@ -5159,6 +5220,19 @@ impl ProviderHub {
                 "workflow `{}` has a live attempt; switch when it ends",
                 spec.workflow_id
             )));
+        }
+        // Checked again under this lock: a turn may have ended or replaced the offer while the
+        // lock was released.
+        let Some(route) = inner.state.routes.get(&spec.workflow_id).cloned() else {
+            return Err(changed(
+                "No account switch is waiting for this conversation.",
+            ));
+        };
+        let (offered, max_output_tokens) = standing(Some(&route))?;
+        if request.as_ref() != Some(&route.request) {
+            return Err(changed(
+                "Tamma now offers a different account; check the latest message.",
+            ));
         }
         let none = BTreeSet::new();
         let input = EpisodeInput {
@@ -5170,7 +5244,7 @@ impl ProviderHub {
             task: &route.task,
             project_id: route.project_id.as_deref(),
             input_tokens: 0,
-            max_output_tokens: None,
+            max_output_tokens,
             budget_excluded: &none,
             manual: None,
             start_at: None,

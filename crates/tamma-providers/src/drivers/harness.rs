@@ -176,7 +176,16 @@ pub(crate) fn run_bounded(
 /// text; routing consumes the resulting [`ErrorKind`].
 pub fn classify_text(text: &str) -> ProviderError {
     let t = text.to_ascii_lowercase();
-    let kind = if t.contains("usage limit")
+    // Context overflow first: "You've hit your context limit" is not a plan limit.
+    let kind = if t.contains("prompt is too long")
+        || t.contains("context length")
+        || t.contains("context window")
+        || t.contains("context limit")
+        || t.contains("maximum context")
+        || t.contains("too many tokens")
+    {
+        ErrorKind::ContextOverflow
+    } else if t.contains("usage limit")
         || t.contains("limit reached")
         // Claude Code: "You've hit your limit · resets 5am", "You've hit your weekly limit".
         || (t.contains("hit your") && t.contains("limit") && !t.contains("rate limit"))
@@ -205,14 +214,6 @@ pub fn classify_text(text: &str) -> ProviderError {
         || t.contains("401")
     {
         ErrorKind::AuthExpired
-    } else if t.contains("prompt is too long")
-        || t.contains("context length")
-        || t.contains("context window")
-        || t.contains("context limit")
-        || t.contains("maximum context")
-        || t.contains("too many tokens")
-    {
-        ErrorKind::ContextOverflow
     } else {
         ErrorKind::Unknown
     };
@@ -240,17 +241,28 @@ fn u64_at(v: &Value, key: &str) -> u64 {
     v.get(key).and_then(Value::as_u64).unwrap_or(0)
 }
 
-/// A whole reply that is only Claude Code's plan-limit notice ("Claude AI usage limit
-/// reached|…", "You've hit your weekly limit · resets …", "You're out of extra usage …").
+/// A whole reply that is exactly one of Claude Code's single-line plan-limit notices
+/// ("Claude AI usage limit reached|1890000000", "You've hit your weekly limit · resets …",
+/// "You're out of extra usage · resets …", "5-hour limit reached ∙ resets 3pm"). Anything
+/// else (a sentence that goes on, a quoted banner, "your context limit") is a reply.
 pub fn is_claude_limit_notice(text: &str) -> bool {
     static NOTICE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = NOTICE.get_or_init(|| {
-        regex::Regex::new(
-            r"(?i)^\s*(?:claude ai usage limit reached|you(?:'|\x{2019})ve hit your (?:[\w-]+ )?limit|you(?:'|\x{2019})re out of (?:extra )?usage|(?:5-hour|weekly|session|opus|sonnet) limit reached)",
-        )
+        const PLAN: &str = "(?:5-hour|five-hour|session|weekly|daily|monthly|opus|sonnet|usage|plan|extra)";
+        regex::Regex::new(&format!(
+            r"(?i)^\s*(?:claude ai usage limit reached(?:\|\d{{9,13}})?|(?:you(?:'|\x{{2019}})ve hit your (?:{PLAN} )?limit|you(?:'|\x{{2019}})re out of (?:extra )?usage|{PLAN} limit reached)(?:\s*[\x{{b7}}\x{{2219}}\x{{2022}}|\x{{2013}}\x{{2014}}-]\s*resets\s[\w ,:./()+-]{{1,60}})?)\.?\s*$"
+        ))
         .expect("static Claude limit pattern")
     });
-    text.len() <= 600 && re.is_match(text)
+    text.len() <= 200 && !text.trim().contains('\n') && re.is_match(text)
+}
+
+/// The error for a plan-limit notice. The reply text never becomes the message.
+pub fn claude_limit_notice_error(text: &str) -> ProviderError {
+    let mut e = classify_text(text);
+    e.kind = ErrorKind::QuotaExhausted;
+    e.message = "Claude reported a usage limit".into();
+    e
 }
 
 /// Parses Claude Code's `--output-format json` result object.
@@ -317,6 +329,12 @@ pub fn claude_result_model(v: &Value) -> Option<String> {
 
 /// Maps one Claude `result` object (single-shot JSON or the final `stream-json` frame).
 pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError> {
+    claude_result_after(v, false)
+}
+
+/// [`claude_result_from_value`] for a turn that may already have seen a rejected
+/// `rate_limit_event`; then the event, not the reply text, decides (see the Claude driver).
+pub fn claude_result_after(v: &Value, rejected: bool) -> Result<TurnOutcome, ProviderError> {
     let text = v.get("result").and_then(Value::as_str).unwrap_or_default();
     if v.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
         let detail = if text.is_empty() {
@@ -336,9 +354,15 @@ pub fn claude_result_from_value(v: &Value) -> Result<TurnOutcome, ProviderError>
         };
         return Err(classify_text(&detail));
     }
-    // Claude Code may send its plan-limit notice as an ordinary reply.
-    if is_claude_limit_notice(text) {
-        return Err(classify_text(text));
+    // Claude Code may send its plan-limit notice as an ordinary reply. The model wrote
+    // nothing then; a reply with output tokens is the model's own text.
+    let no_output = v
+        .pointer("/usage/output_tokens")
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+        == 0;
+    if !rejected && no_output && is_claude_limit_notice(text) {
+        return Err(claude_limit_notice_error(text));
     }
     let usage = v.get("usage").cloned().unwrap_or(Value::Null);
     let cost = v
@@ -735,6 +759,7 @@ mod tests {
 
     #[test]
     fn claude_limit_notices_are_out_of_quota() {
+        crate::limits::set_local_zone_name(Some("America/New_York"));
         for text in [
             "You've hit your limit \u{b7} resets 5am (America/New_York)",
             "You\u{2019}ve hit your weekly limit \u{b7} resets Dec 5, 4:59am",
@@ -751,6 +776,7 @@ mod tests {
             let e = claude_result_from_value(&v).unwrap_err();
             assert_eq!(e.kind, ErrorKind::QuotaExhausted, "{text}");
             assert!(e.resets_at_ms.is_some(), "{text}");
+            assert_eq!(e.message, "Claude reported a usage limit", "{text}");
         }
         assert_eq!(
             classify_text("You've hit your weekly limit")
@@ -766,6 +792,39 @@ mod tests {
             classify_text("You've hit your rate limit").kind,
             ErrorKind::RateLimited
         );
+    }
+
+    #[test]
+    fn replies_that_mention_a_limit_stay_replies() {
+        let replies = [
+            "You've hit your context limit because the prompt includes the lockfile. Trim it and retry.",
+            "You've hit your weekly limit \u{2014} that's the notice Claude Code prints when the plan runs out.",
+            "You've hit your rate limit on the GitHub API; add a token.",
+            "You've hit your context limit",
+            "> You've hit your weekly limit \u{b7} resets 5am",
+            "You've hit your limit \u{b7} resets 5am\nThen I checked the logs.",
+        ];
+        for text in replies {
+            assert!(!is_claude_limit_notice(text), "{text}");
+            // Neither as a bare reply nor with output tokens is it a limit.
+            for v in [
+                serde_json::json!({"type": "result", "is_error": false, "result": text}),
+                serde_json::json!({"type": "result", "is_error": false, "result": text,
+                    "usage": {"output_tokens": 40}}),
+            ] {
+                assert_eq!(claude_result_from_value(&v).unwrap().output, text);
+            }
+        }
+        assert_eq!(classify_text(replies[0]).kind, ErrorKind::ContextOverflow);
+        // The exact notice the model wrote itself (it has output tokens) is a reply too.
+        let v = serde_json::json!({"type": "result", "is_error": false,
+            "result": "You've hit your weekly limit", "usage": {"output_tokens": 7}});
+        assert!(claude_result_from_value(&v).is_ok());
+        // A rejected rate_limit_event decides instead of the text.
+        let v = serde_json::json!({"type": "result", "is_error": false,
+            "result": "You've hit your weekly limit"});
+        assert!(claude_result_after(&v, true).is_ok());
+        assert!(claude_result_after(&v, false).is_err());
     }
 
     #[test]

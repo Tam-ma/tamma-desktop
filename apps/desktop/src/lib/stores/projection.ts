@@ -217,12 +217,16 @@ export function parseQuotaOffer(v: unknown): ChatQuotaOffer | null {
   if (!workflowId || !accountId) return null;
   const to = q["switch_to"] && typeof q["switch_to"] === "object" ? (q["switch_to"] as Payload) : null;
   const instanceId = to ? str(to, "instance_id") : null;
+  const offerId = to ? str(to, "offer_id") : null;
   return {
     workflowId,
     accountId,
     window: str(q, "window"),
     resetsAt: num(q, "resets_at_ms"),
-    switchTo: instanceId ? { instanceId, model: (to && typeof to["model"] === "string" ? to["model"] : "") as string } : null,
+    switchTo:
+      instanceId && offerId
+        ? { offerId, instanceId, model: (to && typeof to["model"] === "string" ? to["model"] : "") as string }
+        : null,
   };
 }
 

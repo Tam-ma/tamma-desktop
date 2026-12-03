@@ -31,7 +31,8 @@ use crate::driver::{
     ProviderError, TurnEvent, TurnExecutionContext, TurnOutcome, TurnRequest, UserQuestionRequest,
 };
 use crate::drivers::harness::{
-    classify_text, claude_result_from_value, claude_usage, safe_token, HarnessDriver, HarnessSpec,
+    classify_text, claude_limit_notice_error, claude_result_after, claude_usage,
+    is_claude_limit_notice, safe_token, HarnessDriver, HarnessSpec,
 };
 use crate::ids::DriverKind;
 use crate::mcp_config::{mcp_servers_json, merge_servers, validate_servers, McpConfigFile};
@@ -379,12 +380,7 @@ pub(crate) fn with_rejection(
         {
             e
         }
-        Ok(o)
-            if o.output.len() <= 600
-                && classify_text(&o.output).kind == ErrorKind::QuotaExhausted =>
-        {
-            classify_text(&o.output)
-        }
+        Ok(o) if is_claude_limit_notice(&o.output) => claude_limit_notice_error(&o.output),
         other => return other,
     };
     e.kind = ErrorKind::QuotaExhausted;
@@ -882,7 +878,10 @@ fn drive_inner(
                     }
                 }
                 Inbound::Result(v) => {
-                    let parsed = with_rejection(claude_result_from_value(&v), rejection.as_ref());
+                    let parsed = with_rejection(
+                        claude_result_after(&v, rejection.is_some()),
+                        rejection.as_ref(),
+                    );
                     if let Ok(o) = &parsed {
                         exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
                     } else if let Some(usage) = v.get("usage") {
@@ -917,7 +916,10 @@ fn drive_inner(
     match (outcome, legacy) {
         (Some(r), _) => r,
         (None, Some(v)) => {
-            let r = claude_result_from_value(&v);
+            let r = with_rejection(
+                claude_result_after(&v, rejection.is_some()),
+                rejection.as_ref(),
+            );
             if let Ok(o) = &r {
                 exec.sink.on_event(TurnEvent::UsageUpdated(o.usage));
             }

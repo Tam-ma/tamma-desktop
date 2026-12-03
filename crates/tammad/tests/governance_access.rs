@@ -198,7 +198,7 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         // Taking the account Tamma's chat offered when its account ran out.
         (
             "provider.routing.switch.accept",
-            json!({"workflow_id": "orc-p", "instance_id": "work"}),
+            json!({"workflow_id": "orc-p", "offer_id": "o-1", "instance_id": "work"}),
         ),
         (
             "provider.routing.switching.set",

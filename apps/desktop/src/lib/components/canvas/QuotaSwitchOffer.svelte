@@ -23,7 +23,13 @@
     busy = true;
     error = "";
     try {
-      await daemon.call({ op: "routing_switch_accept", workflow_id: offer.workflowId, instance_id: target.instanceId, ...(target.model ? { model: target.model } : {}) });
+      await daemon.call({
+        op: "routing_switch_accept",
+        workflow_id: offer.workflowId,
+        offer_id: target.offerId,
+        instance_id: target.instanceId,
+        ...(target.model ? { model: target.model } : {}),
+      });
       done = true;
     } catch (cause) {
       error = startFailureMessage(cause, i18n.t("chat.quota.switchFailed"));

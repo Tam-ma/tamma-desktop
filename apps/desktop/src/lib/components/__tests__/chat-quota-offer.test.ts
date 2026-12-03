@@ -16,7 +16,7 @@ const QUOTA = {
   window: "weekly",
   resets_at_ms: 1_890_000_000_000,
   message: SENTENCE,
-  switch_to: { instance_id: "claude-msd", model: "opus", position: 1 },
+  switch_to: { instance_id: "claude-msd", model: "opus", position: 1, offer_id: "offer-1" },
 };
 
 function appended(payload: Record<string, unknown>): StoredEvent {
@@ -47,8 +47,10 @@ describe("an out-of-usage chat reply", () => {
       accountId: "claude-main",
       window: "weekly",
       resetsAt: 1_890_000_000_000,
-      switchTo: { instanceId: "claude-msd", model: "opus" },
+      switchTo: { offerId: "offer-1", instanceId: "claude-msd", model: "opus" },
     });
+    // An offer without its id cannot be accepted, so none is shown.
+    expect(parseQuotaOffer({ ...QUOTA, switch_to: { instance_id: "claude-msd", model: "opus" } })?.switchTo).toBeNull();
     expect(parseQuotaOffer({ account_id: "a" })).toBeNull();
     expect(parseQuotaOffer({ ...QUOTA, switch_to: null })?.switchTo).toBeNull();
   });
@@ -72,7 +74,13 @@ describe("an out-of-usage chat reply", () => {
     expect(call).not.toHaveBeenCalled();
 
     await userEvent.click(screen.getByRole("button", { name: "Switch to claude-msd?" }));
-    expect(call).toHaveBeenCalledWith({ op: "routing_switch_accept", workflow_id: "orc-shop", instance_id: "claude-msd", model: "opus" });
+    expect(call).toHaveBeenCalledWith({
+      op: "routing_switch_accept",
+      workflow_id: "orc-shop",
+      offer_id: "offer-1",
+      instance_id: "claude-msd",
+      model: "opus",
+    });
     await waitFor(() => expect(screen.getByRole("status")).toHaveTextContent("Switched to claude-msd."));
     expect(screen.queryByRole("button", { name: /Switch to/ })).toBeNull();
   });

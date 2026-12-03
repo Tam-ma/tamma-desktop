@@ -234,7 +234,8 @@ export interface ChatQuotaOffer {
   accountId: string;
   window: string | null;
   resetsAt: number | null;
-  switchTo: { instanceId: string; model: string } | null;
+  /** `offerId`: the offer's id; accepting names it, so only this offer is taken. */
+  switchTo: { offerId: string; instanceId: string; model: string } | null;
 }
 
 export interface MessageItem {

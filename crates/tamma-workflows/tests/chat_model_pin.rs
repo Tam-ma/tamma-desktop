@@ -212,6 +212,7 @@ fn an_out_of_usage_reply_says_why_until_when_and_offers_the_next_account() {
     assert_eq!(data["account_id"], "first");
     assert_eq!(data["resets_at_ms"], resets);
     assert_eq!(data["switch_to"]["instance_id"], "second");
+    assert!(data["switch_to"]["offer_id"].is_string(), "{data}");
     assert_eq!(data["workflow_id"], "orc-shop");
     assert_eq!(factory.account("second").counters().turns, 0);
 }

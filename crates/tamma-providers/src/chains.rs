@@ -676,20 +676,12 @@ pub fn evaluate(
                         if let Some(b) = u.blocks(Some(&e.model)) {
                             // With no quiet usage read, the account is tried again once its reset
                             // time has passed: one turn per reset time, recorded when it is sent.
-                            // With no reset time known it waits (never repeated blind turns).
-                            let due = b.resets_at_ms.is_some_and(|r| r <= now);
-                            let fresh_reset =
-                                b.last_trial_ms.zip(b.resets_at_ms).is_none_or(|(t, r)| {
-                                    t < r && now - t >= crate::limits::RECHECK_MIN_GAP_MS
-                                });
-                            // Or the person pressed Try again: the next piece of work tries it.
-                            // A reset time the provider gave exactly ends the block at that
-                            // time for every account (routing and the dry run alike); a quiet
-                            // usage read, when there is one, may confirm it sooner.
-                            let exact = b.reset_source == Some(crate::limits::ResetSource::Exact);
-                            let can_trial = (due
-                                && (u.probe_supported == Some(false) || exact)
-                                && fresh_reset)
+                            // With no reset time known it waits (never repeated blind turns). A
+                            // reset time the provider gave exactly ends the block at that time
+                            // for every account; a quiet usage read may confirm it sooner, and a
+                            // read after the reset that still shows it used up wins. Or the
+                            // person pressed Try again: the next piece of work tries it.
+                            let can_trial = b.recovery_trial_due(u.probe_supported, now)
                                 || b.manual_pass_for.as_deref().is_some_and(|p| {
                                     p == crate::usage::ANY_WORK || req.work_id.as_deref() == Some(p)
                                 });

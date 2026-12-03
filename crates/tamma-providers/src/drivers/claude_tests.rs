@@ -1268,6 +1268,27 @@ fn a_reply_without_a_rejected_limit_stays_a_reply() {
         Some(&r)
     )
     .is_ok());
+    // After a rejection, only the exact notice becomes the limit, never with the reply text.
+    let reply = |text: &str| {
+        Ok(crate::drivers::harness::parse_claude_result(&ok_result(text).to_string()).unwrap())
+    };
+    for text in [
+        "You've hit your context limit because the prompt includes the lockfile. Trim it and retry.",
+        "You've hit your weekly limit \u{2014} that's the notice Claude Code prints.",
+        "You've hit your rate limit on the GitHub API; add a token.",
+    ] {
+        assert_eq!(with_rejection(reply(text), Some(&r)).unwrap().output, text);
+    }
+    let notice = json!({"type": "result", "is_error": false,
+        "result": "You've hit your weekly limit \u{b7} resets 5am"});
+    let e = with_rejection(
+        crate::drivers::harness::claude_result_after(&notice, true),
+        Some(&r),
+    )
+    .unwrap_err();
+    assert_eq!(e.kind, ErrorKind::QuotaExhausted);
+    assert_eq!(e.message, "Claude reported a usage limit");
+    assert_eq!(e.resets_at_ms, Some(1));
     // An unknown failure after a rejection is the limit.
     let e = with_rejection(Err(ProviderError::new(ErrorKind::Unknown, "x")), Some(&r)).unwrap_err();
     assert_eq!(e.kind, ErrorKind::QuotaExhausted);
