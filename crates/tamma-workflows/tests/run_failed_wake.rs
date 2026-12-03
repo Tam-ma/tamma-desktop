@@ -230,6 +230,19 @@ fn a_capped_wake_cannot_start_another_run() {
     let out = wf.orc_wake("proj", &rows[1].0).unwrap();
     assert_eq!(out["tool_results"][0]["status"], "completed", "{out}");
     assert_eq!(runs(&h).len(), 4);
+    // The turn runs in its own checkout and is told so: a cd into the person's folder from
+    // the prompt would ask for approval at every read.
+    let turn = h.chat.calls().last().cloned().unwrap();
+    let cwd = turn
+        .cwd
+        .clone()
+        .expect("the turn runs in the project's orch worktree");
+    assert_ne!(cwd, repo);
+    assert!(
+        turn.prompt.contains("your own checkout of this project"),
+        "{}",
+        turn.prompt
+    );
     // The capped wake ignores the prompt and calls workflow.start anyway: it is refused.
     h.chat.push(start_call(true));
     let out = wf.orc_wake("proj", &rows[2].0).unwrap();

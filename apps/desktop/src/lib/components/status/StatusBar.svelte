@@ -93,7 +93,7 @@
   // Tamma AI mode pill: refreshed whenever the engine connection (re)opens.
   $effect(() => {
     if (daemon.connection.phase === "connected") void tammaAi.refresh();
-    else tammaAi.reset();
+    else tammaAi.reset({ keepLinkFailure: true });
   });
   const aiPaid = $derived(tammaAi.status?.enabled ?? false);
 

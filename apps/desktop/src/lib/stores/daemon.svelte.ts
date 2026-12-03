@@ -64,6 +64,7 @@ import {
 } from "../ipc/types";
 import { EventBatcher, type BatcherOptions } from "./batcher";
 import { startErrorCode, type StartErrorCode } from "../welcome/start-error";
+import { clarificationQuestions } from "../lawh/clarification";
 import { applyBatch, initialDaemonState, recordRepoHygiene, type DaemonState, type Effect } from "./reducer";
 
 export type ConnectionPhase = "idle" | "connecting" | "connected" | "error";
@@ -1198,6 +1199,7 @@ export class DaemonStore {
     const docId = subject["kind"] === "document" ? sOrNull(subject["id"]) : null;
     const isEscalated = taskKind === "escalation" || sOrNull(subject["escalated_from"]) !== null || existing?.escalated === true;
     const revision = Math.max(1, Math.trunc(n(o["revision"], existing?.taskRevision ?? 1)));
+    const questions = taskKind === "clarification" ? clarificationQuestions(subject) : [];
     const helpOptions =
       taskKind === "help" && Array.isArray(subject["options"])
         ? [
@@ -1251,6 +1253,7 @@ export class DaemonStore {
       ...(existing?.documentType ? { documentType: existing.documentType } : {}),
       ...(existing?.documentBody ? { documentBody: existing.documentBody } : {}),
       ...(existing?.stepTitles ? { stepTitles: existing.stepTitles } : {}),
+      ...(questions.length ? { questions } : existing?.questions ? { questions: existing.questions } : {}),
     };
   }
 
@@ -1304,7 +1307,7 @@ export class DaemonStore {
   private async answerTaskDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string },
+    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[] },
   ): Promise<DecisionAnswerResult> {
     // An agent's question offers its own options (`option_<n>`): answered as accept + choice.
     const agentChoice = /^option_\d{1,2}$/.test(optionId) ? optionId : null;
@@ -1338,6 +1341,7 @@ export class DaemonStore {
           expected_revision: current.taskRevision,
           response,
           ...(agentChoice ? { choice: agentChoice } : {}),
+          ...(response === "accept" && opts.answers?.length ? { answers: opts.answers } : {}),
           ...(opts.idempotencyKey ? { command_id: opts.idempotencyKey } : {}),
           ...(optionId === "escalate" ? (note ? { reason: note } : {}) : note ? { feedback: note } : {}),
         },
@@ -1386,7 +1390,7 @@ export class DaemonStore {
   async answerDecision(
     decisionId: string,
     optionId: string,
-    opts: { notes?: string; idempotencyKey?: string } = {},
+    opts: { notes?: string; idempotencyKey?: string; answers?: { questionId: string; answer: string }[] } = {},
   ): Promise<DecisionAnswerResult> {
     let current = this.state.decisions.find((d) => d.id === decisionId);
     if (this.isTaskDecision(decisionId, current)) {
