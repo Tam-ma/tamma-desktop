@@ -1323,6 +1323,7 @@ impl Saqr {
         let before = mem.routes.generation();
         let selection = mem.routes.select();
         let mut sessions_closed = 0;
+        let mut closed = None;
         if mem.routes.generation() != before {
             // A route change means new physical connections: fresh handshakes, fresh keys.
             sessions_closed = mem.sessions.len();
@@ -1331,7 +1332,7 @@ impl Saqr {
                 .drain()
                 .map(|(id, s)| (id, s.device_id))
                 .collect();
-            self.notify_closed(SessionsClosed {
+            closed = Some(SessionsClosed {
                 reason: codes::SESSION_UNKNOWN,
                 sessions,
                 revoked_device: None,
@@ -1346,11 +1347,17 @@ impl Saqr {
                 None,
             )?;
         }
-        Ok(json!({
+        let out = json!({
             "selected": selection,
             "routes": mem.routes.routes(),
             "sessionsClosed": sessions_closed,
-        }))
+        });
+        drop(mem);
+        drop(conn);
+        if let Some(closed) = closed {
+            self.notify_closed(closed);
+        }
+        Ok(out)
     }
 
     // ------------------------------------------------------------------------------------
@@ -2156,18 +2163,33 @@ impl Saqr {
         let grant_bytes = Zeroizing::new(serde_json::to_vec(&grant).unwrap_or_default());
         let (m2, transport) = responder.write_message2(&grant_bytes)?;
         let ath = ath_for(&transport.handshake_hash());
-        self.mem()?.sessions.insert(
-            session_id.clone(),
-            Session {
-                device_id: device_id.to_owned(),
-                generation: device.generation,
-                jkt: device.jkt.clone(),
-                transport,
-                reassembler: Reassembler::new(self.cfg.reassembly_timeout_ms),
-                binding_nonce,
-                ath,
-            },
-        );
+        {
+            // Checked again right before the session exists, under the database lock a revoke
+            // holds while it sweeps sessions: a revoke that landed since the check above wins.
+            let conn = self.db()?;
+            let current = load_device(&conn, device_id)?.ok_or_else(|| {
+                SaqrError::forbidden(codes::DEVICE_UNKNOWN, "device is not paired")
+            })?;
+            check_admission(&current)?;
+            if current.generation != device.generation {
+                return Err(SaqrError::forbidden(
+                    codes::DEVICE_FENCED,
+                    "the device generation changed; reconnect",
+                ));
+            }
+            self.mem()?.sessions.insert(
+                session_id.clone(),
+                Session {
+                    device_id: device_id.to_owned(),
+                    generation: device.generation,
+                    jkt: device.jkt.clone(),
+                    transport,
+                    reassembler: Reassembler::new(self.cfg.reassembly_timeout_ms),
+                    binding_nonce,
+                    ath,
+                },
+            );
+        }
         Ok(json!({
             "sessionId": session_id,
             "deviceId": device_id,
@@ -2680,7 +2702,9 @@ impl Saqr {
         let sync = allowlist_sync(&tx, allowlist_generation)?;
         tx.commit()?;
         // Authoritative fence committed; now close live sessions and forget DPoP state.
-        let sessions_closed = {
+        // The database lock is held while sessions are swept, so a session_open that checked
+        // the device before this revoke can't insert its session after the sweep.
+        let ids: Vec<String> = {
             let mut mem = self.mem()?;
             let ids: Vec<String> = mem
                 .sessions
@@ -2692,16 +2716,19 @@ impl Saqr {
                 mem.sessions.remove(id);
             }
             mem.replay.forget(&device.jkt);
-            self.notify_closed(SessionsClosed {
-                reason: codes::DEVICE_REVOKED,
-                sessions: ids
-                    .iter()
-                    .map(|id| (id.clone(), device_id.to_owned()))
-                    .collect(),
-                revoked_device: Some(device_id.to_owned()),
-            });
-            ids.len()
+            ids
         };
+        drop(conn);
+        let sessions_closed = ids.len();
+        // Never under a lock: the hook's listeners may call back into Saqr.
+        self.notify_closed(SessionsClosed {
+            reason: codes::DEVICE_REVOKED,
+            sessions: ids
+                .into_iter()
+                .map(|id| (id, device_id.to_owned()))
+                .collect(),
+            revoked_device: Some(device_id.to_owned()),
+        });
         Ok(json!({
             "deviceId": device_id,
             "status": "revoked",
@@ -2919,26 +2946,27 @@ impl Saqr {
         )?;
         let sync = allowlist_sync(&tx, allowlist_generation)?;
         tx.commit()?;
-        let sessions_closed = {
+        let sessions: Vec<(String, String)> = {
             let mut mem = self.mem()?;
-            let n = mem.sessions.len();
             let sessions = mem
                 .sessions
                 .drain()
                 .map(|(id, s)| (id, s.device_id))
                 .collect();
-            self.notify_closed(SessionsClosed {
-                reason: codes::DEVICE_REPAIR_REQUIRED,
-                sessions,
-                revoked_device: None,
-            });
             mem.replay = ReplayCache::new(
                 self.cfg.dpop_max_age_ms + self.cfg.dpop_future_skew_ms,
                 1024,
                 4096,
             );
-            n
+            sessions
         };
+        drop(conn);
+        let sessions_closed = sessions.len();
+        self.notify_closed(SessionsClosed {
+            reason: codes::DEVICE_REPAIR_REQUIRED,
+            sessions,
+            revoked_device: None,
+        });
         *self.identity.write().map_err(|_| poisoned())? = bundle.identity;
         let mut out = preview;
         out["identityEpoch"] = json!(identity_epoch);

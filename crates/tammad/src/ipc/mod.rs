@@ -24,6 +24,8 @@ mod workflows;
 mod workspace;
 
 pub(crate) use connectors::{document_source as connector_document_source, WorkflowGovernance};
+#[doc(hidden)]
+pub use gateway::delay_relay_routing_for_tests;
 pub use governance::{
     UserSessionKind, UserSessionSecret, CODE_AGENT_FORBIDDEN, CODE_USER_SESSION_REQUIRED,
 };
