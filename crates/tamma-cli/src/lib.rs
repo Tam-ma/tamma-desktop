@@ -29,7 +29,6 @@ pub mod stream;
 pub mod tui;
 pub mod unattended;
 
-
 use serde_json::json;
 use tamma_core::StateRoot;
 use tammad::{DaemonConfig, StartError};
