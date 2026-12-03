@@ -78,9 +78,39 @@ impl Write for RedactingLine {
     }
 }
 
+/// Secrets and personal details removed from free text this process prints outside the log
+/// file: errors on stderr and panic reports.
+pub fn scrub_text(text: &str) -> String {
+    let redacted = redact::redact(text);
+    redact::redact_personal(&redacted).into_owned()
+}
+
+/// What the panic hook prints: the scrubbed panic and, when one was captured, the scrubbed
+/// backtrace (its frames name source paths, which may sit in a home folder).
+fn panic_report(panic: &str, backtrace: Option<&str>) -> String {
+    match backtrace {
+        Some(trace) => format!("{}\n{}", scrub_text(panic), scrub_text(trace)),
+        None => scrub_text(panic),
+    }
+}
+
+/// Prints panics scrubbed like log lines (the default hook prints the raw message), and logs
+/// them too. `RUST_BACKTRACE` still adds a backtrace.
+pub fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let trace = std::backtrace::Backtrace::capture();
+        let trace = (trace.status() == std::backtrace::BacktraceStatus::Captured)
+            .then(|| trace.to_string());
+        let report = panic_report(&info.to_string(), trace.as_deref());
+        eprintln!("{report}");
+        tracing::error!(panic = %scrub_text(&info.to_string()), "panic");
+    }));
+}
+
 /// Redacts secrets and personal details in one rendered log line and fits it into `budget` bytes (including the newline).
 pub fn sanitize_line(raw: &str, budget: usize) -> String {
-    let line = redact::redact_personal(&redact::redact(raw.trim_end_matches('\n')));
+    let redacted = redact::redact(raw.trim_end_matches('\n'));
+    let line = redact::redact_personal(&redacted).into_owned();
     if line.len() < budget {
         return line;
     }
@@ -214,6 +244,19 @@ mod tests {
         assert!(!line.contains("xxxx-xxxx-xxxx"), "{line}");
         assert!(line.contains("[REDACTED]"));
         serde_json::from_str::<serde_json::Value>(line).expect("still valid JSON");
+    }
+
+    #[test]
+    fn stderr_and_panic_reports_are_scrubbed() {
+        let users = "Users";
+        let email = ["sam", "example.org"].join("@");
+        let panic =
+            format!("panicked at src/x.rs:1:1:\nopen /{users}/sam/.tamma/seat for {email}: denied");
+        let trace = format!("   0: tammad::run\n             at /{users}/sam/src/main.rs:9:5");
+        for out in [scrub_text(&panic), panic_report(&panic, Some(&trace))] {
+            assert!(!out.contains("sam"), "{out}");
+            assert!(out.contains("~/.tamma/seat"), "{out}");
+        }
     }
 
     #[test]

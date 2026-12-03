@@ -108,6 +108,14 @@ fn print_json(value: serde_json::Value) {
     println!("{value}");
 }
 
+/// `eprintln!` with secrets and personal details removed (an OS error names its path, which may
+/// sit in a home folder).
+macro_rules! eprintln_scrubbed {
+    ($($arg:tt)*) => {
+        eprintln!("{}", tammad::logging::scrub_text(&format!($($arg)*)))
+    };
+}
+
 fn main() -> ExitCode {
     // First, before anything else starts: `agy` runs this program as its `BROWSER` while a
     // separate Antigravity account signs in (`TAMMA_AGY_SIGN_IN_LINK` set, the link as its one
@@ -125,6 +133,8 @@ fn main() -> ExitCode {
             HelperRun::Refuse => return ExitCode::from(EXIT_USAGE),
         }
     }
+    // A panic message can name a path or an account: print it scrubbed.
+    tammad::logging::install_panic_hook();
     // Lets that `BROWSER` name this program without a space (`C:\PROGRA~1\…`) on Windows.
     #[cfg(windows)]
     tamma_providers::drivers::antigravity_login::set_short_path_lookup(
@@ -137,9 +147,9 @@ fn main() -> ExitCode {
         Ok(a) => a,
         Err(msg) => {
             if !msg.is_empty() {
-                eprintln!("error: {msg}");
+                eprintln_scrubbed!("error: {msg}");
             }
-            eprintln!(
+            eprintln_scrubbed!(
                 "usage: tammad [run|status|stop] [--home DIR] [--log-stderr] [--consent-executable PATH]"
             );
             return ExitCode::from(EXIT_USAGE);
@@ -156,7 +166,7 @@ fn main() -> ExitCode {
     ) {
         Ok(r) => r,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln_scrubbed!("error: {e}");
             return ExitCode::from(EXIT_USAGE);
         }
     };
@@ -172,7 +182,7 @@ fn main() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln_scrubbed!("error: {e}");
             return ExitCode::from(EXIT_SOFTWARE);
         }
     };
@@ -181,7 +191,7 @@ fn main() -> ExitCode {
         "stop" => runtime.block_on(remote(&root, "daemon.shutdown")),
         _ => {
             if let Err(e) = logging::init(&root, args.log_stderr) {
-                eprintln!("warning: logging disabled: {e}");
+                eprintln_scrubbed!("warning: logging disabled: {e}");
             }
             tammad::tool_path::log_state(
                 tool_path
@@ -196,13 +206,13 @@ fn main() -> ExitCode {
                 use std::io::Read as _;
                 let mut raw = String::new();
                 if let Err(e) = std::io::stdin().take(512).read_to_string(&mut raw) {
-                    eprintln!("error: failed to read user session secret from stdin: {e}");
+                    eprintln_scrubbed!("error: failed to read user session secret from stdin: {e}");
                     return ExitCode::from(EXIT_USAGE);
                 }
                 match tammad::UserSessionSecret::from_raw(&raw) {
                     Ok(s) => Some(s),
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        eprintln_scrubbed!("error: {e}");
                         return ExitCode::from(EXIT_USAGE);
                     }
                 }
@@ -228,7 +238,7 @@ fn main() -> ExitCode {
 
 async fn remote(root: &StateRoot, method: &str) -> ExitCode {
     let Some(info) = lock::read_pid_info(root) else {
-        eprintln!("tammad is not running");
+        eprintln_scrubbed!("tammad is not running");
         return ExitCode::from(EXIT_UNAVAILABLE);
     };
     match Client::connect_and_hello(&info.endpoint, "tammad-cli").await {
@@ -238,12 +248,12 @@ async fn remote(root: &StateRoot, method: &str) -> ExitCode {
                 ExitCode::SUCCESS
             }
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln_scrubbed!("error: {e}");
                 ExitCode::from(EXIT_SOFTWARE)
             }
         },
         Err(e) => {
-            eprintln!("error: cannot reach tammad: {e}");
+            eprintln_scrubbed!("error: cannot reach tammad: {e}");
             ExitCode::from(EXIT_UNAVAILABLE)
         }
     }
@@ -287,12 +297,12 @@ async fn start_or_attach(config: DaemonConfig) -> Result<tammad::RunningDaemon, 
             }
             Err(e) => {
                 tracing::error!(error = %e, "startup failed");
-                eprintln!("error: {e}");
+                eprintln_scrubbed!("error: {e}");
                 return Err(ExitCode::from(EXIT_SOFTWARE));
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            eprintln!("error: state root is locked but the daemon is not answering");
+            eprintln_scrubbed!("error: state root is locked but the daemon is not answering");
             return Err(ExitCode::from(EXIT_UNAVAILABLE));
         }
         tokio::time::sleep(Duration::from_millis(50)).await;

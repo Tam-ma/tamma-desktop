@@ -7,6 +7,7 @@
 //! The patterns below are deliberately written so the source never contains a literal
 //! credential prefix (the public-repo guard greps for those).
 
+use std::borrow::Cow;
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -74,12 +75,13 @@ pub fn is_sensitive_key(key: &str) -> bool {
 fn sensitive_key_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        // "key": "value" (JSON) and key=value (logfmt / env) for sensitive key names. JSON
+        // "key": "value" (JSON) and key=value (logfmt / env, URL queries) for sensitive key
+        // names, and `inv` (a pairing invitation token in a `tamma://pair` link). JSON
         // log lines escape inner quotes, so match both `"` and `\"` delimiters.
         // Exclude `{`, `[`, `]` from the unquoted value branch so structured JSON containers
         // are left intact for inner-field scrubbing.
         Regex::new(
-            r#"(?i)((?:\\?")?[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&{\[\]]+)"#,
+            r#"(?i)((?:\\?")?(?:[a-z0-9_\-]*(?:password|passwd|secret|token|api[_\-]?key|authorization|cookie|credential|private[_\-]?key)[a-z0-9_\-]*|\binv)(?:\\?")?\s*[:=]\s*)(\\?"(?:[^"\\]|\\[^"])*\\?"|[^\s,}&{\[\]]+)"#,
         )
         .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
     })
@@ -237,66 +239,110 @@ pub fn redact_known_tokens(input: &str) -> String {
     out
 }
 
-/// Replacement for an email address in [`redact_personal`].
+/// Replacement for an email address in [`redact_personal`] and [`redact_contacts`].
 pub const EMAIL_REDACTED: &str = "[EMAIL]";
 
-/// Replacement for a home folder (`/Users/<name>`, `/home/<name>`, `C:\Users\<name>`).
-pub const HOME_REDACTED: &str = "~";
+/// Replacement for a home folder: see [`crate::homes`].
+pub const HOME_REDACTED: &str = crate::homes::HOME;
 
+/// Replacement for this computer's account name outside a path.
+pub const USER_REDACTED: &str = "[USER]";
+
+fn compile(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+}
+
+/// An email address: a plain (Unicode) or quoted local part, `@` or its URL encoding `%40`, and
+/// a dotted domain ending in a letter TLD or a punycode (`xn--`) one. Group 1 is the domain.
 fn email_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"[A-Za-z0-9._%+\-]+@([A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,})")
-            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
+        compile(
+            r#"(?:\\?"[^"\\\r\n:,{}]{1,64}\\?"|[\p{L}\p{N}\p{M}._%+\-]+)(?:@|%40)((?:[\p{L}\p{N}](?:[\p{L}\p{N}\-]{0,61}[\p{L}\p{N}])?\.)+(?:(?i:xn--[a-z0-9\-]{1,59})|\p{L}{2,63}))"#,
+        )
     })
 }
 
-fn unix_home_pattern() -> &'static Regex {
+/// File and unit-name endings that follow `@` in names that are not addresses: asset scales
+/// (`icon@2x.png`, `logo@dark.svg`) and systemd template units (`tammad@user.service`).
+const NOT_A_TLD: &[&str] = &[
+    "png",
+    "jpg",
+    "jpeg",
+    "webp",
+    "gif",
+    "svg",
+    "avif",
+    "ico",
+    "bmp",
+    "tif",
+    "tiff",
+    "heic",
+    "service",
+    "socket",
+    "timer",
+    "target",
+    "mount",
+    "automount",
+    "slice",
+    "scope",
+    "swap",
+];
+
+/// Whether the email match `local@domain` is really an address.
+fn is_address(local: &str, domain: &str) -> bool {
+    let tld = domain
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    // `vite@6.0.0-beta.next`: a package at a version, not a person.
+    let version = {
+        let mut parts = domain.split('.');
+        (0..3).all(|_| {
+            parts
+                .next()
+                .and_then(|p| p.split('-').next())
+                .is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+    !local.trim_matches(['"', '\\']).is_empty()
+        && !local.eq_ignore_ascii_case("git")
+        && !version
+        && !NOT_A_TLD.contains(&tld.as_str())
+}
+
+/// A pairing link (`tamma://pair?v=1&host=…&inv=<token>&…`): everything after the `?`.
+fn pairing_link_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        Regex::new(r#"/(?:Users|home)/[^/\\"'\s<>|:*?,;()\[\]{}]+"#)
-            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
-    })
+    RE.get_or_init(|| compile(r#"(?i)tamma://pair\?[^\s"'<>\\]+"#))
 }
 
-fn windows_home_pattern() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        // One or two backslashes per separator: JSON log lines escape them.
-        Regex::new(r#"(?i)[a-z]:(?:\\{1,2}|/)users(?:\\{1,2}|/)[^/\\"'\s<>|:*?,;()\[\]{}]+"#)
-            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
-    })
-}
-
+/// A pairing code: `TM` and two groups of five, as typed: any case, the Crockford look-alikes
+/// (`O`, `I`, `L`) included, with `-`, a space or nothing between the parts.
 fn pairing_code_pattern() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| {
-        // `TM-` + two groups of five Crockford base32 characters (no I, L, O, U).
-        Regex::new(r"(?i)TM-[0-9A-HJKMNP-TV-Z]{5}-[0-9A-HJKMNP-TV-Z]{5}")
-            .unwrap_or_else(|_| Regex::new("$^").unwrap_or_else(|_| unreachable!()))
-    })
+    RE.get_or_init(|| compile(r"(?i)TM[- ]?[0-9A-Z]{5}[- ]?[0-9A-Z]{5}"))
 }
 
-/// Number of bytes at `start` that belong to a JSON or Rust string escape begun by a backslash
-/// just before it (`\n`, `\"`, `\u00e9`), or 0. A match must not swallow them, or the line
-/// would stop being valid JSON.
+/// `~name/` (another user's home in shell shorthand). Group 1 is the name.
+fn tilde_user_pattern() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| compile(r"~([A-Za-z_][A-Za-z0-9_.\-]{0,31})[/\\]"))
+}
+
+/// Number of bytes at `start` that belong to a JSON or Rust string escape begun by backslashes
+/// just before it (`\n`, `\\n` in nested JSON, `\u00e9`), or 0. A match must not swallow them,
+/// or the line would stop being valid JSON.
 fn escape_tail(text: &str, start: usize) -> usize {
-    let slashes = text.as_bytes()[..start]
-        .iter()
-        .rev()
-        .take_while(|b| **b == b'\\')
-        .count();
-    if slashes % 2 == 0 {
+    if start == 0 || text.as_bytes()[start - 1] != b'\\' {
         return 0;
     }
     let rest = &text.as_bytes()[start..];
-    if rest.first() == Some(&b'u')
-        && rest.len() >= 5
-        && rest[1..5].iter().all(u8::is_ascii_hexdigit)
-    {
-        5
-    } else {
-        usize::from(!rest.is_empty())
+    match rest.first() {
+        Some(b'u') if rest.len() >= 5 && rest[1..5].iter().all(u8::is_ascii_hexdigit) => 5,
+        Some(b'n' | b't' | b'r' | b'b' | b'f' | b'"' | b'\\' | b'/') => 1,
+        _ => 0,
     }
 }
 
@@ -320,72 +366,267 @@ fn joined_before(text: &str, at: usize) -> bool {
     !unicode_escape
 }
 
+/// Whether the character at `at` continues a word.
+fn joined_after(text: &str, at: usize) -> bool {
+    text[at..]
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Replaces the `(start, end)` spans `accept` keeps for each match; `None` when nothing changed.
 fn replace_matches(
     input: &str,
     re: &Regex,
-    mut accept: impl FnMut(&str, usize, &regex::Captures<'_>) -> Option<usize>,
+    mut accept: impl FnMut(&str, &regex::Captures<'_>) -> Option<(usize, usize)>,
     replacement: &str,
-) -> String {
-    let mut out = String::with_capacity(input.len());
+) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut last = 0;
     for caps in re.captures_iter(input) {
-        let Some(m) = caps.get(0) else { continue };
-        let Some(start) = accept(input, m.start(), &caps) else {
+        let Some((start, end)) = accept(input, &caps) else {
             continue;
         };
-        if start >= m.end() || start < last {
+        if start >= end || start < last {
             continue;
         }
+        let out = out.get_or_insert_with(|| String::with_capacity(input.len()));
         out.push_str(&input[last..start]);
         out.push_str(replacement);
-        last = m.end();
+        last = end;
     }
+    let mut out = out?;
     out.push_str(&input[last..]);
-    out
+    Some(out)
 }
 
-/// Scrubs personal details from a log line: email addresses, home folder names and Tamma
-/// pairing codes. Code, JSON keys and escapes are left as they are.
-///
-/// - An email becomes [`EMAIL_REDACTED`]. `git@host` (an SSH remote, not a person) and image
-///   scale names such as `icon@2x.png` stay.
-/// - `/Users/<name>`, `/home/<name>` and `C:\Users\<name>` become [`HOME_REDACTED`], so
-///   `/Users/<name>/Code/app` logs as `~/Code/app`. A URL path such as `site.com/home/about` stays.
-/// - A pairing code (`TM-XXXXX-XXXXX`) becomes [`REDACTED`].
-pub fn redact_personal(input: &str) -> String {
-    let out = replace_matches(
-        input,
+/// Applies `step` to `text`, keeping it borrowed while nothing changes.
+fn apply<'a>(text: Cow<'a, str>, step: impl FnOnce(&str) -> Option<String>) -> Cow<'a, str> {
+    match step(&text) {
+        Some(changed) => Cow::Owned(changed),
+        None => text,
+    }
+}
+
+fn scrub_emails(text: &str) -> Option<String> {
+    if !text.contains('@') && !text.contains("%40") {
+        return None;
+    }
+    replace_matches(
+        text,
         email_pattern(),
-        |text, start, caps| {
-            let start = start + escape_tail(text, start);
-            let at = caps.get(0)?.as_str().find('@')? + caps.get(0)?.start();
-            let local = text.get(start..at)?;
-            let domain = caps.get(1)?.as_str();
-            let image_scale = domain.split_once('.').is_some_and(|(scale, _)| {
-                scale.len() >= 2
-                    && scale.ends_with('x')
-                    && scale[..scale.len() - 1].bytes().all(|b| b.is_ascii_digit())
-            });
-            (!local.is_empty() && local != "git" && !image_scale).then_some(start)
+        |text, caps| {
+            let m = caps.get(0)?;
+            let domain = caps.get(1)?;
+            let start = m.start() + escape_tail(text, m.start());
+            let sep = text[start..domain.start()].rfind(['@', '%'])? + start;
+            is_address(&text[start..sep], domain.as_str()).then_some((start, m.end()))
         },
         EMAIL_REDACTED,
+    )
+}
+
+fn scrub_pairing(text: &str) -> Option<String> {
+    let links = pairing_link_pattern().find(text).is_some().then(|| {
+        pairing_link_pattern()
+            .replace_all(text, format!("tamma://pair?{REDACTED}").as_str())
+            .into_owned()
+    });
+    let current = links.as_deref().unwrap_or(text);
+    let codes = replace_matches(
+        current,
+        pairing_code_pattern(),
+        |text, caps| {
+            let m = caps.get(0)?;
+            let start = m.start() + escape_tail(text, m.start());
+            (start == m.start() && !joined_before(text, start) && !joined_after(text, m.end()))
+                .then_some((start, m.end()))
+        },
+        REDACTED,
     );
-    // Windows first, so `C:/Users/<name>` is taken whole rather than from its `/Users`.
-    let out = replace_matches(
-        &out,
-        windows_home_pattern(),
-        |_, start, _| Some(start),
-        HOME_REDACTED,
-    );
-    let out = replace_matches(
-        &out,
-        unix_home_pattern(),
-        |text, start, _| (!joined_before(text, start)).then_some(start),
-        HOME_REDACTED,
-    );
-    pairing_code_pattern()
-        .replace_all(&out, REDACTED)
-        .into_owned()
+    codes.or(links)
+}
+
+/// Scrubs email addresses and Tamma pairing codes and links (not home folders): for text that
+/// leaves this computer, such as a request sent to Tamma AI.
+///
+/// - An email (also quoted, with `%40`, Unicode or a punycode domain) becomes
+///   [`EMAIL_REDACTED`]. `git@host` (an SSH remote), assets such as `icon@2x.png`, template
+///   units such as `tammad@user.service` and versions such as `vite@6.0.0-beta.1` stay.
+/// - A pairing link `tamma://pair?…` keeps only `tamma://pair?` + [`REDACTED`]; a pairing code
+///   (`TM-XXXXX-XXXXX`, any case, look-alike letters, space or no separators) becomes
+///   [`REDACTED`].
+pub fn redact_contacts(input: &str) -> Cow<'_, str> {
+    let out = apply(Cow::Borrowed(input), scrub_emails);
+    apply(out, scrub_pairing)
+}
+
+/// Generic account names that are words in ordinary logs; never replaced on their own.
+const GENERIC_ACCOUNTS: &[&str] = &[
+    "root",
+    "user",
+    "users",
+    "admin",
+    "administrator",
+    "runner",
+    "ubuntu",
+    "ec2-user",
+    "vagrant",
+    "docker",
+    "dev",
+    "test",
+    "guest",
+    "app",
+    "build",
+    "home",
+    "default",
+    "public",
+    "shared",
+    "nobody",
+    "daemon",
+    "tamma",
+    "owner",
+    "local",
+];
+
+/// Personal-detail scrubbing for log lines, against this computer's own identifiers.
+#[derive(Debug)]
+pub struct Personal {
+    homes: crate::homes::Homes,
+    /// The account name, when it is distinctive enough to replace on its own.
+    user: Option<String>,
+    /// Cheap check that a line might hold anything to scrub.
+    hint: Regex,
+}
+
+impl Personal {
+    /// Scrubs against these home folders and this account name.
+    pub fn new(homes: &[&str], user: Option<&str>) -> Self {
+        let user = user
+            .map(str::trim)
+            .filter(|u| u.chars().count() >= 3)
+            .filter(|u| !GENERIC_ACCOUNTS.contains(&u.to_ascii_lowercase().as_str()))
+            .map(str::to_owned);
+        let mut words: Vec<String> = ["@", "%40", "users", "home", "tm", "tamma://", "~"]
+            .iter()
+            .map(|w| regex::escape(w))
+            .collect();
+        for home in homes {
+            // The home's last folder (its first word, so `John%20Doe` still hints).
+            let last = home
+                .trim_end_matches(['/', '\\'])
+                .rsplit(['/', '\\'])
+                .next()
+                .unwrap_or_default();
+            match last
+                .split(|c: char| !c.is_alphanumeric())
+                .find(|w| w.len() >= 2)
+            {
+                Some(word) => words.push(regex::escape(word)),
+                // Nothing distinctive: every line is checked.
+                None => words.push(String::new()),
+            }
+        }
+        if let Some(user) = &user {
+            words.push(regex::escape(user));
+        }
+        Personal {
+            homes: crate::homes::Homes::new(homes),
+            user,
+            hint: compile(&format!("(?i){}", words.join("|"))),
+        }
+    }
+
+    /// This computer's identifiers (`HOME`, `USERPROFILE`, the account name), read once.
+    pub fn local() -> &'static Personal {
+        static LOCAL: OnceLock<Personal> = OnceLock::new();
+        LOCAL.get_or_init(|| {
+            let homes = crate::homes::local_homes();
+            let user = ["USER", "USERNAME", "LOGNAME"]
+                .iter()
+                .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()));
+            Personal::new(
+                &homes.iter().map(String::as_str).collect::<Vec<_>>(),
+                user.as_deref(),
+            )
+        })
+    }
+
+    /// See [`redact_personal`].
+    pub fn scrub<'a>(&self, input: &'a str) -> Cow<'a, str> {
+        if !self.hint.is_match(input) {
+            return Cow::Borrowed(input);
+        }
+        let out = match self.homes.scrub(input, crate::homes::Rules::Logs) {
+            Cow::Borrowed(_) => Cow::Borrowed(input),
+            Cow::Owned(s) => Cow::Owned(s),
+        };
+        let out = apply(out, scrub_tilde_users);
+        let out = apply(out, |t| self.scrub_user(t));
+        let out = apply(out, scrub_emails);
+        apply(out, scrub_pairing)
+    }
+
+    fn scrub_user(&self, text: &str) -> Option<String> {
+        let user = self.user.as_deref()?;
+        let lower = text.to_ascii_lowercase();
+        let needle = user.to_ascii_lowercase();
+        let mut out: Option<String> = None;
+        let mut last = 0;
+        let mut from = 0;
+        while let Some(found) = lower[from..].find(&needle) {
+            let start = from + found;
+            let end = start + needle.len();
+            from = start + 1;
+            while !lower.is_char_boundary(from) {
+                from += 1;
+            }
+            if start < last
+                || !text.is_char_boundary(start)
+                || !text.is_char_boundary(end)
+                || joined_before(text, start)
+                || joined_after(text, end)
+            {
+                continue;
+            }
+            let out = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            out.push_str(&text[last..start]);
+            out.push_str(USER_REDACTED);
+            last = end;
+        }
+        let mut out = out?;
+        out.push_str(&text[last..]);
+        Some(out)
+    }
+}
+
+fn scrub_tilde_users(text: &str) -> Option<String> {
+    if !text.contains('~') {
+        return None;
+    }
+    replace_matches(
+        text,
+        tilde_user_pattern(),
+        |text, caps| {
+            let m = caps.get(0)?;
+            let name = caps.get(1)?;
+            (!joined_before(text, m.start())).then_some((name.start(), name.end()))
+        },
+        "",
+    )
+}
+
+/// Scrubs personal details from a log line. Code, JSON keys and escapes are left as they are,
+/// and the line comes back borrowed when there is nothing to scrub.
+///
+/// This computer's own identifiers are found by value first: its home folders (`HOME`,
+/// `USERPROFILE`, their real paths, in any escaping or encoding, see [`crate::homes`]) become
+/// [`HOME_REDACTED`] and its account name, as a word of its own, [`USER_REDACTED`]. Then, as a
+/// backstop, any user's home in a usual location (`/Users/<name>`, `/home/<name>/…`,
+/// `C:\Users\<name>`, UNC, WSL, Git Bash) and `~name/` become `~`, and
+/// [`redact_contacts`] removes emails and pairing codes and links.
+pub fn redact_personal(input: &str) -> Cow<'_, str> {
+    Personal::local().scrub(input)
 }
 
 /// Clips `input` to at most `budget` bytes on a char boundary, appending a marker when cut.
@@ -561,30 +802,141 @@ mod tests {
         assert_eq!(redact(&short), short);
     }
 
+    /// The usual-location patterns alone: no home or account name of this computer.
+    fn backstop(text: &str) -> String {
+        Personal::new(&[], None).scrub(text).into_owned()
+    }
+
+    /// Paths are assembled at runtime so the source never holds a real-looking home folder.
+    const U: &str = "Users";
+
     #[test]
     fn personal_details_are_scrubbed() {
         let email = ["sam.lee+tamma", "example.org"].join("@");
-        // Home paths are built at runtime so no literal one sits in the source.
-        let users = "Users";
-        let line = format!("signed in as {email}, home /{users}/sam/Code/app");
+        let line = format!("signed in as {email}, home /{U}/sam/Code/app");
+        assert_eq!(backstop(&line), "signed in as [EMAIL], home ~/Code/app");
+        assert_eq!(backstop("cwd=/home/sam/w"), "cwd=~/w");
         assert_eq!(
-            redact_personal(&line),
-            "signed in as [EMAIL], home ~/Code/app"
-        );
-        assert_eq!(redact_personal("cwd=/home/sam"), "cwd=~");
-        assert_eq!(
-            redact_personal(&format!(r"opened C:\{users}\Sam\proj")),
+            backstop(&format!(r"opened C:\{U}\Sam\proj")),
             r"opened ~\proj"
         );
-        assert_eq!(redact_personal("d:/users/sam/x"), "~/x");
+        assert_eq!(backstop("d:/users/sam/x"), "~/x");
         assert_eq!(
-            redact_personal("pair with TM-7K3QX-M9P2R now"),
+            backstop("pair with TM-7K3QX-M9P2R now"),
             format!("pair with {REDACTED} now")
         );
+        assert_eq!(backstop("code tm-7k3qx-m9p2r"), format!("code {REDACTED}"));
+    }
+
+    #[test]
+    fn windows_names_with_spaces_and_escaped_separators_are_scrubbed() {
         assert_eq!(
-            redact_personal("code tm-7k3qx-m9p2r"),
-            format!("code {REDACTED}")
+            backstop(&format!(r"bin C:\{U}\John Doe\.cargo\bin")),
+            r"bin ~\.cargo\bin"
         );
+        assert_eq!(backstop(&format!(r"at C:\{U}\O'Connor\app")), r"at ~\app");
+        // A `Debug`-printed path inside a JSON string: every separator escaped twice.
+        let debug = format!(r#"{{"path":"\"C:\\\\{U}\\\\Sam\\\\app\""}}"#);
+        let out = backstop(&debug);
+        assert!(!out.contains("Sam"), "{out}");
+        serde_json::from_str::<serde_json::Value>(&out).expect("still valid JSON");
+    }
+
+    #[test]
+    fn homes_in_other_spellings_are_scrubbed() {
+        for (text, want) in [
+            (format!(r"\\server\{U}\sam\p"), r"~\p".to_owned()),
+            (format!(r"\\?\UNC\server\{U}\sam\p"), r"~\p".to_owned()),
+            (format!("//server/{U}/sam/p"), "~/p".to_owned()),
+            (format!("/mnt/c/{U}/sam/p"), "~/p".to_owned()),
+            (format!("/c/{U}/sam/p"), "~/p".to_owned()),
+            (format!("/System/Volumes/Data/{U}/sam/p"), "~/p".to_owned()),
+            (format!("/private/{U}/sam/p"), "~/p".to_owned()),
+            ("/var/home/sam/p".to_owned(), "~/p".to_owned()),
+            (format!("file:///C%3A/{U}/sam/p"), "file:///~/p".to_owned()),
+            ("cd ~sam/p".to_owned(), "cd ~/p".to_owned()),
+        ] {
+            let out = backstop(&format!("at {text} ok"));
+            assert_eq!(out, format!("at {want} ok"), "{text}");
+        }
+        // `\\n` (nested JSON) right before a path is an escape, not part of a word.
+        let nested = format!(r#"{{"detail":"\"err\\n/{U}/sam/x\""}}"#);
+        let out = backstop(&nested);
+        assert!(!out.contains("sam"), "{out}");
+        serde_json::from_str::<serde_json::Value>(&out).expect("still valid JSON");
+    }
+
+    #[test]
+    fn this_computers_home_and_name_are_scrubbed_in_any_encoding() {
+        // A home outside the usual locations is only known by value.
+        let home = "/srv/people/dana kim";
+        let me = Personal::new(&[home], Some("danak"));
+        for text in [
+            format!("{home}/app"),
+            "/srv/people/dana%20kim/app".to_owned(),
+            serde_json::to_string(&format!("{home}/app")).unwrap(),
+        ] {
+            let out = me.scrub(&text).into_owned();
+            assert!(!out.contains("dana"), "{text} -> {out}");
+        }
+        let windows = Personal::new(&[r"D:\Profiles\danak"], None);
+        for text in [
+            r"D:\Profiles\danak\app".to_owned(),
+            r"D:\\Profiles\\danak\\app".to_owned(),
+            r"D:\\\\Profiles\\\\danak\\\\app".to_owned(),
+            "D:/Profiles/danak/app".to_owned(),
+        ] {
+            let out = windows.scrub(&text).into_owned();
+            assert!(!out.contains("danak"), "{text} -> {out}");
+        }
+        assert_eq!(me.scrub("user=danak ok").as_ref(), "user=[USER] ok");
+        assert_eq!(me.scrub("danakota stays").as_ref(), "danakota stays");
+        let generic = Personal::new(&[], Some("runner"));
+        assert_eq!(generic.scrub("test runner").as_ref(), "test runner");
+    }
+
+    #[test]
+    fn pairing_links_and_codes_are_scrubbed_in_any_form() {
+        let link = "tamma://pair?v=1&host=abc&inv=Zq9Zq9Zq9Zq9&exp=1";
+        assert_eq!(
+            backstop(&format!("bad qr {link} here")),
+            format!("bad qr tamma://pair?{REDACTED} here")
+        );
+        let query = redact("https://x.test/p?v=1&inv=Zq9Zq9Zq9Zq9&exp=1");
+        assert!(!query.contains("Zq9Zq9"), "{query}");
+        for code in [
+            "TM-7K3QX-M9P2O",
+            "tm 7k3qx m9p2r",
+            "TM7K3QXM9P2R",
+            "TM-7I3QX-M9L2R",
+        ] {
+            assert_eq!(
+                backstop(&format!("code {code}.")),
+                format!("code {REDACTED}."),
+                "{code}"
+            );
+        }
+        let json = backstop("{\"m\":\"x\\nTM-7K3QX-M9P2R\"}");
+        assert_eq!(json, format!("{{\"m\":\"x\\n{REDACTED}\"}}"));
+    }
+
+    #[test]
+    fn emails_in_unusual_forms_are_scrubbed() {
+        for text in [
+            "sam%40example.org".to_owned(),
+            format!("{}@example.com", "\"john.doe\""),
+            ["alice", "münchen.de"].join("@"),
+            ["josé", "example.org"].join("@"),
+            ["j.osé.smith", "example.org"].join("@"),
+            ["user", "example.xn--p1ai"].join("@"),
+            ["alice", "10x.com"].join("@"),
+            ["Sam.Lee", "Example.ORG"].join("@"),
+        ] {
+            let out = backstop(&format!("to {text} ok"));
+            assert_eq!(out, "to [EMAIL] ok", "{text}");
+        }
+        let query = backstop("GET /v1/auth?email=sam%40example.org");
+        assert_eq!(query, "GET /v1/auth?email=[EMAIL]");
     }
 
     #[test]
@@ -592,45 +944,59 @@ mod tests {
         for kept in [
             "git@github.com:tam-ma/tamma-desktop.git",
             "assets/icon@2x.png and logo@3x.webp",
-            "react@18.3.1 and @types/node",
+            "icon@1.5x.png icon@2X.png logo@dark.svg",
+            "react@18.3.1 and @types/node vite@6.0.0-beta.next crate@1.2.3+build.sha",
+            "tammad@user.service",
             "https://example.com/home/about",
+            "https://home/carol s3://home/carol/x http://[::1]/home/about",
+            "GET /home/about and /home/hero.tsx",
+            "path:/users/me https:/users/profile",
             "src/home/mod.rs and ./Users/list.tsx",
-            "Item-ABCDE-FGHJK and TM-ABCD-EFGHJ",
+            "Item-ABCDE-FGHJK and TM-ABCD-EFGHJ ATM-12345-67890",
             "user@localhost",
             "{\"email_count\":3,\"path\":\"~/Code\"}",
         ] {
-            assert_eq!(redact_personal(kept), kept);
+            assert_eq!(backstop(kept), kept);
         }
+        // A JSON escape letter right before a drive-like root is not a drive.
+        let json = format!(r#"{{"m":"a\r:\\{U}\\sam\\x"}}"#);
+        serde_json::from_str::<serde_json::Value>(&backstop(&json)).expect("still valid JSON");
     }
 
     #[test]
     fn personal_scrub_keeps_json_valid() {
         let email = ["sam", "example.org"].join("@");
-        let users = "Users";
         let value = serde_json::json!({
             "fields": {
-                "message": format!("line\n{email}\t/{users}/sam/x\nC:\\{users}\\Sam\\y \u{e9}{email}"),
-                "nested": format!("{{\"cwd\":\"/home/sam/w\",\"who\":\"{email}\"}}"),
+                "message": format!("line\n{email}\t/{U}/sam/x\nC:\\{U}\\Sam\\y \u{e9} {email}"),
+                "nested": format!("{{\"cwd\":\"/home/sam/w\",\"who\":\"{email}\",\"m\":\"a\\n{email}\"}}"),
             }
         });
         let line = value.to_string();
-        let out = redact_personal(&line);
+        let out = backstop(&line);
         let parsed: serde_json::Value =
             serde_json::from_str(&out).unwrap_or_else(|e| panic!("invalid JSON: {e}\n{out}"));
         assert!(!out.contains("sam"), "{out}");
         assert!(!out.contains("Sam"), "{out}");
         assert_eq!(
             parsed["fields"]["message"],
-            "line\n[EMAIL]\t~/x\n~\\y \u{e9}[EMAIL]"
+            "line\n[EMAIL]\t~/x\n~\\y \u{e9} [EMAIL]"
         );
         let nested: serde_json::Value =
             serde_json::from_str(parsed["fields"]["nested"].as_str().unwrap()).unwrap();
         assert_eq!(nested["cwd"], "~/w");
         assert_eq!(nested["who"], "[EMAIL]");
+        assert_eq!(nested["m"], "a\n[EMAIL]");
         // An escape such as `\u00e9` right before an address is kept whole.
         let escaped = format!(r#"{{"m":"\u00e9{email}"}}"#);
-        let out = redact_personal(&escaped);
-        assert_eq!(out, r#"{"m":"\u00e9[EMAIL]"}"#);
+        assert_eq!(backstop(&escaped), r#"{"m":"\u00e9[EMAIL]"}"#);
+    }
+
+    #[test]
+    fn a_clean_line_is_returned_without_copying() {
+        let line = r#"{"level":"INFO","message":"started","port":4000}"#;
+        assert!(matches!(redact_personal(line), Cow::Borrowed(_)));
+        assert!(matches!(redact_contacts(line), Cow::Borrowed(_)));
     }
 
     #[test]
