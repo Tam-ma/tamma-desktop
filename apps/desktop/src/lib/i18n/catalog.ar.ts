@@ -61,6 +61,8 @@ export const ar: Record<MessageKey, string> = {
   "project.path.empty": "اكتب مسار مجلد أو الصقه.",
   "project.path.relative": "اكتب المسار الكامل للمجلد بدءًا من / أو ~، وليس مسارًا نسبيًا.",
   "project.path.invalid": "مسار المجلد هذا غير صالح.",
+  "project.target.label": "الحاسوب",
+  "project.target.thisComputer": "هذا الحاسوب",
   "project.dialog.title": "إضافة مشروع",
   "project.options.label": "طرق إضافة مشروع",
   "project.option.folder": "مجلد على الجهاز",

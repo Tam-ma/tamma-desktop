@@ -1,19 +1,20 @@
 /**
  * Add project's other ways in: New project, Clone from a connected host, Git URL and
- * Start without a project. The native host makes the folder under the projects root
- * (Settings › Projects) and checks names and URLs again (`project_create.rs`); every option
- * then ends in `addProjectFromPath`, the same checks as a typed folder path.
+ * Start without a project. Each runs on an Add project target (`add-project-target`; today
+ * only this computer, whose native host makes the folder under the projects root and checks
+ * names and URLs again in `project_create.rs`). Every option then ends in the target's
+ * `addFolder` (`addProjectFromPath`), the same checks as a typed folder path.
  *
  * The checks here only give feedback while typing. No path, URL or repository name is
  * logged or put in an event.
  */
-import { normalizeAccounts, normalizeResources } from "../connectors/model";
 import type { MessageKey } from "../i18n/catalog.en";
 import { i18n } from "../i18n/i18n.svelte";
-import type { ClonePhase, ProjectsRoot } from "../ipc/types";
+import type { ClonePhase } from "../ipc/types";
 import { daemon } from "../stores/daemon.svelte";
 import { ui } from "../stores/ui.svelte";
-import { addProjectFromPath, type AddProjectNotice } from "./add-project";
+import type { AddProjectNotice } from "./add-project";
+import { THIS_COMPUTER, thisComputer, type AddProjectTarget } from "./add-project-target.svelte";
 
 export type AddProjectOption = "folder" | "new" | "host" | "url";
 export const ADD_PROJECT_OPTIONS: readonly AddProjectOption[] = ["folder", "new", "host", "url"];
@@ -136,52 +137,31 @@ export function checkGitUrl(raw: string): GitUrlCheck {
 }
 
 // ---------------------------------------------------------------------------
-// Projects root
+// New project, clone, no project (each runs on an Add project target)
 // ---------------------------------------------------------------------------
 
-export function readProjectsRoot(): Promise<ProjectsRoot> {
-  return daemon.request("projects_root_get", {});
-}
-
-/** Saves a typed root, or goes back to the default (`null`). */
-export function setProjectsRoot(path: string | null): Promise<ProjectsRoot> {
-  return daemon.request("projects_root_set", { path });
-}
-
-export function pickProjectsRoot(): Promise<ProjectsRoot | null> {
-  return daemon.request("projects_root_pick", {});
-}
-
-// ---------------------------------------------------------------------------
-// New project, clone, no project
-// ---------------------------------------------------------------------------
-
-/** Makes `<root>/<name>`, runs `git init`, then adds it like a typed folder. */
-export async function createNewProject(name: string): Promise<AddProjectNotice | undefined> {
+/** Makes `<root>/<name>` and runs `git init` on the target, then adds it like a typed folder. */
+export async function createNewProject(name: string, target: AddProjectTarget = thisComputer): Promise<AddProjectNotice | undefined> {
   let path: string;
   try {
-    ({ path } = await daemon.request("project_create", { name }));
+    ({ path } = await target.create(name));
   } catch (error) {
     return { level: "error", message: addProjectError(error) };
   }
-  return addProjectFromPath(path);
+  return target.addFolder(path);
 }
 
-/** Clones a Git URL into `<root>/<name>`, then adds it like a typed folder. */
-export async function cloneIntoProjects(url: string, requestId: string): Promise<AddProjectNotice | undefined> {
+/** Clones a Git URL into `<root>/<name>` on the target, then adds it like a typed folder. */
+export async function cloneIntoProjects(url: string, requestId: string, target: AddProjectTarget = thisComputer): Promise<AddProjectNotice | undefined> {
   let path: string;
   try {
-    ({ path } = await daemon.request("project_clone", { url, requestId }));
+    ({ path } = await target.clone(url, requestId));
   } catch (error) {
     return isCancelled(error) ? { level: "info", message: i18n.t("project.clone.cancelled") } : { level: "error", message: addProjectError(error) };
   } finally {
     cloneProgress.clear(requestId);
   }
-  return addProjectFromPath(path);
-}
-
-export function cancelClone(requestId: string): Promise<boolean> {
-  return daemon.request("project_clone_cancel", { requestId });
+  return target.addFolder(path);
 }
 
 /** Opens the scratch thread: a thread with no project folder. */
@@ -193,44 +173,12 @@ export function startWithoutProject(): boolean {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Clone from a connected host
-// ---------------------------------------------------------------------------
-
-export interface CloneHost {
-  accountId: string;
-  kind: "github" | "gitlab";
-  host: string;
-  /** "GitHub · octocat" — shown in the host selector. */
-  label: string;
-}
-
-const DEFAULT_HOSTS = { github: "github.com", gitlab: "gitlab.com" } as const;
-
-/** The GitHub and GitLab accounts connected in Settings › Connectors. */
-export async function listCloneHosts(): Promise<CloneHost[]> {
-  const accounts = normalizeAccounts(await daemon.call({ op: "connector_account_list" }));
-  return accounts.flatMap((a) => {
-    if ((a.kind !== "github" && a.kind !== "gitlab") || a.status !== "active") return [];
-    const host = (a.host || DEFAULT_HOSTS[a.kind]).toLowerCase();
-    const site = a.kind === "github" ? "GitHub" : "GitLab";
-    const where = host === DEFAULT_HOSTS[a.kind] ? site : `${site} (${host})`;
-    return [{ accountId: a.id, kind: a.kind, host, label: a.login ? `${where} · ${a.login}` : where }];
-  });
-}
-
-/** The account's repositories (`owner/name`), most recently updated first. */
-export async function listHostRepos(accountId: string): Promise<string[]> {
-  const resources = normalizeResources(await daemon.call({ op: "connector_account_resources", account_id: accountId }));
-  return resources.flatMap((r) => (r.kind === "repo" && r.id.startsWith("repo:") ? [r.id.slice(5)] : []));
-}
-
 export function filterRepos(repos: readonly string[], query: string): string[] {
   const q = query.trim().toLowerCase();
   return q ? repos.filter((r) => r.toLowerCase().includes(q)) : [...repos];
 }
 
-/** The https clone URL of a host's repository; git uses the person's own sign-in for it. */
+/** The https clone URL of a host's repository; git uses the target's own sign-in for it. */
 export function repoCloneUrl(host: string, repo: string): string {
   return `https://${host}/${repo}.git`;
 }
@@ -265,11 +213,14 @@ export const cloneProgress = new CloneProgressStore();
 class AddProjectDialogState {
   open = $state(false);
   option = $state<AddProjectOption>("folder");
+  /** The computer the dialog starts on (this one unless a caller picks another). */
+  target = $state<string>(THIS_COMPUTER);
 }
 
 export const addProjectDialog = new AddProjectDialogState();
 
-export function openAddProject(option: AddProjectOption = "folder"): void {
+export function openAddProject(option: AddProjectOption = "folder", target: string = THIS_COMPUTER): void {
   addProjectDialog.option = option;
+  addProjectDialog.target = target;
   addProjectDialog.open = true;
 }

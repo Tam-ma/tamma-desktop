@@ -4,7 +4,7 @@
   separate pages); without it both render.
 -->
 <script lang="ts">
-  import { addProject } from "../../shell/add-project";
+  import { thisComputer } from "../../shell/add-project-target.svelte";
   import { openExternal } from "../../shell/open-external";
   import { i18n } from "../../i18n/i18n.svelte";
   import { formatWorktreeSize, groupWorktreesByProject, normalizeWorktrees, shortWorktreeBranch } from "../../inspect/pr";
@@ -30,7 +30,7 @@
   }
 
   async function pickProject() {
-    const notice = await addProject();
+    const notice = await thisComputer.pickFolder();
     warning = notice?.level === "info" ? notice.message : "";
     error = notice?.level === "error" ? notice.message : "";
   }

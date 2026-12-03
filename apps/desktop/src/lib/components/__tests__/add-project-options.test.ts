@@ -16,6 +16,7 @@ import type { CommandName } from "../../ipc/types";
 import {
   checkGitUrl, cloneProgress, filterRepos, projectNameError, repoCloneUrl,
 } from "../../shell/new-project.svelte";
+import { addProjectTargets, THIS_COMPUTER, type AddProjectTarget } from "../../shell/add-project-target.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { applyBatch, initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
@@ -304,6 +305,101 @@ describe("Add project options", () => {
     await userEvent.click(screen.getByTestId("add-project-scratch"));
     expect(daemon.state.activeProjectId).toBe("scratch");
     expect(ondone).toHaveBeenCalled();
+  });
+});
+
+describe("Add project targets (the computer each option runs on)", () => {
+  beforeEach(() => { resetDaemon(true); i18n.setLocale("en"); });
+  afterEach(() => { cleanup(); vi.restoreAllMocks(); resetDaemon(false); });
+
+  /** A stand-in for a paired computer: records each step instead of running it here. */
+  function otherComputer() {
+    const steps: string[] = [];
+    const add = (path: string) => {
+      steps.push(`addFolder ${path}`);
+      daemon.state.activeProjectId = null;
+      return Promise.resolve(undefined);
+    };
+    const target: AddProjectTarget = {
+      id: "studio-mac",
+      label: () => "Studio Mac",
+      pickFolder: async () => { steps.push("pickFolder"); return undefined; },
+      addFolder: add,
+      projectsRoot: async () => ({ path: "/Users/other/Code", isDefault: false }),
+      setProjectsRoot: async () => ({ path: "/Users/other/Code", isDefault: false }),
+      pickProjectsRoot: async () => null,
+      previewNew: async (name) => ({ path: `/Users/other/Code/${name}` }),
+      previewClone: async (url) => ({ path: `/Users/other/Code/${url.split("/").pop()?.replace(/\.git$/, "")}` }),
+      create: async (name) => { steps.push(`create ${name}`); return { path: `/Users/other/Code/${name}` }; },
+      clone: async (url) => { steps.push(`clone ${url}`); return { path: "/Users/other/Code/shop" }; },
+      cancelClone: async () => true,
+      cloneHosts: async () => [{ accountId: "gh-other", kind: "github", host: "github.com", label: "GitHub · other" }],
+      hostRepos: async () => ["other/shop"],
+    };
+    return { target, steps };
+  }
+
+  it("shows no computer selector while this computer is the only target", () => {
+    const { request } = fakeHost();
+    expect(addProjectTargets.list.map((t) => t.id)).toEqual([THIS_COMPUTER]);
+    render(AddProjectPrompt, { props: { initial: "new" } });
+    expect(screen.queryByTestId("add-project-target")).toBeNull();
+    expect(screen.getByTestId("add-project-options")).toHaveAttribute("data-target", THIS_COMPUTER);
+    expect(request).toHaveBeenCalledWith("projects_root_get", {});
+  });
+
+  it("runs every option's steps on the chosen computer, and nothing on this one", async () => {
+    const { request, call } = fakeHost();
+    const { target, steps } = otherComputer();
+    const unregister = addProjectTargets.register(target);
+    try {
+      render(AddProjectPrompt, { props: { initial: "new" } });
+      const select = screen.getByTestId("add-project-target");
+      expect(select).toHaveAccessibleName(en["project.target.label"]);
+      expect(select).toHaveValue(THIS_COMPUTER);
+      expect(within(select).getAllByRole("option").map((o) => o.textContent)).toEqual([en["project.target.thisComputer"], "Studio Mac"]);
+      await userEvent.selectOptions(select, "studio-mac");
+      request.mockClear();
+      call.mockClear();
+
+      // New project: preview, root, create and add, all on the other computer.
+      await userEvent.type(screen.getByTestId("add-project-new-name"), "shop");
+      expect(await screen.findByTestId("add-project-new-preview")).toHaveTextContent("Creates /Users/other/Code/shop");
+      expect(screen.getByTestId("add-project-root")).toHaveTextContent("/Users/other/Code");
+      await userEvent.click(screen.getByTestId("add-project-new-submit"));
+      await waitFor(() => expect(steps).toEqual(["create shop", "addFolder /Users/other/Code/shop"]));
+
+      // Local folder: the folder dialog and a typed path.
+      steps.length = 0;
+      await userEvent.click(tab("folder"));
+      await userEvent.click(screen.getByTestId("add-project-prompt"));
+      await userEvent.type(screen.getByTestId("add-project-path"), "/Users/other/app{Enter}");
+      await waitFor(() => expect(steps).toEqual(["pickFolder", "addFolder /Users/other/app"]));
+
+      // Git URL.
+      steps.length = 0;
+      await userEvent.click(tab("url"));
+      await userEvent.type(screen.getByTestId("add-project-url"), "https://github.com/other/shop.git");
+      await userEvent.click(screen.getByTestId("add-project-url-submit"));
+      await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /Users/other/Code/shop"]));
+
+      // From GitHub or GitLab: that computer's own accounts and repositories.
+      steps.length = 0;
+      await userEvent.click(tab("host"));
+      const repos = await screen.findByTestId("add-project-host-repos");
+      expect(screen.getByTestId("add-project-host-select")).toHaveDisplayValue("GitHub · other");
+      await userEvent.click(within(repos).getByRole("radio", { name: "other/shop" }));
+      await userEvent.click(screen.getByTestId("add-project-host-submit"));
+      await waitFor(() => expect(steps).toEqual(["clone https://github.com/other/shop.git", "addFolder /Users/other/Code/shop"]));
+
+      // Nothing ran on this computer.
+      expect(request).not.toHaveBeenCalled();
+      expect(call).not.toHaveBeenCalled();
+      expect(auditControls(document.body).problems).toEqual([]);
+    } finally {
+      unregister();
+    }
+    expect(addProjectTargets.list.map((t) => t.id)).toEqual([THIS_COMPUTER]);
   });
 });
 

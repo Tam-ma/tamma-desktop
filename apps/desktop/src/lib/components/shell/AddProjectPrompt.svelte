@@ -10,18 +10,23 @@
   import type { MessageKey } from "../../i18n/catalog.en";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { addProjectFromPath, addProjectFromWindow, type AddProjectNotice } from "../../shell/add-project";
+  import type { AddProjectNotice } from "../../shell/add-project";
+  import { addProjectTargets, THIS_COMPUTER, type CloneHost } from "../../shell/add-project-target.svelte";
   import {
-    ADD_PROJECT_OPTIONS, addProjectError, cancelClone, checkGitUrl, cloneIntoProjects, cloneProgress, createNewProject,
-    filterRepos, listCloneHosts, listHostRepos, projectNameError, readProjectsRoot, repoCloneUrl, startWithoutProject,
-    type AddProjectOption, type CloneHost,
+    ADD_PROJECT_OPTIONS, addProjectError, checkGitUrl, cloneIntoProjects, cloneProgress, createNewProject,
+    filterRepos, projectNameError, repoCloneUrl, startWithoutProject, type AddProjectOption,
   } from "../../shell/new-project.svelte";
 
-  let { initial = "folder", ondone = undefined }: { initial?: AddProjectOption; ondone?: () => void } = $props();
+  let { initial = "folder", initialTarget = THIS_COMPUTER, ondone = undefined }:
+    { initial?: AddProjectOption; initialTarget?: string; ondone?: () => void } = $props();
 
   const uid = $props.id();
   // svelte-ignore state_referenced_locally
   let option = $state<AddProjectOption>(initial);
+  // The computer every step runs on. The selector shows only when there is more than one.
+  // svelte-ignore state_referenced_locally
+  let targetId = $state(initialTarget);
+  const target = $derived(addProjectTargets.get(targetId));
   const OPTION_LABELS: Record<AddProjectOption, MessageKey> = {
     folder: "project.option.folder", new: "project.option.new", host: "project.option.host", url: "project.option.url",
   };
@@ -48,7 +53,7 @@
     busy = true;
     error = "";
     try {
-      if (finish(await addProjectFromPath(path), (m) => (error = m))) path = "";
+      if (finish(await target.addFolder(path), (m) => (error = m))) path = "";
     } finally {
       busy = false;
     }
@@ -56,15 +61,17 @@
 
   async function addFromDialog() {
     const before = daemon.state.activeProjectId;
-    await addProjectFromWindow();
+    const notice = await target.pickFolder();
+    if (notice) ui.notice = notice;
     if (daemon.state.activeProjectId !== before) ondone?.();
   }
 
   // -- The projects root, shown under New project and the clone options.
   let root = $state("");
   $effect(() => {
+    const t = target;
     if (option === "folder" || !daemon.isLive) return;
-    readProjectsRoot().then((r) => (root = r.path), () => (root = ""));
+    t.projectsRoot().then((r) => { if (t === target) root = r.path; }, () => (root = ""));
   });
 
   function openSettings(section: "git" | "connectors", page: string) {
@@ -95,8 +102,9 @@
   $effect(() => {
     if (option !== "new") return;
     const n = name;
+    const on = target;
     if (!n.trim() || projectNameError(n) || !daemon.isLive) return clearPreview();
-    const t = setTimeout(() => runPreview(() => daemon.request("project_new_preview", { name: n })), 120);
+    const t = setTimeout(() => runPreview(() => on.previewNew(n)), 120);
     return () => clearTimeout(t);
   });
 
@@ -108,7 +116,7 @@
     busy = true;
     error = "";
     try {
-      if (finish(await createNewProject(name), (m) => (error = m))) name = "";
+      if (finish(await createNewProject(name, target), (m) => (error = m))) name = "";
     } finally {
       busy = false;
     }
@@ -130,7 +138,7 @@
     const id = crypto.randomUUID();
     requestId = id;
     try {
-      return finish(await cloneIntoProjects(url, id), (m) => (error = m));
+      return finish(await cloneIntoProjects(url, id, target), (m) => (error = m));
     } finally {
       requestId = null;
       busy = false;
@@ -138,7 +146,7 @@
   }
 
   function cancel() {
-    if (requestId) void cancelClone(requestId);
+    if (requestId) void target.cancelClone(requestId);
   }
   onDestroy(cancel);
 
@@ -148,8 +156,9 @@
   $effect(() => {
     if (option !== "url") return;
     const u = url;
+    const on = target;
     if (!checkGitUrl(u).ok || !daemon.isLive) return clearPreview();
-    const t = setTimeout(() => runPreview(() => daemon.request("project_clone_preview", { url: u })), 120);
+    const t = setTimeout(() => runPreview(() => on.previewClone(u)), 120);
     return () => clearTimeout(t);
   });
 
@@ -162,6 +171,7 @@
 
   // -- From a connected host
   let hosts = $state<CloneHost[] | null>(null);
+  let hostsFor = "";
   let hostsFailed = $state(false);
   let accountId = $state("");
   let repos = $state<string[] | null>(null);
@@ -172,20 +182,26 @@
   const shown = $derived(filterRepos(repos ?? [], search).slice(0, 50));
 
   $effect(() => {
-    if (option !== "host" || hosts !== null || !daemon.isLive) return;
-    listCloneHosts().then(
-      (list) => { hosts = list; accountId = list[0]?.accountId ?? ""; },
-      () => { hosts = []; hostsFailed = true; },
+    const on = target;
+    if (option !== "host" || !daemon.isLive || hostsFor === on.id) return;
+    hostsFor = on.id;
+    hosts = null;
+    hostsFailed = false;
+    accountId = "";
+    on.cloneHosts().then(
+      (list) => { if (hostsFor === on.id) { hosts = list; accountId = list[0]?.accountId ?? ""; } },
+      () => { if (hostsFor === on.id) { hosts = []; hostsFailed = true; } },
     );
   });
   $effect(() => {
     const id = accountId;
+    const on = target;
     repos = null;
     reposFailed = false;
     repo = "";
     if (option !== "host" || !id) return;
     let live = true;
-    listHostRepos(id).then(
+    on.hostRepos(id).then(
       (list) => { if (live) repos = list; },
       () => { if (live) { repos = []; reposFailed = true; } },
     );
@@ -196,13 +212,21 @@
     const h = host;
     const r = repo;
     if (!h || !r || !daemon.isLive) return clearPreview();
-    runPreview(() => daemon.request("project_clone_preview", { url: repoCloneUrl(h.host, r) }));
+    const on = target;
+    runPreview(() => on.previewClone(repoCloneUrl(h.host, r)));
   });
 
   async function cloneRepo(event: SubmitEvent) {
     event.preventDefault();
     if (!host || !repo) return;
     if (await clone(repoCloneUrl(host.host, repo))) repo = "";
+  }
+
+  function chooseTarget(next: string) {
+    if (busy) return;
+    targetId = next;
+    error = "";
+    clearPreview();
   }
 
   function choose(next: AddProjectOption) {
@@ -216,7 +240,17 @@
     || (option === "url" && urlCheck && !urlCheck.ok ? i18n.t(urlCheck.error) : "") || previewError);
 </script>
 
-<div class="flex w-full flex-col items-center gap-3 py-3" data-testid="add-project-options" data-option={option}>
+<div class="flex w-full flex-col items-center gap-3 py-3" data-testid="add-project-options" data-option={option} data-target={target.id}>
+  {#if addProjectTargets.list.length > 1}
+    <label class="flex items-center gap-2 text-xs text-muted">
+      {i18n.t("project.target.label")}
+      <select class="field !h-8 text-xs" value={target.id} disabled={busy} onchange={(e) => chooseTarget(e.currentTarget.value)} data-testid="add-project-target">
+        {#each addProjectTargets.list as t (t.id)}
+          <option value={t.id}>{t.label()}</option>
+        {/each}
+      </select>
+    </label>
+  {/if}
   <div class="flex flex-wrap justify-center gap-1" role="group" aria-label={i18n.t("project.options.label")}>
     {#each ADD_PROJECT_OPTIONS as o (o)}
       <button type="button" class="chip {option === o ? 'border-accent text-accent' : ''}" aria-pressed={option === o}

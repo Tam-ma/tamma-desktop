@@ -3,7 +3,7 @@
  * presentation state (never daemon truth) and persists the user's layout
  * preferences — including the right pane's Auto-open toggle.
  */
-import { addProjectFromWindow } from "../shell/add-project";
+import { addProjectFromWindow } from "../shell/add-project-target.svelte";
 import { requestQuit } from "../shell/quit";
 import { KeybindingRegistry, type SetBindingResult, type ShortcutAction } from "../keybindings";
 import type { HandoffReceipt } from "../shell/handoff";

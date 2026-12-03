@@ -18,8 +18,8 @@
         <Dialog.Title class="text-base font-semibold">{i18n.t("project.dialog.title")}</Dialog.Title>
         <Dialog.Close class="icon-btn" aria-label={i18n.t("common.close")} data-testid="add-project-dialog-close"><Icon name="x" size={14} /></Dialog.Close>
       </div>
-      {#key addProjectDialog.option}
-        <AddProjectPrompt initial={addProjectDialog.option} ondone={() => (addProjectDialog.open = false)} />
+      {#key `${addProjectDialog.option}:${addProjectDialog.target}`}
+        <AddProjectPrompt initial={addProjectDialog.option} initialTarget={addProjectDialog.target} ondone={() => (addProjectDialog.open = false)} />
       {/key}
     </Dialog.Content>
   </Dialog.Portal>

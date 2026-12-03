@@ -3,7 +3,6 @@ import type { MessageKey } from "../i18n/catalog.en";
 import type { DaemonOp } from "../ipc/daemon-ops";
 import { daemon } from "../stores/daemon.svelte";
 import { ensureProject } from "../stores/projection";
-import { ui } from "../stores/ui.svelte";
 
 export type AddProjectNotice = { level: "info" | "error"; message: string };
 
@@ -50,9 +49,4 @@ export function addProject(dropToken?: string) {
  */
 export function addProjectFromPath(path: string) {
   return register({ op: "project_add", path });
-}
-
-export async function addProjectFromWindow(dropToken?: string) {
-  const notice = await addProject(dropToken);
-  if (notice) ui.notice = notice;
 }

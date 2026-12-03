@@ -60,6 +60,8 @@ export const en = {
   "project.path.empty": "Type or paste a folder path.",
   "project.path.relative": "Type the folder's full path, starting from / or ~, not a relative path.",
   "project.path.invalid": "That folder path isn't valid.",
+  "project.target.label": "Computer",
+  "project.target.thisComputer": "This computer",
   "project.dialog.title": "Add project",
   "project.options.label": "Ways to add a project",
   "project.option.folder": "Local folder",

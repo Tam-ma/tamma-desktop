@@ -1,12 +1,13 @@
 <!--
-  Settings › Projects: the projects folder, where New project and Clone make folders.
+  Settings › Projects: this computer's projects folder, where New project and Clone make folders.
   It lives in Tamma Desktop's own settings; the native host checks it (absolute, not hidden,
   not in Tamma's data folder).
 -->
 <script lang="ts">
   import { i18n } from "../../i18n/i18n.svelte";
   import type { ProjectsRoot } from "../../ipc/types";
-  import { addProjectError, pickProjectsRoot, readProjectsRoot, setProjectsRoot } from "../../shell/new-project.svelte";
+  import { thisComputer } from "../../shell/add-project-target.svelte";
+  import { addProjectError } from "../../shell/new-project.svelte";
 
   const uid = $props.id();
   let root = $state<ProjectsRoot | null>(null);
@@ -16,7 +17,7 @@
 
   $effect(() => {
     // A failed read leaves the path blank; choosing or saving one shows its own error.
-    readProjectsRoot().then((r) => (root = r), () => (root = null));
+    thisComputer.projectsRoot().then((r) => (root = r), () => (root = null));
   });
 
   async function run(change: () => Promise<ProjectsRoot | null>) {
@@ -42,12 +43,12 @@
   <p class="text-xs text-muted">{i18n.t("project.root.summary")}</p>
   <p class="truncate font-mono text-xs" dir="ltr" data-testid="projects-root-path">{root?.path ?? "—"}</p>
   <div class="flex flex-wrap gap-1.5">
-    <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void run(pickProjectsRoot)} data-testid="projects-root-pick">{i18n.t("project.root.pick")}</button>
+    <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void run(() => thisComputer.pickProjectsRoot())} data-testid="projects-root-pick">{i18n.t("project.root.pick")}</button>
     {#if root && !root.isDefault}
-      <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void run(() => setProjectsRoot(null))} data-testid="projects-root-reset">{i18n.t("project.root.reset")}</button>
+      <button type="button" class="btn btn-sm" disabled={busy} onclick={() => void run(() => thisComputer.setProjectsRoot(null))} data-testid="projects-root-reset">{i18n.t("project.root.reset")}</button>
     {/if}
   </div>
-  <form class="flex flex-col gap-1" onsubmit={(e) => { e.preventDefault(); if (typed.trim()) void run(() => setProjectsRoot(typed)); }}>
+  <form class="flex flex-col gap-1" onsubmit={(e) => { e.preventDefault(); if (typed.trim()) void run(() => thisComputer.setProjectsRoot(typed)); }}>
     <label class="text-xs text-muted" for="{uid}-root">{i18n.t("project.root.input")}</label>
     <div class="flex gap-1.5">
       <input id="{uid}-root" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"

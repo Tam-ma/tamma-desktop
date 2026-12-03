@@ -1,7 +1,7 @@
 <script lang="ts">
   import { DropdownMenu } from "bits-ui";
   import { i18n } from "../../i18n/i18n.svelte";
-  import { addProjectFromWindow } from "../../shell/add-project";
+  import { addProjectFromWindow } from "../../shell/add-project-target.svelte";
   import { requestQuit } from "../../shell/quit";
   import { windowChrome } from "../../shell/window-chrome.svelte";
   import { daemon } from "../../stores/daemon.svelte";

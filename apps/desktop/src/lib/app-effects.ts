@@ -3,7 +3,7 @@
  * deep links, notices) to the UI store. Kept separate from components so the
  * wiring is unit-testable and registered exactly once.
  */
-import { addProjectFromWindow } from "./shell/add-project";
+import { addProjectFromWindow } from "./shell/add-project-target.svelte";
 import { cloneProgress } from "./shell/new-project.svelte";
 import { usage } from "./stores/usage.svelte";
 import { updates } from "./stores/updates.svelte";
