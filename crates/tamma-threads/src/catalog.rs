@@ -607,6 +607,21 @@ impl Threads {
         edits: Vec<Edit>,
         expected: Option<i64>,
     ) -> Result<Value> {
+        self.apply_tolerating(repo, scope, edits, expected, &[])
+    }
+
+    /// [`Self::apply`], except that new errors at the config paths in `tolerated` do not block
+    /// the change. A role prompt reset uses it: removing Tamma's own override row must not fail
+    /// because a layer the reset does not touch (and role prompts never read) has a broken
+    /// template at the same key.
+    pub(crate) fn apply_tolerating(
+        &self,
+        repo: Option<&Path>,
+        scope: Option<&str>,
+        edits: Vec<Edit>,
+        expected: Option<i64>,
+        tolerated: &[String],
+    ) -> Result<Value> {
         let scope = scope.unwrap_or(if repo.is_some() { "local" } else { "runtime" });
         if !matches!(scope, "local" | "runtime") {
             return Err(ThreadsError::invalid("scope must be local or runtime"));
@@ -693,7 +708,10 @@ impl Threads {
             }
         }
         let after = config::resolve(&candidate);
-        let errors = introduced(&before, &after);
+        let errors: Vec<&Diagnostic> = introduced(&before, &after)
+            .into_iter()
+            .filter(|d| !tolerated.contains(&d.path))
+            .collect();
         if !errors.is_empty() {
             let code = rejection_code(&errors);
             let summary: Vec<Value> = errors

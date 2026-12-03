@@ -80,9 +80,16 @@
     }
   }
 
+  // Picking another project changes where Save and Reset write, so an open draft
+  // (and the last message) belongs to the old scope: drop them, then reload.
   $effect(() => {
     void repoPath;
-    untrack(() => void load());
+    untrack(() => {
+      editing = null;
+      draft = "";
+      status = null;
+      void load();
+    });
   });
 
   function startEdit(p: PromptEntry): void {

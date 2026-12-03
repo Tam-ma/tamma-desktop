@@ -120,6 +120,37 @@ describe("Settings → Agents → Prompts", () => {
     expect(within(row(panel, "tester/write-tests")).queryByTestId("prompt-reset")).toBeNull();
   });
 
+  it("drops an open draft when the picked project changes, so it never saves into the new scope", async () => {
+    const panel = await openPrompts();
+    const project = daemon.activeProjects[0];
+    if (!project) throw new Error("no demo project");
+    project.repoPath = "/work/demo-repo";
+    const select = within(panel).getByTestId("prompts-project") as HTMLSelectElement;
+    await waitFor(() => expect([...select.options].map((o) => o.value)).toContain("/work/demo-repo"));
+
+    // Save once (your edit) so a status message is showing, then start another draft.
+    let r = row(panel, "developer/implement-fix");
+    await fireEvent.click(within(r).getByTestId("prompt-edit"));
+    await fireEvent.input(within(r).getByTestId("prompt-editor"), { target: { value: "Yours for {{role}}." } });
+    await fireEvent.click(within(r).getByTestId("prompt-save"));
+    await waitFor(() => expect(panel).toHaveTextContent("Saved your prompt for Developer · implement-fix."));
+    r = row(panel, "tester/write-tests");
+    await fireEvent.click(within(r).getByTestId("prompt-edit"));
+    await fireEvent.input(within(r).getByTestId("prompt-editor"), { target: { value: "Meant for you only, {{role}}." } });
+
+    const call = vi.spyOn(daemon, "call");
+    await fireEvent.change(select, { target: { value: "/work/demo-repo" } });
+    await waitFor(() => expect(within(panel).queryByTestId("prompt-editor")).toBeNull());
+    expect(within(panel).queryByTestId("prompt-save")).toBeNull();
+    expect(panel).not.toHaveTextContent("Saved your prompt");
+
+    // Opening the editor again starts from the prompt in the new scope, not the old draft.
+    r = row(panel, "tester/write-tests");
+    await fireEvent.click(within(r).getByTestId("prompt-edit"));
+    expect((within(r).getByTestId("prompt-editor") as HTMLTextAreaElement).value).not.toContain("Meant for you only");
+    expect(call.mock.calls.map(([op]) => op.op)).not.toContain("config_prompt_set");
+  });
+
   it("shows a role's other prompts, including its system prompt", async () => {
     const panel = await openPrompts();
     await fireEvent.change(within(panel).getByTestId("prompts-view"), { target: { value: "developer" } });

@@ -444,6 +444,60 @@ fn project_overrides_live_in_tamma_state_and_outrank_yours() {
         .is_err());
 }
 
+#[test]
+fn a_project_reset_is_not_blocked_by_a_broken_file_in_another_layer() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let repo = fx.repo_str();
+    let broken = "You are a {{role}} with a {{ broken placeholder\n";
+    // The repository commits a malformed prompt at the same key. Role prompts never read it,
+    // but the full config resolve does.
+    write(
+        &fx.repo
+            .join(".tamma/templates/prompts/roles/tester/write-tests.md"),
+        broken,
+    );
+    ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "tester", "action": "write-tests", "body": PROJECT, "repo_path": repo, "scope": "project"}),
+    );
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "tester", "action": "write-tests", "repo_path": repo, "scope": "project"}),
+    );
+    assert_eq!(reset["project_override"], false);
+    assert_eq!(reset["source"], "builtin");
+    let prompt = t
+        .role_prompt(Some(&fx.repo), "tester", "write-tests")
+        .unwrap();
+    assert!(!prompt.contains("broken placeholder"));
+
+    // A malformed hand-written user file does not block the reset either; the step that would
+    // use it still fails loudly.
+    ok(
+        &t,
+        "config.prompt_set",
+        json!({"role": "tester", "action": "write-tests", "body": PROJECT, "repo_path": repo, "scope": "project"}),
+    );
+    write(
+        &fx.home
+            .join("templates/prompts/roles/tester/write-tests.md"),
+        broken,
+    );
+    let reset = ok(
+        &t,
+        "config.prompt_reset",
+        json!({"role": "tester", "action": "write-tests", "repo_path": repo, "scope": "project"}),
+    );
+    assert_eq!(reset["source"], "user");
+    let err = t
+        .role_prompt(Some(&fx.repo), "tester", "write-tests")
+        .unwrap_err();
+    assert_eq!(err.stable_code(), Some("PROMPT.TEMPLATE_INVALID"));
+}
+
 #[cfg(unix)]
 #[test]
 fn edits_never_write_through_a_symlink() {

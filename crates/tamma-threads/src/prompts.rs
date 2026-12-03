@@ -256,11 +256,16 @@ impl Threads {
                     .project
                     .contains_key(&role_prompts::key(&p.role, &p.action));
                 if present {
-                    self.apply(
+                    // Only the override row goes away. Lower config layers may hold a broken
+                    // template at the same key; role prompts never read those (and a broken
+                    // user edit still fails loudly at use), so their errors must not block it.
+                    let tolerated = [path.clone()];
+                    self.apply_tolerating(
                         repo.as_deref(),
                         Some("runtime"),
                         vec![Edit { path, value: None }],
                         None,
+                        &tolerated,
                     )?;
                 }
             }
