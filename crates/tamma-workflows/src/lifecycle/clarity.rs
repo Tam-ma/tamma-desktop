@@ -53,21 +53,50 @@ fn body(action: &str) -> Option<Value> {
 
 /// The ambiguity assessment from Jev, when it acts confidently. `None` runs the analyst.
 pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<AgentOutput> {
+    let brief = ctx.brief_extra.first()?.strip_prefix("Issue brief: ")?;
+    let has_findings = ctx
+        .inputs
+        .iter()
+        .any(|d| d.envelope.document_type == DocumentTypeKey::Findings);
+    let correlation = ctx
+        .correlation_id
+        .parse()
+        .unwrap_or_else(|_| uuid::Uuid::now_v7());
+    let action = decide(engine, brief, has_findings, correlation)?;
+    let body = body(action)?;
+    Some(AgentOutput {
+        body: Some(body),
+        provider: None,
+        raw: String::new(),
+        provider_instance_id: None,
+        native_thread_id: None,
+        // Decided by the decision layer, not a provider account.
+        account_label: None,
+        output_tokens: 0,
+        model: None,
+        reviewer_independence: None,
+    })
+}
+
+/// Jev's confident P2 action for a brief (`plan`, `clarify` or `escalate`), or `None` (off,
+/// abstract mode, nothing sendable, an error, low confidence): the model's own assessment runs.
+/// Acting, it records that Jev's answer replaced the model's.
+pub(crate) fn decide(
+    engine: &dyn DecisionEngine,
+    brief: &str,
+    has_findings: bool,
+    correlation: uuid::Uuid,
+) -> Option<&'static str> {
     let mut point = DecisionPoint::new("P2");
     engine.configure(&mut point);
     if point.mode == DecisionMode::Off {
         return None;
     }
-    let brief = ctx.brief_extra.first()?.strip_prefix("Issue brief: ")?;
     if brief.trim().is_empty() {
         return None;
     }
     // Abstract mode, or nothing sendable (say the issue names a secret file): stay local.
     point.context = Some(PointContext::p2(engine.context_mode(None), brief)?);
-    let correlation = ctx
-        .correlation_id
-        .parse()
-        .unwrap_or_else(|_| uuid::Uuid::now_v7());
     point.correlation_id = Some(correlation);
     point.questions.insert(
         QUESTION.into(),
@@ -79,10 +108,6 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
         },
     );
     point.map_action = Some(|_, answers| clarity_action(answers));
-    let has_findings = ctx
-        .inputs
-        .iter()
-        .any(|d| d.envelope.document_type == DocumentTypeKey::Findings);
     let state = DecisionState::Clarity(ClarityState::of(brief, has_findings));
     let result = engine.evaluate(&point, &state);
     if point.mode != DecisionMode::Act
@@ -100,21 +125,12 @@ pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<Agen
     {
         return None;
     }
-    let body = body(&candidate.action)?;
+    let action = ["plan", "clarify", "escalate"]
+        .into_iter()
+        .find(|a| *a == candidate.action)?;
     // Acting, Jev's answer replaced the analyst's turn.
     engine.outcome_changed(correlation, &result.inputs_hash);
-    Some(AgentOutput {
-        body: Some(body),
-        provider: None,
-        raw: String::new(),
-        provider_instance_id: None,
-        native_thread_id: None,
-        // Decided by the decision layer, not a provider account.
-        account_label: None,
-        output_tokens: 0,
-        model: None,
-        reviewer_independence: None,
-    })
+    Some(action)
 }
 
 #[cfg(test)]

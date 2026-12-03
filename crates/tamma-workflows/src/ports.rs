@@ -467,6 +467,58 @@ impl Agent for HubAgent {
     }
 }
 
+/// Provider-backed requirements turns: one `tamma-providers` turn per stage, routed as the
+/// planner role. The turn stays on this computer (the prompt carries the request and answers).
+#[derive(Debug, Clone)]
+pub struct HubRequirements {
+    turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    hub: Arc<tamma_providers::ProviderHub>,
+}
+
+impl HubRequirements {
+    pub fn new(
+        hub: Arc<tamma_providers::ProviderHub>,
+        turns: Arc<tamma_providers::turns::ActiveTurnRegistry>,
+    ) -> Self {
+        HubRequirements { hub, turns }
+    }
+}
+
+impl crate::requirements::stages::RequirementsModel for HubRequirements {
+    fn turn(
+        &self,
+        turn: &crate::requirements::stages::RequirementsTurn,
+    ) -> Result<String, PortError> {
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": turn.workflow_id,
+            "input": turn.prompt,
+            "project_id": turn.project_id,
+            "role": crate::requirements::stages::ROUTING_ROLE,
+            "task_type": DocumentTypeKey::AcceptanceCriteria.wire(),
+            "phase": turn.action,
+            "task": format!("requirements: {}", turn.action),
+            "max_output_tokens": 4096,
+        }))
+        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.cwd = turn.cwd.clone();
+        let v = self
+            .turns
+            .run_owned(&self.hub, spec, None, None)
+            .map_err(|e| PortError {
+                reason: e
+                    .data
+                    .as_ref()
+                    .and_then(|data| data["reason"].as_str())
+                    .map(str::to_owned),
+                ..PortError::retryable(e.message)
+            })?;
+        if v["status"] != "completed" {
+            return Err(crate::engine::provider_failure(&v));
+        }
+        Ok(v["output"].as_str().unwrap_or_default().to_owned())
+    }
+}
+
 /// An agent that always fails (no provider account is available).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableAgent;

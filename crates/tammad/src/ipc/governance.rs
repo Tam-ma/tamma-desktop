@@ -198,6 +198,12 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // A paused Tamma AI run may be waiting to approve a push, a pull request or a merge:
         // an agent must never answer it, its own or another's.
         "brain.run.respond" => Some("answer a Tamma AI question or approval"),
+        // Tamma's requirements questions: only the person answers them (an agent never
+        // answers its own question), says where a held message goes, or cancels the run.
+        "requirements.respond" | "requirements.route" => {
+            Some("answer Tamma's requirements questions")
+        }
+        "requirements.cancel" => Some("cancel gathering requirements"),
         "brain.configure" => Some("change Tamma AI service configuration"),
         "remote.config.set" => Some("change remote access settings"),
         "device.pair.start" => Some("start device pairing"),
@@ -508,7 +514,11 @@ fn only_keys(raw: Option<&Value>, allowed: &[&str]) -> bool {
 fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Value>) -> bool {
     state.unattended_origin
         && match method {
-            "brain.run.respond" | "provider.turn.approval.respond" | "task.respond" => true,
+            "brain.run.respond"
+            | "provider.turn.approval.respond"
+            | "task.respond"
+            | "requirements.respond"
+            | "requirements.route" => true,
             // `tamma unattended approve-start`: exactly what Desktop's "Start" sends.
             "orc.approve_start" => {
                 only_keys(raw, &["project_id", "proposal_id"])

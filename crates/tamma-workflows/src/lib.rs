@@ -37,6 +37,7 @@ pub mod orc;
 pub mod policy;
 pub mod ports;
 pub mod repo_hygiene;
+pub mod requirements;
 mod review_history;
 pub mod role_prompts;
 pub mod schedule;

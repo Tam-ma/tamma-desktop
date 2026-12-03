@@ -758,6 +758,10 @@ async fn open_workflows(
             ));
             cfg.ports.implementer = agent.clone();
             cfg.ports.agent = agent;
+            cfg.ports.requirements = Arc::new(tamma_workflows::ports::HubRequirements::new(
+                hub.clone(),
+                turns.clone(),
+            ));
             cfg.ports.chat = Arc::new(tamma_workflows::ports::HubChat::new(hub.clone(), turns));
         }
     }

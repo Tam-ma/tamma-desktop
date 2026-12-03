@@ -558,6 +558,10 @@ pub(crate) fn user_sources(c: &Connection, wf: &WorkflowRow) -> Result<Vec<Strin
     if let Some(ask) = original_request(wf) {
         push_unique(ask.to_owned());
     }
+    // The approved requirements: the result is checked against them too.
+    if let Some(doc) = crate::requirements::driver::approved_document(c, wf)? {
+        push_unique(format!("Approved requirements:\n{doc}"));
+    }
     let mut stmt = c.prepare(
         "SELECT text FROM (
            SELECT json_extract(body,'$.text') AS text, created_at AS at, seq AS sequence

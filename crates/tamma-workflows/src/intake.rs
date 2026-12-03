@@ -1012,18 +1012,25 @@ impl Workflows {
                         8000
                     ))
                 );
-                self.workflow_start(
-                    json!({
-                        "definition_id": INTAKE_DEFINITION,
-                        "project_id": project_id,
-                        "issue_id": stable_issue_id(tracker, &found.reference),
-                        "title": format!("Work on {key}"),
-                        "brief": brief,
-                        "wait": false,
-                        "command_id": format!("{}-{}", row.intake_id, row.attempt),
-                    }),
-                    &caller.principal(),
-                )
+                let mut start = json!({
+                    "definition_id": INTAKE_DEFINITION,
+                    "project_id": project_id,
+                    "issue_id": stable_issue_id(tracker, &found.reference),
+                    "title": format!("Work on {key}"),
+                    "brief": brief,
+                    "wait": false,
+                    "command_id": format!("{}-{}", row.intake_id, row.attempt),
+                });
+                // The issue gathers its requirements before planning, in the project's thread.
+                if self.requirements_gate_enabled() {
+                    let origin = if tracker == "linear" {
+                        "connector"
+                    } else {
+                        "issue"
+                    };
+                    start["requirements"] = json!({"origin": origin, "request_id": format!("{}-{}", row.intake_id, row.attempt)});
+                }
+                self.workflow_start(start, &caller.principal())
             } else {
                 Err(WorkflowError::invalid("Starting work needs your OK."))
             };

@@ -13,7 +13,7 @@
 //! Only contract-valid bodies become documents. Invalid attempts stay in the journal with
 //! their ordered violations, which feed the next repair turn.
 
-mod clarity;
+pub(crate) mod clarity;
 pub(crate) mod review_triage;
 
 use rusqlite::{params, Connection, OptionalExtension};
