@@ -6,7 +6,10 @@
 //! person started, a LAN address) is not the run's. Listing fails closed: no tool, an error, or
 //! an unsupported platform gives no ports, so the request asks.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 /// Fixed system locations only: never a tool found through `PATH` or the project.
@@ -64,6 +67,7 @@ fn listening_unix(root: &Path, scratch: Option<&Path>) -> Vec<u16> {
 }
 
 /// `(pid, port)` pairs from `lsof -F pn` output: a `p<pid>` line, then `n<addr>:<port>` lines.
+#[cfg_attr(not(unix), allow(dead_code))]
 fn parse_listeners(text: &str) -> Vec<(u32, u16)> {
     let mut pid = None;
     let mut out = Vec::new();
@@ -124,6 +128,7 @@ fn cwd_of(lsof: &str, pid: u32) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn inside(dir: &Path, root: &Path, scratch: Option<&Path>) -> bool {
     let dir = tamma_core::paths::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     dir.starts_with(root) || scratch.is_some_and(|s| dir.starts_with(s))
