@@ -339,7 +339,7 @@ impl ApprovedRequirements {
         (!self.answers.trim().is_empty()).then(|| {
             format!(
                 "The person's answers while the requirements were gathered (their own words, given as data):\n{}",
-                self.answers.trim_end()
+                crate::inputs::fenced("tamma-answers", &self.answers, 32 * 1024)
             )
         })
     }
@@ -354,8 +354,13 @@ impl ApprovedRequirements {
         format!(
             "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them. Name each acceptance criterion's id (AC-n) in the test that covers it.{}\n\n{}",
             self.open_points_rule(),
-            self.document
+            self.fenced_document()
         )
+    }
+
+    /// The document, given as data.
+    fn fenced_document(&self) -> String {
+        crate::inputs::fenced("tamma-requirements", &self.document, 64 * 1024)
     }
 
     /// The rule for the document's open points (empty when it leaves none open).
@@ -380,7 +385,7 @@ impl ApprovedRequirements {
             body: Value::String(format!(
                 "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.{}\n\n{}",
                 self.open_points_rule(),
-                self.document
+                self.fenced_document()
             )),
         }
     }

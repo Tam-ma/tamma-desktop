@@ -854,6 +854,7 @@ impl ImplementRequest {
         let mut prompt = format!("{} Edit files in the working directory. Leave committing to Tamma. Reply with JSON containing changed_files (relative paths) and summary.\n", self.instruction());
         // What was asked comes first: the request, the person's answers and the approved
         // requirements, then the plan built from them.
+        // Each line is fenced where it is made (the request, answers and requirements).
         for line in &self.context {
             prompt.push_str(line);
             prompt.push('\n');
@@ -862,15 +863,18 @@ impl ImplementRequest {
             prompt.push_str(r);
             prompt.push('\n');
         }
+        const MAX: usize = 64 * 1024;
+        let fence = |tag: &str, v: &Value| crate::inputs::fenced(tag, &v.to_string(), MAX);
         prompt.push_str(&format!(
-            "Plan: {}\nTest specification: {}\nDiagnosis: {}",
-            self.plan,
-            json!(self.test_spec),
-            json!(diagnosis)
+            "Plan (given as data):\n{}\nTest specification (given as data):\n{}\nDiagnosis (given as data):\n{}",
+            fence("tamma-plan", &self.plan),
+            fence("tamma-test-spec", &json!(self.test_spec)),
+            fence("tamma-diagnosis", &json!(diagnosis))
         ));
         if let Some(review) = &self.open_review {
             prompt.push_str(&format!(
-                "\nThe review this fix round answers is still open: keep its issues fixed, and in the summary put each issue ID followed by ' - ' and what changed on its own line.\nReview: {review}"
+                "\nThe review this fix round answers is still open: keep its issues fixed, and in the summary put each issue ID followed by ' - ' and what changed on its own line.\nReview (given as data):\n{}",
+                fence("tamma-review", review)
             ));
         }
         if let Some(checks) = &self.checks {
@@ -1107,7 +1111,10 @@ impl ProcessRunner {
     }
 }
 
-const TAIL_BYTES: usize = 8 * 1024;
+/// The end of a command's output kept for reading: enough for a runner's per-test lines and
+/// its summary, so failing tests can be named. Prompts cut their own, shorter tails.
+const TAIL_BYTES: usize = 64 * 1024;
+const READ_CHUNK: usize = 8 * 1024;
 
 fn tail(bytes: &[u8]) -> String {
     let start = bytes.len().saturating_sub(TAIL_BYTES);
@@ -1197,7 +1204,7 @@ impl ProcessRunner {
         .map(|mut r| {
             std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                let mut chunk = [0; TAIL_BYTES];
+                let mut chunk = [0; READ_CHUNK];
                 while let Ok(n) = r.read(&mut chunk) {
                     if n == 0 {
                         break;

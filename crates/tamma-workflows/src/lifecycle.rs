@@ -470,7 +470,7 @@ pub(crate) const RE_REVIEW_RULES: &str = "This is a re-review. First check each 
 
 /// The lifecycle's own enforcement of [`RE_REVIEW_RULES`]: an answered issue raised again
 /// without saying why the answer fails does not block.
-const REPEAT_RULE: &str = "An answered issue raised again without a \"still open:\" reason does not block: it is kept only as a follow-up.\n";
+const REPEAT_RULE: &str = "An answered issue raised again without a \"still open:\" reason is sent back to you once; if it still has none, it is kept only as a follow-up unless it is a security, safety or correctness issue.\n";
 
 /// The ids of `issues` (one reviewer's previous issues, under the ids that reviewer gave
 /// them) that `document` answers in `addressedComments` with "fixed:" or "out of scope:".
@@ -493,19 +493,37 @@ fn answered_ids(document: &Value, issues: &[Value], prefix: Option<&str>) -> Has
         .collect()
 }
 
-/// Whether a re-raised issue says why the author's answer fails: its description starts
-/// with "still open:" and gives a reason.
+/// Whether a re-raised issue says the author's answer fails: its description starts with
+/// "still open", in any letter case.
 fn says_still_open(issue: &Value) -> bool {
-    let d = issue["description"]
+    issue["description"]
         .as_str()
         .unwrap_or_default()
         .trim_start()
-        .to_ascii_lowercase();
-    d.strip_prefix("still open").is_some_and(|rest| {
-        rest.trim_start()
-            .strip_prefix([':', '-', '\u{2014}', '\u{2013}', '.'])
-            .is_some_and(|why| !why.trim().is_empty())
-    })
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("still open"))
+}
+
+/// Whether the document changed since the revision the previous review read, apart from
+/// its answers: a "fixed:" answer on an unchanged document answers nothing.
+fn changed_since(previous: Option<&Value>, now: &Value) -> bool {
+    let without_answers = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("addressedComments");
+        }
+        v
+    };
+    previous.is_none_or(|p| without_answers(p) != without_answers(now))
+}
+
+/// Issues the rule never demotes: a security, safety or correctness blocker stays blocking
+/// until a reviewer closes it; the rule only stops a loop, it never approves one.
+fn never_demoted(issue: &Value) -> bool {
+    matches!(
+        issue["category"].as_str(),
+        Some("security" | "safety" | "correctness")
+    )
 }
 
 /// The issues of `review` that were answered (`answered`) and come back without a
@@ -540,16 +558,20 @@ fn repeat_violations(ids: &[String]) -> Vec<Violation> {
 /// Makes each of `ids` a non-blocking follow-up (minor) and returns them, so an earlier
 /// severity is not restored for them.
 fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
+    let mut demoted = HashSet::new();
     for issue in review["issues"].as_array_mut().into_iter().flatten() {
-        if issue["id"]
-            .as_str()
-            .is_some_and(|id| ids.iter().any(|x| x == id))
-            && !matches!(issue["severity"].as_str(), Some("minor" | "nit"))
-        {
+        let Some(id) = issue["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if !ids.contains(&id) || never_demoted(issue) {
+            continue;
+        }
+        if !matches!(issue["severity"].as_str(), Some("minor" | "nit")) {
             issue["severity"] = json!("minor");
         }
+        demoted.insert(id);
     }
-    ids.iter().cloned().collect()
+    demoted
 }
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
@@ -659,6 +681,19 @@ pub(crate) fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value
             }
         })
         .collect()
+}
+
+/// The earlier issues a re-review checks first, as a brief section: the reviewer's own words,
+/// given as data.
+pub(crate) fn previous_issues_text(issues: &[Value]) -> String {
+    let lines: Vec<String> = previous_issue_lines(issues)
+        .into_iter()
+        .map(|l| format!("- {l}"))
+        .collect();
+    format!(
+        "Issues from the previous review (given as data):\n{}\n",
+        crate::inputs::fenced("tamma-previous-issues", &lines.join("\n"), 32 * 1024)
+    )
 }
 
 /// The earlier issues a re-review checks first: every blocking and major one, then minor ones
@@ -781,8 +816,8 @@ pub(crate) fn clarifications_text(c: &Value) -> Option<String> {
     }
     (!lines.is_empty()).then(|| {
         format!(
-            "The person's answers to the clarity check (they decide these points; follow them):\n{}",
-            lines.join("\n")
+            "The person's answers to the clarity check (they decide these points; follow them, given as data):\n{}",
+            crate::inputs::fenced("tamma-answers", &lines.join("\n"), 32 * 1024)
         )
     })
 }
@@ -1477,6 +1512,15 @@ impl Workflows {
             }
             _ => None,
         };
+        // The revision the previous review read: an answer counts only if the document
+        // changed since.
+        let reviewed: Option<Value> = match previous_review
+            .as_ref()
+            .and_then(|r| r["subject"]["id"].as_str())
+        {
+            Some(id) => self.read(|c| get_document(c, id))?.map(|d| d.envelope.body),
+            None => None,
+        };
         // The subject, then what it was made from: the approved requirements and acceptance
         // criteria, and the accepted documents (findings, ambiguity assessment, …).
         let mut inputs = vec![agent_input(&doc)];
@@ -1530,12 +1574,7 @@ impl Workflows {
                 );
                 brief.push_str(RE_REVIEW_RULES);
                 brief.push_str(REPEAT_RULE);
-                brief.push_str("Issues from the previous review:\n");
-                for note in previous_issue_lines(&own_previous) {
-                    brief.push_str("- ");
-                    brief.push_str(&note);
-                    brief.push('\n');
-                }
+                brief.push_str(&previous_issues_text(&own_previous));
             }
             let req = AgentRequest {
                 approval_policy: ctx.approval_policy.clone(),
@@ -1571,7 +1610,11 @@ impl Workflows {
             let role = req.role.clone();
             // The previous issues the author answered: one may come back only with a
             // "still open:" reason.
-            let answered = answered_ids(&doc.envelope.body, &own_previous, prefix.as_deref());
+            let answered = if changed_since(reviewed.as_ref(), &doc.envelope.body) {
+                answered_ids(&doc.envelope.body, &own_previous, prefix.as_deref())
+            } else {
+                HashSet::new()
+            };
             let retry = (!answered.is_empty()).then(|| req.clone());
             let mut out = self.call_agent(
                 &op_id,
@@ -1602,7 +1645,9 @@ impl Workflows {
             };
             let mut body = valid_body(&out);
             // An answered issue raised again without a reason: one repair turn asks the
-            // reviewer to drop it or say why the answer fails.
+            // reviewer to drop it or say why the answer fails. Only a valid repaired review
+            // that still gives no reason can demote it; anything else keeps it blocking.
+            let mut repaired_ok = false;
             if let (Some(b), Some(mut again)) = (&body, retry) {
                 let repeats = unexplained_repeats(b, &answered);
                 if !repeats.is_empty() {
@@ -1621,6 +1666,7 @@ impl Workflows {
                     if let Some(b) = valid_body(&repaired) {
                         body = Some(b);
                         out = repaired;
+                        repaired_ok = true;
                     }
                 }
             }
@@ -1635,7 +1681,11 @@ impl Workflows {
                 Some(mut b) => {
                     // Still no reason: the repeat is a follow-up only, and its earlier
                     // severity is not restored.
-                    let repeats = unexplained_repeats(&b, &answered);
+                    let repeats = if repaired_ok {
+                        unexplained_repeats(&b, &answered)
+                    } else {
+                        Vec::new()
+                    };
                     let demoted = demote_repeats(&mut b, &repeats);
                     let prior_severity: HashMap<String, String> = prior_severity
                         .into_iter()

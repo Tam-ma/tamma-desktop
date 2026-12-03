@@ -1904,3 +1904,122 @@ fn a_nudge_after_an_escalated_ticket_keeps_its_bugs_and_rules() {
         }
     }
 }
+
+/// Starts gated work as `principal` from `origin`; returns (work id, requirements run id).
+fn start_as(wf: &Workflows, request: &str, principal: &str, origin: &str) -> (String, String) {
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
+                "brief": request, "input": {"original_request": request},
+                "requirements": {"origin": origin, "request_id": "msg-1"}}),
+            principal,
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(wf, &work);
+    (work, run["run_id"].as_str().unwrap().to_owned())
+}
+
+/// Runs one requirements run that asks and then stops for the person (escalated).
+fn escalate_one(wf: &Workflows, model: &Model, principal: &str, origin: &str) -> String {
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which currencies can be corrected?"}]}),
+    );
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins correct EUR rates.",
+        "remainingAmbiguities": ["Is a correction audited?"], "resolved": false}),
+    );
+    model.push(
+        "assess",
+        json!({"score": 0.7, "confidence": 0.8, "rationale": "Conflicts.", "escalate": true,
+            "ambiguities": [{"id": "A2", "description": "Is a correction audited?", "severity": "high"}]}),
+    );
+    let (_, run) = start_as(wf, "Let admins correct exchange rates", principal, origin);
+    let r = get(wf, &run);
+    let answers: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| json!({"question_id": q["id"], "answer": "EUR only"}))
+        .collect();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        principal,
+    )
+    .unwrap();
+    assert_eq!(get(wf, &run)["status"], "escalated", "{}", get(wf, &run));
+    run
+}
+
+/// Whether the latest requirements turn of `work` was given an earlier run.
+fn inherited(model: &Model, work: &str) -> bool {
+    model
+        .turns
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.workflow_id == work)
+        .any(|t| {
+            t.prompt
+                .contains("follows an earlier one in the same thread")
+        })
+}
+
+/// A follow-up inherits only the run just before it in the thread, from the same origin and
+/// the same person, and only soon after it stopped.
+#[test]
+fn only_the_run_just_before_from_the_same_person_and_origin_is_inherited() {
+    let nudge = "Just go ahead with it.";
+    // The control: same person, same origin, right after.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    let (work, _) = start_as(&wf, nudge, "local:test", "chat");
+    assert!(inherited(&model, &work), "the control inherits");
+
+    // Someone else's follow-up.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    let (work, _) = start_as(&wf, nudge, "local:other", "chat");
+    assert!(!inherited(&model, &work), "another person's run");
+
+    // A different origin.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    let (work, _) = start_as(&wf, nudge, "local:test", "issue");
+    assert!(!inherited(&model, &work), "another origin");
+
+    // A run that finished in between ends the chain.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    escalate_one(&wf, &model, "local:test", "chat");
+    h.clock.advance(1_000);
+    let (_, done) = start_as(&wf, "Export invoices as CSV", "local:test", "chat");
+    assert_ne!(get(&wf, &done)["status"], "escalated");
+    h.clock.advance(1_000);
+    let (work, _) = start_as(&wf, nudge, "local:test", "chat");
+    assert!(!inherited(&model, &work), "a run in between");
+
+    // Too long after.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    h.clock.advance(25 * 60 * 60 * 1000);
+    let (work, _) = start_as(&wf, nudge, "local:test", "chat");
+    assert!(!inherited(&model, &work), "a stale run");
+}

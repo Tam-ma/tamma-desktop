@@ -43,8 +43,10 @@ pub enum InputKind {
     Ambiguity,
     Plan,
     TestSpec,
-    /// The interface design brief or a coding run's design notes.
+    /// The interface design brief (ux_design).
     Design,
+    /// A coding run's own design notes (its design step), which every later step builds on.
+    DesignNotes,
     /// Earlier reviews and the answers to their issues; a person's change request.
     ReviewHistory,
     /// The change under work or review (a diff, or the worktree at a commit).
@@ -68,6 +70,7 @@ impl InputKind {
             InputKind::Plan => "plan",
             InputKind::TestSpec => "test_spec",
             InputKind::Design => "design",
+            InputKind::DesignNotes => "design_notes",
             InputKind::ReviewHistory => "review_history",
             InputKind::Diff => "diff",
             InputKind::Checks => "checks",
@@ -281,6 +284,7 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             Plan,
             TestSpec,
             Design,
+            DesignNotes,
             ReviewHistory,
             Checks,
         ],
@@ -290,18 +294,20 @@ pub fn needs(workflow: &str, stage: &str) -> &'static [InputKind] {
             Plan,
             TestSpec,
             Design,
+            DesignNotes,
             ReviewHistory,
             Checks,
             StageResult,
         ],
-        ("coding", "red_review") => &[Request, Requirements, Design, Diff, Checks],
-        ("coding", "refactor") => &[Request, Requirements, Design, Checks],
-        ("coding", "verify") => &[Request, Requirements, Design],
+        ("coding", "red_review") => &[Request, Requirements, Design, DesignNotes, Diff, Checks],
+        ("coding", "refactor") => &[Request, Requirements, Design, DesignNotes, Checks],
+        ("coding", "verify") => &[Request, Requirements, Design, DesignNotes],
         ("coding", "self_review") => &[
             Request,
             Requirements,
             Plan,
             Design,
+            DesignNotes,
             Diff,
             Checks,
             ReviewHistory,
@@ -349,24 +355,22 @@ pub struct InputSet {
     items: Vec<InputRef>,
 }
 
-/// An input id: the safe characters of an id only, bounded. A path or a file name never
-/// survives this (no `/`, `\` or `.` runs; at most 96 characters).
+/// An input id from a fixed alphabet. An id made only of `[A-Za-z0-9_:@-]` (at most 96
+/// characters) is kept as it is; anything else (a path, a file name, free text) becomes
+/// `h-` and a hash of it, so none of its words or path parts reach an event.
 pub fn safe_id(raw: &str) -> String {
-    let mut out: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '@') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(96)
-        .collect();
-    if out.is_empty() {
-        out.push('_');
+    let plain = !raw.is_empty()
+        && raw.len() <= 96
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '@'));
+    if plain {
+        return raw.to_owned();
     }
-    out
+    format!(
+        "h-{}",
+        &crate::requirements::stages::sha256_hex(raw.as_bytes())[..16]
+    )
 }
 
 impl InputSet {
@@ -492,8 +496,30 @@ pub(crate) fn fenced(tag: &str, text: &str, max: usize) -> String {
     } else {
         text.to_owned()
     };
-    let safe = text.replace("</tamma-", "<\\/tamma-");
-    format!("<{tag} untrusted=\"true\">\n{safe}\n</{tag}>")
+    format!(
+        "<{tag} untrusted=\"true\">\n{}\n</{tag}>",
+        escape_closing_tags(&text)
+    )
+}
+
+/// Breaks every closing `</tamma-…` tag in `text`, in any letter case, so data cannot end
+/// the fence it is in.
+pub(crate) fn escape_closing_tags(text: &str) -> String {
+    const OPEN: &str = "</";
+    const NAME: &str = "tamma-";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(OPEN) {
+        let after = &rest[at + OPEN.len()..];
+        let is_tag = after
+            .get(..NAME.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(NAME));
+        out.push_str(&rest[..at]);
+        out.push_str(if is_tag { "<\\/" } else { OPEN });
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 // --- Inputs kept on this computer for later turns ---------------------------------------------
@@ -573,13 +599,41 @@ mod tests {
 
     #[test]
     fn ids_never_carry_paths_or_file_names() {
-        assert_eq!(safe_id("/srv/me/x.rs"), "_srv_me_x_rs");
+        let hashed = safe_id("/srv/me/x.rs");
+        assert!(hashed.starts_with("h-") && !hashed.contains("srv") && !hashed.contains("me_"));
+        assert_eq!(safe_id("request-run-1"), "request-run-1");
         assert!(safe_id(&"a".repeat(500)).len() <= 96);
+        assert!(safe_id("alice smith").starts_with("h-"));
         let mut set = InputSet::new("adl.debug", "fix", "implementer");
         set.add(Checks, "C:\\repo\\out.log");
         let p = set.payload().to_string();
         assert!(!p.contains('/') && !p.contains('\\') && !p.contains(".log"));
         assert_eq!(set.payload()["counts"]["checks"], 1);
+    }
+
+    /// A coding step with the interface design brief still needs the run's own design notes.
+    #[test]
+    fn a_design_brief_does_not_stand_in_for_the_design_notes() {
+        let mut set = InputSet::new("adl.coding", "red", "tester");
+        for (k, id) in [
+            (Request, "request"),
+            (Requirements, "requirements"),
+            (Design, "ux-brief"),
+        ] {
+            set.add(k, id);
+        }
+        let available: BTreeSet<_> = [Request, Requirements, Design, DesignNotes].into();
+        assert_eq!(set.missing(&available), vec![DesignNotes]);
+    }
+
+    #[test]
+    fn a_fence_cannot_be_closed_from_inside_in_any_case() {
+        for close in ["</tamma-x>", "</TAMMA-x>", "</Tamma-X>"] {
+            let f = fenced("tamma-x", &format!("a {close} b"), 1024);
+            assert_eq!(f.matches("</").count(), 1, "{f}");
+            assert!(f.ends_with("</tamma-x>"), "{f}");
+        }
+        assert!(fenced("tamma-x", "a </b> c", 64).contains("</b>"));
     }
 
     #[test]

@@ -368,6 +368,9 @@ pub struct RunCounts {
     pub failed: Option<u32>,
     #[serde(default)]
     pub compile_error: bool,
+    /// The failed build is a missing symbol, with test files that parse (red's missing code).
+    #[serde(default)]
+    pub missing_code: bool,
 }
 
 /// What a run keeps on this computer besides its documents: the closed values the UI shows

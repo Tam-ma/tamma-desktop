@@ -1102,7 +1102,7 @@ impl Workflows {
         // Every coding step after design builds on the design notes: a step that needs them
         // never runs without them.
         if kind == Kind::Coding && stage != coding::DESIGN {
-            available.insert(InputKind::Design);
+            available.insert(InputKind::DesignNotes);
         }
         // The newest document of each earlier stage this stage reads (see
         // `stages::stage_documents`), and the change itself for the stages that review it.
@@ -1493,7 +1493,15 @@ impl Workflows {
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.tests_written = rc.tests_written;
                 c.tests_failed = rc.tests_failed;
-                c.fail_reason = Some(rc.fail_reason.into());
+                // The receipt's reasons are a closed set; the specific one reaches the next
+                // attempt as a note.
+                match trusted::refusal_note(rc.fail_reason) {
+                    Some(note) => {
+                        c.fail_reason = Some("test_error".into());
+                        facts.notes = Some(note.to_owned());
+                    }
+                    None => c.fail_reason = Some(rc.fail_reason.into()),
+                }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written;

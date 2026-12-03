@@ -718,10 +718,7 @@ pub(crate) fn re_review_history(state: &Value) -> Option<String> {
         return None;
     }
     let mut out = String::from(crate::lifecycle::RE_REVIEW_RULES);
-    out.push_str("Issues from the previous review:\n");
-    for line in crate::lifecycle::previous_issue_lines(&issues) {
-        out.push_str(&format!("- {line}\n"));
-    }
+    out.push_str(&crate::lifecycle::previous_issues_text(&issues));
     let answers = state["fixes"]
         .as_array()
         .and_then(|f| f.iter().rev().find(|f| f["review_id"].is_string()))
@@ -741,6 +738,29 @@ pub(crate) fn re_review_history(state: &Value) -> Option<String> {
 /// person's own words when there is no brief, or the title), then the person's words when a
 /// brief summarises them.
 pub(crate) fn request_lines(params: &Value) -> Vec<String> {
+    request_parts(params)
+        .into_iter()
+        .map(|(label, text)| {
+            format!(
+                "{label}:\n{}",
+                crate::inputs::fenced("tamma-request", &text, REQUEST_MAX)
+            )
+        })
+        .collect()
+}
+
+/// The longest request text a prompt carries.
+const REQUEST_MAX: usize = 32 * 1024;
+
+/// The request a work run's brief line starts with, as the person wrote it (the inside of
+/// the first [`request_lines`] fence).
+pub(crate) fn brief_of(line: &str) -> Option<&str> {
+    line.strip_prefix("Issue brief:\n<tamma-request untrusted=\"true\">\n")?
+        .strip_suffix("\n</tamma-request>")
+}
+
+/// What was asked, by label: the brief, the person's own words, or the title.
+fn request_parts(params: &Value) -> Vec<(&'static str, String)> {
     let text = |v: &Value| {
         v.as_str()
             .map(str::trim)
@@ -751,22 +771,26 @@ pub(crate) fn request_lines(params: &Value) -> Vec<String> {
     let request = text(&params["input"]["original_request"]);
     match (brief, request) {
         (Some(brief), Some(request)) if brief != request => vec![
-            format!("Issue brief: {brief}"),
-            format!("The person's request, in their own words: {request}"),
+            ("Issue brief", brief),
+            ("The person's request, in their own words", request),
         ],
-        (Some(brief), _) => vec![format!("Issue brief: {brief}")],
-        (None, Some(request)) => vec![format!("Issue brief: {request}")],
+        (Some(brief), _) => vec![("Issue brief", brief)],
+        (None, Some(request)) => vec![("Issue brief", request)],
         (None, None) => text(&params["title"])
-            .map(|title| format!("Issue brief: {title}"))
+            .map(|title| ("Issue brief", title))
             .into_iter()
             .collect(),
     }
 }
 
 /// What a work run asks, as the request of a debug or coding run it starts (the rest reaches
-/// that run from the work run at every turn).
+/// that run from the work run at every turn). The run's prompts fence it.
 pub fn work_request_text(params: &Value) -> String {
-    request_lines(params).join("\n")
+    request_parts(params)
+        .into_iter()
+        .map(|(label, text)| format!("{label}: {text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn stage_title(stage_id: &str) -> &str {

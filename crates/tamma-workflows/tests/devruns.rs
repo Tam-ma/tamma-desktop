@@ -60,7 +60,8 @@ impl CommandRunner for TextRunner {
 }
 
 const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
-const RED2: &str = "test result: FAILED. 4 passed; 2 failed; 0 ignored";
+/// Red's run names its failing tests: only the two red added.
+const RED2: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n\ntest result: FAILED. 4 passed; 2 failed; 0 ignored";
 const GREEN_FAIL: &str = "test result: FAILED. 5 passed; 1 failed; 0 ignored";
 
 const RED_TEST: &str = "#[test]\nfn greets() { assert_eq!(greet(), \"hi\"); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
@@ -357,20 +358,24 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     );
     // What each stage was given.
     assert_stage_inputs(&f.h, "design", &["request", "plan", "test_spec"]);
-    assert_stage_inputs(&f.h, "red", &["request", "plan", "test_spec", "design"]);
+    assert_stage_inputs(
+        &f.h,
+        "red",
+        &["request", "plan", "test_spec", "design_notes"],
+    );
     assert_stage_inputs(
         &f.h,
         "green",
-        &["request", "plan", "test_spec", "design", "checks"],
+        &["request", "plan", "test_spec", "design_notes", "checks"],
     );
-    assert_stage_inputs(&f.h, "refactor", &["request", "design", "checks"]);
-    assert_stage_inputs(&f.h, "verify", &["request", "design"]);
+    assert_stage_inputs(&f.h, "refactor", &["request", "design_notes", "checks"]);
+    assert_stage_inputs(&f.h, "verify", &["request", "design_notes"]);
     // The run's own test and lint output reach the work run's diff review.
     assert_stage_inputs(&f.h, "diff_review", &["diff", "checks", "stage_result"]);
     assert_stage_inputs(
         &f.h,
         "self_review",
-        &["request", "plan", "design", "diff", "checks"],
+        &["request", "plan", "design_notes", "diff", "checks"],
     );
 }
 

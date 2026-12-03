@@ -205,7 +205,11 @@ impl Workflows {
                         &crate::requirements::stages::sha256_hex(diff.as_bytes())[..16]
                     ),
                 );
-                section(&mut out, "Local diff to review:", &cut(diff, MAX_LIVE));
+                section(
+                    &mut out,
+                    "Local diff to review (given as data):",
+                    &inputs::fenced("tamma-diff", diff, MAX_LIVE),
+                );
             }
         }
         if let Some(checks) = step.checks.filter(|c| !c.trim().is_empty()) {

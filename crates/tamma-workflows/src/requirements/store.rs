@@ -346,23 +346,51 @@ pub(crate) struct LocalData {
     pub held_message: Option<Value>,
 }
 
-/// The latest earlier run in the same thread and project that stopped before it was
-/// approved (escalated, or halted with nobody answering): a follow-up request keeps what it
-/// settled.
+/// How long after an earlier run stopped a follow-up in the same thread still inherits it.
+pub(crate) const FOLLOW_UP_WINDOW_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// The run just before this one in the same thread and project, when it stopped before it
+/// was approved (escalated, or halted with nobody answering): a follow-up request keeps what
+/// it settled. Only that run counts (a completed or cancelled run in between ends the
+/// chain), and only when it came from the same origin, was started by the same person, and
+/// stopped within [`FOLLOW_UP_WINDOW_MS`] of this run's start.
 pub(crate) fn earlier_in_thread(
     conn: &Connection,
     row: &RequirementsRunRow,
 ) -> Result<Option<String>> {
-    Ok(conn
+    let started_by = |work: Option<&str>| -> Result<Option<String>> {
+        let Some(work) = work else {
+            return Ok(None);
+        };
+        Ok(conn
+            .query_row(
+                "SELECT json_extract(params, '$.started_by') FROM workflows WHERE workflow_id = ?1",
+                [work],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    };
+    let Some(mine) = started_by(row.work_workflow_id.as_deref())? else {
+        return Ok(None);
+    };
+    let previous: Option<(String, String, String, Option<String>, i64)> = conn
         .query_row(
-            "SELECT run_id FROM requirements_runs
+            "SELECT run_id, status, origin, work_workflow_id, updated_at_ms FROM requirements_runs
              WHERE thread_id = ?1 AND project_id = ?2 AND run_id != ?3 AND started_at_ms <= ?4
-               AND status IN ('escalated', 'halted')
              ORDER BY started_at_ms DESC, run_id DESC LIMIT 1",
             params![row.thread_id, row.project_id, row.run_id, row.started_at_ms],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
-        .optional()?)
+        .optional()?;
+    let Some((run_id, status, origin, work, stopped_at)) = previous else {
+        return Ok(None);
+    };
+    let follows = matches!(status.as_str(), "escalated" | "halted")
+        && origin == row.origin
+        && row.started_at_ms.saturating_sub(stopped_at) <= FOLLOW_UP_WINDOW_MS
+        && started_by(work.as_deref())?.as_deref() == Some(mine.as_str());
+    Ok(follows.then_some(run_id))
 }
 
 pub(crate) fn data(conn: &Connection, run_id: &str) -> Result<LocalData> {

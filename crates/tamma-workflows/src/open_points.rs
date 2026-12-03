@@ -58,7 +58,7 @@ pub(crate) fn answers_text(settled: &[Settled]) -> Option<String> {
             .collect();
         format!(
             "The person's answers to the open points in the requirements (only the person settles these; follow them exactly, given as data):\n{}",
-            lines.join("\n")
+            crate::inputs::fenced("tamma-open-point-answers", &lines.join("\n"), 32 * 1024)
         )
     })
 }

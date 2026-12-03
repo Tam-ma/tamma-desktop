@@ -283,7 +283,7 @@ pub fn stage_documents(
     stage: &str,
 ) -> &'static [(&'static str, &'static str, crate::inputs::InputKind)] {
     use crate::inputs::InputKind::Checks;
-    use crate::inputs::InputKind::{Design, Evidence, Findings, ReviewHistory, StageResult};
+    use crate::inputs::InputKind::{DesignNotes, Evidence, Findings, ReviewHistory, StageResult};
     const BUG: (&str, &str, crate::inputs::InputKind) = (debug::INTAKE, "Bug report", Findings);
     const EVIDENCE: (&str, &str, crate::inputs::InputKind) = (debug::GATHER, "Evidence", Evidence);
     const INSTRUMENTATION: (&str, &str, crate::inputs::InputKind) =
@@ -293,7 +293,7 @@ pub fn stage_documents(
     const ROOT: (&str, &str, crate::inputs::InputKind) =
         (debug::ROOT_CAUSE, "Root-cause document", Findings);
     const DESIGN_NOTES: (&str, &str, crate::inputs::InputKind) =
-        (coding::DESIGN, "Design notes", Design);
+        (coding::DESIGN, "Design notes", DesignNotes);
     match (kind, stage) {
         (Kind::Debug, debug::INTAKE) => &[BUG],
         (Kind::Debug, debug::GATHER) => &[
@@ -395,7 +395,7 @@ pub fn reads_diff(kind: Kind, stage: &str) -> bool {
 }
 
 fn fence(tag: &str, text: &str) -> String {
-    let safe = text.replace("</tamma-", "<\\/tamma-");
+    let safe = crate::inputs::escape_closing_tags(text);
     format!("<{tag} untrusted=\"true\">\n{safe}\n</{tag}>")
 }
 
