@@ -120,6 +120,66 @@ pub(crate) fn store_sink(store: tamma_store::Store) -> tamma_saqr::EventSink {
     })
 }
 
+/// Tags that name what an event changed, most specific first, with the subject kind a remote
+/// re-fetches for each. A run or worktree event also carries its workflow's id, so those come
+/// before `workflowId`.
+const SUBJECT_TAGS: &[(&str, &str)] = &[
+    ("threadId", "thread"),
+    ("runId", "run"),
+    ("worktreeId", "worktree"),
+    ("workflowId", "workflow"),
+    ("projectId", "project"),
+];
+
+/// Event families a remote may hear about (`events.resume`, MULTI-DEVICE-SYNC.md §4.3): the
+/// items it can show and re-fetch. Any other type, local-only (computer use, browser,
+/// terminal, repository hygiene) or unknown, is left out of the page.
+const REMOTE_EVENT_FAMILIES: &[&str] = &[
+    "PROJECT.",
+    "THREAD.",
+    "SUBTHREAD.",
+    "ORC.",
+    "TASK.",
+    "APPROVAL.",
+    "WORKFLOW.",
+    "REQUIREMENTS.",
+    "DEVRUN.",
+    "WORKTREE.",
+];
+
+/// Whether a remote may hear about events of `event_type`.
+pub(crate) fn remote_visible(event_type: &str) -> bool {
+    REMOTE_EVENT_FAMILIES
+        .iter()
+        .any(|family| event_type.starts_with(family))
+}
+
+/// The `after_seq` of an `events.resume`: missing or null is 0; otherwise a whole number, as a
+/// JSON number or a decimal string. Anything else is refused, never read as 0.
+fn resume_cursor(v: &Value) -> Option<u64> {
+    match v {
+        Value::Null => Some(0),
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) => {
+            s.parse().ok()
+        }
+        _ => None,
+    }
+}
+
+/// What a remote should re-fetch for `e`: `{kind, id}` from its most specific id tag, or null.
+///
+/// `events.resume` is an invalidation signal, never content: a page carries each event's
+/// `seq`, `type` and this subject, and the remote re-reads the item with the `read` methods
+/// (`thread.messages`, `task.inbox`, `workflow.read`, `project.list`, ...). Payloads and other
+/// tags never leave the computer.
+pub(crate) fn event_subject(e: &tamma_core::StoredEvent) -> Value {
+    SUBJECT_TAGS
+        .iter()
+        .find_map(|(tag, kind)| e.tag(tag).map(|id| json!({"kind": kind, "id": id})))
+        .unwrap_or(Value::Null)
+}
+
 /// Commits authorized remote commands as canonical, idempotent store commands.
 #[derive(Debug)]
 pub(crate) struct StoreExecutor(
@@ -140,10 +200,12 @@ impl StoreExecutor {
         match c.method.as_str() {
             "remote.ping" => Ok(json!({"ok":true})),
             "events.resume" => {
-                let after = p["after_seq"]
-                    .as_u64()
-                    .or_else(|| p["after_seq"].as_str()?.parse().ok())
-                    .unwrap_or(0);
+                let after = resume_cursor(&p["after_seq"]).ok_or_else(|| {
+                    SaqrError::invalid(
+                        tamma_saqr::codes::INVALID_PARAMS,
+                        "after_seq must be a whole number",
+                    )
+                })?;
                 let head = state.store.head().map_err(|e| failed(e.to_string()))?.get();
                 let store = state.store.store_id();
                 if p["storeId"].as_str() != Some(store) || after > head || head - after > 128 {
@@ -158,10 +220,11 @@ impl StoreExecutor {
                 let events: Vec<_> = page
                     .events
                     .iter()
-                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type}))
+                    .filter(|e| remote_visible(e.event_type.as_str()))
+                    .map(|e| json!({"seq":e.seq.get(),"type":e.event_type,"subject":event_subject(e)}))
                     .collect();
                 Ok(
-                    json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false}),
+                    json!({"seq":page.next_after_seq.get(),"events":events,"storeId":store,"snapshot":false,"hasMore":page.has_more}),
                 )
             }
             "quota.read" => {
@@ -1240,6 +1303,91 @@ pub(crate) async fn dispatch(
 #[cfg(test)]
 mod peer_tests {
     use super::*;
+
+    #[test]
+    fn event_subjects_name_the_most_specific_item_and_nothing_else() {
+        let stored = |tags: &[(&str, &str)]| {
+            serde_json::from_value::<tamma_core::StoredEvent>(json!({
+                "seq": "7",
+                "event_id": "0190a5b0-0000-7000-8000-000000000001",
+                "type": "THREAD.MESSAGE.APPENDED",
+                "schema_version": 1,
+                "recorded_at": "2026-12-03T00:00:00Z",
+                "correlation_id": "0190a5b0-0000-7000-8000-000000000002",
+                "payload": {"body": "secret text", "path": "/home/someone/x"},
+                "tags": tags.iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
+            }))
+            .unwrap()
+        };
+        let e = stored(&[("projectId", "p-1"), ("threadId", "t-1")]);
+        assert_eq!(event_subject(&e), json!({"kind": "thread", "id": "t-1"}));
+        let e = stored(&[("projectId", "p-1"), ("workflowId", "wf-1")]);
+        assert_eq!(event_subject(&e), json!({"kind": "workflow", "id": "wf-1"}));
+        // A run or worktree event names its workflow too; the run or worktree is the subject.
+        let e = stored(&[("workflowId", "wf-1"), ("runId", "run-1")]);
+        assert_eq!(event_subject(&e), json!({"kind": "run", "id": "run-1"}));
+        let e = stored(&[
+            ("projectId", "p-1"),
+            ("workflowId", "wf-1"),
+            ("worktreeId", "wt-1"),
+        ]);
+        assert_eq!(event_subject(&e), json!({"kind": "worktree", "id": "wt-1"}));
+        assert_eq!(event_subject(&stored(&[("taskId", "task-1")])), Value::Null);
+        assert_eq!(
+            event_subject(&stored(&[("projectId", "p-1")])),
+            json!({"kind": "project", "id": "p-1"})
+        );
+        assert_eq!(event_subject(&stored(&[("repoId", "r-1")])), Value::Null);
+        assert_eq!(event_subject(&stored(&[])), Value::Null);
+    }
+
+    #[test]
+    fn only_remote_visible_event_families_reach_a_remote() {
+        for kept in [
+            "PROJECT.REGISTER.COMPLETED",
+            "THREAD.MESSAGE.APPENDED",
+            "SUBTHREAD.STATUS.CHANGED",
+            "ORC.MESSAGE.APPENDED",
+            "TASK.GATE.OPENED",
+            "APPROVAL.REQUEST.CREATED",
+            "WORKFLOW.RUN.STARTED",
+            "REQUIREMENTS.RUN.ANSWERED",
+            "DEVRUN.RUN.ANSWERED",
+            "WORKTREE.CREATE.SUCCEEDED",
+        ] {
+            assert!(remote_visible(kept), "{kept}");
+        }
+        for dropped in [
+            "COMPUTER_USE.SESSION.STARTED",
+            "BROWSER.PAGE.OPENED",
+            "TERMINAL.LEASE.GRANTED",
+            "REPO_HYGIENE.SCAN.COMPLETED",
+            "PROVIDER.TURN.COMPLETED",
+            "SOMETHING.NEW",
+            "THREADS",
+            "",
+        ] {
+            assert!(!remote_visible(dropped), "{dropped}");
+        }
+    }
+
+    #[test]
+    fn a_resume_cursor_is_a_whole_number_or_refused() {
+        assert_eq!(resume_cursor(&Value::Null), Some(0));
+        assert_eq!(resume_cursor(&json!(42)), Some(42));
+        assert_eq!(resume_cursor(&json!("42")), Some(42));
+        for bad in [
+            json!(-1),
+            json!(1.5),
+            json!("x"),
+            json!(""),
+            json!("-3"),
+            json!([1]),
+            json!(true),
+        ] {
+            assert_eq!(resume_cursor(&bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn peer_command_id_is_stable_per_message_and_distinct_across_projects() {
