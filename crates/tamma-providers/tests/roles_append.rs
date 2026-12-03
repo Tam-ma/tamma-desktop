@@ -415,3 +415,39 @@ fn an_account_not_signed_in_when_roles_were_saved_is_appended_once_it_signs_in()
         );
     }
 }
+
+/// An account found signed in once and signed out since is not known to be signed in: saving
+/// Roles then does not count it as left out, and it is appended once it signs in again.
+#[test]
+fn an_account_signed_out_since_its_last_check_is_not_counted_as_offered() {
+    use tamma_providers::setup::{AuthState, AuthStatus};
+    let dir = tempfile::tempdir().unwrap();
+    let factory = ScriptedFactory::new();
+    let (hub, _events) = open_with(dir.path(), factory.clone());
+    add(&factory, &hub, "claude-1", "claude", &["opus", "sonnet"]);
+    add(&factory, &hub, "claude-2", "claude", &["opus", "sonnet"]);
+    // Both found signed in.
+    let _ = hub.roles(spec(json!({})));
+    // claude-2 signs out outside Tamma (its credentials are unchanged); a check sees it.
+    factory
+        .account("claude-2")
+        .set_auth(AuthStatus::new(AuthState::Required, "signed out"));
+    hub.setup_check("claude-2").unwrap();
+    save_all(
+        &hub,
+        json!([{"instance_id": "claude-1", "model": "opus"}]),
+        &[],
+    );
+
+    factory
+        .account("claude-2")
+        .set_auth(AuthStatus::new(AuthState::Authenticated, "signed in"));
+    let view = hub.roles(spec(json!({})));
+    for role in ROLES {
+        assert_eq!(
+            ranking(&view, role),
+            [pair("claude-1", "opus"), pair("claude-2", "opus")],
+            "{role}: {view}"
+        );
+    }
+}

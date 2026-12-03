@@ -254,9 +254,11 @@ struct Inner {
     attempts: AttemptCoordinator,
     catalog_locks: BTreeMap<String, Arc<Mutex<()>>>,
     observed_cli_auth: BTreeMap<String, (u64, crate::setup::AuthState)>,
-    /// Accounts last found signed in (by any check this process ran), with the credential
-    /// generation checked. Read by the Roles append, which never runs a vendor's CLI itself.
-    seen_signed_in: BTreeMap<String, u64>,
+    /// Accounts last found signed in (by any check this process ran), with the credentials
+    /// checked (`credential_generation`, `instance_nonce`). Any later check that does not find
+    /// them signed in clears the entry. The only source of [`ProviderHub::known_signed_in`],
+    /// read by the Roles append, which never runs a vendor's CLI itself.
+    seen_signed_in: BTreeMap<String, (u64, String)>,
     pending_model_hints: BTreeMap<String, model_size::Hint>,
 }
 
@@ -2798,6 +2800,9 @@ impl ProviderHub {
     /// check says the folder is signed out). Ignored when the credentials changed meanwhile.
     fn record_identity(&self, inst: &ProviderInstance, auth: &crate::setup::AuthStatus) {
         use crate::setup::AuthState;
+        if auth.state != AuthState::Authenticated {
+            self.note_signed_in(inst, false);
+        }
         let next = match (auth.state, &auth.identity) {
             (AuthState::Authenticated, Some(key)) => Some(crate::registry::AuthIdentity {
                 hash: key.salted_hash(&self.identity_salt),
@@ -3987,6 +3992,7 @@ impl ProviderHub {
                     );
                 }
                 ErrorKind::AuthExpired => {
+                    inner.seen_signed_in.remove(&current.instance_id.fold_key());
                     inner.state.usage_mut(&current).last_checked_ms = Some(now);
                     inner.state.usage_mut(&current).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(id) {
@@ -4425,27 +4431,35 @@ impl ProviderHub {
         signed_in
     }
 
-    /// Remembers what a sign-in check found for these credentials.
+    /// Remembers what a sign-in check found for `inst`'s credentials. Signed in is kept only
+    /// while they are still the account's (same generation and nonce); anything else forgets.
     fn note_signed_in(&self, inst: &ProviderInstance, signed_in: bool) {
         let mut inner = self.lock();
+        Self::note_signed_in_locked(&mut inner, inst, signed_in);
+    }
+
+    fn note_signed_in_locked(inner: &mut Inner, inst: &ProviderInstance, signed_in: bool) {
         let key = inst.instance_id.fold_key();
-        if signed_in {
-            inner.seen_signed_in.insert(key, inst.credential_generation);
+        let current = inner.state.same_account(
+            inst.instance_id.as_str(),
+            inst.credential_generation,
+            &inst.instance_nonce,
+        );
+        if signed_in && current {
+            inner.seen_signed_in.insert(
+                key,
+                (inst.credential_generation, inst.instance_nonce.clone()),
+            );
         } else {
             inner.seen_signed_in.remove(&key);
         }
     }
 
     /// Whether `inst` is known to be signed in without asking its CLI or touching its folder:
-    /// a sign-in check this process already ran on these credentials, or a sign-in it verified.
+    /// the last sign-in check this process ran on these credentials found it signed in.
     fn known_signed_in(inner: &Inner, inst: &ProviderInstance) -> bool {
-        let key = inst.instance_id.fold_key();
-        inner.seen_signed_in.get(&key) == Some(&inst.credential_generation)
-            || inner.observed_cli_auth.get(&key)
-                == Some(&(
-                    inst.credential_generation,
-                    crate::setup::AuthState::Authenticated,
-                ))
+        inner.seen_signed_in.get(&inst.instance_id.fold_key())
+            == Some(&(inst.credential_generation, inst.instance_nonce.clone()))
     }
 
     /// Appends signed-in accounts to the end of the saved role rankings that were never
@@ -4522,27 +4536,30 @@ impl ProviderHub {
     /// After an account is added or signs in: when it is signed in, offers it to the saved
     /// role rankings (see [`Self::offer_accounts`]).
     ///
-    /// `verified`: a sign-in Tamma just verified. Otherwise only what is already known counts
-    /// (the last sign-in check of these credentials, or a verified registry sign-in): this
-    /// never runs the vendor's CLI, which may write into the person's sign-in folder. An
-    /// account not known yet is offered when the Roles page next reads the view.
-    fn offer_account(&self, id: &str, verified: bool) {
-        let Ok(inst) = self.lock().state.registry.live(id).cloned() else {
-            return;
-        };
-        if !inst.admissible() || inst.billing != Billing::Subscription {
-            return;
-        }
-        if verified {
-            self.note_signed_in(&inst, true);
-        }
-        let known = verified || {
+    /// Only what is already known counts ([`Self::known_signed_in`]: the last sign-in check of
+    /// these credentials, or a sign-in Tamma verified): this never runs the vendor's CLI, which
+    /// may write into the person's sign-in folder. An account not known yet is offered when the
+    /// Roles page next reads the view.
+    ///
+    /// Only for the credentials `(generation, nonce)` the caller worked on: an account changed
+    /// or replaced meanwhile is left for its own check.
+    fn offer_account(&self, id: &str, generation: u64, nonce: &str) {
+        let inst = {
             let inner = self.lock();
-            Self::known_signed_in(&inner, &inst)
+            let Ok(inst) = inner.state.registry.live(id) else {
+                return;
+            };
+            if inst.credential_generation != generation
+                || inst.instance_nonce != nonce
+                || !inst.admissible()
+                || inst.billing != Billing::Subscription
+                || !Self::known_signed_in(&inner, inst)
+            {
+                return;
+            }
+            inst.clone()
         };
-        if known {
-            self.offer_accounts(std::slice::from_ref(&inst));
-        }
+        self.offer_accounts(std::slice::from_ref(&inst));
     }
 
     /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
@@ -6070,6 +6087,7 @@ impl ProviderHub {
                     )
                 }
                 ErrorKind::AuthExpired => {
+                    inner.seen_signed_in.remove(&inst.instance_id.fold_key());
                     inner.state.usage_mut(&inst).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(inst.instance_id.as_str()) {
                         i.state = InstanceState::AuthRequired;
@@ -6273,6 +6291,7 @@ impl ProviderHub {
             }
             Err(e) => {
                 inner.state.verified_acp_logins.remove(&key);
+                inner.seen_signed_in.remove(&key);
                 self.save(&inner)?;
                 Err(HubError::invalid(e.message))
             }
@@ -6288,6 +6307,7 @@ impl ProviderHub {
         let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
             // The file being there is not enough after a stop or a refused sign-in.
             if self.own_sign_in_blocked(&inst) {
+                self.note_signed_in(&inst, false);
                 status = crate::setup::AuthStatus::new(
                     crate::setup::AuthState::Required,
                     "Sign in to this account again.",
@@ -6485,6 +6505,8 @@ impl ProviderHub {
                 .verified_acp_logins
                 .insert(inst.instance_id.fold_key(), identity);
         }
+        // Verified for exactly these credentials (checked above, under this lock).
+        Self::note_signed_in_locked(inner, &inst, true);
         self.save(inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -6503,7 +6525,7 @@ impl ProviderHub {
                 .account_event(ev::QUOTA_UPDATED, &inst, now, json!({})),
         ]);
         drop(guard);
-        self.refresh_after_change(id, true);
+        self.refresh_after_change(id);
         Ok(())
     }
 
@@ -6623,12 +6645,12 @@ impl ProviderHub {
 
     fn schedule_catalog_refresh(self: &Arc<Self>, id: ProviderInstanceId) {
         let hub = self.clone();
-        std::thread::spawn(move || hub.refresh_after_change(id.as_str(), false));
+        std::thread::spawn(move || hub.refresh_after_change(id.as_str()));
     }
 
     // Account creation and verified sign-in have already committed. Report catalog
     // failures independently so a refresh cannot change their outcome.
-    fn refresh_after_change(&self, id: &str, verified_sign_in: bool) {
+    fn refresh_after_change(&self, id: &str) {
         let started_for = self
             .lock()
             .state
@@ -6642,7 +6664,7 @@ impl ProviderHub {
         let refreshed = self.models_refresh(id);
         // Signed in (newly added or signed in again): it joins the saved rankings as their
         // last fallback, on the models it now lists.
-        self.offer_account(id, verified_sign_in);
+        self.offer_account(id, generation, &nonce);
         if let Err(error) = refreshed {
             tracing::warn!(code = ?error.code, "could not complete account model discovery");
             self.note_discovery_failure(id, generation, &nonce);
@@ -6940,14 +6962,18 @@ impl ProviderHub {
                 || (previous.is_none() && observed.discovery_error.is_some())
                 || observed.state == InstanceState::AuthRequired
         };
+        self.note_signed_in(observed, auth == AuthState::Authenticated);
         if auth == AuthState::Authenticated {
-            self.note_signed_in(observed, true);
             self.recover_cli_login(observed)?;
             if changed {
                 self.schedule_catalog_refresh(observed.instance_id.clone());
             } else {
                 // Checked and signed in: it joins the saved rankings it was never offered.
-                self.offer_account(observed.instance_id.as_str(), false);
+                self.offer_account(
+                    observed.instance_id.as_str(),
+                    observed.credential_generation,
+                    &observed.instance_nonce,
+                );
             }
         }
         Ok(())
@@ -7040,6 +7066,7 @@ impl ProviderHub {
             // or a refused sign-in: only a completed sign-in does.
             let code_flow = result.login_flow.as_deref() == Some("code");
             if code_flow && self.own_sign_in_blocked(&inst) {
+                self.note_signed_in(&inst, false);
                 result.auth_state = crate::setup::AuthState::Required;
                 result.auth_reason =
                     Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
@@ -7188,10 +7215,15 @@ impl ProviderHub {
             argv.push(resolved.to_string_lossy().into_owned());
         }
         argv.extend(login_args);
-        self.lock().observed_cli_auth.insert(
-            inst.instance_id.fold_key(),
-            (inst.credential_generation, crate::setup::AuthState::Unknown),
-        );
+        {
+            let mut inner = self.lock();
+            inner.observed_cli_auth.insert(
+                inst.instance_id.fold_key(),
+                (inst.credential_generation, crate::setup::AuthState::Unknown),
+            );
+            // Signing in again: not known to be signed in until it is checked.
+            inner.seen_signed_in.remove(&inst.instance_id.fold_key());
+        }
         Ok(Some(LoginTerminalLaunch {
             instance_id: inst.instance_id.to_string(),
             cwd: ctx.profile_root,
@@ -7447,6 +7479,43 @@ mod account_reuse_tests {
         let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
         status.identity = crate::setup::identity_key(Some(email), None);
         status
+    }
+
+    /// A sign-in found for a replaced account is never the new account's, and an offer made
+    /// for the old credentials is dropped: only the new account's own check lets it join.
+    #[test]
+    fn a_replaced_account_is_not_offered_on_the_old_ones_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "first");
+        add(&hub, "claude");
+        hub.set_roles(
+            serde_json::from_value(json!({"roles": [
+                {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
+        let chat = |hub: &ProviderHub| {
+            hub.lock().state.chains.chains["desktop-orchestrator"]
+                .entries
+                .iter()
+                .map(|e| e.instance_id.clone())
+                .collect::<Vec<_>>()
+        };
+        // The old account's sign-in, finishing late, is not recorded for the new one.
+        hub.note_signed_in(&stale, true);
+        assert!(!ProviderHub::known_signed_in(&hub.lock(), &fresh));
+        // Even once the new one is signed in, an offer for the old credentials does nothing.
+        hub.note_signed_in(&fresh, true);
+        hub.offer_account("claude", stale.credential_generation, &stale.instance_nonce);
+        assert_eq!(chat(&hub), ["first"]);
+        hub.offer_account("claude", fresh.credential_generation, &fresh.instance_nonce);
+        assert_eq!(chat(&hub), ["first", "claude"]);
     }
 
     /// Work started for a removed account (here: a sign-in check that finishes late) never
