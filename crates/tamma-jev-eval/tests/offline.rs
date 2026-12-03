@@ -1649,4 +1649,21 @@ fn replies_are_checked_with_productions_checker() {
         live(json!({"severity_0": choice}), tamma_decide::MODEL).expect_err("missing"),
         "invalid_response"
     );
+    // As in production, the model is checked before the answers are read: another model's
+    // reply is `model_mismatch` even when its answers are malformed or missing.
+    for odd in [
+        json!({"severity_0": {"type": "verdict", "value": 3}}),
+        json!(["not", "a", "map"]),
+        json!({}),
+    ] {
+        assert_eq!(
+            live(odd.clone(), "jev-0.9.0").expect_err("other model"),
+            "model_mismatch",
+            "{odd}"
+        );
+        assert_eq!(
+            live(odd, tamma_decide::MODEL).expect_err("bad answers"),
+            "invalid_response"
+        );
+    }
 }

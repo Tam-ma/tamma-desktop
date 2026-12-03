@@ -328,7 +328,7 @@
     "point": "P2",
     "source": "hand-written",
     "context": {
-      "issue": "Set the session timeout to 15 minutes for security. Users must never be logged out while filling in the loan application form, which takes about 40 minutes."
+      "issue": "Add a monthly orders export for the finance team. It must include all 42 columns of the orders table, and it must fit on one printed A4 page so it can be handed out at the monthly review."
     },
     "expected": "clarify"
   },

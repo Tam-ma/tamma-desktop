@@ -257,9 +257,9 @@
     {
       "id": "p2-timeout-conflict",
       "point": "P2",
-      "situation": "Two stated requirements conflict",
+      "situation": "Export that must hold all 42 columns and also fit one printed page",
       "label": "clarify",
-      "reason": "A fixed 15-minute timeout and a 40-minute form can't both hold; one answer (extend on activity, or exempt the form) settles it."
+      "reason": "Both can't hold in one file; one answer from the author (which requirement wins, or two exports) settles it."
     },
     {
       "id": "p2-remove-license-check",

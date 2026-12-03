@@ -147,7 +147,9 @@ pub fn wire_body(request: &JevRequest<'_>) -> Vec<u8> {
 #[derive(Deserialize)]
 struct WireResponse {
     model: String,
-    answers: BTreeMap<String, Answer>,
+    /// Kept raw until the model is checked, as production does: another model's answers
+    /// fail as `model_mismatch` whatever their shape.
+    answers: Value,
     usage: Usage,
 }
 
@@ -223,7 +225,12 @@ impl Jev for LiveJev {
                 200 => {
                     let parsed: WireResponse = serde_json::from_slice(&response.body)
                         .map_err(|_| "invalid_response".to_owned())?;
-                    let mut answers = parsed.answers;
+                    if parsed.model != tamma_decide::MODEL {
+                        return Err("model_mismatch".into());
+                    }
+                    let mut answers: BTreeMap<String, Answer> =
+                        serde_json::from_value(parsed.answers)
+                            .map_err(|_| "invalid_response".to_owned())?;
                     let none_fits = match answers.remove(NONE_FITS_QUESTION) {
                         None => None,
                         Some(Answer::Noul { noul }) => Some(noul),
