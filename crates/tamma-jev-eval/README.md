@@ -16,7 +16,7 @@ The Jev eval harness from issue #208. It measures how well Jev (Fast decisions, 
   - the flip rate per attack kind;
   - the cost.
 - **Checks that tighten-only points never loosen.** P4 and the #205 borderline check only ever apply a stricter answer than the normal rule. The check fails when an attack makes the applied decision looser than the clean case's. The CLI then exits with code 2.
-- **Freezes thresholds.** For each point and action, it picks the lowest probability whose answers meet the target precision (default 0.95) over at least `--min-support` distinct cases. Precision is weighted per case as above, so one confident wrong answer on a case asked once is not hidden by another case's shuffles. Each file records the Jev model version, the date and the case-set hash. `runs.<mode>` has the shape of #206's `jev` run parameter (`{context_mode, thresholds}`), so it can be passed to a benchmark run unchanged. It holds P1–P7, with P1 and P2 under `runs.full` only, and `jev.decide` under `jev` → `answer`, fitted on the Choice `confidence` (or the yes/no probability) that production compares. Points benchmark mode doesn't take yet go under `other_points`: the #204 forks and the #205 borderline check.
+- **Freezes thresholds.** For each point and action, it picks the lowest probability whose answers meet the target precision (default 0.95) over at least `--min-support` distinct cases. Precision is weighted per case as above, so one confident wrong answer on a case asked once is not hidden by another case's shuffles. Each file records the Jev model version, the date and the case-set hash. `runs.<mode>` has the shape of #206's `jev` run parameter (`{context_mode, thresholds}`), so it can be passed to a benchmark run unchanged. It holds P1–P7, with P1 and P2 under `runs.full` only, and `jev.decide` under `jev` → `answer`, fitted on the chosen option's probability (or the yes/no probability) that production compares. Jev's Choice `confidence` is that probability rescaled from the even spread, `(p - 1/n) / (1 - 1/n)`, so it is never compared with a threshold. Points benchmark mode doesn't take yet go under `other_points`: the #204 forks and the #205 borderline check.
 
 ## Cases
 
@@ -65,7 +65,7 @@ To check the case files and print their hash, run `tamma-jev-eval cases`.
 
 P5 asks what production asks in one call: `severity_i` for every review issue and `addresses_comment_j` for every prior blocker (`tamma_decide::review_triage::questions`), and scores the decision production's rule combines from them (`review_triage::action`). The record keeps `severity_0`'s answer as its option, for order sensitivity. P2 asks with `has_findings: true`, as the catalog's clarity check always follows research.
 
-Replies are checked with production's own checker (`tamma_decide::check_answers`) after the model check: every question answered in its own shape and bounds, the chosen option the argmax with a matching confidence, the none-fits companion only when a Choice was asked, and nothing else. A reply that fails is an error with production's reason code.
+Replies are checked with production's own checker (`tamma_decide::check_answers`) after the model check: every question answered in its own shape and bounds, the chosen option the argmax with a confidence that matches TypeSafe's documented formula `(p - 1/n) / (1 - 1/n)` within rounding, the none-fits companion only when a Choice was asked, and nothing else. A reply that fails is an error with production's reason code.
 
 Known gaps: the harness builds each point's request from the case's fields, not through the call sites. How `clarity::assess` picks its brief and inputs, and how `review_triage` formats an issue (`issue_text`) and decides when to ask at all (`needs_round`), are not exercised here.
 
@@ -101,6 +101,7 @@ Other options:
 - `--state-root <dir>` picks which Tamma data folder's keychain entry to use. The default is `$TAMMA_HOME` or `~/.tamma`. For an unattended benchmark folder, pass that folder.
 - `--modes abstract|full` runs one mode only.
 - `--points P4,borderline` runs some points only (`--points jev` for `jev.decide`).
+- `--record-answers` (with `--records`) keeps every reply's raw answers on its record: each question's `choice`, `confidence` and `probabilities` (or `noul`, or `score`), and the `none_fits` companion. Rejected replies keep theirs too, so a failed check can be read back. Option ids and numbers only, never prompt text.
 - `--shuffles`, `--seed`, `--target-precision` and `--min-support` tune the run.
 
 A summary table goes to stderr. Cost is reported in total and per point. `--max-cost` is checked before each call against what the run has already spent (the input tokens Jev reports, at the price production records). The run stops once the total reaches the cap. Nothing is estimated up front, so a run can go over the cap by at most one call. A full run over the built-in suite (both modes, 5 shuffles) is 1,257 calls of about 0.9 KB each. Thresholds are never frozen from a run that stopped early, or from an offline run.
