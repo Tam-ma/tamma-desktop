@@ -29,6 +29,7 @@
   import CliInstallPanel from "./CliInstallPanel.svelte";
   import FastDecisionsPanel from "./FastDecisionsPanel.svelte";
   import ProjectsSection from "./ProjectsSection.svelte";
+  import PromptsPanel from "./PromptsPanel.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import RolesPanel from "./RolesPanel.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
@@ -261,6 +262,8 @@
         </div>
       {:else if key === "agents/environments"}
         <EnvironmentsPanel />
+      {:else if key === "agents/prompts"}
+        <PromptsPanel />
       {:else if key === "agents/messaging"}
         <div class="mx-auto flex max-w-[44rem] flex-col gap-4 px-6 pb-6"><AgentsMessagingSection /></div>
       {:else if section.id === "devices"}

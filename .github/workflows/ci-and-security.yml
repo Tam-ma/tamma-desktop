@@ -88,6 +88,20 @@ jobs:
           fi
           echo "No-secret & no-instance check passed."
 
+  saas-prompts-sync:
+    name: SaaS Prompt Store Pin
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      # Fails when crates/tamma-threads/prompts differs from the commit pinned in
+      # saas-prompts.lock (Tam-ma/tamma is public, so no token is needed), or from the
+      # committed hash manifest.
+      - name: Vendored prompts match the pinned Tam-ma/tamma commit
+        run: |
+          python3 scripts/test-sync-saas-prompts.py
+          python3 scripts/sync-saas-prompts.py check --upstream
+
   docs-link-audit:
     name: Docs Relative Link Audit
     runs-on: ubuntu-latest

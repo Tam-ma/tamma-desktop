@@ -1,0 +1,39 @@
+# SaaS role+action prompt store (vendored)
+
+`roles/<role>/<action>.md` and `roles/<role>/_system.md` are byte-for-byte copies of
+`apps/tamma-elsa/src/Tamma.Api/Prompts/` in Tam-ma/tamma, at the commit pinned in
+`saas-prompts.lock`. `saas-prompts.sha256` lists each file's hash. Front matter
+(`variables`, `enableTools`, `maxTokens`, `version`) is kept as is.
+
+`tamma-threads` embeds these files at build time (`build.rs`) as the built-in layer's
+`prompts` entries `roles/<role>/<action>`. Nothing is fetched at runtime.
+
+Don't edit these files by hand. To move the pin, run one command:
+
+```sh
+python3 scripts/sync-saas-prompts.py sync <tamma-commit-sha>
+```
+
+It copies the files, refuses secret-like or machine-specific content, and rewrites the
+lock and the manifest. No code changes are needed. CI (`SaaS Prompt Store Pin`) runs
+`sync-saas-prompts.py check --upstream` and fails when the files differ from the pinned
+commit or from the manifest.
+
+People change prompts without touching these files. Role prompts are agent instructions,
+so only layers Tamma owns can change them:
+
+- **Your edit:** Settings → Agents → Prompts with no project picked writes
+  `~/.tamma/templates/prompts/roles/<role>/<action>.md`.
+- **One project:** the same page with a project picked saves the edit in Tamma's own
+  per-project settings (a runtime row keyed by the project, like other Desktop-only
+  project settings). Nothing is written to the repository.
+
+A prompt resolves in this order: the project's edit, then your edit, then the built-in
+action, then the role's `_system` prompt. If none of these exists, the step fails with
+`PROMPT.NOT_FOUND`. If the prompt that answered does not render, the step fails with
+`PROMPT.TEMPLATE_INVALID`. An edit that would not render is refused when it is saved.
+
+Files a repository commits are never read for role prompts: neither
+`<repo>/.tamma/templates/prompts/roles/...` nor a `prompts` entry in `<repo>/.tamma/local.toml`.
+The older per-role overrides (`~/.tamma/templates/prompts/roles/<role>.md`) are not used by
+workflow stages either, and nothing migrates them.
