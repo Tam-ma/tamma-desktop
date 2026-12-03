@@ -1,0 +1,89 @@
+name: Windows installer icons
+
+# Builds the Windows installers (debug, unsigned) and checks that every exe they install embeds
+# the app icon, then installs, updates and uninstalls them to test the icon refresh hooks.
+# A full bundle build is slow, so it runs only when the icon, the installer hooks or the icon
+# embedding changes. Release builds run the same icon check (release.yml).
+on:
+  pull_request:
+    paths:
+      - 'apps/desktop/src-tauri/icons/**'
+      - 'apps/desktop/src-tauri/windows/**'
+      - 'apps/desktop/src-tauri/tauri.conf.json'
+      - 'apps/desktop/src-tauri/tauri.release.conf.json'
+      - 'build-support/**'
+      - 'crates/tammad/build.rs'
+      - 'crates/tamma-cli/build.rs'
+      - 'scripts/check-windows-*'
+      - 'scripts/test-check-windows-exe-icons.py'
+      - 'scripts/test-windows-installer-icons.ps1'
+      - '.github/workflows/windows-installer-icons.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  installers:
+    name: Installer icons (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      BUILD_TARGET: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test the icon checker
+        run: python scripts/test-check-windows-exe-icons.py
+
+      - uses: pnpm/action-setup@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install JS workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps/desktop/src-tauri -> target
+          key: installer-icons
+
+      - name: Build tammad and tamma (debug)
+        run: cargo build --locked -p tamma-cli -p tammad
+
+      - name: Check tammad.exe and tamma.exe embed the icon
+        run: python scripts/check-windows-exe-icons.py --ico apps/desktop/src-tauri/icons/icon.ico target/debug/tammad.exe target/debug/tamma.exe
+
+      - name: Stage bundled tammad and tamma sidecars
+        run: |
+          set -euo pipefail
+          mkdir -p apps/desktop/src-tauri/binaries
+          cp target/debug/tammad.exe "apps/desktop/src-tauri/binaries/tammad-${BUILD_TARGET}.exe"
+          cp target/debug/tamma.exe "apps/desktop/src-tauri/binaries/tamma-${BUILD_TARGET}.exe"
+
+      - name: Build NSIS and MSI installers (debug, unsigned)
+        working-directory: apps/desktop
+        # The release config's sidecars, without updater artifacts (they need the signing key).
+        run: pnpm tauri build --debug --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/tammad","binaries/tamma"]}}'
+
+      - name: Check every installed exe embeds the icon
+        shell: pwsh
+        run: ./scripts/check-windows-bundle-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -Ico apps/desktop/src-tauri/icons/icon.ico
+
+      - name: Install, update and uninstall (icon refresh hooks)
+        shell: pwsh
+        run: ./scripts/test-windows-installer-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -Ico apps/desktop/src-tauri/icons/icon.ico -ProductName TammaDesktop

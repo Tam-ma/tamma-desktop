@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  MSI counterpart of NSIS_HOOK_POSTINSTALL in installer-hooks.nsh
+  (`bundle.windows.wix.fragmentPaths` / `componentGroupRefs`).
+
+  Tauri's MSI is a major upgrade that removes the old version and then installs the new one, so
+  Windows Installer already re-creates its Start menu and desktop shortcuts on every install.
+  What it does not do is tell the shell that the exe at the same path has a new icon, so the
+  shortcuts, taskbar pins and Explorer can keep showing the icon they cached before. After the
+  install finishes this runs SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0) as the
+  person installing, which makes Explorer drop its cached icons. It changes no file, and a
+  failure never fails the install (Return="ignore").
+
+  Windows Installer has no built-in action for this, so it is a PowerShell one-liner, like the
+  WebView2 actions in Tauri's own template. In formatted text [\[] and [\]] are literal brackets.
+-->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Fragment>
+    <!-- Referenced from tauri.conf.json so the linker includes this fragment. It holds no
+         components: the action below is what matters. -->
+    <ComponentGroup Id="TammaShellIconRefresh" />
+
+    <CustomAction
+        Id="TammaRefreshShellIcons"
+        Directory="INSTALLDIR"
+        Execute="immediate"
+        Return="ignore"
+        ExeCommand='"[SystemFolder]WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "$t = Add-Type -PassThru -Namespace Tamma -Name ShellNotify -MemberDefinition &apos;[\[]DllImport(\&quot;shell32.dll\&quot;)[\]] public static extern void SHChangeNotify(int eventId, uint flags, System.IntPtr item1, System.IntPtr item2);&apos;; $t::SHChangeNotify(0x08000000, 0, [\[]System.IntPtr[\]]::Zero, [\[]System.IntPtr[\]]::Zero)"' />
+
+    <InstallExecuteSequence>
+      <Custom Action="TammaRefreshShellIcons" After="InstallFinalize">NOT REMOVE</Custom>
+    </InstallExecuteSequence>
+  </Fragment>
+</Wix>
