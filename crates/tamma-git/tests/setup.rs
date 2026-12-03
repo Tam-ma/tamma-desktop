@@ -66,6 +66,7 @@ impl Fx {
                 workflow_id: wf.into(),
                 base_ref: "main".into(),
                 mode: CheckoutMode::Branch,
+                start_from_origin: false,
             })
             .unwrap()
     }

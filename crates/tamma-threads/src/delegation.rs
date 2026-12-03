@@ -569,7 +569,7 @@ impl Threads {
         })
     }
 
-    /// Creates (or re-attempts) a child's managed worktree after its row committed.
+    /// Creates (or re-attempts) a thread's managed worktree after its row committed.
     pub(crate) fn checkout(&self, thread_id: &str) {
         let Some(ws) = self.cfg.workspace.clone() else {
             return;
@@ -588,7 +588,7 @@ impl Threads {
             .list(Some(std::path::Path::new(&repo)))
             .ok()
             .and_then(|l| l.into_iter().find(|w| w.workflow_id == row.thread_id));
-        let target_branch = ws
+        let local_branch = ws
             .git()
             .cmd(std::path::Path::new(&repo))
             .args(["symbolic-ref", "-q", "HEAD"])
@@ -602,12 +602,18 @@ impl Threads {
                 workflow_id: row.thread_id.clone(),
                 base_ref: row.base_ref.clone().unwrap_or_else(|| "HEAD".into()),
                 mode: tamma_git::CheckoutMode::Branch,
+                start_from_origin: starts_from_origin(&row),
             }),
         };
         let _ = self.tx(|tx| {
             let mut row = load_thread(tx, thread_id)?;
             match &result {
                 Ok(rec) => {
+                    let target_branch = if rec.started_from_origin {
+                        rec.resolved_base_ref.clone()
+                    } else {
+                        local_branch.clone()
+                    };
                     let path = rec.worktree_path.to_string_lossy().into_owned();
                     tx.execute(
                         "UPDATE threads SET workspace_state = 'ready', worktree_id = ?2, worktree_path = ?3, branch = ?4, options=json_set(options,'$.target_branch',?6), updated_at = ?5 WHERE thread_id = ?1",
@@ -1201,4 +1207,10 @@ fn needs_ranking(routing_role: &str, project_id: &str) -> ThreadsError {
         &[tamma_providers::roles::work_role_id(Some(routing_role))],
     )
     .into()
+}
+
+/// Only a root thread with no requested base starts from the fetched remote default. A
+/// delegated child merges back into its parent's local checkout, so it keeps that local base.
+pub(crate) fn starts_from_origin(row: &ThreadRow) -> bool {
+    row.parent_thread_id.is_none() && row.base_ref.is_none()
 }

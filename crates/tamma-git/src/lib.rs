@@ -99,6 +99,9 @@ pub struct Workspace {
     config: WorkspaceConfig,
     layout: Layout,
     locks: RepoLocks,
+    /// Serialises remote fetches per repository so concurrent fetches never race on a
+    /// remote-tracking ref lock. Separate from `locks`: network I/O never holds the repo lock.
+    fetch_locks: RepoLocks,
     manifest: Mutex<Manifest>,
     setup: OnceLock<setup::SetupHooks>,
     running_setups: Mutex<std::collections::HashMap<String, std::process::Child>>,
@@ -125,6 +128,7 @@ impl Workspace {
             config,
             layout,
             locks: RepoLocks::new(),
+            fetch_locks: RepoLocks::new(),
             manifest: Mutex::new(manifest),
             setup: OnceLock::new(),
             running_setups: Mutex::default(),

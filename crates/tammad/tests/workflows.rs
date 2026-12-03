@@ -827,7 +827,7 @@ async fn implementation_report(scenario: &str) {
             .as_array()
             .unwrap()
             .is_empty());
-        assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+        assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
         let script = home.dir.path().join("script.json");
         let mut config: Value = serde_json::from_slice(&std::fs::read(&script).unwrap()).unwrap();
         config["rules"][1].as_object_mut().unwrap().remove("reply");

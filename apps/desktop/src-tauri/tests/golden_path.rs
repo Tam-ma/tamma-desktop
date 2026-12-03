@@ -669,7 +669,7 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     )
     .to_path_buf();
     assert!(!wt.exists());
-    assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
     if remote {
         let pr = forge.github.gh_pr("example/repo", 1).unwrap();
         assert_eq!(pr.head_sha, state["head"]);

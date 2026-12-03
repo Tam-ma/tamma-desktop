@@ -769,10 +769,7 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
             !raw.contains("change.txt"),
             "receipt leaked file name: {raw}"
         );
-        assert!(
-            !raw.contains("tamma/wf/"),
-            "receipt leaked branch name: {raw}"
-        );
+        assert!(!raw.contains("tamma/"), "receipt leaked branch name: {raw}");
         assert!(
             !raw.contains(repo.to_str().unwrap()),
             "receipt leaked repo path: {raw}"
@@ -947,10 +944,7 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
         !raw.contains("change.txt"),
         "receipt leaked file name: {raw}"
     );
-    assert!(
-        !raw.contains("tamma/wf/"),
-        "receipt leaked branch name: {raw}"
-    );
+    assert!(!raw.contains("tamma/"), "receipt leaked branch name: {raw}");
     assert!(
         !raw.contains(repo.to_str().unwrap()),
         "receipt leaked repo path: {raw}"

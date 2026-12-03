@@ -121,12 +121,7 @@ fn cancel_removes_the_worktree_and_branch_and_keeps_a_checkpoint() {
     assert!(!run.worktree_path.exists());
     let branches = git(
         &repo,
-        &[
-            "branch",
-            "--list",
-            "--format=%(refname:short)",
-            "tamma/wf/*",
-        ],
+        &["branch", "--list", "--format=%(refname:short)", "tamma/*"],
     );
     assert!(!branches.contains(&short_branch(&run)), "{branches}");
 
@@ -241,7 +236,7 @@ fn cancelling_again_is_a_no_op() {
     );
     let ws = h.workspace.as_ref().unwrap();
     assert!(ws.get(&run.worktree_id).is_err());
-    assert!(git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty());
+    assert!(git(&repo, &["branch", "--list", "tamma/*"]).is_empty());
     assert_eq!(
         oid(
             &repo,

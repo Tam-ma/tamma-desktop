@@ -1327,7 +1327,7 @@ fn build_caches_and_other_workflows_do_not_stop_the_design_step() {
         std::fs::create_dir_all(repo.join("dist/assets")).unwrap();
         std::fs::write(repo.join("dist/assets/app.js"), "built\n").unwrap();
         // Another workflow on the same project creates its own branch and checkpoint.
-        git(repo, &["branch", "tamma/wf/another-workflow"]);
+        git(repo, &["branch", "tamma/another-workflow"]);
         git(
             repo,
             &["update-ref", "refs/tamma/cp/another/before", "HEAD"],

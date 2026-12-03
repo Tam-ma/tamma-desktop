@@ -212,7 +212,7 @@ fn full_adl_cycle_in_an_isolated_worktree() {
         2,
         "merge targets the created PR"
     );
-    assert!(merged.branch.as_deref().unwrap().contains("tamma/wf/"));
+    assert!(merged.branch.as_deref().unwrap().contains("tamma/"));
     let effects = h.events_of("WORKFLOW.EFFECT.COMPLETED");
     assert!(effects
         .iter()

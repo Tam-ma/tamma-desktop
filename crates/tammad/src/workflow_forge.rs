@@ -25,7 +25,65 @@ fn connector_error(e: tamma_connectors::ConnectorError) -> PortError {
     }
 }
 
+impl WorkflowForge {
+    /// The project's GitHub origin and its project-bound GitHub account, when work lands there.
+    fn github_binding(
+        &self,
+        repo: &std::path::Path,
+        project_id: &str,
+    ) -> Result<Option<(Arc<Connectors>, String, String)>, PortError> {
+        let remote = self
+            .workspace
+            .git()
+            .cmd(repo)
+            .args(["remote", "get-url", "--push", "origin"])
+            .run_allow_fail()
+            .map_err(git_error)?;
+        let origin = remote.text();
+        let Some(slug) = origin
+            .strip_prefix("https://github.com/")
+            .or_else(|| origin.strip_prefix("git@github.com:"))
+            .map(|s| s.trim_end_matches(".git").to_owned())
+        else {
+            return Ok(None);
+        };
+        let Some(svc) = self.connectors.get().and_then(Weak::upgrade) else {
+            return Ok(None);
+        };
+        let result = svc
+            .call(
+                "connector.account.list",
+                "workflow",
+                json!({"kind": "github"}),
+            )
+            .map_err(connector_error)?;
+        let account = result["bindings"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| {
+                b["scope_kind"] == "project"
+                    && b["scope_id"] == project_id
+                    && b["purpose"] == "forge"
+            })
+            .and_then(|b| {
+                result["accounts"]
+                    .as_array()?
+                    .iter()
+                    .find(|a| a["account_id"] == b["account_id"])
+            })
+            .and_then(|a| a["account_id"].as_str())
+            .map(str::to_owned);
+        Ok(account.map(|id| (svc, slug, id)))
+    }
+}
+
 impl Forge for WorkflowForge {
+    fn lands_remotely(&self, project_id: &str, repo: &std::path::Path) -> bool {
+        self.github_binding(repo, project_id)
+            .is_ok_and(|b| b.is_some())
+    }
+
     fn skip(&self, req: &EffectRequest) -> Result<Option<Value>, PortError> {
         if matches!(
             req.action_key.as_str(),
@@ -68,10 +126,11 @@ impl Forge for WorkflowForge {
                         .or_insert_with(|| json!(rec.worktree_id));
                     obj.entry("worktree_path".to_owned())
                         .or_insert_with(|| json!(rec.worktree_path.display().to_string()));
-                    let base = rec
-                        .requested_base_ref
-                        .strip_prefix("refs/heads/")
+                    let requested = rec
+                        .resolved_base_ref
+                        .as_deref()
                         .unwrap_or(&rec.requested_base_ref);
+                    let base = requested.strip_prefix("refs/heads/").unwrap_or(requested);
                     if !base.is_empty() && base != "HEAD" {
                         obj.entry("base".to_owned()).or_insert_with(|| json!(base));
                     }
@@ -214,45 +273,7 @@ impl Forge for WorkflowForge {
                 json!({"mode":"local","skipped":req.action_key,"reason":"push was local only"}),
             );
         }
-        let remote = git
-            .cmd(repo)
-            .args(["remote", "get-url", "--push", "origin"])
-            .run_allow_fail()
-            .map_err(git_error)?;
-        let origin = remote.text();
-        let slug = origin
-            .strip_prefix("https://github.com/")
-            .or_else(|| origin.strip_prefix("git@github.com:"))
-            .map(|s| s.trim_end_matches(".git"));
-        let svc = self.connectors.get().and_then(Weak::upgrade);
-        let binding = if let (Some(svc), Some(slug)) = (&svc, slug) {
-            let result = svc
-                .call(
-                    "connector.account.list",
-                    "workflow",
-                    json!({"kind": "github"}),
-                )
-                .map_err(connector_error)?;
-            result["bindings"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|b| {
-                    b["scope_kind"] == "project"
-                        && b["scope_id"] == req.project_id
-                        && b["purpose"] == "forge"
-                })
-                .and_then(|b| {
-                    result["accounts"]
-                        .as_array()?
-                        .iter()
-                        .find(|a| a["account_id"] == b["account_id"])
-                })
-                .and_then(|a| a["account_id"].as_str())
-                .map(|id| (svc, slug, id.to_owned()))
-        } else {
-            None
-        };
+        let binding = self.github_binding(repo, &req.project_id)?;
         if let Some(pushed) = push.filter(|v| v["mode"] == "github") {
             if !binding.as_ref().is_some_and(|(_, slug, id)| {
                 pushed["repo"] == *slug && pushed["account_id"] == *id && pushed["head"] == head
@@ -337,7 +358,7 @@ impl Forge for WorkflowForge {
         };
         match req.action_key.as_str() {
             "effect:git.push" => {
-                svc.push_workflow_branch(&account, slug, &wt, branch, head, base)
+                svc.push_workflow_branch(&account, &slug, &wt, branch, head, base)
                     .map_err(connector_error)?;
                 Ok(
                     json!({"mode": "github", "repo":slug, "account_id":account, "pushed": branch, "head": head}),
@@ -443,6 +464,7 @@ mod tests {
                 workflow_id: "wf-pr-1".into(),
                 base_ref: "refs/heads/main".into(),
                 mode: CheckoutMode::default(),
+                start_from_origin: false,
             })
             .unwrap();
         let wt = ws.active_path(&rec.worktree_id).unwrap();
@@ -669,7 +691,7 @@ mod tests {
         assert!(ws
             .git()
             .cmd(&repo)
-            .args(["branch", "--list", "tamma/wf/*"])
+            .args(["branch", "--list", "tamma/*"])
             .run()
             .unwrap()
             .text()

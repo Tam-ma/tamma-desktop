@@ -329,7 +329,7 @@ fn reconciled_pr_merge_after_restart_cleans_up_worktree_and_branch() {
     drop(wf);
 
     // Restart and recover: run_effect reconciles the PR merge, enriches worktree/base/head,
-    // and finish_effect removes the worktree and local tamma/wf/* branch without double-merging.
+    // and finish_effect removes the worktree and local tamma/* branch without double-merging.
     let wf = open();
     let report = wf.recover().unwrap();
     assert_eq!(report["resumed"].as_array().unwrap().len(), 1, "{report}");
@@ -361,7 +361,7 @@ fn reconciled_pr_merge_after_restart_cleans_up_worktree_and_branch() {
         wt_path.display()
     );
     assert!(
-        git(&repo, &["branch", "--list", "tamma/wf/*"]).is_empty(),
-        "tamma/wf/* branch must be deleted after reconciled PR merge"
+        git(&repo, &["branch", "--list", "tamma/*"]).is_empty(),
+        "tamma/* branch must be deleted after reconciled PR merge"
     );
 }
