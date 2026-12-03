@@ -652,6 +652,13 @@ async fn project_conversation_fork_review_and_merge() {
         call(&mut c, "project.add", json!({"path":fx.repo})).await["project_id"],
         id
     );
+    // This project works in its own folder (`local`), so children merge back into it.
+    call(
+        &mut c,
+        "config.set_local",
+        json!({"repo_path":fx.repo,"scope":"runtime","path":"project.thread_mode","value":"local"}),
+    )
+    .await;
     fake_provider::register(
         &mut c,
         fx.home.dir.path(),
@@ -674,7 +681,8 @@ async fn project_conversation_fork_review_and_merge() {
     )
     .await;
     let chat_calls = fake_provider::calls(fx.home.dir.path());
-    assert!(chat_calls.iter().any(|c| c["cwd"] == json!(fx.repo)
+    assert!(chat_calls.iter().any(|c| c["cwd"] != json!(fx.repo)
+        && c["cwd"].as_str().is_some_and(|cwd| cwd.contains("/orc-"))
         && c["prompt"]
             .as_str()
             .is_some_and(|prompt| prompt.contains(id))));

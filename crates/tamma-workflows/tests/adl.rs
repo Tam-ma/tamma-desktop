@@ -343,14 +343,21 @@ fn missing_test_command_explains_how_to_resume_work() {
         .unwrap();
     let failure = &status["escalation"];
     assert_eq!(failure["code"], "IMPLEMENT.TEST_COMMAND.MISSING");
-    assert_eq!(failure["message"], "Set a test command for this project.");
+    // Earlier stages ran in the run's own worktree, so the failure also names its checkpoint.
+    assert!(failure["message"]
+        .as_str()
+        .unwrap()
+        .starts_with("Set a test command for this project."));
     assert!(status["stages"]
         .as_array()
         .unwrap()
         .iter()
         .any(|s| s["stage_id"] == "implement" && s["failure"] == *failure));
     for event in ["WORKFLOW.RUN.FAILED", "WORKFLOW.STAGE.FAILED"] {
-        assert_eq!(h.events_of(event)[0]["failure"], *failure);
+        let sent = &h.events_of(event)[0]["failure"];
+        for key in ["code", "message", "stage_id"] {
+            assert_eq!(sent[key], failure[key], "{event} {key}");
+        }
     }
 }
 

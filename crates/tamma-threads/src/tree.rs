@@ -677,6 +677,14 @@ impl Threads {
                     "a worktree needs a project folder and the workspace service",
                 ))
             }
+            // No explicit choice: the project's thread mode decides. `worktree` (the default)
+            // gives the thread its own managed checkout, from the fetched remote default when
+            // no base was asked for; `local` works in the project folder.
+            (None, Some(r))
+                if !self.thread_mode_is_local(std::path::Path::new(r)) && self.can_check_out(r) =>
+            {
+                "worktree"
+            }
             (None | Some("shared"), Some(_)) => "shared",
             (None, None) => "scratch",
             _ => {

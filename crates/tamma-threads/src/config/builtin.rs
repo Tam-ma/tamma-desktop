@@ -264,7 +264,8 @@ pub fn document() -> Value {
             "preview_url": "",
             "visual_verify": "auto",
             "setup": "",
-            "setup_env": []
+            "setup_env": [],
+            "thread_mode": "worktree"
         },
         "config": {
             "autonomy": 75,

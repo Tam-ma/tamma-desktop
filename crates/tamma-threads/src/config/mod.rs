@@ -1254,6 +1254,16 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
             "expected a list of environment variable names (not TAMMA_*)",
         ));
     }
+    if !matches!(
+        v["project"]["thread_mode"].as_str(),
+        Some("worktree" | "local")
+    ) {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.thread_mode",
+            "expected worktree or local",
+        ));
+    }
     if let Some(mode) = v["project"].get("visual_verify") {
         let ok =
             mode.is_boolean() || matches!(mode.as_str(), Some("auto" | "enabled" | "disabled"));

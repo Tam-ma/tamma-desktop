@@ -795,6 +795,44 @@ impl Workspace {
         Ok(oid)
     }
 
+    /// Moves a clean, detached managed worktree to the freshly fetched remote default branch.
+    /// `Ok(false)` leaves it as it is: it has a branch, holds edits, or there is no remote.
+    pub fn refresh_detached_from_origin(&self, worktree_id: &str) -> Result<bool> {
+        let rec = self.get(worktree_id)?;
+        if rec.mode != CheckoutMode::Detached
+            || rec.ownership_state != Ownership::Active
+            || self.is_dirty(&rec.worktree_path)?
+        {
+            return Ok(false);
+        }
+        let repo = RepoIdentity::discover(&self.git, &rec.worktree_path)?;
+        let Some((remote, branch)) = self.fetch_origin_default(&repo.toplevel) else {
+            return Ok(false);
+        };
+        let oid = self
+            .git
+            .resolve_commit(
+                &rec.worktree_path,
+                &format!("refs/remotes/{remote}/{branch}"),
+            )?
+            .oid;
+        let _guard = self.locks.lock(&repo);
+        if self.git.head(&rec.worktree_path)?.as_deref() != Some(oid.as_str()) {
+            self.git
+                .cmd(&rec.worktree_path)
+                .args(["checkout", "--quiet", "--detach", oid.as_str()])
+                .run()?;
+        }
+        self.mutate(|m| {
+            if let Some(r) = m.worktree_mut(worktree_id) {
+                r.head = Some(oid.clone());
+                r.updated_at = tamma_core::now_rfc3339();
+            }
+            Ok(())
+        })?;
+        Ok(true)
+    }
+
     /// Whether the checkout contains tracked or non-ignored untracked changes.
     pub fn is_dirty(&self, worktree: &Path) -> Result<bool> {
         let out = self

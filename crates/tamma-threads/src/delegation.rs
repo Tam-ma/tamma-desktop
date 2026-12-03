@@ -423,15 +423,24 @@ impl Threads {
         let resolved = self.resolve_for(parent.repo_path.as_deref())?;
         let (role, autonomy) = self.admit_child(&resolved, &parent, &p.role, p.autonomy)?;
         let role_def = resolved.role(&role).cloned().unwrap_or_else(|| json!({}));
-        let isolation = p
-            .isolation
-            .clone()
-            .or_else(|| {
-                role_def["default_workspace_mode"]
-                    .as_str()
-                    .map(str::to_owned)
-            })
-            .unwrap_or_else(|| "shared".into());
+        // Thread turns carry no tool restriction, so a role marked read-only can still write.
+        // With no explicit choice, every child that can have its own checkout gets one; only
+        // `scratch` (no folder at all) is kept from the role.
+        let role_mode = role_def["default_workspace_mode"].as_str();
+        let isolation = match (p.isolation.clone(), role_mode) {
+            (Some(explicit), _) => explicit,
+            (None, Some("scratch")) => "scratch".to_owned(),
+            (None, _)
+                if parent
+                    .worktree_path
+                    .as_deref()
+                    .or(parent.repo_path.as_deref())
+                    .is_some_and(|r| self.can_check_out(r)) =>
+            {
+                "worktree".to_owned()
+            }
+            (None, mode) => mode.unwrap_or("shared").to_owned(),
+        };
         if !matches!(isolation.as_str(), "worktree" | "shared" | "scratch") {
             return Err(ThreadsError::invalid(
                 "isolation must be worktree, shared or scratch",
@@ -569,6 +578,18 @@ impl Threads {
         })
     }
 
+    /// Whether a managed worktree can be made from `path`: the workspace service runs and the
+    /// folder is inside a Git checkout.
+    pub(crate) fn can_check_out(&self, path: &str) -> bool {
+        self.cfg.workspace.as_ref().is_some_and(|ws| {
+            ws.git()
+                .cmd(std::path::Path::new(path))
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .run_allow_fail()
+                .is_ok_and(|o| o.success() && o.text() == "true")
+        })
+    }
+
     /// Creates (or re-attempts) a thread's managed worktree after its row committed.
     pub(crate) fn checkout(&self, thread_id: &str) {
         let Some(ws) = self.cfg.workspace.clone() else {
@@ -698,10 +719,21 @@ impl Threads {
             p.role.as_deref().unwrap_or("reviewer"),
             None,
         )?;
-        let keys = vec![
+        // Members share the parent's own managed worktree; when the parent works in the
+        // project folder, each member gets its own checkout instead (their turns can write).
+        let member_mode = match (&parent.repo_path, parent.workspace_mode.as_str()) {
+            (None, _) => "scratch",
+            (Some(_), "worktree") => "shared",
+            (Some(repo), _) if self.can_check_out(repo) => "worktree",
+            (Some(_), _) => "shared",
+        };
+        let mut keys = vec![
             "effect:model.turn.run".to_owned(),
             format!("agent-action:delegate.{role}"),
         ];
+        if member_mode == "worktree" {
+            keys.push("effect:worktree.create".into());
+        }
         let admission = self.admit_governance(&resolved, &keys, p.confirmed.unwrap_or(false))?;
         let routing_role = resolved
             .role(&role)
@@ -799,7 +831,7 @@ impl Threads {
                     role: role.clone(),
                     title: clip(&format!("review ({fam}): {subject}"), 120),
                     task: clip(&subject, 4096),
-                    workspace_mode: if parent.repo_path.is_some() { "shared".into() } else { "scratch".into() },
+                    workspace_mode: member_mode.into(),
                     autonomy,
                     requires_approval: false,
                     one_shot: true,
@@ -810,7 +842,7 @@ impl Threads {
                     family: Some(fam.clone()),
                     fork_of: None,
                     fork_point: None,
-                    base_ref: None,
+                    base_ref: (member_mode == "worktree").then(|| "HEAD".to_owned()),
                     brief: brief.clone(),
                 };
                 let child = insert_child(tx, &mut parent, &spec, &admission)?;
@@ -845,6 +877,9 @@ impl Threads {
             Ok(response)
         })?;
         for (thread, ..) in &members {
+            if member_mode == "worktree" {
+                self.checkout(thread);
+            }
             if p.mode.as_deref() == Some("wait") {
                 self.drive(thread)?;
             } else {

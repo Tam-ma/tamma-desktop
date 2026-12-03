@@ -36,6 +36,7 @@
 pub mod agent;
 mod intent;
 pub mod peer;
+pub mod workdir;
 
 use std::{io::Read, path::Path};
 
@@ -1459,11 +1460,18 @@ impl Workflows {
         if cloud_enabled {
             prompt.push_str("\nPlanning uses Tamma AI. When calling workflow.start include a playbook argument: issue-to-pr for ordinary work, bugfix-fast for a focused repair, or parallel-feature for independent feature tasks. Keep the normal approval rules.");
         }
+        // The turn runs in the project's own orch worktree, never in the person's checkout.
+        // The hold lasts the whole turn, so the checkout is not refreshed under it.
+        let workdir = root.as_ref().map(|(_, path)| {
+            workdir::acquire(
+                self.cfg.ports.workspace.as_deref(),
+                &project,
+                Path::new(path),
+            )
+        });
         let mut req = ChatRequest {
             approval_policy,
-            cwd: root
-                .as_ref()
-                .map(|(_, path)| std::path::PathBuf::from(path)),
+            cwd: workdir.as_ref().and_then(|w| w.path.clone()),
             message_id: message_id.clone(),
             project_id: project.clone(),
             prompt,

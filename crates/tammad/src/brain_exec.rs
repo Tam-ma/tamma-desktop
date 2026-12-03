@@ -650,6 +650,10 @@ Return a JSON object with:
         if !self.allowed(ctx, action, "Inspect the project changes?") {
             return CallOutcome::blocked("governance.denied");
         }
+        // The run's changes live in its own worktree; the project folder is the person's.
+        if self.workflow.is_some() && !self.ensure_worktree(ctx) {
+            return CallOutcome::blocked("git_action.no_workspace");
+        }
         let Some(root) = self.root() else {
             return CallOutcome::blocked("git_action.no_workspace");
         };
