@@ -2011,12 +2011,17 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
 /** Apply a `tammad.events` batch: dedupe by seq, keep a bounded raw log. */
 export function applyStoredEvents(state: DaemonState, events: readonly StoredEvent[], reset: boolean, effects: Effect[]): void {
   if (reset) resetLiveProjection(state);
+  const testCommandCards = new Set<string>();
   for (const ev of events) {
     if (typeof ev?.seq !== "string" || typeof ev.type !== "string") continue;
     if (!seqGreater(ev.seq, state.lastSeq)) continue;
     state.lastSeq = ev.seq;
     state.dcb.push(ev);
     projectStoredEvent(state, ev, effects);
+    if (ev.type === "LAWH.DECISION.PUBLISHED" && ev.payload && typeof ev.payload === "object" && (ev.payload as Payload)["taskKind"] === "test_command") {
+      const id = str(ev.payload as Payload, "decisionId");
+      if (id) testCommandCards.add(id);
+    }
     if (!reset && ev.type === "PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED" && !effects.some((e) => e.type === "roles.appended")) {
       effects.push({ type: "roles.appended" });
     }
@@ -2028,6 +2033,15 @@ export function applyStoredEvents(state: DaemonState, events: readonly StoredEve
     const limitsChanged = ev.type === "PROVIDER_RUN.FINISH.SUCCEEDED" || ev.type.startsWith("PROVIDER.LIMIT.") || ev.type.startsWith("PROVIDER.QUOTA.");
     if (!reset && limitsChanged && !effects.some((e) => e.type === "limits.read")) effects.push({type: "limits.read"});
   }
+  // A test command card's commands never ride in events (they stay on this computer): a card
+  // still waiting after this batch reads them from the task inbox, once per batch. A replayed
+  // card that was already answered or withdrawn asks for nothing.
+  const waiting = new Set<string>();
+  for (const id of testCommandCards) {
+    const d = decision(state, id);
+    if (d && d.status === "pending" && d.lawhStatus !== "withdrawn" && d.testCommandCandidates === undefined && d.workflowId) waiting.add(d.workflowId);
+  }
+  if (waiting.size) effects.push({ type: "tasks.refresh", workflowIds: [...waiting] });
   if (state.dcb.length > MAX_DCB_LOG) state.dcb.splice(0, state.dcb.length - MAX_DCB_LOG);
 }
 
