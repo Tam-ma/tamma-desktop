@@ -18,6 +18,7 @@
 
 pub mod canonical;
 mod check_pin;
+pub mod cloud_inputs;
 pub mod completion;
 pub mod db;
 pub mod decision;
@@ -31,13 +32,16 @@ pub mod error;
 pub mod events;
 pub mod governance;
 pub mod handoff;
+pub mod inputs;
 pub mod intake;
 pub mod issue_sources;
 pub mod issues;
 pub mod lifecycle;
+pub mod open_points;
 pub mod orc;
 pub mod policy;
 pub mod ports;
+pub(crate) mod remote_cancel;
 pub mod repo_hygiene;
 pub mod requirements;
 mod review_history;
@@ -54,6 +58,8 @@ pub mod watch;
 
 pub use error::{Result, WorkflowError};
 pub use events::{null_sink, store_sink, EventSink, WorkflowEvent};
+/// Whether a principal is Tamma itself, a schedule or an agent rather than the person.
+pub use requirements::driver::is_agent_principal;
 pub use service::{
     Faults, Kicker, Limits, Ports, Workflows, WorkflowsConfig, WorktreeWorkflowLink, FAULT_POINTS,
 };

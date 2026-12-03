@@ -195,14 +195,16 @@ pub(crate) fn run_completed(
 }
 
 /// Records, in the transaction that holds a run as not done, that it is not done: a noted
-/// message for the Orchestrator (so its next turn cannot report the run as finished) and a
-/// Tamma message in the project's thread. `message` names failed check ids only.
+/// message for the Orchestrator (so its next turn cannot report the run as finished), a
+/// Tamma message in the project's thread, and, for a run the Orchestrator is responsible for,
+/// a wake-up so it tells the person instead of waiting in silence. `message` names failed check
+/// ids only. Returns the wake-up's message id to dispatch after the transaction commits.
 pub(crate) fn run_not_done(
     tx: &Connection,
     wf: &crate::engine::WorkflowRow,
     message: &str,
     now: &str,
-) -> Result<()> {
+) -> Result<Option<String>> {
     // The thread hears it whoever started the run; the Orchestrator only about its own runs.
     if orc_run(wf) {
         let id = record_message(
@@ -252,7 +254,109 @@ pub(crate) fn run_not_done(
     )
     .tag("projectId", &wf.project_id)
     .tag("workflowId", &wf.workflow_id)
-    .emit(tx)
+    .emit(tx)?;
+    if !orc_run(wf) {
+        return Ok(None);
+    }
+    let text = format!(
+        "Run {} is not done: Tamma's own checks failed ({message}). It now waits for the person, who has a question about it. Do not report it as done or completed, and do not start another run for the same work. Tell the person in one or two sentences which checks failed and that the run waits for their answer.",
+        wf.workflow_id
+    );
+    run_wake(tx, wf, "run.not_done", text, now).map(Some)
+}
+
+/// Records, in the transaction that starts a run's one automatic fix round, a wake-up for
+/// the Orchestrator: the run's own checks failed before merge and Tamma is fixing it once by
+/// itself. The thread hears it too. `failed` holds check ids only. Returns the wake-up's
+/// message id to dispatch after the transaction commits, for a run the Orchestrator is
+/// responsible for.
+pub(crate) fn run_fixing(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    failed: &[String],
+    now: &str,
+) -> Result<Option<String>> {
+    let checks = failed.join(", ");
+    let text = format!(
+        "Checks failed before merge: {checks}. Nothing was merged; Tamma is fixing them once by itself, then checks again."
+    );
+    let note = record_message(
+        tx,
+        &OrcMessage {
+            channel: "chat",
+            direction: "outbound",
+            project_id: &wf.project_id,
+            kind: "run.fixing",
+            body: json!({"text": text, "workflow_id": wf.workflow_id}),
+            correlation_id: Some(&wf.workflow_id),
+            causation_id: Some(&wf.workflow_id),
+        },
+        now,
+    )?;
+    crate::events::ev(
+        "ORC.MESSAGE.APPENDED",
+        json!({"projectId": wf.project_id, "text": text, "author": "orc", "messageId": note,
+            "kind": "run.fixing", "workflowId": wf.workflow_id}),
+    )
+    .tag("projectId", &wf.project_id)
+    .tag("workflowId", &wf.workflow_id)
+    .emit(tx)?;
+    if !orc_run(wf) {
+        return Ok(None);
+    }
+    let text = format!(
+        "Run {} is not done yet: Tamma's own checks failed before merge ({checks}), so nothing was merged. Tamma is now fixing those checks once by itself and will check again; if they still fail, the run waits for the person and you will be told. Do not report the run as done, and do not start another run for the same work. Tell the person in one sentence that the checks failed and Tamma is fixing them.",
+        wf.workflow_id
+    );
+    run_wake(tx, wf, "run.fixing", text, now).map(Some)
+}
+
+/// A wake-up about one of the Orchestrator's runs: a trigger message and its event.
+fn run_wake(
+    tx: &Connection,
+    wf: &crate::engine::WorkflowRow,
+    kind: &str,
+    text: String,
+    now: &str,
+) -> Result<String> {
+    let project = wf.project_id.as_str();
+    let orc_id = ensure_orc(tx, project, now)?;
+    let message_id = record_message(
+        tx,
+        &OrcMessage {
+            channel: "trigger",
+            direction: "inbound",
+            project_id: project,
+            kind,
+            body: json!({
+                "text": text,
+                "workflow_id": wf.workflow_id,
+                "original_request": wf.params["input"]["original_request"],
+                // The run is still open (fixing, or waiting for the person): the turn tells
+                // the person and cannot start another run for the same work.
+                "must_ask": true,
+                "must_ask_reason": "This run is still open and waits on its checks or on the person. Tell the person; they decide how to go on.",
+            }),
+            correlation_id: Some(&wf.workflow_id),
+            causation_id: Some(&wf.workflow_id),
+        },
+        now,
+    )?;
+    ev(
+        "ORC.TRIGGER.RECEIVED",
+        json!({
+            "projectId": project,
+            "orcId": orc_id,
+            "kind": kind,
+            "workflowId": wf.workflow_id,
+            "messageId": message_id,
+        }),
+    )
+    .tag("projectId", project)
+    .tag("orcId", &orc_id)
+    .tag("workflowId", &wf.workflow_id)
+    .emit(tx)?;
+    Ok(message_id)
 }
 
 /// Records a wake-up for the Orchestrator when a run it is responsible for fails (#255), in the
@@ -510,7 +614,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "project_create",
         Some("tool:project.create"),
         "mutation",
-        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes a git repository from title next to the other projects, with a README and a first commit (commitError on failure; the project still exists). Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
+        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes an empty folder named title next to the other projects. It is a plain folder with no Git repository; Tamma never makes one. Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
     ),
     (
         "project_clone",
@@ -1646,8 +1750,14 @@ impl Workflows {
         };
         // Project chat can propose a coding run on its first model turn. Check before
         // recording the message, and let an existing receipt replay even if Git changed.
+        // A folder without Git commits nothing, so it needs no Git identity.
         let identity_check = root.as_ref().map_or(Ok(()), |(_, path)| {
-            self.require_git_identity(Path::new(path))
+            let path = Path::new(path);
+            if self.without_git(path) {
+                Ok(())
+            } else {
+                self.require_git_identity(path)
+            }
         });
         let now = self.now();
         let (orc_id, message_id, replay) = self.tx(|tx| {
@@ -1719,7 +1829,10 @@ impl Workflows {
             &orc_id,
             &message_id,
             &text,
-            person,
+            crate::requirements::driver::ChatAuthor {
+                person,
+                device: self.device_of(principal),
+            },
             p.command_id.as_deref(),
             &normalized,
         )? {
@@ -2022,7 +2135,7 @@ impl Workflows {
                 let r = if t_wake.must_ask
                     && matches!(call.tool.as_str(), "workflow.start" | "schedule.run_now")
                 {
-                    json!({"tool":call.tool,"status":"denied","reason":"Runs have stopped too many times in a row. Ask the person how to go on; they can start it again."})
+                    json!({"tool":call.tool,"status":"denied","reason":t_wake.must_ask_reason.as_deref().unwrap_or("Runs have stopped too many times in a row. Ask the person how to go on; they can start it again.")})
                 } else if call.tool == "workflow.start"
                     && tool_results.iter().any(|r: &Value| {
                         r["tool"] == "workflow.start"
@@ -2187,6 +2300,7 @@ impl Workflows {
             });
             let wake = WakeRules {
                 must_ask: body["must_ask"] == true,
+                must_ask_reason: body["must_ask_reason"].as_str().map(str::to_owned),
                 original_request: body["original_request"].as_str().map(str::to_owned),
             };
             Ok(Some((
@@ -2283,6 +2397,8 @@ struct WakeRules {
     /// Runs have failed too many times in a row: the turn asks the person and cannot start a
     /// run itself.
     must_ask: bool,
+    /// Why the turn cannot start a run, when not the failures in a row.
+    must_ask_reason: Option<String>,
     /// The person's request behind the failed run, carried to the run started again.
     original_request: Option<String>,
 }

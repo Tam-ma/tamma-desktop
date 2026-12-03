@@ -27,9 +27,9 @@ const KEYCHAIN: i32 = 14;
 const USAGE: i32 = 2;
 const NOT_FOUND: i32 = 6;
 
-/// The #216 setup commands, and #245's Jev reasoning switch (each allowed only while setup
-/// is open).
-const SETUP: [&[&str]; 7] = [
+/// The #216 setup commands, #245's Jev reasoning switch and the paid-seat Tamma AI engine
+/// (each allowed only while setup is open).
+const SETUP: [&[&str]; 8] = [
     &["automation-level", "90"],
     &["ranking", "--accept-suggested"],
     &["tutorial", "--complete"],
@@ -37,6 +37,7 @@ const SETUP: [&[&str]; 7] = [
     &["workflow-consent"],
     &["decisions-consent"],
     &["jev-reasoning", "--project", "shop", "on"],
+    &["engine", "lite"],
 ];
 
 /// Answering what waits for a person (allowed after sealing too).
@@ -58,6 +59,7 @@ const ANSWERING: [&[&str]; 4] = [
 /// throwaway folder) and `--home` only when given.
 fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tamma"));
+    c.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
     if let Some(home) = home {
         c.arg("--home").arg(home);
     }
@@ -701,6 +703,19 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
     assert_eq!(brain["tamma_ai_enabled"], true);
     assert_eq!(brain["workflow_consent"], true);
 
+    // A paid seat's engine: stored in Tamma's own state, full by default. Signed out, the seat
+    // counts as free, so new runs would still use Lite whatever the choice.
+    assert_eq!(brain["engine_choice"], "full");
+    let v = expect(&step(&["engine", "lite"]).await, 0);
+    assert_eq!(v["engine_choice"], "lite");
+    assert_eq!(v["engine"], "lite");
+    let v = expect(&step(&["engine", "full"]).await, 0);
+    assert_eq!(v["engine_choice"], "full");
+    expect(&step(&["engine", "fast"]).await, USAGE);
+    let brain = kit.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(brain["engine_choice"], "full");
+    assert_eq!(brain["engine_choosable"], false);
+
     // Rankings: nothing to rank without an account; then the suggested order for every role.
     expect(&step(&["ranking", "--accept-suggested"]).await, 3);
     kit.call(
@@ -743,6 +758,14 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
         .await
         .unwrap_err();
     assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    // The engine choice stays as it was set before the seal (fail closed).
+    let err = kit
+        .call("brain.configure", json!({"engine": "lite"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{err:?}").contains(tammad::CODE_USER_SESSION_REQUIRED));
+    let brain = kit.call("brain.status", json!({})).await.unwrap();
+    assert_eq!(brain["engine_choice"], "full");
     // Answering still works.
     let v = expect(&step(&["approvals", "list"]).await, 0);
     assert_eq!(v["approvals"], json!([]));
@@ -1453,7 +1476,7 @@ async fn a_quiet_check_cannot_approve_a_start() {
     let out = tmp.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let approve = format!(
-        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 '{tamma}' --home '{home}' --json \
+        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 TAMMA_TEST_NO_OS_KEYCHAIN=1 '{tamma}' --home '{home}' --json \
          unattended approve-start --project p-missing m-missing",
         fake = fake_home.display(),
         tamma = env!("CARGO_BIN_EXE_tamma"),

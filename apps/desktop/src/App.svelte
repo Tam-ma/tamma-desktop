@@ -21,6 +21,7 @@
   import Icon from "./lib/components/primitives/Icon.svelte";
   import CommandPalette from "./lib/components/shell/CommandPalette.svelte";
   import NewWorkflowConfirm from "./lib/components/shell/NewWorkflowConfirm.svelte";
+  import AddProjectDialog from "./lib/components/shell/AddProjectDialog.svelte";
   import QuitDialog from "./lib/components/shell/QuitDialog.svelte";
   import RolesPrompt from "./lib/components/settings/RolesPrompt.svelte";
   import { rolesPrompt } from "./lib/stores/rolesPrompt.svelte";
@@ -38,6 +39,7 @@
   import { daemon } from "./lib/stores/daemon.svelte";
   import { tammaAi } from "./lib/brain/brain.svelte";
   import { requirements } from "./lib/requirements/requirements.svelte";
+  import { devruns } from "./lib/devruns/devruns.svelte";
   import { LOCKED_SIZES, ui } from "./lib/stores/ui.svelte";
   import { nativeWindowController, windowChrome, type WindowController } from "./lib/shell/window-chrome.svelte";
 
@@ -80,6 +82,8 @@
   $effect(() => {
     const instance = daemonInstance;
     if (instance) untrack(() => void requirements.connected(instance));
+    // Debug and coding runs too: each picks up at the step it was at.
+    if (instance) untrack(() => void devruns.connected(instance));
   });
 
   // After an upgrade set up new kinds of work from the person's choices, say so once.
@@ -267,3 +271,4 @@
 <QuitDialog />
 <RolesPrompt />
 <NewWorkflowConfirm />
+<AddProjectDialog />

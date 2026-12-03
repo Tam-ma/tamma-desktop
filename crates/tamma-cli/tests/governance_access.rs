@@ -189,6 +189,8 @@ async fn agent_turn_and_double_fork_orphan_pty_cannot_change_dial() {
     std::fs::write(
         &orphan_script_path,
         r#"import fcntl, json, os, pty, select, socket, struct, subprocess, sys, termios, time
+# Debug `tamma` builds a test spawns never use the real keychain.
+os.environ["TAMMA_TEST_NO_OS_KEYCHAIN"] = "1"
 tamma_bin, home_dir, sock_path, out_path = sys.argv[1:5]
 time.sleep(0.5)
 env = dict(os.environ)
@@ -261,6 +263,8 @@ with open(out_path, "w") as f:
     let script = format!(
         r#"#!/usr/bin/env python3
 import fcntl, json, os, pty, select, subprocess, sys, termios, time
+# Debug `tamma` builds a test spawns never use the real keychain.
+os.environ["TAMMA_TEST_NO_OS_KEYCHAIN"] = "1"
 
 if "--version" in sys.argv:
     print("2.1.0")

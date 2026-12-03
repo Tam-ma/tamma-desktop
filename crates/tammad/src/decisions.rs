@@ -1,5 +1,5 @@
 //! Local decision service. Credential operations and evaluation run on blocking workers.
-mod keychain;
+pub(crate) mod keychain;
 use crate::{
     ipc::{
         router::{params, ServerState},
@@ -134,6 +134,7 @@ impl DecisionService {
             .connectors
             .vault
             .clone()
+            .or_else(|| config.decision_vault.clone())
             .unwrap_or_else(|| Arc::new(keychain::Keychain(scope)));
         Self {
             vault,
@@ -204,13 +205,16 @@ impl DecisionService {
             Err(e) => Err(e),
         }
     }
+    /// Loads the key into the cache unless a save, clear or use already filled it.
     pub fn initialize(&self) {
         let loaded = self.key().ok().flatten();
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
-        *cache = match loaded {
-            Some(secret) => KeyCache::Loaded(secret),
-            None => KeyCache::Absent,
-        };
+        if matches!(*cache, KeyCache::Unloaded) {
+            *cache = match loaded {
+                Some(secret) => KeyCache::Loaded(secret),
+                None => KeyCache::Absent,
+            };
+        }
     }
     fn cached_key(&self) -> Option<Secret> {
         let mut cache = self.key_cache.lock().unwrap_or_else(|p| p.into_inner());
@@ -492,8 +496,8 @@ impl DecisionEngine for DecisionService {
         let mut point = request.point();
         point.correlation_id = Some(uuid::Uuid::now_v7());
         let result = engine.evaluate_since(&point, &request.state(), start);
-        // In a benchmark run Jev acts: its answer is handed over only when it is at least as
-        // confident as the run's `jev.answer` threshold; otherwise the orchestrator carries on
+        // In a benchmark run Jev acts: its answer is handed over only when the chosen option's
+        // probability is at least the run's `jev.answer` threshold; otherwise the orchestrator carries on
         // without it (the normal rule).
         let benchmark = self.benchmark_run(usage.run_id.as_deref());
         let threshold = benchmark
@@ -501,10 +505,7 @@ impl DecisionEngine for DecisionService {
             .map(|(_, run)| run.thresholds_for(JEV_DECIDE_POINT).get("answer").copied());
         let mut answer = request.answer(&result);
         if let (Ok(a), Some(threshold)) = (&answer, threshold) {
-            let strength = a
-                .confidence
-                .or(a.yes.map(|p| p.max(1.0 - p)))
-                .unwrap_or(0.0);
+            let strength = a.strength();
             answer = match threshold {
                 None => Err(ReasoningError::Unavailable("missing_threshold".into())),
                 Some(t) if strength < t => {
@@ -1162,13 +1163,13 @@ mod tests {
                         "escalate": {
                             "type": "choice",
                             "choice": "escalate",
-                            "confidence": 0.9,
+                            "confidence": 0.8,
                             "probabilities": {"proceed": 0.1, "escalate": 0.9}
                         },
                         "choice": {
                             "type": "choice",
                             "choice": "allow_once",
-                            "confidence": 0.9,
+                            "confidence": 0.8,
                             "probabilities": {"allow_once": 0.9, "deny": 0.1}
                         }
                     }
@@ -1412,7 +1413,7 @@ retry_budget = 1
             200,
             &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 40, "output_tokens": 2},
                 "answers": {"disposition": {"type": "choice", "choice": choice,
-                    "confidence": run.max(ask).max(refuse),
+                    "confidence": tamma_decide::choice_confidence(run.max(ask).max(refuse), 3),
                     "probabilities": {"run": run, "ask": ask, "refuse": refuse}}}}),
         )
     }
@@ -1683,6 +1684,33 @@ retry_budget = 1
         assert_eq!(calls[1]["changed_outcome"], false);
         assert_eq!(calls[1]["fallback_reason"], "below_threshold");
         assert!(!record.to_string().contains("Retry once more"));
+
+        // A Choice acts on the chosen option's probability, not Jev's rescaled confidence:
+        // p 0.8 over two options reports confidence 0.6, and meets the 0.8 threshold.
+        let choice_request = ReasoningRequest::parse(
+            json!({"question": "A step failed twice the same way. What next?",
+                "options": {"retry": "Run the same step again", "debug": "Diagnose before retrying"}}),
+            ContextMode::Abstract,
+        )
+        .unwrap();
+        let choice_reply = |p: f64| {
+            HttpResponse::json(
+                200,
+                &json!({"answers": {"answer": {"type": "choice", "choice": "debug",
+                        "confidence": tamma_decide::choice_confidence(p, 2),
+                        "probabilities": {"debug": p, "retry": 1.0 - p}}},
+                    "model": "jev-1.14.0", "usage": {"input_tokens": 100}}),
+            )
+        };
+        f.wire.on("POST", "/systemone", choice_reply(0.8));
+        let answer = f.service.reason(&choice_request, &scope).unwrap();
+        assert_eq!(answer.choice.as_deref(), Some("debug"));
+        assert!(answer.confidence.is_some_and(|c| (c - 0.6).abs() < 1e-9));
+        f.wire.on("POST", "/systemone", choice_reply(0.7));
+        assert_eq!(
+            f.service.reason(&choice_request, &scope),
+            Err(ReasoningError::Unavailable("below_threshold".into()))
+        );
     }
 
     #[test]
@@ -1855,7 +1883,8 @@ retry_budget = 1
                 200,
                 &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 30},
                     "answers": {question: {"type": "choice", "choice": chosen,
-                        "confidence": 0.9, "probabilities": probabilities}}}),
+                        "confidence": tamma_decide::choice_confidence(0.9, probabilities.len()),
+                        "probabilities": probabilities}}}),
             ),
         );
         let result = f.service.evaluate(&point, &state);

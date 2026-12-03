@@ -293,7 +293,9 @@ fn next_step_for(failure: &Check, open_review_comments: usize) -> Value {
             };
             json!({"action": "address_review", "label": label})
         }
-        "tests_on_base" => json!({"action": "rerun_tests", "label": "Re-run tests"}),
+        "tests_on_base" | "tests_on_head" => {
+            json!({"action": "rerun_tests", "label": "Re-run tests"})
+        }
         "tests_kept" | "test_count" | "acceptance" | "run_command" => {
             json!({"action": "answer_decision", "label": "Answer decision"})
         }
@@ -844,7 +846,278 @@ fn format_checks_summary(landing: &str, passed_count: usize) -> String {
     }
 }
 
+/// Tamma's own checks on a change before it is pushed and merged: the result of
+/// [`Workflows::premerge_check`].
+#[derive(Debug, Clone)]
+pub(crate) struct Premerge {
+    /// The implementation head the checks ran on.
+    pub revision: String,
+    pub checks: Vec<Check>,
+    /// Kept on this computer: commands, exit codes, excerpts, criteria.
+    pub local: Value,
+    /// Counts and the evidence digest only.
+    pub wire: Value,
+}
+
+impl Premerge {
+    pub(crate) fn passed(&self) -> bool {
+        self.checks.iter().all(|c| c.ok)
+    }
+
+    pub(crate) fn failed(&self) -> Vec<String> {
+        self.checks
+            .iter()
+            .filter(|c| !c.ok)
+            .map(|c| c.id.clone())
+            .collect()
+    }
+
+    /// The not-done check as `hold` reads it.
+    pub(crate) fn as_check(&self, audit_id: &str) -> Value {
+        let next_step = self
+            .checks
+            .iter()
+            .find(|c| !c.ok)
+            .map_or(Value::Null, |c| next_step_for(c, 0));
+        json!({
+            "verdict": "not_finished",
+            "stage": "before_merge",
+            "checks": self.checks,
+            "audit_id": audit_id,
+            "verification": self.wire,
+            "next_step": next_step,
+            "asked_items": [],
+            "summary": crate::done_gates::not_done_message(&self.failed()),
+        })
+    }
+}
+
 impl Workflows {
+    /// Runs the done checks on the implementation head before anything is pushed or merged:
+    /// the confirmed test and lint commands in a clean checkout of that commit, and the done
+    /// gates over its diff from the base (tests kept, test count, acceptance criteria, named
+    /// run commands). `None` when the run has no implementation head to check.
+    pub(crate) fn premerge_check(&self, wf: &WorkflowRow) -> Result<Option<Premerge>> {
+        let Some(implementation) = wf.graph.iter().find_map(|s| match s {
+            StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),
+            _ => None,
+        }) else {
+            return Ok(None);
+        };
+        self.premerge_check_for(wf, implementation)
+    }
+
+    /// Before a pull request merges on GitHub: whether its base branch moved past the commit
+    /// the change was checked on. GitHub merges onto the base as it is then, so a moved base
+    /// means the merged result is not what was checked. `None` when the base did not move (or
+    /// its tip can't be read, and the post-merge check covers it); `Some(Ok(change))` with the
+    /// change merged onto the new base tip (`head`, `base_oid`) to check instead; `Some(Err)`
+    /// when the two don't merge cleanly.
+    pub(crate) fn moved_base(
+        &self,
+        wf: &WorkflowRow,
+        implementation: &Value,
+    ) -> Option<std::result::Result<Value, String>> {
+        let head = implementation["head"]
+            .as_str()
+            .filter(|h| tamma_git::runner::is_full_oid(h))?;
+        let base_oid = implementation["base_oid"]
+            .as_str()
+            .filter(|h| tamma_git::runner::is_full_oid(h))?;
+        let branch = implementation["base_branch"]
+            .as_str()
+            .and_then(|b| b.strip_prefix("refs/heads/"))?;
+        let ws = self.cfg.ports.workspace.as_ref()?;
+        let repo = Path::new(wf.params["repo_path"].as_str()?);
+        let git = ws.git();
+        let remote_ref = format!("refs/remotes/origin/{branch}");
+        let _ = git
+            .cmd(repo)
+            .args([
+                "fetch",
+                "--no-tags",
+                "origin",
+                &format!("refs/heads/{branch}:{remote_ref}"),
+            ])
+            .run_allow_fail();
+        let tip = git
+            .cmd(repo)
+            .args(["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")])
+            .run()
+            .ok()
+            .map(|v| v.text())
+            .filter(|s| tamma_git::runner::is_full_oid(s))?;
+        if tip == base_oid || git.is_ancestor(repo, &tip, head).unwrap_or(false) {
+            return None;
+        }
+        let conflict = || {
+            Err(format!(
+                "{branch} moved on after Tamma checked this change, and the two don't merge cleanly. Update the branch with {branch}, then check again."
+            ))
+        };
+        let Ok(tree) = git
+            .cmd(repo)
+            .args(["merge-tree", "--write-tree", "--no-messages", &tip, head])
+            .run_allow_fail()
+        else {
+            return Some(conflict());
+        };
+        let tree = tree
+            .success()
+            .then(|| tree.text().lines().next().unwrap_or_default().to_owned())
+            .filter(|t| tamma_git::runner::is_full_oid(t));
+        let Some(tree) = tree else {
+            return Some(conflict());
+        };
+        // The merge as a commit with fixed metadata, kept in the object store only (no ref):
+        // the checks run in a clean checkout of it.
+        let merged = git
+            .cmd(repo)
+            .args([
+                "commit-tree",
+                &tree,
+                "-p",
+                &tip,
+                "-p",
+                head,
+                "-m",
+                "Tamma check of the merge",
+            ])
+            .env("GIT_AUTHOR_NAME", "Tamma")
+            .env("GIT_AUTHOR_EMAIL", "tamma@localhost")
+            .env("GIT_COMMITTER_NAME", "Tamma")
+            .env("GIT_COMMITTER_EMAIL", "tamma@localhost")
+            .env("GIT_AUTHOR_DATE", "@0 +0000")
+            .env("GIT_COMMITTER_DATE", "@0 +0000")
+            .run()
+            .ok()
+            .map(|v| v.text())
+            .filter(|s| tamma_git::runner::is_full_oid(s));
+        Some(match merged {
+            Some(merged) => Ok(json!({"head": merged, "base_oid": tip})),
+            None => conflict(),
+        })
+    }
+
+    /// [`Self::premerge_check`] on a given change (`head` and `base_oid`), such as the commit a
+    /// Tamma AI run delivers.
+    pub(crate) fn premerge_check_for(
+        &self,
+        wf: &WorkflowRow,
+        implementation: &Value,
+    ) -> Result<Option<Premerge>> {
+        let (Some(head), Some(parent)) = (
+            implementation["head"]
+                .as_str()
+                .filter(|h| tamma_git::runner::is_full_oid(h)),
+            implementation["base_oid"]
+                .as_str()
+                .filter(|h| tamma_git::runner::is_full_oid(h)),
+        ) else {
+            return Ok(None);
+        };
+        let (Some(ws), Some(repo)) = (
+            self.cfg.ports.workspace.as_ref(),
+            wf.params["repo_path"].as_str().map(Path::new),
+        ) else {
+            return Ok(None);
+        };
+        let (sources, requirements, answers) = self.read(|c| {
+            Ok((
+                user_sources(c, wf)?,
+                crate::requirements::driver::approved_document(c, wf)?,
+                crate::done_gates::answers(c, wf)?,
+            ))
+        })?;
+        let ask_texts: Vec<String> = sources
+            .into_iter()
+            .filter(|s| !s.starts_with("Approved requirements:"))
+            .collect();
+        let mut texts = ask_texts.clone();
+        texts.extend(requirements.iter().cloned());
+        let ctx = GateContext {
+            texts,
+            confirmed: answers.confirmed.clone(),
+        };
+        let git = ws.git();
+        let mut evidence = BaseEvidence::default();
+        let tests = (|| -> std::result::Result<(), String> {
+            let identity = tamma_git::repo_lock::RepoIdentity::discover(git, repo)
+                .map_err(|_| "The repository could not be read.".to_owned())?;
+            let (tmp, plan) = {
+                let _guard = ws.locks().lock(&identity);
+                let tmp = TempWorktree::create(git, repo, head)?;
+                (tmp, self.gate_plan(wf, git, repo, parent, head, &ctx))
+            };
+            evidence.revision = head.to_owned();
+            evidence.test_diff = plan.diff.clone();
+            evidence.base_test_files = plan.base_test_files.clone();
+            let pin = crate::check_pin::at_commit(git, repo, parent);
+            let clean = || -> std::result::Result<(), String> {
+                let head_now = git
+                    .cmd(&tmp.path)
+                    .args(["rev-parse", "HEAD"])
+                    .run()
+                    .map(|v| v.text())
+                    .map_err(|_| "Could not verify the checked-out commit.".to_owned())?;
+                let porcelain = git
+                    .cmd(&tmp.path)
+                    .args(["status", "--porcelain"])
+                    .run()
+                    .map(|v| v.text())
+                    .map_err(|_| "Could not check verification checkout status.".to_owned())?;
+                if head_now != head || !porcelain.is_empty() {
+                    Err("The verification checkout changed during test execution.".into())
+                } else {
+                    Ok(())
+                }
+            };
+            self.run_verified_commands(
+                wf,
+                &tmp.path,
+                head,
+                "the change before merge",
+                pin.as_ref(),
+                &ctx,
+                &plan,
+                &mut evidence,
+                clean,
+            )
+        })();
+        let outcome = crate::done_gates::evaluate(&crate::done_gates::Inputs {
+            landed: true,
+            tests_passed: tests.is_ok(),
+            tests_counted: evidence.tests_counted,
+            requirements: requirements.as_deref(),
+            ask: ask_texts.iter().map(String::as_str).collect(),
+            diff: evidence.test_diff.as_deref(),
+            base_test_files: evidence.base_test_files.clone(),
+            answers,
+            run_commands: evidence.run_commands.clone(),
+        });
+        let mut checks = vec![Check::new("tests_on_head", tests)];
+        checks.extend(
+            outcome
+                .checks
+                .into_iter()
+                .map(|(id, result)| Check::new(id, result)),
+        );
+        let mut local = outcome.evidence;
+        local["revision"] = json!(head);
+        local["stage"] = json!("before_merge");
+        local["needs_confirmation"] = json!(evidence.needs_confirmation);
+        local["criteria_missing"] = json!(outcome.criteria_missing);
+        local["commands"] = json!(evidence.tests);
+        local["excerpts"] = json!(evidence.excerpts);
+        let digest = hex::encode(Sha256::digest(local.to_string().as_bytes()));
+        Ok(Some(Premerge {
+            revision: head.to_owned(),
+            checks,
+            local,
+            wire: json!({"counts": outcome.counts, "evidence_sha256": digest}),
+        }))
+    }
+
     /// Find the owner workflow verdict or the standalone Tamma AI run history entry.
     pub fn recorded_brain_completion(&self, run_id: &str) -> Result<Option<Value>> {
         self.read(|conn| {
@@ -866,58 +1139,62 @@ impl Workflows {
         })
     }
 
-    /// Records a local `not_finished` completion verdict through [`DecisionModule`]
-    /// (`DecisionKind::Completion`) for a standalone Tamma AI run that did not complete.
-    /// Completed standalone runs have no project workflow or landed git artifact and return
-    /// `Ok(None)` so they are never falsely stamped `not_finished`.
-    pub fn standalone_completion(&self, run_id: &str, status: &str) -> Result<Option<Value>> {
-        if status == "completed" {
-            return Ok(None);
-        }
+    /// Runs Tamma's own completion check on a standalone Tamma AI run (one started from the
+    /// Tamma AI panel or `tamma ai run start`) when it ends, and records the verdict through
+    /// [`DecisionModule`] (`DecisionKind::Completion`).
+    ///
+    /// The server saying `completed` is not evidence. Such a run works in the project folder
+    /// (`folder`) without a commit or a local review, so what Tamma can check is that work
+    /// itself: the project's confirmed test and lint commands run in that folder and must
+    /// pass, and none may name a file the uncommitted work changed. A project with no
+    /// confirmed test command has nothing to verify, and the run is not done. A
+    /// server-completed run that fails here also emits `WORKFLOW.RUN.NOT_DONE` (check ids
+    /// only), and `brain.run.status` reports it as `not_done`.
+    pub fn standalone_completion(
+        &self,
+        run_id: &str,
+        status: &str,
+        folder: Option<&Path>,
+    ) -> Result<Option<Value>> {
         let id = format!("brain-{run_id}");
-        let now = self.now();
-        self.tx(|conn| {
-            if let Some(raw) = conn
-                .query_row(
-                    "SELECT payload FROM outbox WHERE event_type=?1 AND
-                    json_extract(payload,'$.workflow_id')=?2 ORDER BY id DESC LIMIT 1",
-                    params![EVENT, id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                return Ok(Some(serde_json::from_str(&raw)?));
-            }
-            let checks = vec![
+        let recorded = |conn: &Connection| -> Result<Option<Value>> {
+            conn.query_row(
+                "SELECT payload FROM outbox WHERE event_type=?1 AND
+                json_extract(payload,'$.workflow_id')=?2 ORDER BY id DESC LIMIT 1",
+                params![EVENT, id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+        };
+        if let Some(done) = self.read(|c| recorded(c))? {
+            return Ok(Some(done));
+        }
+        let server_completed = status == "completed";
+        let mut checks = if server_completed {
+            vec![
+                Check::new("end_state", Ok(())),
+                Check::new("tests_on_head", self.standalone_tests(folder)),
+            ]
+        } else {
+            vec![
                 Check::new(
                     "end_state",
                     Err(format!("Remote execution ended with status {status}.")),
                 ),
                 Check::new(
-                    "tasks",
-                    Err("The remote receipt does not verify each plan task.".into()),
+                    "tests_on_head",
+                    Err("The run did not complete, so its work was not checked.".into()),
                 ),
-                Check::new(
-                    "review",
-                    Err("No local approval of the landed change.".into()),
-                ),
-                Check::new(
-                    "tests_on_base",
-                    Err("No post-merge verification on the base branch.".into()),
-                ),
-                Check::new(
-                    "landed",
-                    Err("No project-bound merge or pull request receipt.".into()),
-                ),
-                Check::new(
-                    "nothing_waiting",
-                    Err("Outstanding decisions have not been verified.".into()),
-                ),
-                Check::new(
-                    "ask_completed",
-                    Err("The landed result is unavailable for the Chat role to check.".into()),
-                ),
-            ];
+            ]
+        };
+        let now = self.now();
+        self.tx(|conn| {
+            if let Some(done) = recorded(conn)? {
+                return Ok(Some(done));
+            }
+            let all_local_ok = checks.iter().all(|c| c.ok);
             let failed_checks =
                 u16::try_from(checks.iter().filter(|c| !c.ok).count()).unwrap_or(u16::MAX);
             let policy = crate::policy::load_policy(conn)?;
@@ -927,31 +1204,164 @@ impl Workflows {
                 &id,
                 &policy,
                 dial,
-                false,
+                all_local_ok,
                 failed_checks,
             );
             let (decision, audit) = DecisionModule::with_rules(dial).decide_with_audit(&req);
+            let governed_done =
+                decision.is_proceed() && decision.choice.as_ref() == Some(&ChoiceId::done());
+            if all_local_ok && !governed_done {
+                checks.push(Check::new(
+                    "decision_gate",
+                    Err(
+                        "Completion requires your confirmation at the current automation level."
+                            .into(),
+                    ),
+                ));
+            }
+            let verdict = if all_local_ok && governed_done {
+                "all_done"
+            } else {
+                "not_finished"
+            };
             let tamma = record_tamma_decision(
                 conn,
                 crate::orc::DEFAULT_PROJECT,
                 &id,
-                "not_finished",
+                verdict,
                 &decision,
                 &audit,
                 &now,
             )?;
             let value = report(
                 &id,
-                checks,
+                checks.clone(),
                 vec![],
                 0,
-                "",
+                "The project's confirmed checks pass on the run's work.",
                 Some(&audit.audit_id),
                 Some(&tamma),
             );
             ev(EVENT, value.clone()).tag("workflowId", &id).emit(conn)?;
+            if server_completed && verdict != "all_done" {
+                let failed: Vec<String> = value["checks"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|c| c["ok"] != true)
+                    .filter_map(|c| c["id"].as_str().map(str::to_owned))
+                    .collect();
+                ev(
+                    "WORKFLOW.RUN.NOT_DONE",
+                    json!({
+                        "workflow_id": id,
+                        "run_id": run_id,
+                        "project_id": crate::orc::DEFAULT_PROJECT,
+                        "status": "not_done",
+                        "server_status": status,
+                        "verdict": value["verdict"],
+                        "failed_checks": failed,
+                        "message": crate::done_gates::not_done_message(&failed),
+                    }),
+                )
+                .tag("workflowId", &id)
+                .emit(conn)?;
+            }
             Ok(Some(value))
         })
+    }
+
+    /// The project's confirmed test (and lint) commands on a standalone run's work in
+    /// `folder`. Reasons name no paths and carry no output.
+    fn standalone_tests(&self, folder: Option<&Path>) -> std::result::Result<(), String> {
+        let folder = folder.ok_or("No project folder holds this run's work.")?;
+        let resolve = self
+            .project_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let config = resolve.and_then(|r| r(folder).ok()).unwrap_or(Value::Null);
+        let confirmed: Vec<Vec<String>> =
+            serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
+        let nothing = || "Nothing to verify: confirm the project's test command.".to_owned();
+        let mut commands = Vec::new();
+        for key in ["test_command", "lint_command"] {
+            let argv: Vec<String> = serde_json::from_value(config[key].clone()).unwrap_or_default();
+            if argv.is_empty() {
+                if key == "test_command" {
+                    return Err(nothing());
+                }
+                continue;
+            }
+            if !confirmed.contains(&argv) {
+                return Err(if key == "test_command" {
+                    nothing()
+                } else {
+                    "Confirm the project's lint command.".to_owned()
+                });
+            }
+            commands.push((key, argv));
+        }
+        // A check command whose file the run's uncommitted work changed proves nothing until a
+        // person confirms it (the same rule as a project run).
+        let changed: Vec<String> = self
+            .cfg
+            .ports
+            .workspace
+            .as_ref()
+            .and_then(|ws| {
+                ws.git()
+                    .cmd(folder)
+                    .args(["status", "--porcelain", "--untracked-files=all", "-z"])
+                    .run()
+                    .ok()
+            })
+            .map(|out| {
+                String::from_utf8_lossy(&out.stdout)
+                    .split('\0')
+                    .filter(|e| e.len() > 3)
+                    .map(|e| e[3..].to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let base_scripts = crate::done_gates::package_scripts(
+            self.cfg
+                .ports
+                .workspace
+                .as_ref()
+                .and_then(|ws| {
+                    ws.git()
+                        .cmd(folder)
+                        .args(["show", "HEAD:package.json"])
+                        .run()
+                        .ok()
+                })
+                .map(|v| String::from_utf8_lossy(&v.stdout).into_owned())
+                .as_deref(),
+        );
+        let landed_scripts = crate::done_gates::package_scripts(
+            std::fs::read_to_string(folder.join("package.json"))
+                .ok()
+                .as_deref(),
+        );
+        for (key, argv) in &commands {
+            if crate::done_gates::command_changed(argv, &base_scripts, &landed_scripts, &changed) {
+                return Err(format!(
+                    "The run changed the project's {key}'s files; a person confirms it first."
+                ));
+            }
+        }
+        for (key, argv) in commands {
+            let outcome = self
+                .cfg
+                .ports
+                .runner
+                .run(folder, &argv, self.cfg.limits.test_timeout);
+            if !outcome.passed() {
+                return Err(format!("The project's {key} failed on the run's work."));
+            }
+        }
+        Ok(())
     }
 
     /// Preserve operator input sent directly to a workflow-owned provider turn.
@@ -1815,7 +2225,9 @@ impl Workflows {
                         text: "Completion check".into(),
                         prompt,
                         allowed_tools: None,
-                        workflow_id: None,
+                        // Its own turn key: the project's chat key may be busy with an Orchestrator turn
+                        // (a wake-up about this very run), and one key holds one live turn.
+                        workflow_id: Some(format!("{}:completion", wf.workflow_id)),
                         run_id: Some(wf.workflow_id.clone()),
                         model: None,
                         options: None,
@@ -1895,12 +2307,72 @@ impl Workflows {
                 && (base.landed_local || base.pr_open || base.pr_merged)
                 && original_request(wf).is_some()
             {
+                // The reviews (each verdict, its issues and the answers to them) and the app
+                // screen check are evidence of what was done, next to the diff.
+                let reviews = self
+                    .read(|c| crate::review_history::read(c, wf))
+                    .ok()
+                    .map(|h| {
+                        tamma_core::redact::truncate_to_budget(&h.to_string(), 24 * 1024)
+                            .to_string()
+                    });
+                let visual = wf
+                    .outputs
+                    .get("visual_verify")
+                    .and_then(|v| {
+                        serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
+                            v.clone(),
+                        )
+                        .ok()
+                    })
+                    .map(|v| crate::visual_verify::format_review_brief(&v));
+                {
+                    use crate::inputs::InputKind;
+                    let mut set =
+                        crate::inputs::InputSet::new(&wf.definition_id, "completion", "chat");
+                    set.add(InputKind::Request, "request");
+                    let requirements_run = wf.params["requirements"]["run_id"].as_str();
+                    if let Some(run) = requirements_run.filter(|_| requirements.is_some()) {
+                        set.add(InputKind::Requirements, &format!("requirements-{run}"));
+                    }
+                    set.add_if(sources.len() > 1, InputKind::Answers, "answers:sources");
+                    set.add_if(
+                        plan.as_array().is_some_and(|p| !p.is_empty()),
+                        InputKind::Plan,
+                        "plan:tasks",
+                    );
+                    set.add_if(
+                        !base.diff.is_empty(),
+                        InputKind::Diff,
+                        &format!("diff:{}", base.revision),
+                    );
+                    set.add_if(!base.tests.is_empty(), InputKind::Checks, "checks:landed");
+                    set.add_if(reviews.is_some(), InputKind::ReviewHistory, "reviews");
+                    set.add_if(visual.is_some(), InputKind::StageResult, "visual_verify");
+                    let _ = self.tx(|tx| {
+                        crate::inputs::record(
+                            tx,
+                            crate::inputs::TurnOf {
+                                workflow_id: &wf.workflow_id,
+                                project_id: &wf.project_id,
+                                run_id: None,
+                                turn_id: &format!(
+                                    "{}:completion:{}",
+                                    wf.workflow_id, wf.generation
+                                ),
+                            },
+                            &set,
+                        )
+                    });
+                }
                 let data = json!({
                     "sources": sources,
                     "plan_tasks": plan,
                     "merged_diff": tamma_core::redact::truncate_to_budget(&base.diff, 96 * 1024),
                     "base_commit": base.revision,
                     "test_results": base.tests,
+                    "reviews": reviews,
+                    "screen_check": visual,
                     "landing": base.summary,
                     "pull_request": pr.map(|p| json!({
                         "number": p["number"],
@@ -1933,7 +2405,9 @@ impl Workflows {
                     text: "Completion check".into(),
                     prompt,
                     allowed_tools: None,
-                    workflow_id: None,
+                    // Its own turn key: the project's chat key may be busy with an Orchestrator turn
+                    // (a wake-up about this very run), and one key holds one live turn.
+                    workflow_id: Some(format!("{}:completion", wf.workflow_id)),
                     run_id: Some(wf.workflow_id.clone()),
                     model: None,
                     options: None,

@@ -674,10 +674,11 @@ impl Threads {
         // the thread its own managed checkout, from the fetched remote default when no base was
         // asked for; `local` works in the project folder. The project's own thread (`orch`)
         // works in the project's orch worktree. A thread that cannot have its checkout is
-        // refused, never sent to the project folder.
-        let local = repo
-            .as_deref()
-            .is_some_and(|r| self.thread_mode_is_local(std::path::Path::new(r)));
+        // refused, never sent to the project folder. A project folder without Git has no
+        // checkouts, so it works like `local`.
+        let local = repo.as_deref().is_some_and(|r| {
+            self.thread_mode_is_local(std::path::Path::new(r)) || self.without_git(r)
+        });
         let ws_mode = match (p.workspace_mode.as_deref(), &repo) {
             (Some("worktree"), None) => {
                 return Err(ThreadsError::invalid(
@@ -1241,8 +1242,17 @@ impl Threads {
 
     // -------------------------------------------------------------- approvals
 
-    pub(crate) fn thread_respond(&self, raw: Value, _principal: &str) -> Result<Value> {
+    pub(crate) fn thread_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        // Only the person answers an approval, whoever calls in-process: IPC governance alone
+        // doesn't cover callers inside the daemon.
+        if tamma_workflows::is_agent_principal(principal) {
+            return Err(ThreadsError::invalid(
+                "Only the person can answer an approval.",
+            ));
+        }
         let normalized = raw.clone();
+        let answered_by = "person";
+        let on_device = self.device_of(principal);
         let p: RespondParams = parse(raw)?;
         if !matches!(p.decision.as_str(), "approve" | "reject") {
             return Err(ThreadsError::invalid("decision must be approve or reject"));
@@ -1286,12 +1296,21 @@ impl Threads {
             let mut row = load_thread(tx, &thread_id)?;
             let resolved = if p.decision == "approve" { "approved" } else { "rejected" };
             tx.execute(
-                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4 WHERE approval_id = ?1",
-                params![approval_id, resolved, p.response.as_deref().map(|r| clip(r, 2000)), now()],
+                "UPDATE thread_approvals SET state = ?2, response = ?3, resolved_at = ?4,
+                    answered_by = ?5, answered_on_device_id = ?6 WHERE approval_id = ?1",
+                params![
+                    approval_id,
+                    resolved,
+                    p.response.as_deref().map(|r| clip(r, 2000)),
+                    now(),
+                    answered_by,
+                    on_device
+                ],
             )?;
             ev(
                 "THREAD.APPROVAL.RESOLVED",
-                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved}),
+                json!({"threadId": thread_id, "approvalId": approval_id, "decision": resolved,
+                       "answeredBy": answered_by, "answeredOnDeviceId": on_device}),
             )
             .tag("threadId", &thread_id)
             .tag("projectId", &row.project_id)

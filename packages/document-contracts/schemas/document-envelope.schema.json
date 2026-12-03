@@ -753,6 +753,29 @@
         "body": {
           "additionalProperties": false,
           "properties": {
+            "acceptanceTests": {
+              "items": {
+                "additionalProperties": false,
+                "properties": {
+                  "criterion": {
+                    "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$",
+                    "type": "string"
+                  },
+                  "test": {
+                    "maxLength": 200,
+                    "minLength": 1,
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "criterion",
+                  "test"
+                ],
+                "type": "object"
+              },
+              "maxItems": 256,
+              "type": "array"
+            },
             "addressedComments": {
               "items": {
                 "additionalProperties": false,

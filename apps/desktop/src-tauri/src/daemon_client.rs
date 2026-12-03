@@ -80,6 +80,29 @@ pub struct RpcError {
 /// `tamma_core::ErrorCode::Conflict` (consistency boundary changed).
 pub const RPC_CONFLICT: i64 = -32010;
 
+/// Shown when Tamma's own reply has nothing written for people.
+const RPC_FALLBACK: &str =
+    "Tamma couldn't finish that. Try again, and restart Tamma if it keeps happening.";
+
+impl RpcError {
+    /// What a person sees: Tamma's own message, written for people, with a plain next step
+    /// when it has none. Never the JSON-RPC number.
+    pub fn plain_message(&self) -> String {
+        let text = self.message.trim();
+        match self.code {
+            // Method not found: an older Tamma.
+            -32601 => "This version of Tamma can't do that yet. Update Tamma and try again.".into(),
+            // Overloaded, shutting down.
+            -32005 => "Tamma is busy. Try again in a moment.".into(),
+            -32011 => "Tamma is restarting. Try again in a moment.".into(),
+            // Parse, invalid request, internal: nothing in the text is meant for people.
+            -32700 | -32600 | -32603 => RPC_FALLBACK.into(),
+            _ if text.is_empty() => RPC_FALLBACK.into(),
+            _ => text.to_owned(),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum ClientError {
     Io(std::io::Error),
@@ -141,7 +164,7 @@ impl std::fmt::Display for ClientError {
                 write!(f, "unsupported or unnegotiated frame kind 0x{kind:02x}")
             }
             ClientError::Json(e) => write!(f, "Tamma sent a reply that could not be read: {e}"),
-            ClientError::Rpc(e) => write!(f, "Tamma reported an error {}: {}", e.code, e.message),
+            ClientError::Rpc(e) => f.write_str(&e.plain_message()),
             ClientError::Closed => f.write_str("Tamma closed the connection"),
             ClientError::Timeout => f.write_str("Tamma took too long to respond"),
             ClientError::Endpoint(m) => write!(f, "Tamma refused an untrusted address: {m}"),
@@ -705,7 +728,14 @@ impl DaemonClient {
     /// Ask the daemon to drain and stop. Returns only once the daemon has
     /// confirmed (`{"draining": true}`).
     pub async fn shutdown(&self) -> Result<bool, ClientError> {
-        let v = self.call("daemon.shutdown", json!({})).await?;
+        self.shutdown_within(call_timeout("daemon.shutdown")).await
+    }
+
+    /// [`Self::shutdown`], waiting at most `timeout` for the answer.
+    pub async fn shutdown_within(&self, timeout: Duration) -> Result<bool, ClientError> {
+        let v = self
+            .call_with_timeout("daemon.shutdown", json!({}), timeout)
+            .await?;
         Ok(v.get("draining").and_then(Value::as_bool).unwrap_or(false))
     }
 
@@ -782,6 +812,50 @@ fn route_response(pending: &Pending, value: Value) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// No error a person sees carries "Tamma reported an error" or a JSON-RPC number.
+    #[test]
+    fn rpc_errors_reach_the_ui_without_raw_codes() {
+        let codes = [
+            -32700, -32600, -32601, -32602, -32603, -32001, -32002, -32003, -32004, -32005, -32009,
+            -32010, -32011, -32012, -32013, -32099,
+        ];
+        for code in codes {
+            for message in [
+                "",
+                "  ",
+                "Choose a folder of your own: not your home folder, the top of a drive, a hidden folder or Tamma's data folder.",
+                "internal workspace error",
+            ] {
+                let error = ClientError::Rpc(RpcError {
+                    code,
+                    message: message.to_owned(),
+                    data: None,
+                });
+                let shown = error.to_string();
+                assert!(!shown.is_empty());
+                assert!(!shown.contains("reported an error"), "{shown}");
+                assert!(!shown.contains(&code.to_string()), "{shown}");
+                assert!(!shown.contains("-32"), "{shown}");
+                let through = crate::daemon_ops::client_error_for_test(error);
+                assert!(!through.message.contains("-32"), "{}", through.message);
+            }
+        }
+        // Tamma's own message for people is kept as written, with its stable code.
+        let refused = ClientError::Rpc(RpcError {
+            code: -32602,
+            message:
+                "This folder is inside a Git repository. Add the repository's top folder instead."
+                    .into(),
+            data: Some(serde_json::json!({"code": "PROJECT.NOT_REPO_ROOT"})),
+        });
+        let error = crate::daemon_ops::client_error_for_test(refused);
+        assert_eq!(error.code, "PROJECT.NOT_REPO_ROOT");
+        assert_eq!(
+            error.message,
+            "This folder is inside a Git repository. Add the repository's top folder instead."
+        );
+    }
 
     #[test]
     fn slow_requests_get_time_to_finish() {
@@ -965,6 +1039,8 @@ pub(crate) mod tests {
             pub socket: PathBuf,
             pub shutdown_seen: Arc<AtomicBool>,
             pub activity: Arc<std::sync::atomic::AtomicUsize>,
+            /// While set, `daemon.activity` and `daemon.shutdown` are never answered.
+            pub hang: Arc<AtomicBool>,
         }
 
         async fn write(w: &mut (impl AsyncWrite + Unpin), v: Value) -> std::io::Result<()> {
@@ -989,6 +1065,8 @@ pub(crate) mod tests {
             let activity = Arc::new(std::sync::atomic::AtomicUsize::new(0));
             let count = activity.clone();
             let flag = shutdown_seen.clone();
+            let hang = Arc::new(AtomicBool::new(false));
+            let hung = hang.clone();
             tokio::spawn(async move {
                 let events: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(vec![json!({
                     "seq": "1", "event_id": "00000000-0000-7000-8000-000000000001",
@@ -1001,6 +1079,7 @@ pub(crate) mod tests {
                     let events = events.clone();
                     let count = count.clone();
                     let flag = flag.clone();
+                    let hung = hung.clone();
                     tokio::spawn(async move {
                         let (mut r, mut w) = tokio::io::split(stream);
                         let mut negotiated = false;
@@ -1023,6 +1102,11 @@ pub(crate) mod tests {
                                     "capabilities":{"encodings":["json"],"features":["events.subscribe"],
                                         "max_frame_bytes":MAX_FRAME_BYTES,"replay_window":128},
                                     "store_id":"store-mock","head":head.to_string()}})).await;
+                                continue;
+                            }
+                            if hung.load(Ordering::SeqCst)
+                                && matches!(method.as_str(), "daemon.activity" | "daemon.shutdown")
+                            {
                                 continue;
                             }
                             let result = match method.as_str() {
@@ -1156,6 +1240,7 @@ pub(crate) mod tests {
                 socket,
                 shutdown_seen,
                 activity,
+                hang,
             }
         }
     }

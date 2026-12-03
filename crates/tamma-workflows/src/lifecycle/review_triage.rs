@@ -279,7 +279,7 @@ mod tests {
                         "model": tamma_decide::MODEL,
                         "usage": {"input_tokens": 10},
                         "answers": {
-                            "severity_0": {"type": "choice", "choice": "nit", "confidence": 0.95,
+                            "severity_0": {"type": "choice", "choice": "nit", "confidence": 0.925,
                                 "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}},
                             NONE_FITS_QUESTION: {"type": "noul", "noul": none_fits}
                         }

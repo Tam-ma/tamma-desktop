@@ -20,9 +20,13 @@ mod handoff_host;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
+#[cfg(unix)]
+pub mod parent_pipe;
 pub mod parent_watch;
 pub mod telemetry;
 pub mod tool_path;
+#[cfg(windows)]
+pub mod win_env;
 #[cfg(windows)]
 pub mod win_short_path;
 mod workflow_forge;
@@ -46,4 +50,7 @@ pub use tamma_providers::limits::capture_local_offset;
 
 mod decisions;
 pub use decisions::CODE_KEYCHAIN_UNAVAILABLE;
+#[cfg(target_os = "macos")]
+mod keychain_acl;
+mod os_store;
 mod provider_keychain;

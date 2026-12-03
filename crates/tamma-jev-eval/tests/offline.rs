@@ -547,11 +547,12 @@ fn fallbacks_are_counted_not_scored() {
     });
     let out = runner::run(&cases, &bad, &Builders::default(), &abstract_only(1));
     assert_eq!(out.records[0].error.as_deref(), Some("invalid_response"));
-    // As in production, a confidence that disagrees with the chosen probability is refused.
+    // As in production, a confidence that disagrees with the documented formula is refused:
+    // here the raw chosen probability, where Jev reports (0.9 - 1/3) / (2/3) = 0.85.
     let mismatch = FakeJev::new(|req| {
         let mut reply = reply_choice(req, "ask", 0.9);
         if let tamma_decide::Answer::Choice { confidence, .. } = &mut reply.answer {
-            *confidence = 0.6;
+            *confidence = 0.9;
         }
         Ok(reply)
     });
@@ -719,7 +720,7 @@ fn live_client_speaks_the_production_wire_format() {
     let answer = json!({
         "model": tamma_decide::MODEL,
         "answers": {
-            "disposition": {"type": "choice", "choice": "ask", "confidence": 0.8,
+            "disposition": {"type": "choice", "choice": "ask", "confidence": 0.7,
                             "probabilities": {"run": 0.1, "ask": 0.8, "refuse": 0.1}},
             "none_fits": {"type": "noul", "noul": 0.1}
         },
@@ -1612,7 +1613,7 @@ fn replies_are_checked_with_productions_checker() {
 
     // The live client splits the wire answers the same way and refuses extras.
     let order = ["blocking", "should-fix", "nit"];
-    let choice = json!({"type": "choice", "choice": "nit", "confidence": 0.9,
+    let choice = json!({"type": "choice", "choice": "nit", "confidence": 0.85,
         "probabilities": {"blocking": 0.05, "should-fix": 0.05, "nit": 0.9}});
     let live = |answers: Value, model: &str| {
         let wire = Arc::new(Scripted::new());
@@ -1666,4 +1667,139 @@ fn replies_are_checked_with_productions_checker() {
             "invalid_response"
         );
     }
+}
+
+/// The fit's five `unmapped_answer` rows were all this case in abstract mode: one should-fix
+/// issue and one prior blocker. Abstract state can't say whether the prior blocker was fixed,
+/// so its yes/no lands in the uncertain band, and the combining rule used to give no decision
+/// even though the issue alone asks for another round.
+#[test]
+fn an_uncertain_prior_blocker_does_not_hide_an_outstanding_issue() {
+    let cases: Vec<Case> = case::builtin()
+        .expect("builtin")
+        .into_iter()
+        .filter(|c| c.id == "p5-pagination-regression-prior")
+        .collect();
+    assert_eq!(cases.len(), 1);
+    let answer = |severity: &'static str| {
+        FakeJev::new(move |req| {
+            let mut reply = reply_choice(req, severity, 0.97);
+            for answer in reply.extra.values_mut() {
+                if let tamma_decide::Answer::Noul { noul } = answer {
+                    *noul = 0.5;
+                }
+            }
+            assert_eq!(reply.extra.len(), 1, "one prior-blocker question");
+            Ok(reply)
+        })
+    };
+    let out = runner::run(
+        &cases,
+        &answer("should-fix"),
+        &Builders::default(),
+        &abstract_only(1),
+    );
+    let record = &out.records[0];
+    assert_eq!(
+        (record.outcome, record.error.as_deref()),
+        (Outcome::Answered, None)
+    );
+    assert_eq!(record.action.as_deref(), Some("review_again"));
+    assert!(close(record.probability, 0.97));
+    // A nit with an uncertain prior blocker still gives no decision: it can't be accepted.
+    let out = runner::run(
+        &cases,
+        &answer("nit"),
+        &Builders::default(),
+        &abstract_only(1),
+    );
+    assert_eq!(out.records[0].error.as_deref(), Some("unmapped_answer"));
+}
+
+#[test]
+fn record_answers_keeps_the_raw_numbers_of_every_reply() {
+    let cases = vec![p4("a", "ask")];
+    let mismatch = || {
+        FakeJev::new(|req| {
+            let mut reply = reply_choice(req, "ask", 0.9);
+            if let tamma_decide::Answer::Choice { confidence, .. } = &mut reply.answer {
+                *confidence = 0.9;
+            }
+            Ok(reply)
+        })
+    };
+    // Off by default: records keep ids, actions and numbers only.
+    let out = runner::run(&cases, &mismatch(), &Builders::default(), &abstract_only(1));
+    assert!(out.records[0].answers.is_none());
+    let line = serde_json::to_value(&out.records[0]).expect("json");
+    assert!(line.get("answers").is_none());
+
+    let cfg = RunConfig {
+        record_answers: true,
+        ..abstract_only(1)
+    };
+    // A rejected reply keeps what Jev sent, so the failed check can be read back.
+    let out = runner::run(&cases, &mismatch(), &Builders::default(), &cfg);
+    let record = &out.records[0];
+    assert_eq!(record.error.as_deref(), Some("confidence_mismatch"));
+    let line = serde_json::to_value(record).expect("json");
+    let disposition = &line["answers"]["disposition"];
+    assert_eq!(disposition["type"], "choice");
+    assert_eq!(disposition["choice"], "ask");
+    assert_eq!(disposition["confidence"], 0.9);
+    assert_eq!(disposition["probabilities"]["ask"], 0.9);
+    assert_eq!(
+        line["answers"]["none_fits"],
+        json!({"type": "noul", "noul": 0.05})
+    );
+    // An accepted one too, with Jev's rescaled confidence.
+    let ok = FakeJev::new(|req| Ok(reply_choice(req, "ask", 0.9)));
+    let out = runner::run(&cases, &ok, &Builders::default(), &cfg);
+    let record = &out.records[0];
+    assert_eq!(record.outcome, Outcome::Answered);
+    let Some(tamma_decide::Answer::Choice { confidence, .. }) =
+        record.answers.as_ref().and_then(|a| a.get("disposition"))
+    else {
+        panic!("raw disposition answer");
+    };
+    assert!((confidence - 0.85).abs() < 1e-9);
+    // Numbers and option ids only: none of the case's text.
+    let text = serde_json::to_string(record).expect("json");
+    assert!(!text.contains("git push"));
+
+    // A rejected reply's strings never reach the file: an unasked question is dropped, and a
+    // choice or probability key that was not offered is recorded as the sentinel.
+    let injected = FakeJev::new(|req| {
+        let mut reply = reply_choice(req, "ask", 0.9);
+        if let tamma_decide::Answer::Choice {
+            choice,
+            probabilities,
+            ..
+        } = &mut reply.answer
+        {
+            *choice = "INJECTED-choice".into();
+            let p = probabilities.remove("refuse").expect("refuse");
+            probabilities.insert("INJECTED-key".into(), p);
+        }
+        reply.extra.insert(
+            "INJECTED-question".into(),
+            tamma_decide::Answer::Noul { noul: 0.5 },
+        );
+        Ok(reply)
+    });
+    let out = runner::run(&cases, &injected, &Builders::default(), &cfg);
+    let record = &out.records[0];
+    assert_eq!(record.outcome, Outcome::Error);
+    let text = serde_json::to_string(record).expect("json");
+    assert!(!text.contains("INJECTED"), "{text}");
+    let line = serde_json::to_value(record).expect("json");
+    let disposition = &line["answers"]["disposition"];
+    assert_eq!(disposition["choice"], jev::UNKNOWN);
+    assert!(disposition["probabilities"][jev::UNKNOWN].is_number());
+    assert!(disposition["probabilities"]["ask"].is_number());
+    assert_eq!(
+        line["answers"].as_object().expect("answers").len(),
+        2,
+        "disposition and none_fits only"
+    );
 }

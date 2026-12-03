@@ -60,7 +60,8 @@ impl CommandRunner for TextRunner {
 }
 
 const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
-const RED2: &str = "test result: FAILED. 4 passed; 2 failed; 0 ignored";
+/// Red's run names its failing tests: only the two red added.
+const RED2: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n\ntest result: FAILED. 4 passed; 2 failed; 0 ignored";
 const GREEN_FAIL: &str = "test result: FAILED. 5 passed; 1 failed; 0 ignored";
 
 const RED_TEST: &str = "#[test]\nfn greets() { assert_eq!(greet(), \"hi\"); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
@@ -262,6 +263,27 @@ fn assert_no_leaks(h: &Harness, forbidden: &[&str]) {
 
 // ---------------------------------------------------------------------------------------
 
+/// Every recorded turn of `stage` had at least `want` (ids and kinds only in the event).
+fn assert_stage_inputs(h: &Harness, stage: &str, want: &[&str]) {
+    let turns: Vec<Value> = h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .into_iter()
+        .filter(|e| e["stage_key"] == stage)
+        .collect();
+    assert!(!turns.is_empty(), "no {stage} turn recorded");
+    for t in &turns {
+        let kinds: Vec<&str> = t["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap())
+            .collect();
+        for w in want {
+            assert!(kinds.contains(w), "{stage} ran without {w}: {t}");
+        }
+    }
+}
+
 #[test]
 fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     let f = fx();
@@ -303,6 +325,17 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
         (red.role.as_str(), red.action.as_str()),
         ("tester", "write-tests")
     );
+    // The design notes are kept on this computer and given to red, green and refactor.
+    for call in &f.agent.calls()[1..4] {
+        assert!(
+            call.prompt
+                .contains("Design: greet() returns hi; errors are logged once."),
+            "{} has no design notes:\n{}",
+            call.stage,
+            call.prompt
+        );
+    }
+    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -322,6 +355,27 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             "Design: greet",
             "/home/",
         ],
+    );
+    // What each stage was given.
+    assert_stage_inputs(&f.h, "design", &["request", "plan", "test_spec"]);
+    assert_stage_inputs(
+        &f.h,
+        "red",
+        &["request", "plan", "test_spec", "design_notes"],
+    );
+    assert_stage_inputs(
+        &f.h,
+        "green",
+        &["request", "plan", "test_spec", "design_notes", "checks"],
+    );
+    assert_stage_inputs(&f.h, "refactor", &["request", "design_notes", "checks"]);
+    assert_stage_inputs(&f.h, "verify", &["request", "design_notes"]);
+    // The run's own test and lint output reach the work run's diff review.
+    assert_stage_inputs(&f.h, "diff_review", &["diff", "checks", "stage_result"]);
+    assert_stage_inputs(
+        &f.h,
+        "self_review",
+        &["request", "plan", "design_notes", "diff", "checks"],
     );
 }
 
@@ -367,6 +421,7 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
     // Restart while both wait: nothing moves on its own.
     drop(wf);
     let wf = f.open();
+    wf.set_local_device(Arc::new(|| Some("dev-here".to_owned())));
     wf.devruns_resume(json!({})).unwrap();
     assert_eq!(get(&wf, &coding_id)["waiting_for"], "debug");
     let child_id = child["run_id"].as_str().unwrap().to_owned();
@@ -394,9 +449,14 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
 
     let child = get(&wf, &child_id);
     assert_eq!(child["status"], "completed", "{child}");
+    // The person answered on this computer.
+    assert_eq!(child["answered_by"], "person");
+    assert_eq!(child["answered_on_device_id"], "dev-here");
     let coding_run = get(&wf, &coding_id);
     assert_eq!(coding_run["status"], "completed", "{coding_run}");
     assert_eq!(coding_run["answered_by"], "debug_handoff");
+    // The hand-off answered, not a computer: no device is recorded for it.
+    assert_eq!(coding_run["answered_on_device_id"], Value::Null);
     assert_eq!(coding_run["summary"]["debug_rounds"], 1);
     // Green's retry read the root cause the debug run confirmed (locally).
     let green = f
@@ -681,6 +741,28 @@ fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected(
             "export.rs",
             "Which export format",
         ],
+    );
+    // What each stage was given.
+    assert_stage_inputs(&f.h, "intake", &["request"]);
+    assert_stage_inputs(&f.h, "gather", &["request", "findings", "answers"]);
+    assert_stage_inputs(&f.h, "reproduce", &["request", "findings", "evidence"]);
+    assert_stage_inputs(&f.h, "hypothesize", &["request", "findings", "evidence"]);
+    assert_stage_inputs(&f.h, "root_cause", &["request", "findings", "evidence"]);
+    assert_stage_inputs(
+        &f.h,
+        "root_cause_review",
+        &["request", "findings", "evidence"],
+    );
+    assert_stage_inputs(&f.h, "fix", &["request", "findings", "evidence"]);
+    assert_stage_inputs(
+        &f.h,
+        "verify",
+        &["request", "findings", "evidence", "stage_result", "diff"],
+    );
+    assert_stage_inputs(
+        &f.h,
+        "review",
+        &["request", "findings", "evidence", "stage_result", "diff"],
     );
 }
 
@@ -986,6 +1068,45 @@ struct FakeBrain {
     sent: Arc<Mutex<Vec<String>>>,
     /// What the next `next_step` answers instead of the local policy.
     inject: Mutex<Option<Inject>>,
+    /// The tokens every cancel was sent with.
+    cancels: Mutex<Vec<String>>,
+    /// The next cancel fails (the server is unreachable).
+    cancel_fails: Mutex<bool>,
+    /// What the next cancel answers instead of the run's end.
+    cancel_answer: Mutex<Option<tamma_workflows::devruns::DevDecision>>,
+    /// The next `next_step` / `cancel` waits here until the test lets it go on.
+    next_hold: Mutex<Option<Gate>>,
+    cancel_hold: Mutex<Option<Gate>>,
+}
+
+/// Where a fake call stops: it says it arrived, then waits to be let go.
+#[derive(Debug)]
+struct Gate {
+    arrived: std::sync::mpsc::Sender<()>,
+    go: std::sync::mpsc::Receiver<()>,
+}
+
+const GATE_WAIT: Duration = Duration::from_secs(30);
+
+impl Gate {
+    /// A gate, the test's end that hears it arrive, and the test's end that lets it go.
+    fn new() -> (
+        Gate,
+        std::sync::mpsc::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (arrived, heard) = std::sync::mpsc::channel();
+        let (release, go) = std::sync::mpsc::channel();
+        (Gate { arrived, go }, heard, release)
+    }
+
+    fn pass(slot: &Mutex<Option<Gate>>) {
+        let gate = slot.lock().unwrap().take();
+        if let Some(g) = gate {
+            g.arrived.send(()).unwrap();
+            g.go.recv_timeout(GATE_WAIT).unwrap();
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -994,6 +1115,8 @@ enum Inject {
     Fail,
     /// The server decides this (its codes and ids unchecked).
     Decide(tamma_workflows::devruns::DevDecision),
+    /// The server's own policy answers.
+    Policy,
 }
 
 impl FakeBrain {
@@ -1007,6 +1130,11 @@ impl FakeBrain {
                 },
                 sent: sent.clone(),
                 inject: Mutex::new(None),
+                cancels: Mutex::new(Vec::new()),
+                cancel_fails: Mutex::new(false),
+                cancel_answer: Mutex::new(None),
+                next_hold: Mutex::new(None),
+                cancel_hold: Mutex::new(None),
             })
         };
         (vec![make(Kind::Debug), make(Kind::Coding)], sent)
@@ -1073,6 +1201,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .lock()
             .unwrap()
             .push(serde_json::to_string(receipt).unwrap());
+        Gate::pass(&self.next_hold);
         match self.inject.lock().unwrap().take() {
             Some(Inject::Fail) => {
                 return Err(tamma_workflows::WorkflowError::conflict(
@@ -1087,7 +1216,7 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
                     stale: false,
                 })
             }
-            None => {}
+            Some(Inject::Policy) | None => {}
         }
         self.local
             .next_step(token, step_seq, stage_id, receipt, now_ms)
@@ -1110,6 +1239,21 @@ impl tamma_workflows::devruns::DevBackend for FakeBrain {
             .map(Self::mark)
     }
     fn cancel(&self, token: &str) -> tamma_workflows::Result<tamma_workflows::devruns::DevAdvance> {
+        self.cancels.lock().unwrap().push(token.to_owned());
+        Gate::pass(&self.cancel_hold);
+        if let Some(decision) = self.cancel_answer.lock().unwrap().take() {
+            return Ok(tamma_workflows::devruns::DevAdvance {
+                token: token.to_owned(),
+                decision,
+                remote_run_id: None,
+                stale: false,
+            });
+        }
+        if std::mem::take(&mut *self.cancel_fails.lock().unwrap()) {
+            return Err(tamma_workflows::WorkflowError::conflict(
+                "Tamma AI unreachable",
+            ));
+        }
         self.local.cancel(token).map(Self::mark)
     }
 }
@@ -1453,12 +1597,109 @@ fn a_coding_child_stops_with_its_cycle_and_a_restart_ends_an_orphan_instead_of_d
     let child = get(&wf, child["run_id"].as_str().unwrap());
     assert_eq!(child["status"], "cancelled", "{child}");
     assert_eq!(f.agent.calls().len(), calls, "the orphan was not driven");
+    // It is cancelled on Tamma AI too, once: the end is confirmed and the token forgotten.
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 1);
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 1);
 
     // The issue cycle that spawned a child stops: the child stops with it.
     spawn_child(&f, &wf, &brains[1], "run-1-coding-3", Inject::Fail).unwrap_err();
     assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "active");
     wf.devrun_stop_child("wf-none", "run-1-coding-3").unwrap();
     assert_eq!(child_run(&wf, "run-1-coding-3")["status"], "cancelled");
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
+    assert_eq!(wf.remote_cancels_in_flight(), 0);
+}
+
+#[test]
+fn a_stopped_coding_child_is_cancelled_on_tamma_ai_until_the_server_confirms_its_end() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Fail).unwrap_err();
+    assert!(brains[1].cancels.lock().unwrap().is_empty());
+
+    // Its cycle stops: the child is cancelled on Tamma AI with its own token, like a root.
+    // The first send does not get through, so the token is kept for the next resume.
+    *brains[1].cancel_fails.lock().unwrap() = true;
+    wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
+    assert_eq!(child_run(&wf, "run-1-coding-2")["status"], "cancelled");
+    let sent = brains[1].cancels.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1);
+
+    // A resume sends the same cancel again; its end confirmed, the token is forgotten and
+    // later resumes send nothing.
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    let again = brains[1].cancels.lock().unwrap().clone();
+    assert_eq!(again, [sent[0].clone(), sent[0].clone()]);
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
+    // A cancel of a run that already ended changes nothing and sends nothing.
+    wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn a_cancel_answer_that_is_not_an_end_keeps_the_token_for_the_next_resume() {
+    use tamma_workflows::devruns::DevDecision;
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    spawn_child(&f, &wf, &brains[1], "run-1-coding-2", Inject::Fail).unwrap_err();
+    // The server answers the cancel with another step: the run is not over there.
+    *brains[1].cancel_answer.lock().unwrap() = Some(DevDecision::Execute {
+        stage_id: "red".into(),
+        step_seq: 2,
+        brief: String::new(),
+        round: 0,
+    });
+    wf.devrun_stop_child("wf-none", "run-1-coding-2").unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 1);
+    // The token was kept: the next resume sends the cancel again, and its end is confirmed.
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    let sent = brains[1].cancels.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0], sent[1]);
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(brains[1].cancels.lock().unwrap().len(), 2);
+    assert_eq!(wf.remote_cancels_in_flight(), 0);
+}
+
+#[test]
+fn one_sender_cancels_both_tokens_when_a_resume_and_a_newer_token_arrive_mid_send() {
+    let f = fx();
+    let (brains, _) = FakeBrain::pair();
+    let wf = f.open_on_brain(&brains);
+    let b = &brains[1];
+    let (next_gate, next_arrived, next_go) = Gate::new();
+    *b.next_hold.lock().unwrap() = Some(next_gate);
+    let (cancel_gate, cancel_arrived, cancel_go) = Gate::new();
+    std::thread::scope(|s| {
+        // The child's first step is out on Tamma AI.
+        let driver = s.spawn(|| spawn_child(&f, &wf, b, "run-1-coding-2", Inject::Policy));
+        next_arrived.recv_timeout(GATE_WAIT).unwrap();
+        // Its cycle stops: the child's cancel goes out with the token it holds, and waits.
+        *b.cancel_hold.lock().unwrap() = Some(cancel_gate);
+        let stopper = s.spawn(|| wf.devrun_stop_child("wf-none", "run-1-coding-2"));
+        cancel_arrived.recv_timeout(GATE_WAIT).unwrap();
+        // (i) A resume asks for the same cancel meanwhile: it only marks the run.
+        wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+        assert_eq!(b.cancels.lock().unwrap().len(), 1);
+        // (ii) The step's reply brings a newer token, which also asks for the cancel.
+        next_go.send(()).unwrap();
+        let _ = driver.join().unwrap();
+        assert_eq!(b.cancels.lock().unwrap().len(), 1);
+        cancel_go.send(()).unwrap();
+        stopper.join().unwrap().unwrap();
+    });
+    // The one sender went round again with the newer token, and both ends are confirmed.
+    let sent = b.cancels.lock().unwrap().clone();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_ne!(sent[0], sent[1]);
+    assert_eq!(wf.remote_cancels_in_flight(), 0);
+    wf.devruns_resume(json!({"project_id": "proj"})).unwrap();
+    assert_eq!(b.cancels.lock().unwrap().len(), 2, "nothing left to send");
+    assert_eq!(child_run(&wf, "run-1-coding-2")["status"], "cancelled");
 }
 
 #[test]
@@ -1548,4 +1789,33 @@ fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts()
         .unwrap()
         .iter()
         .any(|e| e.event_type.starts_with("DEVRUN.")));
+}
+
+/// A design reply with no notes in `document` does not move on: the design step runs again
+/// with a note, and red starts only with the notes in hand.
+#[test]
+fn design_notes_are_required_before_red() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    assert_eq!(&stages[..3], ["design", "design", "red"], "{stages:?}");
+    assert!(
+        calls[1].prompt.contains("The reply had no design notes."),
+        "{}",
+        calls[1].prompt
+    );
+    assert!(calls[2].prompt.contains("Design: greet() returns hi"));
 }

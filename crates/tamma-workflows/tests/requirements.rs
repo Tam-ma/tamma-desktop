@@ -109,6 +109,8 @@ struct FakeBrain {
     by_client: Mutex<HashMap<String, String>>,
     received: Mutex<Vec<String>>,
     offline: AtomicBool,
+    /// The next cancel says it arrived, then waits until the test lets it go on.
+    cancel_hold: Mutex<Option<(std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>)>>,
 }
 
 impl FakeBrain {
@@ -203,6 +205,11 @@ impl RequirementsBackend for FakeBrain {
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         self.record(json!({"cancel": token}))?;
+        let hold = self.cancel_hold.lock().unwrap().take();
+        if let Some((arrived, go)) = hold {
+            arrived.send(()).unwrap();
+            go.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+        }
         let state = self.state(token).cancel();
         Ok(self.advance(token, state))
     }
@@ -400,6 +407,38 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             model.stages(),
             ["assess", "ask", "incorporate", "assess", "write"]
         );
+        // What each stage was given (ids and kinds only in the event).
+        let kinds = |stage: &str| -> Vec<Vec<String>> {
+            h.events_of(tamma_workflows::inputs::EVENT)
+                .iter()
+                .filter(|e| e["stage_key"] == stage)
+                .map(|e| {
+                    e["inputs"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|i| i["kind"].as_str().unwrap().to_owned())
+                        .collect()
+                })
+                .collect()
+        };
+        let has = |stage: &str, turn: usize, want: &[&str]| {
+            let all = kinds(stage);
+            let got = all
+                .get(turn)
+                .unwrap_or_else(|| panic!("no {stage} turn {turn}: {all:?}"));
+            for w in want {
+                assert!(
+                    got.iter().any(|k| k == w),
+                    "{stage} ran without {w}: {got:?}"
+                );
+            }
+        };
+        has("assess", 0, &["request"]);
+        has("ask", 0, &["request"]);
+        has("incorporate", 0, &["request", "answers"]);
+        has("assess", 1, &["request", "answers"]);
+        has("write", 0, &["request", "answers"]);
 
         // Approved: the work plans from the document.
         set_dial(&wf, 100);
@@ -429,6 +468,7 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             "{text}"
         );
         assert!(plan.render_prompt().contains("## Acceptance criteria"));
+        has("plan", 0, &["request", "answers", "requirements"]);
         let types: Vec<String> = events(&h, "REQUIREMENTS.")
             .iter()
             .map(|e| e.event_type.clone())
@@ -622,13 +662,17 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
     assert_eq!(r["round"], 1, "no second round past the cap");
     assert_eq!(r["assumed"], true);
     assert_eq!(r["assumption_reason"], "round_cap");
+    // The unanswered point is not settled by a reading: it stays open, for the person.
     assert!(model
         .last_prompt("write")
-        .contains("state every assumption"));
-    assert!(r["document"]
-        .as_str()
-        .unwrap()
-        .contains("The question rounds ran out"));
+        .contains("Do not settle them: list each under openPoints"));
+    let doc = r["document"].as_str().unwrap();
+    // No filler sentence stands in for a decision under assumptions.
+    assert!(doc.contains("## Assumptions\n\n- None"), "{doc}");
+    assert!(doc.contains("## Open points"), "{doc}");
+    // The point the last assessment found, unanswered when the rounds ran out.
+    assert!(doc.contains("- Ask who may export."), "{doc}");
+    assert!(!doc.contains("most likely reading"), "{doc}");
 }
 
 /// Replay of a run that went to planning without asking anything: the assessment scored the
@@ -1253,6 +1297,46 @@ fn a_run_and_its_work_left_half_ended_by_a_crash_are_settled_on_resume() {
 }
 
 #[test]
+fn a_resume_that_asks_for_a_cancel_being_sent_leaves_it_to_the_one_sender() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (_, run) = start(&wf, "Let people export invoices");
+    let cancels = || {
+        brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("\"cancel\""))
+            .count()
+    };
+    let (arrived, heard) = std::sync::mpsc::channel();
+    let (release, go) = std::sync::mpsc::channel();
+    *brain.cancel_hold.lock().unwrap() = Some((arrived, go));
+    std::thread::scope(|s| {
+        let canceller = s.spawn(|| wf.requirements_cancel(json!({"run_id": run}), "local:test"));
+        heard
+            .recv_timeout(std::time::Duration::from_secs(30))
+            .unwrap();
+        // A resume while the cancel is out only marks the run.
+        wf.requirements_resume(json!({})).unwrap();
+        assert_eq!(cancels(), 1);
+        release.send(()).unwrap();
+        canceller.join().unwrap().unwrap();
+    });
+    // The sender went round again and found the end confirmed: nothing more was sent, and it
+    // gave its place up.
+    assert_eq!(cancels(), 1);
+    assert_eq!(wf.remote_cancels_in_flight(), 0);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(cancels(), 1);
+}
+
+#[test]
 fn a_cancel_the_server_missed_is_sent_again_and_brain_waits_are_never_automated() {
     let h = Harness::new();
     let model = Model::new();
@@ -1310,4 +1394,722 @@ fn a_cancel_the_server_missed_is_sent_again_and_brain_waits_are_never_automated(
         .unwrap()
         .iter()
         .any(|r| r.contains("\"respond\"")));
+}
+
+/// The writer's reply for a document that leaves two points open.
+fn write_with_open_points() -> Value {
+    json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."},
+    ], "summary": "Invoice export for admins.", "outOfScope": [], "assumptions": [],
+    "openPoints": ["Should archived invoices be exported?", "Which time zone do the dates use?"]})
+}
+
+fn open_points_task(wf: &Workflows, work: &str) -> Value {
+    let inbox = wf.task_inbox(json!({"workflow_id": work})).unwrap();
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["title"] == "Open points in the requirements")
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn answer_open_points(wf: &Workflows, task: &Value, principal: &str) -> Result<Value> {
+    wf.task_respond(
+        json!({
+            "task_id": task["task_id"],
+            "expected_revision": task["revision"],
+            "command_id": format!("open-points-{principal}"),
+            "response": "accept",
+            "answers": [
+                {"questionId": "op-1", "answer": "No, active invoices only."},
+                {"questionId": "op-2", "answer": "UTC."},
+            ],
+        }),
+        principal,
+    )
+}
+
+/// Open points in the approved requirements go to the person before planning, on the local
+/// and the Tamma AI requirements engine: only the person answers them, nobody answering holds
+/// the run, and the answers reach the planner and the plan reviewer as the person's.
+#[test]
+fn open_requirement_points_are_asked_before_planning_and_never_guessed() {
+    for brain in [None, Some(FakeBrain::new())] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, brain.as_ref(), 3);
+        set_dial(&wf, 100);
+        model.push("write", write_with_open_points());
+        let (work, run) = start(&wf, "Let people export invoices");
+        // Automation never approves a document that leaves points open: the person does.
+        let r = get(&wf, &run);
+        assert_eq!(r["stage"], "approve", "{r}");
+        let doc = r["document"].as_str().unwrap();
+        assert!(
+            doc.contains("## Open points") && doc.contains("time zone"),
+            "{doc}"
+        );
+        respond(&wf, &run, "approve");
+        assert_eq!(get(&wf, &run)["status"], "completed");
+
+        // The work waits at the open points; nothing planned them.
+        wf.drive(&work).unwrap();
+        assert_eq!(work_status(&wf, &work), "waiting");
+        let plans = |h: &Harness| {
+            h.agent
+                .calls()
+                .into_iter()
+                .filter(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::Plan)
+                .count()
+        };
+        assert_eq!(plans(&h), 0, "planning never starts on an open point");
+        let task = open_points_task(&wf, &work);
+        assert_eq!(task["kind"], "clarification", "{task}");
+        assert_eq!(task["subject"]["questions"].as_array().unwrap().len(), 2);
+
+        // An agent, Tamma itself or a schedule cannot answer them.
+        for principal in [
+            "agent:planner",
+            "orc:proj:main",
+            "schedule:nightly",
+            "tamma:auto",
+        ] {
+            let err = answer_open_points(&wf, &task, principal).unwrap_err();
+            assert_eq!(
+                err.stable_code(),
+                Some(tamma_workflows::open_points::PERSON_ONLY),
+                "{principal}"
+            );
+        }
+        // Nobody answering: the run holds, again and again; it is never done and nothing guesses.
+        for _ in 0..2 {
+            wf.drive(&work).unwrap();
+            assert_eq!(work_status(&wf, &work), "waiting");
+        }
+        assert_eq!(plans(&h), 0);
+
+        // The person answers: planning starts with their answers as an input.
+        answer_open_points(&wf, &task, "local:test").unwrap();
+        wf.drive(&work).unwrap();
+        let plan = h
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::Plan)
+            .expect("planning ran after the answers");
+        let prompt = plan.render_prompt();
+        assert!(prompt.contains("The person's answer: UTC."), "{prompt}");
+        assert!(
+            prompt.contains("Only the person settles an open point"),
+            "{prompt}"
+        );
+        let planned = h
+            .events_of(tamma_workflows::inputs::EVENT)
+            .into_iter()
+            .find(|e| e["stage_key"] == "plan")
+            .unwrap();
+        assert!(
+            planned["inputs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["kind"] == "answers"
+                    && i["id"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("answers:open-points-")),
+            "{planned}"
+        );
+        // The plan reviewer is told a plan that settles an open point otherwise is blocking.
+        let review = h
+            .agent
+            .calls()
+            .into_iter()
+            .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::Review)
+            .expect("the plan was reviewed");
+        assert!(
+            review
+                .render_prompt()
+                .contains("settles an open point any other way as a blocking issue"),
+            "{}",
+            review.render_prompt()
+        );
+        // The open points' text never reaches events.
+        for e in h.events.lock().unwrap().iter() {
+            let s = e.payload.to_string();
+            assert!(!s.contains("time zone") && !s.contains("UTC."), "{s}");
+        }
+    }
+}
+
+/// A document whose assumptions say a point is still open ("open, must not be guessed") is
+/// treated the same: the person answers it first.
+#[test]
+fn an_assumption_left_open_is_an_open_point() {
+    use tamma_workflows::requirements::stages::open_points;
+    let doc = "# Requirements\n\n## Acceptance criteria\n\n- AC-1: x\n\n## Assumptions\n\n- Totals round half up.\n- Retention period: open, must not be guessed.\n- Who receives the alert is unresolved.\n";
+    assert_eq!(
+        open_points(doc),
+        [
+            "Retention period: open, must not be guessed.",
+            "Who receives the alert is unresolved."
+        ]
+    );
+    let doc = "# Requirements\n\n## Assumptions\n\n- None\n\n## Open points\n\n- Which format?\n";
+    assert_eq!(open_points(doc), ["Which format?"]);
+    assert!(
+        open_points("# Requirements\n\n## Assumptions\n\n- Totals round half up.\n").is_empty()
+    );
+}
+
+#[derive(Debug, Default)]
+struct RecordingCloud(Mutex<u32>);
+
+impl tamma_workflows::service::CloudPlanner for RecordingCloud {
+    fn enabled(&self) -> Result<bool> {
+        Ok(true)
+    }
+    fn validate_request(&self, _request: &str) -> Result<()> {
+        Ok(())
+    }
+    fn start(&self, _wf: &tamma_workflows::engine::WorkflowRow, _playbook: &str) -> Result<String> {
+        *self.0.lock().unwrap() += 1;
+        Ok("cell-run".into())
+    }
+    fn status(&self, _run_id: &str) -> Result<String> {
+        Ok("completed".into())
+    }
+    fn cancel(&self, _run_id: &str) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// A Tamma AI work run does not start on the server while open points wait for the person.
+#[test]
+fn a_tamma_ai_run_waits_for_the_open_points_too() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    let cloud = Arc::new(RecordingCloud::default());
+    wf.set_cloud_planner(cloud.clone());
+    set_dial(&wf, 100);
+    model.push("write", write_with_open_points());
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "tamma-ai.issue-to-pr", "project_id": "proj", "title": "Invoice export",
+                "brief": "Let people export invoices", "input": {"original_request": "Let people export invoices"},
+                "requirements": {"origin": "chat", "request_id": "msg-2"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(&wf, &work)["run_id"].as_str().unwrap().to_owned();
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert_eq!(*cloud.0.lock().unwrap(), 0, "nothing started on Tamma AI");
+    let task = open_points_task(&wf, &work);
+    answer_open_points(&wf, &task, "local:test").unwrap();
+    wf.drive(&work).unwrap();
+    assert_eq!(*cloud.0.lock().unwrap(), 1);
+}
+
+/// The tabby smoke run's assumptions, word for word in shape: each defers the decision.
+const DEFERRED: &str =
+    "Rate correction screen: the implementer decides each one, following SPEC.md patterns.";
+
+fn write_with(assumptions: &[&str]) -> Value {
+    json!({"issueId": "local", "criteria": [
+        {"id": "AC-1", "form": "checklist", "statement": "An admin can correct a rate."},
+    ], "summary": "Rate correction.", "outOfScope": [], "assumptions": assumptions, "openPoints": []})
+}
+
+/// An assumption that leaves the decision to the implementer is sent back for a repair round;
+/// a concrete decision is kept; one still deferred after the repair stays an open point for
+/// the person, never an assumption.
+#[test]
+fn an_assumption_must_be_a_concrete_decision() {
+    // Repaired into a concrete decision.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("write", write_with(&[DEFERRED]));
+    model.push(
+        "write",
+        write_with(&[
+            "No page control for rate correction; PATCH only.",
+            "A rate sent with USD is rejected with 400.",
+        ]),
+    );
+    let (_, run) = start(&wf, "Let admins correct exchange rates");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    let repair = model.last_prompt("write");
+    assert!(
+        repair.contains("leave the decision to someone else")
+            && repair.contains("SPEC.md patterns"),
+        "{repair}"
+    );
+    let doc = r["document"].as_str().unwrap();
+    assert!(
+        doc.contains("- A rate sent with USD is rejected with 400."),
+        "{doc}"
+    );
+    assert!(!doc.contains("implementer decides"), "{doc}");
+    assert_eq!(model.stages().iter().filter(|s| *s == "write").count(), 2);
+
+    // Still deferred after the repair: an open point for the person.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("write", write_with(&[DEFERRED]));
+    model.push("write", write_with(&[DEFERRED, "Totals round half up."]));
+    let (work, run) = start(&wf, "Let admins correct exchange rates");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "automation does not approve it: {r}");
+    let doc = r["document"].as_str().unwrap();
+    let (assumptions, open) = doc.split_once("## Open points").unwrap();
+    assert!(!assumptions.contains("implementer decides"), "{doc}");
+    assert!(assumptions.contains("- Totals round half up."), "{doc}");
+    assert!(open.contains(DEFERRED), "{doc}");
+    // And the person answers it before any planning.
+    respond(&wf, &run, "approve");
+    wf.drive(&work).unwrap();
+    assert_eq!(work_status(&wf, &work), "waiting");
+    let task = open_points_task(&wf, &work);
+    assert_eq!(task["subject"]["questions"][0]["question"], DEFERRED);
+}
+
+/// A short follow-up message after a run escalated starts a new run that keeps the earlier
+/// one's open points, questions and answers as inputs.
+#[test]
+fn a_follow_up_run_in_the_thread_inherits_the_earlier_run() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    // Run 1: asks, gets an answer, then stops for the person.
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which currencies can be corrected?"}]}),
+    );
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins correct EUR rates.",
+        "remainingAmbiguities": ["Is a correction audited?"], "resolved": false}),
+    );
+    model.push(
+        "assess",
+        json!({"score": 0.7, "confidence": 0.8, "rationale": "Conflicts with the rate lock.", "escalate": true,
+            "ambiguities": [{"id": "A2", "description": "Is a correction audited?", "severity": "high"}]}),
+    );
+    let (_, first) = start(&wf, "Let admins correct exchange rates");
+    answer_all(&wf, &first, "EUR only");
+    assert_eq!(
+        get(&wf, &first)["status"],
+        "escalated",
+        "{}",
+        get(&wf, &first)
+    );
+
+    // Run 2: one line.
+    let (_, second) = start(&wf, "Just go ahead with it.");
+    assert_ne!(first, second);
+    let assess = model
+        .turns
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|t| t.stage == "assess")
+        .map(|t| t.prompt.clone())
+        .unwrap();
+    assert!(
+        assess.contains("follows an earlier one in the same thread"),
+        "{assess}"
+    );
+    assert!(
+        assess.contains("Let admins correct exchange rates"),
+        "{assess}"
+    );
+    assert!(
+        assess.contains("Which currencies can be corrected?") && assess.contains("EUR only"),
+        "{assess}"
+    );
+    assert!(assess.contains("Is a correction audited?"), "{assess}");
+    let recorded = h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .into_iter()
+        .filter(|e| e["run_id"] == second.as_str())
+        .collect::<Vec<_>>();
+    let ids: Vec<String> = recorded[0]["inputs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["id"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(ids.contains(&format!("earlier-{first}")), "{ids:?}");
+    assert!(ids.contains(&format!("answers-{first}")), "{ids:?}");
+}
+
+/// A synthetic ticket shaped like the tabby smoke run (no real content): several goals, two
+/// bugs, a correction endpoint and validation rules in one request.
+const TICKET: &str = "Ledger app: record JPY and CHF entries with a per-entry rate.\n\
+Goal 1: an entry has a currency (default USD) and, for JPY or CHF, a rate.\n\
+Goal 2: totals stay in USD cents.\n\
+Goal 3: the entry list shows the original amount and currency.\n\
+BUG-1: the totals row counts refunds twice.\n\
+BUG-2: the date filter drops the last day of the range.\n\
+Correction: PATCH /entries/:id/rate replaces a stored rate.\n\
+Rule: a rate is a positive decimal string with at most 6 decimals; empty, zero, negative or text is rejected with 400 and nothing is stored.";
+
+/// The parts of [`TICKET`] a follow-up run must never lose.
+const TICKET_PARTS: &[&str] = &[
+    "BUG-1: the totals row counts refunds twice.",
+    "BUG-2: the date filter drops the last day of the range.",
+    "PATCH /entries/:id/rate replaces a stored rate.",
+    "rejected with 400 and nothing is stored",
+];
+
+/// The tabby case: run 1 carries the whole ticket, asks, gets the same answer to every
+/// question and stops for the person. A one-line nudge starts run 2. Every stage of run 2
+/// still has the ticket's bugs, correction and rules, and the person's answers, as recorded
+/// inputs; a draft that hands the open points to the implementer is sent back.
+#[test]
+fn a_nudge_after_an_escalated_ticket_keeps_its_bugs_and_rules() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push(
+        "assess",
+        json!({"score": 0.8, "confidence": 0.8, "rationale": "Rounding and the correction screen are open.",
+            "ambiguities": [
+                {"id": "A1", "description": "How are converted cents rounded?", "impact": "high"},
+                {"id": "A2", "description": "Is there a page control for corrections?", "impact": "high"}]}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "How are converted cents rounded?"},
+            {"text": "Is there a page control for corrections?"}]}),
+    );
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Entries in JPY and CHF with a rate.",
+            "remainingAmbiguities": ["How are converted cents rounded?"], "resolved": false}),
+    );
+    model.push(
+        "assess",
+        json!({"score": 0.7, "confidence": 0.8, "rationale": "Rounding is still open.", "escalate": true,
+            "ambiguities": [{"id": "A1", "description": "How are converted cents rounded?", "severity": "high"}]}),
+    );
+    let (_, first) = start(&wf, TICKET);
+    answer_all(&wf, &first, "Follow the ticket.");
+    assert_eq!(
+        get(&wf, &first)["status"],
+        "escalated",
+        "{}",
+        get(&wf, &first)
+    );
+
+    // Run 2: the one-line nudge. Its first draft drops the bugs and defers the open point.
+    model.push(
+        "write",
+        write_with(&[
+            "The implementer decides each one, following the existing patterns in SPEC.md.",
+        ]),
+    );
+    model.push(
+        "write",
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "The totals row counts each refund once."},
+            {"id": "AC-2", "form": "checklist", "statement": "The date filter includes the last day."},
+        ], "summary": "JPY and CHF entries.", "outOfScope": [], "assumptions": [],
+            "openPoints": ["How are converted cents rounded?"]}),
+    );
+    let (second_work, second) = start(&wf, "Please address the open review comments and continue.");
+    assert_ne!(first, second);
+    let turns: Vec<_> = model
+        .turns
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.workflow_id == second_work)
+        .cloned()
+        .collect();
+    let stages: Vec<&str> = turns.iter().map(|t| t.stage.as_str()).collect();
+    assert_eq!(stages, ["assess", "write", "write"], "{stages:?}");
+    for t in &turns {
+        for part in TICKET_PARTS {
+            assert!(
+                t.prompt.contains(part),
+                "{} lost {part:?}:\n{}",
+                t.stage,
+                t.prompt
+            );
+        }
+        assert!(
+            t.prompt.contains("keep each of its goals, bugs and rules"),
+            "{}",
+            t.prompt
+        );
+        assert!(t.prompt.contains("Follow the ticket."), "{}", t.prompt);
+        assert!(
+            t.prompt.contains("How are converted cents rounded?"),
+            "{}",
+            t.prompt
+        );
+    }
+    assert!(
+        turns[2]
+            .prompt
+            .contains("leave the decision to someone else"),
+        "the deferring draft is sent back: {}",
+        turns[2].prompt
+    );
+    let doc = get(&wf, &second)["document"].as_str().unwrap().to_owned();
+    assert!(!doc.contains("implementer decides"), "{doc}");
+    let (_, open) = doc.split_once("## Open points").unwrap();
+    assert!(open.contains("How are converted cents rounded?"), "{doc}");
+    // Every stage of run 2 recorded run 1 and its answers as inputs: ids only.
+    let recorded: Vec<Value> = h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .into_iter()
+        .filter(|e| e["run_id"] == second.as_str())
+        .collect();
+    assert_eq!(recorded.len(), 3, "{recorded:?}");
+    for e in &recorded {
+        let ids: Vec<&str> = e["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["id"].as_str().unwrap())
+            .collect();
+        assert!(
+            ids.contains(&format!("earlier-{first}").as_str()),
+            "{ids:?}"
+        );
+        assert!(
+            ids.contains(&format!("answers-{first}").as_str()),
+            "{ids:?}"
+        );
+        let text = e.to_string();
+        for part in TICKET_PARTS {
+            assert!(!text.contains(part), "content in the event: {text}");
+        }
+    }
+}
+
+/// Starts gated work as `principal` from `origin`; returns (work id, requirements run id).
+fn start_as(wf: &Workflows, request: &str, principal: &str, origin: &str) -> (String, String) {
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.plan", "project_id": "proj", "title": "Invoice export",
+                "brief": request, "input": {"original_request": request},
+                "requirements": {"origin": origin, "request_id": "msg-1"}}),
+            principal,
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap().to_owned();
+    let run = run_of(wf, &work);
+    (work, run["run_id"].as_str().unwrap().to_owned())
+}
+
+/// Runs one requirements run that asks and then stops for the person (escalated).
+fn escalate_one(wf: &Workflows, model: &Model, principal: &str, origin: &str) -> String {
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which currencies can be corrected?"}]}),
+    );
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins correct EUR rates.",
+        "remainingAmbiguities": ["Is a correction audited?"], "resolved": false}),
+    );
+    model.push(
+        "assess",
+        json!({"score": 0.7, "confidence": 0.8, "rationale": "Conflicts.", "escalate": true,
+            "ambiguities": [{"id": "A2", "description": "Is a correction audited?", "severity": "high"}]}),
+    );
+    let (_, run) = start_as(wf, "Let admins correct exchange rates", principal, origin);
+    let r = get(wf, &run);
+    let answers: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| json!({"question_id": q["id"], "answer": "EUR only"}))
+        .collect();
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        principal,
+    )
+    .unwrap();
+    assert_eq!(get(wf, &run)["status"], "escalated", "{}", get(wf, &run));
+    run
+}
+
+/// Whether the latest requirements turn of `work` was given an earlier run.
+fn inherited(model: &Model, work: &str) -> bool {
+    model
+        .turns
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|t| t.workflow_id == work)
+        .any(|t| {
+            t.prompt
+                .contains("follows an earlier one in the same thread")
+        })
+}
+
+/// A follow-up inherits only the run just before it in the thread, from the same origin and
+/// the same person, and only soon after it stopped.
+#[test]
+fn only_the_run_just_before_from_the_same_person_and_origin_is_inherited() {
+    let nudge = "Just go ahead with it.";
+    // The control: same person, same origin, right after.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    let (work, _) = start_as(&wf, nudge, "local:test", "chat");
+    assert!(inherited(&model, &work), "the control inherits");
+
+    // Someone else's follow-up.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    let (work, _) = start_as(&wf, nudge, "local:other", "chat");
+    assert!(!inherited(&model, &work), "another person's run");
+
+    // A different origin.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    let (work, _) = start_as(&wf, nudge, "local:test", "issue");
+    assert!(!inherited(&model, &work), "another origin");
+
+    // A run that finished in between ends the chain.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    escalate_one(&wf, &model, "local:test", "chat");
+    h.clock.advance(1_000);
+    let (_, done) = start_as(&wf, "Export invoices as CSV", "local:test", "chat");
+    assert_ne!(get(&wf, &done)["status"], "escalated");
+    h.clock.advance(1_000);
+    let (work, _) = start_as(&wf, nudge, "local:test", "chat");
+    assert!(!inherited(&model, &work), "a run in between");
+
+    // Too long after.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    escalate_one(&wf, &model, "local:test", "chat");
+    h.clock.advance(25 * 60 * 60 * 1000);
+    let (work, _) = start_as(&wf, nudge, "local:test", "chat");
+    assert!(!inherited(&model, &work), "a stale run");
+}
+
+#[test]
+fn an_answer_records_the_computer_or_phone_it_came_from() {
+    for (principal, expected) in [("device:phone-1", "phone-1"), ("local:test", "dev-here")] {
+        let h = Harness::new();
+        let model = Model::new();
+        let wf = open(&h, &model, None, 3);
+        wf.set_local_device(Arc::new(|| Some("dev-here".to_owned())));
+        set_dial(&wf, 0);
+        model.push("assess", vague());
+        model.push(
+            "ask",
+            json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+        );
+        let (_, run) = start(&wf, "Let people export invoices");
+        let r = get(&wf, &run);
+        let answers: Vec<Value> = r["wait"]["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|q| json!({"question_id": q["id"], "answer": "CSV"}))
+            .collect();
+        wf.requirements_respond(
+            json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+            principal,
+        )
+        .unwrap();
+        let answered = events(&h, "REQUIREMENTS.RUN.ANSWERED");
+        assert_eq!(answered.len(), 1);
+        assert_eq!(answered[0].payload["answeredBy"], "person");
+        assert_eq!(
+            answered[0].payload["answeredOnDeviceId"], expected,
+            "{principal}"
+        );
+    }
+}
+
+/// A later round the automation level answers records no computer: the device of the
+/// person's earlier answer is not carried over.
+#[test]
+fn an_automated_answer_clears_the_earlier_answering_device() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [{"text": "Which format?", "options": ["CSV", "PDF"]}]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    let answers: Vec<Value> = r["wait"]["questions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|q| json!({"question_id": q["id"], "answer": "CSV"}))
+        .collect();
+    // The requirements written after this answer are approved by the automation level.
+    set_dial(&wf, 100);
+    wf.requirements_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "device:phone-1",
+    )
+    .unwrap();
+    let answered = events(&h, "REQUIREMENTS.RUN.ANSWERED");
+    assert_eq!(answered[0].payload["answeredOnDeviceId"], "phone-1");
+    assert_eq!(
+        answered.last().unwrap().payload["answeredBy"],
+        "automation",
+        "{answered:?}"
+    );
+    drop(wf);
+    let conn = rusqlite::Connection::open(
+        h.base
+            .join("state")
+            .join("workflows")
+            .join("workflows.sqlite"),
+    )
+    .unwrap();
+    let (by, device): (Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT answered_by, answered_on_device_id FROM requirements_runs WHERE run_id = ?1",
+            [&run],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(by.as_deref(), Some("automation"));
+    assert_eq!(device, None);
 }

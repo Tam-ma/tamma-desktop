@@ -479,6 +479,12 @@ impl LaunchEnv {
         // inside an agent session regardless of TTY, and never inherit a user-session secret.
         vars.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
         owned.insert(upper(tamma_core::AGENT_SESSION_ENV));
+        if cfg!(windows) {
+            // A shim's bare `node` is never looked for in the turn's worktree.
+            let key = upper(tamma_core::tool_path::NO_CWD_EXE_SEARCH);
+            vars.insert(key.clone(), "1".into());
+            owned.insert(key);
+        }
         LaunchEnv {
             vars,
             secret_keys,

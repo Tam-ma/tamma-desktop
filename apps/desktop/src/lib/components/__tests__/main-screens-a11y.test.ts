@@ -19,6 +19,7 @@ import { i18n } from "../../i18n/i18n.svelte";
 import type { ChromePlatform, WindowController } from "../../shell/window-chrome.svelte";
 import { SETTINGS_SECTIONS } from "../../settings/pages";
 import { requirements } from "../../requirements/requirements.svelte";
+import { devruns } from "../../devruns/devruns.svelte";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
 import { WELCOME_STEPS } from "../../welcome/discovery";
@@ -83,6 +84,7 @@ describe("main screens: every interactive control is named and tagged", () => {
     daemon.retry = null;
     // Each render talks to a fresh demo daemon.
     requirements.reset();
+    devruns.reset();
   });
   afterEach(() => cleanup());
 
@@ -252,9 +254,12 @@ describe("main screens: every interactive control is named and tagged", () => {
       expect(report(`requirements card (${locale})`, card)).toEqual([]);
 
       const list = screen.getByTestId("nav-ongoing");
-      const row = within(list).getByTestId("nav-ongoing-row");
-      const name = catalog["requirements.openLabel"]
+      const row = within(list)
+        .getAllByTestId("nav-ongoing-row")
+        .find((r) => r.dataset["run"] === "req-demo-1")!;
+      const name = catalog["requirements.openLabelTitled"]
         .replace("{name}", catalog["requirements.name"])
+        .replace("{title}", "Export invoices")
         .replace("{project}", "TammaDesktop")
         .replace("{stage}", catalog["requirements.waitingForYou"]);
       expect(row).toHaveAccessibleName(name);
@@ -273,6 +278,66 @@ describe("main screens: every interactive control is named and tagged", () => {
       expect(within(card).getByTestId("requirements-change-text")).toHaveAccessibleName(catalog["requirements.changeLabel"]);
       expect(within(card).getByTestId("requirements-send-change")).toHaveAccessibleName(catalog["requirements.sendChange"]);
       expect(report(`requirements change (${locale})`, card)).toEqual([]);
+    } finally {
+      i18n.setLocale("en");
+      i18n.setExperimental([]);
+    }
+  });
+
+  // Debugging and test-first coding: the hunt's card (status, stages, evidence, hypotheses,
+  // experiments, the wait's choices), the root cause once found, a commit that needs approval
+  // as an approval card, and both runs in the ongoing list.
+  it.each(["en", "ar"] as const)("debug and coding cards and the ongoing workflows list (%s)", async (locale) => {
+    const catalog = locale === "ar" ? ar : en;
+    if (locale === "ar") i18n.setExperimental(["arabic"]);
+    try {
+      i18n.setLocale(locale);
+      await renderShell();
+      const debugName = catalog["devruns.name.debug"];
+      const cards = () => screen.getAllByTestId("devrun-card");
+      await waitFor(() => expect(cards().length).toBe(2));
+      const hunt = cards().find((c) => c.dataset["kind"] === "debug")!;
+      const coding = cards().find((c) => c.dataset["kind"] === "coding")!;
+      await waitFor(() => expect(within(hunt).getAllByTestId("devrun-hypothesis").length).toBe(2));
+      expect(within(hunt).getByTestId("devrun-status")).toHaveTextContent(catalog["devruns.status.no_root_cause"]);
+      expect(within(hunt).getByTestId("devrun-cancel")).toHaveAccessibleName(catalog["devruns.cancelLabel"].replace("{name}", debugName));
+      expect(within(hunt).getAllByTestId("devrun-experiment").length).toBe(2);
+      expect(within(hunt).getByTestId("devrun-reproduction-toggle")).toHaveAccessibleName(catalog["devruns.reproduction"]);
+      expect(within(hunt).getByTestId("devrun-note")).toHaveAccessibleName(catalog["devruns.moreInfo"]);
+      const choices = within(hunt).getAllByTestId("devrun-choice");
+      expect(choices.map((c) => c.dataset["choice"])).toEqual(["more_info", "escalate"]);
+      expect(choices[0]).toHaveAccessibleName(catalog["devruns.choice.more_info"]);
+      expect(choices[0]).toBeDisabled();
+      expect(report(`debug card (${locale})`, hunt)).toEqual([]);
+
+      // The coding run stopped because its commit needs approval: an approval card.
+      const approval = within(coding).getByTestId("devrun-approval");
+      expect(approval).toHaveTextContent(catalog["devruns.approval.neededTitle"]);
+      expect(within(coding).getByTestId("devrun-tests-written")).toHaveTextContent("3");
+      expect(within(coding).getByTestId("devrun-dismiss")).toHaveAccessibleName(catalog["devruns.dismissLabel"].replace("{name}", catalog["devruns.name.coding"]));
+      expect(report(`coding card (${locale})`, coding)).toEqual([]);
+
+      const list = screen.getByTestId("nav-ongoing");
+      const row = within(list)
+        .getAllByTestId("nav-ongoing-row")
+        .find((r) => r.dataset["run"] === "dbg-demo-1")!;
+      expect(row).toHaveAccessibleName(
+        catalog["requirements.openLabelTitled"]
+          .replace("{name}", debugName)
+          .replace("{title}", "Fix crash on CSV export")
+          .replace("{project}", "TammaDesktop")
+          .replace("{stage}", catalog["requirements.waitingForYou"]),
+      );
+      expect(report(`ongoing workflows with debugging (${locale})`, list)).toEqual([]);
+
+      // More information leads to the root cause, shown in the card.
+      const user = userEvent.setup();
+      await user.type(within(hunt).getByTestId("devrun-note"), "It fails only for invoices from 2019.");
+      await user.click(within(hunt).getAllByTestId("devrun-choice")[0]!);
+      await waitFor(() => expect(within(hunt).getByTestId("devrun-root-cause")).toBeInTheDocument());
+      expect(within(hunt).getByTestId("devrun-root-cause-toggle")).toHaveAccessibleName(catalog["devruns.rootCause"]);
+      expect(within(hunt).queryByTestId("devrun-choice")).toBeNull();
+      expect(report(`debug card with the root cause (${locale})`, hunt)).toEqual([]);
     } finally {
       i18n.setLocale("en");
       i18n.setExperimental([]);

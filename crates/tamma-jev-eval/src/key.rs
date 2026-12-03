@@ -114,7 +114,10 @@ pub fn keychain_scope(state_root: Option<PathBuf>) -> Result<String, String> {
     Ok(keychain_account(root.path()))
 }
 
+/// Reads the key in-process through the OS credential API (the Security framework on macOS),
+/// never by running the `security` tool, so the OS asks the person before handing it over.
 fn read_keychain(state_root: Option<PathBuf>) -> Result<Option<String>, String> {
+    tamma_core::os_keychain::forbid_in_tests(KEYCHAIN_SERVICE);
     let entry = keyring::Entry::new(KEYCHAIN_SERVICE, &keychain_scope(state_root)?)
         .map_err(|_| "OS credential store unavailable".to_owned())?;
     match entry.get_password() {

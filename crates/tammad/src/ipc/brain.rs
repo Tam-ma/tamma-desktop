@@ -89,7 +89,7 @@ pub(crate) async fn dispatch(
             params::<Empty>(raw)?;
             brain.accept_workflow_consent()
         }
-        "brain.configure" => brain.configure(params(raw)?),
+        "brain.configure" => brain.configure_and_register(params(raw)?).await,
         "brain.auth.set_session" => brain.set_session(params(raw)?).await,
         "brain.auth.clear_session" => {
             params::<Empty>(raw)?;
@@ -156,6 +156,12 @@ pub(crate) async fn dispatch(
                     .recorded_brain_completion(id)
                     .map_err(|e| RpcError::new(e.code, e.message))?
                 {
+                    // The server said completed, Tamma's own check did not pass: the run is
+                    // reported as not done, never as completed.
+                    if run["status"] == "completed" && check["verdict"] != "all_done" {
+                        run["server_status"] = json!("completed");
+                        run["status"] = json!("not_done");
+                    }
                     run["completion_check"] = check;
                 }
             }

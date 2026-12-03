@@ -13,6 +13,7 @@ import { DemoConnectors } from "./demo-connectors";
 import { DemoBrain } from "./demo-brain";
 import { DemoProviders } from "./demo-providers";
 import { DemoRequirements } from "./demo-requirements";
+import { DemoDevruns } from "./demo-devruns";
 
 const HOUR = 3_600_000;
 /** The demo host connection id (stands in for the desktop's tammad connection). */
@@ -86,6 +87,7 @@ export class DemoOps {
   private readonly providers: DemoProviders;
   private readonly brain: DemoBrain;
   private readonly requirements: DemoRequirements;
+  private readonly devruns: DemoDevruns;
 
   constructor(
     private readonly state: () => DaemonSnapshot,
@@ -100,6 +102,7 @@ export class DemoOps {
     this.providers = new DemoProviders(now);
     this.brain = new DemoBrain(now);
     this.requirements = new DemoRequirements(now);
+    this.devruns = new DemoDevruns(now);
   }
 
   private makeTerminal(program: string, cwd: string, worktreeId: string | null, holder: number | null): DemoTerminal {
@@ -458,6 +461,12 @@ export class DemoOps {
       case "requirements_route":
       case "requirements_cancel":
         return this.requirements.handle(op);
+      case "devruns_list":
+      case "devruns_get":
+      case "devruns_resume":
+      case "devruns_respond":
+      case "devruns_cancel":
+        return this.devruns.handle(op);
       case "lawh_decisions":
         return this.lawhDecisions(op);
       case "lawh_inbox":

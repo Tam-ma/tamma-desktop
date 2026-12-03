@@ -139,6 +139,96 @@ pub(crate) fn names_criterion(id: &str, text: &str) -> bool {
     criterion_pattern(id).is_some_and(|re| re.is_match(text))
 }
 
+/// The test name a criterion's acceptance test takes by convention: `AC-1` → `ac1`.
+pub(crate) fn criterion_test_prefix(id: &str) -> String {
+    id.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect::<String>()
+        .to_ascii_lowercase()
+}
+
+/// What a plan must say about the approved requirements (`doc`): every acceptance criterion
+/// has an entry in `acceptanceTests` whose test is named with the criterion's id, and no entry
+/// names a criterion the requirements do not have. Each problem is a repairable violation.
+pub(crate) fn plan_acceptance_violations(
+    doc: &str,
+    plan: &Value,
+) -> Vec<crate::documents::Violation> {
+    use crate::documents::Violation;
+    let criteria = acceptance_criteria(doc);
+    if criteria.is_empty() {
+        return Vec::new();
+    }
+    let planned: Vec<(&str, &str)> = plan["acceptanceTests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|e| {
+            (
+                e["criterion"].as_str().unwrap_or_default(),
+                e["test"].as_str().unwrap_or_default(),
+            )
+        })
+        .collect();
+    // An entry names the criterion with exactly its id, or else the one criterion whose id
+    // matches it ignoring case and punctuation (AC-1 and ac1 alike, but never one of AC-1
+    // and AC_1 for the other).
+    let resolve = |id: &str| -> Option<usize> {
+        criteria.iter().position(|c| c.id == id).or_else(|| {
+            let mut loose = criteria
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| criterion_test_prefix(&c.id) == criterion_test_prefix(id));
+            match (loose.next(), loose.next()) {
+                (Some((i, _)), None) => Some(i),
+                _ => None,
+            }
+        })
+    };
+    let mut out = Vec::new();
+    for (index, c) in criteria.iter().enumerate() {
+        let entries: Vec<&(&str, &str)> = planned
+            .iter()
+            .filter(|(id, _)| resolve(id) == Some(index))
+            .collect();
+        if entries.is_empty() {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_MISSING",
+                "/acceptanceTests".into(),
+                format!(
+                    "Acceptance criterion {} has no planned test. Add {{\"criterion\": \"{}\", \"test\": \"{}_…\"}} to acceptanceTests and a task that writes that test.",
+                    c.id,
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        } else if !entries.iter().any(|(_, test)| names_criterion(&c.id, test)) {
+            out.push(Violation::new(
+                "PLAN.ACCEPTANCE_TEST_UNNAMED",
+                "/acceptanceTests".into(),
+                format!(
+                    "The planned test for {} must carry its id in its name, for example {}_….",
+                    c.id,
+                    criterion_test_prefix(&c.id)
+                ),
+                true,
+            ));
+        }
+    }
+    for (i, (id, _)) in planned.iter().enumerate() {
+        if resolve(id).is_none() {
+            out.push(Violation::new(
+                "PLAN.UNKNOWN_CRITERION",
+                format!("/acceptanceTests/{i}/criterion"),
+                format!("The approved requirements have no acceptance criterion {id}."),
+                true,
+            ));
+        }
+    }
+    out
+}
+
 fn number_word(w: &str) -> Option<u32> {
     Some(match w.to_ascii_lowercase().as_str() {
         "a" | "an" | "one" => 1,
@@ -1026,8 +1116,14 @@ pub(crate) fn not_done_message(failed: &[String]) -> String {
 
 /// Holds a run whose completion check did not pass: it waits for the person with a not-done
 /// question instead of completing. The thread, the events and the run's status say
-/// "Not done: <checks>". Returns the message.
-pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) -> Result<String> {
+/// "Not done: <checks>". Returns the Orchestrator's wake-up to dispatch once the transaction
+/// commits ([`crate::orc::run_not_done`]).
+pub(crate) fn hold(
+    tx: &Connection,
+    wf: &WorkflowRow,
+    check: &Value,
+    now: &str,
+) -> Result<Option<String>> {
     let mut failed: Vec<String> = check["checks"]
         .as_array()
         .into_iter()
@@ -1154,8 +1250,7 @@ pub(crate) fn hold(tx: &Connection, wf: &WorkflowRow, check: &Value, now: &str) 
             params![occ, now, wf.workflow_id],
         )?;
     }
-    crate::orc::run_not_done(tx, wf, &message, now)?;
-    Ok(message)
+    crate::orc::run_not_done(tx, wf, &message, now)
 }
 
 fn wf_local_evidence(tx: &Connection, workflow_id: &str) -> Result<Value> {
@@ -1239,6 +1334,74 @@ mod tests {
 
     fn check<'o>(o: &'o Outcome, id: &str) -> &'o std::result::Result<(), String> {
         &o.checks.iter().find(|(c, _)| *c == id).unwrap().1
+    }
+
+    #[test]
+    fn a_plan_maps_every_criterion_to_a_test_named_with_its_id() {
+        let codes = |plan: Value| -> Vec<(String, String)> {
+            plan_acceptance_violations(DOC, &plan)
+                .into_iter()
+                .map(|v| (v.code, v.pointer))
+                .collect()
+        };
+        let mapped = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "ac1_csv_downloads"},
+            {"criterion": "AC-2", "test": "test_ac_2_admins_get_mail"},
+        ]});
+        assert!(codes(mapped).is_empty());
+        // No mapping at all: each criterion is missing its test.
+        assert_eq!(
+            codes(json!({})),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.ACCEPTANCE_TEST_MISSING".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+            ]
+        );
+        // A test not named with its criterion's id, and a criterion the requirements lack.
+        let wrong = json!({"acceptanceTests": [
+            {"criterion": "AC-1", "test": "csv_downloads"},
+            {"criterion": "AC-2", "test": "ac2_mail"},
+            {"criterion": "AC-9", "test": "ac9_pdf"},
+        ]});
+        assert_eq!(
+            codes(wrong),
+            [
+                (
+                    "PLAN.ACCEPTANCE_TEST_UNNAMED".to_owned(),
+                    "/acceptanceTests".to_owned()
+                ),
+                (
+                    "PLAN.UNKNOWN_CRITERION".to_owned(),
+                    "/acceptanceTests/2/criterion".to_owned()
+                ),
+            ]
+        );
+        // Requirements without criteria ask nothing of the plan.
+        assert!(plan_acceptance_violations("# Requirements\n", &json!({})).is_empty());
+        let missing = &plan_acceptance_violations(DOC, &json!({}))[0];
+        assert!(missing.repairable);
+        assert!(
+            missing.message.contains("\"test\": \"ac1_…\""),
+            "{}",
+            missing.message
+        );
+        // Ids that differ only in punctuation stay apart: one entry covers one criterion.
+        let twins = "# Requirements\n\n## Acceptance criteria\n\n- AC-1: A CSV downloads\n- AC_1: A PDF downloads\n";
+        let one = plan_acceptance_violations(
+            twins,
+            &json!({"acceptanceTests": [{"criterion": "AC-1", "test": "ac1_csv"}]}),
+        );
+        assert_eq!(
+            one.iter().map(|v| v.code.as_str()).collect::<Vec<_>>(),
+            ["PLAN.ACCEPTANCE_TEST_MISSING"]
+        );
+        assert!(one[0].message.contains("AC_1"), "{}", one[0].message);
     }
 
     #[test]

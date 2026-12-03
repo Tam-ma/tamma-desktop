@@ -538,14 +538,18 @@ fn hand_off_tools_stay_inside_their_rules() {
 }
 
 #[test]
-fn project_create_makes_a_repository_next_to_the_others_and_registers_it() {
+fn project_create_makes_a_plain_empty_folder_next_to_the_others_and_registers_it() {
     let f = fx();
     let made = turn(&f, "web", "project_create", json!({"title": "Billing"}));
     assert_eq!(made["status"], "completed", "{made}");
     let folder = f.h.base.join("Billing");
-    assert!(folder.join(".git").is_dir());
-    assert!(folder.join("README.md").is_file());
+    // A plain, empty folder: no Git repository, no README, no commit.
+    assert!(folder.is_dir());
+    assert!(!folder.join(".git").exists());
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
     assert_eq!(made["result"]["title"], "Billing");
+    assert!(made["result"].get("commitError").is_none(), "{made}");
+    // It is listed among the projects.
     assert!(f
         .host
         .projects
@@ -553,19 +557,26 @@ fn project_create_makes_a_repository_next_to_the_others_and_registers_it() {
         .unwrap()
         .iter()
         .any(|p| p.workspace_root == std::fs::canonicalize(&folder).unwrap()));
-    // Its first commit either landed or says why not (a missing git identity).
-    let committed = std::process::Command::new("git")
-        .args(["rev-parse", "--verify", "HEAD"])
-        .current_dir(&folder)
-        .output()
-        .unwrap()
-        .status
-        .success();
+    let listed = turn(&f, "web", "project_list", json!({}));
     assert!(
-        committed || made["result"]["commitError"].is_string(),
-        "{made}"
+        listed["result"]["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["title"] == "Billing"),
+        "{listed}"
     );
-    // A folder that exists is refused when it is not asked for by name.
+    // A folder named outright and made on request is plain too.
+    let named = f.h.base.join("Ledger");
+    let out = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Ledger", "workspaceRoot": named, "createWorkspaceRootIfMissing": true}),
+    );
+    assert_eq!(out["status"], "completed", "{out}");
+    assert!(named.is_dir() && !named.join(".git").exists());
+    assert_eq!(std::fs::read_dir(&named).unwrap().count(), 0);
     let again = turn(&f, "web", "project_create", json!({"title": "Billing"}));
     assert_eq!(again["status"], "failed", "{again}");
 }

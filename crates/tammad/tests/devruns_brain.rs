@@ -23,7 +23,9 @@ use tamma_workflows::requirements::RunContext;
 use tammad::{Client, RunningDaemon};
 
 const MARKER: &str = "SENTINEL-devruns-brain";
-const SEAT: &str = "h.e30.s";
+/// A paid seat: debug and coding runs and `desktop-requirements` are full-Brain workflows (a
+/// free seat runs on Lite, which serves only the reference pack).
+const SEAT: &str = "h.eyJzZWF0X3RpZXIiOiJwcm8ifQ.s";
 const REQUEST: &str = "ZEBRA-REQUEST: the CSV export crashes after deploying to Workers";
 
 /// The server's debug and coding policies: the local engine's, behind the mock.
@@ -487,5 +489,80 @@ async fn requirements_that_name_desktop_debug_start_the_hunt_here_with_the_same_
         !disk.windows(MARKER.len()).any(|w| w == MARKER.as_bytes()),
         "the brief reached the disk"
     );
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_gateway_that_answers_not_a_root_leaves_the_run_to_expire_and_nothing_is_sent_again() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    mock.set_dev_policy(Arc::new(Policies));
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let chat = ScriptedChat::new();
+    let agent = ScriptedDevAgent::new();
+    agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "MANGO-REPORT export crashes.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    let d = daemon(&home, &mock, &chat, &agent).await;
+    let mut c = client(&d).await;
+    sign_in(&mut c, &home).await;
+    c.call(
+        "workflow.start",
+        json!({"definition_id": "tamma-ai.issue-to-pr", "project_id": "shop",
+            "title": "Fix crash on export", "brief": REQUEST, "wait": false,
+            "repo_path": home.dir.path().join("shop"), "test_command": ["cargo", "test"],
+            "requirements": {"origin": "issue", "request_id": "issue-13"}}),
+    )
+    .await
+    .unwrap();
+    let req = until!(
+        "the requirements approval",
+        &mut c,
+        &mock,
+        approval(&mut c).await
+    );
+    c.call(
+        "requirements.respond",
+        json!({"run_id": req["run_id"], "wait_id": req["wait"]["wait_id"], "choice": "approve"}),
+    )
+    .await
+    .unwrap();
+    let run = until!("the debug run's question", &mut c, &mock, {
+        approve_worktree(&mut c).await;
+        debug_run(&mut c).await
+    });
+
+    // The gateway cannot cancel this run yet: it answers `not_a_root`. The run still ends
+    // here, cleanly, and the cancel counts as done.
+    mock.inject(
+        "/v1/workflows/cancel",
+        409,
+        tamma_brain_client::protocol::ErrorCode::NotARoot,
+    );
+    let before = mock.count("/v1/workflows/cancel");
+    c.call("devruns.cancel", json!({"run_id": run["run_id"]}))
+        .await
+        .unwrap();
+    let after = c
+        .call("devruns.get", json!({"run_id": run["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(after["status"], "cancelled", "{after}");
+    assert!(after["last_error"].is_null(), "{after}");
+    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1);
+    // The token was forgotten: neither a resume nor a restart sends the cancel again, and
+    // the run is left to expire on Tamma AI.
+    c.call("devruns.resume", json!({})).await.unwrap();
+    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1);
+    d.shutdown().await;
+    let d = daemon(&home, &mock, &chat, &agent).await;
+    let mut c = client(&d).await;
+    c.call("devruns.resume", json!({})).await.unwrap();
+    assert_eq!(mock.count("/v1/workflows/cancel"), before + 1);
+    assert_eq!(mock.dev_runs()[0].3, None, "left to expire there");
     d.shutdown().await;
 }

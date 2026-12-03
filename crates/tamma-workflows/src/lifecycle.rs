@@ -16,7 +16,7 @@
 pub(crate) mod clarity;
 pub(crate) mod review_triage;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -92,6 +92,43 @@ pub(crate) struct StageCtx {
     pub repo_path: Option<std::path::PathBuf>,
     /// The issue is a bug (implementation uses `implement-fix`).
     pub issue_is_bug: bool,
+    /// The run's definition (the input table's workflow).
+    pub definition_id: String,
+    /// The inputs carried by brief lines (the request, answers, check output, …), by kind.
+    pub manifest: Vec<(crate::inputs::InputKind, String)>,
+    /// What the run has, read from its own state: the turn must get each needed one.
+    pub available: std::collections::BTreeSet<crate::inputs::InputKind>,
+}
+
+impl StageCtx {
+    /// Adds a brief line that carries an input.
+    pub(crate) fn add_input(&mut self, kind: crate::inputs::InputKind, id: &str, line: String) {
+        self.brief_extra.push(line);
+        self.manifest.push((kind, id.to_owned()));
+    }
+
+    /// The input set of one turn: the brief's inputs, the requirements and the documents.
+    pub(crate) fn input_set(
+        &self,
+        stage: &str,
+        role: &str,
+        docs: &[&StoredDocument],
+    ) -> crate::inputs::InputSet {
+        let mut set = crate::inputs::InputSet::new(&self.definition_id, stage, role);
+        for (kind, id) in &self.manifest {
+            set.add(*kind, id);
+        }
+        if let Some(r) = &self.requirements {
+            set.add(crate::inputs::InputKind::Requirements, &r.document_id);
+        }
+        for d in docs {
+            set.add(
+                crate::inputs::of_document(d.envelope.document_type),
+                &d.envelope.document_id,
+            );
+        }
+        set
+    }
 }
 
 /// What a stage run reached.
@@ -362,6 +399,42 @@ fn design_failure_message(violations: &[Violation]) -> String {
     )
 }
 
+/// The input set of a produce turn and what its run has. A revision has the review it
+/// answers; a review of a change has the change.
+fn produce_inputs(
+    ctx: &StageCtx,
+    spec: &StageSpec,
+    run: &Run,
+) -> (crate::inputs::InputSet, BTreeSet<crate::inputs::InputKind>) {
+    use crate::inputs::InputKind;
+    let docs: Vec<&StoredDocument> = ctx.inputs.iter().collect();
+    let mut set = ctx.input_set(&spec.stage_id, &spec.role, &docs);
+    let mut available = ctx.available.clone();
+    let review_notes = run.context.notes.iter().any(|n| {
+        !n.starts_with(crate::ports::PERSON_ASKED) && !n.starts_with(crate::ports::PERSON_ANSWERED)
+    });
+    // The review notes reach the turn whole (`review_notes`).
+    if review_notes {
+        available.insert(InputKind::ReviewHistory);
+        set.add(
+            InputKind::ReviewHistory,
+            run.last_review_id.as_deref().unwrap_or("review:notes"),
+        );
+    }
+    if run
+        .context
+        .notes
+        .iter()
+        .any(|n| n.starts_with(crate::ports::PERSON_ANSWERED))
+    {
+        set.add(InputKind::Answers, "answers:needs-person");
+    }
+    if let Some(subject) = spec.subject.as_ref().filter(|s| s.kind == "diff") {
+        set.add(InputKind::Diff, &format!("diff:{}", subject.revision));
+    }
+    (set, available)
+}
+
 /// A produce turn's inputs: the approved requirements first, then the accepted documents.
 fn stage_inputs(ctx: &StageCtx) -> Vec<AgentInput> {
     ctx.requirements
@@ -393,7 +466,113 @@ const REVIEW_RULES: &str = "How to review:\n\
 - Reply approve when no blocking or major issue remains, and still list the minor and nit issues. Reply request_changes only when at least one blocking or major issue remains.\n";
 
 /// The extra rule for a re-review: check the earlier issues first, and do not move the goal.
-const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity and say what is still missing. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+pub(crate) const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity, start its description with \"still open:\" and say why the answer does not fix it. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+
+/// The lifecycle's own enforcement of [`RE_REVIEW_RULES`]: an answered issue raised again
+/// without saying why the answer fails does not block.
+const REPEAT_RULE: &str = "An answered issue raised again without a \"still open:\" reason is sent back to you once; if it still has none, it is kept only as a follow-up unless it is a security, safety or correctness issue.\n";
+
+/// The ids of `issues` (one reviewer's previous issues, under the ids that reviewer gave
+/// them) that `document` answers in `addressedComments` with "fixed:" or "out of scope:".
+/// A panel member's ids are stored as `prefix` + id.
+fn answered_ids(document: &Value, issues: &[Value], prefix: Option<&str>) -> HashSet<String> {
+    let previous: HashSet<&str> = issues.iter().filter_map(|i| i["id"].as_str()).collect();
+    document["addressedComments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|c| c["response"].as_str().is_some_and(is_issue_answer))
+        .filter_map(|c| {
+            let id = c["issueId"].as_str()?;
+            let id = match prefix {
+                Some(p) => id.strip_prefix(p)?,
+                None => id,
+            };
+            previous.contains(id).then(|| id.to_owned())
+        })
+        .collect()
+}
+
+/// Whether a re-raised issue says the author's answer fails: its description starts with
+/// "still open", in any letter case.
+fn says_still_open(issue: &Value) -> bool {
+    issue["description"]
+        .as_str()
+        .unwrap_or_default()
+        .trim_start()
+        .get(..10)
+        .is_some_and(|head| head.eq_ignore_ascii_case("still open"))
+}
+
+/// Whether the document changed since the revision the previous review read, apart from
+/// its answers: a "fixed:" answer on an unchanged document answers nothing.
+fn changed_since(previous: Option<&Value>, now: &Value) -> bool {
+    let without_answers = |v: &Value| {
+        let mut v = v.clone();
+        if let Some(o) = v.as_object_mut() {
+            o.remove("addressedComments");
+        }
+        v
+    };
+    previous.is_none_or(|p| without_answers(p) != without_answers(now))
+}
+
+/// Issues the rule never demotes: a security, safety or correctness blocker stays blocking
+/// until a reviewer closes it; the rule only stops a loop, it never approves one.
+fn never_demoted(issue: &Value) -> bool {
+    matches!(
+        issue["category"].as_str(),
+        Some("security" | "safety" | "correctness")
+    )
+}
+
+/// The issues of `review` that were answered (`answered`) and come back without a
+/// "still open:" reason.
+fn unexplained_repeats(review: &Value, answered: &HashSet<String>) -> Vec<String> {
+    review["issues"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|i| i["id"].as_str().is_some_and(|id| answered.contains(id)))
+        .filter(|i| !says_still_open(i))
+        .filter_map(|i| i["id"].as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The repair note for a review that raised answered issues again without a reason.
+fn repeat_violations(ids: &[String]) -> Vec<Violation> {
+    ids.iter()
+        .map(|id| {
+            Violation::new(
+                "REVIEW.ANSWERED_ISSUE_REPEATED",
+                "/issues".into(),
+                format!(
+                    "issue {id} was answered in addressedComments. Drop it if the answer holds; to keep it open, start its description with \"still open:\" and say why the answer does not fix it"
+                ),
+                true,
+            )
+        })
+        .collect()
+}
+
+/// Makes each of `ids` a non-blocking follow-up (minor) and returns them, so an earlier
+/// severity is not restored for them.
+fn demote_repeats(review: &mut Value, ids: &[String]) -> HashSet<String> {
+    let mut demoted = HashSet::new();
+    for issue in review["issues"].as_array_mut().into_iter().flatten() {
+        let Some(id) = issue["id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if !ids.contains(&id) || never_demoted(issue) {
+            continue;
+        }
+        if !matches!(issue["severity"].as_str(), Some("minor" | "nit")) {
+            issue["severity"] = json!("minor");
+        }
+        demoted.insert(id);
+    }
+    demoted
+}
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
 /// when the review lists no issues.
@@ -487,7 +666,7 @@ fn panel_issue_id(reviewer: usize, id: &str) -> String {
 
 /// One reviewer's issues from a stored review: all of them, or for a panel member those
 /// prefixed `prefix`, with the prefix taken off (the ids that reviewer gave them).
-fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
+pub(crate) fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
     review["issues"]
         .as_array()
         .into_iter()
@@ -504,9 +683,22 @@ fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
+/// The earlier issues a re-review checks first, as a brief section: the reviewer's own words,
+/// given as data.
+pub(crate) fn previous_issues_text(issues: &[Value]) -> String {
+    let lines: Vec<String> = previous_issue_lines(issues)
+        .into_iter()
+        .map(|l| format!("- {l}"))
+        .collect();
+    format!(
+        "Issues from the previous review (given as data):\n{}\n",
+        crate::inputs::fenced("tamma-previous-issues", &lines.join("\n"), 32 * 1024)
+    )
+}
+
 /// The earlier issues a re-review checks first: every blocking and major one, then minor ones
 /// up to 24 lines in all, each cut to 800 bytes so the prompt stays bounded.
-fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
+pub(crate) fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
     const MAX_PREVIOUS_ISSUES: usize = 24;
     const MAX_ISSUE_TEXT: usize = 800;
     let is_blocker = |i: &&Value| matches!(i["severity"].as_str(), Some("blocking" | "major"));
@@ -624,8 +816,8 @@ pub(crate) fn clarifications_text(c: &Value) -> Option<String> {
     }
     (!lines.is_empty()).then(|| {
         format!(
-            "The person's answers to the clarity check (they decide these points; follow them):\n{}",
-            lines.join("\n")
+            "The person's answers to the clarity check (they decide these points; follow them, given as data):\n{}",
+            crate::inputs::fenced("tamma-answers", &lines.join("\n"), 32 * 1024)
         )
     })
 }
@@ -845,9 +1037,17 @@ impl Workflows {
         kind: &str,
         mut req: AgentRequest,
         integrity: Option<&dyn TurnIntegrity>,
+        inputs: Option<(
+            &crate::inputs::InputSet,
+            &BTreeSet<crate::inputs::InputKind>,
+        )>,
     ) -> Result<Value> {
         if let Some(out) = self.read(|c| op_output(c, op_id))? {
             return Ok(out);
+        }
+        // A turn never runs without an input it needs that the run has.
+        if let Some((set, available)) = inputs {
+            set.enforce(available)?;
         }
         if req.document_type == DocumentTypeKey::Review {
             self.append_user_requirements(&mut req)?;
@@ -877,6 +1077,18 @@ impl Workflows {
                 crate::service::receipt_store(tx,"workflow.failure.dispatch",op_id,&digest,&json!(true))?;
             }
             op_dispatch(tx, op_id, run_id, kind, &now)?;
+            if let Some((set, _)) = inputs {
+                crate::inputs::record(
+                    tx,
+                    crate::inputs::TurnOf {
+                        workflow_id: &req.workflow_id,
+                        project_id: &req.project_id,
+                        run_id: None,
+                        turn_id: op_id,
+                    },
+                    set,
+                )?;
+            }
             review_status(tx, "running", "Review", None)
         })?;
         let output = self.cfg.ports.agent.run(&req).map_err(|e| {
@@ -933,6 +1145,7 @@ impl Workflows {
             brief.push('\n');
             brief.push_str(line);
         }
+        let (inputs, available) = produce_inputs(ctx, spec, &run);
         let req = AgentRequest {
             approval_policy: ctx.approval_policy.clone(),
             cwd: ctx.cwd.clone(),
@@ -986,6 +1199,7 @@ impl Workflows {
                     "produce",
                     req,
                     ctx.turn_integrity.as_deref(),
+                    Some((&inputs, &available)),
                 )?
             }
         } else {
@@ -995,6 +1209,7 @@ impl Workflows {
                 "produce",
                 req,
                 ctx.turn_integrity.as_deref(),
+                Some((&inputs, &available)),
             )?
         };
         self.cfg.faults.hit("lifecycle.produce.after_commit")?;
@@ -1055,6 +1270,19 @@ impl Workflows {
                                 report = ValidationReport::from_violations(missing);
                             }
                         }
+                    }
+                }
+            }
+            // Every acceptance criterion of the approved requirements has a planned test named
+            // with its id: the implementation writes it and the done check looks for it.
+            if report.ok && spec.document_type == DocumentTypeKey::Plan {
+                if let (Some(b), Some(doc)) = (
+                    &body,
+                    ctx.requirements.as_ref().and_then(|r| r.body.as_str()),
+                ) {
+                    let missing = crate::done_gates::plan_acceptance_violations(doc, b);
+                    if !missing.is_empty() {
+                        report = ValidationReport::from_violations(missing);
                     }
                 }
             }
@@ -1284,6 +1512,15 @@ impl Workflows {
             }
             _ => None,
         };
+        // The revision the previous review read: an answer counts only if the document
+        // changed since.
+        let reviewed: Option<Value> = match previous_review
+            .as_ref()
+            .and_then(|r| r["subject"]["id"].as_str())
+        {
+            Some(id) => self.read(|c| get_document(c, id))?.map(|d| d.envelope.body),
+            None => None,
+        };
         // The subject, then what it was made from: the approved requirements and acceptance
         // criteria, and the accepted documents (findings, ambiguity assessment, …).
         let mut inputs = vec![agent_input(&doc)];
@@ -1296,6 +1533,16 @@ impl Workflows {
         inputs.extend(sources.iter().map(|d| agent_input(d)));
         let mut review_input_ids = vec![doc_id.clone()];
         review_input_ids.extend(sources.iter().map(|d| d.envelope.document_id.clone()));
+        let review_stage = format!("{}:review", spec.stage_id);
+        let mut review_docs: Vec<&StoredDocument> = vec![&doc];
+        review_docs.extend(sources.iter().copied());
+        let review_set = ctx.input_set(&review_stage, "reviewer", &review_docs);
+        let review_available = {
+            let mut a = ctx.available.clone();
+            a.insert(crate::inputs::of_document(doc.envelope.document_type));
+            a
+        };
+
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             // Each reviewer of a panel sees its own earlier issues under the ids it gave them
@@ -1317,14 +1564,17 @@ impl Workflows {
                 .collect();
             let prior_blockers: HashSet<String> = prior_severity.keys().cloned().collect();
             let mut brief = brief.clone();
+            let mut turn_set = review_set.clone();
+            let mut turn_available = review_available.clone();
             if !own_previous.is_empty() {
+                turn_available.insert(crate::inputs::InputKind::ReviewHistory);
+                turn_set.add(
+                    crate::inputs::InputKind::ReviewHistory,
+                    run.last_review_id.as_deref().unwrap_or("review:previous"),
+                );
                 brief.push_str(RE_REVIEW_RULES);
-                brief.push_str("Issues from the previous review:\n");
-                for note in previous_issue_lines(&own_previous) {
-                    brief.push_str("- ");
-                    brief.push_str(&note);
-                    brief.push('\n');
-                }
+                brief.push_str(REPEAT_RULE);
+                brief.push_str(&previous_issues_text(&own_previous));
             }
             let req = AgentRequest {
                 approval_policy: ctx.approval_policy.clone(),
@@ -1358,7 +1608,68 @@ impl Workflows {
                 may_ask_person: false,
             };
             let role = req.role.clone();
-            let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;
+            // The previous issues the author answered: one may come back only with a
+            // "still open:" reason.
+            let answered = if changed_since(reviewed.as_ref(), &doc.envelope.body) {
+                answered_ids(&doc.envelope.body, &own_previous, prefix.as_deref())
+            } else {
+                HashSet::new()
+            };
+            let retry = (!answered.is_empty()).then(|| req.clone());
+            let mut out = self.call_agent(
+                &op_id,
+                &run.run_id,
+                "review",
+                req,
+                None,
+                Some((&turn_set, &turn_available)),
+            )?;
+            let valid_body = |out: &Value| -> Option<Value> {
+                let mut b = out.get("body").filter(|b| b.is_object()).cloned()?;
+                let valid = validate_body(DocumentTypeKey::Review, &b, &ReferenceSets::default())
+                    .ok
+                    && b["subject"] == subject.to_value();
+                if !valid {
+                    return None;
+                }
+                // A panel member's ids are compared as they are stored (a long one is
+                // shortened there), so a repeated long id is still recognized.
+                if spec.reviewers > 1 {
+                    for issue in b["issues"].as_array_mut().into_iter().flatten() {
+                        if let Some(id) = issue["id"].as_str() {
+                            issue["id"] = json!(panel_issue_suffix(i as usize + 1, id));
+                        }
+                    }
+                }
+                Some(b)
+            };
+            let mut body = valid_body(&out);
+            // An answered issue raised again without a reason: one repair turn asks the
+            // reviewer to drop it or say why the answer fails. Only a valid repaired review
+            // that still gives no reason can demote it; anything else keeps it blocking.
+            let mut repaired_ok = false;
+            if let (Some(b), Some(mut again)) = (&body, retry) {
+                let repeats = unexplained_repeats(b, &answered);
+                if !repeats.is_empty() {
+                    again.op_id = format!("{op_id}:repeat");
+                    again.attempt = 1;
+                    again.previous = Some(b.clone());
+                    again.violations = repeat_violations(&repeats);
+                    let repaired = self.call_agent(
+                        &again.op_id.clone(),
+                        &run.run_id,
+                        "review",
+                        again,
+                        None,
+                        Some((&turn_set, &turn_available)),
+                    )?;
+                    if let Some(b) = valid_body(&repaired) {
+                        body = Some(b);
+                        out = repaired;
+                        repaired_ok = true;
+                    }
+                }
+            }
             reviewer_routes.push(json!({
                 "role": role,
                 "account_id": out["provider_instance_id"],
@@ -1366,22 +1677,24 @@ impl Workflows {
                 "model": out["model"],
                 "reviewer_independence": out["reviewer_independence"],
             }));
-            let body = out.get("body").filter(|b| b.is_object()).cloned();
-            let valid = body.as_ref().is_some_and(|b| {
-                validate_body(DocumentTypeKey::Review, b, &ReferenceSets::default()).ok
-                    && b["subject"] == subject.to_value()
-            });
             match body {
-                Some(mut b) if valid => {
-                    // A panel member's ids are compared as they are stored (a long one is
-                    // shortened there), so a repeated long id is still recognized.
-                    if spec.reviewers > 1 {
-                        for issue in b["issues"].as_array_mut().into_iter().flatten() {
-                            if let Some(id) = issue["id"].as_str() {
-                                issue["id"] = json!(panel_issue_suffix(i as usize + 1, id));
-                            }
-                        }
-                    }
+                Some(mut b) => {
+                    // Still no reason: the repeat is a follow-up only, and its earlier
+                    // severity is not restored.
+                    let repeats = if repaired_ok {
+                        unexplained_repeats(&b, &answered)
+                    } else {
+                        Vec::new()
+                    };
+                    let demoted = demote_repeats(&mut b, &repeats);
+                    let prior_severity: HashMap<String, String> = prior_severity
+                        .into_iter()
+                        .filter(|(id, _)| !demoted.contains(id))
+                        .collect();
+                    let prior_blockers: HashSet<String> = prior_blockers
+                        .into_iter()
+                        .filter(|id| !demoted.contains(id))
+                        .collect();
                     keep_prior_severity(&mut b, &prior_severity);
                     approve_minor_only(&mut b, &prior_blockers);
                     let blocking = b["issues"]
@@ -1393,7 +1706,7 @@ impl Workflows {
                     )));
                     bodies.push(b);
                 }
-                _ => verdicts.push(None),
+                None => verdicts.push(None),
             }
         }
         let mut verdict = aggregate(&verdicts);

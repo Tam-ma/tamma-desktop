@@ -91,6 +91,28 @@
       <dt class="text-muted">{i18n.t("tammaAi.registered")}</dt>
       <dd data-testid="tamma-ai-registered" data-linked={account.linked}>{account.linked ? i18n.t("tammaAi.linked") : i18n.t("tammaAi.notLinked")}</dd>
     </dl>
+    {#if paid}
+      <!-- The engine a paid seat's new runs use; a free seat always uses Lite. -->
+      {@const choosable = account.signedIn && st.engineChoosable}
+      <div class="flex flex-col gap-1.5" data-testid="tamma-ai-engine" data-engine={st.engine} data-choice={st.engineChoice}>
+        <span id="prefs-tamma-ai-engine" class="text-xs text-muted">{i18n.t("tammaAi.engine")}</span>
+        <div class="seg self-start" role="radiogroup" aria-labelledby="prefs-tamma-ai-engine">
+          {#each ["full", "lite"] as const as engine (engine)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={choosable ? st.engineChoice === engine : st.engine === engine}
+              disabled={!choosable || tammaAi.busy}
+              onclick={() => tammaAi.setEngine(engine)}
+              data-testid={`tamma-ai-engine-${engine}`}>{i18n.t(`tammaAi.engine.${engine}`)}</button
+            >
+          {/each}
+        </div>
+        <p class="text-xs text-muted" data-testid="tamma-ai-engine-note">
+          {#if choosable}{i18n.t("tammaAi.engine.body")}{:else if account.signedIn}{i18n.t("tammaAi.engine.freeOnly")}{:else}{i18n.t("tammaAi.engine.signedOut")}{/if}
+        </p>
+      </div>
+    {/if}
     <!-- Technical identifiers: useful for support and self-hosting, out of the way otherwise. -->
     <details class="text-xs" data-testid="tamma-ai-advanced">
       <summary class="cursor-pointer select-none text-muted" aria-label={i18n.t("tammaAi.advanced")} data-testid="tamma-ai-advanced-toggle">{i18n.t("tammaAi.advanced")}</summary>
@@ -130,6 +152,9 @@
         <button type="button" class="btn btn-sm self-start" onclick={() => tammaAi.cancelSignIn()} data-testid="tamma-ai-sign-in-cancel"><Icon name="x" size={13} />{i18n.t("tammaAi.signIn.cancel")}</button>
       {:else if account.signedIn}
         <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
+        {#if account.engine}
+          <p class="text-xs" data-testid="tamma-ai-engine-in-use" data-engine={account.engine}>{i18n.t("tammaAi.engine.inUse", { engine: i18n.t(`tammaAi.engine.name.${account.engine}`) })}</p>
+        {/if}
         {#if !st.entitled}
           <p class="text-xs text-warn" data-testid="tamma-ai-not-entitled">{i18n.t("tammaAi.notEntitled")}</p>
         {/if}
@@ -212,6 +237,10 @@
       {@const allDone = !runBlocked && isCompletionAllDone(completion)}
       {@const completionNotFinished = !runBlocked && completion?.verdict === "not_finished"}
       {@const completionReadyToMerge = !runBlocked && completion?.verdict === "ready_to_merge"}
+      <!-- The server saying "completed" is not done: until Tamma's own check is recorded it is
+           shown as not checked yet, never as completed. -->
+      {@const unchecked = !completion && (run.status === "completed" || run.status === "done")}
+      {@const failedChecks = (completion?.checks ?? []).filter((c) => !c.ok).map((c) => c.id)}
       <div class="flex flex-col gap-2 rounded-md border border-border bg-surface-2 p-2.5 text-xs" aria-live="polite" data-testid="tamma-ai-run-status">
         <div class="flex flex-wrap items-center gap-2">
           <span class="font-semibold">{i18n.t("tammaAi.run.statusHeading")}</span>
@@ -221,18 +250,24 @@
             data-status={allDone
               ? "done"
               : completionNotFinished
-                ? "not_finished"
+                ? "not_done"
                 : completionReadyToMerge
                   ? "ready_to_merge"
-                  : run.status}
+                  : unchecked
+                    ? "unchecked"
+                    : run.status}
           >
             {allDone
               ? i18n.t("tammaAi.run.status.done")
               : completionNotFinished
-                ? i18n.t("tammaAi.run.status.not_finished")
+                ? failedChecks.length > 0
+                  ? i18n.t("tammaAi.run.status.notDoneChecks", { checks: failedChecks.join(", ") })
+                  : i18n.t("tammaAi.run.status.not_done")
                 : completionReadyToMerge
                   ? i18n.t("completion.readyToMerge")
-                  : i18n.t(runStatusKey(run.status) as MessageKey)}
+                  : unchecked
+                    ? i18n.t("tammaAi.run.status.unchecked")
+                    : i18n.t(runStatusKey(run.status) as MessageKey)}
           </span>
         </div>
         {#if completion && (!runBlocked || completion.verdict === "not_finished")}

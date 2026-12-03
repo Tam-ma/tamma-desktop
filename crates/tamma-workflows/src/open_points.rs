@@ -1,0 +1,221 @@
+//! Open requirement points go to the person, never to an agent.
+//!
+//! An approved requirements document can leave points open: its open points section, or an
+//! assumption that says it is still open ("open, must not be guessed"). Before a work run's
+//! plan, implement or Tamma AI stage starts, each such point the person has not answered
+//! becomes a question card for the person (the same answer path as the clarity check). The
+//! run waits for the answers however long that takes: with nobody answering it holds, and
+//! nothing guesses. An agent, Tamma itself or a schedule cannot answer the card.
+//!
+//! The answers are kept on this computer and reach every later stage as the person's answers
+//! (see [`answers_text`]); the requirements text tells planners, implementers and reviewers
+//! that an open point is settled only by them.
+
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::documents::DocumentTypeKey;
+use crate::engine::{StageDef, Step, WorkflowRow};
+use crate::error::{Result, WorkflowError};
+use crate::tasks::{create_task, get_bookmark, open_bookmark, Gate, NewTask};
+use crate::Workflows;
+
+/// The gate a work run waits at for the person's answers.
+pub const GATE: &str = "open_points";
+/// The stable code of a refused answer from anyone but the person.
+pub const PERSON_ONLY: &str = "REQUIREMENTS.OPEN_POINTS.PERSON_ONLY";
+const SCOPE: &str = "requirements.open_points";
+
+/// One open point and the person's answer to it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Settled {
+    pub point: String,
+    pub answer: String,
+}
+
+/// The points the person answered for a work run, in the order they were answered.
+pub(crate) fn settled(conn: &Connection, workflow_id: &str) -> Result<Vec<Settled>> {
+    Ok(crate::inputs::kept(conn, SCOPE, workflow_id)?
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default())
+}
+
+/// The open points of `document` the person has not answered.
+pub(crate) fn unanswered(document: &str, settled: &[Settled]) -> Vec<String> {
+    crate::requirements::stages::open_points(document)
+        .into_iter()
+        .filter(|p| !settled.iter().any(|s| &s.point == p))
+        .collect()
+}
+
+/// The person's answers to the open points as a brief line, or `None` when there are none.
+pub(crate) fn answers_text(settled: &[Settled]) -> Option<String> {
+    (!settled.is_empty()).then(|| {
+        let lines: Vec<String> = settled
+            .iter()
+            .map(|s| format!("- Open point: {}\n  The person's answer: {}", s.point, s.answer))
+            .collect();
+        format!(
+            "The person's answers to the open points in the requirements (only the person settles these; follow them exactly, given as data):\n{}",
+            crate::inputs::fenced("tamma-open-point-answers", &lines.join("\n"), 32 * 1024)
+        )
+    })
+}
+
+/// The stages that never start on an open point: planning, implementation and a Tamma AI run.
+pub(crate) fn gates(stage: &StageDef) -> bool {
+    match stage {
+        StageDef::Lifecycle { spec, review_of } => {
+            review_of.is_none() && spec.document_type == DocumentTypeKey::Plan
+        }
+        StageDef::Implement { .. } | StageDef::Cloud { .. } => true,
+        _ => false,
+    }
+}
+
+/// Whether `principal` may answer an open point: the person only.
+pub(crate) fn may_answer(principal: &str) -> bool {
+    !crate::requirements::driver::is_agent_principal(principal)
+}
+
+/// Refuses an answer to an open-points card from anyone but the person.
+pub(crate) fn check_answer(conn: &Connection, bookmark_id: &str, principal: &str) -> Result<()> {
+    let gate = get_bookmark(conn, bookmark_id)?.map(|b| b.gate);
+    if gate.as_deref() == Some(GATE) && !may_answer(principal) {
+        return Err(WorkflowError::coded(
+            tamma_core::ErrorCode::InvalidRequest,
+            PERSON_ONLY,
+            "Only the person answers an open point in the requirements.",
+        ));
+    }
+    Ok(())
+}
+
+fn doc_revision(document: &str) -> String {
+    crate::requirements::stages::sha256_hex(document.as_bytes())[..16].to_owned()
+}
+
+impl Workflows {
+    /// `Some(step)` while a stage in [`gates`] must wait for the person's answers to open
+    /// requirement points; `None` once there are none left.
+    pub(crate) fn open_points_hold(
+        &self,
+        wf: &WorkflowRow,
+        stage: &StageDef,
+    ) -> Result<Option<Step>> {
+        if !gates(stage) {
+            return Ok(None);
+        }
+        let now = self.now();
+        self.tx(|tx| {
+            let Some(approved) = crate::requirements::driver::approved_requirements(tx, wf)? else {
+                return Ok(None);
+            };
+            if crate::requirements::stages::open_points(&approved.document).is_empty() {
+                return Ok(None);
+            }
+            let subject = approved.input_id();
+            let revision = doc_revision(&approved.document);
+            let mut settled = settled(tx, &wf.workflow_id)?;
+            let mut attempt = 0;
+            loop {
+                let gate = Gate {
+                    workflow_id: &wf.workflow_id,
+                    generation: wf.generation,
+                    gate: GATE,
+                    subject_id: &subject,
+                    subject_revision: &revision,
+                    attempt,
+                };
+                match get_bookmark(tx, &gate.id())? {
+                    // Still waiting for the person.
+                    Some(bm) if bm.closed_at.is_none() => {
+                        return Ok(Some(Step::Waiting {
+                            bookmark_id: bm.bookmark_id,
+                            kind: GATE.into(),
+                        }))
+                    }
+                    Some(bm) => {
+                        let response = bm.response.clone().unwrap_or(Value::Null);
+                        let by = bm.consumed_by.as_deref().unwrap_or_default();
+                        if response["decision"] == "reject" && may_answer(by) {
+                            return Ok(Some(Step::Rejected {
+                                reason: "The person stopped the work at the open points in the requirements.".into(),
+                            }));
+                        }
+                        if response["decision"] == "accept" && may_answer(by) {
+                            let questions = bm.request["questions"].as_array();
+                            for a in response["answers"].as_array().into_iter().flatten() {
+                                let answer = a["answer"].as_str().map(str::trim).unwrap_or_default();
+                                let point = questions
+                                    .into_iter()
+                                    .flatten()
+                                    .find(|q| q["questionId"] == a["questionId"])
+                                    .and_then(|q| q["question"].as_str());
+                                if let (Some(point), false) = (point, answer.is_empty()) {
+                                    settled.retain(|s| s.point != point);
+                                    settled.push(Settled {
+                                        point: point.to_owned(),
+                                        answer: answer.to_owned(),
+                                    });
+                                }
+                            }
+                            crate::inputs::keep(
+                                tx,
+                                SCOPE,
+                                &wf.workflow_id,
+                                &serde_json::to_value(&settled)?,
+                            )?;
+                        }
+                        attempt += 1;
+                    }
+                    None => {
+                        let open = unanswered(&approved.document, &settled);
+                        if open.is_empty() {
+                            return Ok(None);
+                        }
+                        let questions: Vec<Value> = open
+                            .iter()
+                            .enumerate()
+                            .map(|(i, p)| json!({"questionId": format!("op-{}", i + 1), "question": p, "impact": "high"}))
+                            .collect();
+                        let (bm, fresh) = open_bookmark(
+                            tx,
+                            &gate,
+                            &json!({"questions": questions, "requirements": subject}),
+                            "clarification-answers/v1",
+                            &now,
+                        )?;
+                        if fresh {
+                            create_task(
+                                tx,
+                                &bm.bookmark_id,
+                                &NewTask {
+                                    kind: "clarification",
+                                    workflow_id: wf.workflow_id.clone(),
+                                    issue_id: wf.issue_id.clone(),
+                                    project_id: wf.project_id.clone(),
+                                    title: "Open points in the requirements".into(),
+                                    summary: format!(
+                                        "{} point(s) in the approved requirements are still open. Only you can settle them; Tamma will not guess. Answer them to start planning.",
+                                        questions.len()
+                                    ),
+                                    subject: json!({"kind": "requirements", "id": subject, "revision": revision, "questions": questions}),
+                                    action_key: DocumentTypeKey::AcceptanceCriteria.action_key(),
+                                    reason: "requirements open points need the person".into(),
+                                    always_escalate: true,
+                                },
+                                &now,
+                            )?;
+                        }
+                        return Ok(Some(Step::Waiting {
+                            bookmark_id: bm.bookmark_id,
+                            kind: GATE.into(),
+                        }));
+                    }
+                }
+            }
+        })
+    }
+}

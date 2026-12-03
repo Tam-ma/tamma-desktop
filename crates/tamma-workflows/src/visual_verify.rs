@@ -1469,8 +1469,23 @@ impl Workflows {
                 .filter(|v: &Vec<String>| !v.is_empty());
 
         let ui_detection = inspect_root.map(detect_project_ui).unwrap_or_default();
-        let plan_requested =
-            plan_requests_visual_verify(&plan, test_spec.as_ref(), wf.params["brief"].as_str());
+        // What was asked: the brief and the approved requirements (an acceptance criterion
+        // may ask for the screen check the plan left out).
+        let asked = {
+            let approved = self
+                .read(|c| crate::requirements::driver::approved_requirements(c, wf))?
+                .map(|a| a.text());
+            [wf.params["brief"].as_str().map(str::to_owned), approved]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let plan_requested = plan_requests_visual_verify(
+            &plan,
+            test_spec.as_ref(),
+            Some(asked.as_str()).filter(|a| !a.is_empty()),
+        );
 
         let should_run = match mode {
             VisualVerifyMode::Disabled => false,

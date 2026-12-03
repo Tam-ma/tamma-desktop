@@ -6,6 +6,7 @@ import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import { daemon } from "../../stores/daemon.svelte";
 import { ui } from "../../stores/ui.svelte";
+import { addProjectDialog } from "../../shell/new-project.svelte";
 import type { EventSink } from "../../ipc/transport";
 
 let deliver: EventSink;
@@ -18,6 +19,7 @@ beforeEach(async ({ task }) => {
     item: (index: number) => index === 0 ? rect : null,
   }));
   localStorage.clear();
+  addProjectDialog.open = false;
   ui.load();
   ui.closeView();
   vi.spyOn(navigator, "userAgent", "get").mockReturnValue(mac ? "Macintosh" : "Windows");
@@ -43,7 +45,14 @@ beforeEach(async ({ task }) => {
   await tick();
 });
 
-afterEach(() => { cleanup(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); vi.restoreAllMocks(); addProjectDialog.open = false; });
+
+/** The sidebar and the palette open the Add project dialog; its Local folder option picks a folder. */
+async function pickInDialog() {
+  const dialog = await screen.findByTestId("add-project-dialog");
+  expect(within(dialog).getByTestId("add-project-tab-folder")).toHaveAttribute("aria-pressed", "true");
+  await userEvent.click(within(dialog).getByRole("button", {name: "Add a project folder"}));
+}
 
 it.each(["title", "sidebar plus", "sidebar empty", "empty chat", "welcome", "shortcut", "palette", "File", "drop", "macOS shortcut", "macOS menu"])("adds and selects through %s", async (entry) => {
   const button = (name: string) => screen.getByRole("button", { name });
@@ -51,9 +60,10 @@ it.each(["title", "sidebar plus", "sidebar empty", "empty chat", "welcome", "sho
     case "title":
       await userEvent.click(button("No project"));
       await userEvent.click(await screen.findByRole("menuitem", {name: "Add project…"}));
+      await pickInDialog();
       break;
-    case "sidebar plus": await userEvent.click(button("Add project…")); break;
-    case "sidebar empty": await userEvent.click(button("Add project")); break;
+    case "sidebar plus": await userEvent.click(button("Add project…")); await pickInDialog(); break;
+    case "sidebar empty": await userEvent.click(button("Add project")); await pickInDialog(); break;
     case "empty chat":
     case "welcome":
       if (entry === "welcome") {
@@ -62,22 +72,42 @@ it.each(["title", "sidebar plus", "sidebar empty", "empty chat", "welcome", "sho
       }
       await userEvent.click(await screen.findByRole("button", {name: "Add a project folder"}));
       break;
-    case "macOS shortcut": await fireEvent.keyDown(window, {key:"o", metaKey:true}); break;
-    case "shortcut": await fireEvent.keyDown(window, {key:"o", ctrlKey:true}); break;
+    // The menu, the shortcut and the native menu open the Add project options on Local folder.
+    case "macOS shortcut": await fireEvent.keyDown(window, {key:"o", metaKey:true}); await pickInDialog(); break;
+    case "shortcut": await fireEvent.keyDown(window, {key:"o", ctrlKey:true}); await pickInDialog(); break;
     case "palette":
       ui.openPalette();
       await userEvent.click(await screen.findByRole("option", {name:/Add project…/}));
+      await pickInDialog();
       break;
     case "File":
       await fireEvent.keyDown(window, {key:"f", altKey:true});
       await userEvent.click(await screen.findByRole("menuitem", {name:/Add project…/i}));
+      await pickInDialog();
       break;
     case "drop": deliver({kind:"shell.project_drop", tokens:["native-token"]}); break;
-    case "macOS menu": deliver({kind:"shell.menu", action:"add_project"}); break;
+    case "macOS menu": deliver({kind:"shell.menu", action:"add_project"}); await pickInDialog(); break;
   }
   await waitFor(() => expect(daemon.call).toHaveBeenCalledWith(entry === "drop"
     ? {op:"project_add", drop_token:"native-token"} : {op:"project_add"}));
   expect(daemon.activeProject?.id).toBe("picked");
+  // The dialog closes once the project is added.
+  await waitFor(() => expect(screen.queryByTestId("add-project-dialog")).toBeNull());
+});
+
+it.each([["New project…", "new"], ["Clone a Git repository…", "url"]])("the palette's %s opens the Add project dialog on that option", async (label, option) => {
+  ui.openPalette();
+  await userEvent.click(await screen.findByRole("option", {name: new RegExp(label)}));
+  const dialog = await screen.findByTestId("add-project-dialog");
+  expect(within(dialog).getByTestId(`add-project-tab-${option}`)).toHaveAttribute("aria-pressed", "true");
+  expect(daemon.call).not.toHaveBeenCalledWith({op: "project_add"});
+});
+
+it.each([["nav-new-project"], ["nav-new-first-project"]])("the sidebar's %s opens the Add project dialog on New project", async (testId) => {
+  await userEvent.click(screen.getByTestId(testId));
+  const dialog = await screen.findByTestId("add-project-dialog");
+  expect(within(dialog).getByTestId("add-project-tab-new")).toHaveAttribute("aria-pressed", "true");
+  expect(within(dialog).getByTestId("add-project-new-name")).toBeInTheDocument();
 });
 
 it("opens Settings and requests Quit from the File menu and shortcuts", async () => {
@@ -134,7 +164,8 @@ it("honors rebound File commands and already-handled key events", async () => {
     expect(daemon.call).not.toHaveBeenCalledWith({op: "project_add"});
     ui.paletteOpen = false;
     await fireEvent.keyDown(window, {key: "p", ctrlKey: true});
-    expect(daemon.call).toHaveBeenCalledWith({op: "project_add"});
+    expect(addProjectDialog.open).toBe(true);
+    expect(addProjectDialog.option).toBe("folder");
   } finally {
     ui.resetBindings();
     ui.paletteOpen = false;

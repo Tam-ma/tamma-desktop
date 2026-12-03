@@ -226,6 +226,20 @@ fn exercise(h: &Harness, repo: &std::path::Path) {
     wf.workflow_cancel(json!({"workflow_id": s["workflow_id"]}), "local:test")
         .unwrap();
 
+    // A check failing before merge starts the run's one automatic fix round.
+    wf.governance_dial_set(json!({"value": 100}), "local:test")
+        .unwrap();
+    h.runner.outcomes(&[false, true, false]);
+    let fixed = wf.workflow_start(json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-FIX", "project_id": "proj", "repo_path": repo_s, "test_command": ["make", "test"]}), "local:test").unwrap();
+    assert!(
+        h.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| e.event_type == "WORKFLOW.RUN.FIXING"),
+        "{fixed}"
+    );
+
     // Failure + resume.
     drop(wf);
     let mut cfg = h.config();
@@ -633,6 +647,29 @@ fn every_emitted_event_appends_to_a_real_store() {
         ),
         (Some(1), Some(1), Some(0), Some(0))
     );
+    // A turn's input set: ids, kinds and counts only.
+    let recorded: Vec<Value> = events
+        .iter()
+        .filter(|e| e.event_type == "WORKFLOW.INPUTS.RECORDED")
+        .map(|e| e.payload.clone())
+        .collect();
+    assert!(recorded.iter().any(|i| i["total"].as_u64() > Some(0)));
+    for i in &recorded {
+        assert!(
+            i["workflow_id"].is_string() && i["stage_id"].is_string() && i["turn_id"].is_string()
+        );
+        let items = i["inputs"].as_array().unwrap();
+        for item in items {
+            let keys: BTreeSet<_> = item.as_object().unwrap().keys().cloned().collect();
+            assert_eq!(keys, BTreeSet::from(["id".to_owned(), "kind".to_owned()]));
+            let id = item["id"].as_str().unwrap();
+            assert!(
+                !id.contains('/') && !id.contains('\\') && !id.contains(' '),
+                "{id}"
+            );
+        }
+        assert_eq!(i["total"].as_u64(), Some(items.len() as u64));
+    }
     let l = first("LAWH.DECISION.LOCKED");
     assert!(l["decisionId"].is_string() && l["optionId"].is_string());
 
@@ -669,6 +706,7 @@ fn every_emitted_event_appends_to_a_real_store() {
                         "DOCUMENT.VALIDATE.FAILED",
                         "WORKFLOW.DEFINITION.UNKNOWN",
                         "WORKFLOW.STATE.TERMINAL",
+                        "WORKFLOW.INPUT.MISSING",
                         "TASK.REVISION.CONFLICT",
                         "POLICY.AUTONOMY.CHANGED_UNUSED",
                     ]

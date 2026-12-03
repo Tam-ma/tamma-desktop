@@ -433,11 +433,17 @@ async fn verify_completion(
     }
     progress("registering provider fixtures");
     fake_provider::register_pair(&mut c, home.dir.path(), project_id, json!({"missing_request": failure == Some("ask_completed"), "diff_review":{"file":"page.js","required_text":if revise {"// Round up partial pages."} else {corrected},"issue":{"id":"rounding","severity":"blocking","category":"documentation","description":comment,"proposedAction":comment}}, "rules":[
+        // The Orchestrator, woken because a run is being fixed or is not done, tells the person.
+        {"match":"Tell the person in one","reply":{"message":"Tamma's own checks failed; the run waits for you."}},
+        // The one automatic fix round before merge: this fixture's failure is the checkout's.
+        {"match":"Fix only these checks.","reply":{"changed_files":[],"summary":"check-tests_on_head - Nothing in the change causes it."}},
         {"match":"Use the tool results above","reply":{"message":if dial.is_some() {"Work started."} else {"Ready for approval."}}},
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":regression_test}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
-        {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        // The review fix, matched on the implementer's own instruction: the re-review also
+        // carries the comment (its earlier issue), and must not take this rule.
+        {"match":"Address the review comments","approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 
@@ -667,7 +673,17 @@ async fn verify_completion(
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    if !remote && !dirty_root {
+    if failure == Some("tests_on_base") {
+        // The test passes in the run's worktree but fails in Tamma's clean checkout of the
+        // change: Tamma's own check before merge catches it, one automatic fix round cannot
+        // fix it, and nothing is merged (checked below).
+        assert!(result["outputs"]["merge"].is_null(), "{result}");
+        assert_eq!(
+            git(&repo, &["log", "-1", "--format=%s", "main"]),
+            "baseline"
+        );
+        assert_eq!(result["outputs"]["fix_rounds"], 1, "{result}");
+    } else if !remote && !dirty_root {
         // The merge is allowed (by the dial, or by the person's approval) and the person's
         // checkout is clean and on `main`: Tamma fast-forwards it with `git merge --ff-only`
         // (#217). A run whose own checks then fail is held as not done (checked below).
@@ -737,6 +753,13 @@ async fn verify_completion(
     }
     let check = &result["completion_check"];
     if let Some(failed) = failure {
+        // A test failing outside the run's worktree fails Tamma's check before merge.
+        let failed = if failed == "tests_on_base" {
+            assert_eq!(check["stage"], "before_merge", "{check}");
+            "tests_on_head"
+        } else {
+            failed
+        };
         // Not done: held for the person with the failed checks, never `completed`.
         assert_eq!(result["status"], "escalated", "{result}");
         assert_eq!(result["escalation"]["code"], "not_done", "{result}");

@@ -40,21 +40,34 @@ zeroize.workspace = true
 
 sha2.workspace = true
 hex.workspace = true
-
-[target.'cfg(unix)'.dependencies]
-# Watches the tool install folders (FSEvents on macOS, inotify on Linux).
+# Watches the tool install folders (FSEvents on macOS, inotify on Linux, ReadDirectoryChangesW
+# on Windows).
 notify = { version = "8", default-features = false, features = ["macos_fsevent"] }
 
+# Embeds the app icon on Windows (build-support/windows_resources.rs); a no-op elsewhere.
+[build-dependencies]
+embed-resource.workspace = true
+
+# The parent-death pipe Tamma Desktop passes its service (`parent_pipe`).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 [target.'cfg(target_os = "macos")'.dependencies]
-keyring = { version = "3.6", features = ["apple-native"] }
+# Tamma's keychain items through the Security framework (`keychain_acl`, `os_store`).
+security-framework = "3"
+security-framework-sys = "2"
+core-foundation = "0.10"
 [target.'cfg(windows)'.dependencies]
 keyring = { version = "3.6", features = ["windows-native"] }
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
     "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3.6", features = ["sync-secret-service","crypto-rust","vendored"] }
@@ -69,7 +82,8 @@ rusqlite.workspace = true
 tempfile.workspace = true
 
 # Only the audited `cfg(windows)` named-pipe peer-PID shim (`ipc::win_peer`) calls Win32 FFI
-# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`). Both `src/lib.rs` and `src/main.rs`
+# (`GetNamedPipeClientProcessId`, `CreateToolhelp32Snapshot`), and the `cfg(unix)` parent-death
+# pipe (`parent_pipe`) adopts its inherited descriptor. Both `src/lib.rs` and `src/main.rs`
 # enforce `#![deny(unsafe_code)]`, so every other module remains unsafe-free.
 [lints.rust]
 unsafe_code = "allow"

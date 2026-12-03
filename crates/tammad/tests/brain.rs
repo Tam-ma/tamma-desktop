@@ -143,6 +143,108 @@ fn start_params(wait: bool) -> Value {
     })
 }
 
+/// The server completed a standalone run; Tamma's own check found nothing local that shows it
+/// is done (no confirmed test command passed on its work), so it reports the run as not done.
+fn assert_not_done_locally(run: &Value) {
+    assert_eq!(run["server_status"], "completed", "{run}");
+    assert_eq!(run["status"], "not_done", "{run}");
+    let check = &run["completion_check"];
+    assert_eq!(check["verdict"], "not_finished", "{run}");
+    let end_state = check["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "end_state")
+        .unwrap();
+    assert_eq!(end_state["ok"], true, "{run}");
+}
+
+/// A paid seat that chose Lite registers and starts on the `/v1/lite/...` paths, and its run
+/// records `TAMMA_AI.RUN.ENGINE` once, with ids and the engine only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_paid_seat_that_chose_lite_records_the_engine_of_its_run() {
+    let claims =
+        tamma_brain_client::device::b64e(br#"{"seat_tier":"pro","email":"ada@example.com"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let home = Home::new();
+    let d = daemon(&home).await;
+    let mut c = client(&d).await;
+    c.call(
+        "brain.configure",
+        json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
+    )
+    .await
+    .unwrap();
+    let e = c
+        .call("brain.configure", json!({"engine": "fast"}))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(e, ClientError::Rpc(ref r) if r.code == -32602),
+        "{e:?}"
+    );
+    let st = c
+        .call("brain.configure", json!({"engine": "lite"}))
+        .await
+        .unwrap();
+    assert_eq!(st["engine_choice"], "lite");
+    assert_eq!(mock.request_count(), 0, "signed out: nothing is sent");
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    let st = c
+        .call(
+            "brain.auth.set_session",
+            json!({"seat_jwt": fixture, "auto_register_device": true}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(st["engine"], "lite", "{st}");
+    assert_eq!(st["engine_choosable"], true);
+    assert_eq!(st["device_registered"], true, "{st}");
+    assert_eq!(mock.count("/v1/lite/devices/register"), 1);
+    // Also registered with the full Brain (GitHub updates and requirements stay there).
+    assert_eq!(mock.count("/v1/devices/register"), 1);
+    assert_eq!(st["full_registered"], true, "{st}");
+    rank_an_account(&mut c).await;
+
+    let run = c.call("brain.run.start", start_params(true)).await.unwrap();
+    assert_not_done_locally(&run);
+    assert_eq!(mock.count("/v1/lite/workflows/start"), 1);
+    assert_eq!(mock.count("/v1/workflows/start"), 0);
+    wait_for_events(&mut c, "TAMMA_AI.RUN.ENGINE").await;
+    let mut events = Vec::new();
+    let mut after = json!("0");
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        events.extend(page["events"].as_array().cloned().unwrap_or_default());
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    let events: Vec<Value> = events
+        .into_iter()
+        .filter(|e| e.to_string().contains("TAMMA_AI.RUN.ENGINE"))
+        .collect();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let text = events[0].to_string();
+    assert!(text.contains(run["run_id"].as_str().unwrap()), "{text}");
+    assert!(text.contains(r#""engine":"lite""#), "{text}");
+    assert!(text.contains(r#""requested":"lite""#), "{text}");
+    for banned in [
+        fixture.as_str(),
+        "ada@example.com",
+        "/v1/lite",
+        home.root.path().to_str().unwrap(),
+    ] {
+        assert!(!text.contains(banned), "{banned} in {text}");
+    }
+    d.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn brain_ipc_free_then_paid_full_run() {
     let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"team"}"#);
@@ -290,8 +392,7 @@ async fn brain_ipc_free_then_paid_full_run() {
     common::rank_every_role(&mut c, &[("ranked", "")]).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
     assert_eq!(run["children"].as_array().unwrap().len(), 2);
     assert_eq!(run["children_completed"], 2);
     assert!(mock.fan_in_verified());
@@ -448,8 +549,7 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         )
         .await
         .unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
 
     // The non-enforcing account was skipped; the enforcing one ran with the exact restrictions.
     assert!(factory.account("lax").requests().is_empty());
@@ -649,14 +749,12 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
     assert_eq!(auth.count("/api/v1/token/refresh"), 1);
     let current = auth.minted_seats().last().cloned().unwrap();
     mock.ledger().revoke(&current);
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
-    assert_eq!(run["status"], "completed", "{run}");
-    assert!(run["completion_check"].is_null(), "{run}");
+    assert_not_done_locally(&run);
     assert_eq!(auth.count("/api/v1/token/refresh"), 2);
     assert!(!auth.reuse_detected());
     responses.push(run);

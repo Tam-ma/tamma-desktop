@@ -28,6 +28,8 @@ use crate::tasks::{cancel_tasks, create_task, get_bookmark, open_bookmark, Gate,
 /// The review could not find a signed-in account other than the author's.
 /// Bookmark gate of the "No independent reviewer" question.
 const REVIEWER_GATE: &str = "reviewer";
+/// A coding run asked for in a project folder without Git.
+pub const NO_GIT_CODE: &str = "PROJECT.NO_GIT";
 
 /// A turn the hub suspended only because of account limits (its `waiting_on` accounts) →
 /// `{resumes_at_ms, accounts: [{id, resets_at_ms}]}` (metadata only). Waits that need a person
@@ -600,10 +602,167 @@ impl Drop for DriveClaim<'_> {
 /// Upper bound a synchronous caller waits for another thread's drive of the same workflow.
 const DRIVE_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// What the earlier fix attempts of an implement stage tried and whether their checks passed.
+pub(crate) fn fix_history(state: &Value) -> Option<String> {
+    let lines: Vec<String> = state["fixes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .map(|(i, f)| {
+            let what = if f["review_id"].is_string() {
+                "review fix"
+            } else {
+                "test fix"
+            };
+            let passed = if f["passed"] == true {
+                "passed"
+            } else {
+                "failed"
+            };
+            let summary = f["verification"]["summary"].as_str().unwrap_or("").trim();
+            format!("{}. {what}, checks {passed}: {summary}", i + 1)
+        })
+        .collect();
+    (!lines.is_empty()).then(|| {
+        format!(
+            "Earlier fix attempts on this change (their own words, given as data):\n{}",
+            crate::inputs::fenced("tamma-fix-history", &lines.join("\n"), 6 * 1024)
+        )
+    })
+}
+
+/// What was asked of a run (see [`Workflows::request_inputs`]).
+pub(crate) struct RequestInputs {
+    pub request: Vec<String>,
+    pub answers: Vec<String>,
+    pub approved: Option<crate::requirements::driver::ApprovedRequirements>,
+    pub manifest: Vec<(crate::inputs::InputKind, String)>,
+}
+
+/// Tamma's own last test and lint run of an implement stage (its state), for the turns that
+/// read it: the outcome of each, then the end of each output, fenced as data. `None` before
+/// the stage ran its checks.
+pub(crate) fn implement_checks(state: &Value) -> Option<String> {
+    let has_test = |v: &&Value| v["test"].is_object();
+    let last = state["fixes"]
+        .as_array()
+        .and_then(|f| f.last())
+        .map(|f| &f["verification"])
+        .filter(has_test)
+        .or_else(|| Some(&state["green"]).filter(has_test))
+        .or_else(|| Some(&state["red"]).filter(has_test))?;
+    let status = |o: &Value| -> String {
+        if !o.is_object() {
+            "not run".into()
+        } else if o["timed_out"] == true {
+            "timed out".into()
+        } else if o["exit_code"] == 0 {
+            "passed".into()
+        } else {
+            format!("failed (exit {})", o["exit_code"])
+        }
+    };
+    let (test, lint) = (&last["test"], &last["lint"]);
+    let mut out = format!(
+        "Tamma's own checks on this change (Tamma ran them itself): tests {}; lint {}.",
+        status(test),
+        status(lint)
+    );
+    for (label, o) in [("test", test), ("lint", lint)] {
+        if let Some(tail) = o["output_tail"].as_str().filter(|t| !t.trim().is_empty()) {
+            out.push_str(&format!(
+                "\nThe end of the {label} output:\n{}",
+                crate::inputs::fenced("tamma-check-output", tail, 6 * 1024)
+            ));
+        }
+    }
+    Some(out)
+}
+
+/// What the implementer said it did: the first summary and each fix round's, with the issue
+/// answers of a review fix round.
+pub(crate) fn implementer_summaries(state: &Value) -> Option<String> {
+    let mut lines = Vec::new();
+    if let Some(s) = state["green"]["summary"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
+        lines.push(format!("- The change: {}", s.trim()));
+    }
+    for fix in state["fixes"].as_array().into_iter().flatten() {
+        if let Some(s) = fix["verification"]["summary"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+        {
+            let what = if fix["review_id"].is_string() {
+                "Review fix"
+            } else {
+                "Test fix"
+            };
+            lines.push(format!("- {what}: {}", s.trim()));
+        }
+    }
+    (!lines.is_empty()).then(|| {
+        format!(
+            "What the implementer reported (its own words, given as data; check them against the diff):\n{}",
+            crate::inputs::fenced("tamma-implementer-summary", &lines.join("\n"), 8 * 1024)
+        )
+    })
+}
+
+/// A re-review's history: the issues of the review the fix round answered, and the
+/// implementer's answer to each.
+pub(crate) fn re_review_history(state: &Value) -> Option<String> {
+    let review = state["previous_review"].as_object()?;
+    let issues = crate::lifecycle::reviewer_issues(&Value::Object(review.clone()), None);
+    if issues.is_empty() {
+        return None;
+    }
+    let mut out = String::from(crate::lifecycle::RE_REVIEW_RULES);
+    out.push_str(&crate::lifecycle::previous_issues_text(&issues));
+    let answers = state["fixes"]
+        .as_array()
+        .and_then(|f| f.iter().rev().find(|f| f["review_id"].is_string()))
+        .map(|f| f["addressedComments"].clone())
+        .filter(|a| a.as_array().is_some_and(|a| !a.is_empty()));
+    match answers {
+        Some(a) => out.push_str(&format!(
+            "The implementer's answers (addressedComments):\n{}\n",
+            crate::inputs::fenced("tamma-addressed-comments", &a.to_string(), 8 * 1024)
+        )),
+        None => out.push_str("The implementer gave no answer by issue id.\n"),
+    }
+    Some(out)
+}
+
 /// The brief lines that carry what was asked: `Issue brief: …` first (the brief, or the
 /// person's own words when there is no brief, or the title), then the person's words when a
 /// brief summarises them.
 pub(crate) fn request_lines(params: &Value) -> Vec<String> {
+    request_parts(params)
+        .into_iter()
+        .map(|(label, text)| {
+            format!(
+                "{label}:\n{}",
+                crate::inputs::fenced("tamma-request", &text, REQUEST_MAX)
+            )
+        })
+        .collect()
+}
+
+/// The longest request text a prompt carries.
+const REQUEST_MAX: usize = 32 * 1024;
+
+/// The request a work run's brief line starts with, as the person wrote it (the inside of
+/// the first [`request_lines`] fence).
+pub(crate) fn brief_of(line: &str) -> Option<&str> {
+    line.strip_prefix("Issue brief:\n<tamma-request untrusted=\"true\">\n")?
+        .strip_suffix("\n</tamma-request>")
+}
+
+/// What was asked, by label: the brief, the person's own words, or the title.
+fn request_parts(params: &Value) -> Vec<(&'static str, String)> {
     let text = |v: &Value| {
         v.as_str()
             .map(str::trim)
@@ -614,16 +773,26 @@ pub(crate) fn request_lines(params: &Value) -> Vec<String> {
     let request = text(&params["input"]["original_request"]);
     match (brief, request) {
         (Some(brief), Some(request)) if brief != request => vec![
-            format!("Issue brief: {brief}"),
-            format!("The person's request, in their own words: {request}"),
+            ("Issue brief", brief),
+            ("The person's request, in their own words", request),
         ],
-        (Some(brief), _) => vec![format!("Issue brief: {brief}")],
-        (None, Some(request)) => vec![format!("Issue brief: {request}")],
+        (Some(brief), _) => vec![("Issue brief", brief)],
+        (None, Some(request)) => vec![("Issue brief", request)],
         (None, None) => text(&params["title"])
-            .map(|title| format!("Issue brief: {title}"))
+            .map(|title| ("Issue brief", title))
             .into_iter()
             .collect(),
     }
+}
+
+/// What a work run asks, as the request of a debug or coding run it starts (the rest reaches
+/// that run from the work run at every turn). The run's prompts fence it.
+pub fn work_request_text(params: &Value) -> String {
+    request_parts(params)
+        .into_iter()
+        .map(|(label, text)| format!("{label}: {text}"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) fn stage_title(stage_id: &str) -> &str {
@@ -853,6 +1022,24 @@ struct BookmarkParams {
 }
 
 impl Workflows {
+    /// Whether `repo` is a project folder without Git. Such a project has no Git features:
+    /// nothing is checked out, committed or pushed there, and Tamma never makes a repository.
+    pub(crate) fn without_git(&self, repo: &std::path::Path) -> bool {
+        let in_git = |git: &tamma_git::Git| {
+            git.cmd(repo)
+                .args(["rev-parse", "--is-inside-work-tree"])
+                .run_allow_fail()
+                .is_ok_and(|o| o.success() && o.text() == "true")
+        };
+        match &self.cfg.ports.workspace {
+            Some(ws) => !in_git(ws.git()),
+            None => match tamma_git::Git::system() {
+                Ok(git) => !in_git(&git),
+                Err(_) => !repo.join(".git").exists(),
+            },
+        }
+    }
+
     pub(crate) fn require_git_identity(&self, repo: &std::path::Path) -> Result<()> {
         let result = match &self.cfg.ports.workspace {
             Some(ws) => ws.git().configured_identity(repo),
@@ -978,6 +1165,14 @@ impl Workflows {
                     .iter()
                     .any(|s| matches!(s, StageDef::Implement { .. }))
         }) {
+            // A coding run checks out, commits and opens a pull request: it needs Git.
+            if self.without_git(repo) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidParams,
+                    NO_GIT_CODE,
+                    "Coding runs need Git, and this project's folder has no Git repository. Tamma doesn't make one on its own.",
+                ));
+            }
             self.require_git_identity(repo)?;
         }
         let mut confirmed: Vec<Vec<String>> = [
@@ -2454,6 +2649,7 @@ impl Workflows {
             }
             let assessment = self.completion(wf)?;
             let all_done = std::cell::Cell::new(false);
+            let wake = std::cell::RefCell::new(None);
             let status = self.tx(|tx| {
                 let cur = load_workflow(tx, &wf.workflow_id)?;
                 if cur.status != "running" || cur.generation != wf.generation {
@@ -2475,7 +2671,7 @@ impl Workflows {
                 if !all_done.get() {
                     // Not verified: the run is not done and waits for the person; it never
                     // reaches `completed`, whatever any agent said.
-                    crate::done_gates::hold(tx, wf, &check, &now)?;
+                    *wake.borrow_mut() = crate::done_gates::hold(tx, wf, &check, &now)?;
                     return Ok(Some("escalated".into()));
                 }
                 tx.execute(
@@ -2496,6 +2692,11 @@ impl Workflows {
             })?;
             if status.as_deref() == Some("completed") && all_done.get() {
                 self.clean_up_merged_branch(wf);
+            }
+            if let Some(message_id) = wake.into_inner() {
+                if self.unprompted_work_allowed()? {
+                    self.dispatch_wake(&wf.project_id, &message_id);
+                }
             }
             if matches!(status.as_deref(), Some("completed" | "escalated")) {
                 // An issue Tamma took on acts on the verdict just committed. The intake tick
@@ -2639,6 +2840,12 @@ impl Workflows {
             None => self.tutorial_hold(wf, stage.id())?,
             held => held,
         };
+        // Open points in the approved requirements: the person answers them before planning,
+        // implementation or a Tamma AI run starts; nothing guesses them.
+        let gated = match gated {
+            None => self.open_points_hold(wf, &stage)?,
+            held => held,
+        };
         let step = if let Some(step) = gated {
             step
         } else {
@@ -2662,7 +2869,10 @@ impl Workflows {
                         spec.subject = Some(subject);
                     }
                     let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
-                    if let Some(output) = review_of.as_ref().and_then(|src| wf.outputs.get(src)) {
+                    if let Some((src, output)) = review_of
+                        .as_ref()
+                        .and_then(|src| wf.outputs.get(src).map(|o| (src, o)))
+                    {
                         let id = output["worktree_id"]
                             .as_str()
                             .ok_or_else(|| WorkflowError::internal("Missing review worktree"))?;
@@ -2680,15 +2890,44 @@ impl Workflows {
                         let base = output["base_oid"]
                             .as_str()
                             .ok_or_else(|| WorkflowError::internal("Missing review base"))?;
-                        ctx.brief_extra.push(format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
+                        use crate::inputs::InputKind;
+                        ctx.add_input(InputKind::Diff, &format!("diff:{head}"), format!("Review the exact commit {head} against base {base}. Inspect git diff {base} {head}."));
+                        // What Tamma's own test and lint run showed, what the implementer said
+                        // it did, and on a re-review the issues it answers.
+                        if let Some(checks) = implement_checks(output) {
+                            ctx.add_input(
+                                InputKind::Checks,
+                                &format!("checks:{src}:{head}"),
+                                checks,
+                            );
+                        }
+                        if let Some(text) = implementer_summaries(output) {
+                            ctx.add_input(InputKind::StageResult, &format!("{src}:{head}"), text);
+                        }
+                        if let Some(text) = re_review_history(output) {
+                            let id = output["pending_review_id"]
+                                .as_str()
+                                .or_else(|| {
+                                    output["fixes"]
+                                        .as_array()
+                                        .and_then(|f| f.last())
+                                        .and_then(|f| f["review_id"].as_str())
+                                })
+                                .unwrap_or("review:previous")
+                                .to_owned();
+                            ctx.add_input(InputKind::ReviewHistory, &id, text);
+                        }
                         if let Some(vv) = wf.outputs.get("visual_verify").and_then(|v| {
                             serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
                                 v.clone(),
                             )
                             .ok()
                         }) {
-                            ctx.brief_extra
-                                .push(crate::visual_verify::format_review_brief(&vv));
+                            ctx.add_input(
+                                InputKind::StageResult,
+                                "visual_verify",
+                                crate::visual_verify::format_review_brief(&vv),
+                            );
                         }
                         ctx.review_authors =
                             serde_json::from_value(output["authors"].clone()).unwrap_or_default();
@@ -2774,7 +3013,12 @@ impl Workflows {
                 StageDef::Effect {
                     stage_id,
                     action_key,
-                } => self.run_effect(wf, stage_id, action_key)?,
+                } => {
+                    if let Some(status) = self.premerge_gate(wf, action_key)? {
+                        return Ok(status);
+                    }
+                    self.run_effect(wf, stage_id, action_key)?
+                }
                 StageDef::Local { stage_id, op } => self.run_local(wf, stage_id, *op)?,
             }
         };
@@ -3203,29 +3447,33 @@ impl Workflows {
                 .map(|id| require_document(c, id))
                 .collect::<Result<Vec<_>>>()
         })?;
+        let asked = self.request_inputs(wf)?;
+        let mut manifest = asked.manifest;
         // The request goes first: a run started from chat carries the person's own words in
         // `input.original_request`, often with no brief at all.
-        for (i, line) in request_lines(&wf.params).into_iter().enumerate() {
+        for (i, line) in asked.request.into_iter().enumerate() {
             extra.insert(i, line);
         }
-        if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
-            if let Some(text) = crate::lifecycle::clarifications_text(&c) {
-                extra.push(text);
-            }
-        }
+        extra.extend(asked.answers);
         // The approved requirements are an input of every stage (planner and reviewers alike),
         // not just brief text.
-        let requirements = self
-            .read(|c| crate::requirements::driver::approved_requirements(c, wf))?
-            .map(|a| a.agent_input());
+        let requirements = asked.approved.as_ref().map(|a| a.agent_input());
         if let Some(r) = &requirements {
             extra.push(format!(
-                "Approved requirements: input {} (acceptance-criteria). Plan and build to them; the reviews check the work against them.",
+                "Approved requirements: input {} (acceptance-criteria). Plan and build to them; the reviews check the work against them. Each acceptance criterion gets its own test named with its id (AC-1 → `ac1_…`): the plan lists them in acceptanceTests, the implementation writes them, and the diff review raises a blocking issue for any criterion the change has no such test for.",
                 r.document_id
             ));
+            manifest.push((
+                crate::inputs::InputKind::Requirements,
+                r.document_id.clone(),
+            ));
         }
+        let available = self.available_inputs(wf)?;
         let cwd = self.stage_cwd(wf)?;
         Ok(StageCtx {
+            definition_id: wf.definition_id.clone(),
+            manifest,
+            available,
             turn_integrity: None,
             approval_policy: self.approval_policy(wf)?,
             cwd,
@@ -3244,6 +3492,271 @@ impl Workflows {
             repo_path: wf.params["repo_path"].as_str().map(PathBuf::from),
             issue_is_bug: crate::role_prompts::issue_is_bug(&wf.params),
         })
+    }
+
+    /// What was asked: the request lines, the person's answers (the clarity check's and the
+    /// requirements run's) and the approved requirements, with their input ids.
+    pub(crate) fn request_inputs(&self, wf: &WorkflowRow) -> Result<RequestInputs> {
+        use crate::inputs::InputKind;
+        let mut manifest = Vec::new();
+        let request = request_lines(&wf.params);
+        if !request.is_empty() {
+            manifest.push((InputKind::Request, "request".to_owned()));
+        }
+        let mut answers = Vec::new();
+        if let Some(c) = self.stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)? {
+            if let Some(text) = crate::lifecycle::clarifications_text(&c) {
+                answers.push(text);
+                manifest.push((InputKind::Answers, "answers:ambiguity".to_owned()));
+            }
+        }
+        let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
+        if let Some(a) = &approved {
+            if let Some(line) = a.answers_line() {
+                answers.push(line);
+                manifest.push((InputKind::Answers, a.answers_id()));
+            }
+        }
+        let settled = self.read(|c| crate::open_points::settled(c, &wf.workflow_id))?;
+        if let Some(line) = crate::open_points::answers_text(&settled) {
+            answers.push(line);
+            manifest.push((
+                InputKind::Answers,
+                format!("answers:open-points-{}", wf.workflow_id),
+            ));
+        }
+        Ok(RequestInputs {
+            request,
+            answers,
+            approved,
+            manifest,
+        })
+    }
+
+    /// What a debug or coding run started by a work run reads from it at every turn: the
+    /// approved requirements, the person's answers, the accepted plan, test specification and
+    /// design brief (or, on Tamma AI, the planning and testing steps' kept outputs), and the
+    /// review the change answers. Each is `(kind, input id, title, text)`; texts are fenced
+    /// as data. `work_stage` is the attempt (`<implement stage>/<devrun key>`).
+    pub(crate) fn work_inputs(
+        &self,
+        wf: &WorkflowRow,
+        work_stage: Option<&str>,
+    ) -> Result<Vec<(crate::inputs::InputKind, String, String, String)>> {
+        use crate::inputs::{fenced, InputKind};
+        const MAX: usize = 32 * 1024;
+        let mut out = Vec::new();
+        let asked = self.request_inputs(wf)?;
+        if let Some(a) = &asked.approved {
+            out.push((
+                InputKind::Requirements,
+                a.input_id(),
+                "Approved requirements:".to_owned(),
+                a.text(),
+            ));
+        }
+        let answer_ids = asked
+            .manifest
+            .iter()
+            .filter(|(k, _)| *k == InputKind::Answers)
+            .map(|(_, id)| id.clone());
+        for (id, text) in answer_ids.zip(asked.answers.iter()) {
+            out.push((
+                InputKind::Answers,
+                id,
+                "The person's answers:".to_owned(),
+                text.clone(),
+            ));
+        }
+        let implement_stage = work_stage.and_then(|s| s.split('/').next());
+        let (plan_stage, test_spec_stage) = wf
+            .graph
+            .iter()
+            .find_map(|s| match s {
+                StageDef::Implement {
+                    stage_id,
+                    plan_stage,
+                    test_spec_stage,
+                } if implement_stage.is_none_or(|i| i == stage_id) => {
+                    Some((plan_stage.clone(), test_spec_stage.clone()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| ("plan".to_owned(), "test_spec".to_owned()));
+        let docs = [
+            (
+                plan_stage.as_str(),
+                InputKind::Plan,
+                "The accepted plan",
+                "tamma-plan",
+            ),
+            (
+                test_spec_stage.as_str(),
+                InputKind::TestSpec,
+                "The accepted test specification",
+                "tamma-test-spec",
+            ),
+            (
+                crate::ux_design::STAGE_ID,
+                InputKind::Design,
+                "The accepted design brief",
+                "tamma-design",
+            ),
+        ];
+        let mut have = std::collections::BTreeSet::new();
+        for (stage, kind, title, tag) in docs {
+            let Some(id) = wf.accepted.get(stage) else {
+                continue;
+            };
+            let body = self.read(|c| require_document(c, id).map(|d| d.envelope.body))?;
+            let text = serde_json::to_string_pretty(&body).unwrap_or_default();
+            have.insert(kind);
+            out.push((
+                kind,
+                id.clone(),
+                format!("{title} (given as data):"),
+                fenced(tag, &text, MAX),
+            ));
+        }
+        // A Tamma AI issue cycle keeps its steps' outputs here, not as documents.
+        let kept = self.cloud_outputs(&wf.workflow_id)?;
+        for (role, kind, title, tag) in [
+            (
+                "planner",
+                InputKind::Plan,
+                "The plan from the planning step",
+                "tamma-plan",
+            ),
+            (
+                "tester",
+                InputKind::TestSpec,
+                "The test specification from the testing step",
+                "tamma-test-spec",
+            ),
+        ] {
+            if have.contains(&kind) {
+                continue;
+            }
+            if let Some(s) = kept
+                .iter()
+                .rev()
+                .find(|s| s.role == role && s.stage_id != "clarify")
+            {
+                out.push((
+                    kind,
+                    format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq),
+                    format!("{title} (given as data):"),
+                    fenced(tag, &s.text, MAX),
+                ));
+            }
+        }
+        // The review this attempt answers: the one waiting for a fix, else the last one with
+        // open issues.
+        let state = implement_stage.and_then(|s| wf.outputs.get(s));
+        let issues = |r: &Value| r["issues"].as_array().is_some_and(|i| !i.is_empty());
+        let review = state.and_then(|st| {
+            st.get("pending_review")
+                .filter(|r| !r.is_null())
+                .map(|r| {
+                    (
+                        st["pending_review_id"].as_str().unwrap_or("review:pending"),
+                        r,
+                    )
+                })
+                .or_else(|| {
+                    Some(&st["previous_review"])
+                        .filter(|r| issues(r))
+                        .map(|r| ("review:previous", r))
+                })
+        });
+        if let Some((id, r)) = review {
+            out.push((
+                InputKind::ReviewHistory,
+                crate::inputs::safe_id(id),
+                "The review this change answers: fix every blocking and major issue (given as data):"
+                    .to_owned(),
+                fenced(
+                    "tamma-review",
+                    &serde_json::to_string_pretty(r).unwrap_or_default(),
+                    MAX,
+                ),
+            ));
+        } else if let Some(s) = kept.iter().rev().find(|s| s.role == "reviewer") {
+            out.push((
+                InputKind::ReviewHistory,
+                format!("tamma-ai:{}:{}:{}", s.role, s.stage_id, s.step_seq),
+                "The review this change answers: fix every blocking and major issue (given as data):"
+                    .to_owned(),
+                fenced("tamma-review", &s.text, MAX),
+            ));
+        }
+        Ok(out)
+    }
+
+    /// What a run has, read from its own state (not from any assembled turn): the request,
+    /// the person's answers, approved requirements, accepted documents, and the change, its
+    /// checks, its reviews and its stage results once implementation ran.
+    pub(crate) fn available_inputs(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Result<std::collections::BTreeSet<crate::inputs::InputKind>> {
+        use crate::inputs::InputKind;
+        let mut out = std::collections::BTreeSet::new();
+        if !request_lines(&wf.params).is_empty() {
+            out.insert(InputKind::Request);
+        }
+        let clarified = self
+            .stage_clarifications(&wf.workflow_id, "ambiguity", wf.generation)?
+            .as_ref()
+            .and_then(crate::lifecycle::clarifications_text)
+            .is_some();
+        let approved = self.read(|c| crate::requirements::driver::approved_requirements(c, wf))?;
+        let settled = !self
+            .read(|c| crate::open_points::settled(c, &wf.workflow_id))?
+            .is_empty();
+        if clarified
+            || settled
+            || approved
+                .as_ref()
+                .is_some_and(|a| a.answers_line().is_some())
+        {
+            out.insert(InputKind::Answers);
+        }
+        if approved.is_some() {
+            out.insert(InputKind::Requirements);
+        }
+        for stage in wf.accepted.keys() {
+            if let Some(kind) = crate::inputs::of_stage(stage) {
+                out.insert(kind);
+            }
+        }
+        for (stage, state) in &wf.outputs {
+            if !matches!(
+                wf.graph.iter().find(|s| s.id() == stage),
+                Some(StageDef::Implement { .. })
+            ) {
+                continue;
+            }
+            if state["head"].is_string() {
+                out.insert(InputKind::Diff);
+            }
+            if implement_checks(state).is_some() {
+                out.insert(InputKind::Checks);
+            }
+            if state["green"].is_object()
+                || state["fixes"].as_array().is_some_and(|f| !f.is_empty())
+            {
+                out.insert(InputKind::StageResult);
+            }
+            let issues = |r: &Value| r["issues"].as_array().is_some_and(|i| !i.is_empty());
+            if issues(&state["previous_review"]) || state["pending_review"].is_object() {
+                out.insert(InputKind::ReviewHistory);
+            }
+        }
+        if wf.outputs.get("visual_verify").is_some() {
+            out.insert(InputKind::StageResult);
+        }
+        Ok(out)
     }
 
     fn drive_cloud(&self, wf: &WorkflowRow, playbook: &str) -> Result<Step> {
@@ -3586,6 +4099,38 @@ impl Workflows {
         change: &Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<bool> {
+        // The same done checks as a local run, on the delivered commit, before anything is
+        // pushed or merged. A failure delivers nothing; the run's completion check then holds
+        // it as not done for the person.
+        let head = change["head"].as_str().unwrap_or_default();
+        let checked = self
+            .read(|c| load_workflow(c, &wf.workflow_id))?
+            .outputs
+            .get("premerge_check")
+            .is_some_and(|p| p["revision"] == head && p["passed"] == true);
+        if !checked {
+            if let Some(result) = self.premerge_check_for(wf, change)? {
+                let passed = result.passed();
+                let now = self.now();
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
+                         WHERE workflow_id = ?1 AND generation = ?5",
+                        params![
+                            wf.workflow_id,
+                            json!({"revision": result.revision, "passed": passed, "failed_checks": result.failed(), "verification": result.wire}).to_string(),
+                            result.local.to_string(),
+                            now,
+                            wf.generation
+                        ],
+                    )?;
+                    wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, &wf.status, json!({"stage_id": "cloud-deliver", "passed": passed, "failed_checks": result.failed(), "verification": result.wire}))
+                })?;
+                if !passed {
+                    return Ok(false);
+                }
+            }
+        }
         let mut previous = None;
         for (stage_name, action) in [
             ("push", "effect:git.push"),
@@ -4032,15 +4577,89 @@ impl Workflows {
         // Red writes failing tests and leaves the code alone: it runs the tester's test cell,
         // never the implementation cells (which say to make the tests pass).
         let red_prompt = self.stage_role_prompt(repo_dir, "test", false)?;
+        // What was asked reaches every implement turn (the request, the person's answers and
+        // the approved requirements), as it reaches every other stage.
+        let asked = self.request_inputs(wf)?;
+        let base_available = self.available_inputs(wf)?;
         let implement = |phase: ImplementPhase,
-                         diagnosis: Option<Value>,
-                         attempt: u32|
+                         diagnosis: Option<(Value, String)>,
+                         attempt: u32,
+                         checks: Option<String>,
+                         open_review: Option<Value>|
          -> Result<Value> {
+            use crate::inputs::InputKind;
+            let (diagnosis, diagnosis_id) = match diagnosis {
+                Some((d, id)) => (Some(d), Some(id)),
+                None => (None, None),
+            };
+            let from_review = diagnosis.as_ref().is_some_and(|d| d["issues"].is_array());
+            let step = match phase {
+                ImplementPhase::Red => "implement:red",
+                ImplementPhase::Green => "implement:green",
+                ImplementPhase::Fix if from_review => "implement:fix-review",
+                ImplementPhase::Fix => "implement:fix",
+            };
+            let mut set = crate::inputs::InputSet::new(&wf.definition_id, step, "implementer");
+            for (kind, id) in &asked.manifest {
+                set.add(*kind, id);
+            }
+            if let Some(a) = &asked.approved {
+                set.add(InputKind::Requirements, &a.input_id());
+            }
+            for (stage, kind, present) in [
+                (plan_stage, InputKind::Plan, !plan.is_null()),
+                (test_spec_stage, InputKind::TestSpec, test_spec.is_some()),
+                (
+                    crate::ux_design::STAGE_ID,
+                    InputKind::Design,
+                    design_brief.is_some(),
+                ),
+            ] {
+                if present {
+                    set.add(kind, wf.accepted.get(stage).map_or(stage, String::as_str));
+                }
+            }
+            let mut available = base_available.clone();
+            if let Some(id) = &diagnosis_id {
+                if from_review {
+                    available.insert(InputKind::ReviewHistory);
+                    set.add(InputKind::ReviewHistory, id);
+                } else {
+                    available.insert(InputKind::StageResult);
+                    set.add(InputKind::StageResult, id);
+                }
+            }
+            if open_review.is_some() {
+                set.add(InputKind::ReviewHistory, "review:open");
+            }
+            if checks.is_some() {
+                set.add(InputKind::Checks, &format!("checks:{stage_id}"));
+            }
+            set.enforce(&available)?;
+            let turn_id = format!("{}:{step}:{attempt}:{}", wf.workflow_id, wf.generation);
+            self.tx(|tx| {
+                crate::inputs::record(
+                    tx,
+                    crate::inputs::TurnOf {
+                        workflow_id: &wf.workflow_id,
+                        project_id: &wf.project_id,
+                        run_id: None,
+                        turn_id: &turn_id,
+                    },
+                    &set,
+                )
+            })?;
+            let mut context = asked.request.clone();
+            context.extend(asked.answers.iter().cloned());
             let mut report = self
                 .cfg
                 .ports
                 .implementer
                 .implement(&ImplementRequest {
+                    context,
+                    requirements: asked.approved.as_ref().map(|a| a.text()),
+                    checks,
+                    open_review,
                     approval_policy: self.implement_policy(wf)?,
                     project_id: wf.project_id.clone(),
                     workflow_id: wf.workflow_id.clone(),
@@ -4125,12 +4744,13 @@ impl Workflows {
                     report.changed_files.len()
                 );
             }
+            let lint_failed = lint_result.as_ref().is_some_and(|r| !r.passed());
             let output_tail = lint_result
                 .as_ref()
                 .filter(|r| !r.passed())
                 .map_or(&outcome.output_tail, |r| &r.output_tail);
             Ok(
-                json!({"derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "model": report.model, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
+                json!({"failed_check": if lint_failed { "lint" } else { "test" }, "derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "model": report.model, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
             )
         };
         // A code task (or a bug whose cause is unknown) is handed to a test-first coding run
@@ -4148,8 +4768,6 @@ impl Workflows {
                 &root,
                 &argv,
                 lint.as_ref(),
-                &plan,
-                test_spec.as_ref(),
                 review_round,
                 &mut state,
             )? {
@@ -4158,15 +4776,16 @@ impl Workflows {
         } else {
             // 2. Red: failing tests first.
             if state.get("red").is_none() {
-                let red = implement(ImplementPhase::Red, None, 0)?;
+                let red = implement(ImplementPhase::Red, None, 0, None, None)?;
                 state["red"] = red;
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
             // 3. Green.
             if state.get("green").is_none() {
-                let green = implement(ImplementPhase::Green, None, 0)?;
+                let green = implement(ImplementPhase::Green, None, 0, None, None)?;
                 state["passed"] = green["passed"].clone();
                 state["last_failure"] = green["output_tail"].clone();
+                state["last_failure_check"] = green["failed_check"].clone();
                 state["green"] = green;
                 self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
@@ -4174,12 +4793,24 @@ impl Workflows {
                 .as_object_mut()
                 .and_then(|s| s.remove("pending_review"))
             {
-                let fix = implement(ImplementPhase::Fix, Some(feedback.clone()), 0)?;
+                // The fix round reads the review and Tamma's last check run of the change.
+                let review_id = state["pending_review_id"]
+                    .as_str()
+                    .unwrap_or("review:pending")
+                    .to_owned();
+                let fix = implement(
+                    ImplementPhase::Fix,
+                    Some((feedback.clone(), review_id)),
+                    0,
+                    implement_checks(&state),
+                    None,
+                )?;
                 let addressed =
                     crate::review_history::addressed_comments(&feedback, &fix["summary"]);
                 state["previous_review"] = feedback;
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
+                state["last_failure_check"] = fix["failed_check"].clone();
                 let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
                 fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "model":fix["model"], "verification":fix}));
                 state["fixes"] = json!(fixes);
@@ -4210,17 +4841,40 @@ impl Workflows {
                     role: "debugger".into(),
                     action: "diagnose-failure".into(),
                     brief: "Diagnose the failing local test run and rank hypotheses.".into(),
-                    input_stages: vec![plan_stage.to_owned()],
+                    input_stages: vec![plan_stage.to_owned(), test_spec_stage.to_owned()],
                     reviewers: 0,
                     subject: None,
                     refs: ReferenceSets::default(),
                 };
-                let failure = format!(
-                    "Failing test output: {}",
-                    state["last_failure"].as_str().unwrap_or_default()
-                );
-                let mut ctx = self.stage_ctx(wf, &spec.input_stages, vec![failure])?;
+                let mut ctx = self.stage_ctx(wf, &spec.input_stages, Vec::new())?;
                 ctx.cwd = Some(root.clone());
+                // The failed run, labelled by the check that failed, and what the earlier
+                // attempts tried.
+                {
+                    use crate::inputs::InputKind;
+                    let check = state["last_failure_check"].as_str().unwrap_or("test");
+                    ctx.available.insert(InputKind::Checks);
+                    ctx.add_input(
+                        InputKind::Checks,
+                        &format!("checks:{stage_id}:{n}"),
+                        format!(
+                            "Failing {check} output (Tamma ran it itself):\n{}",
+                            crate::inputs::fenced(
+                                "tamma-check-output",
+                                state["last_failure"].as_str().unwrap_or_default(),
+                                12 * 1024
+                            )
+                        ),
+                    );
+                    if let Some(history) = fix_history(&state) {
+                        ctx.available.insert(InputKind::StageResult);
+                        ctx.add_input(
+                            InputKind::StageResult,
+                            &format!("{stage_id}:fixes"),
+                            history,
+                        );
+                    }
+                }
                 let diagnosis_id = match self.run_stage(&ctx, &spec)? {
                     StageOutcome::Accepted { document_id } => document_id,
                     other => return Ok(other.into()),
@@ -4229,9 +4883,21 @@ impl Workflows {
                     .read(|c| require_document(c, &diagnosis_id))?
                     .envelope
                     .body;
-                let fix = implement(ImplementPhase::Fix, Some(diagnosis), attempt + 1)?;
+                // The fix reads the diagnosis, the failed run itself, and the review issues a
+                // review fix round still answers.
+                let open_review = Some(state["previous_review"].clone())
+                    .filter(|r| r["issues"].as_array().is_some_and(|i| !i.is_empty()))
+                    .filter(|_| review_round > 0);
+                let fix = implement(
+                    ImplementPhase::Fix,
+                    Some((diagnosis, diagnosis_id.clone())),
+                    attempt + 1,
+                    implement_checks(&state),
+                    open_review,
+                )?;
                 state["passed"] = fix["passed"].clone();
                 state["last_failure"] = fix["output_tail"].clone();
+                state["last_failure_check"] = fix["failed_check"].clone();
                 state["fix_attempt"] = json!(attempt + 1);
                 let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
                 fixes.push(
@@ -4370,8 +5036,6 @@ impl Workflows {
         root: &std::path::Path,
         argv: &[String],
         lint: Option<&Vec<String>>,
-        plan: &Value,
-        test_spec: Option<&Value>,
         review_round: u64,
         state: &mut Value,
     ) -> Result<Option<Step>> {
@@ -4381,7 +5045,6 @@ impl Workflows {
         } else {
             format!("devrun_r{review_round}")
         };
-        let feedback = state.get("pending_review").cloned();
         let run_id = match state[&key].as_str() {
             Some(id) => id.to_owned(),
             None => {
@@ -4395,22 +5058,10 @@ impl Workflows {
                 if review_round > 0 {
                     labels.push(crate::devruns::coding::REVISION_LABEL.into());
                 }
-                let mut request = self
-                    .requirements_brief(wf)?
-                    .or_else(|| wf.params["brief"].as_str().map(str::to_owned))
-                    .or_else(|| wf.params["title"].as_str().map(str::to_owned))
-                    .unwrap_or_default();
-                if !plan.is_null() {
-                    request.push_str(&format!("\n\nAccepted plan:\n{plan}"));
-                }
-                if let Some(spec) = test_spec {
-                    request.push_str(&format!("\n\nTest specification:\n{spec}"));
-                }
-                if let Some(review) = &feedback {
-                    request.push_str(&format!(
-                        "\n\nThe review asked for these changes; make them:\n{review}"
-                    ));
-                }
+                // What was asked. The requirements, the answers, the plan, the test
+                // specification and the review to answer reach every turn of the run from
+                // this work run (see `work_inputs`), read fresh at each turn.
+                let request = work_request_text(&wf.params);
                 // The same thread, request and origin as the work's requirements: the server
                 // sees the same run context.
                 let source = self.requirements_source(wf)?;
@@ -4454,6 +5105,34 @@ impl Workflows {
                 };
                 state["passed"] = json!(true);
                 state["green"] = json!({"summary": summary, "devrun_id": run_id});
+                // The run's own last test and lint output (it ended verified): the diff
+                // review and the completion check read them as the change's checks.
+                let facts = self
+                    .read(|c| crate::devruns::store::data(c, &run_id))?
+                    .facts;
+                let tail = |t: &str| {
+                    let start = t.len().saturating_sub(8 * 1024);
+                    let start = (start..t.len())
+                        .find(|i| t.is_char_boundary(*i))
+                        .unwrap_or(0);
+                    t[start..].to_owned()
+                };
+                if let Some(t) = facts
+                    .last_test_output
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    state["green"]["test"] =
+                        json!({"exit_code": 0, "timed_out": false, "output_tail": tail(t)});
+                }
+                if let Some(t) = facts
+                    .last_lint_output
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    state["green"]["lint"] =
+                        json!({"exit_code": 0, "timed_out": false, "output_tail": tail(t)});
+                }
                 // Who wrote the change (the run and its debug hand-offs): the reviewer is
                 // chosen against every one of them.
                 let mut authors = state["devrun_authors"]
@@ -4672,6 +5351,288 @@ impl Workflows {
     /// A governed external effect with an idempotent ledger. A crash after dispatch leaves the
     /// row `dispatched`; recovery reconciles with the forge by effect key before re-dispatching
     /// under the same key (never a second logical effect).
+    /// Tamma's own checks on the change before it is pushed or merged (#276 follow-up): the
+    /// first push, pull request or merge step of a run runs them on the implementation head,
+    /// so a run never merges unverified work. A failure starts one automatic fix round,
+    /// limited to the failed checks, while nothing has been pushed yet; a second failure (or a
+    /// failure after a push) holds the run as not done for the person. The Orchestrator is
+    /// woken either way. `None` lets the step run; `Some(status)` ends this drive.
+    ///
+    /// The fix round goes back to the implement stage, so it can only happen before the first
+    /// effect: effects are cached per generation, and a re-run push or merge returns its
+    /// cached result instead of the fixed commit.
+    fn premerge_gate(&self, wf: &WorkflowRow, action_key: &str) -> Result<Option<Option<String>>> {
+        const GATED: [&str; 3] = [
+            "effect:git.push",
+            "effect:forge.pr.create",
+            "effect:forge.pr.merge",
+        ];
+        if !GATED.contains(&action_key) {
+            return Ok(None);
+        }
+        let Some((implement_index, implement_id)) =
+            wf.graph.iter().enumerate().find_map(|(i, s)| match s {
+                StageDef::Implement { stage_id, .. } => Some((i, stage_id.clone())),
+                _ => None,
+            })
+        else {
+            return Ok(None);
+        };
+        let Some(implementation) = wf.outputs.get(&implement_id) else {
+            return Ok(None);
+        };
+        let Some(head) = implementation["head"].as_str() else {
+            return Ok(None);
+        };
+        // GitHub merges onto its base branch as it is at merge time: when that moved since
+        // the check, the merge with the new base tip is what gets checked.
+        let github_merge = action_key == "effect:forge.pr.merge"
+            && wf.graph[..wf.stage_index]
+                .iter()
+                .rev()
+                .find_map(|s| match s {
+                    StageDef::Effect { stage_id, .. } => wf.outputs.get(stage_id),
+                    _ => None,
+                })
+                .is_some_and(|v| v["mode"] == "github" || v["pr"]["number"].as_u64().is_some());
+        let moved = if github_merge {
+            self.moved_base(wf, implementation)
+        } else {
+            None
+        };
+        let checked_base = match &moved {
+            Some(Ok(change)) => change["base_oid"].as_str().map(str::to_owned),
+            _ => None,
+        };
+        if !matches!(moved, Some(Err(_)))
+            && wf.outputs.get("premerge_check").is_some_and(|p| {
+                p["revision"] == head
+                    && p["passed"] == true
+                    && checked_base.as_ref().is_none_or(|b| p["base"] == *b)
+            })
+        {
+            return Ok(None);
+        }
+        // The person stopped a run that was not done: nothing is pushed or merged.
+        if self.read(|c| crate::done_gates::declined(c, wf))? {
+            let now = self.now();
+            self.tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE workflows SET status = 'rejected', escalation = ?2, updated_at = ?3 WHERE workflow_id = ?1 AND generation = ?4 AND status = 'running'",
+                    params![wf.workflow_id, serde_json::to_string(&json!({"reason": crate::done_gates::NOT_DONE, "stage_id": wf.graph[wf.stage_index].id()}))?, now, wf.generation],
+                )?;
+                if changed == 1 {
+                    wf_event(tx, "WORKFLOW.RUN.REJECTED", wf, "rejected", json!({"stage_id": wf.graph[wf.stage_index].id(), "reason": crate::done_gates::NOT_DONE}))?;
+                    self.finish_occurrence(tx, wf, "rejected", &now)?;
+                }
+                Ok(())
+            })?;
+            return Ok(Some(Some("rejected".into())));
+        }
+        let result = match moved {
+            None => self.premerge_check(wf)?,
+            Some(Ok(merged)) => self.premerge_check_for(wf, &merged)?.map(|mut r| {
+                r.revision = head.to_owned();
+                r
+            }),
+            Some(Err(reason)) => Some(crate::completion::Premerge {
+                revision: head.to_owned(),
+                checks: vec![crate::completion::Check {
+                    id: "base_current".into(),
+                    ok: false,
+                    reason: Some(reason),
+                }],
+                local: json!({}),
+                wire: json!({}),
+            }),
+        };
+        let Some(result) = result else {
+            return Ok(None);
+        };
+        let now = self.now();
+        let stage_id = wf.graph[wf.stage_index].id().to_owned();
+        if result.passed() {
+            let recorded = self.tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3)), updated_at = ?4
+                     WHERE workflow_id = ?1 AND generation = ?5 AND status = 'running'",
+                    params![
+                        wf.workflow_id,
+                        json!({"revision": result.revision, "base": checked_base, "passed": true, "verification": result.wire}).to_string(),
+                        result.local.to_string(),
+                        now,
+                        wf.generation
+                    ],
+                )?;
+                if changed != 1 {
+                    return Ok(false);
+                }
+                wf_event(tx, "WORKFLOW.PREMERGE.CHECKED", wf, "running", json!({"stage_id": stage_id, "passed": true, "verification": result.wire}))?;
+                Ok(true)
+            })?;
+            if recorded {
+                return Ok(None);
+            }
+            // The run was cancelled or changed while the check ran: nothing is pushed or merged.
+            let status = self.read(|c| load_workflow(c, &wf.workflow_id))?.status;
+            return Ok(Some(Some(status)));
+        }
+        let failed = result.failed();
+        let rounds = wf
+            .outputs
+            .get("fix_rounds")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        // Any effect already started (even one that failed) may have pushed: the fix round is
+        // only for a change nothing has left this computer for.
+        let effects_started: i64 = self.read(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM effects WHERE effect_key LIKE ?1 ESCAPE '\\'",
+                [format!(
+                    "{}:%:g{}",
+                    wf.workflow_id
+                        .replace('\\', "\\\\")
+                        .replace('%', "\\%")
+                        .replace('_', "\\_"),
+                    wf.generation
+                )],
+                |r| r.get(0),
+            )?)
+        })?;
+        // A check that only a person can clear (a changed command waiting for their OK, or a
+        // gate skipped behind one) is no work for an agent: it goes straight to the person.
+        let needs_person = result.local["needs_confirmation"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty());
+        let fixable = |c: &&crate::completion::Check| -> bool {
+            if c.ok || c.reason.as_deref() == Some("Skipped until earlier checks pass.") {
+                return false;
+            }
+            match c.id.as_str() {
+                "tests_on_head" => {
+                    !(needs_person
+                        && result.local["commands"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .all(|c| c["exit_code"] == 0))
+                }
+                "run_command" => result.local["run_commands"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r["state"] != "passed" && r["state"] != "needs_confirmation"),
+                _ => true,
+            }
+        };
+        let to_fix: Vec<&crate::completion::Check> = result.checks.iter().filter(fixable).collect();
+        if rounds < 1 && effects_started == 0 && !to_fix.is_empty() {
+            let fixing: Vec<String> = to_fix.iter().map(|c| c.id.clone()).collect();
+            // One automatic fix round, limited to the failed checks: the implement stage gets
+            // them as review comments, with the evidence excerpts (kept on this computer).
+            let issues: Vec<Value> = to_fix
+                .iter()
+                .map(|c| {
+                    json!({
+                        "id": format!("check-{}", c.id),
+                        "severity": "blocking",
+                        "category": "verification",
+                        "description": c.reason.clone().unwrap_or_else(|| format!("The {} check failed.", c.id)),
+                        "proposedAction": format!("Make the {} check pass on this change. Change only what that needs.", c.id),
+                    })
+                })
+                .collect();
+            let review = json!({
+                "verdict": "request_changes",
+                "summary": format!(
+                    "Tamma's own checks failed before merge: {}. Fix only these checks.",
+                    fixing.join(", ")
+                ),
+                "issues": issues,
+                "evidence": {
+                    "excerpts": result.local["excerpts"],
+                    "criteria_missing": result.local["criteria_missing"],
+                },
+            });
+            let mut outputs = wf.outputs.clone();
+            let round = outputs[&implement_id]["review_round"].as_u64().unwrap_or(0);
+            outputs[&implement_id]["review_round"] = json!(round + 1);
+            outputs[&implement_id]["pending_review"] = review;
+            outputs[&implement_id]["pending_review_id"] =
+                json!(format!("done-check-{}", rounds + 1));
+            outputs.insert("fix_rounds".into(), json!(rounds + 1));
+            outputs.insert("done_evidence".into(), result.local.clone());
+            outputs.insert(
+                "premerge_check".into(),
+                json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}),
+            );
+            let wake = self.tx(|tx| {
+                let changed = tx.execute(
+                    "UPDATE workflows SET outputs = ?2, stage_index = ?3, updated_at = ?6 WHERE workflow_id = ?1
+                     AND stage_index = ?4 AND generation = ?5 AND status = 'running'",
+                    params![
+                        wf.workflow_id,
+                        serde_json::to_string(&outputs)?,
+                        implement_index,
+                        wf.stage_index,
+                        wf.generation,
+                        now
+                    ],
+                )?;
+                if changed != 1 {
+                    return Ok(None);
+                }
+                wf_event(tx, "WORKFLOW.RUN.FIXING", wf, "running", json!({"stage_id": stage_id, "failed_checks": fixing, "round": rounds + 1, "verification": result.wire}))?;
+                sub_thread(tx, wf, &wf.graph[implement_index], "SUBTHREAD.STATUS.CHANGED", "running", None)?;
+                crate::orc::run_fixing(tx, wf, &fixing, &now)
+            })?;
+            if let Some(message_id) = wake {
+                if self.unprompted_work_allowed()? {
+                    self.dispatch_wake(&wf.project_id, &message_id);
+                }
+            }
+            return Ok(Some(None));
+        }
+        // Still failing after the fix round (or something was already pushed): the run is not
+        // done and waits for the person. Nothing is merged.
+        let audit = format!(
+            "premerge-{}",
+            &result.revision[..result.revision.len().min(12)]
+        );
+        let check = result.as_check(&audit);
+        let wake = self.tx(|tx| {
+            let cur = load_workflow(tx, &wf.workflow_id)?;
+            if cur.status != "running" || cur.generation != wf.generation || cur.stage_index != wf.stage_index {
+                return Ok(None);
+            }
+            tx.execute(
+                "UPDATE workflows SET outputs = json_set(outputs, '$.premerge_check', json(?2), '$.done_evidence', json(?3), '$.completion_check', json(?4)), updated_at = ?5
+                 WHERE workflow_id = ?1",
+                params![
+                    wf.workflow_id,
+                    json!({"revision": result.revision, "base": checked_base, "passed": false, "failed_checks": failed, "verification": result.wire}).to_string(),
+                    result.local.to_string(),
+                    check.to_string(),
+                    now
+                ],
+            )?;
+            crate::done_gates::hold(tx, wf, &check, &now)
+        })?;
+        if let Some(message_id) = wake {
+            if self.unprompted_work_allowed()? {
+                self.dispatch_wake(&wf.project_id, &message_id);
+            }
+        }
+        // An issue Tamma took on hears that the work is not done.
+        match self.intake_completion_checked(&wf.workflow_id) {
+            Ok(_) => {}
+            Err(e) if e.code == tamma_core::ErrorCode::NotFound => {}
+            Err(e) => tracing::warn!(error = %e, "issue completion check was not applied yet"),
+        }
+        let status = self.read(|c| load_workflow(c, &wf.workflow_id))?.status;
+        Ok(Some(Some(status)))
+    }
+
     fn run_effect(&self, wf: &WorkflowRow, stage_id: &str, action_key: &str) -> Result<Step> {
         let implement = wf.graph.iter().find_map(|s| match s {
             StageDef::Implement { stage_id, .. } => wf.outputs.get(stage_id),

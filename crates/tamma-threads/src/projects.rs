@@ -125,6 +125,54 @@ impl Threads {
         Ok(Some((name, path)))
     }
 
+    /// The checks for a folder without Git, which nothing else vouches for: never the top of
+    /// a drive, the home folder or a folder above it, a hidden folder, Tamma's own data, or a
+    /// folder whose `.git` (or bare repository) Git couldn't read.
+    fn plain_folder_check(&self, path: &Path) -> Result<()> {
+        use std::path::Component;
+        let refuse = || {
+            ThreadsError::invalid_coded(
+                crate::error::codes::FOLDER_REFUSED,
+                "Choose a folder of your own: not your home folder, the top of a drive, a hidden folder or Tamma's data folder.",
+            )
+        };
+        let hidden = path.components().any(
+            |c| matches!(c, Component::Normal(part) if part.to_string_lossy().starts_with('.')),
+        );
+        let real = |p: std::path::PathBuf| tamma_core::paths::canonicalize(&p).unwrap_or(p);
+        let home = ["HOME", "USERPROFILE"]
+            .iter()
+            .filter_map(std::env::var_os)
+            .filter(|h| !h.is_empty())
+            .map(|h| real(h.into()))
+            .collect::<Vec<_>>();
+        let data = [
+            self.cfg.global_dir.clone(),
+            self.cfg.root.parent().map(Path::to_path_buf),
+        ]
+        .into_iter()
+        .flatten()
+        .map(real)
+        .collect::<Vec<_>>();
+        if path.parent().is_none()
+            || hidden
+            || home.iter().any(|h| h.starts_with(path))
+            || data.iter().any(|d| path.starts_with(d))
+        {
+            return Err(refuse());
+        }
+        let bare = ["HEAD", "objects", "refs"]
+            .iter()
+            .all(|p| path.join(p).exists());
+        if path.join(".git").exists() || bare {
+            return Err(ThreadsError::invalid_coded(
+                crate::error::codes::GIT_UNREADABLE,
+                "Git can't read this folder's repository. Check that Git is installed and the folder is yours, then try again.",
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) fn project_change(&self, method: &str, raw: Value) -> Result<Value> {
         let field = |key: &str| {
             raw[key]
@@ -134,20 +182,39 @@ impl Threads {
         };
         if method == "project.add" {
             let path = crate::service::canonical_dir(field("path")?, "path")?;
-            let git = tamma_git::Git::system()?;
-            let repo = tamma_git::RepoIdentity::discover(&git, &path)?;
-            if path != repo.toplevel {
-                return Err(ThreadsError::invalid(
-                    "Select the root folder of a Git working tree",
-                ));
-            }
-            if let Some(ws) = &self.cfg.workspace {
-                ws.prune_merged(&path)?;
-            }
-            let warning = git
-                .configured_identity(&path)?
-                .is_none()
-                .then_some(tamma_git::runner::IDENTITY_FIX);
+            // A folder with Git must be its repository's top folder. A folder without Git is a
+            // project too, with no Git features; Tamma never makes a repository in it.
+            let git = tamma_git::Git::system().ok();
+            let repo = match &git {
+                Some(git) => match tamma_git::RepoIdentity::discover(git, &path) {
+                    Ok(repo) => Some(repo),
+                    Err(e) if e.stable_code() == Some(tamma_git::error::NOT_A_REPOSITORY_CODE) => {
+                        None
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+                None => None,
+            };
+            let warning = match (&repo, &git) {
+                (Some(repo), Some(git)) => {
+                    if path != repo.toplevel {
+                        return Err(ThreadsError::invalid_coded(
+                            crate::error::codes::NOT_REPO_ROOT,
+                            "This folder is inside a Git repository. Add the repository's top folder instead.",
+                        ));
+                    }
+                    if let Some(ws) = &self.cfg.workspace {
+                        ws.prune_merged(&path)?;
+                    }
+                    git.configured_identity(&path)?
+                        .is_none()
+                        .then_some(tamma_git::runner::IDENTITY_FIX)
+                }
+                _ => {
+                    self.plain_folder_check(&path)?;
+                    None
+                }
+            };
             let legacy_path =
                 std::fs::canonicalize(&path).map_err(|e| ThreadsError::invalid(e.to_string()))?;
             let legacy_path = legacy_path.to_string_lossy();

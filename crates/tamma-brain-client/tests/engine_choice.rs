@@ -1,0 +1,407 @@
+//! The Tamma AI engine a seat's runs use, against the loopback Brain: a free seat always goes
+//! to Lite through the ordinary paths; a paid seat goes to the full Brain by default, or to
+//! `/v1/lite/devices/register` and `/v1/lite/workflows/start` when it chose Lite. Each run is
+//! reported once with the engine it started on.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde_json::json;
+use tamma_brain_client::mock::MockBrain;
+use tamma_brain_client::protocol::{ExactCall, RunContext, RunOrigin};
+use tamma_brain_client::service::EngineUse;
+use tamma_brain_client::{
+    BrainConfig, BrainService, CallOutcome, ConfigureParams, Engine, ExactCallExecutor,
+    RegisterParams, RetryPolicy, RunStartParams, SetSessionParams, StepContext,
+};
+
+const MARKER: &str = "SENTINEL-ENGINE-CHOICE";
+
+struct Ok;
+
+impl ExactCallExecutor for Ok {
+    fn execute(&self, _ctx: &StepContext<'_>, _call: &ExactCall) -> CallOutcome {
+        CallOutcome {
+            tests_passed: Some(true),
+            lint_passed: Some(true),
+            ..Default::default()
+        }
+    }
+}
+
+fn bearer(tier: &str) -> String {
+    let claims =
+        tamma_brain_client::device::b64e(format!(r#"{{"seat_tier":"{tier}"}}"#).as_bytes());
+    ["h.", claims.as_str(), ".s"].concat()
+}
+
+fn configure(engine: Option<Engine>) -> ConfigureParams {
+    ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: None,
+        engine,
+    }
+}
+
+struct Seat {
+    svc: BrainService,
+    mock: MockBrain,
+    used: Arc<Mutex<Vec<EngineUse>>>,
+    _dir: tempfile::TempDir,
+}
+
+/// Tamma AI on with the notice accepted, `engine` chosen, then signed in as a `tier` seat
+/// (sign-in itself does not register here).
+async fn seat(tier: &str, engine: Engine) -> Seat {
+    let fixture = bearer(tier);
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut cfg = BrainConfig::new(dir.path().join("brain"));
+    cfg.retry = RetryPolicy {
+        attempts: 2,
+        base: Duration::from_millis(5),
+        max: Duration::from_millis(20),
+    };
+    cfg.event_poll = Duration::from_millis(20);
+    let used = Arc::new(Mutex::new(Vec::new()));
+    let sink = used.clone();
+    let svc = BrainService::open(cfg, Arc::new(Ok))
+        .unwrap()
+        .with_engine_observer(Arc::new(move |u: &EngineUse| {
+            sink.lock().unwrap().push(u.clone());
+        }));
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: Some(true),
+        brain_url: Some(mock.url()),
+        engine: Some(engine),
+    })
+    .unwrap();
+    svc.accept_workflow_consent().unwrap();
+    let session: SetSessionParams = serde_json::from_value(json!({"seat_jwt": fixture})).unwrap();
+    svc.set_session(session).await.unwrap();
+    Seat {
+        svc,
+        mock,
+        used,
+        _dir: dir,
+    }
+}
+
+fn start(workflow: &str) -> RunStartParams {
+    serde_json::from_value(json!({
+        "workflow_id": workflow,
+        "issue": {"title": "Fix retry loop"},
+        "wait": true,
+    }))
+    .unwrap()
+}
+
+fn context() -> RunContext {
+    RunContext {
+        device_id: "dev-1".into(),
+        thread_id: "t-0123".into(),
+        project_id: None,
+        request_id: None,
+        origin: RunOrigin::Chat,
+    }
+}
+
+const ORDINARY: [&str; 2] = ["/v1/devices/register", "/v1/workflows/start"];
+const LITE: [&str; 2] = ["/v1/lite/devices/register", "/v1/lite/workflows/start"];
+
+#[tokio::test]
+async fn a_free_seat_uses_lite_through_the_ordinary_paths_whatever_the_choice() {
+    for choice in [Engine::Full, Engine::Lite] {
+        let s = seat("free", choice).await;
+        let st = s.svc.status().unwrap();
+        assert_eq!(st["engine"], "lite", "{st}");
+        assert_eq!(st["engine_choice"], choice.as_str());
+        assert_eq!(st["engine_choosable"], false);
+
+        let reg = s
+            .svc
+            .register_device(RegisterParams::default())
+            .await
+            .unwrap();
+        assert_eq!(reg["engine"], "lite");
+        let v = s.svc.run_start(start("feature.v1")).await.unwrap();
+        assert_eq!(v["status"], "completed", "{v}");
+
+        for p in ORDINARY {
+            assert_eq!(s.mock.count(p), 1, "{p}");
+        }
+        for p in LITE {
+            assert_eq!(s.mock.count(p), 0, "{p}");
+        }
+        let used = s.used.lock().unwrap().clone();
+        assert_eq!(used.len(), 1);
+        assert_eq!(used[0].engine, Engine::Lite);
+        assert_eq!(used[0].requested, Engine::Lite);
+        assert_eq!(used[0].workflow_id, "feature.v1");
+        assert_eq!(used[0].run_id, v["run_id"].as_str().unwrap());
+        // Lite does not gather requirements: they are gathered on this computer.
+        assert!(!s.svc.requirements_available());
+    }
+}
+
+#[tokio::test]
+async fn a_paid_seat_on_the_full_brain_uses_the_ordinary_paths() {
+    for tier in ["pro", "team", "enterprise"] {
+        let s = seat(tier, Engine::Full).await;
+        let st = s.svc.status().unwrap();
+        assert_eq!(st["engine"], "full");
+        assert_eq!(st["engine_choosable"], true);
+        let reg = s
+            .svc
+            .register_device(RegisterParams::default())
+            .await
+            .unwrap();
+        assert_eq!(reg["engine"], "full");
+        let v = s.svc.run_start(start("feature.v1")).await.unwrap();
+        assert_eq!(v["status"], "completed", "{v}");
+        assert!(s.svc.requirements_available());
+        let req = s.svc.requirements_start(context(), "req-1").await.unwrap();
+
+        assert_eq!(s.mock.count("/v1/devices/register"), 1);
+        assert_eq!(s.mock.count("/v1/workflows/start"), 2);
+        for p in LITE {
+            assert_eq!(s.mock.count(p), 0, "{p}");
+        }
+        let used = s.used.lock().unwrap().clone();
+        assert_eq!(used.len(), 2);
+        assert!(used
+            .iter()
+            .all(|u| u.engine == Engine::Full && u.requested == Engine::Full));
+        assert_eq!(used[1].workflow_id, "desktop-requirements");
+        assert_eq!(used[1].run_id, req.run_id);
+    }
+}
+
+#[tokio::test]
+async fn a_paid_seat_that_chose_lite_registers_and_starts_on_the_lite_paths() {
+    let s = seat("pro", Engine::Lite).await;
+    let st = s.svc.status().unwrap();
+    assert_eq!(st["engine"], "lite");
+    assert_eq!(st["engine_choice"], "lite");
+    assert_eq!(st["engine_choosable"], true);
+    assert_eq!(st["device_registered"], false);
+
+    let reg = s
+        .svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    assert_eq!(reg["engine"], "lite");
+    let st = s.svc.status().unwrap();
+    assert_eq!(st["device_registered"], true);
+    // Also registered with the full Brain: GitHub updates and requirements are served there.
+    assert_eq!(st["full_registered"], true);
+    let v = s.svc.run_start(start("feature.v1")).await.unwrap();
+    assert_eq!(v["status"], "completed", "{v}");
+
+    // Registration and start take the Lite paths (the mock checks each proof names the path
+    // it was sent to); the rest of the run uses the ordinary ones.
+    for p in LITE {
+        assert_eq!(s.mock.count(p), 1, "{p}");
+    }
+    assert_eq!(s.mock.count("/v1/devices/register"), 1);
+    assert_eq!(s.mock.count("/v1/workflows/start"), 0);
+    assert!(s.mock.count("/v1/workflows/next-step") > 0);
+    assert!(s
+        .mock
+        .seen()
+        .iter()
+        .filter(|x| x.path.starts_with("/v1/lite/"))
+        .all(|x| x.path.ends_with("/start") || x.path.ends_with("/register")));
+
+    let used = s.used.lock().unwrap().clone();
+    assert_eq!(used.len(), 1);
+    assert_eq!(used[0].engine, Engine::Lite);
+    assert_eq!(used[0].requested, Engine::Lite);
+
+    // No requirements run starts on Lite, and nothing is sent for one.
+    assert!(!s.svc.requirements_available());
+    let before = s.mock.request_count();
+    assert!(s.svc.requirements_start(context(), "req-1").await.is_err());
+    assert_eq!(s.mock.request_count(), before);
+}
+
+#[tokio::test]
+async fn switching_the_engine_registers_on_the_new_route_once() {
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    assert_eq!(s.mock.count("/v1/devices/register"), 1);
+
+    // Choosing Lite registers this device on Lite's own registry.
+    let st = s
+        .svc
+        .configure_and_register(configure(Some(Engine::Lite)))
+        .await
+        .unwrap();
+    assert_eq!(st["engine"], "lite", "{st}");
+    assert_eq!(st["device_registered"], true, "{st}");
+    assert!(st.get("auto_register_error").is_none(), "{st}");
+    assert_eq!(s.mock.count("/v1/lite/devices/register"), 1);
+
+    // Back to full: already registered there, nothing is sent; and choosing Lite again
+    // registers nothing more either.
+    let before = s.mock.request_count();
+    let st = s
+        .svc
+        .configure_and_register(configure(Some(Engine::Full)))
+        .await
+        .unwrap();
+    assert_eq!(st["engine"], "full");
+    assert_eq!(st["device_registered"], true);
+    s.svc
+        .configure_and_register(configure(Some(Engine::Lite)))
+        .await
+        .unwrap();
+    assert_eq!(s.mock.request_count(), before);
+
+    // Signing out voids both registrations.
+    s.svc.clear_session().unwrap();
+    let st = s.svc.store().settings().unwrap();
+    assert!(!st.device_registered && !st.lite_device_registered);
+}
+
+#[tokio::test]
+async fn choosing_an_engine_signed_out_or_with_tamma_ai_off_sends_nothing() {
+    let fixture = bearer("pro");
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let svc = BrainService::open(BrainConfig::new(dir.path().join("brain")), Arc::new(Ok)).unwrap();
+    svc.configure(ConfigureParams {
+        tamma_ai_enabled: None,
+        brain_url: Some(mock.url()),
+        engine: None,
+    })
+    .unwrap();
+    let st = svc
+        .configure_and_register(configure(Some(Engine::Lite)))
+        .await
+        .unwrap();
+    assert_eq!(st["engine_choice"], "lite");
+    // Signed out, the stored tier is free: Lite whatever the choice.
+    assert_eq!(st["engine"], "lite");
+    assert_eq!(mock.request_count(), 0);
+}
+
+/// Reconciling with `/v1/workflows/active` (full Brain only): a requirements run started on
+/// the full Brain is still listed and continued after the seat chose Lite for new runs, and a
+/// seat registered only on Lite asks the full Brain nothing.
+#[tokio::test]
+async fn reconciling_lists_full_brain_runs_after_choosing_lite() {
+    use tamma_brain_client::protocol::ActiveRunsRequest;
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let started = s.svc.requirements_start(context(), "req-1").await.unwrap();
+    s.svc
+        .configure_and_register(configure(Some(Engine::Lite)))
+        .await
+        .unwrap();
+    assert!(!s.svc.requirements_available());
+    let active = s
+        .svc
+        .requirements_active(&ActiveRunsRequest {
+            device_id: Some("dev-1".into()),
+            thread_id: None,
+            project_id: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        active.runs.iter().any(|r| r.run_id == started.run_id),
+        "{:?}",
+        active.runs.iter().map(|r| &r.run_id).collect::<Vec<_>>()
+    );
+    assert_eq!(s.mock.count("/v1/workflows/active"), 1);
+    // Ending it still goes to the ordinary cancel path (the router routes it by token).
+    s.svc.requirements_cancel(&started.run_token).await.unwrap();
+    assert_eq!(s.mock.count("/v1/workflows/cancel"), 1);
+
+    // Registered on Lite only (the full Brain registration failed or never happened).
+    let lite_only = seat("pro", Engine::Lite).await;
+    lite_only
+        .svc
+        .store()
+        .set_registered_for(tamma_brain_client::Route::ChosenLite)
+        .unwrap();
+    assert!(lite_only.svc.check_can_run().is_ok());
+    let before = lite_only.mock.request_count();
+    let err = lite_only
+        .svc
+        .requirements_active(&ActiveRunsRequest {
+            device_id: None,
+            thread_id: None,
+            project_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            tamma_brain_client::BrainClientError::DeviceNotRegistered
+        ),
+        "{err:?}"
+    );
+    assert_eq!(lite_only.mock.request_count(), before);
+}
+
+/// The hand-off from a full-Brain requirements run starts on the full Brain also after the
+/// seat chose Lite, and is reported as such.
+#[tokio::test]
+async fn a_hand_off_stays_on_the_full_brain() {
+    let s = seat("pro", Engine::Lite).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let v = s
+        .svc
+        .run_in_context(start("feature.v1"), context(), Arc::new(Ok))
+        .await
+        .unwrap();
+    assert_eq!(s.mock.count("/v1/workflows/start"), 1);
+    assert_eq!(s.mock.count("/v1/lite/workflows/start"), 0);
+    let used = s.used.lock().unwrap().clone();
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0].run_id, v["run_id"].as_str().unwrap());
+    assert_eq!(used[0].engine, Engine::Full);
+    assert_eq!(used[0].requested, Engine::Full);
+}
+
+#[tokio::test]
+async fn a_repeat_requirements_cancel_answers_halt_again_with_either_token() {
+    use tamma_brain_client::protocol::{Decision, ErrorCode};
+    let s = seat("pro", Engine::Full).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let started = s.svc.requirements_start(context(), "req-c").await.unwrap();
+    let first = s.svc.requirements_cancel(&started.run_token).await.unwrap();
+    assert!(matches!(first.decision, Decision::Halt(_)));
+    // A repeat, with the new token or with the one whose answer was lost: the same end.
+    for token in [&first.run_token, &started.run_token] {
+        let again = s.svc.requirements_cancel(token).await.unwrap();
+        assert!(matches!(again.decision, Decision::Halt(_)));
+    }
+    assert_eq!(s.mock.count("/v1/workflows/cancel"), 3);
+    // An old gateway's answer stays reachable for the fallback tests.
+    s.mock
+        .inject("/v1/workflows/cancel", 409, ErrorCode::InstanceFinished);
+    let e = s
+        .svc
+        .requirements_cancel(&first.run_token)
+        .await
+        .unwrap_err();
+    assert_eq!(e.code(), Some(ErrorCode::InstanceFinished));
+}
