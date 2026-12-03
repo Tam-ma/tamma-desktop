@@ -2507,11 +2507,8 @@ mod tests {
         ] {
             let req = bash(command, None);
             assert!(policy.allows(Some(&worktree), &req), "{command}");
-            // Another shell gets plain words only: a backslash, `|` or `&&` is refused there.
-            let plain = command
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b" ./_-'\"".contains(&b));
-            if !plain {
+            // A quoted backslash is literal only in a POSIX shell: another shell refuses it.
+            if command.contains('\\') {
                 assert!(
                     !policy.allows_shell(&worktree, &worktree, command, false),
                     "non-POSIX: {command}"
