@@ -1818,15 +1818,12 @@ async fn revocation_closes_live_sessions_and_stops_pushes() {
     assert_eq!(revoked["sessionsClosed"], 2);
     // The subscribed socket is closed by the push loop: no op 05 leaves after revocation.
     wa1.expect_closed().await;
-    // The plain socket keeps its TCP but lost its session; a new handshake is refused.
+    // The plain socket is closed at once too, not left open until its next frame.
+    wa2.expect_closed().await;
+    // A new connection's handshake is refused.
+    let mut wa3 = Lan::connect(&url).await.unwrap();
     assert_eq!(
-        wire_cmd(&mut wa2, &mut sa2, "remote.ping", json!({}), now)
-            .await
-            .unwrap_err(),
-        codes::SESSION_UNKNOWN
-    );
-    assert_eq!(
-        wire_session(&mut wa2, &bundle, &a, now).await.unwrap_err(),
+        wire_session(&mut wa3, &bundle, &a, now).await.unwrap_err(),
         codes::DEVICE_REVOKED
     );
     // B is untouched.
@@ -1849,18 +1846,18 @@ async fn revocation_closes_live_sessions_and_stops_pushes() {
         approved["generation"].as_u64().unwrap(),
         revoked["generation"].as_u64().unwrap() + 1
     );
-    let mut sa3 = wire_session(&mut wa2, &bundle, &a, now).await.unwrap();
+    let mut sa3 = wire_session(&mut wa3, &bundle, &a, now).await.unwrap();
     assert_eq!(sa3.generation, approved["generation"].as_u64().unwrap());
     let wire = sa3
         .command("orc.prompt", json!({"text": "replayed"}), &old_id, now)
         .unwrap();
     let replay = sa3
-        .read_reply(&wa2.exchange(4, &wire).await.unwrap(), now)
+        .read_reply(&wa3.exchange(4, &wire).await.unwrap(), now)
         .unwrap();
     assert_eq!(replay["duplicate"], true);
     assert_eq!(
         cmd(
-            &mut wa2,
+            &mut wa3,
             &mut sa3,
             "command.status",
             json!({"commandId": old_id}),
@@ -1870,10 +1867,10 @@ async fn revocation_closes_live_sessions_and_stops_pushes() {
         json!(old_id)
     );
     assert_eq!(
-        cmd(&mut wa2, &mut sa3, "remote.ping", json!({}), now).await["status"],
+        cmd(&mut wa3, &mut sa3, "remote.ping", json!({}), now).await["status"],
         "committed"
     );
-    drop((wa2, wb, sa1));
+    drop((wa3, wb, sa1));
     h.daemon.shutdown().await;
 }
 

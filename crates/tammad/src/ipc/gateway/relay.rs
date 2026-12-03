@@ -65,6 +65,7 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
         .filter(|_| hello["t"] == "hello" && hello["role"] == "host" && hello["v"] == 1)
         .ok_or("invalid relay allocation")?;
     tracing::info!(generation = allocation, "host relay connected");
+    let mut closed = saqr_host.sessions_closed.subscribe();
     let mut peers: HashMap<String, Channel> = HashMap::new();
     let mut sent = HashSet::new();
     let mut generation = Value::Null;
@@ -77,12 +78,34 @@ async fn connect(saqr_host: Arc<SaqrHost>, svc: Arc<Saqr>, base: &str) -> Result
         enum Tick {
             Timer,
             Incoming(Option<Message>),
+            Closed(Result<Arc<tamma_saqr::SessionsClosed>, RecvError>),
         }
         let event = tokio::select! {
             _ = timer.tick() => Tick::Timer,
             message = ws.next() => Tick::Incoming(message.transpose()?),
+            notice = closed.recv() => Tick::Closed(notice),
         };
         match event {
+            Tick::Closed(notice) => {
+                // Drop the relayed channels of dropped sessions now, not at their next frame.
+                peers.retain(|_, peer| {
+                    closed_reason(&notice, peer.session.as_deref(), &svc).is_none()
+                });
+                match notice {
+                    Ok(c) => {
+                        if let Some(device) = &c.revoked_device {
+                            // End the device's relay access now: its relay sockets close and
+                            // its held frames are refused, without waiting for a sync.
+                            ws.send(Message::text(
+                                json!({"t": "allowlist.revoke", "deviceId": device}).to_string(),
+                            ))
+                            .await?;
+                        }
+                    }
+                    Err(RecvError::Closed) => return Err("host closed".into()),
+                    Err(RecvError::Lagged(_)) => {}
+                }
+            }
             Tick::Timer => {
                 if last_pong.elapsed() > 75 * SECOND {
                     return Err("relay heartbeat timed out".into());

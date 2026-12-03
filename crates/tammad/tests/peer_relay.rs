@@ -55,6 +55,8 @@ struct Mailbox {
     allowlist: HashMap<String, String>,
     devices: HashMap<String, UnboundedSender<Message>>,
     held: Vec<HeldFrame>,
+    /// Device ids the host revoked with an explicit `allowlist.revoke`.
+    revoked: Vec<String>,
 }
 
 #[derive(Default)]
@@ -262,6 +264,11 @@ impl TestRelay {
                                     )
                                 })
                                 .collect();
+                        }
+                        Some("allowlist.revoke") => {
+                            let device = v["deviceId"].as_str().unwrap().to_owned();
+                            mb.allowlist.remove(&device);
+                            mb.revoked.push(device);
                         }
                         Some("hold.sync") => {
                             mb.synced = true;
@@ -776,4 +783,40 @@ async fn peer_messages_go_through_the_relay_live_held_and_rejected() {
 
     daemon_a.shutdown().await;
     daemon_b.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn revoke_tells_the_relay_at_once() {
+    let relay = TestRelay::start().await;
+    let home = Home::new();
+    let daemon = start_fast(&home).await;
+    let mut client = client(&daemon).await;
+    sign_in_subject(&mut client, "usr_relay_001").await;
+    let device = pair_without_relay_key(&mut client, &relay.origin).await;
+    let handle = {
+        let relay = relay.clone();
+        let device = device.clone();
+        let mut found = None;
+        eventually("the host to register the device on the relay", || {
+            found = relay.with(|s| {
+                s.mailboxes
+                    .iter()
+                    .find(|(_, m)| m.allowlist.contains_key(&device) && m.synced)
+                    .map(|(h, _)| h.clone())
+            });
+            found.is_some()
+        })
+        .await;
+        found.unwrap()
+    };
+    client
+        .call("device.revoke", json!({"deviceId": device}))
+        .await
+        .unwrap();
+    // An explicit `allowlist.revoke`, not only the next allowlist sync.
+    eventually("the relay to hear the revoke", || {
+        relay.with(|s| s.mailboxes[&handle].revoked.contains(&device))
+    })
+    .await;
+    assert!(!relay.knows_device(&handle, &device));
 }

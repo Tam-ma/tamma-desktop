@@ -363,6 +363,9 @@ struct PendingPeerPair {
 /// Lazily opened Saqr runtime bound to the daemon's event store.
 pub struct SaqrHost {
     pub(super) settings_changed: tokio::sync::Notify,
+    /// Sessions the host dropped (revoke, route switch, restore). LAN and relay sockets
+    /// subscribe and close the matching connections at once.
+    pub(super) sessions_closed: tokio::sync::broadcast::Sender<Arc<tamma_saqr::SessionsClosed>>,
     cfg: tamma_saqr::SaqrConfig,
     store: tamma_store::Store,
     pub(crate) state: Arc<std::sync::OnceLock<std::sync::Weak<ServerState>>>,
@@ -384,6 +387,7 @@ impl SaqrHost {
     pub(crate) fn new(cfg: tamma_saqr::SaqrConfig, store: tamma_store::Store) -> Self {
         SaqrHost {
             settings_changed: tokio::sync::Notify::new(),
+            sessions_closed: tokio::sync::broadcast::channel(64).0,
             cfg,
             store,
             state: Arc::default(),
@@ -443,6 +447,11 @@ impl SaqrHost {
             self.store.clone(),
             self.state.clone(),
         )));
+        let closed = self.sessions_closed.clone();
+        svc.on_sessions_closed(Arc::new(move |c: &tamma_saqr::SessionsClosed| {
+            // No subscribers (no transport running) is fine.
+            let _ = closed.send(Arc::new(c.clone()));
+        }));
         svc.flush()?;
         let svc = Arc::new(svc);
         *slot = Some(svc.clone());
