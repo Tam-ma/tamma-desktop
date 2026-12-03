@@ -304,3 +304,295 @@ fn revision_after_rounds_exhausted_keeps_the_open_issues_and_a_new_budget() {
     let next = plans[4].render_prompt();
     assert!(next.contains("AFTER [blocking]"), "{next}");
 }
+
+/// A planner that leaves a review issue unanswered gets a repair round naming it.
+#[test]
+fn a_plan_revision_must_answer_each_blocking_issue() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push(
+        K::Review,
+        review(
+            "request_changes",
+            vec![issue(
+                "LIMIT_KEY",
+                "blocking",
+                "The plan never says what the limit is keyed on.",
+            )],
+        ),
+    );
+    let mut silent = tamma_workflows::documents::examples::valid_example(K::Plan);
+    silent.as_object_mut().unwrap().remove("addressedComments");
+    h.agent.push_body(
+        K::Plan,
+        tamma_workflows::documents::examples::valid_example(K::Plan),
+    );
+    h.agent.push_body(K::Plan, silent);
+    let s = start_from_chat(&wf);
+    assert_eq!(s["status"], "completed", "{s}");
+    let plans = calls_of(&h, K::Plan);
+    assert_eq!(plans.len(), 3, "first plan, the revision, its repair");
+    assert!(plans[1]
+        .render_prompt()
+        .contains("In addressedComments give each issueId"));
+    let repair = plans[2].render_prompt();
+    assert!(repair.contains("PLAN.REVIEW_ISSUE_UNADDRESSED"), "{repair}");
+    assert!(repair.contains("LIMIT_KEY"), "{repair}");
+}
+
+/// An answer that neither says how the issue was fixed nor why it is out of scope is sent
+/// back; the re-review is told to check the answers first and not to raise them again.
+#[test]
+fn each_issue_is_answered_fixed_or_out_of_scope_and_the_re_review_checks_the_answers() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push(
+        K::Review,
+        review(
+            "request_changes",
+            vec![
+                issue(
+                    "LIMIT_KEY",
+                    "blocking",
+                    "The plan never says what the limit is keyed on.",
+                ),
+                issue(
+                    "OLD_KEYS",
+                    "major",
+                    "Keys issued before this change are not migrated.",
+                ),
+            ],
+        ),
+    );
+    let mut vague = tamma_workflows::documents::examples::valid_example(K::Plan);
+    vague["addressedComments"] = json!([
+        {"issueId": "LIMIT_KEY", "response": "fixed: the limit is keyed on the account id."},
+        {"issueId": "OLD_KEYS", "response": "Noted."},
+    ]);
+    let mut answered = vague.clone();
+    answered["addressedComments"][1]["response"] =
+        json!("out of scope: the request covers new limits only, not existing keys.");
+    h.agent.push_body(
+        K::Plan,
+        tamma_workflows::documents::examples::valid_example(K::Plan),
+    );
+    h.agent.push_body(K::Plan, vague);
+    h.agent.push_body(K::Plan, answered);
+    let s = start_from_chat(&wf);
+    assert_eq!(s["status"], "completed", "{s}");
+    let plans = calls_of(&h, K::Plan);
+    assert_eq!(plans.len(), 3, "first plan, the revision, its repair");
+    let revision = plans[1].render_prompt();
+    assert!(revision.contains("start it with \"fixed:\""), "{revision}");
+    assert!(revision.contains("\"out of scope:\""), "{revision}");
+    let repair = plans[2].render_prompt();
+    assert!(repair.contains("review issue OLD_KEYS"), "{repair}");
+    assert!(!repair.contains("review issue LIMIT_KEY"), "{repair}");
+    let reviews = calls_of(&h, K::Review);
+    assert_eq!(reviews.len(), 2);
+    let re_review = &reviews[1].brief;
+    assert!(
+        re_review.contains("Do not raise an answered issue again"),
+        "{re_review}"
+    );
+    assert!(re_review.contains("OLD_KEYS [major]"), "{re_review}");
+}
+
+/// Answers from two clarity checks in one run both reach the planner.
+#[test]
+fn answers_from_two_clarity_checks_both_reach_the_planner() {
+    let h = Harness::new();
+    let wf = h.open();
+    // Below the clarity check's own acceptance level: the person accepts or revises it.
+    wf.governance_dial_set(json!({"value": 30}), "local:test")
+        .unwrap();
+    h.agent.push_body(
+        K::AmbiguityAssessment,
+        json!({"score": 0.8, "threshold": 0.5, "recommendation": "clarify", "ambiguities": [
+            {"id": "a1", "kind": "requirement", "impact": "high", "description": "Is the limit per account or per key?"}]}),
+    );
+    h.agent.push_body(
+        K::AmbiguityAssessment,
+        json!({"score": 0.8, "threshold": 0.5, "recommendation": "clarify", "ambiguities": [
+            {"id": "a2", "kind": "acceptance", "impact": "medium", "description": "What does a limited caller get back?"}]}),
+    );
+    let s = start_from_chat(&wf);
+    let id = s["workflow_id"].as_str().unwrap();
+    // Accepts other stages' documents on the way to the next clarity-check task.
+    let next = |wf: &tamma_workflows::Workflows| loop {
+        let task = pending_task(wf, id);
+        let clarity = task["kind"] == "clarification"
+            || task["action_key"] == "document-type:ambiguity-assessment";
+        if task.is_null() || clarity {
+            return task;
+        }
+        respond(wf, &task, "accept", json!({}));
+    };
+    let task = next(&wf);
+    assert_eq!(task["kind"], "clarification", "{task}");
+    respond(
+        &wf,
+        &task,
+        "accept",
+        json!({"answers": [{"questionId": "a1", "answer": "Per account."}]}),
+    );
+    let task = next(&wf);
+    assert_eq!(task["kind"], "acceptance", "{task}");
+    respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "Also say what a limited caller gets."}),
+    );
+    let task = next(&wf);
+    assert_eq!(task["kind"], "clarification", "{task}");
+    respond(
+        &wf,
+        &task,
+        "accept",
+        json!({"answers": [{"questionId": "a2", "answer": "HTTP 429."}]}),
+    );
+    loop {
+        let task = pending_task(&wf, id);
+        if task.is_null() {
+            break;
+        }
+        respond(&wf, &task, "accept", json!({}));
+    }
+    let plan = &calls_of(&h, K::Plan)[0];
+    for needle in [
+        "Per account.",
+        "HTTP 429.",
+        "Is the limit per account or per key?",
+    ] {
+        assert!(
+            plan.brief.contains(needle),
+            "planner misses {needle:?}:\n{}",
+            plan.brief
+        );
+    }
+}
+
+/// The v0.1.24 benchmark rounds, in generic words. Each review raised new major issues; the
+/// rounds ran out; the person asked for another revision; the fourth plan did not fix the
+/// two open issues because the planner never saw them. Now every revision gets the issues it
+/// must answer, a re-review gets its earlier issues, and the person's revision keeps them.
+#[test]
+fn replay_of_a_plan_loop_that_ran_out_of_rounds() {
+    let h = Harness::new();
+    let wf = h.open();
+    let rounds = [
+        vec![
+            issue(
+                "CENT_RANGE",
+                "blocking",
+                "Converted cents can exceed the safe integer range.",
+            ),
+            issue(
+                "STALE_INDEX",
+                "major",
+                "An update can overwrite a neighbouring record after an await.",
+            ),
+            issue(
+                "NO_STORE_ALL",
+                "major",
+                "Only successful responses get the no-store header.",
+            ),
+            issue(
+                "LOCAL_CHECK",
+                "major",
+                "The local runtime check is optional in the plan.",
+            ),
+            issue(
+                "TWO_DECIMALS",
+                "minor",
+                "Original amounts are not shown with two decimals.",
+            ),
+        ],
+        vec![
+            issue(
+                "RATE_TEXT",
+                "major",
+                "Rates are trimmed instead of stored as given.",
+            ),
+            issue(
+                "CAP_TOO_LOW",
+                "major",
+                "The converted-total cap rejects values that fit.",
+            ),
+        ],
+        vec![
+            issue(
+                "LEGACY_PARTS",
+                "major",
+                "Old records whose parts exceed their total defeat the bound.",
+            ),
+            issue(
+                "DECODE_ERROR",
+                "major",
+                "A path-decoding error skips the no-store header.",
+            ),
+        ],
+    ];
+    for issues in rounds.iter().cloned() {
+        h.agent.push(K::Review, review("request_changes", issues));
+    }
+    let s = start_from_chat(&wf);
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["reason"], "RoundsExhausted");
+
+    let plans = calls_of(&h, K::Plan);
+    let reviews = calls_of(&h, K::Review);
+    assert_eq!((plans.len(), reviews.len()), (3, 3));
+    // Each revision is told which issues to answer, and each re-review what it raised before.
+    for (round, issues) in rounds.iter().take(2).enumerate() {
+        let revise = plans[round + 1].render_prompt();
+        let check = reviews[round + 1].render_prompt();
+        for i in issues {
+            let tag = format!(
+                "{} [{}]",
+                i["id"].as_str().unwrap(),
+                i["severity"].as_str().unwrap()
+            );
+            assert!(revise.contains(&tag), "round {round} planner misses {tag}");
+            assert!(check.contains(&tag), "round {round} reviewer misses {tag}");
+        }
+        assert!(
+            check.contains(REQUEST),
+            "the reviewer judges against the request"
+        );
+    }
+
+    // The person asks for another revision; the reviewer then approves with a follow-up.
+    h.agent.push(
+        K::Review,
+        review(
+            "request_changes",
+            vec![issue(
+                "ROUNDING_NOTE",
+                "minor",
+                "Document the rounding rule in the spec.",
+            )],
+        ),
+    );
+    let note = "Please address the open review comments and continue.";
+    let r = respond(&wf, &task, "request_revision", json!({"feedback": note}));
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let plans = calls_of(&h, K::Plan);
+    assert_eq!(plans.len(), 4);
+    let fourth = plans[3].render_prompt();
+    for open in ["LEGACY_PARTS [major]", "DECODE_ERROR [major]"] {
+        assert!(
+            fourth.contains(open),
+            "the fourth plan misses {open}:\n{fourth}"
+        );
+    }
+    assert!(fourth.contains(note));
+    assert!(fourth.contains("In addressedComments give each issueId"));
+    let fifth_review = calls_of(&h, K::Review)[3].render_prompt();
+    assert!(
+        fifth_review.contains("LEGACY_PARTS [major]"),
+        "{fifth_review}"
+    );
+}

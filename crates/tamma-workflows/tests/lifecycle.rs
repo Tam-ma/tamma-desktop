@@ -586,7 +586,7 @@ fn review_history_maps_step_ids_and_field_names_to_titles() {
             "addressedComments": [
                 {
                     "issueId": "dep-order",
-                    "response": "Updated task-tests-pagecount.dependsOn to include task-fix-pagecount."
+                    "response": "fixed: Updated task-tests-pagecount.dependsOn to include task-fix-pagecount."
                 }
             ],
             "tasks": [

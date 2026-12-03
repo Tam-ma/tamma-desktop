@@ -259,7 +259,7 @@ impl AgentRequest {
             .any(|n| !n.starts_with(PERSON_ASKED) && !n.starts_with(PERSON_ANSWERED));
         if self.document_type == DocumentTypeKey::Plan && review_issues {
             out.push_str(
-                "In addressedComments give each issueId and a response explaining what changed.\n",
+                "In addressedComments give each issueId and a response explaining what changed: start it with \"fixed:\" and say how the plan now handles the issue, or with \"out of scope:\" and say why the request does not include it.\n",
             );
         }
         if matches!(
@@ -629,6 +629,20 @@ impl ScriptedAgent {
             DocumentTypeKey::Clarification => {
                 if let Some(o) = body.as_object_mut() {
                     o.remove("resolution");
+                }
+            }
+            // A plan revision answers each review issue it was given (notes `ID [severity] …`).
+            DocumentTypeKey::Plan => {
+                let answered: Vec<Value> = req
+                    .review_notes
+                    .iter()
+                    .filter(|n| !n.starts_with(PERSON_ASKED) && !n.starts_with(PERSON_ANSWERED))
+                    .filter_map(|n| n.split_once(" [").map(|(id, _)| id.trim()))
+                    .filter(|id| !id.is_empty() && !id.contains(' '))
+                    .map(|id| json!({"issueId": id, "response": format!("fixed: Addressed {id}.")}))
+                    .collect();
+                if !answered.is_empty() {
+                    body["addressedComments"] = json!(answered);
                 }
             }
             _ => {}

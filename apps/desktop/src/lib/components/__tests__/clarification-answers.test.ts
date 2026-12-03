@@ -38,7 +38,7 @@ function published(): StoredEvent {
         revision: "0",
         questions: [
           { questionId: "a1", question: "Is the limit per account or per key?", impact: "high" },
-          { questionId: "a2", question: "What does a limited caller get back?", impact: "medium" },
+          { questionId: "constructor", question: "What does a limited caller get back?", impact: "medium" },
         ],
       },
     },
@@ -70,11 +70,11 @@ describe("A clarity check's questions", () => {
   it("each get an answer field, and Accept without answers is not offered", () => {
     applyStoredEvents(daemon.state, [published()], false, []);
     const decision = daemon.state.decisions.find((d) => d.id === "task-clarify-1")!;
-    expect(decision.questions?.map((q) => q.id)).toEqual(["a1", "a2"]);
+    expect(decision.questions?.map((q) => q.id)).toEqual(["a1", "constructor"]);
     render(DecisionCard, { props: { decision } });
     expect(screen.getByText("Is the limit per account or per key?")).toBeInTheDocument();
     expect(screen.getByTestId("clarification-answer-a1")).toBeInTheDocument();
-    expect(screen.getByTestId("clarification-answer-a2")).toBeInTheDocument();
+    expect(screen.getByTestId("clarification-answer-constructor")).toBeInTheDocument();
     expect(screen.queryByTestId("decision-option-accept")).toBeNull();
     expect(screen.getByTestId("decision-option-request_revision")).toHaveTextContent("Reply in your own words");
     expect(screen.getByTestId("clarification-submit")).toBeDisabled();
@@ -93,5 +93,21 @@ describe("A clarity check's questions", () => {
     const op = respondOp()!;
     expect(op["response"]).toBe("accept");
     expect(op["answers"]).toEqual([{ questionId: "a1", answer: "Per account." }]);
+  });
+
+  it("an escalated clarification card sends its answers too", async () => {
+    const ev = published();
+    (ev.payload as Record<string, unknown>)["escalated"] = true;
+    applyStoredEvents(daemon.state, [ev], false, []);
+    const decision = daemon.state.decisions.find((d) => d.id === "task-clarify-1")!;
+    expect(decision.escalated).toBe(true);
+    const request = vi.spyOn(daemon, "request").mockResolvedValue({ task: null });
+    render(DecisionCard, { props: { decision } });
+    await fireEvent.input(screen.getByTestId("clarification-answer-constructor"), { target: { value: "HTTP 429" } });
+    await fireEvent.click(screen.getByTestId("clarification-submit"));
+    const respondOp = () =>
+      request.mock.calls.map((c) => (c[1] as { op: Record<string, unknown> }).op).find((o) => o["op"] === "task_respond");
+    await vi.waitFor(() => expect(respondOp()).toBeDefined());
+    expect(respondOp()!["answers"]).toEqual([{ questionId: "constructor", answer: "HTTP 429" }]);
   });
 });

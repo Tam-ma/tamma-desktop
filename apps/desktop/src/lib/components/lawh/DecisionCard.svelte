@@ -42,6 +42,8 @@
   let ack = $state(false);
   let askConflict = $state<number | null>(null);
   let answers = $state<Record<string, string>>({});
+  // Prefixed so a question id such as "constructor" never reads an inherited property.
+  const answerKey = (id: string): string => `q:${id}`;
 
   const total = $derived(decision.options.reduce((n, o) => n + o.votes, 0));
   const locked = $derived(decision.lockedOption !== null || decision.lawhStatus === "withdrawn");
@@ -53,7 +55,7 @@
   const questions = $derived(isTask && decision.taskKind === "clarification" ? (decision.questions ?? []) : []);
   const answered = $derived(
     questions.flatMap((q) => {
-      const answer = (answers[q.id] ?? "").trim();
+      const answer = (answers[answerKey(q.id)] ?? "").trim();
       return answer ? [{ questionId: q.id, answer }] : [];
     }),
   );
@@ -147,7 +149,7 @@
       const notes = feedback.trim();
       const withAnswers = optionId === "accept" && answered.length ? { answers: answered } : {};
       const r = decision.escalated
-        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}) })
+        ? await resumeEscalatedRun({ kind: "local", decisionId: decision.id, optionId, ...(notes ? { notes } : {}), ...withAnswers })
         : await daemon.answerDecision(decision.id, optionId, { ...(notes ? { notes } : {}), ...withAnswers });
       if (r.state === "committed") {
         draft = null;
@@ -398,7 +400,7 @@
                   rows="2"
                   class="field h-auto w-full resize-y py-1.5 text-xs"
                   placeholder={i18n.t("decision.clarifyPlaceholder")}
-                  bind:value={answers[q.id]}
+                  bind:value={answers[answerKey(q.id)]}
                   disabled={busy || blockedByCliDaemon}
                   data-testid="clarification-answer-{q.id}"
                 ></textarea>
