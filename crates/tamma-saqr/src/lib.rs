@@ -15,7 +15,7 @@
 //! | [`Saqr`] | all | `saqr.sqlite`: invitations, approval queue, device registry, receipts, outbox |
 //!
 //! Secret hygiene: private keys and envelope secrets exist in memory and, at rest, only wrapped
-//! under a local root key (`saqr.key`, mode 0600). Key types redact their `Debug` output and no
+//! under a local root key kept in the OS keychain ([`root_key`]). Key types redact their `Debug` output and no
 //! log line, event payload or error message carries key material.
 
 pub mod allowlist;
@@ -29,6 +29,7 @@ pub mod noise;
 pub mod pty_guard;
 pub mod qr;
 pub mod record;
+pub mod root_key;
 pub mod routes;
 pub mod sas;
 pub mod sealed;
@@ -37,6 +38,7 @@ mod store;
 pub mod util;
 
 pub use error::{codes, ErrorKind, Result, SaqrError};
+pub use root_key::{MemoryRootKeyStore, RootKeyStore};
 pub use service::{
     account_subject, null_sink, Clock, CommandExecutor, EventSink, Origin, OutboundDesktopPeer,
     PeerRelayTarget, RemoteCommand, Saqr, SaqrConfig, SaqrEvent, VerifiedPeerDevice, EVENT_TYPES,
