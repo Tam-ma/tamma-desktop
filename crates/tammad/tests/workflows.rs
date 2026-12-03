@@ -1447,8 +1447,8 @@ async fn plan_review_history_preserves_comments_and_replies_in_order() {
         {"id":"empty","severity":"minor","category":"test","description":"Cover empty input.","proposedAction":"Add an empty input test."}
     ]);
     let responses = json!([
-        {"issueId":"bounds","response":"Added a boundary case."},
-        {"issueId":"empty","response":"Added an empty input case."}
+        {"issueId":"bounds","response":"fixed: Added a boundary case."},
+        {"issueId":"empty","response":"fixed: Added an empty input case."}
     ]);
     fake_provider::register_pair(
         &mut c,

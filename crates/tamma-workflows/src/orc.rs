@@ -693,6 +693,10 @@ fn bounded_text(text: &str) -> Result<String> {
     Ok(text.to_owned())
 }
 
+/// Where the Orchestrator's shell runs. Without it, the model cd'd into the person's folder from
+/// the prompt, and every read-only command there asked for approval.
+pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
+
 /// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
 const ORC_START_FIELDS: &[&str] = &[
     "definition_id",
@@ -1918,6 +1922,11 @@ impl Workflows {
                 Path::new(path),
             )
         });
+        // Its shell starts in that worktree. A command that cds into the person's folder named in
+        // the prompt is outside the turn's checkout and asks the person, so it reads from here.
+        if workdir.as_ref().and_then(|w| w.path.as_deref()).is_some() {
+            prompt.push_str(ORC_CHECKOUT_NOTE);
+        }
         let mut approval_policy = approval_policy;
         // The Orchestrator may run the project's own checks, pinned at its checkout's commit:
         // a check whose script differs from the base branch asks.

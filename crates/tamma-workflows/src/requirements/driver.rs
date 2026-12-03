@@ -303,20 +303,64 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
 /// work's requirements were not accepted. Accepted work without its document fails here
 /// rather than planning (or reaching Tamma AI) without it.
 pub(crate) fn approved_document(conn: &Connection, wf: &WorkflowRow) -> Result<Option<String>> {
+    Ok(approved_requirements(conn, wf)?.map(|a| a.document))
+}
+
+/// The approved requirements of a work run, with the run they came from and who approved them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ApprovedRequirements {
+    pub run_id: String,
+    /// The document: what is built, the acceptance criteria, what is out of scope and the
+    /// assumptions.
+    pub document: String,
+    /// `automation` when the automation level approved it; the person otherwise.
+    pub approved_by: Option<String>,
+}
+
+impl ApprovedRequirements {
+    /// The document as a stage input (`acceptance-criteria`), headed by who approved it.
+    pub(crate) fn agent_input(&self) -> crate::ports::AgentInput {
+        let by = if self.approved_by.as_deref() == Some("automation") {
+            "Approved by the person's automation level, not read by the person."
+        } else {
+            "Approved by the person."
+        };
+        crate::ports::AgentInput {
+            document_id: format!("requirements-{}", self.run_id),
+            document_type: DocumentTypeKey::AcceptanceCriteria,
+            body: Value::String(format!(
+                "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.\n\n{}",
+                self.document
+            )),
+        }
+    }
+}
+
+/// See [`approved_document`].
+pub(crate) fn approved_requirements(
+    conn: &Connection,
+    wf: &WorkflowRow,
+) -> Result<Option<ApprovedRequirements>> {
     let gate = &wf.params["requirements"];
     if gate["state"] != "accepted" {
         return Ok(None);
     }
-    gate["run_id"]
-        .as_str()
-        .and_then(|run_id| store::data(conn, run_id).ok())
+    let missing = || {
+        WorkflowError::invalid(
+            "The approved requirements document is missing on this computer. Start the request again.",
+        )
+    };
+    let run_id = gate["run_id"].as_str().ok_or_else(missing)?;
+    let document = store::data(conn, run_id)
+        .ok()
         .and_then(|d| d.document)
-        .map(Some)
-        .ok_or_else(|| {
-            WorkflowError::invalid(
-                "The approved requirements document is missing on this computer. Start the request again.",
-            )
-        })
+        .ok_or_else(missing)?;
+    let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
+    Ok(Some(ApprovedRequirements {
+        run_id: run_id.to_owned(),
+        document,
+        approved_by,
+    }))
 }
 
 /// What the work run of an accepted server requirements run starts next on the server.
@@ -796,9 +840,16 @@ impl Workflows {
                     let kind = w.kind.clone();
                     row.wait = Some(w);
                     // A server run's wait is answered by the person only: automation approves
-                    // local runs, never a Tamma AI wait.
+                    // local runs, never a Tamma AI wait, and never a document that settles
+                    // anything by assumption, whether in place of an answer or on the writer's
+                    // own reading: the person sees those (unless they chose to skip questions).
+                    let assumes = row.assumed
+                        || data.document.as_deref().is_some_and(stages::states_assumptions);
+                    let on_assumptions =
+                        assumes && data.assumption_reason.as_deref() != Some("user_skipped");
                     let automated = row.engine == "local"
                         && row.stage == APPROVE
+                        && !on_assumptions
                         && crate::policy::decide(tx, &DocumentTypeKey::AcceptanceCriteria.action_key())?.automated;
                     if fresh {
                         event(tx, "REQUIREMENTS.RUN.WAITING", &row, json!({"waitId": wait_id, "kind": kind, "questions": questions, "automated": automated}))?;
@@ -810,6 +861,8 @@ impl Workflows {
                             }
                         } else if automated {
                             "Tamma wrote the requirements; your automation level approves them.".into()
+                        } else if on_assumptions {
+                            "Tamma wrote the requirements with assumptions for you to check. Check them, then approve the requirements or ask for a change.".into()
                         } else {
                             "Tamma wrote the requirements. Approve them or ask for a change.".into()
                         };

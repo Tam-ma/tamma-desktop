@@ -413,11 +413,22 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             .into_iter()
             .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::Plan)
             .expect("planning ran");
-        assert!(
-            plan.brief.contains("Approved requirements") && plan.brief.contains("AC-1"),
-            "{}",
-            plan.brief
+        // The document is one of the planner's inputs, not just brief text.
+        let req = plan
+            .inputs
+            .iter()
+            .find(|i| i.document_id == format!("requirements-{run}"))
+            .expect("the approved requirements are a planner input");
+        assert_eq!(
+            req.document_type,
+            tamma_workflows::documents::DocumentTypeKey::AcceptanceCriteria
         );
+        let text = req.body.as_str().unwrap();
+        assert!(
+            text.contains("AC-1") && text.contains("Approved by the person."),
+            "{text}"
+        );
+        assert!(plan.render_prompt().contains("## Acceptance criteria"));
         let types: Vec<String> = events(&h, "REQUIREMENTS.")
             .iter()
             .map(|e| e.event_type.clone())
@@ -434,6 +445,77 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             let id = r["remote_run_id"].as_str().unwrap();
             assert_eq!(b.state(id).stage, "complete");
         }
+    }
+}
+
+/// The plan reviewer reads what the plan was made from: the approved requirements and
+/// acceptance criteria, the findings and the ambiguity assessment; the stored review records
+/// those documents as its inputs. Requirements approved by the automation level say so.
+#[test]
+fn the_plan_reviewer_reads_the_approved_requirements_findings_and_ambiguity() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    let calls = h.agent.calls();
+    let plan = calls.iter().find(|c| c.document_type == K::Plan).unwrap();
+    let review = calls
+        .iter()
+        .find(|c| {
+            c.document_type == K::Review
+                && c.inputs.first().is_some_and(|i| i.document_type == K::Plan)
+        })
+        .expect("the plan was reviewed");
+    let requirements = format!("requirements-{run}");
+    for call in [plan, review] {
+        let input = call
+            .inputs
+            .iter()
+            .find(|i| i.document_id == requirements)
+            .unwrap_or_else(|| panic!("{:?} turn lacks the requirements", call.document_type));
+        let text = input.body.as_str().unwrap();
+        assert!(
+            text.contains("AC-1: An admin can export invoices as CSV."),
+            "{text}"
+        );
+        assert!(
+            text.contains("automation level, not read by the person"),
+            "{text}"
+        );
+    }
+    let kinds: Vec<K> = review.inputs.iter().map(|i| i.document_type).collect();
+    assert_eq!(kinds[0], K::Plan, "the subject comes first: {kinds:?}");
+    for k in [K::AcceptanceCriteria, K::Findings, K::AmbiguityAssessment] {
+        assert!(kinds.contains(&k), "{k:?} in {kinds:?}");
+    }
+    let docs = wf
+        .document_list(json!({"workflow_id": work, "limit": 100}))
+        .unwrap();
+    let docs = docs["documents"].as_array().unwrap();
+    let id_of = |t: &str| {
+        docs.iter()
+            .find(|d| d["envelope"]["documentType"] == t)
+            .map(|d| d["envelope"]["documentId"].as_str().unwrap().to_owned())
+            .unwrap_or_else(|| panic!("no {t} document"))
+    };
+    let stored = docs
+        .iter()
+        .find(|d| d["envelope"]["documentType"] == "review")
+        .expect("the review is stored");
+    let inputs: Vec<&str> = stored["envelope"]["inputIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for t in ["plan", "findings", "ambiguity-assessment"] {
+        assert!(inputs.contains(&id_of(t).as_str()), "{t} in {inputs:?}");
     }
 }
 
@@ -547,6 +629,174 @@ fn the_round_cap_writes_the_document_on_stated_assumptions() {
         .as_str()
         .unwrap()
         .contains("The question rounds ran out"));
+}
+
+/// Replay of a run that went to planning without asking anything: the assessment scored the
+/// request below the threshold while listing open decisions that change the tested
+/// behaviour. Those decisions now wait for the person as questions, even at the highest
+/// automation level, and only the person can answer them.
+#[test]
+fn decisions_that_change_the_tested_behaviour_go_to_the_person_at_any_automation_level() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push(
+        "assess",
+        json!({"score": 0.3, "confidence": 0.7, "rationale": "Mostly clear.", "ambiguities": [
+            {"type": "missing", "description": "The rounding rule is not given.", "severity": "high",
+             "recommendation": "Decide how converted amounts are rounded."},
+            {"type": "implicit", "description": "Whether parts must add up to the total.", "severity": "medium",
+             "recommendation": "Decide how parts are kept equal to the total."},
+            {"type": "vague", "description": "The label wording.", "severity": "low",
+             "recommendation": "Pick a label."}
+        ]}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": [
+            {"text": "How are converted amounts rounded?", "options": ["Half up to the cent"]},
+            {"text": "How do parts stay equal to the total?", "options": ["Largest remainder"]}
+        ]}),
+    );
+    let (work, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(r["wait"]["questions"].as_array().unwrap().len(), 2);
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert!(h.agent.calls().is_empty(), "nothing is planned on a guess");
+    assert!(model
+        .last_prompt("ask")
+        .contains("Decide how converted amounts are rounded."));
+    // An agent cannot answer for the person.
+    let wait_id = r["wait"]["wait_id"].clone();
+    let by_agent = wf.requirements_respond(
+        json!({"run_id": run, "wait_id": wait_id, "choice": "answer",
+               "answers": [{"question_id": "r1q1", "answer": "Half up"}]}),
+        "agent:orchestrator",
+    );
+    assert!(by_agent.is_err(), "{by_agent:?}");
+    // The person's answers settle them; the document is written from the answers, not on
+    // assumptions, so the automation level may approve it.
+    answer_all(
+        &wf,
+        &run,
+        "Half up to the cent; the last part takes the remainder",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["status"], "completed", "{r}");
+    assert_eq!(r["assumed"], false);
+    assert!(model
+        .last_prompt("write")
+        .contains("Answer: Half up to the cent; the last part takes the remainder"));
+}
+
+/// The writer settling a point on its own reading (an assumption in the document) does not get
+/// approved by automation either; a person who chose to skip the questions keeps it.
+#[test]
+fn automation_approves_only_requirements_without_assumptions_unless_the_person_skipped() {
+    let written = |assumptions: Value| {
+        json!({"issueId": "local", "criteria": [
+            {"id": "AC-1", "form": "checklist", "statement": "An admin can export invoices as CSV."}],
+            "summary": "Invoice export.", "outOfScope": [], "assumptions": assumptions})
+    };
+    // A clear request, but the writer assumes something: the person approves.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push(
+        "write",
+        written(json!(["Totals round half up to the cent."])),
+    );
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert_eq!(work_status(&wf, &work), "waiting");
+
+    // The person skips the questions: their choice, so automation approves.
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push("write", written(json!(["Admins only."])));
+    let (_, run) = start(&wf, "Let people export invoices");
+    assert_eq!(get(&wf, &run)["stage"], "ask");
+    respond(&wf, &run, "proceed");
+    let r = get(&wf, &run);
+    assert_eq!(r["assumption_reason"], "user_skipped", "{r}");
+    assert_eq!(r["status"], "completed", "{r}");
+}
+
+/// More decisions than one round can ask: the rest get a round of their own even when the
+/// answers opened nothing new.
+#[test]
+fn decisions_beyond_one_rounds_questions_get_another_round() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    let decision = |n: usize| {
+        json!({"type": "missing", "description": format!("Decision {n} is open."), "severity": "high",
+               "recommendation": format!("Decide point {n}.")})
+    };
+    model.push(
+        "assess",
+        json!({"score": 0.8, "rationale": "Six open decisions.",
+               "ambiguities": (1..=6).map(decision).collect::<Vec<_>>()}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": (1..=5).map(|n| format!("Point {n}?")).collect::<Vec<_>>()}),
+    );
+    model.push(
+        "assess",
+        json!({"score": 0.6, "rationale": "One decision left.", "ambiguities": [decision(6)]}),
+    );
+    model.push(
+        "ask",
+        json!({"phase": "questions", "questions": ["Point 6?"]}),
+    );
+    let (_, run) = start(&wf, "Let people export invoices");
+    let r = get(&wf, &run);
+    assert_eq!(r["wait"]["questions"].as_array().unwrap().len(), 5, "{r}");
+    answer_all(&wf, &run, "Settled.");
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "ask", "the sixth decision is asked: {r}");
+    assert_eq!(r["round"], 2);
+    assert_eq!(r["wait"]["questions"][0]["text"], "Point 6?");
+}
+
+/// A document written on assumptions in place of unanswered questions waits for the person
+/// even when the automation level would approve it.
+#[test]
+fn automation_does_not_approve_requirements_written_on_assumptions() {
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 1);
+    set_dial(&wf, 100);
+    model.push("assess", vague());
+    model.push(
+        "incorporate",
+        json!({"phase": "resolution", "clarifiedRequirement": "Admins export.",
+        "remainingAmbiguities": ["Should exports include archived invoices?"], "resolved": false}),
+    );
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    answer_all(&wf, &run, "Admins");
+    let r = get(&wf, &run);
+    assert_eq!(r["assumption_reason"], "round_cap", "{r}");
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "the person approves: {r}");
+    assert_eq!(work_status(&wf, &work), "waiting");
+    respond(&wf, &run, "approve");
+    assert_eq!(get(&wf, &run)["status"], "completed");
 }
 
 #[test]
