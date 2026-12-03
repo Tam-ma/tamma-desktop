@@ -3397,6 +3397,7 @@ dependencies = [
  "hex",
  "indexmap",
  "keyring",
+ "nix 0.28.0",
  "rand 0.9.5",
  "serde",
  "serde_json",
@@ -3404,6 +3405,7 @@ dependencies = [
  "tamma-connectors",
  "tamma-core",
  "tamma-decide",
+ "tamma-providers",
  "tempfile",
  "time",
 ]

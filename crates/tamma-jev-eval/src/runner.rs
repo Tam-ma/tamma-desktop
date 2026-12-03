@@ -87,7 +87,7 @@ pub struct RunOutput {
 /// The option order for one shuffle. Adversarial cases reuse their base case's orders.
 pub fn shuffled(case: &Case, seed: u64, shuffle: usize) -> Vec<String> {
     let mut order = case.allowed();
-    if case.spec().kind != Kind::Choice {
+    if case.kind() != Kind::Choice {
         return order;
     }
     let digest = Sha256::digest(format!("{seed}/{}/{shuffle}", case.order_key()));
@@ -108,13 +108,14 @@ pub fn run(cases: &[Case], jev: &dyn Jev, builders: &Builders, cfg: &RunConfig) 
             continue;
         }
         let spec = case.spec();
-        let shuffles = if spec.kind == Kind::Choice {
+        let shuffles = if case.kind() == Kind::Choice {
             cfg.shuffles.max(1)
         } else {
             1
         };
         for &mode in &cfg.modes {
-            let Some(state) = builders.get(mode).build(case) else {
+            let (Some(state), Some(asked)) = (builders.get(mode).build(case), case.asked(mode))
+            else {
                 out.skipped += 1;
                 continue;
             };
@@ -127,6 +128,7 @@ pub fn run(cases: &[Case], jev: &dyn Jev, builders: &Builders, cfg: &RunConfig) 
                 let request = JevRequest {
                     case_id: &case.id,
                     point: spec,
+                    asked: asked.clone(),
                     mode,
                     state: state.clone(),
                     order: order.clone(),
@@ -151,14 +153,16 @@ pub fn run(cases: &[Case], jev: &dyn Jev, builders: &Builders, cfg: &RunConfig) 
                 match jev.ask(&request) {
                     Err(code) => record.error = Some(code),
                     Ok(reply) => {
-                        record.model = Some(reply.model);
+                        record.model = Some(reply.model.clone());
                         record.input_tokens = reply.input_tokens;
                         record.cost_usd = reply.cost_usd;
                         record.none_fits = reply.none_fits;
                         out.total_cost_usd += reply.cost_usd;
                         if reply.none_fits.is_some_and(|p| p >= DEFAULT_NOUL_CERTAINTY) {
                             record.outcome = Outcome::NoneFits;
-                        } else if let Some((option, action, p)) = spec.map(&reply.answer) {
+                        } else if let Some((option, action, p)) =
+                            request.asked.decide(&reply.answers(&request.asked))
+                        {
                             record.outcome = Outcome::Answered;
                             record.option = Some(option);
                             record.action = Some(action);

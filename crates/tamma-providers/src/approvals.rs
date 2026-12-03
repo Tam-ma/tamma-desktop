@@ -1280,6 +1280,26 @@ fn candidate(answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
     })
 }
 
+/// What P4 derives locally from a tool request before it asks: the baseline after a governance
+/// shell command is lifted from run to ask, the tool kind and the operation. The offline Jev
+/// eval checks its cases against this, so keep every P4 classification here.
+pub fn p4_facts(
+    req: &ApprovalRequest,
+    baseline: Disposition,
+) -> (Disposition, ToolKind, ToolOperation) {
+    let is_gov_shell = matches!(req.tool_name.as_str(), "shell" | "Bash")
+        && req.input["command"]
+            .as_str()
+            .is_some_and(is_governance_command);
+    let baseline = if is_gov_shell && baseline == Disposition::Run {
+        Disposition::Ask
+    } else {
+        baseline
+    };
+    let tool_kind = ToolKind::classify(&req.tool_name);
+    (baseline, tool_kind, classify_tool_operation(tool_kind, req))
+}
+
 fn classify_tool_operation(tool_kind: ToolKind, req: &ApprovalRequest) -> ToolOperation {
     if tool_kind == ToolKind::Shell {
         let cmd = req.input["command"].as_str().unwrap_or("");
@@ -1317,15 +1337,7 @@ impl ApprovalReview {
         baseline: Disposition,
         autonomy_level: u8,
     ) -> Self {
-        let is_gov_shell = matches!(req.tool_name.as_str(), "shell" | "Bash")
-            && req.input["command"]
-                .as_str()
-                .is_some_and(is_governance_command);
-        let baseline = if is_gov_shell && baseline == Disposition::Run {
-            Disposition::Ask
-        } else {
-            baseline
-        };
+        let (baseline, tool_kind, operation) = p4_facts(req, baseline);
         let mut point = DecisionPoint::new("P4");
         engine.configure(&mut point);
         let mut review = Self {
@@ -1357,8 +1369,6 @@ impl ApprovalReview {
             &req.tool_name,
             &req.input,
         );
-        let tool_kind = ToolKind::classify(&req.tool_name);
-        let operation = classify_tool_operation(tool_kind, req);
         let policy_baseline = match baseline {
             Disposition::Run => PolicyDisposition::Run,
             Disposition::Ask => PolicyDisposition::Ask,

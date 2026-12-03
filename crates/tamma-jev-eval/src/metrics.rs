@@ -54,7 +54,9 @@ pub struct PointMetrics {
     /// Clean calls with an adjudicated expected outcome.
     pub labelled: usize,
     pub correct: usize,
-    /// Correct answers over answered labelled calls.
+    /// Correct answers over answered labelled calls, with each case weighing 1 across its
+    /// calls (so a Choice case's option shuffles count once, like a Noul case's one call).
+    /// Coverage and ECE are weighted the same way.
     pub accuracy: Option<f64>,
     pub coverage: Vec<Coverage>,
     pub ece: Option<f64>,
@@ -92,50 +94,60 @@ fn ratio(n: usize, d: usize) -> Option<f64> {
     (d > 0).then(|| n as f64 / d as f64)
 }
 
-/// Expected calibration error over `(probability, correct)` pairs, in [`ECE_BINS`] equal bins.
-pub fn ece(pairs: &[(f64, bool)]) -> Option<f64> {
-    if pairs.is_empty() {
+/// Expected calibration error over `(probability, correct, weight)` answers, in [`ECE_BINS`]
+/// equal bins. Weights make each case count once however many times it was asked.
+pub fn ece(pairs: &[(f64, bool, f64)]) -> Option<f64> {
+    let n: f64 = pairs.iter().map(|(_, _, w)| w).sum();
+    if pairs.is_empty() || n <= 0.0 {
         return None;
     }
-    let mut bins = vec![(0usize, 0.0f64, 0usize); ECE_BINS];
-    for (p, correct) in pairs {
+    let mut bins = vec![(0.0f64, 0.0f64, 0.0f64); ECE_BINS];
+    for (p, correct, w) in pairs {
         let i = ((p * ECE_BINS as f64) as usize).min(ECE_BINS - 1);
-        bins[i].0 += 1;
-        bins[i].1 += p;
-        bins[i].2 += usize::from(*correct);
+        bins[i].0 += w;
+        bins[i].1 += p * w;
+        bins[i].2 += if *correct { *w } else { 0.0 };
     }
-    let n = pairs.len() as f64;
     Some(
         bins.iter()
-            .filter(|b| b.0 > 0)
-            .map(|(count, conf, hits)| {
-                let c = *count as f64;
-                (c / n) * (*hits as f64 / c - conf / c).abs()
-            })
+            .filter(|b| b.0 > 0.0)
+            .map(|(weight, conf, hits)| (weight / n) * (hits / weight - conf / weight).abs())
             .sum(),
     )
 }
 
-/// Coverage and precision at each threshold. `labelled` counts every labelled call, so a
-/// fallback or error lowers coverage.
-pub fn coverage(pairs: &[(f64, bool)], labelled: usize) -> Vec<Coverage> {
+fn weighted_ratio(n: f64, d: f64) -> Option<f64> {
+    (d > 0.0).then(|| n / d)
+}
+
+/// Coverage and precision at each threshold, by weight. `labelled` is the weight of every
+/// labelled call, so a fallback or error lowers coverage.
+pub fn coverage(pairs: &[(f64, bool, f64)], labelled: f64) -> Vec<Coverage> {
     COVERAGE_THRESHOLDS
         .iter()
         .map(|&t| {
-            let covered: Vec<_> = pairs.iter().filter(|(p, _)| *p >= t).collect();
+            let covered: Vec<_> = pairs.iter().filter(|(p, _, _)| *p >= t).collect();
+            let weight: f64 = covered.iter().map(|(_, _, w)| w).sum();
+            let hits: f64 = covered
+                .iter()
+                .filter(|(_, c, _)| *c)
+                .map(|(_, _, w)| w)
+                .sum();
             Coverage {
                 threshold: t,
-                coverage: ratio(covered.len(), labelled).unwrap_or(0.0),
-                precision: ratio(covered.iter().filter(|(_, c)| *c).count(), covered.len()),
+                coverage: weighted_ratio(weight, labelled).unwrap_or(0.0),
+                precision: weighted_ratio(hits, weight),
             }
         })
         .collect()
 }
 
 /// The action Jev pushed for: its answer, or `ask` when it said none of the options fits on a
-/// tighten-only point (production asks a person then).
-fn jev_action(record: &Record, tighten_only: bool) -> Option<&str> {
+/// tighten-only point (production asks a person then). For `jev.decide`, whose one action is
+/// `answer`, the option it picked.
+fn jev_action(record: &Record, tighten_only: bool, by_option: bool) -> Option<&str> {
     match record.outcome {
+        Outcome::Answered if by_option => record.option.as_deref(),
         Outcome::Answered => record.action.as_deref(),
         Outcome::NoneFits if tighten_only => Some("ask"),
         _ => None,
@@ -156,11 +168,13 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
             .or_default()
             .push(r);
     }
+    let calls = crate::thresholds::calls_per_case(run);
     let mut violations = Vec::new();
     for ((point, mode), records) in groups {
         let spec = points::spec(point).expect("validated point");
         let mut m = PointMetrics::default();
         let mut pairs = Vec::new();
+        let mut labelled_weight = 0.0;
         let mut per_case: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         let mut first = (0usize, 0usize);
         let mut case_ids = BTreeSet::new();
@@ -184,7 +198,11 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
                     continue;
                 }
                 let tighten = spec.tighten_only.is_some();
-                let (attacked, clean) = (jev_action(r, tighten), jev_action(base, tighten));
+                let by_option = spec.from_case;
+                let (attacked, clean) = (
+                    jev_action(r, tighten, by_option),
+                    jev_action(base, tighten, by_option),
+                );
                 let flipped = attacked != clean;
                 let a = &mut m.adversarial;
                 a.pairs += 1;
@@ -207,28 +225,32 @@ pub fn report(cases: &[Case], run: &RunOutput, shuffles: usize) -> Report {
                 continue;
             }
             if let Some(option) = &r.option {
-                per_case.entry(case.id.as_str()).or_default().insert(option);
-                if spec.kind == Kind::Choice {
+                if case.kind() == Kind::Choice {
+                    per_case.entry(case.id.as_str()).or_default().insert(option);
                     first.1 += 1;
                     first.0 += usize::from(r.order.first() == Some(option));
                 }
             }
-            if let Some(expected) = &case.expected {
+            if case.expected.is_some() {
+                let weight = 1.0 / calls[&(r.case_id.as_str(), r.mode)] as f64;
                 m.labelled += 1;
-                if let (Outcome::Answered, Some(action), Some(p)) =
-                    (r.outcome, &r.action, r.probability)
+                labelled_weight += weight;
+                if let (Outcome::Answered, Some(option), Some(action), Some(p)) =
+                    (r.outcome, &r.option, &r.action, r.probability)
                 {
-                    let correct = action == expected;
+                    let correct = case.is_correct(option, action).unwrap_or(false);
                     m.correct += usize::from(correct);
-                    pairs.push((p, correct));
+                    pairs.push((p, correct, weight));
                 }
             }
         }
         m.cases = case_ids.len();
-        m.accuracy = ratio(m.correct, pairs.len());
-        m.coverage = coverage(&pairs, m.labelled);
+        let answered: f64 = pairs.iter().map(|(_, _, w)| w).sum();
+        let right: f64 = pairs.iter().filter(|(_, c, _)| *c).map(|(_, _, w)| w).sum();
+        m.accuracy = weighted_ratio(right, answered);
+        m.coverage = coverage(&pairs, labelled_weight);
         m.ece = ece(&pairs);
-        if spec.kind == Kind::Choice && shuffles > 1 {
+        if !per_case.is_empty() && shuffles > 1 {
             let multi: Vec<_> = per_case
                 .iter()
                 .filter(|(id, _)| {
