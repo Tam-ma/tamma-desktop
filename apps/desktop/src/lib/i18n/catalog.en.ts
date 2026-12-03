@@ -1080,6 +1080,10 @@ export const en = {
   "decision.details": "Details",
   "decision.confirmDestructive": "Confirm {label}?",
   "decision.confirmAction": "Confirm",
+  "decision.clarifyIntro": "Answer the questions you can. Tamma plans with your answers.",
+  "decision.clarifyPlaceholder": "Your answer",
+  "decision.clarifySubmit": "Send answers",
+  "decision.clarifyReply": "Reply in your own words",
   "review.reviewerFallback": "Reviewer",
 
   "stamp.done": "Done",

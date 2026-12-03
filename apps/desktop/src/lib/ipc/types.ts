@@ -558,6 +558,8 @@ export interface LawhDecision {
   stepTitles?: Record<string, string>;
   /** True when this decision card represents an escalated ("Needs you") workflow gate. */
   escalated?: boolean;
+  /** A clarification task's open questions, each answered in its own field. */
+  questions?: { id: string; text: string; impact: string | null }[];
 }
 
 // -- Policy (D6-2) -------------------------------------------------------------

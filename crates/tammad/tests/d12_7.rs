@@ -71,7 +71,9 @@ fn failure(code: &str, unknown: bool) -> Scripted {
 async fn reviews_keep_the_reviewers_vote() {
     for (verdict, action, mode, rounds) in [
         ("approve", "accept_nits", DecisionMode::Act, 1),
-        ("request_changes", "accept_nits", DecisionMode::Act, 2),
+        // A review whose only issues are minor or nits approves, whatever its verdict: the
+        // nits are follow-ups, never another round.
+        ("request_changes", "accept_nits", DecisionMode::Act, 1),
         ("approve", "review_again", DecisionMode::Act, 2),
         ("approve", "review_again", DecisionMode::Observe, 1),
     ] {
