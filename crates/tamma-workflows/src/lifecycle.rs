@@ -83,6 +83,9 @@ pub(crate) struct StageCtx {
     pub correlation_id: String,
     pub generation: i64,
     pub inputs: Vec<StoredDocument>,
+    /// The approved requirements and acceptance criteria, when the work had a requirements
+    /// stage: an input of every produce and review turn.
+    pub requirements: Option<AgentInput>,
     /// Extra brief lines (clarification answers, failure evidence, …).
     pub brief_extra: Vec<String>,
     /// The project folder whose config layers resolve role+action prompts.
@@ -357,6 +360,15 @@ fn design_failure_message(violations: &[Violation]) -> String {
         "The design brief is still incomplete after one retry: {}.",
         details.join("; ")
     )
+}
+
+/// A produce turn's inputs: the approved requirements first, then the accepted documents.
+fn stage_inputs(ctx: &StageCtx) -> Vec<AgentInput> {
+    ctx.requirements
+        .iter()
+        .cloned()
+        .chain(ctx.inputs.iter().map(agent_input))
+        .collect()
 }
 
 fn agent_input(d: &StoredDocument) -> AgentInput {
@@ -935,7 +947,7 @@ impl Workflows {
             action: spec.action.clone(),
             document_type: spec.document_type,
             brief,
-            inputs: ctx.inputs.iter().map(agent_input).collect(),
+            inputs: stage_inputs(ctx),
             previous: run.context.previous.clone(),
             violations: run.context.violations.clone(),
             review_notes: run.context.notes.clone(),
@@ -1272,13 +1284,18 @@ impl Workflows {
             }
             _ => None,
         };
+        // The subject, then what it was made from: the approved requirements and acceptance
+        // criteria, and the accepted documents (findings, ambiguity assessment, …).
         let mut inputs = vec![agent_input(&doc)];
-        inputs.extend(
-            ctx.inputs
-                .iter()
-                .filter(|d| d.envelope.document_id != doc.envelope.document_id)
-                .map(agent_input),
-        );
+        inputs.extend(ctx.requirements.iter().cloned());
+        let sources: Vec<&StoredDocument> = ctx
+            .inputs
+            .iter()
+            .filter(|d| d.envelope.document_id != doc.envelope.document_id)
+            .collect();
+        inputs.extend(sources.iter().map(|d| agent_input(d)));
+        let mut review_input_ids = vec![doc_id.clone()];
+        review_input_ids.extend(sources.iter().map(|d| d.envelope.document_id.clone()));
         for i in 0..spec.reviewers {
             let op_id = format!("{}:review:r{}:{}:{i}", run.run_id, run.round, doc_id);
             // Each reviewer of a panel sees its own earlier issues under the ids it gave them
@@ -1483,7 +1500,7 @@ impl Workflows {
                     },
                     action: "review".into(),
                 },
-                input_ids: vec![doc_id.clone()],
+                input_ids: review_input_ids.clone(),
             };
             let env = mint_envelope(&review_doc, new_id(), new_id(), 1, now.clone());
             insert_document(

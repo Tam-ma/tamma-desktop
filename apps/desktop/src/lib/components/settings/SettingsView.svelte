@@ -32,6 +32,7 @@
   import PromptsPanel from "./PromptsPanel.svelte";
   import ProvidersSettingsPanel from "./ProvidersSettingsPanel.svelte";
   import RolesPanel from "./RolesPanel.svelte";
+  import ServiceDetails from "./ServiceDetails.svelte";
   import UpdatesPanel from "./UpdatesPanel.svelte";
 
   /** Pages served by the configuration studio; one instance renders them all, so its draft carries across. */
@@ -294,6 +295,7 @@
           <details class="px-1 text-xs text-muted" data-testid="about-details">
             <summary class="cursor-pointer select-none" aria-label="Details" data-testid="about-details-toggle">Details</summary>
             <p class="mt-1.5 font-mono">app {version} · core {daemon.state.live?.daemon?.version ?? "not running"}</p>
+            <ServiceDetails />
           </details>
           <LegalLinks links={["privacy", "terms"]} place="about" class="px-1" />
         </section>

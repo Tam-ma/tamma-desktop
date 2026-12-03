@@ -27,6 +27,9 @@ use crate::ports::{extract_json_object, needs_person, PortError};
 pub const PROMPT_ROLE: &str = "product_owner";
 /// The provider routing role the turns run as.
 pub const ROUTING_ROLE: &str = "planner";
+/// The largest requirements document the writer may produce. Every stage of the work reads it
+/// whole, so a longer one is sent back to be written shorter, never cut.
+pub const MAX_DOCUMENT_BYTES: usize = 60 * 1024;
 /// Below this ambiguity score the request goes ahead without questions.
 pub const CLEAR_BELOW: f64 = 0.5;
 
@@ -271,6 +274,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 }
             }
             contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made; empty when none).\n");
+            contract.push_str(&format!(
+                "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
+                MAX_DOCUMENT_BYTES / 1024
+            ));
         }
         _ => {}
     }
@@ -584,6 +591,9 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         &strings(&body["assumptions"]),
         inp,
     );
+    if document.len() > MAX_DOCUMENT_BYTES {
+        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+    }
     let bytes = document.as_bytes();
     let mut out = StageOutput::of(ReqReceipt {
         document: Some(DocRef {
@@ -852,6 +862,16 @@ mod tests {
                 .status,
             ReceiptStatus::Failed
         );
+        // A document too long for every stage to read whole is sent back, never cut.
+        let criteria: Vec<Value> = (0..40)
+            .map(|n| json!({"id": format!("AC-{n}"), "form": "checklist", "statement": "x".repeat(1900)}))
+            .collect();
+        let long = json!({"issueId": "x", "summary": "s", "criteria": criteria});
+        let w = read_reply(policy::WRITE, &i, Ok(long.to_string()));
+        assert_eq!(w.receipt.status, ReceiptStatus::NeedsRevision);
+        assert!(w.document.is_none());
+        // The writer is told the limit up front, so a retry knows to write it shorter.
+        assert!(prompt(policy::WRITE, None, &i).contains("under 60 KiB"));
     }
 
     #[test]
