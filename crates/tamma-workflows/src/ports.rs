@@ -1082,11 +1082,11 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
-/// Where a check command's program is found: by name, in the folders of a sanitized `PATH`
-/// ([`tamma_core::tool_path::sanitize`]), or as an absolute path. Never a relative path, and
-/// never a program in the folder the command runs in (the project or its worktree), Tamma's
-/// own data folder (`~/.tamma`, worktrees included) or a folder anyone can write to: a project
-/// could otherwise plant the program its own check runs.
+/// Where a check command's program is found: by name, in the folders of `path` that a
+/// sanitized `PATH` keeps ([`tamma_core::tool_path::sanitize`]), or as an absolute path. Never
+/// a relative path, and never a program in the folder the command runs in (the project or its
+/// worktree), Tamma's own data folder (`~/.tamma`, worktrees included) or a folder anyone can
+/// write to: a project could otherwise plant the program its own check runs.
 pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf, String> {
     use tamma_core::tool_path;
     let as_path = Path::new(program);
@@ -1134,7 +1134,24 @@ pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf,
     // A folder of the path that holds a program it may not run is skipped, and the search goes
     // on; that refusal is reported only when no other folder has the program.
     let mut refused = None;
+    let excluded = tool_path::excluded_roots();
     for dir in tool_path::split(path) {
+        // A folder the sanitized path leaves out (relative, a `node_modules`, Tamma's data
+        // folder or one anyone can write to) is never searched; a program found only there is
+        // reported as refused rather than missing.
+        if !tool_path::usable_entry(&dir, &excluded) {
+            if exts
+                .iter()
+                .any(|ext| is_program(&dir.join(format!("{program}{ext}"))))
+            {
+                refused = refused.or_else(|| {
+                    Some(format!(
+                        "refused: `{program}` is only in a folder a check may not use (anyone can write to it, or it belongs to a project or to Tamma)"
+                    ))
+                });
+            }
+            continue;
+        }
         for ext in &exts {
             let candidate = dir.join(format!("{program}{ext}"));
             if is_program(&candidate) {
@@ -1175,12 +1192,11 @@ impl ProcessRunner {
             };
         };
         // The program comes from a sanitized system path, never the project or a worktree.
-        let path = tamma_core::tool_path::sanitize(
-            &tamma_core::tool_path::var_os("PATH")
-                .and_then(|p| p.into_string().ok())
-                .unwrap_or_default(),
-        );
-        let program = match resolve_program(program, cwd, &path) {
+        let raw_path = tamma_core::tool_path::var_os("PATH")
+            .and_then(|p| p.into_string().ok())
+            .unwrap_or_default();
+        let path = tamma_core::tool_path::sanitize(&raw_path);
+        let program = match resolve_program(program, cwd, &raw_path) {
             Ok(p) => p,
             Err(e) => {
                 return CommandOutcome {
@@ -1915,5 +1931,8 @@ mod tests {
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(resolve_program(tool.to_str().unwrap(), &other, "")
             .is_err_and(|e| e.contains("anyone can write")));
+        // Named, a program only in such a folder on the path is refused, not reported missing.
+        assert!(resolve_program("tool", &other, &open.display().to_string())
+            .is_err_and(|e| e.starts_with("refused") && e.contains("anyone can write")));
     }
 }

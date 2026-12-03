@@ -204,6 +204,20 @@ jobs:
             sudo apt-get install -y --no-install-recommends chromium-browser || sudo apt-get install -y --no-install-recommends chromium
           fi
           command -v google-chrome || command -v chromium || command -v chromium-browser
+      # A project's check command never runs a program from a folder anyone can write to (as on
+      # a person's computer, where tool folders are not world-writable). The runner image
+      # ships some world-writable tool folders, so make them private for the tests.
+      - name: Keep tool folders private
+        if: steps.check.outputs.has_cargo == 'true'
+        run: |
+          command -v node || true
+          IFS=: read -ra dirs <<< "$PATH"
+          for d in "${dirs[@]}"; do
+            if [ -d "$d" ] && [ -n "$(find "$d" -maxdepth 0 -perm -0002)" ]; then
+              echo "world-writable tool folder: $d"
+              sudo chmod o-w "$d"
+            fi
+          done
       - name: Format, Clippy & Test
         if: steps.check.outputs.has_cargo == 'true'
         env:
