@@ -21,9 +21,12 @@ use std::time::Duration;
 pub const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// Output kept from the login shell; a `PATH` is far smaller.
+#[cfg(unix)]
 const SHELL_OUTPUT_LIMIT: u64 = 64 * 1024;
 
+#[cfg(unix)]
 const BEGIN: &str = "__TAMMA_PATH_BEGIN__";
+#[cfg(unix)]
 const END: &str = "__TAMMA_PATH_END__";
 
 /// What reading the login shell's `PATH` gave. Never holds anything but the `PATH` value.
@@ -425,6 +428,7 @@ fn stop_group(child: &mut std::process::Child) {
 }
 
 /// The `PATH` between the markers (the last pair, so a profile that prints first can't fake it).
+#[cfg(unix)]
 fn parse_marked_path(out: &str) -> Option<String> {
     let start = out.rfind(BEGIN)? + BEGIN.len();
     let len = out[start..].find(END)?;
