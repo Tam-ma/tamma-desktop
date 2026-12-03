@@ -283,6 +283,8 @@ pub fn redact_home(path: &Path, user_home: Option<&Path>) -> String {
 pub struct DaemonStatus {
     /// True only when a protocol handshake with `tammad` succeeded.
     pub connected: bool,
+    /// Connected, starting, disconnected, or stopped after too many automatic restarts.
+    pub phase: crate::daemon_link::LinkPhase,
     pub endpoint: String,
     pub endpoint_present: bool,
     pub reason: Option<String>,
@@ -325,12 +327,20 @@ pub fn shell_info(state: State<'_, BridgeState>) -> ShellInfo {
 
 /// Resolve and (re)attach to `tammad`. A missing daemon is not an error: the
 /// UI falls back to its clearly labelled demo transport.
+///
+/// With `report_only` (the status bar's heartbeat) it only reports where the link stands: it
+/// never dials or starts the service, so polling can't bring back one that stopped. Connecting
+/// and starting are for app start and the person's own Retry / Reconnect.
 #[tauri::command]
 pub async fn daemon_status<R: Runtime>(
     app: AppHandle<R>,
     state: State<'_, BridgeState>,
     link: State<'_, Arc<DaemonLink>>,
+    report_only: Option<bool>,
 ) -> Result<DaemonStatus, CommandError> {
+    if report_only == Some(true) {
+        return Ok(daemon_status_from(link.current().await, state.lifecycle()));
+    }
     if matches!(
         state.lifecycle(),
         LifecycleState::Starting | LifecycleState::Detached | LifecycleState::Failed
@@ -346,16 +356,24 @@ pub async fn daemon_status<R: Runtime>(
         };
         let _ = state.apply(&app, event);
     }
-    Ok(DaemonStatus {
+    Ok(daemon_status_from(status, state.lifecycle()))
+}
+
+fn daemon_status_from(
+    status: crate::daemon_link::LinkStatus,
+    lifecycle: LifecycleState,
+) -> DaemonStatus {
+    DaemonStatus {
         connected: status.connected,
+        phase: status.phase,
         endpoint: status.endpoint,
         endpoint_present: status.endpoint_present,
         reason: status.reason,
         error_code: status.error_code,
         error_folder: status.error_folder,
-        lifecycle: state.lifecycle(),
+        lifecycle,
         daemon: status.daemon,
-    })
+    }
 }
 
 #[tauri::command]
@@ -373,6 +391,8 @@ pub fn validate_deep_link(url: String) -> Result<ShellEvent, CommandError> {
 pub enum QuitChoice {
     Quit,
     Background,
+    /// The person closed the quit prompt without quitting.
+    Cancel,
 }
 
 /// How long the app may take to exit once it decided to, before the process ends anyway.
@@ -382,13 +402,21 @@ pub const EXIT_GRACE: Duration = Duration::from_secs(5);
 /// [`crate::daemon_link::QUIT_BUDGET`]), then exits. With running work and no `choice` yet it
 /// asks the person first.
 pub async fn request_quit<R: Runtime>(app: AppHandle<R>, choice: Option<QuitChoice>) {
-    if matches!(choice, Some(QuitChoice::Background)) {
-        if let Some(w) = app.get_webview_window("main") {
-            let _ = w.hide();
-        }
-        return;
-    }
     let link = app.state::<Arc<DaemonLink>>().inner().clone();
+    match choice {
+        Some(QuitChoice::Background) => {
+            link.quit_dismissed();
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.hide();
+            }
+            return;
+        }
+        Some(QuitChoice::Cancel) => {
+            link.quit_dismissed();
+            return;
+        }
+        Some(QuitChoice::Quit) | None => {}
+    }
     if let Some(count) = link.quit(choice.is_some()).await {
         show_main_window(&app);
         emit(&app, &ShellEvent::QuitPrompt { count });

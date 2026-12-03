@@ -36,6 +36,8 @@
   });
 
   // IPC heartbeat: a native round trip every 10 s (honest "n/a" without the native host).
+  // Report-only: polling never connects or starts the service (only app start, Retry and
+  // Reconnect do, and the host's own bounded restart after the service is lost).
   let latency = $state<number | null>(null);
   $effect(() => {
     if (!daemon.connection.native) {
@@ -46,7 +48,7 @@
     const beat = async () => {
       const t0 = performance.now();
       try {
-        await daemon.request("daemon_status", {});
+        await daemon.request("daemon_status", { reportOnly: true });
         if (alive) latency = Math.round(performance.now() - t0);
       } catch {
         if (alive) latency = null;

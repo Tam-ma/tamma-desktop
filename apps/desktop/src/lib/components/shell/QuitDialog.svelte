@@ -8,7 +8,11 @@
   const count = $derived(updating ? updates.working : ui.quitCount ?? 0);
   function dismiss() {
     if (updating) updates.phase = "ready";
-    else ui.quitCount = null;
+    else {
+      ui.quitCount = null;
+      // The host holds automatic restarts while the prompt is open; closing it lets them resume.
+      void requestQuit("cancel");
+    }
   }
 </script>
 

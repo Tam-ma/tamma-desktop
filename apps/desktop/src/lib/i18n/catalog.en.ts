@@ -508,6 +508,8 @@ export const en = {
   "startError.folderAccess.reason": "Tamma can't access one of its folders.",
   "startError.folderAccess.reasonFolder": "Tamma can't access {folder}.",
   "startError.folderAccess.next": "Allow access in System Settings → Privacy & Security → Files & Folders (or Full Disk Access), or pick a folder on this Mac.",
+  "startError.stopped.reason": "Tamma stopped several times in a few minutes, so it wasn't started again.",
+  "startError.stopped.next": "Choose Reconnect or Retry to start it again.",
   "startError.stopping.reason": "Tamma is finishing its work before it stops.",
   "startError.stopping.next": "Wait for it to stop, then choose Retry.",
   "startError.desktopOnly.reason": "This only works in the Tamma desktop app.",

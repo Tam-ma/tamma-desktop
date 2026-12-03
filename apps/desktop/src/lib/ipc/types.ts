@@ -108,6 +108,8 @@ export interface DaemonStatus {
   errorCode?: string | null;
   /** For `START.FOLDER_ACCESS` only: the configured folder macOS refused. Shown on screen, nowhere else. */
   errorFolder?: string | null;
+  /** Where the link stands; `stopped` once automatic restarts reached their limit (`START.STOPPED`). */
+  phase?: "connected" | "starting" | "disconnected" | "stopped";
   lifecycle: LifecycleState;
   daemon: DaemonInfo | null;
 }
@@ -922,9 +924,10 @@ export interface FocusMainWindowResult {
 export interface CommandMap {
   // Native host commands (src-tauri/src/ipc.rs)
   shell_info: { args: NoArgs; result: ShellInfo };
-  daemon_status: { args: NoArgs; result: DaemonStatus };
+  /** `reportOnly` (the status bar's heartbeat) never connects or starts the service. */
+  daemon_status: { args: { reportOnly?: boolean }; result: DaemonStatus };
   validate_deep_link: { args: { url: string }; result: DaemonEvent };
-  quit_ui: { args: { choice?: "quit" | "background" }; result: null };
+  quit_ui: { args: { choice?: "quit" | "background" | "cancel" }; result: null };
   open_external: { args: { url: string }; result: null };
   open_externally: { args: { target: ExternalTarget }; result: null };
   focus_main_window: { args: NoArgs; result: FocusMainWindowResult };
