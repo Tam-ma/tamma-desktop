@@ -660,9 +660,9 @@ impl DaemonLink {
                             let recorded = owned_instance(&root, &status, None).is_some();
                             let legacy_gone =
                                 status.get("desktop_child").is_none() && recorded && {
-                                    let status = status.clone();
+                                    let (root, status) = (root.clone(), status.clone());
                                     tokio::task::spawn_blocking(move || {
-                                        daemon_service::legacy_app_gone(&status)
+                                        daemon_service::legacy_app_gone(&root, &status)
                                     })
                                     .await
                                     .unwrap_or(false)

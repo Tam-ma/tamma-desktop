@@ -10,21 +10,35 @@
 //!    for unattended use (`desktop_child: false`) is never touched.
 //! 2. Its app must be gone. A current service watches its app and says so (`parent_alive`); its
 //!    only session holder is that app, so a gone app also means no session can come back. An
-//!    older service (no `desktop_child` field) must be one Desktop recorded in `desktop-service`
-//!    and must no longer be a child of a Tamma app (checked with `ps`; never on Windows).
+//!    older service (no `desktop_child` field) must be one Desktop recorded in `desktop-service`,
+//!    and its app must be gone:
+//!    * Unix: it is no longer a child of a Tamma app (checked with `ps`).
+//!    * Windows (which never re-parents): opened by handle, it is the installed app's `tammad`,
+//!      launched by Desktop for this home (`--desktop-child --home <root>` on its command line),
+//!      the holder of this home's lock, and the process that launched it has exited (no live
+//!      process has that pid, or the one that does was created after the service).
 //! 3. Never while a Desktop holding its session is connected (`desktop_sessions > 0`).
 //! 4. It is asked to drain (`daemon.shutdown`); running work is interrupted and resumed by the
 //!    next service's restart recovery. Only if it does not stop in time, and only while it still
-//!    holds this home's lock and its pid is verifiably that service on this home (published pid,
-//!    its state root and a `tammad` executable all agree), it is terminated.
+//!    holds this home's lock and is verifiably that service on this home, it is terminated:
+//!    * Unix: SIGTERM, then SIGKILL, re-checking before each signal that the published pid, its
+//!      state root and a `tammad` executable all agree.
+//!    * Windows: through the handle opened before it was asked to drain (so its pid cannot have
+//!      been reused), after re-checking on that handle its creation time and image and that it
+//!      still holds this home.
 //! 5. The new service is started only once the old one has released the state root lock.
 
 use serde::Serialize;
 use serde_json::Value;
+#[cfg(any(windows, test))]
+use std::ffi::OsString;
 use std::path::Path;
 use std::time::Duration;
 
 use crate::daemon_client::DaemonClient;
+
+#[cfg(windows)]
+mod win;
 
 /// The build this app came from (`TAMMA_BUILD_ID` at compile time, as for `tammad`).
 pub const APP_BUILD: Option<&str> = option_env!("TAMMA_BUILD_ID");
@@ -35,7 +49,7 @@ pub const RETIRE_DRAIN: Duration = Duration::from_secs(16);
 /// The most one attach may spend replacing or waiting for an old service, end to end.
 pub const ATTACH_BUDGET: Duration = Duration::from_secs(30);
 /// How long a terminated service may take to exit before the next step.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 const TERMINATE_WAIT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
 /// Executable names of the Tamma Desktop app (bundle and development builds).
@@ -106,11 +120,17 @@ pub fn launcher_gone(parent_pid: u32, parent_name: Option<&str>) -> bool {
     !APP_EXECUTABLES.contains(&base)
 }
 
-/// [`launcher_gone`] for the service whose `daemon.status` is `status`. `false` whenever it
-/// cannot be told (and always on Windows): an older service is then kept, as before.
-pub fn legacy_app_gone(status: &Value) -> bool {
+/// Whether the app that launched the older service whose `daemon.status` is `status` is gone
+/// (see the module docs for how, per platform). `false` whenever it cannot be told: an older
+/// service is then kept, as before.
+pub fn legacy_app_gone(root: &Path, status: &Value) -> bool {
+    #[cfg(windows)]
+    {
+        win::open_service(root, status, &app_dirs(), win::QUERY).is_some_and(|s| win::app_gone(&s))
+    }
     #[cfg(unix)]
     {
+        let _ = root;
         let Some(pid) = status["pid"].as_u64().and_then(|p| u32::try_from(p).ok()) else {
             return false;
         };
@@ -119,11 +139,72 @@ pub fn legacy_app_gone(status: &Value) -> bool {
         };
         launcher_gone(ppid, ps_field(ppid, "comm=").as_deref())
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        let _ = status;
+        let _ = (root, status);
         false
     }
+}
+
+/// Whether `name` (a file name) is a `tammad` executable: `tammad`, or the bundled sidecar
+/// `tammad-<target triple>`, with or without `.exe`.
+pub fn is_tammad_executable(name: &str) -> bool {
+    let base = name.strip_suffix(".exe").unwrap_or(name);
+    base == "tammad" || base.starts_with("tammad-")
+}
+
+/// Whether `args` (a process's arguments after `argv[0]`) are a Desktop launch for the state
+/// root `canonical_root`: `--desktop-child`, and `--home` naming that root. Every Desktop since
+/// v0.1.10 launches its service so (`run --desktop-child … --home <root>`); the command line
+/// and unattended services never pass `--desktop-child`.
+#[cfg(any(windows, test))]
+pub(crate) fn launched_by_desktop_for(args: &[OsString], canonical_root: &Path) -> bool {
+    let desktop = args.iter().any(|a| a == "--desktop-child");
+    let home = args
+        .iter()
+        .position(|a| a == "--home")
+        .and_then(|i| args.get(i + 1))
+        .and_then(|h| std::fs::canonicalize(h).ok());
+    desktop && home.as_deref() == Some(canonical_root)
+}
+
+/// What Windows says about the process with the parent pid it recorded for a service.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentFacts {
+    /// No process has that pid.
+    NoSuchProcess,
+    /// It cannot be looked at.
+    Unknown,
+    /// A process with that pid, created at `created`.
+    Process { created: u64, exited: bool },
+}
+
+/// Whether a service created at `service_created` has lost the app that launched it. A process
+/// created after the service cannot be its parent: the app exited and its pid was reused.
+#[cfg(any(windows, test))]
+pub(crate) fn parent_gone(parent: ParentFacts, service_created: u64) -> bool {
+    match parent {
+        ParentFacts::NoSuchProcess => true,
+        ParentFacts::Unknown => false,
+        ParentFacts::Process { created, .. } if created > service_created => true,
+        ParentFacts::Process { exited, .. } => exited,
+    }
+}
+
+/// The folders a service this app launches can run from (canonical): this app's own and the
+/// one its `tammad` is found in.
+#[cfg(windows)]
+fn app_dirs() -> Vec<std::path::PathBuf> {
+    let own = std::env::current_exe().ok();
+    let tammad = crate::daemon_link::find_tammad_binary();
+    let mut dirs: Vec<_> = [own, tammad]
+        .into_iter()
+        .flatten()
+        .filter_map(|exe| std::fs::canonicalize(exe.parent()?).ok())
+        .collect();
+    dirs.dedup();
+    dirs
 }
 
 /// Whether nothing holds the daemon's state root lock (`daemon.lock`) any more: released only
@@ -183,17 +264,24 @@ pub fn verified_service_pid(
     published: &Value,
     process_name: &str,
 ) -> Option<u32> {
+    let pid = published_service_pid(canonical_root, status, published)?;
+    let name = Path::new(process_name.trim()).file_name()?.to_str()?;
+    is_tammad_executable(name).then_some(pid)
+}
+
+/// The pid `daemon.status` names, when `daemon.pid` on this home publishes the same pid and the
+/// service's own state root is this home.
+pub fn published_service_pid(
+    canonical_root: &Path,
+    status: &Value,
+    published: &Value,
+) -> Option<u32> {
     let pid = u32::try_from(status["pid"].as_u64()?).ok()?;
     if pid <= 1 || published["pid"].as_u64() != Some(u64::from(pid)) {
         return None;
     }
     let their_root = status["state_root"].as_str()?;
-    if Path::new(their_root) != canonical_root {
-        return None;
-    }
-    let name = Path::new(process_name.trim()).file_name()?.to_str()?;
-    let base = name.strip_suffix(".exe").unwrap_or(name);
-    (base == "tammad" || base.starts_with("tammad-")).then_some(pid)
+    (Path::new(their_root) == canonical_root).then_some(pid)
 }
 
 /// One `ps -o <field>` value for `pid`.
@@ -237,15 +325,21 @@ fn own_service_pid(root: &Path, status: &Value) -> Option<u32> {
 }
 
 /// Asks the service behind `client` to drain and waits, until `deadline` at the latest, for the
-/// state root to be free. If it does not stop within [`RETIRE_DRAIN`] it is terminated, on Unix
-/// only and only while its pid is verifiably that service on this home (re-checked right before
-/// each signal). Returns whether the state root is free for a new service.
+/// state root to be free. If it does not stop within [`RETIRE_DRAIN`] it is terminated, only
+/// while it is verifiably that service on this home (re-checked right before each signal on
+/// Unix, and on the held process handle on Windows). Returns whether the state root is free for
+/// a new service.
 pub async fn retire(
     root: &Path,
     client: &DaemonClient,
     status: &Value,
     deadline: tokio::time::Instant,
 ) -> bool {
+    // Windows: held by handle from before it is asked to drain, so the process that may have to
+    // be ended is the one identified now, while it still answers on this connection.
+    #[cfg(windows)]
+    let held = win::open_service(root, status, &app_dirs(), win::QUERY_AND_TERMINATE)
+        .filter(|_| !client.is_closed());
     let drained_by = deadline.min(tokio::time::Instant::now() + RETIRE_DRAIN);
     let _ = tokio::time::timeout_at(drained_by, client.shutdown()).await;
     let _ = tokio::time::timeout_at(drained_by, client.closed()).await;
@@ -264,7 +358,23 @@ pub async fn retire(
             return true;
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    if let Some(service) = held {
+        let wait = deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .min(TERMINATE_WAIT);
+        let (r, s) = (root.to_owned(), status.clone());
+        let ended = tokio::task::spawn_blocking(move || win::terminate(&r, &service, &s, wait))
+            .await
+            .unwrap_or(false);
+        if ended {
+            let by = deadline.min(tokio::time::Instant::now() + TERMINATE_WAIT);
+            if wait_lock_released(root, by).await {
+                return true;
+            }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     let _ = status;
     lock_released(root)
 }
@@ -466,6 +576,83 @@ mod tests {
         }
     }
 
+    #[test]
+    fn knows_a_tammad_executable_by_name() {
+        for name in ["tammad", "tammad.exe", "tammad-x86_64-pc-windows-msvc.exe"] {
+            assert!(is_tammad_executable(name), "{name}");
+        }
+        for name in ["TammaDesktop.exe", "tamma.exe", "tammadx.exe", "vim"] {
+            assert!(!is_tammad_executable(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_desktop_launch_names_this_home_and_desktop_child() {
+        let home = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(home.path()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let args = |a: &[&str], h: &Path| -> Vec<OsString> {
+            let mut v: Vec<OsString> = a.iter().map(OsString::from).collect();
+            v.push("--home".into());
+            v.push(h.into());
+            v
+        };
+        // As every Desktop since v0.1.10 launches it.
+        assert!(launched_by_desktop_for(
+            &args(
+                &["run", "--desktop-child", "--user-session-stdin"],
+                home.path()
+            ),
+            &root
+        ));
+        assert!(launched_by_desktop_for(
+            &args(&["run", "--desktop-child"], home.path()),
+            &root
+        ));
+        // Started on the command line.
+        assert!(!launched_by_desktop_for(
+            &args(&["run"], home.path()),
+            &root
+        ));
+        // Another home.
+        assert!(!launched_by_desktop_for(
+            &args(&["run", "--desktop-child"], other.path()),
+            &root
+        ));
+        // No home at all.
+        let bare: Vec<OsString> = ["run", "--desktop-child", "--home"]
+            .iter()
+            .map(OsString::from)
+            .collect();
+        assert!(!launched_by_desktop_for(&bare, &root));
+    }
+
+    #[test]
+    fn the_app_is_gone_only_when_no_live_process_can_be_it() {
+        let service = 1_000;
+        assert!(parent_gone(ParentFacts::NoSuchProcess, service));
+        // Cannot be looked at: kept.
+        assert!(!parent_gone(ParentFacts::Unknown, service));
+        // Still running.
+        let alive = ParentFacts::Process {
+            created: 900,
+            exited: false,
+        };
+        assert!(!parent_gone(alive, service));
+        // Exited, but someone still holds a handle to it.
+        let exited = ParentFacts::Process {
+            created: 900,
+            exited: true,
+        };
+        assert!(parent_gone(exited, service));
+        // The pid now belongs to a process created after the service: it was reused.
+        let reused = ParentFacts::Process {
+            created: 1_100,
+            exited: false,
+        };
+        assert!(parent_gone(reused, service));
+    }
+
     #[cfg(unix)]
     #[test]
     fn the_lock_probe_sees_a_holder_and_its_release() {
@@ -499,9 +686,11 @@ mod tests {
         assert_eq!(none.matches_app, None);
     }
 
-    #[cfg(unix)]
     async fn real_service(desktop_child: bool) -> (tempfile::TempDir, tammad::RunningDaemon) {
+        #[cfg(unix)]
         let home = tempfile::tempdir_in("/tmp").unwrap();
+        #[cfg(not(unix))]
+        let home = tempfile::tempdir().unwrap();
         let root = tamma_core::StateRoot::open(home.path()).unwrap();
         let mut config = tammad::DaemonConfig::new(root).with_desktop_child(desktop_child);
         config.inject_tamma_mcp = false;
@@ -510,7 +699,6 @@ mod tests {
         (home, daemon)
     }
 
-    #[cfg(unix)]
     async fn dial(home: &Path, secret: Option<&str>) -> std::sync::Arc<DaemonClient> {
         let endpoint = crate::daemon_client::discover_endpoint(home).unwrap();
         DaemonClient::connect_with_user_session(
@@ -524,9 +712,9 @@ mod tests {
         .0
     }
 
-    /// Against a real service: what it reports keeps a service a Desktop uses and one started on
-    /// the command line, and retiring one drains it and releases its lock.
-    #[cfg(unix)]
+    /// Against a real service (Unix socket or Windows named pipe and lock): what it reports keeps
+    /// a service a Desktop uses and one started on the command line, Settings shows it, and
+    /// retiring one drains it and releases its lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn real_services_report_enough_to_decide_and_retire_cleanly() {
         // Launched by Desktop, and that Desktop is still connected: kept.
@@ -556,6 +744,16 @@ mod tests {
             stale_service(&status, false, true, true, APP_VERSION, APP_BUILD),
             None
         );
+        // Settings shows its version and that it was started on the command line.
+        let info = ServiceInfo::from_status(Some(&status), false);
+        assert!(info.connected && !info.session_live);
+        assert_eq!(info.launched_by_app, Some(false));
+        assert_eq!(info.version.as_deref(), status["version"].as_str());
+        assert_eq!(
+            info.matches_app,
+            Some(status["version"].as_str() == Some(APP_VERSION))
+        );
+        assert!(info.uptime_ms.is_some());
         daemon.shutdown().await;
 
         // Retiring drains it and frees the lock for a new one.

@@ -159,45 +159,75 @@ pub(crate) fn process_creation_time(pid: u32) -> Option<u64> {
     Some((u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime))
 }
 
-/// Whether the process `pid`, created at `created` (as [`process_creation_time`] reads it), is
-/// still running. A process another program keeps a handle to stays readable after it exits, so
-/// its creation time alone is not enough: an exited process's handle is signaled.
-pub(crate) fn process_running(pid: u32, created: u64) -> bool {
-    if pid == 0 {
-        return false;
+/// A process held open by handle, so a recycled pid can never be mistaken for it: the handle
+/// keeps the process object (and its pid) reserved until it is closed, and becomes signaled once
+/// the process exits, however many other programs still hold handles to it.
+pub(crate) struct ProcessWatch {
+    handle: OwnedHandle,
+    created: u64,
+}
+
+// SAFETY: a process handle is a kernel object reference; `WaitForSingleObject` and
+// `CloseHandle` are safe to call on it from any thread.
+unsafe impl Send for ProcessWatch {}
+// SAFETY: as above; the only shared operation is a zero-timeout wait.
+unsafe impl Sync for ProcessWatch {}
+
+impl std::fmt::Debug for ProcessWatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessWatch")
+            .field("created", &self.created)
+            .finish_non_exhaustive()
     }
-    // SAFETY: `OpenProcess` takes no pointers and returns either a valid handle or NULL.
-    let Some(handle) = OwnedHandle::from_raw(unsafe {
-        OpenProcess(
-            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
-            0,
-            pid,
-        )
-    }) else {
-        return false;
-    };
-    let zero = FILETIME {
-        dwLowDateTime: 0,
-        dwHighDateTime: 0,
-    };
-    let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
-    // SAFETY: `handle.raw()` is a valid process handle and all four `FILETIME` pointers are
-    // valid writable stack locals.
-    let ok = unsafe {
-        GetProcessTimes(
-            handle.raw(),
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        )
-    };
-    if ok == 0
-        || (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime) != created
-    {
-        return false;
+}
+
+impl ProcessWatch {
+    /// Opens `pid` for waiting and reads its creation time through the same handle.
+    pub(crate) fn open(pid: u32) -> Option<Self> {
+        if pid == 0 {
+            return None;
+        }
+        // SAFETY: `OpenProcess` takes no pointers and returns either a valid handle or NULL.
+        let handle = OwnedHandle::from_raw(unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                pid,
+            )
+        })?;
+        let zero = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        // SAFETY: `handle.raw()` is a valid process handle and all four `FILETIME` pointers are
+        // valid writable stack locals.
+        let ok = unsafe {
+            GetProcessTimes(
+                handle.raw(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok == 0 {
+            return None;
+        }
+        let created =
+            (u64::from(creation.dwHighDateTime) << 32) | u64::from(creation.dwLowDateTime);
+        Some(ProcessWatch { handle, created })
     }
-    // SAFETY: `handle.raw()` is a valid process handle opened with `SYNCHRONIZE`; a zero timeout
-    // only polls its state.
-    unsafe { WaitForSingleObject(handle.raw(), 0) == WAIT_TIMEOUT }
+
+    /// The process's creation time (100ns ticks since 1601-01-01 UTC).
+    pub(crate) fn created(&self) -> u64 {
+        self.created
+    }
+
+    /// Whether the process is still running (its handle is not signaled).
+    pub(crate) fn running(&self) -> bool {
+        // SAFETY: `self.handle` is a valid process handle opened with `SYNCHRONIZE`; a zero
+        // timeout only polls its state.
+        unsafe { WaitForSingleObject(self.handle.raw(), 0) == WAIT_TIMEOUT }
+    }
 }
