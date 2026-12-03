@@ -213,7 +213,6 @@ impl AgentRequest {
     /// The bounded prompt sent to a model (contract + brief + pinned inputs + repair context).
     pub fn render_prompt(&self) -> String {
         const MAX_INPUT: usize = 16 * 1024;
-        const MAX_TEXT_INPUT: usize = 64 * 1024;
         let mut out = prompt_contract(self.document_type);
         out.push_str(&format!(
             "\nRole: {} / action: {}\n",
@@ -236,16 +235,17 @@ impl AgentRequest {
                 out.push('\n');
                 continue;
             }
-            // A text input (the approved requirements) is given as written, with room for the
-            // whole document: planning on a cut-off half of it is worse than a long prompt.
-            // The document under review is given whole: a reviewer that cannot see the end of
-            // a plan cannot check the answers there.
+            // A text input (the approved requirements) is given whole, as written: an approved
+            // criterion cut off here would be planned and reviewed without. Its writer bounds
+            // its size (`requirements::stages::MAX_DOCUMENT_BYTES`). The document under review
+            // is given whole too: a reviewer that cannot see the end of a plan cannot check the
+            // answers there.
             let is_subject = self
                 .subject
                 .as_ref()
                 .is_some_and(|s| s.id == input.document_id);
             let (mut body, max) = match &input.body {
-                Value::String(text) => (format!("\n{text}"), MAX_TEXT_INPUT),
+                Value::String(text) => (format!("\n{text}"), usize::MAX),
                 b if is_subject => (b.to_string(), usize::MAX),
                 b => (b.to_string(), MAX_INPUT),
             };
@@ -1564,6 +1564,54 @@ mod tests {
         assert!(
             !prompt.contains("FINDINGS_END"),
             "other inputs keep their cap"
+        );
+    }
+
+    #[test]
+    fn a_text_input_is_given_whole_and_a_json_input_is_capped() {
+        let tail = "AC-99: the last criterion.";
+        let text = format!("{}\n{tail}", "x".repeat(70 * 1024));
+        let request = AgentRequest {
+            approval_policy: Default::default(),
+            cwd: None,
+            review_authors: Vec::new(),
+            review_author_models: Vec::new(),
+            sub_thread_id: String::new(),
+            op_id: "op".into(),
+            workflow_id: "wf".into(),
+            project_id: "proj".into(),
+            issue_id: "ISSUE-1".into(),
+            role: "planner".into(),
+            action: "plan".into(),
+            document_type: DocumentTypeKey::Plan,
+            brief: String::new(),
+            inputs: vec![
+                AgentInput {
+                    document_id: "requirements-1".into(),
+                    document_type: DocumentTypeKey::AcceptanceCriteria,
+                    body: Value::String(text),
+                },
+                AgentInput {
+                    document_id: "findings-1".into(),
+                    document_type: DocumentTypeKey::Findings,
+                    body: json!({"summary": "y".repeat(20 * 1024)}),
+                },
+            ],
+            previous: None,
+            violations: Vec::new(),
+            review_notes: Vec::new(),
+            subject: None,
+            attempt: 0,
+            round: 0,
+            role_prompt: None,
+            may_ask_person: false,
+        };
+        let prompt = request.render_prompt();
+        assert!(prompt.contains(tail), "the requirements are never cut");
+        assert_eq!(
+            prompt.matches("…[truncated]").count(),
+            1,
+            "only the JSON input"
         );
     }
 
