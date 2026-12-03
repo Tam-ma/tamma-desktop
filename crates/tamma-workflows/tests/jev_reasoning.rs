@@ -109,6 +109,8 @@ fn off_by_default_the_tool_is_absent_and_refused() {
     assert_eq!(r["status"], "denied");
     assert_eq!(r["error"], "jev.disabled");
     assert!(!h.chat.calls()[0].prompt.contains("jev.decide"));
+    // No per-turn run key is minted for projects without Jev reasoning.
+    assert!(h.chat.calls().iter().all(|c| c.run_id.is_none()));
     assert!(jev.asked.lock().unwrap().is_empty());
 }
 

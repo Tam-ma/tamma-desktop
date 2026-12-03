@@ -1494,10 +1494,20 @@ impl Workflows {
     }
 
     /// The run a Tamma turn's usage (its own rows and `jev` rows) counts toward: the caller's
-    /// run id, else the project's one active workflow, else this turn alone.
-    fn orc_run_key(&self, project: &str, message_id: &str, given: Option<&str>) -> Result<String> {
+    /// run id; with Jev reasoning on, the project's one active workflow, else this turn alone
+    /// (`orc-turn-<message id>`, which Activity does not list as a run); otherwise none.
+    fn orc_run_key(
+        &self,
+        project: &str,
+        message_id: &str,
+        given: Option<&str>,
+        root: Option<&(String, String)>,
+    ) -> Result<Option<String>> {
         if let Some(run) = given {
-            return Ok(run.to_owned());
+            return Ok(Some(run.to_owned()));
+        }
+        if !self.jev_reasoning_enabled(root) {
+            return Ok(None);
         }
         let active: Vec<String> = self.read(|c| {
             let mut stmt = c.prepare(
@@ -1508,10 +1518,10 @@ impl Workflows {
                 .collect::<rusqlite::Result<Vec<String>>>()?;
             Ok(rows)
         })?;
-        Ok(match active.as_slice() {
+        Ok(Some(match active.as_slice() {
             [one] => one.clone(),
             _ => format!("orc-turn-{message_id}"),
-        })
+        }))
     }
 
     /// One Tamma turn (+ governed tool calls) → one reply, for a chat message or a wake-up.
@@ -1551,7 +1561,7 @@ impl Workflows {
             text: text.clone(),
             allowed_tools: None,
             workflow_id: None,
-            run_id: Some(self.orc_run_key(&project, &message_id, t.run_id)?),
+            run_id: self.orc_run_key(&project, &message_id, t.run_id, root.as_ref())?,
             model: t.model.clone(),
             options: t.options.clone(),
         };
@@ -1830,7 +1840,7 @@ struct OrcTurn<'a> {
     /// wake-up follows the routing order.
     model: Option<tamma_providers::hub::ModelPin>,
     options: Option<tamma_providers::driver::TurnOptions>,
-    /// The run key for usage; `None` uses [`Workflows::orc_run_key`].
+    /// The caller's run key for usage; `None` defers to `Workflows::orc_run_key`.
     run_id: Option<&'a str>,
     root: Option<&'a (String, String)>,
     /// Tamma AI planning may receive `text` as the request (only for a person's message).

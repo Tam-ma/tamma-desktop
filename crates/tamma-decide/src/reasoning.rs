@@ -138,12 +138,40 @@ fn concrete_patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
+/// A value that is not an ordinary word: it has a digit or a symbol, or mixed case inside.
+fn opaque_value(raw: &str) -> bool {
+    let v = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', '"', '\'']);
+    v.chars()
+        .any(|c| c.is_ascii_digit() || "_+/=.~-".contains(c))
+        || v.chars().skip(1).any(|c| c.is_ascii_uppercase())
+}
+
+/// Credential values in prose: `Bearer <token>`, `api_key=<value>`, `"secret": "<value>"`,
+/// `token: <non-word>`. Ordinary wording ("basic approach", "token rotation",
+/// "missing password: ask?") is not a credential.
+fn credential_value(text: &str) -> bool {
+    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
+    let [auth, assign, quoted, colon] = RE.get_or_init(|| {
+        const KEY: &str = r"[\w-]*(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key)[\w-]*";
+        [
+            Regex::new(r"(?i)\b(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{12,})"),
+            Regex::new(&format!(r"(?i)\b{KEY}\s*=\s*\S")),
+            Regex::new(&format!(r#"(?i)"{KEY}"\s*:\s*""#)),
+            Regex::new(&format!(r"(?i)\b{KEY}\s*:\s*(\S+)")),
+        ]
+        .map(|r| r.expect("static regex"))
+    });
+    assign.is_match(text)
+        || quoted.is_match(text)
+        || [auth, colon]
+            .iter()
+            .any(|re| re.captures_iter(text).any(|c| opaque_value(&c[1])))
+}
+
 /// Refuses text that names something concrete. Returns what was found.
 pub fn check_abstract(text: &str) -> Result<(), ReasoningError> {
     let refuse = |what| Err(ReasoningError::NotAbstract(what));
-    if tamma_core::redact::redact_known_tokens(text) != text
-        || tamma_core::redact::redact(text) != text
-    {
+    if tamma_core::redact::redact_known_tokens(text) != text || credential_value(text) {
         return refuse("credential");
     }
     // `e.g.` and `i.e.` are the only dotted short forms allowed.
@@ -394,6 +422,34 @@ mod tests {
                 Err(ReasoningError::NotAbstract(found)) => assert_eq!(found, what, "{text}"),
                 other => panic!("{text} was not refused: {other:?}"),
             }
+        }
+        // Ordinary wording around credentials passes; real values do not.
+        for prose in [
+            "Is a basic approach enough here?",
+            "Should token rotation run before the next step?",
+            "The step reports a missing password: ask the person?",
+            "Is bearer authentication required for this kind of call?",
+            "Token: rotate it later?",
+        ] {
+            assert!(
+                ReasoningRequest::parse(json!({ "question": prose })).is_ok(),
+                "{prose}"
+            );
+        }
+        let quoted = format!("{{\"client_secret\": \"{}\"}}", "hunter");
+        for secret in [
+            "token: abc123",
+            "password: hunter2",
+            "Authorization: Basic dXNlcjpwYXNz",
+            "token AbCdEfGhIjKlMn",
+            "secret=hunter",
+            quoted.as_str(),
+        ] {
+            assert_eq!(
+                ReasoningRequest::parse(json!({ "question": format!("Is {secret} fine?") })),
+                Err(ReasoningError::NotAbstract("credential")),
+                "{secret}"
+            );
         }
         // Option ids are checked too, and kept short.
         let opts = |id: &str| json!({"question": "Which first?", "options": {id: "first", "other": "second"}});
