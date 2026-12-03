@@ -1183,7 +1183,11 @@ async fn jev_reasoning_is_set_without_desktop_while_setup_is_open() {
     let v = expect(&step(switch("on")).await, 0);
     assert_eq!(
         (&v["command"], &v["project_id"], &v["enabled"]),
-        (&json!("unattended.jev_reasoning"), &json!(project), &json!(true))
+        (
+            &json!("unattended.jev_reasoning"),
+            &json!(project),
+            &json!(true)
+        )
     );
     assert_eq!(
         enabled(
