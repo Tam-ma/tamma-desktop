@@ -126,6 +126,73 @@ describe("DaemonStore (singleton multiplexed IPC store)", () => {
     store.stop();
   });
 
+  it("loads a test command card's commands when the card arrives mid-session", async () => {
+    // The card's event leaves the commands out (they stay on this computer); the daemon's
+    // inbox has them, as found in a roombook-shaped project (start, test and lint scripts).
+    const card = {
+      task_id: "task-tc1",
+      kind: "test_command",
+      state: "pending",
+      revision: 1,
+      project_id: "roombook",
+      workflow_id: "test-command:roombook",
+      title: "Which command checks work in this project?",
+      summary: "Tamma checks its work by running this project's tests. Confirm the command it found, edit it, or decline: runs then end not done.",
+      created_at: "2026-12-03T22:11:58.914Z",
+      subject: { kind: "test_command", candidates: [["npm", "run", "test"], ["npm", "run", "lint"]] },
+    };
+    const inboxCalls: unknown[] = [];
+    const t = new (class extends FakeTransport {
+      override async request(command: CommandName, args?: unknown): Promise<never> {
+        const op = (args as { op?: { op?: string } } | undefined)?.op;
+        if (command === "daemon_call" && op?.op === "task_inbox") {
+          inboxCalls.push(op);
+          return { tasks: [card], pending_count: 1 } as never;
+        }
+        return super.request(command);
+      }
+    })();
+    const store = new DaemonStore();
+    await store.start(t);
+    t.sink?.({ kind: "tammad.events", reset: true, highWater: "0", events: [] });
+    store.flushNow();
+    t.sink?.({
+      kind: "tammad.events",
+      reset: false,
+      highWater: "1",
+      events: [
+        {
+          seq: "1",
+          event_id: "e-1",
+          type: "LAWH.DECISION.PUBLISHED",
+          schema_version: 1,
+          recorded_at: "2026-12-03T22:11:58.914Z",
+          correlation_id: "c-1",
+          payload: {
+            decisionId: card.task_id,
+            projectId: card.project_id,
+            title: card.title,
+            summary: card.summary,
+            source: "task",
+            taskKind: "test_command",
+            revision: 1,
+            workflowId: card.workflow_id,
+            subject: { kind: "test_command" },
+            options: [{ id: "accept", label: "Confirm" }, { id: "reject", label: "Decline" }],
+          },
+          tags: [],
+        },
+      ],
+    });
+    store.flushNow();
+    await vi.waitFor(() => expect(inboxCalls).toHaveLength(1));
+    expect(inboxCalls[0]).toMatchObject({ op: "task_inbox", state: "pending" });
+    await vi.waitFor(() =>
+      expect(store.state.decisions.find((d) => d.id === card.task_id)?.testCommandCandidates).toEqual(["npm run test", "npm run lint"]),
+    );
+    store.stop();
+  });
+
   it("routes workflow input to the exact live session, then mirrors the accepted message", async () => {
     const store = new DaemonStore();
     const request = vi.spyOn(store, "request").mockResolvedValueOnce({ turns: [

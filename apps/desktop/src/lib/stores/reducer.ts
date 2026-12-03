@@ -90,6 +90,8 @@ export type Effect =
   | { type: "device_pairing_requested"; requestId: string; deviceId: string }
   /** A Lawh Reading Room decision changed in the daemon; refresh from `lawh.decisions`. */
   | { type: "lawh.refresh" }
+  /** A task card arrived whose details stay out of events (a test command card's commands); reload pending tasks (`task.inbox`). */
+  | { type: "tasks.refresh" }
   /** A requirements run changed: reload the open runs (and the thread's card). */
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */

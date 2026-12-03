@@ -428,10 +428,12 @@ export class DaemonStore {
     }
     let hydratePending = false;
     let refreshLawh = false;
+    let refreshTasks = false;
     const hydratePeerProjects = new Set<string>();
     for (const effect of effects) {
       if (effect.type === "device_pairing_requested") hydratePending = true;
       if (effect.type === "lawh.refresh") refreshLawh = true;
+      if (effect.type === "tasks.refresh") refreshTasks = true;
       if (effect.type === "peer.hydrate") hydratePeerProjects.add(effect.projectId);
       for (const l of this.listeners) l(effect);
     }
@@ -442,6 +444,7 @@ export class DaemonStore {
       });
     }
     if (refreshLawh && this.transport) void this.refreshDecisions().catch(() => {});
+    if (refreshTasks && this.transport) void this.refreshTasks({ state: "pending" }).catch(() => {});
     if (hydratePeerProjects.size > 0 && this.transport) {
       for (const projectId of hydratePeerProjects) {
         void this.hydratePeerMessages(projectId).catch(() => {});

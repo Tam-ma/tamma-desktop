@@ -1280,6 +1280,11 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       proj.pendingDecisions = state.decisions.filter((x) => x.projectId === projectId && x.status === "pending").length;
       pushThread(state, projectId, { kind: "decision", id: `dc-${id}`, decisionId: id, title: normalizedTitle, severity: d.severity, at: d.at });
       if (d.status === "pending") effects.push({ type: "attention", tab: "lawh" });
+      // A test command card's commands never ride in events (they stay on this computer), so
+      // the card reads them from the task inbox; without that it says none were found.
+      if (d.status === "pending" && taskKind === "test_command" && !existing?.testCommandCandidates?.length) {
+        effects.push({ type: "tasks.refresh" });
+      }
       return;
     }
     case "LAWH.DECISION.LOCKED": {
