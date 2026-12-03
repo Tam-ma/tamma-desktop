@@ -78,7 +78,11 @@ jobs:
       - name: Build NSIS and MSI installers (debug, unsigned)
         working-directory: apps/desktop
         # The release config's sidecars, without updater artifacts (they need the signing key).
-        run: pnpm tauri build --debug --bundles nsis,msi --config '{"bundle":{"externalBin":["binaries/tammad","binaries/tamma"]}}'
+        # A file, as in release.yml: inline JSON does not survive pnpm's Windows shim.
+        run: |
+          set -euo pipefail
+          echo '{"bundle":{"externalBin":["binaries/tammad","binaries/tamma"]}}' > src-tauri/ci-installer-icons.conf.json
+          pnpm tauri build --debug --bundles nsis,msi --config src-tauri/ci-installer-icons.conf.json
 
       - name: Check every installed exe embeds the icon
         shell: pwsh
