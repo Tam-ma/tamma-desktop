@@ -1,0 +1,1748 @@
+//! Flattens a shell script into plain parts the matcher already classifies.
+//!
+//! Agents write ordinary scripts: heredocs (`cat > f <<'EOF'`, `python3 - <<'EOF'`), `for` loops
+//! over a word list, `if`/`while`, `( … )` and `{ …; }` groups, `bash -c '…'`, and variables they
+//! set a line earlier (`D=$(mktemp -d)`). The matcher's grammar fails closed on all of these. This
+//! pass turns such a script into one list of simple commands joined by `;`, `&&`, `||` and `|`:
+//!
+//! - a heredoc body is data: it is dropped, and only `$(…)` / backquote substitutions in an
+//!   unquoted body are kept as parts of their own. A shell reading a heredoc (`bash <<'EOF'`) or a
+//!   literal `-c` script (`bash -c '…'`, `zsh -lc '…'`) gets that script flattened in place;
+//! - a `for` loop runs its body once per listed word, with the loop variable replaced by the word;
+//!   `while`, `until` and `if` keep every condition and branch (any of them may run);
+//! - group and subshell brackets are removed; their commands stay, in order;
+//! - every `$(…)` and backquote substitution becomes a part of its own. A substitution whose value
+//!   is known (`$(mktemp …)`: a new path in the run's scratch folder; `$(pwd)`; `$(cat <<'EOF' …)`:
+//!   the heredoc text) is also replaced by that value in its word;
+//! - `NAME=value` on its own binds `NAME` for later words, but only at the top level of the script
+//!   (not inside a branch, loop, group, `&&`/`||` chain or substitution, where it may not run) and
+//!   only for a name no program reads from the environment (see [`assignment_is_local`]). Any
+//!   other assignment, and every `export`, stays in the output for the matcher to judge.
+//!   `$?`, `$!`, `$$` and `$#` become `0`. Any other variable stays as written, so the matcher
+//!   treats it as an unknown path outside the folder.
+//!
+//! Anything this pass does not understand (`case`, functions, process substitution, unbalanced
+//! quotes or brackets, a heredoc without its end line, too many parts) returns `None`, and the
+//! command is classified as written, failing closed as before. Every part this pass emits is
+//! classified by the matcher, which takes the highest level among the parts.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+/// Most words a loop may expand to before the pass gives up.
+const MAX_LOOP_WORDS: usize = 64;
+/// Most bytes of flattened output.
+const MAX_OUTPUT: usize = 256 * 1024;
+/// Deepest nesting of loops, groups, substitutions and inner shells.
+const MAX_DEPTH: usize = 8;
+/// More parts than this is left to the whole-command path and its own caps.
+const MAX_PARTS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tok {
+    /// A word as written, quotes kept.
+    Word(String),
+    /// `&&`, `||`, `;`, `|`, `&`, `|&`.
+    Op(&'static str),
+    Newline,
+    Open,
+    Close,
+    /// A redirection operator as written (`>`, `>>`, `2>&1`, `<`, `&>`, `2>`).
+    Redir(String),
+    /// A heredoc: whether its delimiter was quoted, and its body.
+    Heredoc {
+        quoted: bool,
+        body: String,
+    },
+    /// A here-string (`<<<`) and its word.
+    HereString(String),
+}
+
+/// One simple command (or pipeline stage) and the operator joining it to the previous part.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Part {
+    pub sep: &'static str,
+    pub text: String,
+}
+
+/// A flattened script: its parts, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Flat {
+    pub parts: Vec<Part>,
+}
+
+impl Flat {
+    /// The parts joined back into one command line.
+    pub fn joined(&self) -> String {
+        let mut out = String::new();
+        for (i, p) in self.parts.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+                out.push_str(p.sep);
+                out.push(' ');
+            }
+            out.push_str(&p.text);
+        }
+        out
+    }
+}
+
+/// Flattens `command`, or returns `None` when the script is outside what the pass knows.
+/// `scratch` is the run's scratch folder (`TMPDIR`); `cwd` is where the command starts.
+pub(crate) fn flatten(command: &str, scratch: Option<&Path>, cwd: Option<&Path>) -> Option<Flat> {
+    let toks = lex(command)?;
+    let mut st = State {
+        vars: BTreeMap::new(),
+        tmp_overridden: false,
+        scratch: scratch.map(|p| p.to_string_lossy().into_owned()),
+        cwd: cwd.map(|p| p.to_string_lossy().into_owned()),
+        temp_seq: 0,
+        out_len: 0,
+        cond: 0,
+        chain: 0,
+        next_and: false,
+        cd_chain: false,
+    };
+    let mut parts = Vec::new();
+    st.seq(&toks, 0, &mut parts)?;
+    if parts.is_empty() || parts.len() > MAX_PARTS {
+        return None;
+    }
+    Some(Flat { parts })
+}
+
+/// Whether a standalone `NAME=value` (not exported) can only matter through later `$NAME` words.
+/// A name a program or the shell itself reads from the environment never qualifies, nor does a
+/// name already set in this process's environment (it may be exported to the agent's shell).
+pub(crate) fn assignment_is_local(name: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "PATH",
+        "IFS",
+        "CDPATH",
+        "HOME",
+        "PWD",
+        "OLDPWD",
+        "ENV",
+        "BASH_ENV",
+        "SHELLOPTS",
+        "BASHOPTS",
+        "PS4",
+        "GLOBIGNORE",
+        "PROMPT_COMMAND",
+        "TMPDIR",
+        "TMP",
+        "TEMP",
+        "SHELL",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "MANPAGER",
+        "ZDOTDIR",
+        "MANPATH",
+        "CLASSPATH",
+        "PERL5LIB",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "RIPGREP_CONFIG_PATH",
+        "FPATH",
+        "HISTFILE",
+        "MAIL",
+        "BROWSER",
+        "USER",
+        "LOGNAME",
+        "TERMINFO",
+        "INPUTRC",
+        "CC",
+        "CXX",
+        "LD",
+        "AR",
+        "MAKE",
+        "MAKEFLAGS",
+        "GNUMAKEFLAGS",
+        "BUNDLE_GEMFILE",
+        "GEM_HOME",
+        "GEM_PATH",
+        "RUBYOPT",
+        "RUBYLIB",
+        "NODE_OPTIONS",
+        "NODE_PATH",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+    ];
+    const PREFIX: &[&str] = &[
+        "GIT_",
+        "NODE_",
+        "NPM_",
+        "npm_",
+        "YARN_",
+        "PNPM_",
+        "BUN_",
+        "DENO_",
+        "PYTHON",
+        "PIP_",
+        "UV_",
+        "POETRY_",
+        "CONDA",
+        "VIRTUAL_ENV",
+        "LD_",
+        "DYLD_",
+        "RUST",
+        "CARGO",
+        "GO",
+        "SSH_",
+        "GNUPG",
+        "GPG",
+        "AWS_",
+        "GOOGLE_",
+        "GCLOUD",
+        "AZURE_",
+        "KUBE",
+        "DOCKER",
+        "HTTP",
+        "HTTPS",
+        "ALL_PROXY",
+        "NO_PROXY",
+        "http",
+        "https",
+        "all_proxy",
+        "no_proxy",
+        "XDG_",
+        "LESS",
+        "CURL",
+        "WGET",
+        "GREP",
+        "LS_",
+        "BASH",
+        "ZSH",
+        "SUDO",
+        "TAMMA",
+        "CLAUDE",
+        "ANTHROPIC",
+        "OPENAI",
+        "CODEX",
+        "GEMINI",
+        "MAVEN",
+        "GRADLE",
+        "JAVA",
+        "PERL",
+        "LUA",
+        "PHP",
+        "COMPOSER",
+        "DOTNET",
+        "NUGET",
+        "HOMEBREW",
+        "OPENSSL",
+        "SSL_",
+        "REQUESTS_",
+        "NIX",
+        "TERM",
+        "LC_",
+        "LANG",
+    ];
+    let valid = name
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    valid
+        && !EXACT.contains(&name)
+        && !PREFIX.iter().any(|p| name.starts_with(p))
+        && std::env::var_os(name).is_none()
+}
+
+fn is_op_byte(b: u8) -> bool {
+    matches!(b, b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>' | b'\n')
+}
+
+/// Splits a script into tokens, reading heredoc bodies after the line that names them.
+fn lex(src: &str) -> Option<Vec<Tok>> {
+    let b = src.as_bytes();
+    let mut i = 0;
+    let mut toks = Vec::new();
+    let mut pending: Vec<(usize, String, bool)> = Vec::new();
+    let mut at_word_start = true;
+    while i < b.len() {
+        let c = b[i];
+        match c {
+            b' ' | b'\t' => {
+                i += 1;
+                at_word_start = true;
+            }
+            // A control byte (`\r` included) is a word character to the shell but hides text
+            // from a reader: outside this pass.
+            c if c < 0x20 && c != b'\n' || c == 0x7f => return None,
+            b'\\' if b.get(i + 1) == Some(&b'\n') => {
+                i += 2;
+                at_word_start = true;
+            }
+            b'#' if at_word_start => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'\n' => {
+                i += 1;
+                toks.push(Tok::Newline);
+                at_word_start = true;
+                for (idx, delim, strip) in std::mem::take(&mut pending) {
+                    let (body, next) = read_heredoc(src, i, &delim, strip)?;
+                    if let Tok::Heredoc { body: slot, .. } = &mut toks[idx] {
+                        *slot = body;
+                    }
+                    i = next;
+                }
+            }
+            b'&' | b'|' | b';' => {
+                let two = &b[i..(i + 2).min(b.len())];
+                let op: &'static str = match two {
+                    b"&&" => "&&",
+                    b"||" => "||",
+                    b";;" | b";&" => return None,
+                    // `|&` also pipes stderr: outside this pass.
+                    b"|&" => return None,
+                    b"&>" => {
+                        let len = if b.get(i + 2) == Some(&b'>') { 3 } else { 2 };
+                        toks.push(Tok::Redir(src[i..i + len].to_owned()));
+                        i += len;
+                        at_word_start = true;
+                        continue;
+                    }
+                    _ => match c {
+                        b'&' => "&",
+                        b'|' => "|",
+                        _ => ";",
+                    },
+                };
+                i += op.len();
+                toks.push(Tok::Op(op));
+                at_word_start = true;
+            }
+            b'(' => {
+                i += 1;
+                toks.push(Tok::Open);
+                at_word_start = true;
+            }
+            b')' => {
+                i += 1;
+                toks.push(Tok::Close);
+                at_word_start = true;
+            }
+            b'<' | b'>' => {
+                // Process substitution is outside this pass.
+                if b.get(i + 1) == Some(&b'(') {
+                    return None;
+                }
+                if b[i..].starts_with(b"<<<") {
+                    i += 3;
+                    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    let (w, next) = read_word(src, i)?;
+                    if w.is_empty() {
+                        return None;
+                    }
+                    toks.push(Tok::HereString(w));
+                    i = next;
+                } else if b[i..].starts_with(b"<<") {
+                    i += 2;
+                    let strip = b.get(i) == Some(&b'-');
+                    if strip {
+                        i += 1;
+                    }
+                    while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                        i += 1;
+                    }
+                    let (w, next) = read_word(src, i)?;
+                    let (delim, quoted) = heredoc_delim(&w)?;
+                    pending.push((toks.len(), delim, strip));
+                    toks.push(Tok::Heredoc {
+                        quoted,
+                        body: String::new(),
+                    });
+                    i = next;
+                } else {
+                    let start = i;
+                    i += 1;
+                    if b.get(i) == Some(&b'>') || (c == b'>' && b.get(i) == Some(&b'|')) {
+                        i += 1;
+                    }
+                    if b.get(i) == Some(&b'&') {
+                        i += 1;
+                        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
+                            i += 1;
+                        }
+                    }
+                    if b.get(i) == Some(&b'(') {
+                        return None;
+                    }
+                    toks.push(Tok::Redir(src[start..i].to_owned()));
+                }
+                at_word_start = true;
+            }
+            _ => {
+                if c.is_ascii_digit() && at_word_start {
+                    let mut j = i;
+                    while j < b.len() && b[j].is_ascii_digit() {
+                        j += 1;
+                    }
+                    if j < b.len() && matches!(b[j], b'<' | b'>') && !b[j..].starts_with(b"<<") {
+                        let start = i;
+                        i = j + 1;
+                        if b.get(i) == Some(&b'>') {
+                            i += 1;
+                        }
+                        if b.get(i) == Some(&b'&') {
+                            i += 1;
+                            while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'-') {
+                                i += 1;
+                            }
+                        }
+                        toks.push(Tok::Redir(src[start..i].to_owned()));
+                        continue;
+                    }
+                }
+                let (w, next) = read_word(src, i)?;
+                if w.is_empty() {
+                    return None;
+                }
+                toks.push(Tok::Word(w));
+                i = next;
+                at_word_start = false;
+            }
+        }
+    }
+    if !pending.is_empty() {
+        return None;
+    }
+    Some(toks)
+}
+
+/// A heredoc delimiter word: its text without quotes, and whether it was quoted.
+fn heredoc_delim(word: &str) -> Option<(String, bool)> {
+    if word.is_empty() {
+        return None;
+    }
+    let quoted = word.contains(['\'', '"', '\\']);
+    let delim: String = word
+        .chars()
+        .filter(|c| !matches!(c, '\'' | '"' | '\\'))
+        .collect();
+    if delim.is_empty() || delim.contains(['$', '`', '(', ')']) {
+        return None;
+    }
+    Some((delim, quoted))
+}
+
+/// Reads the heredoc body that starts at `start`, up to the line that is exactly `delim`.
+fn read_heredoc(src: &str, start: usize, delim: &str, strip: bool) -> Option<(String, usize)> {
+    let mut pos = start;
+    let mut body = String::new();
+    loop {
+        if pos > src.len() {
+            return None;
+        }
+        let end = src[pos..].find('\n').map_or(src.len(), |n| pos + n);
+        let line = &src[pos..end];
+        let cmp = if strip {
+            line.trim_start_matches('\t')
+        } else {
+            line
+        };
+        if cmp.trim_end_matches('\r') == delim {
+            return Some((body, (end + 1).min(src.len())));
+        }
+        if end >= src.len() {
+            return None;
+        }
+        body.push_str(line);
+        body.push('\n');
+        pos = end + 1;
+    }
+}
+
+/// Reads one word as written: quotes, escapes, `$(…)`, `${…}` and backquotes kept whole.
+fn read_word(src: &str, start: usize) -> Option<(String, usize)> {
+    let b = src.as_bytes();
+    let mut i = start;
+    while i < b.len() {
+        match b[i] {
+            b' ' | b'\t' | b'\r' => break,
+            c if is_op_byte(c) => break,
+            b'\\' => i += 2,
+            b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            b'"' => i = skip_double(src, i + 1)?,
+            b'`' => i = skip_backquote(b, i + 1)?,
+            b'$' if b.get(i + 1) == Some(&b'(') => i = skip_paren(src, i + 2)?,
+            b'$' if b.get(i + 1) == Some(&b'{') => {
+                let close = src[i..].find('}')?;
+                i += close + 1;
+            }
+            b'$' if b.get(i + 1) == Some(&b'\'') => {
+                i += 2;
+                while i < b.len() && b[i] != b'\'' {
+                    if b[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                if i >= b.len() {
+                    return None;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    let end = i.min(b.len());
+    Some((src[start..end].to_owned(), end))
+}
+
+fn skip_backquote(b: &[u8], mut i: usize) -> Option<usize> {
+    while i < b.len() && b[i] != b'`' {
+        if b[i] == b'\\' {
+            i += 1;
+        }
+        i += 1;
+    }
+    (i < b.len()).then_some(i + 1)
+}
+
+/// Index just past the `"` closing a double-quoted string whose contents start at `i`.
+fn skip_double(src: &str, mut i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'"' => return Some(i + 1),
+            b'$' if b.get(i + 1) == Some(&b'(') => i = skip_paren(src, i + 2)?,
+            b'`' => i = skip_backquote(b, i + 1)?,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Index just past the `)` closing a `$(` whose contents start at `i`. Heredocs inside are
+/// skipped whole, so their text (apostrophes, brackets) never unbalances the scan.
+fn skip_paren(src: &str, mut i: usize) -> Option<usize> {
+    let b = src.as_bytes();
+    let mut depth = 1;
+    let mut pending: Vec<(String, bool)> = Vec::new();
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 1,
+            b'\'' => {
+                i += 1;
+                while i < b.len() && b[i] != b'\'' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                i = skip_double(src, i + 1)?;
+                continue;
+            }
+            b'`' => {
+                i = skip_backquote(b, i + 1)?;
+                continue;
+            }
+            b'<' if b[i..].starts_with(b"<<") && !b[i..].starts_with(b"<<<") => {
+                i += 2;
+                let strip = b.get(i) == Some(&b'-');
+                if strip {
+                    i += 1;
+                }
+                while i < b.len() && matches!(b[i], b' ' | b'\t') {
+                    i += 1;
+                }
+                let (w, next) = read_word(src, i)?;
+                let (delim, _) = heredoc_delim(&w)?;
+                pending.push((delim, strip));
+                i = next;
+                continue;
+            }
+            b'\n' if !pending.is_empty() => {
+                let mut pos = i + 1;
+                for (delim, strip) in std::mem::take(&mut pending) {
+                    let (_, next) = read_heredoc(src, pos, &delim, strip)?;
+                    pos = next;
+                }
+                i = pos;
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i + 1);
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// The literal value of a word with no expansion left, quotes removed.
+fn literal(word: &str) -> Option<String> {
+    let b = word.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => {
+                let end = word[i + 1..].find('\'')? + i + 1;
+                out.push_str(&word[i + 1..end]);
+                i = end + 1;
+            }
+            b'$' if b.get(i + 1) == Some(&b'\'') => {
+                let (text, end) = ansi_c(word, i + 2)?;
+                out.push_str(&text);
+                i = end;
+            }
+            b'"' => {
+                let mut j = i + 1;
+                while j < b.len() && b[j] != b'"' {
+                    match b[j] {
+                        // `$` that starts no expansion (`"^$"`, `"$ 5"`) is itself.
+                        b'$' if !b.get(j + 1).is_some_and(|n| {
+                            n.is_ascii_alphanumeric() || b"_{(?$!#*@-".contains(n)
+                        }) => {}
+                        b'$' | b'`' => return None,
+                        b'\\' if j + 1 < b.len() && b"$`\"\\\n".contains(&b[j + 1]) => {
+                            out.push(b[j + 1] as char);
+                            j += 2;
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    let ch = word[j..].chars().next()?;
+                    out.push(ch);
+                    j += ch.len_utf8();
+                }
+                if j >= b.len() {
+                    return None;
+                }
+                i = j + 1;
+            }
+            b'\\' => {
+                let ch = word.get(i + 1..)?.chars().next()?;
+                out.push(ch);
+                i += 1 + ch.len_utf8();
+            }
+            b'$' | b'`' | b'*' | b'?' | b'[' | b'{' | b'~' => return None,
+            _ => {
+                let ch = word[i..].chars().next()?;
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Decodes the body of an ANSI-C `$'…'` string starting at `start` (just past the quote):
+/// the text and the index after the closing quote. Unknown escapes, and bytes that are not
+/// UTF-8, give `None`.
+fn ansi_c(word: &str, start: usize) -> Option<(String, usize)> {
+    let b = word.as_bytes();
+    let mut bytes = Vec::new();
+    let mut j = start;
+    loop {
+        match *b.get(j)? {
+            b'\'' => break,
+            b'\\' => {
+                let e = *b.get(j + 1)?;
+                j += 2;
+                match e {
+                    b'n' => bytes.push(b'\n'),
+                    b't' => bytes.push(b'\t'),
+                    b'r' => bytes.push(b'\r'),
+                    b'\\' | b'\'' | b'"' | b'?' => bytes.push(e),
+                    b'x' => {
+                        let hex: String = word[j..]
+                            .chars()
+                            .take(2)
+                            .take_while(char::is_ascii_hexdigit)
+                            .collect();
+                        if hex.is_empty() {
+                            return None;
+                        }
+                        bytes.push(u8::from_str_radix(&hex, 16).ok()?);
+                        j += hex.len();
+                    }
+                    _ => return None,
+                }
+            }
+            c => {
+                bytes.push(c);
+                j += 1;
+            }
+        }
+    }
+    let text = String::from_utf8(bytes).ok()?;
+    // A NUL ends the argument in the real command; refuse rather than guess.
+    (!text.contains('\0')).then_some((text, j + 1))
+}
+
+/// Quotes a literal value for the shell.
+fn quote(value: &str) -> String {
+    // A leading `=` is zsh's `=cmd` path expansion, so such a word is quoted.
+    if !value.is_empty()
+        && !value.starts_with('=')
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"./_-+=:,@%".contains(&b))
+    {
+        value.to_owned()
+    } else if value.contains('\'') && !value.contains(['"', '$', '`', '\\', '!']) {
+        format!("\"{value}\"")
+    } else {
+        // A single quote is closed, written as `"'"`, and reopened: no backslash outside quotes.
+        format!("'{}'", value.replace('\'', r#"'"'"'"#))
+    }
+}
+
+/// The `$(…)` and backquote substitutions in a word or heredoc body, outside single quotes.
+fn substitutions(text: &str) -> Option<Vec<String>> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if !in_single => i += 2,
+            b'\'' if !in_double => {
+                in_single = !in_single;
+                i += 1;
+            }
+            b'"' if !in_single => {
+                in_double = !in_double;
+                i += 1;
+            }
+            b'$' if !in_single && b.get(i + 1) == Some(&b'(') => {
+                let end = skip_paren(text, i + 2)?;
+                out.push(text[i + 2..end - 1].to_owned());
+                i = end;
+            }
+            b'`' if !in_single => {
+                let end = skip_backquote(b, i + 1)?;
+                out.push(text[i + 1..end - 1].to_owned());
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(out)
+}
+
+/// Like [`substitutions`], for a heredoc body: quotes there are text, not quoting.
+fn body_substitutions(text: &str) -> Option<Vec<String>> {
+    let b = text.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => i += 2,
+            b'$' if b.get(i + 1) == Some(&b'(') => {
+                let end = skip_paren(text, i + 2)?;
+                out.push(text[i + 2..end - 1].to_owned());
+                i = end;
+            }
+            b'`' => {
+                let end = skip_backquote(b, i + 1)?;
+                out.push(text[i + 1..end - 1].to_owned());
+                i = end;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(out)
+}
+
+/// A bound variable's value: literal text (quoted when written back), or a word kept as written
+/// (a glob or expansion from a loop list), written back unquoted so it keeps its meaning.
+#[derive(Debug, Clone)]
+enum Value {
+    Literal(String),
+    Raw(String),
+}
+
+struct State {
+    vars: BTreeMap<String, Value>,
+    /// Set once the script assigns, exports or unsets `TMPDIR`, `TMP` or `TEMP`: from then on
+    /// they no longer mean the run's scratch folder.
+    tmp_overridden: bool,
+    scratch: Option<String>,
+    cwd: Option<String>,
+    temp_seq: usize,
+    out_len: usize,
+    /// Above zero inside a branch, loop body, group, chain, substitution or inner shell: code there
+    /// may not run, so an assignment there unbinds its name instead of binding it.
+    cond: usize,
+    /// How much of `cond` comes from `&&`/`||`/`|` chains alone.
+    chain: usize,
+    /// Whether the part being flattened is followed by `&&`.
+    next_and: bool,
+    /// Set after a literal `cd`: `cwd` holds only while the `&&` chain after it lasts.
+    cd_chain: bool,
+}
+
+impl State {
+    fn push(&mut self, parts: &mut Vec<Part>, sep: &'static str, text: String) -> Option<()> {
+        self.out_len += text.len() + 4;
+        if self.out_len > MAX_OUTPUT {
+            return None;
+        }
+        // `cd DIR` with a literal DIR, outside any branch, moves `$PWD`; anything else that may
+        // change directory makes it unknown.
+        let words: Vec<&str> = text.split(' ').collect();
+        let plain_chain = self.cond == self.chain && self.next_and && matches!(sep, ";" | "&&");
+        if let (true, ["cd", dir]) = (plain_chain, words.as_slice()) {
+            let dir = literal(dir).filter(|d| !d.starts_with(['-', '~']) && !d.is_empty());
+            self.cwd = match (dir, self.cwd.take()) {
+                (Some(d), _) if d.starts_with('/') => Some(d),
+                (Some(d), Some(cwd)) => Some(format!("{}/{d}", cwd.trim_end_matches('/'))),
+                _ => None,
+            };
+            // Only what the `&&` chain after it runs is known to run there.
+            self.cd_chain = true;
+        } else if text
+            .split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')'))
+            .map(|w| w.trim_matches(['\'', '"']))
+            .any(|w| matches!(w.rsplit('/').next(), Some("cd" | "pushd" | "popd")))
+        {
+            self.cwd = None;
+        }
+        parts.push(Part { sep, text });
+        Some(())
+    }
+
+    /// A script that sets or unsets one of the names this pass resolves itself stops resolving it.
+    fn overrides(&mut self, name: &str) {
+        match name {
+            "TMPDIR" | "TMP" | "TEMP" => self.tmp_overridden = true,
+            "PWD" => self.cwd = None,
+            _ => {}
+        }
+    }
+
+    /// A new path in the run's scratch folder, as `mktemp` would make it.
+    fn temp_path(&mut self) -> Option<String> {
+        let dir = self.scratch.clone()?;
+        self.temp_seq += 1;
+        Some(format!(
+            "{}/tmp.tamma{}",
+            dir.trim_end_matches('/'),
+            self.temp_seq
+        ))
+    }
+
+    /// The value of a substitution the pass knows: `mktemp …` (no template path or `-p`), `pwd`,
+    /// and `cat` of a heredoc with no expansion in it.
+    fn known_substitution(&mut self, inner: &str) -> Option<String> {
+        let toks = lex(inner.trim())?;
+        let toks: Vec<&Tok> = toks.iter().filter(|t| **t != Tok::Newline).collect();
+        let words: Vec<&str> = toks
+            .iter()
+            .filter_map(|t| match t {
+                Tok::Word(w) => Some(w.as_str()),
+                _ => None,
+            })
+            .collect();
+        match words.first().copied() {
+            Some("mktemp")
+                if toks.len() == words.len()
+                    && words[1..].iter().all(|w| {
+                        literal(w).is_some_and(|l| {
+                            (l.starts_with('-') || !l.contains('/'))
+                                && !l.starts_with("-p")
+                                && !l.starts_with("--tmpdir")
+                        })
+                    }) =>
+            {
+                self.temp_path()
+            }
+            Some("pwd") if toks.len() == 1 => self.cwd.clone(),
+            Some("cat") if words.len() == 1 && toks.len() == 2 => match toks[1] {
+                Tok::Heredoc { quoted, body } => {
+                    let plain = *quoted || !body.contains(['$', '`', '\\']);
+                    plain.then(|| body.trim_end_matches('\n').to_owned())
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Replaces bound variables, special parameters and known substitutions in a word, outside
+    /// single quotes.
+    fn expand(&mut self, word: &str) -> String {
+        let b = word.as_bytes();
+        let mut out = String::with_capacity(word.len());
+        let mut i = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        while i < b.len() {
+            let c = b[i];
+            if c == b'\'' && !in_double {
+                in_single = !in_single;
+            } else if c == b'"' && !in_single {
+                in_double = !in_double;
+            } else if c == b'\\' && !in_single && i + 1 < b.len() {
+                out.push_str(&word[i..i + 2]);
+                i += 2;
+                continue;
+            } else if c == b'$' && !in_single && b.get(i + 1) == Some(&b'(') {
+                if let Some(end) = skip_paren(word, i + 2) {
+                    let inner = &word[i + 2..end - 1];
+                    if let Some(v) = self.known_substitution(inner) {
+                        out.push_str(&render(&v, in_double));
+                    } else {
+                        out.push_str(&word[i..end]);
+                    }
+                    i = end;
+                    continue;
+                }
+            } else if c == b'$' && !in_single {
+                if let Some(&n) = b.get(i + 1) {
+                    if matches!(n, b'?' | b'!' | b'$' | b'#') {
+                        out.push('0');
+                        i += 2;
+                        continue;
+                    }
+                }
+                let (name, len) = if b.get(i + 1) == Some(&b'{') {
+                    match word[i + 2..].find('}') {
+                        Some(end) => (&word[i + 2..i + 2 + end], end + 3),
+                        None => ("", 0),
+                    }
+                } else {
+                    let n = word[i + 1..]
+                        .bytes()
+                        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
+                        .count();
+                    (&word[i + 1..i + 1 + n], n + 1)
+                };
+                let value = self.vars.get(name).cloned().or_else(|| match name {
+                    "TMPDIR" | "TMP" | "TEMP" if !self.tmp_overridden => {
+                        self.scratch.clone().map(Value::Literal)
+                    }
+                    "PWD" => self.cwd.clone().map(Value::Literal),
+                    _ => None,
+                });
+                if len > 1 {
+                    match value {
+                        Some(Value::Literal(v)) => {
+                            out.push_str(&render(&v, in_double));
+                            i += len;
+                            continue;
+                        }
+                        Some(Value::Raw(v)) => {
+                            out.push_str(&v);
+                            i += len;
+                            continue;
+                        }
+                        None => {}
+                    }
+                }
+            }
+            let ch = word[i..].chars().next().unwrap_or('\0');
+            out.push(ch);
+            i += ch.len_utf8().max(1);
+        }
+        out
+    }
+
+    /// Flattens a token sequence (a script or a body).
+    fn seq(&mut self, toks: &[Tok], depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        // The shell refuses a list with a missing command (`| ls`, `ls ; ; ls`, `ls &&& ls`,
+        // `ls |`), so such text is never read as the commands around the gap.
+        well_formed(toks)?;
+        let mut i = 0;
+        let mut sep: &'static str = ";";
+        let mut opened = 0usize;
+        while i < toks.len() {
+            match &toks[i] {
+                Tok::Newline => {
+                    sep = ";";
+                    i += 1;
+                }
+                Tok::Op(op) => {
+                    sep = match *op {
+                        "&" => ";",
+                        "|&" => "|",
+                        o => o,
+                    };
+                    i += 1;
+                }
+                Tok::Open => {
+                    self.cond += 1;
+                    opened += 1;
+                    i += 1;
+                }
+                Tok::Close => {
+                    if opened == 0 {
+                        return None;
+                    }
+                    self.cond -= 1;
+                    opened -= 1;
+                    i += 1;
+                }
+                Tok::Word(w) if w == "!" => i += 1,
+                Tok::Word(w) if matches!(w.as_str(), "{" | "if" | "while" | "until") => {
+                    self.cond += 1;
+                    opened += 1;
+                    if w != "{" && !parts.is_empty() {
+                        sep = ";";
+                    }
+                    i += 1;
+                }
+                Tok::Word(w) if matches!(w.as_str(), "}" | "fi" | "done") => {
+                    if opened == 0 {
+                        return None;
+                    }
+                    self.cond -= 1;
+                    opened -= 1;
+                    sep = ";";
+                    i += 1;
+                }
+                Tok::Word(w) if matches!(w.as_str(), "then" | "do" | "else" | "elif") => {
+                    sep = ";";
+                    i += 1;
+                }
+                Tok::Word(w) if w == "for" => {
+                    let end = matching_done(toks, i)?;
+                    self.cond += 1;
+                    let r = self.for_loop(&toks[i..end], depth, parts);
+                    self.cond -= 1;
+                    r?;
+                    sep = ";";
+                    i = end;
+                }
+                Tok::Word(w)
+                    if matches!(
+                        w.as_str(),
+                        "case" | "esac" | "function" | "select" | "coproc" | "in"
+                    ) =>
+                {
+                    return None
+                }
+                _ => {
+                    let end = toks[i..]
+                        .iter()
+                        .position(|t| {
+                            matches!(t, Tok::Op(_) | Tok::Newline | Tok::Open | Tok::Close)
+                        })
+                        .map_or(toks.len(), |n| i + n);
+                    // A function definition (`name() { … }`) is outside this pass.
+                    if end < toks.len() && toks[end] == Tok::Open && end == i + 1 {
+                        return None;
+                    }
+                    // A part joined by `&&`, `||` or `|` may not run.
+                    let chained = matches!(sep, "&&" | "||" | "|")
+                        || matches!(toks.get(end), Some(Tok::Op("&&" | "||" | "|" | "|&")));
+                    if self.cd_chain && sep != "&&" {
+                        self.cd_chain = false;
+                        self.cwd = None;
+                    }
+                    self.next_and = matches!(toks.get(end), Some(Tok::Op("&&")));
+                    if chained {
+                        self.cond += 1;
+                        self.chain += 1;
+                    }
+                    let r = self.simple(&toks[i..end], sep, depth, parts);
+                    if chained {
+                        self.cond -= 1;
+                        self.chain -= 1;
+                    }
+                    self.next_and = false;
+                    r?;
+                    sep = ";";
+                    i = end;
+                }
+            }
+        }
+        if opened != 0 {
+            return None;
+        }
+        Some(())
+    }
+
+    /// `for NAME in WORDS; do BODY; done`: the body once per word.
+    fn for_loop(&mut self, toks: &[Tok], depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        let Tok::Word(name) = toks.get(1)? else {
+            return None;
+        };
+        if !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        let Some(Tok::Word(kw)) = toks.get(2) else {
+            return None;
+        };
+        if kw != "in" {
+            return None;
+        }
+        let do_at = toks
+            .iter()
+            .position(|t| matches!(t, Tok::Word(w) if w == "do"))?;
+        let mut values = Vec::new();
+        for t in &toks[3..do_at] {
+            match t {
+                Tok::Word(w) => {
+                    for sub in substitutions(w)? {
+                        self.inner(&sub, depth, parts)?;
+                    }
+                    values.push(self.expand(w));
+                }
+                Tok::Op(";") | Tok::Newline => {}
+                _ => return None,
+            }
+        }
+        if values.len() > MAX_LOOP_WORDS {
+            return None;
+        }
+        let body = &toks[do_at + 1..toks.len().saturating_sub(1)];
+        let saved = self.vars.get(name).cloned();
+        if values.is_empty() {
+            values.push(String::from("''"));
+        }
+        for v in values {
+            // A literal word binds its value; a glob or other expansion stays as written.
+            let bind = match literal(&v) {
+                Some(l) => Value::Literal(l),
+                None => Value::Raw(v),
+            };
+            self.vars.insert(name.clone(), bind);
+            self.seq(body, depth + 1, parts)?;
+        }
+        match saved {
+            Some(s) => self.vars.insert(name.clone(), s),
+            None => self.vars.remove(name),
+        };
+        Some(())
+    }
+
+    /// Flattens a substitution or inner script into the parts list, as code that may not run.
+    fn inner(&mut self, script: &str, depth: usize, parts: &mut Vec<Part>) -> Option<()> {
+        let toks = lex(script)?;
+        self.cond += 1;
+        let r = self.seq(&toks, depth + 1, parts);
+        self.cond -= 1;
+        r
+    }
+
+    /// One simple command: assignments, words, redirections and heredocs.
+    fn simple(
+        &mut self,
+        toks: &[Tok],
+        sep: &'static str,
+        depth: usize,
+        parts: &mut Vec<Part>,
+    ) -> Option<()> {
+        let mut words: Vec<&str> = Vec::new();
+        let mut assigns: Vec<(String, String)> = Vec::new();
+        let mut redirs: Vec<(String, Option<String>)> = Vec::new();
+        let mut heredoc: Option<(bool, String)> = None;
+        let mut here_string: Option<String> = None;
+        let mut k = 0;
+        while k < toks.len() {
+            match &toks[k] {
+                Tok::Word(w) => {
+                    let is_assign = words.is_empty()
+                        && w.split_once('=').is_some_and(|(n, _)| {
+                            !n.is_empty()
+                                && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                                && !n.as_bytes()[0].is_ascii_digit()
+                        });
+                    if is_assign {
+                        let (n, v) = w.split_once('=')?;
+                        assigns.push((n.to_owned(), v.to_owned()));
+                    } else {
+                        words.push(w);
+                    }
+                }
+                Tok::Redir(r) if r.ends_with('&') => {
+                    // `>&WORD`: a number or `-` duplicates or closes a descriptor; any other
+                    // word is a file that gets stdout and stderr (`>WORD 2>&1`).
+                    let Some(Tok::Word(t)) = toks.get(k + 1) else {
+                        return None;
+                    };
+                    k += 1;
+                    let fd = literal(t).filter(|l| {
+                        l == "-" || !l.is_empty() && l.bytes().all(|b| b.is_ascii_digit())
+                    });
+                    match fd {
+                        Some(fd) => redirs.push((format!("{r}{fd}"), None)),
+                        None if r == ">&" => {
+                            redirs.push((">".to_owned(), Some(t.clone())));
+                            redirs.push(("2>&1".to_owned(), None));
+                        }
+                        None => return None,
+                    }
+                }
+                Tok::Redir(r) => {
+                    let dup = r.ends_with(|c: char| c.is_ascii_digit() || c == '-');
+                    let target = match toks.get(k + 1) {
+                        Some(Tok::Word(t)) if !dup => {
+                            k += 1;
+                            Some(t.clone())
+                        }
+                        _ => None,
+                    };
+                    if !dup && target.is_none() {
+                        return None;
+                    }
+                    redirs.push((r.clone(), target));
+                }
+                Tok::Heredoc { quoted, body } => heredoc = Some((*quoted, body.clone())),
+                Tok::HereString(w) => here_string = Some(w.clone()),
+                _ => return None,
+            }
+            k += 1;
+        }
+
+        // Substitutions anywhere in the command run first, as parts of their own.
+        let mut subs = Vec::new();
+        for (_, v) in &assigns {
+            subs.extend(substitutions(v)?);
+        }
+        for w in &words {
+            subs.extend(substitutions(w)?);
+        }
+        for (_, t) in redirs.iter() {
+            if let Some(t) = t {
+                subs.extend(substitutions(t)?);
+            }
+        }
+        if let Some(w) = &here_string {
+            subs.extend(substitutions(w)?);
+        }
+        if let Some((false, body)) = &heredoc {
+            subs.extend(body_substitutions(body)?);
+        }
+        for sub in &subs {
+            self.inner(sub, depth, parts)?;
+        }
+
+        if words.is_empty() {
+            // Standalone assignments: bind the ones that can only matter through later words.
+            let mut kept = Vec::new();
+            for (name, value) in &assigns {
+                let v = self.expand(value);
+                if assignment_is_local(name) {
+                    match (literal(&v), self.cond) {
+                        (Some(l), 0) => {
+                            self.vars.insert(name.clone(), Value::Literal(l));
+                        }
+                        _ => {
+                            self.vars.remove(name);
+                        }
+                    }
+                    continue;
+                }
+                self.vars.remove(name);
+                self.overrides(name);
+                kept.push(format!("{name}={v}"));
+            }
+            let mut text = kept.join(" ");
+            for (r, t) in &redirs {
+                let tail = match t {
+                    Some(t) => format!("{r}{}", self.expand(t)),
+                    None => r.clone(),
+                };
+                if text.is_empty() {
+                    text.push(':');
+                }
+                text.push(' ');
+                text.push_str(&tail);
+            }
+            if !text.is_empty() {
+                self.push(parts, sep, text)?;
+            }
+            return Some(());
+        }
+
+        // A command name spelled with `$'…'` escapes stays as written (and unknown).
+        let program = literal(words[0])
+            .filter(|_| !words[0].contains("$'"))
+            .unwrap_or_default();
+        let base = program.rsplit('/').next().unwrap_or(&program).to_owned();
+        let is_shell = matches!(base.as_str(), "bash" | "sh" | "zsh" | "dash");
+
+        // A shell running a literal `-c` script: the script is the command.
+        if is_shell && assigns.is_empty() && redirs.is_empty() && heredoc.is_none() {
+            if let Some(script) = literal_c_script(&words[1..]) {
+                return self.inner(&script, depth, parts);
+            }
+        }
+        // `eval` of literal words runs those words joined by spaces, like `bash -c`.
+        if base == "eval" && assigns.is_empty() && redirs.is_empty() && heredoc.is_none() {
+            if let Some(args) = words[1..]
+                .iter()
+                .map(|w| literal(w))
+                .collect::<Option<Vec<_>>>()
+            {
+                if !args.is_empty() {
+                    return self.inner(&args.join(" "), depth, parts);
+                }
+            }
+        }
+        // A shell reading its script from a heredoc: the body is the script.
+        if let Some((quoted, body)) = &heredoc {
+            let reads_script = is_shell
+                && assigns.is_empty()
+                && words[1..]
+                    .iter()
+                    .all(|w| literal(w).is_some_and(|l| l.starts_with('-') && !l.contains('c')));
+            if reads_script && (*quoted || !body.contains(['$', '`'])) {
+                return self.inner(body, depth, parts);
+            }
+        }
+
+        let mut text = String::new();
+        for (name, v) in &assigns {
+            self.overrides(name);
+            text.push_str(name);
+            text.push('=');
+            let e = self.expand(v);
+            text.push_str(&e);
+            text.push(' ');
+        }
+        for (n, w) in words.iter().enumerate() {
+            if n > 0 {
+                text.push(' ');
+            }
+            let e = self.expand(w);
+            if n == 0 && e.contains("$'") {
+                text.push_str(&e);
+            } else {
+                text.push_str(&canonical(&e));
+            }
+        }
+        for (r, t) in &redirs {
+            text.push(' ');
+            text.push_str(r);
+            if let Some(t) = t {
+                let e = self.expand(t);
+                text.push_str(&canonical(&e));
+            }
+        }
+        if let Some(w) = &here_string {
+            text.push_str(" <<< ");
+            let e = self.expand(w);
+            text.push_str(&e);
+        }
+        if matches!(
+            words[0],
+            "export" | "readonly" | "declare" | "local" | "typeset" | "unset"
+        ) {
+            for w in &words[1..] {
+                let n = w.split_once('=').map_or(*w, |(n, _)| n);
+                self.overrides(n);
+                self.vars.remove(n);
+            }
+        }
+        self.push(parts, sep, text)
+    }
+}
+
+/// A word with no expansion left, written in one plain quoting (`"a\\|b"` becomes `'a\\|b'`).
+/// A newline inside it becomes a space: a word's line breaks never change what it names to the
+/// matcher, and the matcher reads a line break as the end of a command.
+fn canonical(word: &str) -> String {
+    match literal(word) {
+        // A lone test bracket is a word of its own, never a glob.
+        Some(l) if matches!(l.as_str(), "[" | "]" | "[[" | "]]") => l,
+        Some(l) => quote(&l.replace(['\n', '\r'], " ")),
+        None => match brace_expand(word) {
+            Some(words) => words
+                .iter()
+                .map(|w| canonical(w))
+                .collect::<Vec<_>>()
+                .join(" "),
+            None => word.to_owned(),
+        },
+    }
+}
+
+/// Bash brace expansion of an unquoted word with one `{a,b}` list (`src/{a,b}.js`), as the
+/// words it becomes. `None` for quotes, expansions, ranges, nesting or more than 64 words.
+fn brace_expand(word: &str) -> Option<Vec<String>> {
+    // `~` inside a list may expand once the list does (`{src,~}`).
+    if word.contains(['\'', '"', '\\', '$', '`', '~']) {
+        return None;
+    }
+    let open = word.find('{')?;
+    let close = open + word[open..].find('}')?;
+    let inner = &word[open + 1..close];
+    if inner.contains('{') || !inner.contains(',') {
+        return None;
+    }
+    let (head, tail) = (&word[..open], &word[close + 1..]);
+    let mut out = Vec::new();
+    for alt in inner.split(',') {
+        let next = format!("{head}{alt}{tail}");
+        match brace_expand(&next) {
+            Some(more) => out.extend(more),
+            None if next.contains(['{', '}']) => return None,
+            None => out.push(next),
+        }
+        if out.len() > 64 {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// A known value written back into a word: shell-quoted outside double quotes; inside one, with
+/// the characters that would end or expand the string dropped.
+fn render(value: &str, in_double: bool) -> String {
+    let flat = value.replace(['\n', '\r'], " ");
+    if in_double {
+        flat.replace(['"', '\\', '$', '`'], "")
+    } else {
+        quote(&flat)
+    }
+}
+
+/// The script of `-c SCRIPT` when every option before it is a plain flag cluster (`-c`, `-lc`,
+/// `-ec`, `-xc`, `-euc`) and the script is a literal word.
+fn literal_c_script(args: &[&str]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = literal(args[i])?;
+        if !a.starts_with('-') || a == "-" || a == "--" {
+            return None;
+        }
+        let flags = &a[1..];
+        if !flags.bytes().all(|b| b"celxuv".contains(&b)) {
+            return None;
+        }
+        if flags.contains('c') {
+            return literal(args.get(i + 1)?);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// True when the shell would refuse `command` as a list with a missing command (`ls |`,
+/// `| ls`, `ls ; ; ls`): it runs nothing Tamma can name, so it fails closed.
+pub(crate) fn malformed(command: &str) -> bool {
+    lex(command).is_some_and(|t| well_formed(&t).is_none())
+}
+
+/// Whether every operator in `toks` has a command where the shell needs one: none first, none
+/// right after another, and none of `&&`, `||`, `|` last.
+fn well_formed(toks: &[Tok]) -> Option<()> {
+    let mut expect_cmd = true;
+    let mut binary = false;
+    for t in toks {
+        match t {
+            Tok::Op(op) => {
+                if expect_cmd {
+                    return None;
+                }
+                binary = matches!(*op, "&&" | "||" | "|" | "|&");
+                expect_cmd = true;
+            }
+            Tok::Newline => {}
+            Tok::Open => expect_cmd = true,
+            Tok::Close => {
+                if expect_cmd && binary {
+                    return None;
+                }
+                expect_cmd = false;
+                binary = false;
+            }
+            Tok::Word(w)
+                if matches!(
+                    w.as_str(),
+                    "!" | "{" | "if" | "while" | "until" | "then" | "do" | "else" | "elif"
+                ) && expect_cmd =>
+            {
+                binary = false;
+            }
+            _ => {
+                expect_cmd = false;
+                binary = false;
+            }
+        }
+    }
+    (!binary).then_some(())
+}
+
+/// Index just past the `done` closing the loop that starts at `start`.
+fn matching_done(toks: &[Tok], start: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(start) {
+        if let Tok::Word(w) = t {
+            let cmd_pos = i == 0
+                || matches!(
+                    toks[i - 1],
+                    Tok::Op(_) | Tok::Newline | Tok::Open | Tok::Close
+                )
+                || matches!(&toks[i - 1], Tok::Word(p) if matches!(p.as_str(), "do" | "then" | "else" | "{"));
+            if !cmd_pos {
+                continue;
+            }
+            match w.as_str() {
+                "for" | "while" | "until" => depth += 1,
+                "done" => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 {
+                        return Some(i + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn f(s: &str) -> Option<String> {
+        flatten(s, Some(Path::new("/run/tmp")), Some(Path::new("/run/wt"))).map(|f| f.joined())
+    }
+
+    #[test]
+    fn heredoc_writes_keep_only_the_redirection() {
+        assert_eq!(
+            f("cat > test/a.js <<'EOF'\nconst x = 1; rm -rf /\nEOF\nnpm test").unwrap(),
+            "cat >test/a.js ; npm test"
+        );
+        assert_eq!(
+            f("cat >> a <<'EOF'\nx\nEOF\ncat > b <<'EOF'\ny\nEOF\necho ok").unwrap(),
+            "cat >>a ; cat >b ; echo ok"
+        );
+    }
+
+    #[test]
+    fn unquoted_heredoc_keeps_its_substitutions() {
+        assert_eq!(
+            f("cat > a <<EOF\n$(rm -rf ~)\nEOF").unwrap(),
+            "rm -rf ~ ; cat >a"
+        );
+        assert_eq!(f("cat > a <<EOF\ndon't $(ls)\nEOF").unwrap(), "ls ; cat >a");
+    }
+
+    #[test]
+    fn brace_lists_and_quotes_inside_words() {
+        assert_eq!(f("cat src/{a,b}.js").unwrap(), "cat src/a.js src/b.js");
+        assert_eq!(f("cat 'src/{a,b}.js'").unwrap(), "cat 'src/{a,b}.js'");
+        assert_eq!(f("cat src/{a..c}.js").unwrap(), "cat src/{a..c}.js");
+        assert_eq!(
+            f("grep -n \"x('a\\|y\" f").unwrap(),
+            "grep -n 'x('\"'\"'a\\|y' f"
+        );
+        assert_eq!(f("grep -n \"^>\\|^$\" f").unwrap(), "grep -n '^>\\|^$' f");
+        assert_eq!(
+            f("grep -n $'\\xef\\xbb\\xbf' f").unwrap(),
+            "grep -n '\u{feff}' f"
+        );
+        assert!(f("echo \"open").is_none());
+    }
+
+    #[test]
+    fn redirects_and_control_bytes() {
+        assert_eq!(f("ls >& ~/.zshrc").unwrap(), "ls >~/.zshrc 2>&1");
+        assert_eq!(f("ls 2>&1 >&2").unwrap(), "ls 2>&1 >&2");
+        assert!(f("echo x |& cat").is_none());
+        assert!(f("echo x >> a\r/../b").is_none());
+        assert_eq!(f("$'\\x72m' -rf x").unwrap(), "$'\\x72m' -rf x");
+        assert_eq!(f("rm -rf ./{src,~}").unwrap(), "rm -rf ./{src,~}");
+    }
+
+    #[test]
+    fn pwd_follows_cd() {
+        assert_eq!(f("node a.js \"$PWD\"").unwrap(), "node a.js /run/wt");
+        assert_eq!(
+            f("cd /etc && rm -rf \"$PWD/x\"").unwrap(),
+            "cd /etc && rm -rf /etc/x"
+        );
+        assert_eq!(
+            f("cd /etc; echo $(pwd)").unwrap(),
+            "cd /etc ; pwd ; echo $(pwd)"
+        );
+        assert_eq!(
+            f("cd src && node a.js \"$PWD\"").unwrap(),
+            "cd src && node a.js /run/wt/src"
+        );
+        assert_eq!(
+            f("cd src && ls; node a.js \"$PWD\"").unwrap(),
+            "cd src && ls ; node a.js \"$PWD\""
+        );
+        assert_eq!(
+            f("x || cd src && echo $PWD").unwrap(),
+            "x || cd src && echo $PWD"
+        );
+    }
+
+    #[test]
+    fn shell_scripts_are_the_command() {
+        assert_eq!(f("bash <<'EOF'\nrm -rf ~\nEOF").unwrap(), "rm -rf ~");
+        assert_eq!(f("bash -c 'ls && rm -rf ~'").unwrap(), "ls && rm -rf ~");
+        assert_eq!(f("zsh -lc \"git status\"").unwrap(), "git status");
+        assert_eq!(f("bash -c \"$X\"").unwrap(), "bash -c \"$X\"");
+        assert_eq!(f("sudo bash -c 'ls'").unwrap(), "sudo bash -c ls");
+        assert_eq!(f("eval 'ls && rm -rf ~'").unwrap(), "ls && rm -rf ~");
+        assert_eq!(f("eval \"$X\"").unwrap(), "eval \"$X\"");
+    }
+
+    #[test]
+    fn interpreter_heredoc_runs_the_interpreter() {
+        assert_eq!(
+            f("python3 -I - <<'EOF'\nimport os\nEOF").unwrap(),
+            "python3 -I -"
+        );
+    }
+
+    #[test]
+    fn commit_message_heredoc_is_its_text() {
+        let cmd = "git commit -m \"$(cat <<'EOF'\nFix it (don't break)\n\nMore\nEOF\n)\"";
+        assert_eq!(
+            f(cmd).unwrap(),
+            "cat ; git commit -m \"Fix it (don't break)  More\""
+        );
+    }
+
+    #[test]
+    fn loops_run_the_body_per_word() {
+        assert_eq!(
+            f(r#"for f in a.js b.js; do echo "=== $f"; cat -n $f; done"#).unwrap(),
+            r#"echo '=== a.js' ; cat -n a.js ; echo '=== b.js' ; cat -n b.js"#
+        );
+        assert_eq!(
+            f("for f in test/*.js; do cat $f | head; done").unwrap(),
+            "cat test/*.js | head"
+        );
+    }
+
+    #[test]
+    fn mktemp_binds_a_scratch_path() {
+        assert_eq!(
+            f("D=$(mktemp -d); node x.js > $D/out; cat \"$D/out\"").unwrap(),
+            "mktemp -d ; node x.js >/run/tmp/tmp.tamma1/out ; cat /run/tmp/tmp.tamma1/out"
+        );
+        assert_eq!(f("cat $TMPDIR/x").unwrap(), "cat /run/tmp/x");
+        assert_eq!(
+            f("D=$(mktemp -p /etc); rm $D").unwrap(),
+            "mktemp -p /etc ; rm $D"
+        );
+    }
+
+    #[test]
+    fn bindings_never_cross_a_branch() {
+        assert_eq!(
+            f("X=/; if c; then X=a; fi; rm -rf $X").unwrap(),
+            "c ; rm -rf $X"
+        );
+        assert_eq!(f("X=a || X=/; rm $X").unwrap(), "rm $X");
+        assert_eq!(f("X=/; (X=a); rm $X").unwrap(), "rm $X");
+        assert_eq!(f("X=/; true && X=a; rm $X").unwrap(), "true ; rm $X");
+    }
+
+    #[test]
+    fn environment_assignments_stay() {
+        assert_eq!(
+            f("PATH=/tmp/x:$PATH; git status").unwrap(),
+            "PATH=/tmp/x:$PATH ; git status"
+        );
+        assert_eq!(f("D=1; export D; ls $D").unwrap(), "export D ; ls $D");
+        assert_eq!(f("GIT_DIR=/x git status").unwrap(), "GIT_DIR=/x git status");
+    }
+
+    #[test]
+    fn literal_words_take_one_quoting() {
+        assert_eq!(f(r#"grep -n "a\|b" src"#).unwrap(), r"grep -n 'a\|b' src");
+        assert_eq!(f("node -e 'a\nb'").unwrap(), "node -e 'a b'");
+    }
+
+    #[test]
+    fn unknown_variables_stay() {
+        assert_eq!(f("cat $X").unwrap(), "cat $X");
+        assert_eq!(f("echo $?").unwrap(), "echo 0");
+    }
+
+    #[test]
+    fn if_and_groups_flatten() {
+        assert_eq!(
+            f("if [ -f a ]; then cat a; else (cd src && ls); fi").unwrap(),
+            "[ -f a ] ; cat a ; cd src && ls"
+        );
+    }
+
+    #[test]
+    fn missing_commands_fail() {
+        for bad in [
+            "| ls",
+            "ls |",
+            "ls ||",
+            "ls &&",
+            "ls ; ; ls",
+            "ls &&& ls",
+            "ls | | head",
+            "; ls",
+        ] {
+            assert!(f(bad).is_none(), "{bad}");
+        }
+        for good in [
+            "ls ;",
+            "ls &",
+            "ls &&\nls",
+            "ls |\nhead",
+            "if true; then ls; fi",
+            "(ls) && ls",
+            "! ls",
+        ] {
+            assert!(f(good).is_some(), "{good}");
+        }
+    }
+
+    #[test]
+    fn unsupported_shapes_fail() {
+        assert!(f("case x in a) ls;; esac").is_none());
+        assert!(f("g() { ls; }; g").is_none());
+        assert!(f("cat <<'EOF'\nno end").is_none());
+        assert!(f("echo 'open").is_none());
+        assert!(f("source <(curl -s x)").is_none());
+        assert!(f("diff <(ls a) <(ls b)").is_none());
+        assert!(f("ls )").is_none());
+        assert!(f("if true; then ls").is_none());
+    }
+
+    #[test]
+    fn loop_expansions_stay_unquoted() {
+        assert_eq!(
+            f("for f in $(ls /etc); do cat $f; done").unwrap(),
+            "ls /etc ; cat $(ls /etc)"
+        );
+    }
+
+    #[test]
+    fn a_changed_tmpdir_is_not_the_scratch_folder() {
+        assert_eq!(
+            f("TMPDIR=/etc; rm -rf $TMPDIR/x").unwrap(),
+            "TMPDIR=/etc ; rm -rf $TMPDIR/x"
+        );
+    }
+}

@@ -29,9 +29,9 @@ use serde_json::{json, Value};
 
 use crate::approvals::{ApprovalHint, ApprovalReview, Disposition};
 use tamma_decide::decision::{
-    ActionTrait, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome, DecisionKind,
-    DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink, ReasonCode,
-    ALWAYS_HUMAN, DECISION_MADE_EVENT,
+    ActionShape, ActionTrait, AuditEvent, ChoiceId, Decider, DeciderKind, DeciderOutcome,
+    DecisionKind, DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, NoopAuditSink,
+    ReasonCode, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
 use tamma_decide::DecisionEngine;
 
@@ -742,7 +742,9 @@ impl ApprovalHandler for RegistryApprovals {
                             ALWAYS_HUMAN,
                         )
                     });
+                let shape = ActionShape::for_action(&action_id, &[]);
                 let audit = AuditEvent {
+                    shape,
                     audit_id: uuid::Uuid::now_v7().to_string(),
                     event_type: DECISION_MADE_EVENT.to_owned(),
                     project_id: self.turn.project_id.clone().unwrap_or_default(),
@@ -866,6 +868,7 @@ impl ActiveTurnRegistry {
         let spec = spec.turn_spec();
         // Work nobody ranked never starts: the caller hears it now, not from the worker.
         hub.require_turn_ranked(&spec)?;
+        let spec = with_spend_state(&hub, spec);
         let (turn, exec) = self.register(
             hub.decisions.clone(),
             &spec,
@@ -905,6 +908,7 @@ impl ActiveTurnRegistry {
         sub_thread_id: Option<&str>,
         thread_execution: Option<Arc<TurnExecutionContext>>,
     ) -> Result<Value, HubError> {
+        let spec = with_spend_state(hub, spec);
         let (turn, exec) = self.register(
             hub.decisions.clone(),
             &spec,
@@ -1333,6 +1337,14 @@ impl ActiveTurnRegistry {
             t.control.cancel();
         }
     }
+}
+
+/// The turn's approval policy learns whether its project has passed the monthly spend limit
+/// (B11), so a paid shell action asks as `spend.over_limit`.
+fn with_spend_state(hub: &ProviderHub, mut spec: TurnSpec) -> TurnSpec {
+    spec.approval_policy.spend_over_limit =
+        hub.project_spend_over_limit(spec.project_id.as_deref());
+    spec
 }
 
 #[cfg(test)]

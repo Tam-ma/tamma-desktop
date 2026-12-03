@@ -64,6 +64,7 @@ pub mod profiles;
 pub mod project_checks;
 pub mod registry;
 pub mod roles;
+pub mod run_ports;
 pub mod session_usage;
 pub mod setup;
 pub mod sign_ins;

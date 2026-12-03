@@ -228,10 +228,9 @@ fn stream_json_approvals_allow_session_and_deny() {
         assert_eq!(a["response"]["request_id"], "r1");
         assert_eq!(a["response"]["response"]["behavior"], "allow");
         assert_eq!(a["response"]["response"]["updatedInput"]["command"], "ls");
-        assert_eq!(
-            a["response"]["response"]["updatedPermissions"][0]["type"],
-            "addRules"
-        );
+        // Item 6: a shell grant is never Claude's own (wider) rule; Tamma remembers the
+        // exact command, so the same `ls` below is answered without asking again.
+        assert!(a["response"]["response"]["updatedPermissions"].is_null());
         m.emit(can_use_tool("r2", "Bash"));
         let b = m.recv();
         assert_eq!(b["response"]["response"]["behavior"], "allow");

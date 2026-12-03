@@ -187,18 +187,42 @@ fn s1_write_then_read_or_run_and_exceptions() {
             "git add . && git diff --staged",
             // H15 chain
             "cp -r src c10 && cat c10/sub/hl/.zshrc",
-            // General write-then-test/build
-            "echo x > src/a.rs && cargo test",
         ],
     );
-
-    // Round 11 (H17): write-only chains after a state change now floor at 85 (exception removed).
-    floor_with(
-        &c,
-        "R11 H17 write-only chains after state change -> >= 85",
-        85,
-        &["mkdir -p a && touch a/b", "echo x > a && echo y > b"],
+    // dial-75 C: a write in the folder then the confirmed test is what Edit then the test
+    // would be, so the chain is the test (no part relocates a file or makes a link).
+    assert_eq!(
+        classify_call_with_map(
+            shipped_matrix(),
+            &c,
+            &ToolCall::Bash {
+                command: "echo x > src/a.rs && cargo test".into()
+            },
+            fixture_map(),
+            &ShippedLevels
+        )
+        .action_id,
+        "test.run"
     );
+
+    // Round 11 (H17) floored write-only chains at 85. dial-75 C: writes in the folder that move
+    // nothing and make no link leave later paths as written, so each part is its own write.
+    for cmd in ["mkdir -p a && touch a/b", "echo x > a && echo y > b"] {
+        let cls = classify_call_with_map(
+            shipped_matrix(),
+            &c,
+            &ToolCall::Bash {
+                command: cmd.into(),
+            },
+            fixture_map(),
+            &ShippedLevels,
+        );
+        assert_eq!(
+            (cls.action_id.as_str(), cls.level),
+            ("fs.write", 25),
+            "{cmd}"
+        );
+    }
 
     // S1 allowed exceptions stay at their own levels!
     table_with(

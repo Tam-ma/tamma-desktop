@@ -1239,10 +1239,12 @@ fn opencode_serve_bridge_replies_once_and_keeps_session_rules_local() {
     assert_eq!(connector.launch().program, tmp_bridge.to_string_lossy());
     assert_eq!(out.output, "ok");
     assert_eq!(out.native_thread_id.as_deref(), Some("ses_9"));
+    // A remembered shell grant covers only that exact command: `ls` was remembered, so `pwd`
+    // asks again (then the edit asks).
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "the second bash ask used the session rule"
+        3,
+        "a session grant for `ls` never covers `pwd`"
     );
     let asked = sink
         .events()

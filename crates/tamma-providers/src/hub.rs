@@ -2634,6 +2634,19 @@ impl ProviderHub {
         self.clock.now_ms()
     }
 
+    /// Whether `project_id` has passed its monthly spend limit (B11): a paid action then
+    /// becomes `spend.over_limit`, which always asks.
+    pub fn project_spend_over_limit(&self, project_id: Option<&str>) -> bool {
+        let Some(project) = project_id.filter(|p| !p.is_empty()) else {
+            return false;
+        };
+        let now = self.now();
+        self.lock()
+            .state
+            .cost
+            .project_month_over_limit(project, now)
+    }
+
     /// API list prices (USD per million tokens) of the models an account lists and of its
     /// default model, keyed by the model id as the account names it. Resolved through the same
     /// price table and aliases as every turn's equivalent cost; a model without a price is
@@ -5796,6 +5809,16 @@ impl ProviderHub {
                     }
                 };
                 ctx.cwd = cwd.clone();
+                // A4: the run's scratch folder is the agent's temporary folder, so its temp
+                // files stay in the run's data; the real `/tmp` stays outside the run.
+                if let Some(dir) = spec
+                    .approval_policy
+                    .scratch_dir
+                    .as_deref()
+                    .filter(|d| d.is_absolute() && d.is_dir())
+                {
+                    ctx.env = ctx.env.with_scratch_dir(dir);
+                }
                 let driver = self.factory.driver(&inst);
                 let caps = driver.capabilities(&ctx);
                 if !caps.satisfies(spec.allowed_tools.as_deref(), spec.max_turns) {

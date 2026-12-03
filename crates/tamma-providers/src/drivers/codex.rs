@@ -1705,6 +1705,7 @@ impl CodexDriver {
                 } else {
                     exec.decide(&req)
                 };
+                let decision = crate::approvals::narrow_session_grant(&req, decision);
                 conn.respond(id, json!({"decision": codex_decision(&decision)}));
             }
             "item/tool/requestUserInput" => {

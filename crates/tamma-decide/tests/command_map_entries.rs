@@ -352,6 +352,9 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
             ..PositionalsSpec::default()
         },
         guards: vec![],
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: Default::default(),
     });
     spec.forms.push(CommandFormSpec {
         id: "test.git.commit".into(),
@@ -374,9 +377,14 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         double_dash: DoubleDashPolicy::Forbidden,
         positionals: PositionalsSpec::default(),
         guards: vec![],
+        verb: Vec::new(),
+        where_: Vec::new(),
+        examples: Default::default(),
     });
 
-    // With S1 flag OFF: `git add && git commit` floors at 85.
+    // With S1 flag OFF: `git add && git commit` inside the run folder no longer floors (an
+    // in-run add or commit moves no file a later part reads); the flag now only governs a push
+    // after them.
     spec.allow_s1_git_commit_push_chain = false;
     let map_off = CommandMap::from_spec(spec.clone(), matrix).expect("compile map_off");
     let res_off = check_shell_command(
@@ -385,7 +393,7 @@ fn separable_s1_git_commit_push_flag_controls_chain_exception() {
         &ctx,
         "git add src/main.rs && git commit -m ok",
     );
-    assert_eq!(res_off.classification.level, 85);
+    assert_eq!(res_off.classification.level, 30);
 
     // Flip ONLY the S1 flag to ON: same chain classifies at `git.commit` (30).
     spec.allow_s1_git_commit_push_chain = true;

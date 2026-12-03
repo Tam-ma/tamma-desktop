@@ -352,6 +352,25 @@ impl LaunchEnv {
         self
     }
 
+    /// Points the agent's temporary folder at the run's own scratch folder: `TMPDIR`, and
+    /// `TMP`/`TEMP` on Windows. The launcher owns these names, so an account's variables never
+    /// replace them.
+    pub fn with_scratch_dir(mut self, dir: &std::path::Path) -> Self {
+        let value = dir.to_string_lossy().into_owned();
+        let names: &[&str] = if cfg!(windows) {
+            &["TMPDIR", "TMP", "TEMP"]
+        } else {
+            &["TMPDIR"]
+        };
+        for name in names {
+            self.vars
+                .retain(|existing, _| !existing.eq_ignore_ascii_case(name));
+            self.vars.insert((*name).to_owned(), value.clone());
+            self.owned.insert((*name).to_owned());
+        }
+        self
+    }
+
     /// The same environment with every secret removed: the explicit credential, the account's
     /// secret variables, and any other name in `names` (case-insensitive).
     pub fn without_secrets<'a>(mut self, names: impl IntoIterator<Item = &'a String>) -> Self {

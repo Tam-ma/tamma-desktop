@@ -281,7 +281,7 @@ trait Codec: Send {
     /// The key an "allow for session" decision is remembered under, or `None` when the request
     /// has no structured identity and a session grant must only cover this one request.
     fn session_grant_key(&self, req: &ApprovalRequest) -> Option<String> {
-        Some(req.tool_name.clone())
+        crate::approvals::session_grant_key(req)
     }
     /// The verdict when stdout ends without an explicit terminal frame.
     fn on_eof(&mut self) -> Option<Result<Final, ProviderError>> {

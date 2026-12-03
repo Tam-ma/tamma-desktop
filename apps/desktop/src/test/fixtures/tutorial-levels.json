@@ -499,6 +499,12 @@
       "locked": false
     },
     {
+      "about": "Run a script or the project's own tooling inside the run folder, where no more specific action matches: node, python, an npm script that is not the confirmed test command.",
+      "id": "shell.run.local",
+      "level": 40,
+      "locked": false
+    },
+    {
       "about": "Any command inside a verified sandbox: writes only in the run folder, no network.",
       "id": "shell.run.sandboxed",
       "level": 40,
@@ -1147,6 +1153,12 @@
       "locked": false
     },
     {
+      "about": "Send a request to a server this run started on this computer (loopback address, port owned by the run).",
+      "id": "net.request.local",
+      "level": 35,
+      "locked": false
+    },
+    {
       "about": "Send data over the network from a command.",
       "id": "net.request.send",
       "level": 85,
@@ -1156,6 +1168,12 @@
       "about": "Stop a process this run did not start.",
       "id": "process.kill.other",
       "level": 85,
+      "locked": false
+    },
+    {
+      "about": "A shell structure Tamma cannot reduce to known parts: eval, a command or script built while it runs, xargs, a remote or container shell.",
+      "id": "shell.opaque",
+      "level": 101,
       "locked": false
     },
     {

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tamma_core::{ErrorCode, EventFilter, EventType, Seq, StoredEvent};
-use tamma_decide::decision::{DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
+use tamma_decide::decision::{ActionShape, DeciderKind, DecisionKind, ReasonCode, ALWAYS_HUMAN};
 use tamma_providers::turn_usage::TurnUsageRecord;
 use tamma_store::{EventQuery, ReplaySession, Store};
 
@@ -130,6 +130,17 @@ struct DecisionDetail {
     reason: String,
     answered_by: &'static str,
     outcome: &'static str,
+    /// `git · read · remote (git.fetch, 25)`: what the action is (B9). Ids, levels and program
+    /// words only, never a path, host or URL.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shape: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scope: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cost: Option<&'static str>,
+    /// Each part of a shell request: `git status: git.read (1)`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    parts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -699,6 +710,61 @@ fn safe_action_label(action_id: Option<&str>) -> String {
     }
 }
 
+/// What a decision's action is, from the audit event's `shape`: only for an action the shipped
+/// matrix lists, rebuilt from its own fields (never shown as stored text).
+#[allow(clippy::type_complexity)]
+fn decision_shape(
+    p: &Map<String, Value>,
+    level: u8,
+) -> (
+    Option<String>,
+    Option<&'static str>,
+    Option<&'static str>,
+    Vec<String>,
+) {
+    let matrix = tamma_decide::matrix::shipped_matrix();
+    let Some(action) = string(p, &["actionId"]).and_then(|id| matrix.action_by_id(id)) else {
+        return (None, None, None, Vec::new());
+    };
+    let Some(shape) = p
+        .get("shape")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<ActionShape>(v).ok())
+    else {
+        return (None, None, None, Vec::new());
+    };
+    let word = |w: &str| {
+        (!w.is_empty() && w.len() <= 40 && w.bytes().all(|b| b.is_ascii_graphic()))
+            .then(|| w.to_owned())
+    };
+    let parts = shape
+        .parts
+        .iter()
+        .take(16)
+        .filter_map(|part| {
+            let known = matrix.action_by_id(&part.action_id)?;
+            let program = word(&part.command)?;
+            let sub = part.subcommand.as_deref().and_then(word);
+            let name = sub.map_or(program.clone(), |s| format!("{program} {s}"));
+            Some(format!("{name}: {} ({})", known.id, part.level))
+        })
+        .collect();
+    let canonical = ActionShape {
+        app: action.app.clone(),
+        verb: action.verb.clone(),
+        where_: action.where_.clone(),
+        scope: action.traits.scope,
+        cost: action.traits.cost,
+        parts: Vec::new(),
+    };
+    (
+        Some(canonical.display(&action.id, level)),
+        Some(canonical.scope.as_str()),
+        Some(canonical.cost.as_str()),
+        parts,
+    )
+}
+
 fn choice_label(choice: Option<&str>) -> Option<String> {
     let label = match choice? {
         "allow_once" => "Allow once",
@@ -774,6 +840,9 @@ fn decision_reason(code: Option<&str>, level: u8, automation: u8, count: u32) ->
         }
         Some(ReasonCode::OutsideProject) => {
             "this changes another project; that project's own thread does it instead".into()
+        }
+        Some(ReasonCode::ActionMissing) => {
+            "Tamma does not know this command yet (ACTION.MISSING), so it asks you".into()
         }
         None => "the reason was not recorded.".into(),
     }
@@ -1246,6 +1315,7 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
             };
             let choice = choice_label(string(p, &["choice"]));
             let reason = decision_reason(string(p, &["reasonCode"]), level, dial, count);
+            let (shape, scope, cost, parts) = decision_shape(p, level);
             let outcome = match p.get("outcome").and_then(Value::as_str) {
                 Some("escalate") => "Needs you",
                 Some("refuse") => "Refused",
@@ -1285,6 +1355,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason,
                 answered_by,
                 outcome,
+                shape,
+                scope,
+                cost,
+                parts,
             });
             decision
         }
@@ -1359,6 +1433,10 @@ fn project_event(context: &mut ProjectionContext, event: &StoredEvent) -> Option
                 reason: "Resolved by you.".into(),
                 answered_by: "You",
                 outcome: "Answered",
+                shape: None,
+                scope: None,
+                cost: None,
+                parts: Vec::new(),
             });
             approval
         }
