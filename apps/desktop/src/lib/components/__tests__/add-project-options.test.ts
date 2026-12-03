@@ -539,6 +539,17 @@ describe("Add project checks (feedback while typing)", () => {
     expect(checkGitUrl("ssh://git@Host.example:22/o/r.git")).toEqual({ ok: true, name: "r" });
   });
 
+  it("Git URLs: one-slash schemes, an empty query or fragment, and C1 controls match the native check", () => {
+    for (const url of ["https:/github.com/o/r.git", "HTTPS:/github.com/o/r.git", "file:/srv/repo.git", "git@ssh:/srv/repo.git"]) {
+      expect(checkGitUrl(url)).toEqual({ ok: false, error: "project.url.error.transport" });
+    }
+    for (const url of ["https://github.com/o/r.git?", "https://github.com/o/r.git#", "https://github.com/o/r\u0085.git"]) {
+      expect(checkGitUrl(url)).toEqual({ ok: false, error: "project.url.error.invalid" });
+    }
+    // An ssh alias without dots is still a host.
+    expect(checkGitUrl("work:o/r.git")).toEqual({ ok: true, name: "r" });
+  });
+
   it("Git URLs", () => {
     expect(checkGitUrl("https://github.com/o/r.git")).toEqual({ ok: true, name: "r" });
     expect(checkGitUrl("ssh://git@host.example:2222/o/r")).toEqual({ ok: true, name: "r" });

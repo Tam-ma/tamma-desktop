@@ -87,6 +87,9 @@ export function projectNameError(raw: string): MessageKey | null {
   return null;
 }
 
+/** Schemes that, typed with one slash (`https:/host/…`), would otherwise read as an scp host. */
+const URL_SCHEMES = new Set(["https", "http", "ssh", "git", "file", "ftp", "ftps", "ext", "fd"]);
+
 const HOST = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 const USER = /^[A-Za-z0-9._~][A-Za-z0-9._~-]*$/;
 
@@ -109,7 +112,7 @@ export function checkGitUrl(raw: string): GitUrlCheck {
   const fail = (error: MessageKey): GitUrlCheck => ({ ok: false, error });
   if (!url) return fail("project.url.error.empty");
   // eslint-disable-next-line no-control-regex
-  if (url.length > 2048 || /[\s\u0000-\u001f\u007f]/.test(url) || url.startsWith("-")) return fail("project.url.error.invalid");
+  if (url.length > 2048 || /[\s\u0000-\u001f\u007f-\u009f]/.test(url) || url.startsWith("-")) return fail("project.url.error.invalid");
   // git doesn't read `\` as a separator, but URL parsers do: `https://github.com\@evil/…`
   // would pass as github.com and connect to evil. A drive or share path is a folder.
   if (url.includes("\\")) return fail(/^[A-Za-z]:/.test(url) || url.startsWith("\\\\") ? "project.url.error.local" : "project.url.error.invalid");
@@ -137,6 +140,8 @@ export function checkGitUrl(raw: string): GitUrlCheck {
       return fail("project.url.error.invalid");
     }
     if (parsed.password) return fail("project.url.error.credentials");
+    // `new URL` drops an empty query or fragment (a trailing `?` or `#`); git wouldn't.
+    if (/[?#]/.test(url)) return fail("project.url.error.invalid");
     const host = parsed.hostname;
     if (!HOST.test(host) || host.toLowerCase() !== rawHost.toLowerCase() || parsed.username !== rawUser
       || (parsed.username && !USER.test(parsed.username)) || parsed.search || parsed.hash || !pathOk(parsed.pathname)) {
@@ -152,6 +157,8 @@ export function checkGitUrl(raw: string): GitUrlCheck {
   const user = at < 0 ? null : left.slice(0, at);
   const host = at < 0 ? left : left.slice(at + 1);
   const path = url.slice(colon + 1);
+  // `https:/host/…` or `file:/x` (one slash) isn't a host named `https` or `file`.
+  if (URL_SCHEMES.has(host.toLowerCase())) return fail("project.url.error.transport");
   if (!HOST.test(host) || (user !== null && !USER.test(user)) || !pathOk(path)) return fail("project.url.error.invalid");
   const name = nameFromPath(path);
   return name ? { ok: true, name } : fail("project.url.error.name");

@@ -194,6 +194,11 @@ fn name_from_path(path: &str) -> Result<String, CommandError> {
     })
 }
 
+/// Schemes that, typed with one slash (`https:/host/…`), would otherwise read as an scp host.
+const URL_SCHEMES: [&str; 9] = [
+    "https", "http", "ssh", "git", "file", "ftp", "ftps", "ext", "fd",
+];
+
 /// Checks a pasted Git URL: https, `ssh://` or scp-style `user@host:path` only.
 pub fn validate_git_url(raw: &str) -> Result<GitUrl, CommandError> {
     let url = raw.trim();
@@ -297,6 +302,13 @@ pub fn validate_git_url(raw: &str) -> Result<GitUrl, CommandError> {
         Some((u, h)) => (Some(u), h),
         None => (None, left),
     };
+    // `https:/host/…` or `file:/x` (one slash) isn't a host named `https` or `file`.
+    if URL_SCHEMES.iter().any(|s| host.eq_ignore_ascii_case(s)) {
+        return Err(err(
+            "PROJECT.URL_TRANSPORT",
+            "Only https and ssh Git URLs can be cloned",
+        ));
+    }
     if !host_ok(host) || user.is_some_and(|u| !user_ok(u)) || !path_ok(path) {
         return Err(url_invalid());
     }
@@ -324,8 +336,9 @@ pub fn default_root(home: &Path) -> PathBuf {
 }
 
 /// `path` with its links resolved: the deepest part that exists, canonicalized, plus the
-/// parts that don't exist yet.
-fn resolved(path: &Path) -> PathBuf {
+/// parts that don't exist yet. `None` when a part is a link (or junction) that can't be
+/// followed, so a dangling link is never walked past without reading where it points.
+fn resolved(path: &Path) -> Option<PathBuf> {
     let mut existing = path;
     let mut rest = Vec::new();
     loop {
@@ -334,15 +347,35 @@ fn resolved(path: &Path) -> PathBuf {
             for part in rest.iter().rev() {
                 out.push(part);
             }
-            return out;
+            return Some(out);
+        }
+        if std::fs::symlink_metadata(existing).is_ok() {
+            return None;
         }
         match (existing.parent(), existing.file_name()) {
             (Some(parent), Some(name)) => {
                 rest.push(name.to_os_string());
                 existing = parent;
             }
-            _ => return path.to_path_buf(),
+            _ => return Some(path.to_path_buf()),
         }
+    }
+}
+
+/// `path` as the file system compares it: case folded where it usually ignores case.
+fn folded(path: &Path) -> PathBuf {
+    if cfg!(any(windows, target_os = "macos")) {
+        PathBuf::from(path.to_string_lossy().to_lowercase())
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Whether `path` is inside one of `roots`, ignoring case where the file system does.
+fn inside_folded(path: &Path, roots: &[PathBuf]) -> bool {
+    tamma_core::tool_path::inside_any(path, roots) || {
+        let path = folded(path);
+        roots.iter().any(|root| path.starts_with(folded(root)))
     }
 }
 
@@ -379,14 +412,16 @@ pub fn validate_root(path: &Path, tamma_home: Option<&Path>) -> Result<PathBuf, 
             "Choose a folder you own, not a hidden folder or the top of a drive",
         )
     };
-    if !root_parts_ok(path) || !root_parts_ok(&resolved(path)) {
+    let Some(real) = resolved(path) else {
+        return Err(bad());
+    };
+    if !root_parts_ok(path) || !root_parts_ok(&real) {
         return Err(bad());
     }
     if let Some(data) = tamma_home {
-        let data = [data.to_path_buf(), resolved(data)];
-        if tamma_core::tool_path::inside_any(path, &data)
-            || tamma_core::tool_path::inside_any(&resolved(path), &data)
-        {
+        let mut data_forms = vec![data.to_path_buf()];
+        data_forms.extend(resolved(data));
+        if inside_folded(path, &data_forms) || inside_folded(&real, &data_forms) {
             return Err(bad());
         }
     }
@@ -532,10 +567,33 @@ pub fn destination(root: &Path, name: &str) -> Result<PathBuf, CommandError> {
     Ok(dest)
 }
 
-/// Makes the project's empty folder (and the root, if needed). `create_dir` fails when the
-/// folder appeared in the meantime, so an existing folder is never reused. The root is checked
-/// again with its links resolved, before and after, and the new folder must sit directly in
-/// it; otherwise it is removed.
+/// Whether `dest` is still the plain folder [`reserve`] made: a real directory (not a link or
+/// junction) whose real path is `dest` itself.
+fn still_made(dest: &Path) -> bool {
+    std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        && dunce::canonicalize(dest).is_ok_and(|real| real == dest)
+}
+
+/// Removes a folder [`reserve`] made, only while it is still that folder, so nothing is ever
+/// deleted through a link that replaced it or the root.
+fn remove_made(dest: &Path) {
+    if still_made(dest) {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+}
+
+fn root_invalid() -> CommandError {
+    err(
+        "PROJECT.ROOT_INVALID",
+        "Choose a folder you own, not a hidden folder or the top of a drive",
+    )
+}
+
+/// Makes the project's empty folder (and the root, if needed) and returns its real path, which
+/// every later step uses, so a root swapped for a link afterwards changes nothing.
+/// `create_dir` fails when the folder appeared in the meantime, so an existing folder is never
+/// reused. The root is checked again with its links resolved, before and after, and the new
+/// folder must be a plain folder directly in it; otherwise it is removed.
 fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<PathBuf, CommandError> {
     let unavailable = || {
         err(
@@ -545,9 +603,9 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<PathBuf
     };
     validate_root(root, tamma_home)?;
     std::fs::create_dir_all(root).map_err(|_| unavailable())?;
-    let real_root = std::fs::canonicalize(root).map_err(|_| unavailable())?;
+    let real_root = dunce::canonicalize(root).map_err(|_| unavailable())?;
     validate_root(&real_root, tamma_home)?;
-    let dest = destination(root, name)?;
+    let dest = destination(&real_root, name)?;
     match std::fs::create_dir(&dest) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -563,15 +621,14 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<PathBuf
             ))
         }
     }
-    let inside = std::fs::canonicalize(&dest)
-        .is_ok_and(|real| real.parent() == Some(real_root.as_path()))
-        && validate_root(root, tamma_home).is_ok();
+    let inside = still_made(&dest)
+        && dest.parent() == Some(real_root.as_path())
+        && validate_root(root, tamma_home).is_ok()
+        && validate_root(&real_root, tamma_home).is_ok();
     if !inside {
+        // `remove_dir` never follows a link, and only removes an empty folder.
         let _ = std::fs::remove_dir(&dest);
-        return Err(err(
-            "PROJECT.ROOT_INVALID",
-            "Choose a folder you own, not a hidden folder or the top of a drive",
-        ));
+        return Err(root_invalid());
     }
     Ok(dest)
 }
@@ -642,7 +699,7 @@ fn git_env() -> Vec<(String, String)> {
 }
 
 fn harden_git_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
-    const DROP: [&str; 13] = [
+    const DROP: [&str; 14] = [
         "GIT_DIR",
         "GIT_WORK_TREE",
         "GIT_INDEX_FILE",
@@ -656,6 +713,8 @@ fn harden_git_env(mut env: Vec<(String, String)>) -> Vec<(String, String)> {
         "GIT_EXEC_PATH",
         "GIT_PROXY_COMMAND",
         "GIT_ALLOW_PROTOCOL",
+        // Makes `git config` read another file (an enclosing repository's, say).
+        "GIT_CONFIG",
     ];
     env.retain(|(k, _)| {
         !DROP.iter().any(|d| k.eq_ignore_ascii_case(d))
@@ -744,6 +803,9 @@ pub fn create_project(
 ) -> Result<PathBuf, CommandError> {
     let name = validate_name(name)?;
     let dest = reserve(root, &name, tamma_home)?;
+    if !still_made(&dest) {
+        return Err(root_invalid());
+    }
     let mut cmd = git_command(
         git,
         env,
@@ -754,7 +816,7 @@ pub fn create_project(
         crate::connectors::run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
             .is_ok_and(|out| out.status.success());
     if !ok {
-        let _ = std::fs::remove_dir_all(&dest);
+        remove_made(&dest);
         return Err(err(
             "GIT.INIT_FAILED",
             "git couldn't start a repository in the new folder",
@@ -927,36 +989,95 @@ fn kill_git(child: &mut GitProcess) {
     let _ = child.kill();
 }
 
+/// `command` with `-o BatchMode=yes` right after its program, so it comes first and wins over
+/// any later `BatchMode` option. Only for a plain `ssh …` command: a wrapper script, a quoted
+/// program or a compound command gets `None` and is left as it is (git still runs with no
+/// terminal and no askpass, so ssh can't ask anyway).
+#[cfg(unix)]
+fn ssh_with_batch_mode(command: &str) -> Option<String> {
+    let command = command.trim();
+    let (program, rest) = match command.split_once(char::is_whitespace) {
+        Some((program, rest)) => (program, rest.trim_start()),
+        None => (command, ""),
+    };
+    let plain = !program.is_empty()
+        && program
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'~'));
+    let is_ssh = Path::new(program)
+        .file_name()
+        .is_some_and(|name| name == "ssh");
+    let compound = rest.contains([';', '|', '&', '`', '\n', '\r']) || rest.contains("$(");
+    if !plain || !is_ssh || compound {
+        return None;
+    }
+    let flat: String = rest
+        .chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '"' | '\'' | '='))
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if flat.starts_with("-obatchmodeyes") {
+        return Some(command.to_owned());
+    }
+    Some(if rest.is_empty() {
+        format!("{program} -o BatchMode=yes")
+    } else {
+        format!("{program} -o BatchMode=yes {rest}")
+    })
+}
+
 /// The ssh command for a clone: the person's own one (`GIT_SSH_COMMAND`, else
 /// `core.sshCommand`, else plain `ssh`) with `-o BatchMode=yes`, so ssh fails instead of asking
-/// for a password or passphrase. `None` keeps `GIT_SSH` (a program, which takes no options).
+/// for a password or passphrase. `None` changes nothing: `GIT_SSH` (a program, which takes no
+/// options), or a command that isn't a plain `ssh …`.
 #[cfg(unix)]
 pub fn batch_ssh_command(
     env_command: Option<&str>,
     git_ssh: bool,
     configured: Option<&str>,
 ) -> Option<String> {
-    let base = match (
-        env_command.map(str::trim).filter(|c| !c.is_empty()),
-        git_ssh,
-    ) {
-        (Some(c), _) => c.to_owned(),
-        (None, true) => return None,
-        (None, false) => configured
-            .map(str::trim)
+    fn nonempty(c: Option<&str>) -> Option<&str> {
+        c.map(str::trim).filter(|c| !c.is_empty())
+    }
+    match (nonempty(env_command), git_ssh, nonempty(configured)) {
+        (Some(command), _, _) => ssh_with_batch_mode(command),
+        (None, true, _) => None,
+        (None, false, Some(command)) => ssh_with_batch_mode(command),
+        (None, false, None) => Some("ssh -o BatchMode=yes".to_owned()),
+    }
+}
+
+/// The person's `core.sshCommand` from their global or system gitconfig only. No repository
+/// is read (`GIT_DIR` is the null device), so an enclosing repository's `.git/config` can't
+/// choose the command, just as it can't for `git clone`.
+#[cfg(unix)]
+fn configured_ssh_command(git: &Path, env: &[(String, String)]) -> Option<String> {
+    let mut env = env.to_vec();
+    env.retain(|(k, _)| k != "GIT_DIR");
+    env.push(("GIT_DIR".to_owned(), NULL_HOOKS.to_owned()));
+    ["--global", "--system"].into_iter().find_map(|scope| {
+        let mut cmd = git_command(
+            git,
+            &env,
+            &[
+                "config".into(),
+                "--includes".into(),
+                scope.into(),
+                "--get".into(),
+                "core.sshCommand".into(),
+            ],
+        );
+        cmd.current_dir("/");
+        crate::connectors::run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(5))
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
             .filter(|c| !c.is_empty())
-            .unwrap_or("ssh")
-            .to_owned(),
-    };
-    Some(if base.contains("BatchMode") {
-        base
-    } else {
-        format!("{base} -o BatchMode=yes")
     })
 }
 
 #[cfg(unix)]
-fn with_ssh_batch_mode(git: &Path, root: &Path, env: &[(String, String)]) -> Vec<(String, String)> {
+fn with_ssh_batch_mode(git: &Path, env: &[(String, String)]) -> Vec<(String, String)> {
     let get = |key: &str| {
         env.iter()
             .find(|(k, _)| k == key)
@@ -964,16 +1085,7 @@ fn with_ssh_batch_mode(git: &Path, root: &Path, env: &[(String, String)]) -> Vec
             .filter(|v| !v.trim().is_empty())
     };
     let configured = if get("GIT_SSH_COMMAND").is_none() && get("GIT_SSH").is_none() {
-        let mut cmd = git_command(
-            git,
-            env,
-            &["config".into(), "--get".into(), "core.sshCommand".into()],
-        );
-        cmd.current_dir(root);
-        crate::connectors::run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(5))
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_owned())
+        configured_ssh_command(git, env)
     } else {
         None
     };
@@ -990,11 +1102,7 @@ fn with_ssh_batch_mode(git: &Path, root: &Path, env: &[(String, String)]) -> Vec
 }
 
 #[cfg(not(unix))]
-fn with_ssh_batch_mode(
-    _git: &Path,
-    _root: &Path,
-    env: &[(String, String)],
-) -> Vec<(String, String)> {
+fn with_ssh_batch_mode(_git: &Path, env: &[(String, String)]) -> Vec<(String, String)> {
     // No console is attached (CREATE_NO_WINDOW), so ssh has nowhere to ask.
     env.to_vec()
 }
@@ -1019,10 +1127,33 @@ impl CloneJob {
         self.kill();
     }
 
-    fn kill(&self) {
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(child) = guard.as_mut() {
+    /// Stops git if it is still running; `false` once it has exited and been reaped, so a
+    /// process id the system may have reused is never signalled.
+    fn kill(&self) -> bool {
+        let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        match guard.as_mut() {
+            Some(child) => {
                 kill_git(child);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Checks on git. Once it has exited (or can't be checked) it is taken out under the same
+    /// lock, so no later cancel or timeout can signal it. `None` while it still runs.
+    fn poll(&self) -> Option<Option<std::process::ExitStatus>> {
+        let mut guard = self.child.lock().unwrap_or_else(|p| p.into_inner());
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(None) => None,
+            Ok(Some(status)) => {
+                *guard = None;
+                Some(Some(status))
+            }
+            Err(_) => {
+                *guard = None;
+                Some(None)
             }
         }
     }
@@ -1126,10 +1257,16 @@ pub fn clone_project(
     }
     let dest = reserve(root, url.name(), tamma_home)?;
     let fail = |e: CommandError| {
-        let _ = std::fs::remove_dir_all(&dest);
+        remove_made(&dest);
         Err(e)
     };
-    let env = with_ssh_batch_mode(git, root, env);
+    if !still_made(&dest) {
+        return fail(root_invalid());
+    }
+    let Some(parent) = dest.parent() else {
+        return fail(root_invalid());
+    };
+    let env = with_ssh_batch_mode(git, env);
     let mut cmd = git_command(
         git,
         &env,
@@ -1143,7 +1280,7 @@ pub fn clone_project(
             dest.to_string_lossy().into_owned(),
         ],
     );
-    cmd.current_dir(root)
+    cmd.current_dir(parent)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
     progress(ClonePhase::Connecting, None);
@@ -1174,8 +1311,10 @@ pub fn clone_project(
                 let now = since_start();
                 if now > deadline || now.saturating_sub(last_output.load(Ordering::SeqCst)) > stall
                 {
-                    expired.store(true, Ordering::SeqCst);
-                    job.kill();
+                    // Only a git that was still running counts as timed out.
+                    if job.kill() {
+                        expired.store(true, Ordering::SeqCst);
+                    }
                     return;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
@@ -1188,16 +1327,12 @@ pub fn clone_project(
                 &mut progress,
             )
         });
-        // Wait without holding the lock, so Cancel and the watchdog can still stop git.
+        // Wait without holding the lock between checks, so Cancel and the watchdog can still
+        // stop git.
         let status = loop {
-            let polled = {
-                let mut guard = job.child.lock().unwrap_or_else(|p| p.into_inner());
-                guard.as_mut().map(GitProcess::try_wait)
-            };
-            match polled {
-                Some(Ok(Some(status))) => break Some(status),
-                Some(Ok(None)) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                _ => break None,
+            match job.poll() {
+                Some(status) => break status,
+                None => std::thread::sleep(std::time::Duration::from_millis(50)),
             }
         };
         finished.store(true, Ordering::SeqCst);
@@ -1205,16 +1340,17 @@ pub fn clone_project(
     });
     *job.child.lock().unwrap_or_else(|p| p.into_inner()) = None;
     let (status, tail) = status;
+    // A clone git finished is kept, even when Cancel or the timer came just after.
+    if status.is_some_and(|s| s.success()) {
+        return Ok(dest.clone());
+    }
     if job.is_cancelled() {
         return fail(cancelled());
     }
     if expired.load(Ordering::SeqCst) {
         return fail(timed_out());
     }
-    match status {
-        Some(s) if s.success() => Ok(dest.clone()),
-        _ => fail(classify_failure(&tail)),
-    }
+    fail(classify_failure(&tail))
 }
 
 /// Clones a Git URL (pasted, or a connected host's repository) into the projects root.
@@ -1382,6 +1518,14 @@ mod tests {
             ("fd::17", "PROJECT.URL_TRANSPORT"),
             ("http::example.com/a", "PROJECT.URL_TRANSPORT"),
             ("-uhttps://x/y", "PROJECT.URL_INVALID"),
+            // One slash: not an scp host named `https` or `file`.
+            ("https:/github.com/o/r.git", "PROJECT.URL_TRANSPORT"),
+            ("HTTPS:/github.com/o/r.git", "PROJECT.URL_TRANSPORT"),
+            ("file:/srv/repo.git", "PROJECT.URL_TRANSPORT"),
+            ("git@ssh:/srv/repo.git", "PROJECT.URL_TRANSPORT"),
+            ("https://github.com/o/r.git?", "PROJECT.URL_INVALID"),
+            ("https://github.com/o/r.git#", "PROJECT.URL_INVALID"),
+            ("https://github.com/o/r\u{85}.git", "PROJECT.URL_INVALID"),
             ("--upload-pack=touch /tmp/x", "PROJECT.URL_INVALID"),
             ("ssh://-oProxyCommand=evil/x/y", "PROJECT.URL_INVALID"),
             ("ssh://-oProxyCommand=evil@host/x/y", "PROJECT.URL_INVALID"),
@@ -1483,6 +1627,13 @@ mod tests {
         // A custom TAMMA_HOME that isn't hidden is refused too.
         let custom = home.join("tamma-data");
         assert!(validate_root(&custom.join("p"), Some(&custom)).is_err());
+        // In another case, where the file system ignores case; it doesn't exist yet, so only
+        // the comparison can catch it.
+        let upper = home.join("TAMMA-DATA").join("p");
+        assert_eq!(
+            validate_root(&upper, Some(&custom)).is_err(),
+            cfg!(any(windows, target_os = "macos"))
+        );
         // A file is not a folder.
         let file = home.join("file");
         std::fs::write(&file, b"x").unwrap();
@@ -1604,22 +1755,48 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn ssh_runs_in_batch_mode_without_replacing_the_persons_command() {
+        let batch =
+            |env: Option<&str>, configured: Option<&str>| batch_ssh_command(env, false, configured);
+        assert_eq!(batch(None, None).as_deref(), Some("ssh -o BatchMode=yes"));
+        // Right after the program, so it comes before `--` and wins over a later BatchMode.
         assert_eq!(
-            batch_ssh_command(None, false, None).as_deref(),
+            batch(None, Some("ssh -i ~/.ssh/work")).as_deref(),
+            Some("ssh -o BatchMode=yes -i ~/.ssh/work")
+        );
+        assert_eq!(
+            batch(Some("ssh -F cfg"), Some("ignored")).as_deref(),
+            Some("ssh -o BatchMode=yes -F cfg")
+        );
+        assert_eq!(
+            batch(Some("/usr/bin/ssh -p 2222 --"), None).as_deref(),
+            Some("/usr/bin/ssh -o BatchMode=yes -p 2222 --")
+        );
+        assert_eq!(
+            batch(Some("ssh -o BatchMode=no"), None).as_deref(),
+            Some("ssh -o BatchMode=yes -o BatchMode=no")
+        );
+        assert_eq!(
+            batch(Some("ssh -o BatchMode=yes"), None).as_deref(),
             Some("ssh -o BatchMode=yes")
         );
         assert_eq!(
-            batch_ssh_command(None, false, Some("ssh -i ~/.ssh/work")).as_deref(),
-            Some("ssh -i ~/.ssh/work -o BatchMode=yes")
+            batch(Some("ssh -oBatchMode=yes -i k"), None).as_deref(),
+            Some("ssh -oBatchMode=yes -i k")
         );
-        assert_eq!(
-            batch_ssh_command(Some("ssh -F cfg"), false, Some("ignored")).as_deref(),
-            Some("ssh -F cfg -o BatchMode=yes")
-        );
-        assert_eq!(
-            batch_ssh_command(Some("ssh -o BatchMode=yes"), false, None).as_deref(),
-            Some("ssh -o BatchMode=yes")
-        );
+        // Not a plain `ssh …`: a wrapper, a quoted program or a compound command stays as is.
+        for command in [
+            "my-ssh-wrapper -i k",
+            "\"/usr/bin/ssh\" -i k",
+            "ssh -i k; echo done",
+            "ssh -i k && true",
+            "ssh -i k | tee log",
+            "ssh -i $(pass key)",
+            "env X=1 ssh",
+            "sshpass -p x ssh",
+        ] {
+            assert_eq!(batch(Some(command), None), None, "{command}");
+            assert_eq!(batch(None, Some(command)), None, "{command}");
+        }
         // GIT_SSH names a program that takes no options: left alone.
         assert_eq!(batch_ssh_command(None, true, None), None);
     }
@@ -1664,6 +1841,8 @@ mod tests {
             ("GIT_ASKPASS".into(), "/bin/askpass".into()),
             ("GIT_TERMINAL_PROMPT".into(), "1".into()),
             ("GIT_CONFIG_KEY_0".into(), "core.hooksPath".into()),
+            ("GIT_CONFIG".into(), "/elsewhere/.git/config".into()),
+            ("GIT_CONFIG_GLOBAL".into(), "/home/me/.gitconfig".into()),
             ("PATH".into(), "/usr/bin".into()),
         ]);
         let get = |k: &str| {
@@ -1677,6 +1856,9 @@ mod tests {
         assert_eq!(get("GIT_DIR"), None);
         assert_eq!(get("GIT_ASKPASS"), None);
         assert_eq!(get("GIT_CONFIG_KEY_0"), None);
+        assert_eq!(get("GIT_CONFIG"), None);
+        // The person's own global gitconfig still counts.
+        assert_eq!(get("GIT_CONFIG_GLOBAL"), Some("/home/me/.gitconfig"));
         assert_eq!(get("PATH"), Some("/usr/bin"));
         assert_eq!(
             env.iter()
@@ -1759,7 +1941,7 @@ mod tests {
             let dir = tmp();
             let root = dir.path().join("Projects");
             let path = create_project(&git, &env, &root, None, "shop").unwrap();
-            assert_eq!(path, root.join("shop"));
+            assert_eq!(path, dunce::canonicalize(&root).unwrap().join("shop"));
             assert!(path.join(".git").is_dir());
             // No hooks were copied from a template.
             assert!(!path.join(".git").join("hooks").exists());
@@ -1855,8 +2037,16 @@ mod tests {
             std::fs::create_dir_all(&real).unwrap();
             let ok = home.join("Mine");
             std::os::unix::fs::symlink(&real, &ok).unwrap();
-            assert!(reserve(&ok, "app", None).is_ok());
+            assert_eq!(
+                reserve(&ok, "app", None).unwrap(),
+                dunce::canonicalize(&real).unwrap().join("app")
+            );
             assert!(real.join("app").is_dir());
+            // A dangling link is never walked past without knowing where it points.
+            let gone = home.join("Gone");
+            std::os::unix::fs::symlink(home.join("missing"), &gone).unwrap();
+            assert!(validate_root(&gone, None).is_err());
+            assert!(validate_root(&gone.join("later"), None).is_err());
         }
 
         #[test]
@@ -1870,6 +2060,169 @@ mod tests {
             let e = create_project(&git, &env, &root, None, "app").unwrap_err();
             assert_eq!(e.code, "PROJECT.ROOT_INVALID");
             assert_eq!(std::fs::read_dir(&ssh).unwrap().count(), 0);
+        }
+
+        #[test]
+        fn every_step_uses_the_real_folder_and_never_acts_through_a_link() {
+            let dir = tmp();
+            let real = dir.path().join("work");
+            std::fs::create_dir_all(&real).unwrap();
+            let root = dir.path().join("Projects");
+            std::os::unix::fs::symlink(&real, &root).unwrap();
+            let dest = reserve(&root, "app", None).unwrap();
+            assert_eq!(dest, dunce::canonicalize(&real).unwrap().join("app"));
+            assert!(still_made(&dest));
+
+            // The root swapped for a link to ~/.ssh afterwards: the real folder is still the
+            // one removed, never `~/.ssh/app`.
+            let ssh = dir.path().join(".ssh");
+            std::fs::create_dir_all(ssh.join("app")).unwrap();
+            std::fs::write(ssh.join("app").join("id_ed25519"), b"key").unwrap();
+            std::fs::remove_file(&root).unwrap();
+            std::os::unix::fs::symlink(&ssh, &root).unwrap();
+            remove_made(&dest);
+            assert!(!dest.exists());
+            assert!(ssh.join("app").join("id_ed25519").exists());
+
+            // The project folder swapped for a link to a sibling: nothing runs in it or is
+            // removed through it.
+            let sibling = real.join("other");
+            std::fs::create_dir_all(&sibling).unwrap();
+            std::fs::write(sibling.join("keep"), b"x").unwrap();
+            std::os::unix::fs::symlink(&sibling, &dest).unwrap();
+            assert!(!still_made(&dest));
+            remove_made(&dest);
+            assert!(sibling.join("keep").exists());
+        }
+
+        #[test]
+        fn a_reaped_git_is_never_signalled_again() {
+            let job = CloneJob::default();
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exit 0"]);
+            *job.child.lock().unwrap() = Some(spawn_git(&mut cmd).unwrap());
+            let status = loop {
+                if let Some(status) = job.poll() {
+                    break status;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            };
+            assert!(status.is_some_and(|s| s.success()));
+            // Taken out as it was reaped: a late timeout or Cancel has nothing to signal.
+            assert!(job.child.lock().unwrap().is_none());
+            assert!(!job.kill());
+            job.cancel();
+            assert!(job.poll().is_none());
+        }
+
+        /// A git environment with a temporary HOME and `config` as the global gitconfig.
+        fn isolated_env(home: &Path, config: &Path) -> Vec<(String, String)> {
+            harden_git_env(vec![
+                ("PATH".to_owned(), "/usr/bin:/bin".to_owned()),
+                ("HOME".to_owned(), home.to_string_lossy().into_owned()),
+                (
+                    "GIT_CONFIG_GLOBAL".to_owned(),
+                    config.to_string_lossy().into_owned(),
+                ),
+                ("GIT_CONFIG_SYSTEM".to_owned(), "/dev/null".to_owned()),
+                ("GIT_CONFIG_NOSYSTEM".to_owned(), "1".to_owned()),
+            ])
+        }
+
+        #[test]
+        fn the_ssh_command_comes_only_from_the_persons_own_gitconfig() {
+            let Some((git, _)) = real_git() else { return };
+            let dir = tmp();
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let global = home.join("gitconfig");
+            // An enclosing repository whose config names another ssh command.
+            let outer = dir.path().join("outer");
+            let made = Command::new(&git)
+                .args(["init", "--quiet", "--template="])
+                .arg(&outer)
+                .env("HOME", &home)
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .status()
+                .unwrap()
+                .success();
+            assert!(made);
+            let outer_config = outer.join(".git").join("config");
+            let mut text = std::fs::read_to_string(&outer_config).unwrap();
+            text.push_str("[core]\n\tsshCommand = evil-ssh\n");
+            std::fs::write(&outer_config, text).unwrap();
+            // Even pointed at it with GIT_CONFIG.
+            let mut inherited = isolated_env(&home, &global);
+            inherited.push((
+                "GIT_CONFIG".to_owned(),
+                outer_config.to_string_lossy().into_owned(),
+            ));
+            let env = harden_git_env(inherited);
+            let ssh_command = |env: &[(String, String)]| {
+                with_ssh_batch_mode(&git, env)
+                    .into_iter()
+                    .find(|(k, _)| k == "GIT_SSH_COMMAND")
+                    .map(|(_, v)| v)
+            };
+            assert_eq!(ssh_command(&env).as_deref(), Some("ssh -o BatchMode=yes"));
+            // The person's own global setting is kept.
+            std::fs::write(&global, "[core]\n\tsshCommand = ssh -i ~/.ssh/work\n").unwrap();
+            assert_eq!(
+                ssh_command(&env).as_deref(),
+                Some("ssh -o BatchMode=yes -i ~/.ssh/work")
+            );
+        }
+
+        #[test]
+        fn insteadof_rewrites_to_file_or_ext_stay_blocked() {
+            let Some((git, _)) = real_git() else { return };
+            let dir = tmp();
+            let source = dir.path().join("source");
+            let bare_ok = Command::new(&git)
+                .args(["init", "--quiet", "--bare", "--template="])
+                .arg(&source)
+                .status()
+                .unwrap()
+                .success();
+            assert!(bare_ok);
+            let home = dir.path().join("home");
+            std::fs::create_dir_all(&home).unwrap();
+            let marker = dir.path().join("ran");
+            let config = home.join("gitconfig");
+            std::fs::write(
+                &config,
+                format!(
+                    "[url \"file://{}/\"]\n\tinsteadOf = https://example.invalid/\n\
+                     [url \"ext::sh -c touch% {}% #\"]\n\tinsteadOf = https://evil.invalid/\n\
+                     [protocol]\n\tallow = always\n",
+                    dir.path().display(),
+                    marker.display()
+                ),
+            )
+            .unwrap();
+            let env = isolated_env(&home, &config);
+            let root = dir.path().join("Projects");
+            for url in [
+                "https://example.invalid/source",
+                "https://evil.invalid/o/repo.git",
+            ] {
+                let url = validate_git_url(url).unwrap();
+                let job = CloneJob::default();
+                let result = clone_project(
+                    &git,
+                    &env,
+                    &root,
+                    None,
+                    &url,
+                    &job,
+                    CloneLimits::default(),
+                    |_, _| {},
+                );
+                assert!(result.is_err(), "{url:?}");
+                assert!(!root.join(url.name()).exists());
+            }
+            assert!(!marker.exists());
         }
 
         /// A git that prints nothing and never finishes.

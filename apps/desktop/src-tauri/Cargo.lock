@@ -5195,6 +5195,7 @@ name = "tamma-desktop"
 version = "0.1.25"
 dependencies = [
  "command-group",
+ "dunce",
  "libc",
  "notify-rust",
  "objc2",
