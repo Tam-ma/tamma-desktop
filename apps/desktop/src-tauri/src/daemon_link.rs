@@ -14,6 +14,7 @@
 use crate::daemon_client::{
     self, ClientError, DaemonClient, Endpoint, EndpointSource, NewEvent, Notification, Tag,
 };
+use crate::daemon_service;
 use crate::ipc::{self, BridgeState, CommandError, EVENT_CHANNEL};
 use crate::lifecycle::LifecycleEvent;
 use serde::Serialize;
@@ -642,7 +643,42 @@ impl DaemonLink {
                 g.user_session_secret = None;
             }
         }
+        // A service another app launched, that this app holds no session for, is replaced
+        // rather than attached to (see `daemon_service`). Never one this app owns right now,
+        // and never when this app could not start its own in its place.
+        if g.child.is_none() && autospawn_allowed() {
+            if let Ok((_, client, _)) = &attempt {
+                let verified = client.ack().is_some_and(|a| a.user_session_verified);
+                if !verified {
+                    if let Ok(status) = client.status().await {
+                        let recorded = owned_instance(&root, &status, None).is_some();
+                        let stale = daemon_service::stale_service(
+                            &status,
+                            verified,
+                            recorded,
+                            daemon_service::APP_VERSION,
+                            daemon_service::APP_BUILD,
+                        );
+                        if let Some(why) = stale {
+                            eprintln!("Tamma: replacing the background service ({why:?})");
+                            if daemon_service::retire(&root, client, &status).await {
+                                attempt = Err((None, ClientError::Closed));
+                            } else {
+                                eprintln!("Tamma: the previous background service did not stop");
+                                attempt = Self::try_dial_once(&root, CONNECT_TIMEOUT, None).await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if attempt.is_err() && g.child.is_none() && autospawn_allowed() {
+            // A service that is still draining (e.g. the previous app's, after an update) keeps
+            // the state root lock: a new one started now would only find it held and exit.
+            if !daemon_service::lock_released(&root) {
+                let deadline = tokio::time::Instant::now() + daemon_service::RETIRE_DRAIN;
+                daemon_service::wait_lock_released(&root, deadline).await;
+            }
             let secret = UserSessionSecret::generate();
             match spawn_tammad(&root, &secret) {
                 Ok((child, tail)) => {
@@ -1095,6 +1131,29 @@ impl DaemonLink {
         Ok(info)
     }
 
+    /// The background service for Settings: version, whether it runs, whether this app is
+    /// attached and holds its session, and its uptime. Never a path or an account.
+    pub async fn service_info(&self) -> daemon_service::ServiceInfo {
+        let client = self.client().await;
+        let (status, verified) = match &client {
+            Some(c) => (
+                c.status().await.ok(),
+                c.ack().is_some_and(|a| a.user_session_verified),
+            ),
+            None => (None, false),
+        };
+        // Read-only: the published record, never a probe of the lock (a probe could make a
+        // service that is starting right now find its lock taken).
+        let lock_held = status.is_none()
+            && daemon_service::home_root().is_some_and(|r| r.join("daemon.pid").exists());
+        daemon_service::ServiceInfo::from_status(
+            status.as_ref(),
+            client.is_some(),
+            verified,
+            lock_held,
+        )
+    }
+
     /// Submit one validated event and translate the outcome into a receipt.
     pub async fn submit(&self, event: NewEvent) -> Result<Receipt, CommandError> {
         let client = self
@@ -1359,6 +1418,14 @@ pub async fn daemon_restart<R: Runtime>(
     confirmed: bool,
 ) -> Result<RestartOutcome, CommandError> {
     link.inner().restart_owned(&app, confirmed).await
+}
+
+/// The background service's version, state and uptime for Settings.
+#[tauri::command]
+pub async fn daemon_service_info(
+    link: Link<'_>,
+) -> Result<daemon_service::ServiceInfo, CommandError> {
+    Ok(link.service_info().await)
 }
 
 #[tauri::command]

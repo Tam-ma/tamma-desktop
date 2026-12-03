@@ -122,6 +122,8 @@ pub struct ServerState {
     /// a benchmark kit's marker or seal) and Desktop did not launch this daemon. Read once,
     /// never per request: a seal file written later (even forged) changes nothing.
     pub unattended_origin: bool,
+    /// Launched by Tamma Desktop (`--desktop-child`); see `DaemonConfig::desktop_child`.
+    pub desktop_child: bool,
     /// Per-daemon registry of live provider/agent/runner child PIDs (isolated per daemon instance).
     pub agent_pids: tamma_core::agent_pids::AgentPidRegistry,
     /// Extra tracked agent PIDs (used in tests alongside `agent_pids`).
@@ -179,6 +181,7 @@ impl ServerState {
             user_session_secret: super::UserSessionSecret::generate(),
             unattended: false,
             unattended_origin: false,
+            desktop_child: false,
             agent_pids,
             extra_agent_pids: Mutex::new(std::collections::HashSet::new()),
             brain: None,
@@ -995,11 +998,16 @@ async fn dispatch(
                 "pid": std::process::id(),
                 "instance_id": state.instance_id,
                 "version": env!("CARGO_PKG_VERSION"),
+                "build": crate::BUILD_ID,
                 "protocol": PROTOCOL_VERSION,
                 "store_id": diag.store_id,
                 "head": diag.head,
                 "uptime_ms": u64::try_from(state.started.elapsed().as_millis()).unwrap_or(u64::MAX),
                 "connections": state.connections.load(Ordering::SeqCst),
+                // Who launched this service and whether a Desktop that holds its user session
+                // is connected right now: Tamma Desktop replaces its own service when nobody is.
+                "desktop_child": state.desktop_child,
+                "desktop_sessions": state.desktop_sessions.load(Ordering::SeqCst),
                 "state_root": state.state_root.path(),
                 "store": diag,
             }))

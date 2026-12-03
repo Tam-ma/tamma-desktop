@@ -30,6 +30,7 @@
     "allow-set-close-behavior",
     "allow-daemon-attach",
     "allow-daemon-restart",
+    "allow-daemon-service-info",
     "allow-set-project-completed",
     "allow-task-focus",
     "allow-pick-account-folder",

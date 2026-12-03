@@ -79,6 +79,10 @@ pub struct DaemonConfig {
     /// Optional per-launch user-session capability secret supplied by Desktop at startup
     /// (via `--user-session-stdin`). When `None`, `start()` mints a fresh secret in memory.
     pub user_session_secret: Option<crate::ipc::UserSessionSecret>,
+    /// Launched by Tamma Desktop (`--desktop-child`): reported in `daemon.status` so the app can
+    /// tell its own service from one started on the command line. The binary also stops this
+    /// daemon when the app that launched it exits ([`crate::parent_watch`]).
+    pub desktop_child: bool,
     /// D2-6 self-healing thresholds and watchdog period.
     pub health: crate::telemetry::HealthConfig,
     /// Tamma AI remote workflow Brain client (default `TAMMA_HOME/brain`, honouring
@@ -157,6 +161,12 @@ impl DaemonConfig {
         self
     }
 
+    /// Marks a daemon Tamma Desktop launched (`--desktop-child`).
+    pub fn with_desktop_child(mut self, desktop_child: bool) -> Self {
+        self.desktop_child = desktop_child;
+        self
+    }
+
     pub fn new(state_root: StateRoot) -> Self {
         let mut connectors = tamma_connectors::ConnectorsConfig::for_state_root(&state_root);
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
@@ -195,6 +205,7 @@ impl DaemonConfig {
             native: tamma_computer_use::RuntimeConfig::new(state_root.path().join("native")),
             native_consent_executable: None,
             user_session_secret: None,
+            desktop_child: false,
             health: crate::telemetry::HealthConfig::default(),
             inject_tamma_mcp: true,
             brain: tamma_brain_client::BrainConfig::for_state_root(state_root.path()),
@@ -323,6 +334,7 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         .unwrap_or_else(crate::ipc::UserSessionSecret::generate);
     server_state.user_session_secret = user_session_secret.clone();
     server_state.unattended = unattended;
+    server_state.desktop_child = config.desktop_child;
     // After a Desktop launch removed marker and seal, so a Desktop folder is never of
     // unattended origin. Computed once here, never re-read per request.
     server_state.unattended_origin = config.user_session_secret.is_none()

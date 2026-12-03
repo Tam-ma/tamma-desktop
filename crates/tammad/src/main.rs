@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! tammad [run] [--home DIR] [--log-stderr] [--consent-executable PATH]
+//!             [--desktop-child] [--user-session-stdin]
 //!                                            start (or attach to) the daemon
 //! tammad status [--home DIR]                 print daemon.status as JSON
 //! tammad stop [--home DIR]                   request a graceful shutdown
@@ -9,6 +10,10 @@
 //!
 //! `--consent-executable` (or `$TAMMA_CONSENT_EXECUTABLE`) names the Desktop app binary whose
 //! peers may grant human consent for native methods; without it consent-gated calls are refused.
+//!
+//! `--desktop-child` marks a daemon Tamma Desktop launched: it drains and exits once the app
+//! that launched it is gone (see `tammad::parent_watch`). `--user-session-stdin` reads Desktop's
+//! per-launch user-session secret from stdin.
 //!
 //! `--home` overrides `$TAMMA_HOME` (default `~/.tamma`). When another instance already owns the
 //! state root, `run` verifies it is attachable, prints its metadata and exits successfully.
@@ -195,7 +200,8 @@ fn main() -> ExitCode {
             };
             let config = DaemonConfig::new(root)
                 .with_native_consent_executable(args.consent_executable)
-                .with_user_session_secret(user_session_secret);
+                .with_user_session_secret(user_session_secret)
+                .with_desktop_child(args.desktop_child);
             runtime.block_on(run(config, args.desktop_child))
         }
     }
@@ -293,9 +299,16 @@ async fn run(config: DaemonConfig, desktop_child: bool) -> ExitCode {
         "store_id": daemon.info.store_id,
     }));
     let token = daemon.shutdown_token();
+    // A service Tamma Desktop launched stops with the app: a crashed or force-quit app must not
+    // leave it holding the state root for an app that cannot sign in to it. Command-line and
+    // unattended daemons never watch a parent.
+    let parent_watch = desktop_child.then(|| tammad::parent_watch::spawn(token.clone()));
     tokio::select! {
         _ = shutdown_signal() => token.cancel(),
         _ = token.cancelled() => {}
+    }
+    if let Some(watch) = parent_watch {
+        watch.abort();
     }
     if desktop_child {
         // After a desktop relaunch there is no child handle. Bound our own
