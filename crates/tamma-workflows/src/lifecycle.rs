@@ -16,7 +16,7 @@
 pub(crate) mod clarity;
 pub(crate) mod review_triage;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -381,7 +381,7 @@ const REVIEW_RULES: &str = "How to review:\n\
 - Reply approve when no blocking or major issue remains, and still list the minor and nit issues. Reply request_changes only when at least one blocking or major issue remains.\n";
 
 /// The extra rule for a re-review: check the earlier issues first, and do not move the goal.
-const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An issue answered \"fixed\" that the document now handles is closed; one answered \"out of scope\" with a reason the request and approved requirements support is closed. Do not raise an answered issue again unless you cite new evidence from this revision that the answer is wrong; keep the same id for one that is still open. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
+const RE_REVIEW_RULES: &str = "This is a re-review. First check each issue from the previous review against the author's answer in addressedComments (\"fixed: how\" or \"out of scope: why\") and the document. An answer alone closes nothing: an issue answered \"fixed\" is closed only when the document now handles it, and one answered \"out of scope\" only when the request and approved requirements support the reason. If the document still shows the problem, keep the issue open under the same id at its severity and say what is still missing. Otherwise do not raise an answered issue again. An issue with no answer is still open. A new blocking or major issue must either come from this revision or be a defect within the request that makes the requested behaviour wrong; report anything else as minor.\n";
 
 /// One review note per issue (`id [severity] description → proposed action`), or the summary
 /// when the review lists no issues.
@@ -431,6 +431,34 @@ fn approve_minor_only(review: &mut Value, prior_blockers: &HashSet<String>) {
     }
 }
 
+/// An earlier blocking or major issue that comes back under the same id keeps that severity
+/// in the stored review: a later round cannot downgrade it to minor and then approve on it.
+fn keep_prior_severity(review: &mut Value, prior: &HashMap<String, String>) {
+    for issue in review["issues"].as_array_mut().into_iter().flatten() {
+        let Some(severity) = issue["id"].as_str().and_then(|id| prior.get(id)) else {
+            continue;
+        };
+        if matches!(issue["severity"].as_str(), Some("minor" | "nit")) {
+            issue["severity"] = json!(severity);
+        }
+    }
+}
+
+/// A panel member's issue id in the stored review, `r<n>-<id>`, cut to the 128 characters an
+/// id may have so a plan revision can name it in addressedComments.
+fn panel_issue_id(reviewer: usize, id: &str) -> String {
+    const MAX_ID: usize = 128;
+    let mut out = format!("r{reviewer}-{id}");
+    if out.len() > MAX_ID {
+        let mut cut = MAX_ID;
+        while !out.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        out.truncate(cut);
+    }
+    out
+}
+
 /// One reviewer's issues from a stored review: all of them, or for a panel member those
 /// prefixed `prefix`, with the prefix taken off (the ids that reviewer gave them).
 fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
@@ -450,16 +478,21 @@ fn reviewer_issues(review: &Value, prefix: Option<&str>) -> Vec<Value> {
         .collect()
 }
 
-/// The earlier issues a re-review checks first: blocking and major ones before the rest, at
-/// most 24, each cut to 800 bytes so the prompt stays bounded.
+/// The earlier issues a re-review checks first: every blocking and major one, then minor ones
+/// up to 24 lines in all, each cut to 800 bytes so the prompt stays bounded.
 fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
     const MAX_PREVIOUS_ISSUES: usize = 24;
     const MAX_ISSUE_TEXT: usize = 800;
-    let mut ordered: Vec<&Value> = issues.iter().collect();
-    ordered.sort_by_key(|i| !matches!(i["severity"].as_str(), Some("blocking" | "major")));
-    let mut lines: Vec<String> = ordered
+    let is_blocker = |i: &&Value| matches!(i["severity"].as_str(), Some("blocking" | "major"));
+    let blockers: Vec<&Value> = issues.iter().filter(is_blocker).collect();
+    let minors: Vec<&Value> = issues.iter().filter(|i| !is_blocker(i)).collect();
+    let shown_minors = MAX_PREVIOUS_ISSUES
+        .saturating_sub(blockers.len())
+        .min(minors.len());
+    let omitted = minors.len() - shown_minors;
+    let mut lines: Vec<String> = blockers
         .into_iter()
-        .take(MAX_PREVIOUS_ISSUES)
+        .chain(minors.into_iter().take(shown_minors))
         .flat_map(|i| review_issue_notes(&json!({"issues": [i]})))
         .map(|mut line| {
             if line.len() > MAX_ISSUE_TEXT {
@@ -473,11 +506,8 @@ fn previous_issue_lines(issues: &[Value]) -> Vec<String> {
             line
         })
         .collect();
-    if issues.len() > MAX_PREVIOUS_ISSUES {
-        lines.push(format!(
-            "…and {} more minor issues.",
-            issues.len() - MAX_PREVIOUS_ISSUES
-        ));
+    if omitted > 0 {
+        lines.push(format!("…and {omitted} more minor issues."));
     }
     lines
 }
@@ -1244,11 +1274,17 @@ impl Workflows {
                 .as_ref()
                 .map(|r| reviewer_issues(r, prefix.as_deref()))
                 .unwrap_or_default();
-            let prior_blockers: HashSet<String> = own_previous
+            let prior_severity: HashMap<String, String> = own_previous
                 .iter()
                 .filter(|i| matches!(i["severity"].as_str(), Some("blocking" | "major")))
-                .filter_map(|i| i["id"].as_str().map(str::to_owned))
+                .filter_map(|i| {
+                    Some((
+                        i["id"].as_str()?.to_owned(),
+                        i["severity"].as_str()?.to_owned(),
+                    ))
+                })
                 .collect();
+            let prior_blockers: HashSet<String> = prior_severity.keys().cloned().collect();
             let mut brief = brief.clone();
             if !own_previous.is_empty() {
                 brief.push_str(RE_REVIEW_RULES);
@@ -1306,6 +1342,7 @@ impl Workflows {
             });
             match body {
                 Some(mut b) if valid => {
+                    keep_prior_severity(&mut b, &prior_severity);
                     approve_minor_only(&mut b, &prior_blockers);
                     let blocking = b["issues"]
                         .as_array()
@@ -1390,8 +1427,7 @@ impl Workflows {
                 for issue in b["issues"].as_array().cloned().unwrap_or_default() {
                     let mut issue = issue;
                     if bodies.len() > 1 {
-                        issue["id"] = json!(format!(
-                            "r{}-{}",
+                        issue["id"] = json!(panel_issue_id(
                             i + 1,
                             issue["id"].as_str().unwrap_or("issue")
                         ));
@@ -2435,6 +2471,42 @@ mod tests {
         assert_eq!(lines.len(), 25);
         assert!(lines.iter().all(|l| l.len() <= 803));
         assert_eq!(lines[24], "…and 17 more minor issues.");
+    }
+
+    #[test]
+    fn every_earlier_blocker_is_listed_however_many() {
+        let mut issues: Vec<Value> = (0..30)
+            .map(|n| json!({"id": format!("J{n}"), "severity": "major", "description": "d"}))
+            .collect();
+        issues.push(json!({"id": "M", "severity": "minor", "description": "d"}));
+        let lines = previous_issue_lines(&issues);
+        assert_eq!(lines.len(), 31, "30 blockers and the minor-issue count");
+        assert!(lines[29].starts_with("J29 [major]"), "{}", lines[29]);
+        assert_eq!(lines[30], "…and 1 more minor issues.");
+    }
+
+    #[test]
+    fn a_downgraded_blocker_keeps_its_severity_in_the_stored_review() {
+        let prior: HashMap<String, String> =
+            [("LIMIT_KEY".to_owned(), "blocking".to_owned())].into();
+        let mut review = json!({"verdict": "request_changes", "issues": [
+            {"id": "LIMIT_KEY", "severity": "minor"}, {"id": "NEW", "severity": "nit"}]});
+        keep_prior_severity(&mut review, &prior);
+        assert_eq!(review["issues"][0]["severity"], "blocking");
+        assert_eq!(review["issues"][1]["severity"], "nit");
+        // The next round reads it as a blocker again, so a third minor report cannot approve.
+        let next: HashSet<String> = issues_to_address(&review).into_iter().collect();
+        assert!(next.contains("LIMIT_KEY"));
+    }
+
+    #[test]
+    fn a_panel_issue_id_fits_the_id_limit() {
+        let long = "A".repeat(128);
+        let id = panel_issue_id(2, &long);
+        assert_eq!(id.len(), 128);
+        assert!(id.starts_with("r2-AAA"));
+        assert!(crate::documents::schemas::STABLE_ID_RE.is_match(&id));
+        assert_eq!(panel_issue_id(1, "SHORT"), "r1-SHORT");
     }
 
     fn v(s: &str) -> Option<(String, bool)> {

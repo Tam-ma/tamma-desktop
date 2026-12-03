@@ -392,10 +392,52 @@ fn each_issue_is_answered_fixed_or_out_of_scope_and_the_re_review_checks_the_ans
     assert_eq!(reviews.len(), 2);
     let re_review = &reviews[1].brief;
     assert!(
-        re_review.contains("Do not raise an answered issue again"),
+        re_review.contains("do not raise an answered issue again"),
         "{re_review}"
     );
     assert!(re_review.contains("OLD_KEYS [major]"), "{re_review}");
+}
+
+/// A blocker the reviewer later calls minor stays a blocker across rounds: two minor reports
+/// of it in a row never approve the plan.
+#[test]
+fn a_blocker_downgraded_twice_still_blocks() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push(
+        K::Review,
+        review(
+            "request_changes",
+            vec![issue(
+                "LIMIT_KEY",
+                "blocking",
+                "The plan never says what the limit is keyed on.",
+            )],
+        ),
+    );
+    for _ in 0..2 {
+        h.agent.push(
+            K::Review,
+            review(
+                "request_changes",
+                vec![issue("LIMIT_KEY", "minor", "The key is still not stated.")],
+            ),
+        );
+    }
+    let s = start_from_chat(&wf);
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["reason"], "RoundsExhausted", "{task}");
+    let docs = wf
+        .document_list(json!({"workflow_id": id, "document_type": "review"}))
+        .unwrap();
+    let severities: Vec<Value> = docs["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["envelope"]["body"]["issues"][0]["severity"].clone())
+        .collect();
+    assert_eq!(severities, vec![json!("blocking"); 3], "{severities:?}");
 }
 
 /// Answers from two clarity checks in one run both reach the planner.

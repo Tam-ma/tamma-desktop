@@ -3182,8 +3182,8 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
                 m.insert("choice".into(), json!(c));
             }
             if let Some(answers) = answers {
-                if resp != "accept" || answers.is_empty() || answers.len() > 64 {
-                    return Err(bad("answers must be 1 to 64 answers, only with accept"));
+                if resp != "accept" || answers.is_empty() || answers.len() > 128 {
+                    return Err(bad("answers must be 1 to 128 answers, only with accept"));
                 }
                 let mut out = Vec::with_capacity(answers.len());
                 for a in answers {
@@ -5463,6 +5463,21 @@ mod tests {
         ] {
             assert!(plan(&op(bad).unwrap()).is_err());
         }
+        // As many answers as a clarity check may have questions (128), and no more.
+        let answers = |n: usize| -> Vec<Value> {
+            (0..n)
+                .map(|i| json!({"questionId": format!("q{i}"), "answer": "yes"}))
+                .collect()
+        };
+        let respond = |n: usize| {
+            op(
+                json!({"op": "task_respond", "task_id": "task-1", "expected_revision": 1,
+                      "response": "accept", "answers": answers(n)}),
+            )
+            .unwrap()
+        };
+        assert!(plan(&respond(128)).is_ok());
+        assert!(plan(&respond(129)).is_err());
     }
 
     #[test]
