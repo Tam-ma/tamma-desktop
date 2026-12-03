@@ -105,6 +105,19 @@ pub struct ReasoningAnswer {
     pub probabilities: BTreeMap<String, f64>,
 }
 
+impl ReasoningAnswer {
+    /// The number a `jev.answer` threshold is compared with: the chosen option's probability,
+    /// or the more likely side of a yes/no. Never the Choice `confidence`, which is the top
+    /// probability rescaled from the even spread and so sits on another scale.
+    pub fn strength(&self) -> f64 {
+        match (&self.choice, self.yes) {
+            (Some(choice), _) => self.probabilities.get(choice).copied().unwrap_or(0.0),
+            (None, Some(p)) => p.max(1.0 - p),
+            (None, None) => 0.0,
+        }
+    }
+}
+
 /// A checked reasoning request. Only [`ReasoningRequest::parse`] builds one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReasoningRequest {
@@ -620,7 +633,7 @@ mod tests {
             HttpResponse::json(
                 200,
                 &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 120, "output_tokens": 4},
-                    "answers": {"answer": {"type": "choice", "choice": "debug", "confidence": 0.8,
+                    "answers": {"answer": {"type": "choice", "choice": "debug", "confidence": 0.6,
                         "probabilities": {"debug": 0.8, "retry": 0.2}}}}),
             ),
         );
@@ -629,6 +642,8 @@ mod tests {
         let e = crate::DecisionEngine::evaluate(&engine, &req.point(), &req.state());
         let answer = req.answer(&e).unwrap();
         assert_eq!(answer.choice.as_deref(), Some("debug"));
+        // Thresholds compare the chosen option's probability, not the rescaled confidence.
+        assert_eq!((answer.confidence, answer.strength()), (Some(0.6), 0.8));
         assert_eq!(e.input_tokens, 120);
         let sent: Value =
             serde_json::from_slice(wire.requests()[0].body.as_ref().unwrap()).unwrap();
@@ -647,7 +662,7 @@ mod tests {
             HttpResponse::json(
                 200,
                 &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 120},
-                    "answers": {"answer": {"type": "choice", "choice": "debug", "confidence": 0.8,
+                    "answers": {"answer": {"type": "choice", "choice": "debug", "confidence": 0.6,
                         "probabilities": {"debug": 0.8, "retry": 0.2}},
                         "none_fits": {"type": "noul", "noul": 0.9}}}),
             ),
@@ -687,7 +702,7 @@ mod tests {
             HttpResponse::json(
                 200,
                 &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 90},
-                    "answers": {"answer": {"type": "choice", "choice": "tests", "confidence": 0.7,
+                    "answers": {"answer": {"type": "choice", "choice": "tests", "confidence": 0.4,
                         "probabilities": {"rewrite": 0.3, "tests": 0.7}}}}),
             ),
         );

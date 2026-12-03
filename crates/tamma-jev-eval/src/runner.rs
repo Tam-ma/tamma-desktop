@@ -1,16 +1,16 @@
 //! Runs every case in each context mode with N seeded option shuffles.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tamma_decide::DEFAULT_NOUL_CERTAINTY;
+use tamma_decide::{Answer, DEFAULT_NOUL_CERTAINTY};
 
 use crate::{
     case::Case,
     context::{Builders, ContextMode},
-    jev::{Jev, JevRequest},
+    jev::{check_reply, Jev, JevRequest},
     points::Kind,
 };
 
@@ -24,6 +24,8 @@ pub struct RunConfig {
     pub points: Option<BTreeSet<String>>,
     /// Stop before the next call once the run has cost this much (USD).
     pub max_cost: Option<f64>,
+    /// Keep every reply's raw answers on its record, rejected ones included.
+    pub record_answers: bool,
 }
 
 impl Default for RunConfig {
@@ -34,6 +36,7 @@ impl Default for RunConfig {
             modes: ContextMode::ALL.to_vec(),
             points: None,
             max_cost: None,
+            record_answers: false,
         }
     }
 }
@@ -71,6 +74,10 @@ pub struct Record {
     pub model: Option<String>,
     pub input_tokens: u64,
     pub cost_usd: f64,
+    /// With [`RunConfig::record_answers`]: every answer as Jev sent it, the companion
+    /// included, whether or not it passed the checks. Option ids and numbers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<BTreeMap<String, Answer>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -148,9 +155,17 @@ pub fn run(cases: &[Case], jev: &dyn Jev, builders: &Builders, cfg: &RunConfig) 
                     model: None,
                     input_tokens: 0,
                     cost_usd: 0.0,
+                    answers: None,
                 };
                 out.calls += 1;
-                match jev.ask(&request) {
+                let reply = jev.ask_unchecked(&request).and_then(|reply| {
+                    if cfg.record_answers {
+                        record.answers = Some(reply.raw_answers(&request.asked));
+                    }
+                    check_reply(&request, &reply)?;
+                    Ok(reply)
+                });
+                match reply {
                     Err(code) => record.error = Some(code),
                     Ok(reply) => {
                         record.model = Some(reply.model.clone());

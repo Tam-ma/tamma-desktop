@@ -16,7 +16,11 @@ pub const MODEL: &str = "jev-1.14.0";
 pub const NONE_FITS_QUESTION: &str = "none_fits";
 /// Fallback reason when the companion Noul says none of the options fits.
 pub const NONE_FITS: &str = "none_fits";
-/// Largest gap allowed between a Choice answer's confidence and its chosen probability.
+/// Largest gap allowed between a Choice answer's `confidence` and the value the documented
+/// formula gives for its chosen probability ([`choice_confidence`]). Jev sends two decimals:
+/// rounding moves the reported confidence by up to 0.005 and the chosen probability by up to
+/// 0.005, which the formula scales by `n / (n - 1)`, at most 2. So an honest answer is off by
+/// at most 0.015; 0.02 leaves room for float error and nothing more.
 pub const CONFIDENCE_TOLERANCE: f64 = 0.02;
 /// Longest server-requested wait (`retry-after-ms` / `Retry-After`) honoured before one retry.
 pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
@@ -283,7 +287,7 @@ impl DecisionEngine for RulesEngine {
 mod policy;
 pub use policy::{DecisionSettings, PointPolicy, RoleModelPair, SETTINGS_KEYS};
 mod jev;
-pub use jev::{check_answers, Candidate, JevEngine, KeyCheckOutcome};
+pub use jev::{check_answers, choice_confidence, Candidate, JevEngine, KeyCheckOutcome};
 mod reasoning;
 pub use reasoning::{
     check_abstract, ReasoningAnswer, ReasoningError, ReasoningRequest, ReasoningState, UsageScope,
