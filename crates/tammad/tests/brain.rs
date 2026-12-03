@@ -1499,11 +1499,14 @@ async fn paid_without_test_command(
     let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
     let fixture = ["h.", claims.as_str(), ".s"].concat();
     let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    // Shaped like the benchmark's roombook project: start, test and lint scripts, a `src/`
+    // folder and no lockfile.
     let ws = home.dir.path().join("workspace");
-    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(ws.join("src")).unwrap();
+    std::fs::write(ws.join("src").join("server.js"), "").unwrap();
     std::fs::write(
         ws.join("package.json"),
-        r#"{"scripts": {"test": "node --test"}}"#,
+        r#"{"scripts": {"start": "node src/server.js", "test": "node --test", "lint": "node scripts/lint.mjs"}}"#,
     )
     .unwrap();
     let d = daemon_unconfirmed(home).await;
@@ -1590,8 +1593,12 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
     let cards = test_command_cards(&mut c).await;
     assert_eq!(cards.len(), 1, "{cards:?}");
     let candidates = cards[0]["subject"]["candidates"].as_array().unwrap();
-    assert_eq!(candidates[0][1], "run", "{cards:?}");
-    assert_eq!(candidates[0][2], "test", "{cards:?}");
+    let npm = if cfg!(windows) { "npm.cmd" } else { "npm" };
+    assert_eq!(
+        cards[0]["subject"]["candidates"],
+        json!([[npm, "run", "test"], [npm, "run", "lint"]]),
+        "{cards:?}"
+    );
     assert_eq!(starts(&mock), 0, "nothing starts before the person answers");
 
     // The person confirms the found command: it is stored for the project and the waiting

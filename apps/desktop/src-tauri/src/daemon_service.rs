@@ -719,7 +719,15 @@ mod tests {
         // Nothing to terminate while the published record names no verifiable service.
         assert_eq!(own_service_pid(dir.path(), &status(json!({}))), None);
         drop(held);
-        assert!(lock_released(dir.path()));
+        // A process another test is starting can share the lock until it execs: allow a moment.
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !lock_released(dir.path()) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock was released"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

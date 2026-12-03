@@ -75,7 +75,7 @@ export type Effect =
   | { type: "limits.read" }
   | { type: "limits.check"; id: string }
   | { type: "attention"; tab: RightTab }
-  | { type: "quit_prompt"; count: number }
+  | { type: "quit_prompt"; count: number | null }
   | { type: "thread"; id: string }
   | { type: "project-drop"; tokens: string[] }
   | { type: "clone-progress"; requestId: string; phase: ClonePhase; percent: number | null }
@@ -90,6 +90,8 @@ export type Effect =
   | { type: "device_pairing_requested"; requestId: string; deviceId: string }
   /** A Lawh Reading Room decision changed in the daemon; refresh from `lawh.decisions`. */
   | { type: "lawh.refresh" }
+  /** Test command cards arrived whose commands stay out of events: load their workflows' pending tasks (`task.inbox`). */
+  | { type: "tasks.refresh"; workflowIds: string[] }
   /** A requirements run changed: reload the open runs (and the thread's card). */
   | { type: "requirements.refresh"; projectId: string }
   /** A debug or coding run changed: reload the runs (and the thread's cards). */
@@ -793,6 +795,9 @@ export function applyEvent(state: DaemonState, event: DaemonEvent, effects: Effe
       return;
     case "shell.quit_prompt":
       effects.push({type: "quit_prompt", count: event.count});
+      break;
+    case "shell.quit_prompt_closed":
+      effects.push({type: "quit_prompt", count: null});
       break;
     case "shell.thread":
       effects.push({type: "thread", id: event.id});
