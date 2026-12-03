@@ -602,3 +602,16 @@ pub(crate) fn save(conn: &Connection, r: &DevRunRow) -> Result<()> {
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn facts_saved_before_the_stopped_turn_count_still_read() {
+        let old = r#"{"test_command":["npm","run","test"],"baseline":{"passed":true},"notes":"x"}"#;
+        let f: Facts = serde_json::from_str(old).unwrap();
+        assert_eq!((f.interrupted_step, f.interrupted_turns), (0, 0));
+        assert_eq!(f.notes.as_deref(), Some("x"));
+    }
+}

@@ -774,7 +774,7 @@ impl State {
                 return self.debug_handoff();
             }
             let m = format!(
-                "The {from} stage did not succeed after {used} attempts ({}).",
+                "The {from} stage did not succeed after {used} attempts{}.",
                 self.failures_of(&key)
             );
             return self.terminal(ESCALATE, "retries_exhausted", &m);
@@ -787,7 +787,7 @@ impl State {
     fn debug_handoff(self) -> State {
         if self.debug_rounds >= MAX_DEBUG_ROUNDS {
             let m = format!(
-                "The implementation still fails after {} debug rounds ({}).",
+                "The implementation still fails after {} debug rounds{}.",
                 self.debug_rounds,
                 self.failures_of(GREEN)
             );
@@ -797,15 +797,26 @@ impl State {
     }
 
     /// Why each attempt of a budget failed, in order: "attempt 1: evidence_missing; …".
+    /// Empty when no code was kept; numbered from the budget's spent attempts, so a run
+    /// that recorded codes only for its later attempts names them by their own numbers.
     fn failures_of(&self, key: &str) -> String {
-        self.failures
+        let codes = self
+            .failures
             .get(key)
-            .into_iter()
-            .flatten()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if codes.is_empty() {
+            return String::new();
+        }
+        let used = self.attempts.get(key).copied().unwrap_or(0) as usize;
+        let first = used.saturating_sub(codes.len()) + 1;
+        let list = codes
+            .iter()
             .enumerate()
-            .map(|(i, code)| format!("attempt {}: {code}", i + 1))
+            .map(|(i, code)| format!("attempt {}: {code}", first + i))
             .collect::<Vec<_>>()
-            .join("; ")
+            .join("; ");
+        format!(" ({list})")
     }
 
     fn needs_debug_wait(mut self, prefix: &str) -> State {
@@ -1143,6 +1154,26 @@ mod tests {
                  attempt 2: step_failed; attempt 3: receipt_unreadable)."
             )
         );
+    }
+
+    #[test]
+    fn a_resumed_run_numbers_its_kept_codes_from_the_attempts_spent() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        // A run from before the codes existed: two red attempts spent, no codes kept.
+        let mut v = serde_json::to_value(&s).unwrap();
+        v.as_object_mut().unwrap().remove("failures");
+        v["attempts"] = json!({RED: 2});
+        let old: State = serde_json::from_value(v).unwrap();
+        assert!(old.failures.is_empty());
+        let done = old.advance(Some(&red(4, 1, "assertion")), 0);
+        assert_eq!(
+            done.message.as_deref(),
+            Some("The red stage did not succeed after 3 attempts (attempt 3: tests_already_pass).")
+        );
+        // With nothing kept at all the message has no list.
+        let mut none = done.clone();
+        none.failures.clear();
+        assert_eq!(none.failures_of(RED), "");
     }
 
     #[test]

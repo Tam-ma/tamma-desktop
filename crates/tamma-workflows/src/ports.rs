@@ -565,7 +565,19 @@ impl crate::devruns::stages::DevAgent for HubAgent {
         spec.cwd = turn.cwd.clone();
         spec.approval_policy = turn.approval_policy.clone();
         let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
-        let v = self.run_owned(spec, &sub)?;
+        // A turn that ends (or is refused) while the daemon stops was stopped by the
+        // shutdown: the step stays as it is and runs after the restart.
+        let v = self.run_owned(spec, &sub).map_err(|e| {
+            if self.turns.is_stopping() {
+                PortError {
+                    reason: Some(DAEMON_STOPPING.into()),
+                    retryable: false,
+                    ..e
+                }
+            } else {
+                e
+            }
+        })?;
         Ok(crate::devruns::stages::DevReply {
             raw: v["output"].as_str().unwrap_or_default().to_owned(),
             provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),

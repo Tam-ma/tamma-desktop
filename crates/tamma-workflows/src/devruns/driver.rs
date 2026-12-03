@@ -249,6 +249,8 @@ const MAX_DIFF: usize = 48 * 1024;
 /// the agent's failure, so it spends none of the stage's attempts; past this cap the stopped
 /// turn counts as a failed attempt, so a turn that keeps being stopped cannot loop forever.
 pub const MAX_INTERRUPTED_TURNS: u32 = 2;
+/// The note the next attempt reads after a stopped turn counted as a failed attempt.
+const STOPPED_TURN_NOTE: &str = "The previous turn was stopped before it finished.";
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
 fn head(text: &str, max: usize) -> String {
@@ -775,6 +777,10 @@ impl Workflows {
                         None => match self.devrun_run_stage(&row) {
                             Ok(Some(r)) => r,
                             Ok(None) => continue,
+                            // Stopped by the shutdown: the step stays for the restart.
+                            Err(e) if e.stable_code() == Some(crate::ports::DAEMON_STOPPING) => {
+                                return Ok(row.status);
+                            }
                             Err(e) => {
                                 self.devrun_error(&row, &e)?;
                                 return Ok(row.status);
@@ -1316,8 +1322,18 @@ impl Workflows {
         if self.read(|c| store::load(c, &row.run_id))?.status != status::ACTIVE {
             return Ok(None);
         }
+        let mut stopped = false;
         let reply = match reply {
             Ok(reply) => reply,
+            // The daemon is stopping: nothing is counted or recorded, and no new turn starts
+            // here; the step runs after the restart.
+            Err(e) if e.reason.as_deref() == Some(crate::ports::DAEMON_STOPPING) => {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::Conflict,
+                    crate::ports::DAEMON_STOPPING,
+                    "Tamma is stopping; the step runs again after the restart.",
+                ));
+            }
             // No account now: the step waits and runs again on the next drive.
             Err(e) if e.retryable => {
                 return Err(WorkflowError::coded(
@@ -1328,15 +1344,28 @@ impl Workflows {
             }
             // Stopped before it finished while the run goes on: nothing is measured or
             // recorded, and the step runs again without spending an attempt (up to a cap).
-            Err(e)
-                if e.reason.as_deref() == Some(crate::ports::TURN_CANCELLED)
-                    && self.devrun_turn_interrupted(row)? =>
-            {
-                return Ok(None);
+            // Past the cap it is one failed attempt, said as such, with no test run.
+            Err(e) if e.reason.as_deref() == Some(crate::ports::TURN_CANCELLED) => {
+                if self.devrun_turn_interrupted(row)? {
+                    return Ok(None);
+                }
+                stopped = true;
+                stages::DevReply::default()
             }
             Err(_) => stages::DevReply::default(),
         };
-        let mut parsed = stages::read_reply(kind, &stage, row.round, &reply.raw, &facts);
+        let mut parsed = if stopped {
+            let mut facts = facts.clone();
+            facts.notes = Some(STOPPED_TURN_NOTE.into());
+            stages::Parsed {
+                receipt: Some(StepReceipt::with_status(Status::Failed)),
+                documents: Vec::new(),
+                facts,
+                questions: Vec::new(),
+            }
+        } else {
+            stages::read_reply(kind, &stage, row.round, &reply.raw, &facts)
+        };
         let mut receipt = parsed
             .receipt
             .take()
@@ -1348,8 +1377,9 @@ impl Workflows {
                 facts.authors.push(author);
             }
         }
-        // The values the flows trust: measured here.
+        // The values the flows trust: measured here (a stopped turn left nothing to measure).
         match kind {
+            _ if stopped => {}
             Kind::Coding => self.measure_coding(
                 &stage,
                 &root,

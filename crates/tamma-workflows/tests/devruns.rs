@@ -1899,7 +1899,6 @@ fn a_turn_stopped_past_the_cap_spends_one_attempt_and_the_next_step_may_be_stopp
     );
     script_coding_rest(&f.agent, 1);
     f.runner.push(0, PASS4); // before red
-    f.runner.push(0, PASS4); // after the stopped turn that counted (no tests yet)
     f.runner.push(101, RED2); // after the red turn that finished
     f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
 
@@ -1908,10 +1907,14 @@ fn a_turn_stopped_past_the_cap_spends_one_attempt_and_the_next_step_may_be_stopp
     let prompts = red_prompts(&f.agent);
     assert_eq!(prompts.len(), 2 * cap + 2);
     assert!(prompts[..=cap].iter().all(|p| !p.contains("## Revision")));
-    // Only the turn past the cap spent an attempt.
+    // Only the turn past the cap spent an attempt, and the next turn is told why.
     assert!(prompts[cap + 1..]
         .iter()
         .all(|p| p.contains("## Revision 1")));
+    assert!(prompts[cap + 1].contains("The previous turn was stopped before it finished."));
+    assert!(!prompts[cap + 1].contains("not one JSON object"));
+    // The red run came from the turn that finished (the stopped one ran no tests).
+    assert_eq!(run["summary"]["tests_written"], 2);
 }
 
 #[test]
@@ -1935,4 +1938,140 @@ fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turn
     assert_eq!(run["outcome_code"], "retries_exhausted", "{run}");
     // Three counted attempts, each after its uncounted reruns: a bounded number of turns.
     assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1));
+}
+
+fn design_ok(agent: &ScriptedDevAgent) {
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design notes.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+}
+
+fn design_prompts(agent: &ScriptedDevAgent) -> Vec<String> {
+    agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::DESIGN)
+        .map(|c| c.prompt)
+        .collect()
+}
+
+fn start_coding(f: &Fx, wf: &Workflows) -> String {
+    wf.devrun_start(&start_spec(
+        f,
+        Kind::Coding,
+        Some(vec!["cargo".into(), "test".into()]),
+    ))
+    .unwrap()
+}
+
+#[test]
+fn a_run_cancelled_while_its_turn_stops_ends_cancelled_without_a_rerun() {
+    let f = fx();
+    let wf = Arc::new(f.open());
+    f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    design_ok(&f.agent);
+    f.agent.hold(coding::DESIGN);
+    let id = start_coding(&f, &wf);
+    let driver = {
+        let (wf, id) = (wf.clone(), id.clone());
+        std::thread::spawn(move || wf.devrun_drive(&id))
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !f.agent.holding() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the turn never started"
+        );
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    wf.devruns_cancel(json!({"run_id": id}), "local:test")
+        .unwrap();
+    f.agent.release();
+    assert_eq!(driver.join().unwrap().unwrap(), "cancelled");
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    assert_eq!(get(&wf, &id)["status"], "cancelled");
+}
+
+#[test]
+fn a_failed_turn_that_was_not_stopped_spends_an_attempt_at_once() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::fatal("the tool crashed"),
+    );
+    design_ok(&f.agent);
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    let prompts = design_prompts(&f.agent);
+    assert!(!prompts[0].contains("## Revision"));
+    assert!(prompts[1].contains("## Revision 1"), "{}", prompts[1]);
+}
+
+#[test]
+fn stopped_turn_counts_survive_a_restart() {
+    let f = fx();
+    let wf = f.open();
+    let cap = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize;
+    f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    // No account for the next turn: the run waits with the step as it is.
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError::retryable("no account is free"),
+    );
+    let id = start_coding(&f, &wf);
+    wf.devrun_drive(&id).unwrap();
+    assert_eq!(get(&wf, &id)["status"], "active");
+    drop(wf);
+
+    let wf = f.open();
+    // One stop was counted before the restart: cap - 1 more are free, the next one counts.
+    for _ in 0..cap {
+        f.agent.fail(Kind::Coding, coding::DESIGN, stopped_turn());
+    }
+    design_ok(&f.agent);
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let prompts = design_prompts(&f.agent);
+    assert_eq!(prompts.len(), 2 + cap + 1);
+    assert!(prompts[..prompts.len() - 1]
+        .iter()
+        .all(|p| !p.contains("## Revision")));
+    assert!(prompts[prompts.len() - 1].contains("## Revision 1"));
+}
+
+#[test]
+fn a_turn_ended_by_the_shutdown_is_not_counted_or_run_again_until_the_restart() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.fail(
+        Kind::Coding,
+        coding::DESIGN,
+        tamma_workflows::ports::PortError {
+            reason: Some(tamma_workflows::ports::DAEMON_STOPPING.into()),
+            ..tamma_workflows::ports::PortError::fatal("Tamma is stopping")
+        },
+    );
+    let id = start_coding(&f, &wf);
+    assert_eq!(wf.devrun_drive(&id).unwrap(), "active");
+    // No second turn was started while stopping, and nothing was recorded.
+    assert_eq!(design_prompts(&f.agent).len(), 1);
+    let r = get(&wf, &id);
+    assert_eq!(r["stage"], "design", "{r}");
+    assert_eq!(r["step_seq"], 1, "{r}");
+    drop(wf);
+
+    let wf = f.open();
+    design_ok(&f.agent);
+    wf.devruns_resume(json!({})).unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let prompts = design_prompts(&f.agent);
+    assert_eq!(prompts.len(), 2);
+    // The same first attempt, run again after the restart.
+    assert!(!prompts[1].contains("## Revision"));
+    assert_ne!(get(&wf, &id)["stage"], "design");
 }

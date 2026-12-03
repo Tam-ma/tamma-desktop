@@ -9,7 +9,6 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -1144,6 +1143,107 @@ impl TurnControl {
 /// Default bound on how long a turn waits for an approval decision before denying.
 pub const DEFAULT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
+/// The most person-wait time one turn's time limit leaves out. A turn's hard wall-clock
+/// ceiling is its time limit plus this (30 min + 2 h with the drivers' defaults), so a turn
+/// that keeps waiting on people still ends.
+pub const MAX_PERSON_WAIT_CREDIT: Duration = Duration::from_secs(2 * 60 * 60);
+
+/// The time a turn spent waiting for a person: approvals and questions a person was asked.
+/// Overlapping waits count once. A wait counts while it is open and, once closed, only when
+/// the person answered it (a timed-out or cancelled ask is the turn's own time).
+#[derive(Debug, Default)]
+pub struct PersonWaitClock {
+    state: Mutex<WaitState>,
+}
+
+#[derive(Debug, Default)]
+struct WaitState {
+    next: u64,
+    open: BTreeMap<u64, Instant>,
+    answered: Vec<(Instant, Instant)>,
+}
+
+/// One open wait; dropped without [`PersonWait::answered`] it is not credited.
+#[derive(Debug)]
+pub struct PersonWait<'a> {
+    clock: &'a PersonWaitClock,
+    id: u64,
+}
+
+impl PersonWait<'_> {
+    /// The person answered: the wait is credited.
+    pub fn answered(self) {
+        self.answered_at(Instant::now());
+    }
+
+    fn answered_at(self, at: Instant) {
+        self.clock.close(self.id, Some(at));
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for PersonWait<'_> {
+    fn drop(&mut self) {
+        self.clock.close(self.id, None);
+    }
+}
+
+impl PersonWaitClock {
+    fn lock(&self) -> std::sync::MutexGuard<'_, WaitState> {
+        self.state.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// Opens a wait for a person, starting now.
+    pub fn begin(&self) -> PersonWait<'_> {
+        self.begin_at(Instant::now())
+    }
+
+    fn begin_at(&self, at: Instant) -> PersonWait<'_> {
+        let mut st = self.lock();
+        st.next += 1;
+        let id = st.next;
+        st.open.insert(id, at);
+        PersonWait { clock: self, id }
+    }
+
+    fn close(&self, id: u64, answered_at: Option<Instant>) {
+        let mut st = self.lock();
+        if let (Some(start), Some(end)) = (st.open.remove(&id), answered_at) {
+            st.answered.push((start, end));
+        }
+    }
+
+    /// The person-wait time up to `now`: answered waits and the ones still open, overlaps
+    /// counted once.
+    pub fn waited(&self, now: Instant) -> Duration {
+        let st = self.lock();
+        let mut spans: Vec<(Instant, Instant)> = st
+            .answered
+            .iter()
+            .copied()
+            .chain(st.open.values().map(|s| (*s, now.max(*s))))
+            .collect();
+        drop(st);
+        spans.sort();
+        let mut total = Duration::ZERO;
+        let mut current: Option<(Instant, Instant)> = None;
+        for (start, end) in spans {
+            match current {
+                Some((s, e)) if start <= e => current = Some((s, e.max(end))),
+                Some((s, e)) => {
+                    total += e - s;
+                    current = Some((start, end));
+                }
+                None => current = Some((start, end)),
+            }
+        }
+        if let Some((s, e)) = current {
+            total += e - s;
+        }
+        total
+    }
+}
+
 /// Interactive plumbing for one streaming turn.
 pub struct TurnExecutionContext {
     pub sink: Arc<dyn TurnEventSink>,
@@ -1155,9 +1255,8 @@ pub struct TurnExecutionContext {
     steer: Option<Mutex<mpsc::Receiver<String>>>,
     durable_steer: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub approval_timeout: Duration,
-    /// Milliseconds this turn spent waiting for approval decisions (a person's time, which
-    /// the turn's time limit does not count).
-    approval_wait_ms: AtomicU64,
+    /// The turn's time waiting for a person, which its time limit leaves out (capped).
+    person_wait: Arc<PersonWaitClock>,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1231,7 +1330,7 @@ impl TurnExecutionContext {
             steer: None,
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
-            approval_wait_ms: AtomicU64::new(0),
+            person_wait: Arc::default(),
         }
     }
 
@@ -1282,36 +1381,37 @@ impl TurnExecutionContext {
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
     }
 
-    /// Asks the attached handler (or fails closed), bounded by `approval_timeout`. The wait
-    /// is added to [`Self::approval_wait`].
+    /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
     pub fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
         let Some(handler) = self.approvals.clone() else {
             return DenyAllApprovals.decide(req);
         };
-        let asked = Instant::now();
         let (tx, rx) = mpsc::channel();
         let owned = req.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide(&owned));
         });
-        let decision = rx
-            .recv_timeout(self.approval_timeout)
-            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"));
-        let waited = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
-        self.approval_wait_ms.fetch_add(waited, Ordering::Relaxed);
-        decision
+        rx.recv_timeout(self.approval_timeout)
+            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"))
     }
 
-    /// How long this turn has waited for approval decisions so far.
-    pub fn approval_wait(&self) -> Duration {
-        Duration::from_millis(self.approval_wait_ms.load(Ordering::Relaxed))
+    /// Shares a person-wait clock with the approval handler that parks asks for a person.
+    pub fn with_person_wait(mut self, clock: Arc<PersonWaitClock>) -> Self {
+        self.person_wait = clock;
+        self
     }
 
-    /// The turn's time since `started`, less its approval waits: what the turn's time limit
-    /// counts, so a person's time to answer never runs a turn out of time.
+    /// The clock a driver opens a wait on while it asks the person a question itself.
+    pub fn person_wait(&self) -> &PersonWaitClock {
+        &self.person_wait
+    }
+
+    /// The turn's time since `started`, less the time it waited for a person (at most
+    /// [`MAX_PERSON_WAIT_CREDIT`]): what the turn's time limit counts.
     pub fn working_time(&self, now: Instant, started: Instant) -> Duration {
+        let credit = self.person_wait.waited(now).min(MAX_PERSON_WAIT_CREDIT);
         now.saturating_duration_since(started)
-            .saturating_sub(self.approval_wait())
+            .saturating_sub(credit)
     }
 }
 
@@ -1365,7 +1465,47 @@ mod streaming_tests {
     }
 
     #[test]
-    fn approval_waits_are_not_working_time() {
+    fn only_a_persons_waits_are_left_out_of_the_turns_time_once_each() {
+        let clock = PersonWaitClock::default();
+        let t0 = Instant::now();
+        let secs = Duration::from_secs;
+        // Two overlapping asks: one answered at 20 s, one still open at 30 s.
+        let first = clock.begin_at(t0);
+        let second = clock.begin_at(t0 + secs(10));
+        first.answered_at(t0 + secs(20));
+        assert_eq!(clock.waited(t0 + secs(30)), secs(30));
+        // The open one times out: only the answered one counts.
+        drop(second);
+        assert_eq!(clock.waited(t0 + secs(30)), secs(20));
+        // A later, separate answered ask adds its own span.
+        clock.begin_at(t0 + secs(40)).answered_at(t0 + secs(45));
+        assert_eq!(clock.waited(t0 + secs(60)), secs(25));
+    }
+
+    #[test]
+    fn a_turn_waiting_on_people_still_has_a_wall_clock_ceiling() {
+        let exec = TurnExecutionContext::default();
+        let t0 = Instant::now();
+        let hours = |h: u64| Duration::from_secs(h * 3600);
+        exec.person_wait()
+            .begin_at(t0)
+            .answered_at(t0 + Duration::from_secs(1800));
+        assert_eq!(
+            exec.working_time(t0 + hours(1), t0),
+            Duration::from_secs(1800)
+        );
+        exec.person_wait()
+            .begin_at(t0 + hours(1))
+            .answered_at(t0 + hours(4));
+        // 3.5 h waited, at most 2 h left out.
+        assert_eq!(
+            exec.working_time(t0 + hours(5), t0),
+            hours(5) - MAX_PERSON_WAIT_CREDIT
+        );
+    }
+
+    #[test]
+    fn automated_decisions_are_not_person_waits() {
         let req = ApprovalRequest {
             request_id: "r1".into(),
             tool_name: "Bash".into(),
@@ -1373,35 +1513,14 @@ mod streaming_tests {
             tool_use_id: None,
             suggestions: None,
         };
-        let started = Instant::now();
         let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
             |_: &ApprovalRequest| {
-                std::thread::sleep(Duration::from_millis(60));
+                std::thread::sleep(Duration::from_millis(30));
                 ApprovalDecision::AllowOnce
             },
         )));
-        assert_eq!(exec.approval_wait(), Duration::ZERO);
         assert!(exec.decide(&req).is_allow());
-        assert!(exec.decide(&req).is_allow());
-        let waited = exec.approval_wait();
-        assert!(waited >= Duration::from_millis(120), "{waited:?}");
-        let now = Instant::now();
-        assert_eq!(
-            exec.working_time(now, started),
-            now.duration_since(started) - waited
-        );
-        // A timed-out ask counts as waiting too; no handler asks nobody.
-        let slow = TurnExecutionContext::default()
-            .with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
-                std::thread::sleep(Duration::from_millis(300));
-                ApprovalDecision::AllowOnce
-            })))
-            .with_approval_timeout(Duration::from_millis(40));
-        assert!(!slow.decide(&req).is_allow());
-        assert!(slow.approval_wait() >= Duration::from_millis(40));
-        let none = TurnExecutionContext::default();
-        assert!(!none.decide(&req).is_allow());
-        assert_eq!(none.approval_wait(), Duration::ZERO);
+        assert_eq!(exec.person_wait().waited(Instant::now()), Duration::ZERO);
     }
 
     #[test]
