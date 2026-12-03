@@ -1,7 +1,8 @@
 name: Windows installer icons
 
 # Builds the Windows installers (debug, unsigned) and checks that every exe they install embeds
-# the app icon, then installs, updates and uninstalls them to test the icon refresh hooks.
+# the app icon. Then it installs v0.1.24, updates it to this build (NSIS and MSI) and checks
+# each shortcut's target, icon and AppUserModelID, to test the icon refresh hooks.
 # A full bundle build is slow, so it runs only when the icon, the installer hooks or the icon
 # embedding changes. Release builds run the same icon check (release.yml).
 on:
@@ -11,6 +12,7 @@ on:
       - 'apps/desktop/src-tauri/windows/**'
       - 'apps/desktop/src-tauri/tauri.conf.json'
       - 'apps/desktop/src-tauri/tauri.release.conf.json'
+      - 'apps/desktop/src-tauri/src/taskbar_identity.rs'
       - 'build-support/**'
       - 'crates/tammad/build.rs'
       - 'crates/tamma-cli/build.rs'
@@ -88,6 +90,16 @@ jobs:
         shell: pwsh
         run: ./scripts/check-windows-bundle-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -Ico apps/desktop/src-tauri/icons/icon.ico
 
-      - name: Install, update and uninstall (icon refresh hooks)
+      # The last release before the Neon C icon: the update path people actually take.
+      - name: Download the v0.1.24 Windows installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download v0.1.24 --repo "$GITHUB_REPOSITORY" --dir old-release \
+            --pattern TammaDesktop-windows-x64-setup.exe --pattern TammaDesktop-windows-x64.msi
+          ls -l old-release
+
+      - name: Update from v0.1.24, check shortcuts, uninstall (NSIS and MSI)
         shell: pwsh
-        run: ./scripts/test-windows-installer-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -Ico apps/desktop/src-tauri/icons/icon.ico -ProductName TammaDesktop
+        run: ./scripts/test-windows-installer-icons.ps1 -BundleDir apps/desktop/src-tauri/target/debug/bundle -OldDir old-release -Ico apps/desktop/src-tauri/icons/icon.ico

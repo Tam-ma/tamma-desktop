@@ -1,24 +1,42 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
   MSI counterpart of NSIS_HOOK_POSTINSTALL in installer-hooks.nsh
-  (`bundle.windows.wix.fragmentPaths` / `componentGroupRefs`).
+  (`bundle.windows.wix.fragmentPaths` / `componentGroupRefs` in tauri.conf.json).
 
-  Tauri's MSI is a major upgrade that removes the old version and then installs the new one, so
-  Windows Installer already re-creates its Start menu and desktop shortcuts on every install.
-  What it does not do is tell the shell that the exe at the same path has a new icon, so the
-  shortcuts, taskbar pins and Explorer can keep showing the icon they cached before. After the
-  install finishes this runs SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0) as the
-  person installing, which makes Explorer drop its cached icons. It changes no file, and a
-  failure never fails the install (Return="ignore").
+  Tauri's MSI is a major upgrade that removes the old version and installs the new one, so
+  Windows Installer re-creates its Start menu and desktop shortcuts on every install. But an MSI
+  shortcut can only take its icon from the MSI's Icon table (the desktop one has none, so it uses
+  whatever the shell cached for the exe), and only the Start menu one carries the app's
+  AppUserModelID. Two actions fix that:
 
-  Windows Installer has no built-in action for this, so it is a PowerShell one-liner, like the
-  WebView2 actions in Tauri's own template. In formatted text [\[] and [\]] are literal brackets.
+  TammaUpdateShortcuts  (deferred, elevated, before InstallFinalize) runs tamma-shortcuts.ps1,
+      installed with the app, which gives the MSI's own shortcuts the icon `<app>.exe,0` and the
+      app's AppUserModelID. It only touches those two shortcuts, and only when they start an exe
+      in the install folder.
+  TammaRefreshShellIcons  (as the person installing, after InstallFinalize) calls
+      SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, 0, 0) so Explorer drops its cached icons.
+
+  Neither can fail the install (Return="ignore"). Windows Installer has no built-in action for
+  either, so both run PowerShell, like the WebView2 actions in Tauri's own template. In
+  formatted text [\[] and [\]] are literal brackets. The script is read into a script block
+  rather than run with -File, so a policy that only allows signed script files does not block it.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
   <Fragment>
-    <!-- Referenced from tauri.conf.json so the linker includes this fragment. It holds no
-         components: the action below is what matters. -->
-    <ComponentGroup Id="TammaShellIconRefresh" />
+    <ComponentGroup Id="TammaShellIconRefresh">
+      <Component Id="TammaShortcutsScript" Directory="INSTALLDIR" Guid="*">
+        <File Id="TammaShortcutsPs1" Name="tamma-shortcuts.ps1" Source="$(sys.SOURCEFILEDIR)tamma-shortcuts.ps1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <!-- Runs in the install folder (Directory), where the script was installed. -->
+    <CustomAction
+        Id="TammaUpdateShortcuts"
+        Directory="INSTALLDIR"
+        Execute="deferred"
+        Impersonate="no"
+        Return="ignore"
+        ExeCommand='"[SystemFolder]WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "&amp; ([\[]scriptblock[\]]::Create([\[]IO.File[\]]::ReadAllText(&apos;tamma-shortcuts.ps1&apos;))) -ProductName &apos;[ProductName]&apos;"' />
 
     <CustomAction
         Id="TammaRefreshShellIcons"
@@ -28,6 +46,7 @@
         ExeCommand='"[SystemFolder]WindowsPowerShell\v1.0\powershell.exe" -NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -Command "$t = Add-Type -PassThru -Namespace Tamma -Name ShellNotify -MemberDefinition &apos;[\[]DllImport(\&quot;shell32.dll\&quot;)[\]] public static extern void SHChangeNotify(int eventId, uint flags, System.IntPtr item1, System.IntPtr item2);&apos;; $t::SHChangeNotify(0x08000000, 0, [\[]System.IntPtr[\]]::Zero, [\[]System.IntPtr[\]]::Zero)"' />
 
     <InstallExecuteSequence>
+      <Custom Action="TammaUpdateShortcuts" Before="InstallFinalize">NOT REMOVE</Custom>
       <Custom Action="TammaRefreshShellIcons" After="InstallFinalize">NOT REMOVE</Custom>
     </InstallExecuteSequence>
   </Fragment>

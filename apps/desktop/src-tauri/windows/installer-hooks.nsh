@@ -57,11 +57,12 @@
 ; ---------------------------------------------------------------------------------------------
 ; After install: make Windows show the current icon.
 ;
-; Windows caches a program's icon by its path. An update replaces the exe in place, so the
-; Start menu and desktop shortcuts, taskbar pins and Explorer keep showing the icon they
-; cached before (an update with `/UPDATE` does not re-create the shortcuts either). This hook
-; points this installer's own shortcuts at the installed exe's icon, which rewrites them, and
-; then tells the shell that the exe and the icons it has cached changed.
+; Windows caches a program's icon by its path. An update replaces the exe in place, and an
+; update with `/UPDATE` (what the in-app updater runs) does not re-create the shortcuts, so the
+; Start menu and desktop shortcuts, taskbar pins and Explorer kept showing the icon cached at
+; first install. This hook re-creates this installer's own shortcuts with an explicit icon,
+; `$INSTDIR\<app>.exe,0`, and the AppUserModelID the app sets for itself at startup (the bundle
+; identifier, as Tauri's template sets it), then tells the shell the exe and its icons changed.
 ;
 ; Only the shortcuts Tauri's installer creates are touched: `<product>.lnk` in the Start menu
 ; and on the desktop, and only when the shortcut already starts this install's exe. Taskbar
@@ -73,25 +74,15 @@
 !define TAMMA_SHCNF_PATHW 0x0005
 
 ; Uses $0-$3 (as Tauri's own IsShortcutTarget does).
-!macro TAMMA_REFRESH_SHORTCUT_ICON shortcut
+!macro TAMMA_RECREATE_SHORTCUT shortcut
   !insertmacro IsShortcutTarget "${shortcut}" "$INSTDIR\${MAINBINARYNAME}.exe"
   Pop $0
   ${If} $0 = 1
-    DetailPrint "Refreshing the icon of ${shortcut}"
-    !insertmacro ComHlpr_CreateInProcInstance ${CLSID_ShellLink} ${IID_IShellLink} r0 ""
-    ${If} $0 P<> 0
-      ${IUnknown::QueryInterface} $0 '("${IID_IPersistFile}",.r1)'
-      ${If} $1 P<> 0
-        ${IPersistFile::Load} $1 '("${shortcut}", ${STGM_READWRITE}).r2'
-        ; Never save a shortcut that did not load: that would write an empty one.
-        ${If} $2 = 0
-          ${IShellLink::SetIconLocation} $0 '("$INSTDIR\${MAINBINARYNAME}.exe", 0)'
-          ${IPersistFile::Save} $1 '("${shortcut}", 1)'
-        ${EndIf}
-        ${IUnknown::Release} $1 ""
-      ${EndIf}
-      ${IUnknown::Release} $0 ""
-    ${EndIf}
+    DetailPrint "Re-creating ${shortcut}"
+    ; CreateShortcut uses the output folder as the shortcut's working folder.
+    SetOutPath "$INSTDIR"
+    CreateShortcut "${shortcut}" "$INSTDIR\${MAINBINARYNAME}.exe" "" "$INSTDIR\${MAINBINARYNAME}.exe" 0
+    !insertmacro SetLnkAppUserModelId "${shortcut}"
     System::Call 'Shell32::SHChangeNotify(i ${TAMMA_SHCNE_UPDATEITEM}, i ${TAMMA_SHCNF_PATHW}, w "${shortcut}", p 0)'
   ${EndIf}
 !macroend
@@ -101,11 +92,11 @@
   ; CreateOrUpdateDesktopShortcut use.
   !if "${STARTMENUFOLDER}" != ""
     ${If} $AppStartMenuFolder != ""
-      !insertmacro TAMMA_REFRESH_SHORTCUT_ICON "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
+      !insertmacro TAMMA_RECREATE_SHORTCUT "$SMPROGRAMS\$AppStartMenuFolder\${PRODUCTNAME}.lnk"
     ${EndIf}
   !endif
-  !insertmacro TAMMA_REFRESH_SHORTCUT_ICON "$SMPROGRAMS\${PRODUCTNAME}.lnk"
-  !insertmacro TAMMA_REFRESH_SHORTCUT_ICON "$DESKTOP\${PRODUCTNAME}.lnk"
+  !insertmacro TAMMA_RECREATE_SHORTCUT "$SMPROGRAMS\${PRODUCTNAME}.lnk"
+  !insertmacro TAMMA_RECREATE_SHORTCUT "$DESKTOP\${PRODUCTNAME}.lnk"
 
   DetailPrint "Refreshing Tamma's icon in Windows..."
   System::Call 'Shell32::SHChangeNotify(i ${TAMMA_SHCNE_UPDATEITEM}, i ${TAMMA_SHCNF_PATHW}, w "$INSTDIR\${MAINBINARYNAME}.exe", p 0)'

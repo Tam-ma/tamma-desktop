@@ -204,6 +204,10 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
         Err(e) => eprintln!("tray unavailable on this desktop: {e}"),
     }
     configure_window_menu(app)?;
+    // Windows: the taskbar and Alt+Tab icon come from the app icon, not the shell's cache.
+    if let Some(window) = app.get_webview_window("main") {
+        crate::taskbar_identity::set_window_icons(&window);
+    }
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;
