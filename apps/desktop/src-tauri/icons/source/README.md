@@ -1,14 +1,17 @@
 # App icon sources
 
-Every Tamma app icon (desktop, iOS, Android) is generated from the two PNGs here.
+Every Tamma app icon (desktop, iOS, Android) is generated from two square PNGs:
 
-| File | What it is | Used for |
+| Input | Default | Used for |
 | --- | --- | --- |
-| `master.png` | A square crop of the tamma.dev logo: the neon تمّ and "Done" on the circuit board | 128 px and above |
-| `glyph.png` | The same art with only تمّ kept and the board darkened around it | below 128 px (tray, small ico and icns entries), where "Done" can't be read |
+| master | `neon/variant-c-1024.png` (the Neon C art: a raised neon تمّ on a circuit-board tile) | 48 px and above |
+| glyph | `neon/variant-c-small-1024.png` (C with the circuit lines removed) | 16–32 px: the tray, the menu bar, and the small ico and icns entries |
 
-The logo's image-generator sparkle (bottom-right corner) is outside both crops.
-Keep it out of any replacement master.
+Both show a rounded tile on a dark background, in the same framing. The script
+finds the tile in the master by fitting a rounded rect with one radius per
+corner. It then cuts that outline out of both inputs onto transparency,
+2 px inside the edge so no background fringe survives. See `neon/README.md` for
+where the art comes from.
 
 ## Regenerate
 
@@ -16,17 +19,13 @@ From the repo root, after `pnpm install`, on macOS (the icns needs `iconutil`):
 
 ```sh
 apps/desktop/src-tauri/icons/source/regenerate.sh
-# or from new art (square PNGs, 1024 px or larger):
-apps/desktop/src-tauri/icons/source/regenerate.sh --master new-master.png --glyph new-glyph.png
+# or from other art (square PNGs, a tile on a dark or transparent background):
+apps/desktop/src-tauri/icons/source/regenerate.sh --master new.png --glyph new-small.png
 ```
 
 The wrapper makes a throwaway venv with Pillow and numpy and runs
-`regenerate.py`. Inputs are scaled to 1024 px and saved over `master.png` and
-`glyph.png`, so the sources here always match the icons and a rerun with no
-flags reproduces them.
-
-Circular Android launchers show only the central circle of the master
-(64 dp art, 36 dp radius), so keep lettering and marks out of the corners.
+`regenerate.py`. The script never writes its inputs. To switch art for good,
+commit the new PNGs here and change the defaults in `regenerate.py`.
 
 ## What it writes
 
@@ -34,15 +33,17 @@ The file names never change, so `tauri.conf.json`, the Xcode project and the
 Android manifest need no edits.
 
 - `apps/desktop/src-tauri/icons/`
-  - `app-icon.png`: the 1024 px Windows and Linux icon, a near-full-bleed rounded plate.
+  - `app-icon.png`: the 1024 px Windows and Linux icon, the tile nearly full bleed.
     `tauri icon` makes `128x128.png`, `128x128@2x.png` and `icon.png` from it.
-  - `32x32.png`: the glyph. It is the tray icon on every OS and the Linux window icon.
-  - `icon.ico`: 16 to 64 px from the glyph, 256 px from the master.
-  - `icon.icns`: the macOS Big Sur grid (an 824/1024 squircle with a soft shadow).
-    16 and 32 pt @1x and 16 pt @2x use the glyph, the rest the master.
-- `apps/ios/Assets.xcassets/AppIcon.appiconset/Tamma.png`: the 1024 px master,
-  opaque and full bleed (iOS applies its own mask).
+  - `32x32.png`: the glyph. It is the tray icon on every OS (in colour on the
+    macOS menu bar too; it is not a template image) and the Linux window icon.
+  - `icon.ico`: 16, 24 and 32 px from the glyph; 48, 64 and 256 px from the master.
+  - `icon.icns`: the macOS Big Sur grid (the tile in the 824/1024 safe area
+    with a soft shadow). The 16 pt @1x and @2x and 32 pt @1x entries use the glyph.
+- `apps/ios/Assets.xcassets/AppIcon.appiconset/Tamma.png`: the tile face (inside
+  the rim), full bleed and opaque. iOS applies its own mask.
 - `apps/android/app/src/main/res/drawable-*dpi/ic_launcher_background.png`: the
-  adaptive icon's background layer (`drawable/ic_launcher.xml`). The master
-  takes up 64 of the 108 dp, so a circle mask keeps its corners. The rest is
-  the master mirrored and blurred out, and the foreground layer is empty.
+  adaptive icon's background layer (`drawable/ic_launcher.xml`), with an empty foreground.
+  - The face sits at 64 of the 108 dp, so a circle mask (36 dp radius) keeps the glyph.
+  - Beyond the face, the layer is the face mirrored and fading to a dark blur.
+  - Keep marks out of the face's corners, because circular launchers crop them.
