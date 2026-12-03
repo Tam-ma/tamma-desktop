@@ -156,7 +156,7 @@ struct MountsParams {
     role: Option<String>,
 }
 
-fn repo_of(raw: Option<&String>) -> Result<Option<PathBuf>> {
+pub(crate) fn repo_of(raw: Option<&String>) -> Result<Option<PathBuf>> {
     raw.map(|r| canonical_dir(r, "repo_path")).transpose()
 }
 
@@ -291,13 +291,13 @@ fn write_local(repo: &Path, doc: &Value) -> Result<()> {
 }
 
 /// A layer-four edit: `Some(value)` sets, `None` removes.
-struct Edit {
-    path: String,
-    value: Option<Value>,
+pub(crate) struct Edit {
+    pub(crate) path: String,
+    pub(crate) value: Option<Value>,
 }
 
 impl Threads {
-    fn inputs(&self, repo: Option<&Path>) -> Result<Inputs> {
+    pub(crate) fn inputs(&self, repo: Option<&Path>) -> Result<Inputs> {
         let key = project_key(repo);
         Ok(Inputs {
             global_dir: self.cfg.global_dir.clone(),
@@ -600,12 +600,27 @@ impl Threads {
     }
 
     /// Validates the full candidate, then writes layer four and activates a new generation.
-    fn apply(
+    pub(crate) fn apply(
         &self,
         repo: Option<&Path>,
         scope: Option<&str>,
         edits: Vec<Edit>,
         expected: Option<i64>,
+    ) -> Result<Value> {
+        self.apply_tolerating(repo, scope, edits, expected, &[])
+    }
+
+    /// [`Self::apply`], except that new errors at the config paths in `tolerated` do not block
+    /// the change. A role prompt reset uses it: removing Tamma's own override row must not fail
+    /// because a layer the reset does not touch (and role prompts never read) has a broken
+    /// template at the same key.
+    pub(crate) fn apply_tolerating(
+        &self,
+        repo: Option<&Path>,
+        scope: Option<&str>,
+        edits: Vec<Edit>,
+        expected: Option<i64>,
+        tolerated: &[String],
     ) -> Result<Value> {
         let scope = scope.unwrap_or(if repo.is_some() { "local" } else { "runtime" });
         if !matches!(scope, "local" | "runtime") {
@@ -693,7 +708,10 @@ impl Threads {
             }
         }
         let after = config::resolve(&candidate);
-        let errors = introduced(&before, &after);
+        let errors: Vec<&Diagnostic> = introduced(&before, &after)
+            .into_iter()
+            .filter(|d| !tolerated.contains(&d.path))
+            .collect();
         if !errors.is_empty() {
             let code = rejection_code(&errors);
             let summary: Vec<Value> = errors

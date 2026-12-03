@@ -225,6 +225,10 @@
       role={ui.notice.level === "error" ? "alert" : "status"}
     >
       <span class="flex-1">{ui.notice.message}</span>
+      {#if ui.notice.action}
+        {@const action = ui.notice.action}
+        <button type="button" class="shrink-0 font-medium text-accent underline underline-offset-2" data-testid="notice-action" onclick={() => { ui.notice = null; action.run(); }}>{action.label}</button>
+      {/if}
       <button type="button" class="icon-btn -m-1 !size-6" aria-label="Dismiss" onclick={() => (ui.notice = null)}><Icon name="x" size={14} /></button>
     </div>
   {/if}

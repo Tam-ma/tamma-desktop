@@ -573,7 +573,7 @@ impl ReadPolicy {
             };
             let piped = stages.len() > 1;
             let mut destinations = None;
-            for segment in stages {
+            for (stage, segment) in stages.into_iter().enumerate() {
                 let plain = segment
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b" ./_-'\"".contains(&b));
@@ -598,10 +598,13 @@ impl ReadPolicy {
                     destinations = Some(dirs);
                     continue;
                 }
+                // A confirmed command may sit in a list or lead a pipeline: every other part is
+                // checked on its own, and the only redirects kept go to the terminal or null. It
+                // must run in the project root and read nothing piped into it.
                 let configured = plain
-                    && command == segment
-                    && cwd == root
-                    && self.commands.contains(&argv)
+                    && stage == 0
+                    && active.iter().all(|dir| dir == root)
+                    && self.commands.iter().any(|c| same_command(c, &argv))
                     && Self::configured_command(root, &words);
                 if configured {
                     used_configured = true;
@@ -1023,7 +1026,8 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
             b'|' | b';' | b'&' if quote.is_none() => {
                 stages.push(&command[start..end.take().unwrap_or(i)]);
                 let next = match (b, bytes.get(i + 1)) {
-                    (b';', _) => Some(Condition::Always),
+                    // `;` separates commands only in a POSIX shell; to cmd.exe it is an argument.
+                    (b';', _) if posix => Some(Condition::Always),
                     (b'&', Some(b'&')) => Some(Condition::OnSuccess),
                     (b'|', Some(b'|')) => Some(Condition::OnFailure),
                     (b'|', _) => None,
@@ -1052,6 +1056,20 @@ fn command_list(command: &str, posix: bool) -> Option<Vec<(Condition, Vec<&str>)
     stages.push(&command[start..end.unwrap_or(i)]);
     list.push((condition, stages));
     quote.is_none().then_some(list)
+}
+
+/// True when `argv` runs the confirmed command. `npm test`, `pnpm test` and `yarn test` run
+/// the same package script as their `run test` spelling, so either matches the other.
+fn same_command(confirmed: &[String], argv: &[String]) -> bool {
+    fn script(argv: &[String]) -> Vec<&str> {
+        let mut words: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let [pm @ ("npm" | "pnpm" | "yarn"), "test", ..] = words.as_slice() {
+            let pm = *pm;
+            words.splice(0..2, [pm, "run", "test"]);
+        }
+        words
+    }
+    confirmed == argv || script(confirmed) == script(argv)
 }
 
 /// Stdin filters have their own positive argv grammars. In particular, uniq's
@@ -1499,6 +1517,8 @@ mod tests {
             ("ls | sort", false),
             ("rg 'a|b' | head", false),
             ("ls && ls", true),
+            ("ls; ls", false),
+            ("ls ; ls", false),
         ] {
             assert_eq!(
                 policy.allows_shell(root, root, cmd, false),
@@ -1554,6 +1574,9 @@ mod tests {
                     "ls || ls",
                     "git show HEAD",
                     "cargo test",
+                    "cargo test | head",
+                    "cargo test 2>&1",
+                    "ls; cargo test 2>&1 | tail -5",
                 ],
             ),
             (
@@ -1598,8 +1621,9 @@ mod tests {
                     "cat ../outside | head",
                     "ls | cat link/outside",
                     "ls | cat missing",
-                    "cargo test | head",
-                    "cargo test 2>&1",
+                    "ls | cargo test",
+                    "cargo test && rm file",
+                    "cargo test > out",
                     "ls | sort '",
                     "ls | rg \"x$HOME\"",
                     "ls >/dev/null/out",
@@ -2002,6 +2026,134 @@ mod tests {
             );
             assert!(candidate(&answers).is_none());
         }
+    }
+
+    /// Issue #230: at 75, read-only commands and the run's confirmed test and lint commands run
+    /// inside the worktree without asking, alone or in the lists agents actually send. The same
+    /// commands elsewhere, writes, network commands and dials below 75 still ask.
+    #[test]
+    fn worktree_reads_tests_and_lint_run_at_75() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worktree = tmp.path().join("worktree");
+        let elsewhere = tmp.path().join("elsewhere");
+        for dir in [&worktree, &elsewhere] {
+            std::fs::create_dir_all(dir.join("src")).unwrap();
+            std::fs::write(dir.join("README.md"), "").unwrap();
+            std::fs::write(dir.join("src/lint.mjs"), "").unwrap();
+        }
+        let argv = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+        // What a run confirmed at start: the benchmark's runs proposed `npm run test`.
+        let policy = ReadPolicy {
+            own_scope: None,
+            dial: 75,
+            worktree_edits: false,
+            commands: vec![argv("npm run test"), argv("npm run lint")],
+        };
+        let shell = |command: &str, cwd: Option<&Path>| ApprovalRequest {
+            request_id: "r".into(),
+            tool_name: "Bash".into(),
+            input: match cwd {
+                Some(dir) => json!({"command": command, "cwd": dir}),
+                None => json!({"command": command}),
+            },
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let automatic = [
+            "cat README.md",
+            "git status",
+            "npm test",
+            "npm run test",
+            "npm run lint",
+            // Lists taken from the benchmark runs that asked.
+            "cat -n README.md && cat -n src/lint.mjs; npm test 2>&1 | tail -30",
+            "cat -n README.md; cat -n src/lint.mjs; npm run test 2>&1 | tail -30; npm run lint 2>&1 | tail -10",
+            "npm run lint 2>&1 | tail -3",
+            "npm test 2>&1 | tail -8 && npm run lint 2>&1 | tail -2",
+            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --stat",
+            "cd src || npm test",
+        ];
+        for command in automatic {
+            let req = shell(command, None);
+            assert!(policy.allows(Some(&worktree), &req), "{command}");
+            assert!(!policy.refused(Some(&worktree), &req), "{command}");
+            let (decision, _) = policy.decide_with_audit("p", "r", Some(&worktree), &req);
+            assert!(decision.is_proceed(), "{command}");
+            let below = ReadPolicy {
+                dial: 74,
+                ..policy.clone()
+            };
+            assert!(!below.allows(Some(&worktree), &req), "74: {command}");
+        }
+        // The same commands aimed outside the worktree still ask.
+        for command in automatic {
+            let req = shell(command, Some(&elsewhere));
+            assert!(
+                !policy.allows(Some(&worktree), &req),
+                "elsewhere: {command}"
+            );
+            assert!(
+                !policy.allows(None, &shell(command, None)),
+                "no worktree: {command}"
+            );
+        }
+        for command in [
+            "cat ../elsewhere/README.md",
+            "git -C ../elsewhere status",
+            "cd ../elsewhere && npm test",
+            "cd src && npm test",
+            "cd src; npm run lint",
+        ] {
+            assert!(
+                !policy.allows(Some(&worktree), &shell(command, None)),
+                "{command}"
+            );
+        }
+        // Writes, network, unconfirmed scripts and anything fed into a confirmed command ask.
+        for command in [
+            "npm install",
+            "npm run build",
+            "npm test -- --update-snapshots",
+            "npm run lint -- --fix",
+            "npm test > out.txt",
+            "npm test 2>&1 | tee out.txt",
+            "npm test && rm README.md",
+            "npm run lint; git commit -am x",
+            "cat README.md | npm test",
+            "rm README.md",
+            "sed -i '' s/a/b/ README.md",
+            "cat > README.md",
+            "git push",
+            "curl https://example.com",
+            "npm test; curl https://example.com",
+            "wget https://example.com",
+        ] {
+            assert!(
+                !policy.allows(Some(&worktree), &shell(command, None)),
+                "{command}"
+            );
+        }
+        // To cmd.exe `;` is an argument, so a non-POSIX shell never splits on it (Neon on #232).
+        for command in ["npm run lint ; find . -name -- -name --fix", "npm test; ls"] {
+            assert!(
+                !policy.allows_shell(&worktree, &worktree, command, false),
+                "non-POSIX: {command}"
+            );
+        }
+        // Only the `test` script has an alias; other scripts must match their confirmed spelling.
+        assert!(same_command(&argv("npm run test"), &argv("npm test")));
+        assert!(same_command(&argv("pnpm test"), &argv("pnpm run test")));
+        assert!(same_command(
+            &argv("yarn test -- -u"),
+            &argv("yarn run test -- -u")
+        ));
+        assert!(!same_command(
+            &argv("npm run test"),
+            &argv("npm test -- -u")
+        ));
+        assert!(!same_command(&argv("npm run test"), &argv("pnpm test")));
+        assert!(!same_command(&argv("bun run test"), &argv("bun test")));
+        assert!(!same_command(&argv("npm run lint"), &argv("npm lint")));
     }
 }
 

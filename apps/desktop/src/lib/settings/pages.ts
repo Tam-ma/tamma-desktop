@@ -108,6 +108,12 @@ export const SETTINGS_SECTIONS: readonly SettingsSectionDef[] = [
         summary: en["environments.page.summary"],
         keywords: "environments production prod staging qa dev local ssh hosts kubernetes kubectl context database db server label read-only redacted access",
       },
+      {
+        id: "prompts",
+        label: en["prompts.page.label"],
+        summary: en["prompts.page.summary"],
+        keywords: "prompts prompt templates system instructions role action plan implement fix test review docs triage acceptance developer tester architect senior writer edit reset override project built-in",
+      },
     ],
   },
   {

@@ -290,3 +290,20 @@ describe("a limits wait as it stands now", () => {
     expect(limitsWaitNow(w, [])).toEqual(w);
   });
 });
+
+describe("an account appended to the saved roles", () => {
+  it("bumps the Roles page and the notice once per batch", () => {
+    const s = live();
+    const fx: Effect[] = [];
+    applyStoredEvents(
+      s,
+      [
+        ev("PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED", { instance_id: "claude-3", work_roles: ["developer"] }),
+        ev("PROVIDER_FAILOVER.ROLES.ACCOUNT_APPENDED", { instance_id: "codex", work_roles: ["tester"] }),
+      ],
+      false,
+      fx,
+    );
+    expect(fx.filter((e) => e.type === "roles.appended")).toEqual([{ type: "roles.appended" }]);
+  });
+});

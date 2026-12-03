@@ -3047,6 +3047,8 @@ impl Workflows {
             generation: wf.generation,
             inputs,
             brief_extra: extra,
+            repo_path: wf.params["repo_path"].as_str().map(PathBuf::from),
+            issue_is_bug: crate::role_prompts::issue_is_bug(&wf.params),
         })
     }
 
@@ -3827,6 +3829,11 @@ impl Workflows {
                 get(crate::ux_design::STAGE_ID)?,
             ))
         })?;
+        let role_prompt = self.stage_role_prompt(
+            wf.params["repo_path"].as_str().map(std::path::Path::new),
+            stage_id,
+            crate::role_prompts::issue_is_bug(&wf.params),
+        )?;
         let implement = |phase: ImplementPhase,
                          diagnosis: Option<Value>,
                          attempt: u32|
@@ -3846,6 +3853,7 @@ impl Workflows {
                     design_brief: design_brief.clone(),
                     diagnosis,
                     attempt,
+                    role_prompt: role_prompt.clone(),
                 })
                 .map_err(|e| {
                     WorkflowError::coded(

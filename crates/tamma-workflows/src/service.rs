@@ -260,6 +260,8 @@ pub struct Workflows {
     /// Projects and threads for the hand-off tools (installed by the host).
     pub(crate) project_host: Mutex<Option<Arc<dyn crate::handoff::ProjectHost>>>,
     pub(crate) project_config: Mutex<Option<ProjectConfig>>,
+    /// Resolves a stage's SaaS role+action prompt (installed by the host).
+    pub(crate) role_prompts: Mutex<Option<crate::role_prompts::RolePromptSource>>,
     kicker: Mutex<Option<Kicker>>,
     peer_waker: Mutex<Option<PeerWaker>>,
     pub(crate) cloud: std::sync::OnceLock<Arc<dyn CloudPlanner>>,
@@ -295,6 +297,7 @@ impl Workflows {
             driving: Mutex::new(HashMap::new()),
             drive_done: Condvar::new(),
             project_config: Mutex::new(None),
+            role_prompts: Mutex::new(None),
             project_folder: Mutex::new(None),
             registered_project: Mutex::new(None),
             project_repos: Mutex::new(None),
@@ -369,6 +372,29 @@ impl Workflows {
 
     pub fn set_project_config(&self, resolve: ProjectConfig) {
         *lock(&self.project_config) = Some(resolve);
+    }
+
+    /// Where stages read their SaaS role+action prompts (the config catalog's layers).
+    pub fn set_role_prompts(&self, source: crate::role_prompts::RolePromptSource) {
+        *lock(&self.role_prompts) = Some(source);
+    }
+
+    /// The rendered role+action prompt for a stage, or `None` when the stage has no entry in
+    /// the stage map or no source is installed. A source that cannot resolve the entry fails
+    /// the step loudly.
+    pub(crate) fn stage_role_prompt(
+        &self,
+        repo: Option<&std::path::Path>,
+        stage_id: &str,
+        bug: bool,
+    ) -> Result<Option<String>> {
+        let Some(entry) = crate::role_prompts::stage_prompt(stage_id, bug) else {
+            return Ok(None);
+        };
+        let Some(source) = lock(&self.role_prompts).clone() else {
+            return Ok(None);
+        };
+        source(repo, entry.role, entry.action).map(Some)
     }
 
     /// Where Tamma's `providers.limits` tool reads account limits.

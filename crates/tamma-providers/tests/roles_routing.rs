@@ -923,6 +923,9 @@ fn a_chain_without_a_role_never_outranks_a_ranking() {
     let (factory, hub, _events) = open(dir.path());
     add(&factory, &hub, "acct-a", "claude", &["opus"]);
     add(&factory, &hub, "acct-b", "codex", &["gpt"]);
+    // As on the Roles page: the view (which checks who is signed in), then the save. Both
+    // accounts were offered; acct-b was left out of Chat on purpose.
+    let _ = hub.roles(spec(json!({})));
     hub.set_roles(spec(json!({"roles": [
         {"role": "chat", "entries": [{"instance_id": "acct-a", "model": "opus"}]}
     ]})))

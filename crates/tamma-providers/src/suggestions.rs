@@ -1,0 +1,680 @@
+//! Suggested rankings for each kind of work, from the signed-in accounts only.
+//!
+//! The rule table (`roles/suggestions.json`, shipped with the app; nothing is fetched) lists,
+//! for each work role, the model families that suit it best first, each with a one-line
+//! reason. A family matches an account's model once the model is resolved through the price
+//! table ([`Pricing::resolve`], aliases included), so `opus` and `claude-opus-5-5` are the same
+//! family, exactly as they are priced.
+//!
+//! For each role:
+//! - Only models an account lists count; an account's default (an empty model) is never a
+//!   candidate, and a provider with no signed-in account never appears (the caller passes the
+//!   signed-in accounts only).
+//! - The first family with a candidate wins. Among accounts offering it, the one carrying the
+//!   fewest roles so far goes first, so several accounts of one vendor share the work (Chat is
+//!   placed before Developer, so the two land on different accounts when they can).
+//! - Fallbacks follow: the same model on the vendor's other accounts, then the other matching
+//!   families (best fit first), then every other listed model, cheapest first.
+//! - The reviewer is ordered by the review-identity rule ([`crate::roles`]) against the
+//!   developer's first entry: a different vendor first, else a different model on another
+//!   account. The developer's own account and model is never suggested to review. The
+//!   developer is the saved one when the person saved a developer ranking, else the suggested
+//!   one, else the signed-in fallback's first account on its default model. When nothing in
+//!   the table fits the reviewer, the signed-in accounts are ordered the same way.
+//! - A role nothing in the table matches gets no specific suggestion (empty `entries`); the
+//!   caller falls back to the signed-in order.
+//!
+//! A suggestion never changes a saved ranking: the Roles page shows it and the person applies
+//! it.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
+
+use serde::{Deserialize, Serialize};
+
+use crate::error::HubError;
+use crate::pricing::{normalize_model, Pricing};
+use crate::registry::ProviderInstance;
+use crate::roles::{class_of, Author, WORK_ROLES};
+
+/// The shipped rule table (`roles/suggestions.json`).
+pub const TABLE_JSON: &str = include_str!("../roles/suggestions.json");
+
+/// The order roles are suggested in: Chat before Developer (they go on different accounts),
+/// Developer before Reviewer (the reviewer is chosen against the developer).
+const ROLE_ORDER: &[&str] = &[
+    "chat",
+    "developer",
+    "reviewer",
+    "architect",
+    "lead",
+    "tester",
+    "writer",
+    "ux_designer",
+];
+
+/// One model family: exact price-table ids and / or id prefixes.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct Family {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub prefixes: Vec<String>,
+    pub reason: String,
+}
+
+impl Family {
+    fn matches(&self, resolved: &str) -> bool {
+        self.models.iter().any(|m| m.eq_ignore_ascii_case(resolved))
+            || self
+                .prefixes
+                .iter()
+                .any(|p| resolved.starts_with(&p.to_ascii_lowercase()))
+    }
+}
+
+/// How a role orders its families.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Order {
+    /// As listed (the listed order is the vendor preference).
+    Listed,
+    /// Cheapest good fit first, by output price; ties keep the listed order.
+    Cheapest,
+}
+
+/// A family named by a role, with the role's own reason when it has one.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RolePick {
+    pub family: String,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RoleRule {
+    pub order: Order,
+    pub picks: Vec<RolePick>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuggestionTable {
+    pub version: String,
+    pub families: Vec<Family>,
+    pub roles: BTreeMap<String, RoleRule>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum PickRaw {
+    Id(String),
+    WithReason {
+        family: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
+}
+
+#[derive(Deserialize)]
+struct RoleRaw {
+    order: Order,
+    families: Vec<PickRaw>,
+}
+
+#[derive(Deserialize)]
+struct TableRaw {
+    version: String,
+    families: Vec<Family>,
+    roles: BTreeMap<String, RoleRaw>,
+}
+
+impl SuggestionTable {
+    /// Parses and checks a table: every family a role names exists.
+    pub fn parse(json: &str) -> Result<Self, HubError> {
+        let raw: TableRaw = serde_json::from_str(json)
+            .map_err(|e| HubError::invalid(format!("suggestions.json: {e}")))?;
+        let mut roles = BTreeMap::new();
+        for (role, r) in raw.roles {
+            let picks: Vec<RolePick> = r
+                .families
+                .into_iter()
+                .map(|p| match p {
+                    PickRaw::Id(family) => RolePick {
+                        family,
+                        reason: None,
+                    },
+                    PickRaw::WithReason { family, reason } => RolePick { family, reason },
+                })
+                .collect();
+            if let Some(missing) = picks
+                .iter()
+                .find(|p| !raw.families.iter().any(|f| f.id == p.family))
+            {
+                return Err(HubError::invalid(format!(
+                    "suggestions.json: role `{role}` names unknown family `{}`",
+                    missing.family
+                )));
+            }
+            roles.insert(
+                role,
+                RoleRule {
+                    order: r.order,
+                    picks,
+                },
+            );
+        }
+        Ok(SuggestionTable {
+            version: raw.version,
+            families: raw.families,
+            roles,
+        })
+    }
+
+    /// The table shipped with the app.
+    #[allow(clippy::expect_used)]
+    pub fn shipped() -> &'static Self {
+        static TABLE: OnceLock<SuggestionTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            // Checked by the `shipped_table_*` tests: a broken table never ships.
+            SuggestionTable::parse(TABLE_JSON).expect("the shipped suggestions.json parses")
+        })
+    }
+
+    fn family(&self, id: &str) -> Option<&Family> {
+        self.families.iter().find(|f| f.id == id)
+    }
+}
+
+/// One entry of a suggested ranking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SuggestedEntry {
+    pub instance_id: String,
+    pub model: String,
+}
+
+/// What is suggested for one role. `family` is `None` when nothing in the table matched the
+/// first entry ("no specific suggestion").
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct Suggestion {
+    pub entries: Vec<SuggestedEntry>,
+    pub family: Option<String>,
+    pub label: Option<String>,
+    pub reason: Option<String>,
+}
+
+/// A listed model on a signed-in account.
+struct Candidate<'a> {
+    account: &'a ProviderInstance,
+    /// The account's position in the signed-in order.
+    rank: usize,
+    model: String,
+    /// The model as the price table names it (aliases resolved), else its normalized id.
+    resolved: String,
+    /// Output price, USD per million tokens, when known.
+    output: Option<f64>,
+}
+
+impl Candidate<'_> {
+    fn entry(&self) -> SuggestedEntry {
+        SuggestedEntry {
+            instance_id: self.account.instance_id.to_string(),
+            model: self.model.clone(),
+        }
+    }
+
+    /// Cheaper first; an unknown price after every known one.
+    fn price_key(&self) -> u64 {
+        self.output
+            .filter(|p| p.is_finite() && *p >= 0.0)
+            .map_or(u64::MAX, |p| (p * 1_000_000.0).round() as u64)
+    }
+}
+
+fn candidates<'a>(accounts: &'a [ProviderInstance], pricing: &Pricing) -> Vec<Candidate<'a>> {
+    let mut out: Vec<Candidate<'a>> = Vec::new();
+    for (rank, account) in accounts.iter().enumerate() {
+        for model in &account.models {
+            if model.trim().is_empty() {
+                continue;
+            }
+            let price = pricing.resolve(model);
+            let resolved = price
+                .as_ref()
+                .map_or_else(|| normalize_model(model), |p| p.model.to_ascii_lowercase());
+            // `opus` and `claude-opus-5-5` on one account are one model: keep the first listed.
+            if out.iter().any(|c| c.rank == rank && c.resolved == resolved) {
+                continue;
+            }
+            out.push(Candidate {
+                account,
+                rank,
+                model: model.clone(),
+                resolved,
+                output: price.and_then(|p| p.prices.output),
+            });
+        }
+    }
+    out
+}
+
+/// The developer the reviewer is checked against: an account and the model it runs (empty:
+/// the account's default).
+#[derive(Debug, Clone, Copy)]
+pub struct Developer<'a> {
+    pub account: &'a ProviderInstance,
+    pub model: &'a str,
+}
+
+/// `model` as the price table names it (aliases resolved), the account's default for an
+/// empty model, else its normalized id: two spellings of one model compare equal.
+pub(crate) fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &str) -> String {
+    let model = if model.trim().is_empty() {
+        account.default_model.as_deref().unwrap_or_default()
+    } else {
+        model
+    };
+    if model.trim().is_empty() {
+        return String::new();
+    }
+    pricing
+        .resolve(model)
+        .map_or_else(|| normalize_model(model), |p| p.model.to_ascii_lowercase())
+}
+
+/// Whether `account` on `model` is the developer's own account and model.
+fn is_developer(
+    pricing: &Pricing,
+    dev: &Developer<'_>,
+    account: &ProviderInstance,
+    model: &str,
+) -> bool {
+    account.instance_id.fold_key() == dev.account.instance_id.fold_key()
+        && canonical(pricing, account, model) == canonical(pricing, dev.account, dev.model)
+}
+
+/// Suggested rankings for every work role from `accounts` (signed in, in their preferred
+/// order). Roles the table does not match get an empty suggestion, except the reviewer, which
+/// then gets the signed-in accounts ordered against the developer.
+///
+/// `saved_developer`: the first entry of the person's saved developer ranking, when there is
+/// one; the reviewer is checked against it instead of the suggested developer.
+pub fn suggest(
+    table: &SuggestionTable,
+    accounts: &[ProviderInstance],
+    pricing: &Pricing,
+    saved_developer: Option<Developer<'_>>,
+) -> BTreeMap<String, Suggestion> {
+    let cands = candidates(accounts, pricing);
+    // Roles placed on each account so far (by its signed-in rank).
+    let mut load: HashMap<usize, usize> = HashMap::new();
+    // The suggested developer: its pick, else the signed-in fallback's first account on its
+    // default model (what the caller shows when nothing in the table fits).
+    let mut developer: Option<Developer<'_>> = None;
+    let mut out = BTreeMap::new();
+    let roles = ROLE_ORDER
+        .iter()
+        .copied()
+        .chain(WORK_ROLES.iter().map(|w| w.id))
+        .filter(|r| table.roles.contains_key(*r));
+    let mut done: Vec<&str> = Vec::new();
+    for role in roles {
+        if done.contains(&role) {
+            continue;
+        }
+        done.push(role);
+        let Some(rule) = table.roles.get(role) else {
+            continue;
+        };
+        let (mut order, any) = rank_role(table, rule, &cands, &load);
+        let reviewer_of = (role == "reviewer")
+            .then(|| saved_developer.or(developer))
+            .flatten();
+        if let Some(dev) = &reviewer_of {
+            // Never the developer's own account and model.
+            order.retain(|&i| !is_developer(pricing, dev, cands[i].account, &cands[i].model));
+            let author = [Author {
+                account: dev.account,
+                model: canonical(pricing, dev.account, dev.model),
+            }];
+            let same_account = |a: &ProviderInstance| {
+                a.instance_id.fold_key() == dev.account.instance_id.fold_key()
+            };
+            order.sort_by_key(|&i| {
+                let c = &cands[i];
+                (
+                    class_of(c.account, &c.resolved, &author),
+                    same_account(c.account),
+                )
+            });
+        }
+        let first = order.first().copied();
+        let pick = first.and_then(|i| fit(table, rule, &cands[i]));
+        if let Some(i) = first {
+            if pick.is_some() {
+                *load.entry(cands[i].rank).or_default() += 1;
+                if role == "developer" {
+                    developer = Some(Developer {
+                        account: cands[i].account,
+                        model: &cands[i].model,
+                    });
+                }
+            }
+        }
+        if role == "developer" && pick.is_none() {
+            developer = accounts
+                .first()
+                .map(|account| Developer { account, model: "" });
+        }
+        if order.is_empty() || !any {
+            if let Some(dev) = &reviewer_of {
+                // Nothing listed fits: the signed-in accounts on their defaults, ordered
+                // against the developer, never its own account and model while another exists.
+                out.insert(role.to_owned(), reviewer_fallback(pricing, accounts, dev));
+                continue;
+            }
+        }
+        let suggestion = match pick {
+            // Nothing in the table fits any signed-in model: the caller's signed-in order.
+            None if !any => Suggestion::default(),
+            // The first entry fits no family (a reviewer from another vendor the table does
+            // not name): the order stands, without a specific suggestion.
+            None => Suggestion {
+                entries: order.iter().map(|&i| cands[i].entry()).collect(),
+                ..Suggestion::default()
+            },
+            Some((index, family)) => Suggestion {
+                entries: order.iter().map(|&i| cands[i].entry()).collect(),
+                family: Some(family.id.clone()),
+                label: Some(family.label.clone()),
+                reason: Some(
+                    rule.picks[index]
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| family.reason.clone()),
+                ),
+            },
+        };
+        out.insert(role.to_owned(), suggestion);
+    }
+    out
+}
+
+/// The reviewer's suggestion when no listed model is left: every signed-in account on its
+/// default model, a different vendor than the developer first, then another account of the
+/// developer's vendor. The developer's own account and model only when nothing else is
+/// signed in.
+fn reviewer_fallback(
+    pricing: &Pricing,
+    accounts: &[ProviderInstance],
+    dev: &Developer<'_>,
+) -> Suggestion {
+    let author = [Author {
+        account: dev.account,
+        model: canonical(pricing, dev.account, dev.model),
+    }];
+    let mut order: Vec<(usize, &ProviderInstance)> = accounts.iter().enumerate().collect();
+    if order
+        .iter()
+        .any(|(_, a)| !is_developer(pricing, dev, a, ""))
+    {
+        order.retain(|(_, a)| !is_developer(pricing, dev, a, ""));
+    }
+    order.sort_by_key(|&(rank, a)| {
+        (
+            class_of(a, &canonical(pricing, a, ""), &author),
+            a.instance_id.fold_key() == dev.account.instance_id.fold_key(),
+            rank,
+        )
+    });
+    Suggestion {
+        entries: order
+            .into_iter()
+            .map(|(_, a)| SuggestedEntry {
+                instance_id: a.instance_id.to_string(),
+                model: String::new(),
+            })
+            .collect(),
+        ..Suggestion::default()
+    }
+}
+
+/// The role's family (its position in the role's list) that `c` belongs to.
+fn fit<'t>(
+    table: &'t SuggestionTable,
+    rule: &RoleRule,
+    c: &Candidate<'_>,
+) -> Option<(usize, &'t Family)> {
+    rule.picks.iter().enumerate().find_map(|(i, p)| {
+        table
+            .family(&p.family)
+            .filter(|f| f.matches(&c.resolved))
+            .map(|f| (i, f))
+    })
+}
+
+/// Every candidate in suggested order (indices into `cands`), and whether any matched.
+fn rank_role(
+    table: &SuggestionTable,
+    rule: &RoleRule,
+    cands: &[Candidate<'_>],
+    load: &HashMap<usize, usize>,
+) -> (Vec<usize>, bool) {
+    let mut matched: Vec<(usize, usize)> = cands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| fit(table, rule, c).map(|(f, _)| (i, f)))
+        .collect();
+    let load_of = |i: usize| load.get(&cands[i].rank).copied().unwrap_or(0);
+    matched.sort_by_key(|&(i, f)| {
+        let family_key = match rule.order {
+            Order::Listed => (0, f),
+            Order::Cheapest => (cands[i].price_key(), f),
+        };
+        (family_key, load_of(i), cands[i].rank, i)
+    });
+    let mut order: Vec<usize> = Vec::with_capacity(cands.len());
+    if let Some(&(first, _)) = matched.first() {
+        order.push(first);
+        // The same model on the vendor's other accounts shares the quota first.
+        let mut same: Vec<usize> = (0..cands.len())
+            .filter(|&i| i != first && cands[i].resolved == cands[first].resolved)
+            .collect();
+        same.sort_by_key(|&i| (load_of(i), cands[i].rank));
+        order.extend(same);
+    }
+    for &(i, _) in &matched {
+        if !order.contains(&i) {
+            order.push(i);
+        }
+    }
+    let any = !matched.is_empty();
+    let mut rest: Vec<usize> = (0..cands.len()).filter(|i| !order.contains(i)).collect();
+    rest.sort_by_key(|&i| (cands[i].price_key(), cands[i].rank, i));
+    order.extend(rest);
+    (order, any)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shipped_table_parses_and_covers_every_work_role() {
+        let table = SuggestionTable::parse(TABLE_JSON).unwrap();
+        for work in WORK_ROLES {
+            let rule = table.roles.get(work.id);
+            assert!(rule.is_some_and(|r| !r.picks.is_empty()), "{}", work.id);
+        }
+        for role in table.roles.keys() {
+            assert!(
+                WORK_ROLES.iter().any(|w| w.id == role),
+                "`{role}` is not a work role"
+            );
+        }
+        for f in &table.families {
+            assert!(!f.reason.trim().is_empty(), "{} has a reason", f.id);
+        }
+    }
+
+    #[test]
+    fn shipped_table_names_only_models_the_price_table_knows() {
+        let table = SuggestionTable::parse(TABLE_JSON).unwrap();
+        let pricing = Pricing::shipped();
+        for f in &table.families {
+            for m in &f.models {
+                let price = pricing.resolve(m);
+                assert_eq!(
+                    price.map(|p| p.model),
+                    Some(m.clone()),
+                    "{}: `{m}` is a price-table id",
+                    f.id
+                );
+            }
+            for p in &f.prefixes {
+                assert!(
+                    pricing
+                        .table()
+                        .models
+                        .iter()
+                        .any(|m| m.model.starts_with(p.as_str())),
+                    "{}: prefix `{p}` matches a priced model",
+                    f.id
+                );
+            }
+        }
+    }
+
+    fn account(id: &str, driver: &str, models: &[&str], default: Option<&str>) -> ProviderInstance {
+        let mut reg = crate::registry::Registry::default();
+        let mut inst = reg
+            .create(
+                crate::registry::InstanceSpec {
+                    instance_id: id.into(),
+                    driver: driver.into(),
+                    ..crate::registry::InstanceSpec::default()
+                },
+                0,
+            )
+            .unwrap()
+            .clone();
+        inst.models = models.iter().map(|m| (*m).to_owned()).collect();
+        inst.default_model = default.map(str::to_owned);
+        inst
+    }
+
+    fn pairs(s: &Suggestion) -> Vec<(&str, &str)> {
+        s.entries
+            .iter()
+            .map(|e| (e.instance_id.as_str(), e.model.as_str()))
+            .collect()
+    }
+
+    /// The developer takes the only listed model, so none is left for the reviewer: the
+    /// signed-in accounts follow, another vendor first, never the developer's own.
+    #[test]
+    fn a_reviewer_with_no_listed_model_left_falls_back_to_another_vendor_first() {
+        let accounts = [
+            account("claude", "claude", &["opus"], Some("opus")),
+            account("codex", "codex", &[], None),
+        ];
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            None,
+        );
+        assert_eq!(pairs(&out["developer"]), [("claude", "opus")]);
+        assert_eq!(pairs(&out["reviewer"]), [("codex", "")]);
+        assert_eq!(out["reviewer"].family, None);
+    }
+
+    /// With only the developer's account signed in, its default is all there is.
+    #[test]
+    fn a_lone_account_still_gets_a_reviewer_fallback() {
+        let accounts = [account("claude", "claude", &["opus"], Some("opus"))];
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            None,
+        );
+        assert_eq!(pairs(&out["reviewer"]), [("claude", "")]);
+    }
+
+    /// A developer on its default model is compared as that model: a different model on its
+    /// account goes before the same model on another account, in the list and the fallback.
+    #[test]
+    fn a_developer_on_its_default_model_is_compared_as_that_model() {
+        let accounts = [
+            account("claude-1", "claude", &["opus", "fable"], Some("opus")),
+            account("claude-2", "claude", &["opus"], None),
+        ];
+        let saved = Developer {
+            account: &accounts[0],
+            model: "",
+        };
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            Some(saved),
+        );
+        let reviewer = pairs(&out["reviewer"]);
+        assert_eq!(reviewer[0], ("claude-1", "fable"), "{reviewer:?}");
+        assert!(out["reviewer"].family.is_some());
+
+        let defaults = [
+            account("claude-1", "claude", &[], Some("opus")),
+            account("claude-2", "claude", &[], Some("opus")),
+            account("claude-3", "claude", &[], Some("fable")),
+        ];
+        let saved = Developer {
+            account: &defaults[0],
+            model: "",
+        };
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &defaults,
+            &Pricing::shipped(),
+            Some(saved),
+        );
+        assert_eq!(
+            pairs(&out["reviewer"]),
+            [("claude-3", ""), ("claude-2", "")],
+            "a different default before the same one"
+        );
+    }
+
+    /// An alias of the saved developer's model is the same model: it never reviews.
+    #[test]
+    fn the_saved_developer_is_compared_after_aliases() {
+        let accounts = [
+            account("claude", "claude", &["claude-opus-5-5", "fable"], None),
+            account("claude-2", "claude", &["opus"], None),
+        ];
+        let saved = Developer {
+            account: &accounts[0],
+            model: "opus",
+        };
+        let out = suggest(
+            SuggestionTable::shipped(),
+            &accounts,
+            &Pricing::shipped(),
+            Some(saved),
+        );
+        let reviewer = pairs(&out["reviewer"]);
+        assert!(
+            !reviewer.contains(&("claude", "claude-opus-5-5")),
+            "{reviewer:?}"
+        );
+        // A different model before the same model on another account.
+        assert_eq!(reviewer[0], ("claude", "fable"), "{reviewer:?}");
+    }
+
+    #[test]
+    fn a_role_naming_an_unknown_family_is_refused() {
+        let json = r#"{"version": "x", "families": [], "roles": {"chat": {"order": "listed", "families": ["nope"]}}}"#;
+        assert!(SuggestionTable::parse(json).is_err());
+    }
+}

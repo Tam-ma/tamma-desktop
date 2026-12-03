@@ -39,6 +39,26 @@ function lineToRow(l: DiffLine): Record<string, unknown> {
   return { kind: l.kind === "add" ? "add" : l.kind === "del" ? "delete" : "context", old_line: l.oldNo, new_line: l.newNo, text: l.text };
 }
 
+interface DemoPrompt { role: string; action: string; body: string; stages: string[] }
+const DEMO_PROMPT_COMMIT = "98f49c762dc363f56b204a7af06128138c36603e";
+const demoPrompt = (role: string, action: string, stages: string[], text: string): DemoPrompt => ({
+  role,
+  action,
+  stages,
+  body: `---\nvariables: role\nmaxTokens: 8192\nversion: 1\n---\n${text}\n`,
+});
+const DEMO_PROMPTS: readonly DemoPrompt[] = [
+  demoPrompt("product_owner", "triage-intake", ["triage"], "You are a {{role}} triaging an incoming request."),
+  demoPrompt("architect", "plan-system-design", ["plan"], "You are a {{role}} designing the change."),
+  demoPrompt("tester", "write-tests", ["test"], "You are a {{role}} writing tests."),
+  demoPrompt("developer", "implement-feature", ["implement"], "You are a {{role}} implementing a feature."),
+  demoPrompt("developer", "implement-fix", ["implement"], "You are a {{role}} implementing a bug fix."),
+  demoPrompt("senior_developer", "code-review", ["review"], "You are a {{role}} reviewing a change."),
+  demoPrompt("tech_writer", "write-user-docs", ["docs"], "You are a {{role}} writing user docs."),
+  demoPrompt("product_owner", "review-acceptance", ["accept"], "You are a {{role}} checking acceptance."),
+  demoPrompt("developer", "_system", [], "You are an expert software developer."),
+];
+
 export class DemoOps {
   private terminals: DemoTerminal[] = [];
   private nextTerm = 1;
@@ -52,6 +72,10 @@ export class DemoOps {
   private generation = 4;
   private answerSeqCounter = 0;
   private localConfig = new Map<string, unknown>();
+  /** Settings → Agents → Prompts: your own prompt edits (user layer), by `role/action`. */
+  private promptEdits = new Map<string, string>();
+  /** Per-project prompt edits Tamma keeps in its own settings, by `repo\0role/action`. */
+  private projectPromptEdits = new Map<string, string>();
   private decisionKeyPresent = false;
   private decisionKeyLast4: string | null = null;
   private rankings: { role: string; entries: import("../../lib/ipc/daemon-ops").SettingsEntry[] }[] = [];
@@ -343,6 +367,26 @@ export class DemoOps {
         return op.json ? {valid:true, diagnostics:[]} : validateDemoToml(op.content);
       case "config_provenance":
         return demoProvenance(op.path);
+      case "config_prompts":
+        return { repository: "Tam-ma/tamma", commit: DEMO_PROMPT_COMMIT, prompts: DEMO_PROMPTS.map((p) => this.promptEntry(p, op.repo_path)), stages: [] };
+      case "config_prompt_set": {
+        const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
+        if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
+        if (op.scope === "project") {
+          if (!op.repo_path) throw new Error("scope `project` needs repo_path");
+          this.projectPromptEdits.set(`${op.repo_path}\0${op.role}/${op.action}`, op.body);
+        } else this.promptEdits.set(`${op.role}/${op.action}`, op.body);
+        return this.promptEntry(p, op.repo_path);
+      }
+      case "config_prompt_reset": {
+        const p = DEMO_PROMPTS.find((x) => x.role === op.role && x.action === op.action);
+        if (!p) throw new Error(`unknown prompt ${op.role}/${op.action}`);
+        if (op.scope === "project") {
+          if (!op.repo_path) throw new Error("scope `project` needs repo_path");
+          this.projectPromptEdits.delete(`${op.repo_path}\0${op.role}/${op.action}`);
+        } else this.promptEdits.delete(`${op.role}/${op.action}`);
+        return this.promptEntry(p, op.repo_path);
+      }
       case "config_set_local": {
         this.localConfig.set(op.path, op.value);
         return { applied: true, scope: op.scope ?? "local", generation: this.generation, digest: "sha256:demo", provenance: [], diagnostics: [] };
@@ -498,6 +542,24 @@ export class DemoOps {
           ? { valid: true, status: "valid" }
           : { valid: false, status: "missing" };
     }
+  }
+
+  private promptEntry(p: DemoPrompt, repo?: string): Record<string, unknown> {
+    const key = `${p.role}/${p.action}`;
+    const edit = this.promptEdits.get(key);
+    const projectEdit = repo ? this.projectPromptEdits.get(`${repo}\0${key}`) : undefined;
+    return {
+      role: p.role,
+      action: p.action,
+      key: `roles/${key}`,
+      source: projectEdit !== undefined ? "project" : edit !== undefined ? "user" : "builtin",
+      body: projectEdit ?? edit ?? p.body,
+      builtin_body: p.body,
+      user_override: edit !== undefined,
+      project_override: projectEdit !== undefined,
+      front_matter: { variables: ["role"], maxTokens: 8192, version: 1 },
+      stages: p.stages,
+    };
   }
 
   private decisionView(d: LawhDecision): Record<string, unknown> {
