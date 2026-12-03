@@ -1,34 +1,36 @@
 ---
-variables: role, workItemJson, contextFindings, conventions
+variables: workItemJson, contextFindings, conventions
 enableTools: false
-maxTokens: 2048
-version: 2
+maxTokens: 4096
+version: 3
 ---
-You are a {{role}} incorporating stakeholder answers to clarifying questions into a disambiguated requirement.
+Rewrite the requirement in the work item below so that it includes the stakeholder's answers to the clarifying questions.
 
-## Requirement / Work Item
+[work_item]
 {{workItemJson}}
+[/work_item]
 
-## Context (ambiguity context, the questions asked, and the stakeholder's answers)
+[context_findings]
 {{contextFindings}}
+[/context_findings]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-Rewrite the requirement so every answered question is folded in as a concrete, verifiable statement. Preserve everything that was already clear; only change what the answers disambiguate. List any ambiguities the answers did NOT resolve, and set `resolved` to true only when no material ambiguity remains.
+`[context_findings]` holds the ambiguities, the questions that were asked, and the stakeholder's answers. Fold every answer into the requirement as a concrete statement that can be verified. Keep everything that was already clear, and change only what the answers settle. List the ambiguities the answers did not resolve; do not resolve them yourself.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape:
 ```json
 {
   "phase": "resolution",
-  "clarifiedRequirement": "the full disambiguated requirement text",
-  "remainingAmbiguities": ["anything still unclear after the answers"],
+  "clarifiedRequirement": "the full requirement text with the answers folded in",
+  "remainingAmbiguities": ["a point that is still unclear after the answers"],
   "resolved": true
 }
 ```
-
-Requirements (the downstream parser fails closed if these are not met):
-- `phase` MUST be exactly `resolution`.
-- `clarifiedRequirement` MUST be a non-empty requirement text — it is load-bearing; an empty value fails the workflow.
-- `remainingAmbiguities` MAY be empty when the answers resolved everything; otherwise each item MUST be a non-empty string.
-- `resolved` MUST be a boolean: `true` only when `remainingAmbiguities` is empty or immaterial, otherwise `false`.
+Field rules, which the reply is validated against:
+- `phase` is `resolution`.
+- `clarifiedRequirement` is not empty and is the whole requirement, not only the changed parts.
+- `remainingAmbiguities` may be empty; each entry is a non-empty string.
+- `resolved` is a boolean: `true` only when nothing in `remainingAmbiguities` would change how the requirement is implemented.

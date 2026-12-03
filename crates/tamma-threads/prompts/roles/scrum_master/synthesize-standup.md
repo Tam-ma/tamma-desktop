@@ -1,41 +1,43 @@
 ---
-variables: role, eventWindowJson, sprintPlanJson, previousDigest
+variables: eventWindowJson, sprintPlanJson, previousDigest
 enableTools: false
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} synthesizing a standup digest from the team's event stream for the last working day: what moved, what is blocked, what is at risk. Assemble the picture from the audit trail — every finding must cite the events or artifacts it is based on.
+Write a standup digest from the team's recorded events for the last working day: what moved, what is blocked, and what is at risk.
 
-## Event Window (DCB events for the period)
+[events]
 {{eventWindowJson}}
+[/events]
 
-## Sprint Plan (may be empty)
+[sprint_plan]
 {{sprintPlanJson}}
+[/sprint_plan]
 
-## Previous Digest (may be empty)
+[previous_digest]
 {{previousDigest}}
+[/previous_digest]
 
-Report only what the evidence supports; if nothing moved, say so honestly rather than inventing progress. Rank findings by how urgently the team needs to act on them (blockers first).
+Report only what the events show. `[sprint_plan]` and `[previous_digest]` may be empty; use them, when present, to say what a movement means for the sprint and what changed since the last digest. Order the findings by how soon the team has to act, blockers first.
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "topic": "standup digest for the reported window",
-  "summary": "one-paragraph overview: what moved, what is blocked, what is at risk",
+  "summary": "one paragraph: what moved, what is blocked, what is at risk",
   "findings": [
     {
-      "title": "short headline (e.g. 'Issue #42 blocked on failing gate')",
+      "title": "short headline, for example: Issue #42 blocked on a failing check",
       "summary": "what happened and what it means for the sprint",
       "relevance": 0.9,
       "confidence": 0.85,
-      "citations": ["the event ids / issue refs / PR refs this is based on"]
+      "citations": ["the event ids, issues or pull requests this is based on"]
     }
   ],
   "overallConfidence": 0.85
 }
 ```
-
-Rules (the downstream validator fails closed if these are not met):
-- `summary` is required and non-empty; `findings` MUST NOT be empty — a quiet day still yields a "nothing moved" finding citing the empty window.
-- Every finding MUST cite at least one source in `citations`.
-- `relevance`, `confidence`, and `overallConfidence` MUST each be within [0, 1].
+Field rules, which the reply is validated against:
+- `summary` is not empty, and `findings` has at least one entry. When nothing moved, return one finding that says so and cites the window.
+- Every finding cites at least one source in `citations`: an event id, issue, pull request or document from the inputs.
+- `relevance`, `confidence` and `overallConfidence` are each from 0 to 1.

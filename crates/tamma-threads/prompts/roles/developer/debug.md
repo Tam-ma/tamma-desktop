@@ -1,45 +1,51 @@
 ---
-variables: role, errorContext, stackTrace, relevantCode, conventions, recentChanges
+variables: errorContext, stackTrace, relevantCode, recentChanges, conventions
 enableTools: true
 maxTokens: 8192
-version: 1
+version: 2
 ---
-You are a {{role}} debugging a failure in code you are responsible for.
+Diagnose the failure below and specify its fix.
 
-## Error Context
+[error_context]
 {{errorContext}}
+[/error_context]
 
-## Stack Trace
+[stack_trace]
 {{stackTrace}}
+[/stack_trace]
 
-## Relevant Code
+[relevant_code]
 {{relevantCode}}
+[/relevant_code]
 
-## Conventions
-{{conventions}}
-
-## Recent Changes
+[recent_changes]
 {{recentChanges}}
+[/recent_changes]
 
-Use the stack trace and recent changes to reconstruct how the failure happens before proposing a fix. Identify the root cause (not just the symptom) and provide the minimal fix that addresses it.
+[conventions]
+{{conventions}}
+[/conventions]
 
-Output as JSON:
+Use the stack trace and the recent changes to reconstruct how the failure happens before you propose a fix. Name the root cause, not the symptom, and the smallest fix that removes it. Read the code with your tools when the inputs do not show enough.
+
+Reply with one JSON object of this shape:
 ```json
 {
   "diagnosis": {
-    "error": "...",
-    "rootCause": "...",
-    "affectedFiles": ["..."],
-    "fixStrategy": "...",
+    "error": "the failure as observed",
+    "rootCause": "the defect that produces it, with file and line",
+    "affectedFiles": ["path/from/repo/root"],
+    "fixStrategy": "the approach of the fix",
     "confidence": "high|medium|low"
   },
   "fix": {
-    "files": [{"path": "...", "changes": "..."}]
+    "files": [{"path": "path/from/repo/root", "changes": "the change to make in this file"}]
   },
   "verification": {
-    "commands": ["..."],
-    "expectedOutput": "...",
-    "edgeCases": ["..."]
+    "commands": ["a command that shows the fix works"],
+    "expectedOutput": "what that command prints when the fix works",
+    "edgeCases": ["a related case the fix also has to handle"]
   }
 }
 ```
+`verification` lists commands to run; do not present them as already run unless you ran them. When the inputs do not let you find the root cause, set `confidence` to `low`, leave `fix.files` empty, and say in `fixStrategy` what you need to see.

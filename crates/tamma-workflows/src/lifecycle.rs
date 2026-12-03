@@ -164,6 +164,14 @@ struct RunContext {
     /// The person's code-review verdict (`{verdict, feedback, by}`), already decided.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     user_verdict: Option<Value>,
+    /// Rounds started by answering a producer's question ([`LifecycleOutcome::NeedsPerson`]).
+    /// They advance `round` (so turn ids stay unique) but do not spend the review budget.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    needs_person_rounds: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone)]
@@ -682,6 +690,7 @@ impl Workflows {
                 &spec.stage_id,
                 ctx.issue_is_bug,
             )?,
+            may_ask_person: true,
         };
         let output = if let Some(body) = user_code_review(ctx, spec, &run) {
             // The person is the code reviewer: no AI turn. Their accept / reject at the
@@ -725,6 +734,21 @@ impl Workflows {
         let limits = self.cfg.limits.clone();
         let mut ux_failure = None;
         let escalated = self.tx(|tx| {
+            // A stop reply ("the inputs are not enough" / "a person has to decide") is a
+            // question for the person, not an invalid document: no repair round.
+            if let Some(question) = body.as_ref().and_then(crate::ports::needs_person) {
+                op_annotate(tx, &op_id, &[], None)?;
+                self.escalate(
+                    tx,
+                    ctx,
+                    spec,
+                    &mut run,
+                    LifecycleOutcome::NeedsPerson,
+                    json!({"question": question}),
+                    &now,
+                )?;
+                return Ok(true);
+            }
             let report = match &body {
                 Some(b) => validate_body(spec.document_type, b, &spec.refs),
                 None => ValidationReport::from_violations(vec![output_violation()]),
@@ -992,6 +1016,7 @@ impl Workflows {
                 attempt: 0,
                 round: run.round,
                 role_prompt: None,
+                may_ask_person: false,
             };
             let role = req.role.clone();
             let out = self.call_agent(&op_id, &run.run_id, "review", req, None)?;
@@ -1187,7 +1212,10 @@ impl Workflows {
                         DocumentState::Validated,
                         json!({"review_id": env.document_id, "round": run.round + 1}),
                     )?;
-                    if run.round >= self.cfg.limits.max_rounds {
+                    // Rounds spent on a producer's questions are not review revisions.
+                    let review_rounds =
+                        run.round.saturating_sub(run.context.needs_person_rounds);
+                    if review_rounds >= self.cfg.limits.max_rounds {
                         return self.escalate(
                             tx,
                             ctx,
@@ -1657,7 +1685,24 @@ impl Workflows {
                     run.round += 1;
                     run.repair_attempt = 0;
                     run.context.violations.clear();
-                    run.context.notes = feedback.clone().into_iter().collect();
+                    if bm.request["outcome"] == LifecycleOutcome::NeedsPerson.as_str() {
+                        // The answer to a stop reply goes back with the question it answers,
+                        // after the notes the step already had (earlier answers, or the
+                        // reviewer's requested changes in a revision round).
+                        run.context.needs_person_rounds += 1;
+                        if let Some(question) = bm.request["evidence"]["question"].as_str() {
+                            run.context
+                                .notes
+                                .push(format!("{}{question}", crate::ports::PERSON_ASKED));
+                        }
+                        run.context.notes.extend(
+                            feedback
+                                .iter()
+                                .map(|a| format!("{}{a}", crate::ports::PERSON_ANSWERED)),
+                        );
+                    } else {
+                        run.context.notes = feedback.clone().into_iter().collect();
+                    }
                     run.phase = Phase::Produce;
                 }
                 (_, "reject") => {
@@ -1830,16 +1875,27 @@ impl Workflows {
                 workflow_id: ctx.workflow_id.clone(),
                 issue_id: ctx.issue_id.clone(),
                 project_id: ctx.project_id.clone(),
-                title: format!(
-                    "Escalated: {} ({})",
-                    spec.document_type.name(),
-                    outcome.as_str()
-                ),
-                summary: format!(
-                    "Stage {} stopped with {}; request a revision or reject.",
-                    spec.stage_id,
-                    outcome.as_str()
-                ),
+                title: match outcome {
+                    LifecycleOutcome::NeedsPerson => {
+                        format!("{} needs your answer", spec.document_type.name())
+                    }
+                    _ => format!(
+                        "Escalated: {} ({})",
+                        spec.document_type.name(),
+                        outcome.as_str()
+                    ),
+                },
+                summary: match evidence["question"].as_str() {
+                    Some(question) if outcome == LifecycleOutcome::NeedsPerson => format!(
+                        "Stage {} asks: {question} Answer it to run the stage again, or reject.",
+                        spec.stage_id
+                    ),
+                    _ => format!(
+                        "Stage {} stopped with {}; request a revision or reject.",
+                        spec.stage_id,
+                        outcome.as_str()
+                    ),
+                },
                 subject: json!({"kind": "lifecycle", "id": run.run_id, "document_id": run.current_document_id, "evidence": evidence}),
                 action_key: spec.document_type.action_key(),
                 reason: outcome.as_str().into(),

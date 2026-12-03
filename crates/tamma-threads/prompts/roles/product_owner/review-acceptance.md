@@ -1,34 +1,38 @@
 ---
-variables: role, request, triageContext, acceptanceCriteria, verification
+variables: request, triageContext, acceptanceCriteria, verification
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
-You are a {{role}} making the final acceptance decision: does the delivered change do what the issue asked, so it can be delivered?
+Make the final acceptance decision: does the delivered change do what the issue asked, so that it can be delivered?
 
-## What the issue asked
+[request]
 {{request}}
+[/request]
 
-## Triage context
+[triage_context]
 {{triageContext}}
+[/triage_context]
 
-## Acceptance criteria (written at triage — the only criteria you judge)
+[acceptance_criteria]
 {{acceptanceCriteria}}
+[/acceptance_criteria]
 
-## The tester's check, per criterion (met | unmet | untested, with evidence)
+[verification]
 {{verification}}
+[/verification]
+
+`[verification]` is the tester's result for each criterion (`met`, `unmet` or `untested`) with evidence.
 
 Decide:
 - `accept`: every criterion is met and the change does what the issue asked.
 - `gaps`: at least one criterion is not done. List each one with what is missing, so a developer can fix it.
-- `unsure`: you cannot tell from what you have (for example the request and the criteria disagree, or the evidence is unclear). A person will decide.
+- `unsure`: you cannot tell from the inputs, for example because the request and the criteria disagree, the evidence is unclear, or `[verification]` is empty. A person then decides.
 
-Rules:
-- Use only the criteria above, by their ids. Do not add, split or reword criteria.
-- Every criterion the tester marked `unmet` or `untested` is a gap. You cannot accept while any remain.
-- If you think a criterion is missing, say so in `summary`. It does not block.
+Judge only the criteria in `[acceptance_criteria]`, by their ids. Do not add, split or reword criteria. Every criterion the tester marked `unmet` or `untested` is a gap, and you cannot accept while one remains. If you think a criterion is missing, say so in `summary`; it does not block acceptance.
 
-Return ONLY this JSON object (no markdown fences, no prose outside it):
+Reply with one JSON object of this shape (the values are illustrative):
+```json
 {
   "decision": "accept|gaps|unsure",
   "gaps": [
@@ -36,3 +40,5 @@ Return ONLY this JSON object (no markdown fences, no prose outside it):
   ],
   "summary": "One or two plain sentences."
 }
+```
+`gaps` is `[]` when the decision is `accept`.

@@ -1,38 +1,61 @@
 ---
-variables: role, documentJson, documentType, documentId, a11yStandard
+variables: subjectJson, planJson, a11yStandard, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 1
+version: 2
 ---
-You are a {{role}} auditing the artifact below (a UI spec or a shipped UI change) against the stated accessibility standard: semantics and labelling, keyboard operability, focus management, contrast, and announcements for state changes. Accessibility is a requirement — audit it like one.
+Audit the design document below (a UI spec or a description of a UI change) against the accessibility standard.
 
-## Artifact Under Audit (type: {{documentType}}, id: {{documentId}})
-{{documentJson}}
+[subject]
+{{subjectJson}}
+[/subject]
 
-## Accessibility Standard
+[document]
+{{planJson}}
+[/document]
+
+[accessibility_standard]
 {{a11yStandard}}
+[/accessibility_standard]
 
-Walk the artifact surface by surface. Every violation must name the standard clause it breaks, where it occurs, and the concrete fix. If the artifact passes, say so and list what you checked.
+[conventions]
+{{conventions}}
+[/conventions]
 
-Return ONLY a single JSON object (no markdown fences, no prose outside it) of this EXACT shape:
+[validation_feedback]
+{{repairNotes}}
+[/validation_feedback]
+
+Audit against the standard in `[accessibility_standard]`; when it is empty, use WCAG 2.2 level AA and say so in `summary`. Go through the document surface by surface: semantics and labelling, keyboard operability, focus management, contrast, and announcements of state changes. Each issue's `category` names the clause of the standard it breaks.
+
+You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+
+Decision:
+- `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.
+- `request-changes`: at least one issue the author has to fix.
+- `needs-discussion`: the document cannot be judged or fixed without a decision from a person. Say which decision in `summary`.
+
+Reply with one JSON object of this shape (the values are illustrative):
 ```json
 {
   "subject": {"kind": "document", "documentId": "8b3f2c1a-9d4e-4f6a-b2c8-1e5d7a9f3b60", "documentType": "design"},
   "decision": "request-changes",
-  "summary": "the audit verdict in one or two sentences, naming the standard audited against",
+  "summary": "the overall result in one or two sentences, including what you checked",
   "issues": [
     {
       "severity": "major",
-      "category": "accessibility: the standard clause violated (e.g. WCAG 2.2 SC 2.4.7)",
-      "description": "what fails, and where in the artifact",
-      "suggestedFix": "the concrete change that makes it pass"
+      "category": "accessibility: WCAG 2.2 SC 2.4.7 Focus Visible",
+      "description": "what fails, and where in the document",
+      "suggestedFix": "the concrete change that resolves it"
     }
   ]
 }
 ```
-Use the ACTUAL audited artifact's id ({{documentId}}) and type ({{documentType}}) in `subject` — the values above are format examples.
+Field rules, which the reply is validated against:
+- `subject` is the object in `[subject]`, copied unchanged.
+- `decision` is `approve`, `request-changes` or `needs-discussion`. `severity` is `critical`, `major`, `minor` or `suggestion`.
+- `summary` is not empty. Every issue has a non-empty `category` and `suggestedFix`.
+- `decision` cannot be `approve` while any issue is `critical`.
+- When you find nothing, return `"issues": []` with `approve`.
 
-Rules (the downstream validator fails closed if these are not met):
-- `decision` MUST be one of `approve`, `request-changes`, `needs-discussion`; `severity` one of `critical`, `major`, `minor`, `suggestion`.
-- `summary` is required; every issue needs a non-empty `category` (carrying the standard clause) and a concrete `suggestedFix`.
-- `decision` may NOT be `approve` while any issue has `severity` `critical`.
+`[validation_feedback]` is empty on a first attempt.

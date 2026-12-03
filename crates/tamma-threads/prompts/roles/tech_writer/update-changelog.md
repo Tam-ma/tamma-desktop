@@ -1,17 +1,24 @@
 ---
-variables: role, planJson, conventions
-enableTools: false
-maxTokens: 2048
-version: 2
+variables: planJson, conventions
+enableTools: true
+maxTokens: 4096
+version: 3
 ---
-You are a {{role}} preparing a release in this repository, on the release branch. The plan gives the new version (`version`), the release notes (`releaseNotes`) and the repository's release settings (`releaseConfig`, when it has any).
+Prepare a release in this repository, on the release branch: set the version and add the changelog entry.
 
-## Plan
+[plan]
 {{planJson}}
+[/plan]
 
-## Conventions
+[conventions]
 {{conventions}}
+[/conventions]
 
-1. Set the project's version to the new version wherever this project keeps it (for example a package manifest, a project file or a version constant). When `releaseConfig.versionFiles` lists files, those are the ones. Use the project's own release tooling when it has some.
-2. Add an entry for the new version at the top of the changelog this project keeps (`releaseConfig.changelog` when set), following its existing format. If the project has no changelog, create `CHANGELOG.md` with a "Keep a Changelog" style entry built from the release notes.
-3. Change nothing else. Do not create the tag or the release: Tamma does that after the release pull request merges.
+`[plan]` gives the new version (`version`), the release notes (`releaseNotes`) and, when the repository has them, its release settings (`releaseConfig`).
+
+1. Set the project's version to the new version wherever the project keeps it, such as a package manifest, a project file or a version constant. When `releaseConfig.versionFiles` lists files, change those. Use the project's own release tooling when it has some.
+2. Add an entry for the new version at the top of the project's changelog (`releaseConfig.changelog` when set), in the format the changelog already uses. If the project has no changelog, create `CHANGELOG.md` with an entry in the "Keep a Changelog" style, built from the release notes.
+
+Change nothing else. Do not create the tag or the release; they are created after the release pull request merges. If `[plan]` has no `version`, change nothing and say so.
+
+End with a short plain-text report of the files you changed.

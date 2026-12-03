@@ -173,6 +173,213 @@ fn typed_escalations_and_human_recovery() {
 }
 
 #[test]
+fn a_stop_reply_becomes_a_question_for_the_person() {
+    let h = Harness::new();
+    let wf = h.open();
+    // The producer stops: a person has to decide. No repair round, no failure.
+    h.agent.push_body(
+        K::TriageDecision,
+        json!({"needsPerson": "Is this a bug or a feature request?"}),
+    );
+    let s = start(&wf, "adl.triage");
+    assert_eq!(s["status"], "waiting", "{s}");
+    let id = s["workflow_id"].as_str().unwrap();
+    let task = pending_task(&wf, id);
+    assert_eq!(task["kind"], "escalation");
+    assert_eq!(task["reason"], "NeedsPerson");
+    assert!(
+        task["title"]
+            .as_str()
+            .unwrap()
+            .contains("needs your answer"),
+        "{task}"
+    );
+    assert!(
+        task["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Is this a bug or a feature request?"),
+        "{task}"
+    );
+    assert!(h
+        .events_of("WORKFLOW.LIFECYCLE.REPAIR_REQUESTED")
+        .is_empty());
+    let triage_calls = || -> Vec<_> {
+        h.agent
+            .calls()
+            .into_iter()
+            .filter(|c| c.document_type == K::TriageDecision)
+            .collect()
+    };
+    assert_eq!(triage_calls().len(), 1);
+    assert!(triage_calls()[0]
+        .render_prompt()
+        .contains("{\"needsPerson\":"));
+
+    // The person's answer runs the stage again, with the question it answers.
+    let r = respond(
+        &wf,
+        &task,
+        "request_revision",
+        json!({"feedback": "A bug: it used to work."}),
+    );
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let calls = triage_calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(
+        calls[1].review_notes,
+        vec![
+            "You asked the person: Is this a bug or a feature request?".to_owned(),
+            "The person answered: A bug: it used to work.".to_owned()
+        ]
+    );
+}
+
+fn needs_person(q: &str) -> Value {
+    json!({ "needsPerson": q })
+}
+
+fn answer(wf: &tamma_workflows::Workflows, id: &str, question: &str, reply: &str) -> Value {
+    let task = pending_task(wf, id);
+    assert_eq!(task["reason"], "NeedsPerson", "{task}");
+    assert!(
+        task["summary"].as_str().unwrap().contains(question),
+        "{task}"
+    );
+    respond(wf, &task, "request_revision", json!({ "feedback": reply }))
+}
+
+fn calls_of(h: &Harness, doc: K) -> Vec<tamma_workflows::ports::AgentRequest> {
+    h.agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == doc)
+        .collect()
+}
+
+#[test]
+fn two_questions_in_one_stage_keep_both_answers() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent
+        .push_body(K::TriageDecision, needs_person("Which product area?"));
+    h.agent
+        .push_body(K::TriageDecision, needs_person("How urgent is it?"));
+    let s = start(&wf, "adl.triage");
+    let id = s["workflow_id"].as_str().unwrap();
+    let r = answer(&wf, id, "Which product area?", "Billing.");
+    assert_eq!(r["workflow"]["status"], "waiting", "{r}");
+    let r = answer(&wf, id, "How urgent is it?", "Customers are blocked.");
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let calls = calls_of(&h, K::TriageDecision);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(
+        calls[2].review_notes,
+        [
+            "You asked the person: Which product area?",
+            "The person answered: Billing.",
+            "You asked the person: How urgent is it?",
+            "The person answered: Customers are blocked.",
+        ]
+    );
+}
+
+#[test]
+fn a_question_during_a_review_revision_keeps_the_reviewers_notes() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.agent.push_body(
+        K::Plan,
+        tamma_workflows::documents::examples::valid_example(K::Plan),
+    );
+    h.agent
+        .push_body(K::Plan, needs_person("Which datastore holds the limits?"));
+    h.agent.push(K::Review, Scripted::Review {
+        verdict: "request_changes".into(),
+        issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+    });
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    let r = answer(&wf, id, "Which datastore holds the limits?", "Redis.");
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    let plans = calls_of(&h, K::Plan);
+    assert_eq!(plans.len(), 3);
+    let reviewer_notes = plans[1].review_notes.clone();
+    assert!(
+        reviewer_notes
+            .iter()
+            .any(|n| n.contains("Missing rollback task.")),
+        "{reviewer_notes:?}"
+    );
+    let mut expected = reviewer_notes;
+    expected.push("You asked the person: Which datastore holds the limits?".into());
+    expected.push("The person answered: Redis.".into());
+    assert_eq!(plans[2].review_notes, expected);
+    // The review issue still needs its response in the revised plan.
+    assert!(plans[2].render_prompt().contains("In addressedComments"));
+}
+
+#[test]
+fn questions_do_not_spend_the_review_budget() {
+    let h = Harness::new();
+    let wf = h.open();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    h.agent
+        .push_body(K::Plan, needs_person("Per user or per key?"));
+    h.agent.push_body(K::Plan, needs_person("What limit?"));
+    for _ in 0..2 {
+        h.agent.push(K::Review, Scripted::Review {
+            verdict: "request_changes".into(),
+            issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+        });
+    }
+    let s = start(&wf, "adl.plan");
+    let id = s["workflow_id"].as_str().unwrap();
+    answer(&wf, id, "Per user or per key?", "Per key.");
+    let r = answer(&wf, id, "What limit?", "100 a minute.");
+    // Both review revisions (the default budget of 2) still run, then the plan is approved.
+    assert_eq!(r["workflow"]["status"], "completed", "{r}");
+    assert_eq!(calls_of(&h, K::Plan).len(), 5, "2 questions + 3 drafts");
+    // A question first draft: no addressedComments request without review issues.
+    assert!(!calls_of(&h, K::Plan)[2]
+        .render_prompt()
+        .contains("In addressedComments"));
+    // Every turn kept its own id.
+    no_duplicate_turns(&h);
+}
+
+#[test]
+fn a_repair_turn_lists_violations_under_the_heading_the_role_prompts_name() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push_body(K::TriageDecision, json!({"bogus": true}));
+    let s = start(&wf, "adl.triage");
+    assert_eq!(s["status"], "completed", "{s}");
+    let calls: Vec<_> = h
+        .agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.document_type == K::TriageDecision)
+        .collect();
+    assert_eq!(calls.len(), 2);
+    let repair = calls[1].render_prompt();
+    let at = repair
+        .find("## Previous attempt failed validation\n")
+        .expect("repair section");
+    // It closes the prompt, so "an input ends with" it, and lists every violation.
+    assert!(repair[at..]
+        .lines()
+        .skip(1)
+        .all(|l| l.starts_with("Violation ")));
+    assert!(!calls[0]
+        .render_prompt()
+        .contains("Previous attempt failed validation"));
+}
+
+#[test]
 fn clarification_gate_feeds_answers_forward() {
     let h = Harness::new();
     let wf = h.open();
