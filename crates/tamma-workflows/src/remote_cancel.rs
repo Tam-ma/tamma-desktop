@@ -16,8 +16,8 @@ use crate::service::lock;
 const MAX_CANCEL_SENDS: usize = 4;
 
 /// Holds a run's place in the in-flight map while its sender works. The sender disarms it
-/// under the lock when it gives the place up. An armed guard (a panic, or the sends ran out)
-/// clears the place when it drops.
+/// under the lock when it gives the place up. An armed guard (only after a panic) clears the
+/// place when it drops.
 struct InFlight<'a> {
     map: &'a Mutex<HashMap<String, bool>>,
     run_id: &'a str,
@@ -56,7 +56,7 @@ pub(crate) fn send_cancel(
         run_id,
         armed: true,
     };
-    for _ in 0..MAX_CANCEL_SENDS {
+    for attempt in 1..=MAX_CANCEL_SENDS {
         let pending = unconfirmed();
         if let Some(token) = &pending {
             send(token);
@@ -68,7 +68,10 @@ pub(crate) fn send_cancel(
         let now = unconfirmed();
         let mut map = lock(in_flight);
         let asked_again = map.get(run_id).copied().unwrap_or(false);
-        if asked_again || (now.is_some() && now != pending) {
+        // On the last send, give the place up under this same lock even if asked again: a
+        // request landing between an unlock here and a later cleanup would be swallowed. The
+        // token stays stored, so the next resume sends it.
+        if attempt < MAX_CANCEL_SENDS && (asked_again || (now.is_some() && now != pending)) {
             map.insert(run_id.to_owned(), false);
             continue;
         }
@@ -233,5 +236,40 @@ mod tests {
             |_| {},
         );
         assert!(lock(&map).is_empty());
+    }
+
+    #[test]
+    fn a_request_after_the_last_send_starts_a_new_sender() {
+        let map = Mutex::new(HashMap::new());
+        let sends = Cell::new(0);
+        let reads = Cell::new(0);
+        // Every read sees a newer token, so the sender uses all its sends and gives the place up
+        // under the lock on the last one. A request arriving right after must find the place
+        // free and send itself, not be marked on a place that is about to be cleared.
+        send_cancel(
+            &map,
+            "r",
+            || {
+                reads.set(reads.get() + 1);
+                Some(format!("t{}", reads.get()))
+            },
+            |_| sends.set(sends.get() + 1),
+        );
+        assert_eq!(sends.get(), MAX_CANCEL_SENDS);
+        assert!(
+            lock(&map).is_empty(),
+            "the last send frees the place itself"
+        );
+        send_cancel(
+            &map,
+            "r",
+            || Some("late".into()),
+            |_| sends.set(sends.get() + 1),
+        );
+        assert_eq!(
+            sends.get(),
+            MAX_CANCEL_SENDS + 1,
+            "the late request was sent"
+        );
     }
 }
