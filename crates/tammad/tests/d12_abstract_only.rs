@@ -1,7 +1,9 @@
-//! End-to-end marker leak test: seeds a unique concrete marker into request text,
-//! review comments, failure logs, file paths, command arguments, and MCP tool names,
-//! runs every decision point (P1–P7) against a recording fake TypeSafe transport,
-//! and asserts the marker NEVER appears in any outgoing TypeSafe request body.
+//! End-to-end marker test: seeds a unique concrete marker into request text, review
+//! comments, failure logs, file paths, command arguments, and MCP tool names, and runs every
+//! decision point (P1–P7) against a recording fake TypeSafe transport.
+//! - `abstract` context mode: the marker NEVER appears in any outgoing request.
+//! - `full` context mode: P3–P7 send it only as untrusted data, under the request state's
+//!   `untrusted` field, never in a question or an option; P1/P2 still send nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 mod common;
 
@@ -11,10 +13,15 @@ use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
 };
-use tamma_connectors::{http::HttpResponse, testing::Scripted, vault::Secret};
+use tamma_connectors::{
+    http::{HttpRequest, HttpResponse},
+    testing::Scripted,
+    vault::Secret,
+};
 use tamma_core::CommandId;
 use tamma_decide::{
-    DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation, JevEngine, MODEL,
+    point_context::UNTRUSTED_FIELD, ContextMode, DecisionEngine, DecisionMode, DecisionPoint,
+    DecisionState, Evaluation, JevEngine, MODEL,
 };
 use tamma_providers::{
     approvals::{ApprovalReview, Disposition},
@@ -51,10 +58,11 @@ const CODE_BUILT_OPTION_IDS: &[&str] = &[
 struct RecordingJev {
     engine: JevEngine,
     enabled_points: Mutex<BTreeSet<String>>,
+    mode: ContextMode,
 }
 
 impl RecordingJev {
-    fn new(wire: Arc<Scripted>) -> Self {
+    fn new(wire: Arc<Scripted>, mode: ContextMode) -> Self {
         Self {
             engine: JevEngine::gated(
                 true,
@@ -63,6 +71,7 @@ impl RecordingJev {
             )
             .unwrap(),
             enabled_points: Mutex::new(BTreeSet::new()),
+            mode,
         }
     }
 
@@ -89,6 +98,10 @@ impl DecisionEngine for RecordingJev {
     fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
         self.engine.evaluate(point, state)
     }
+
+    fn context_mode(&self, _run_id: Option<&str>) -> ContextMode {
+        self.mode
+    }
 }
 
 #[derive(Debug, Default)]
@@ -104,10 +117,10 @@ impl ChatModel for PlainChat {
     }
 }
 
-#[tokio::test]
-async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
+/// Runs every decision point with the marker in its real context; returns the requests sent.
+async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
     let wire = Arc::new(Scripted::new());
-    let jev = Arc::new(RecordingJev::new(wire.clone()));
+    let jev = Arc::new(RecordingJev::new(wire.clone(), mode));
 
     let home = Home::new();
     let agent = ScriptedAgent::new();
@@ -500,9 +513,15 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         8,
         "acting JevDecider should record 1 request"
     );
-
-    // Verify EVERY recorded outgoing TypeSafe request body is abstract-only and NEVER leaks MARKER.
     let reqs = wire.requests();
+    daemon.shutdown().await;
+    reqs
+}
+
+#[tokio::test]
+async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
+    let reqs = scenario(ContextMode::Abstract).await;
+    // Verify EVERY recorded outgoing TypeSafe request body is abstract-only and NEVER leaks MARKER.
     let mut seen_kinds = BTreeSet::new();
     let mut saw_external_tool = false;
     let mut saw_other_tool = false;
@@ -587,6 +606,50 @@ async fn concrete_marker_never_appears_in_any_outgoing_typesafe_request() {
         saw_src_file_kind,
         "review file path must be reduced to abstract src FileKind"
     );
+}
 
-    daemon.shutdown().await;
+#[tokio::test]
+async fn full_mode_sends_real_context_only_as_untrusted_data() {
+    let reqs = scenario(ContextMode::Full).await;
+    let mut with_context = BTreeSet::new();
+    for (n, req) in reqs.iter().enumerate() {
+        let mut parsed: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+        let kind = parsed["state"]["kind"].as_str().unwrap().to_owned();
+        let untrusted = parsed["state"]
+            .as_object_mut()
+            .unwrap()
+            .remove(UNTRUSTED_FIELD);
+        // Outside the untrusted field nothing concrete is sent: not in the typed state, the
+        // questions or the code-built options.
+        assert!(
+            !parsed.to_string().contains(MARKER),
+            "request #{n} ({kind}) carries the marker outside the untrusted field"
+        );
+        let Some(untrusted) = untrusted else {
+            assert_eq!(kind, "module", "request #{n} ({kind}) has no real context");
+            continue;
+        };
+        let fields = untrusted.as_object().unwrap();
+        assert!(
+            fields.values().all(Value::is_string),
+            "request #{n} ({kind}) untrusted fields are plain text"
+        );
+        if untrusted.to_string().contains(MARKER) {
+            with_context.insert(kind);
+        }
+    }
+    // P3–P7 each sent the real context (P1/P2 stay local and sent nothing).
+    assert_eq!(
+        with_context,
+        [
+            "approval",
+            "failure_triage",
+            "model_size",
+            "notification",
+            "review_triage"
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
+    );
 }

@@ -1,5 +1,6 @@
 //! Review triage only controls the supplemental round following a valid review.
-//! Only an abstract projection (tags, counts, file kinds, reviewer kind) ever leaves the device.
+//! The typed state is an abstract projection (tags, counts, file kinds, reviewer kind); in
+//! `full` context mode the review text also goes along, as untrusted data.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{json, Value};
@@ -79,6 +80,26 @@ fn project_issue(issue: &Value, file_kinds: &mut BTreeSet<FileKind>) -> ReviewIs
         category: IssueCategory::classify(issue["category"].as_str()),
         file_kind,
     }
+}
+
+/// A review issue as text: its description, proposed action and location.
+fn issue_text(issue: &Value) -> String {
+    let mut text = issue["description"].as_str().unwrap_or_default().trim().to_owned();
+    if let Some(action) = issue["proposedAction"].as_str().filter(|a| !a.trim().is_empty()) {
+        text.push_str(" Proposed: ");
+        text.push_str(action.trim());
+    }
+    let location = issue["location"]["ref"]
+        .as_str()
+        .or_else(|| issue["file"].as_str())
+        .or_else(|| issue["path"].as_str())
+        .filter(|l| !l.trim().is_empty());
+    if let Some(location) = location {
+        text.push_str(" (at ");
+        text.push_str(location.trim());
+        text.push(')');
+    }
+    text
 }
 
 fn collect_file_kinds(value: &Value, out: &mut BTreeSet<FileKind>) {
@@ -184,6 +205,18 @@ pub(crate) fn needs_round(
         return mandatory || baseline;
     }
     point.correlation_id = Some(operation().unwrap_or_else(uuid::Uuid::now_v7));
+    point.context = tamma_decide::point_context::PointContext::p5(
+        engine.context_mode(None),
+        review["summary"].as_str().unwrap_or_default(),
+        issues
+            .iter()
+            .enumerate()
+            .map(|(index, issue)| (format!("severity_{index}"), issue_text(issue))),
+        blockers
+            .iter()
+            .enumerate()
+            .map(|(index, issue)| (format!("addresses_comment_{index}"), issue_text(issue))),
+    );
     let state = DecisionState::ReviewTriage(ReviewTriageState {
         verdict: ReviewVerdict::classify(review["verdict"].as_str()),
         reviewer_kind: reviewer_kind_of(review),
@@ -327,6 +360,65 @@ mod tests {
             // The companion stays on the ledger record.
             assert_eq!(e.noul(NONE_FITS_QUESTION), Some(none_fits));
         }
+    }
+
+    /// Remembers the real context each evaluation carried.
+    #[derive(Debug)]
+    struct Capturing {
+        mode: tamma_decide::ContextMode,
+        context: std::sync::Mutex<Option<tamma_decide::point_context::PointContext>>,
+    }
+    impl DecisionEngine for Capturing {
+        fn configure(&self, point: &mut DecisionPoint) {
+            point.mode = DecisionMode::Observe;
+        }
+        fn context_mode(&self, _run_id: Option<&str>) -> tamma_decide::ContextMode {
+            self.mode
+        }
+        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> Evaluation {
+            *self.context.lock().expect("lock") = point.context.clone();
+            RulesEngine.evaluate(point, state)
+        }
+    }
+
+    #[test]
+    fn full_mode_sends_the_review_text_and_abstract_mode_none() {
+        use tamma_decide::ContextMode;
+        let prior = json!({"subject": {"revision": "a"}, "issues": [{"id": "b-1",
+            "severity": "blocking", "category": "test", "description": "No test covers refunds."}]});
+        let review = json!({"subject": {"revision": "b"}, "verdict": "request_changes",
+            "summary": "Close, but the total is wrong.",
+            "issues": [
+                {"id": "i-1", "severity": "major", "category": "correctness",
+                 "description": "Total ignores discounts.", "proposedAction": "Apply them first.",
+                 "location": {"kind": "file", "ref": "src/cart.rs"}},
+                {"id": "i-2", "severity": "minor", "category": "security",
+                 "description": "Do not log .env values.", "proposedAction": "Drop the log line."}]});
+        let full = Capturing {
+            mode: ContextMode::Full,
+            context: Default::default(),
+        };
+        assert!(needs_round(&full, || None, &mut review.clone(), Some(&prior)));
+        let context = full.context.lock().expect("lock").take().expect("context");
+        assert_eq!(
+            context.get("review_summary"),
+            Some("Close, but the total is wrong.")
+        );
+        // Each issue is labelled with its question; the one naming a secret file is left out.
+        assert_eq!(
+            context.get("review_issues"),
+            Some("[severity_0] Total ignores discounts. Proposed: Apply them first. (at src/cart.rs)")
+        );
+        assert_eq!(
+            context.get("prior_blockers"),
+            Some("[addresses_comment_0] No test covers refunds.")
+        );
+        let none = Capturing {
+            mode: ContextMode::Abstract,
+            context: Default::default(),
+        };
+        assert!(needs_round(&none, || None, &mut review.clone(), Some(&prior)));
+        assert!(none.context.lock().expect("lock").is_none());
     }
 
     #[test]

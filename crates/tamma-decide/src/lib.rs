@@ -106,6 +106,11 @@ pub struct DecisionPoint {
     pub map_action: Option<ActionMapping>,
     pub deadline: Duration,
     pub retry_budget: u8,
+    /// The point's real context in `full` mode ([`point_context`]), sent only as untrusted
+    /// data under [`point_context::UNTRUSTED_FIELD`] in the request state. Never serialized
+    /// with the point, so it is not in the inputs hash, events or records.
+    #[serde(skip)]
+    pub context: Option<point_context::PointContext>,
 }
 impl DecisionPoint {
     pub fn new(id: impl Into<String>) -> Self {
@@ -118,6 +123,7 @@ impl DecisionPoint {
             correlation_id: None,
             map_action: None,
             retry_budget: 1,
+            context: None,
         }
     }
     /// Both sides require the configured certainty. The middle band uses the baseline.
@@ -285,6 +291,7 @@ pub use run::{RunJev, RunJevError, BENCHMARK_POINTS, JEV_DECIDE_POINT};
 pub mod decision;
 pub mod env_floor;
 pub mod matrix;
+pub mod point_context;
 pub mod signed_envelope;
 
 /// Caller-defined mapping from a complete batch to a governed action and its weakest supporting evidence.
@@ -299,13 +306,24 @@ pub mod test_support {
     pub struct ScriptedEngine {
         expected: Mutex<VecDeque<Evaluation>>,
         pub captured: Mutex<Vec<(String, DecisionState)>>,
+        /// The real context each call carried, in call order.
+        pub contexts: Mutex<Vec<Option<point_context::PointContext>>>,
+        /// What [`DecisionEngine::context_mode`] answers.
+        pub mode: ContextMode,
     }
     impl ScriptedEngine {
         pub fn new(expected: impl IntoIterator<Item = Evaluation>) -> Self {
             Self {
                 expected: Mutex::new(expected.into_iter().collect()),
                 captured: Mutex::default(),
+                contexts: Mutex::default(),
+                mode: ContextMode::Full,
             }
+        }
+        /// The same engine, answering `mode` for every run.
+        pub fn with_mode(mut self, mode: ContextMode) -> Self {
+            self.mode = mode;
+            self
         }
         pub fn assert_exhausted(&self) {
             assert!(self.expected.lock().expect("fixture lock").is_empty());
@@ -324,7 +342,14 @@ pub mod test_support {
                 .lock()
                 .expect("fixture lock")
                 .push((point.id.clone(), state.clone()));
+            self.contexts
+                .lock()
+                .expect("fixture lock")
+                .push(point.context.clone());
             result
+        }
+        fn context_mode(&self, _run_id: Option<&str>) -> ContextMode {
+            self.mode
         }
     }
 }
