@@ -45,8 +45,13 @@ const MAX_COMMAND_LINE_BYTES: usize = 1 << 20;
 struct OwnedHandle(HANDLE);
 
 impl OwnedHandle {
+    /// Takes ownership of `handle`; `None` (and nothing to close) when it is not a handle.
     fn new(handle: HANDLE) -> Option<Self> {
-        (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(OwnedHandle(handle))
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            None
+        } else {
+            Some(OwnedHandle(handle))
+        }
     }
 }
 
@@ -88,15 +93,15 @@ impl Process {
             return Opened::NoSuchProcess;
         }
         // SAFETY: `OpenProcess` takes no pointers and returns a handle or NULL.
-        let Some(handle) = OwnedHandle::new(unsafe { OpenProcess(access, 0, pid) }) else {
-            // SAFETY: reads this thread's last error, set by the failed call above.
-            return if unsafe { GetLastError() } == ERROR_INVALID_PARAMETER {
-                Opened::NoSuchProcess
-            } else {
-                Opened::Unknown
-            };
-        };
-        Opened::Process(Process { handle, pid })
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        // Read at once, before any other call can overwrite it.
+        // SAFETY: reads this thread's last error.
+        let error = unsafe { GetLastError() };
+        match OwnedHandle::new(raw) {
+            Some(handle) => Opened::Process(Process { handle, pid }),
+            None if error == ERROR_INVALID_PARAMETER => Opened::NoSuchProcess,
+            None => Opened::Unknown,
+        }
     }
 
     pub(crate) fn pid(&self) -> u32 {
@@ -305,7 +310,7 @@ fn our_tammad(image: &Path, app_dirs: &[PathBuf]) -> bool {
     let Some(dir) = image.parent().and_then(|d| std::fs::canonicalize(d).ok()) else {
         return false;
     };
-    named && app_dirs.iter().any(|d| *d == dir)
+    named && app_dirs.contains(&dir)
 }
 
 /// Opens the service that `status` (`daemon.status`) names and checks, through that one
@@ -378,6 +383,10 @@ pub(crate) fn app_gone(service: &ServiceProcess) -> bool {
             Some(created) => ParentFacts::Process {
                 created,
                 exited: parent.exited(),
+                tamma_app: parent
+                    .image()
+                    .and_then(|i| Some(super::is_tamma_app(i.file_name()?.to_str()?))),
+                is_self: ppid == std::process::id(),
             },
             None => ParentFacts::Unknown,
         },
@@ -471,6 +480,8 @@ mod process_tests {
     const MODE_ENV: &str = "TAMMA_FAKE_SERVICE_MODE";
 
     /// Run by the tests below in a child process; does nothing as an ordinary test.
+    // As a launcher it exits without waiting for the service it starts: that is the point.
+    #[allow(clippy::zombie_processes)]
     #[test]
     fn fake_service() {
         let Some(home) = std::env::var_os(HOME_ENV).map(PathBuf::from) else {
@@ -565,9 +576,14 @@ mod process_tests {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
             let mut child = cmd.spawn().unwrap();
-            if orphaned {
+            // The launcher exits at once; a service started directly is this test's child, ended
+            // (and waited for) by `Ended`.
+            let mut child = if orphaned {
                 assert!(child.wait().unwrap().success(), "the launcher ran");
-            }
+                None
+            } else {
+                Some(child)
+            };
             let deadline = Instant::now() + Duration::from_secs(60);
             loop {
                 let pid = std::fs::read(self.home.path().join("daemon.pid"))
@@ -579,9 +595,15 @@ mod process_tests {
                     let Opened::Process(process) = Process::open(pid, QUERY_AND_TERMINATE) else {
                         panic!("cannot open the fake service");
                     };
-                    return Ended(process);
+                    return Ended(process, child);
                 }
-                assert!(Instant::now() < deadline, "the fake service never started");
+                if Instant::now() >= deadline {
+                    if let Some(child) = &mut child {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
+                    panic!("the fake service never started");
+                }
                 std::thread::sleep(Duration::from_millis(50));
             }
         }
@@ -610,7 +632,7 @@ mod process_tests {
 
     /// A fake service, held by handle; ended when the test ends, passed or failed (through the
     /// handle, so never another process that reused its pid).
-    struct Ended(Process);
+    struct Ended(Process, Option<std::process::Child>);
 
     impl Ended {
         fn pid(&self) -> u32 {
@@ -627,6 +649,9 @@ mod process_tests {
             if self.running() {
                 self.0.terminate();
                 self.0.wait_exit(Duration::from_secs(10));
+            }
+            if let Some(child) = &mut self.1 {
+                let _ = child.wait();
             }
         }
     }
@@ -684,21 +709,21 @@ mod process_tests {
         assert!(fake.running());
         std::fs::write(f.home.path().join("daemon.pid"), published).unwrap();
 
-        assert!(terminate(
+        // What `retire` does once the drain times out: ends it through the held handle and waits
+        // for the lock, within the attach budget.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + super::super::ATTACH_BUDGET;
+        assert!(runtime.block_on(super::super::force_stop(
             f.home.path(),
-            &service,
+            service,
             &status,
-            Duration::from_secs(10)
-        ));
+            deadline
+        )));
         assert!(!fake.running());
-        assert!(f.lock_released_within(Duration::from_secs(10)));
-        // Already gone: nothing more to do.
-        assert!(terminate(
-            f.home.path(),
-            &service,
-            &status,
-            Duration::from_secs(1)
-        ));
+        assert!(f.lock_released_within(Duration::from_secs(1)));
     }
 
     /// A service started on the command line is never identified as Desktop's, even with its

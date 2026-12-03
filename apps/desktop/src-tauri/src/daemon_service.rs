@@ -116,8 +116,13 @@ pub fn launcher_gone(parent_pid: u32, parent_name: Option<&str>) -> bool {
     let Some(name) = parent_name.and_then(|n| Path::new(n.trim()).file_name()?.to_str()) else {
         return false;
     };
+    !is_tamma_app(name)
+}
+
+/// Whether `name` (a file name) is the Tamma Desktop app (bundle or development build).
+pub fn is_tamma_app(name: &str) -> bool {
     let base = name.strip_suffix(".exe").unwrap_or(name);
-    !APP_EXECUTABLES.contains(&base)
+    APP_EXECUTABLES.contains(&base)
 }
 
 /// Whether the app that launched the older service whose `daemon.status` is `status` is gone
@@ -176,19 +181,32 @@ pub(crate) enum ParentFacts {
     NoSuchProcess,
     /// It cannot be looked at.
     Unknown,
-    /// A process with that pid, created at `created`.
-    Process { created: u64, exited: bool },
+    /// A process with that pid, created at `created` (wall-clock time). `tamma_app`: its image
+    /// is a Tamma app (`None`: unreadable). `is_self`: it is this app.
+    Process {
+        created: u64,
+        exited: bool,
+        tamma_app: Option<bool>,
+        is_self: bool,
+    },
 }
 
-/// Whether a service created at `service_created` has lost the app that launched it. A process
-/// created after the service cannot be its parent: the app exited and its pid was reused.
+/// Whether a service created at `service_created` has lost the app that launched it.
+///
+/// A live process created after the service normally means the app exited and its pid was
+/// reused. Creation times are wall-clock times, though, so a clock set back between the app's
+/// launch and the service's could make the real app look newer. A newer live process therefore
+/// only counts as a reused pid when it cannot be the app: it is not a Tamma app, or it is this
+/// app (which holds the session of any service it launched, so never reaches this check).
 #[cfg(any(windows, test))]
 pub(crate) fn parent_gone(parent: ParentFacts, service_created: u64) -> bool {
     match parent {
         ParentFacts::NoSuchProcess => true,
         ParentFacts::Unknown => false,
-        ParentFacts::Process { created, .. } if created > service_created => true,
-        ParentFacts::Process { exited, .. } => exited,
+        ParentFacts::Process { exited: true, .. } => true,
+        ParentFacts::Process { created, .. } if created <= service_created => false,
+        ParentFacts::Process { is_self: true, .. } => true,
+        ParentFacts::Process { tamma_app, .. } => tamma_app == Some(false),
     }
 }
 
@@ -338,8 +356,22 @@ pub async fn retire(
     // Windows: held by handle from before it is asked to drain, so the process that may have to
     // be ended is the one identified now, while it still answers on this connection.
     #[cfg(windows)]
-    let held = win::open_service(root, status, &app_dirs(), win::QUERY_AND_TERMINATE)
-        .filter(|_| !client.is_closed());
+    let held = match win::open_service(root, status, &app_dirs(), win::QUERY_AND_TERMINATE) {
+        // Bound to the instance `status` described: asked again on the same connection after
+        // the handle is open, so the handle is not on a process that took over its pid since.
+        Some(service) => {
+            match tokio::time::timeout(Duration::from_secs(2), client.status()).await {
+                Ok(Ok(now))
+                    if now["instance_id"] == status["instance_id"]
+                        && now["pid"].as_u64() == Some(u64::from(service.pid())) =>
+                {
+                    Some(service)
+                }
+                _ => None,
+            }
+        }
+        None => None,
+    };
     let drained_by = deadline.min(tokio::time::Instant::now() + RETIRE_DRAIN);
     let _ = tokio::time::timeout_at(drained_by, client.shutdown()).await;
     let _ = tokio::time::timeout_at(drained_by, client.closed()).await;
@@ -360,23 +392,33 @@ pub async fn retire(
     }
     #[cfg(windows)]
     if let Some(service) = held {
-        let wait = deadline
-            .saturating_duration_since(tokio::time::Instant::now())
-            .min(TERMINATE_WAIT);
-        let (r, s) = (root.to_owned(), status.clone());
-        let ended = tokio::task::spawn_blocking(move || win::terminate(&r, &service, &s, wait))
-            .await
-            .unwrap_or(false);
-        if ended {
-            let by = deadline.min(tokio::time::Instant::now() + TERMINATE_WAIT);
-            if wait_lock_released(root, by).await {
-                return true;
-            }
+        if force_stop(root, service, status, deadline).await {
+            return true;
         }
     }
     #[cfg(not(any(unix, windows)))]
     let _ = status;
     lock_released(root)
+}
+
+/// Windows: ends `service` (held since before it was asked to drain) through its handle and
+/// waits, until `deadline` at the latest, for the state root to be free.
+#[cfg(windows)]
+async fn force_stop(
+    root: &Path,
+    service: win::ServiceProcess,
+    status: &Value,
+    deadline: tokio::time::Instant,
+) -> bool {
+    let wait = deadline
+        .saturating_duration_since(tokio::time::Instant::now())
+        .min(TERMINATE_WAIT);
+    let (r, s) = (root.to_owned(), status.clone());
+    let ended = tokio::task::spawn_blocking(move || win::terminate(&r, &service, &s, wait))
+        .await
+        .unwrap_or(false);
+    let by = deadline.min(tokio::time::Instant::now() + TERMINATE_WAIT);
+    ended && wait_lock_released(root, by).await
 }
 
 /// The background service as Settings shows it, from the live connection only (a leftover
@@ -633,24 +675,36 @@ mod tests {
         assert!(parent_gone(ParentFacts::NoSuchProcess, service));
         // Cannot be looked at: kept.
         assert!(!parent_gone(ParentFacts::Unknown, service));
+        let process = |created, exited, tamma_app, is_self| ParentFacts::Process {
+            created,
+            exited,
+            tamma_app,
+            is_self,
+        };
         // Still running.
-        let alive = ParentFacts::Process {
-            created: 900,
-            exited: false,
-        };
-        assert!(!parent_gone(alive, service));
+        assert!(!parent_gone(
+            process(900, false, Some(true), false),
+            service
+        ));
         // Exited, but someone still holds a handle to it.
-        let exited = ParentFacts::Process {
-            created: 900,
-            exited: true,
-        };
-        assert!(parent_gone(exited, service));
-        // The pid now belongs to a process created after the service: it was reused.
-        let reused = ParentFacts::Process {
-            created: 1_100,
-            exited: false,
-        };
-        assert!(parent_gone(reused, service));
+        assert!(parent_gone(process(900, true, Some(true), false), service));
+        // The pid now belongs to another program, created after the service: it was reused.
+        assert!(parent_gone(
+            process(1_100, false, Some(false), false),
+            service
+        ));
+        // ...or to this very app, which did not launch it.
+        assert!(parent_gone(
+            process(1_100, false, Some(true), true),
+            service
+        ));
+        // A newer live Tamma app may be the real app after the clock was set back: kept, as is
+        // one whose image cannot be read.
+        assert!(!parent_gone(
+            process(1_100, false, Some(true), false),
+            service
+        ));
+        assert!(!parent_gone(process(1_100, false, None, false), service));
     }
 
     #[cfg(unix)]

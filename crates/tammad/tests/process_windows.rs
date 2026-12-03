@@ -6,7 +6,6 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -34,6 +33,8 @@ impl Drop for StopOnDrop<'_> {
 
 /// Starts `tammad run --home <home> <extra>` under a throwaway `cmd` parent that stands in for
 /// the app (it waits for the daemon), and returns that parent once the daemon answers.
+// The parent is returned to the caller, which kills and waits for it.
+#[allow(clippy::zombie_processes)]
 async fn spawn_under_parent(home: &Path, extra: &str) -> Child {
     let mut parent = Command::new("cmd")
         .raw_arg(format!(
@@ -107,30 +108,20 @@ async fn a_desktop_child_stops_with_its_app_and_a_cli_daemon_does_not() {
         parent.wait().unwrap();
 
         if desktop_child {
-            // One poll interval to notice, then the bounded drain.
+            // One poll interval to notice, then the bounded drain: it unpublishes and frees the
+            // lock for the next app's service.
             let deadline = Instant::now() + Duration::from_secs(30);
-            while home.root.pid_path().exists() {
+            let lock = loop {
+                if !home.root.pid_path().exists() {
+                    if let Ok(lock) = tammad::lock::InstanceLock::acquire(&home.root) {
+                        break lock;
+                    }
+                }
                 assert!(Instant::now() < deadline, "the service kept the state root");
                 std::thread::sleep(Duration::from_millis(50));
-            }
-            // The lock is free: the next app's service takes it.
-            let mut next = Command::new(env!("CARGO_BIN_EXE_tammad"))
-                .args(["run", "--home"])
-                .arg(home.dir.path())
-                .env_remove("TAMMA_HOME")
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn()
-                .unwrap();
-            let mut line = String::new();
-            BufReader::new(next.stdout.take().unwrap())
-                .read_line(&mut line)
-                .unwrap();
-            let line: Value = serde_json::from_str(&line).unwrap();
-            assert_eq!(line["status"], "ready", "{line}");
+            };
+            lock.release();
             drop(cleanup);
-            let _ = next.wait();
         } else {
             std::thread::sleep(Duration::from_secs(3));
             let after = status(&home).await;
