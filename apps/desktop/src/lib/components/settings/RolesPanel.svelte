@@ -11,7 +11,7 @@
   are edited here too ("Edit rules"), and saved with its list to every step of the role.
 -->
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import { i18n } from "../../i18n/i18n.svelte";
   import type { SettingsEntry } from "../../ipc/daemon-ops";
@@ -40,6 +40,7 @@
     type WorkRoleId,
   } from "../../settings/roles";
   import { daemon } from "../../stores/daemon.svelte";
+  import { ui } from "../../stores/ui.svelte";
   import { costMark, type CostMark } from "../../usage/costMark";
   import Icon from "../primitives/Icon.svelte";
 
@@ -114,6 +115,18 @@
 
   onMount(() => {
     void load();
+  });
+
+  // Rankings changed elsewhere (an account was appended as a last fallback): show them,
+  // unless the person has unsaved edits here (their save then reports the conflict and reloads).
+  let seenRevision = ui.rolesRevision;
+  $effect(() => {
+    const revision = ui.rolesRevision;
+    if (revision === seenRevision) return;
+    seenRevision = revision;
+    untrack(() => {
+      if (!saving && changes.length === 0) void load();
+    });
   });
 
   function setRole(role: WorkRoleId, entries: SettingsEntry[]): void {

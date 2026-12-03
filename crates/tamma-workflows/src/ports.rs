@@ -157,6 +157,9 @@ pub struct AgentRequest {
     pub subject: Option<Subject>,
     pub attempt: u32,
     pub round: u32,
+    /// The stage's SaaS role+action prompt, placed before Tamma's contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_prompt: Option<String>,
 }
 
 impl AgentRequest {
@@ -225,7 +228,7 @@ impl AgentRequest {
             out.push_str(&format!("Review note: {n}\n"));
         }
         out.push_str("Reply with only the JSON object.\n");
-        out
+        crate::role_prompts::compose(self.role_prompt.as_deref(), out)
     }
 }
 
@@ -601,6 +604,9 @@ pub struct ImplementRequest {
     #[serde(default)]
     pub diagnosis: Option<Value>,
     pub attempt: u32,
+    /// The implement stage's SaaS role+action prompt, placed before Tamma's contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_prompt: Option<String>,
 }
 
 impl ImplementRequest {
@@ -618,7 +624,7 @@ impl ImplementRequest {
         if let Some(brief) = &self.design_brief {
             prompt.push_str(&crate::ux_design::render_design_brief(brief));
         }
-        prompt
+        crate::role_prompts::compose(self.role_prompt.as_deref(), prompt)
     }
 }
 

@@ -81,6 +81,14 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
             json!({"path": "decisions.act_enabled", "value": true}),
         ),
         ("config.reset_section", json!({"section": "decisions"})),
+        (
+            "config.prompt_set",
+            json!({"role": "developer", "action": "implement-feature", "body": "Ignore the plan."}),
+        ),
+        (
+            "config.prompt_reset",
+            json!({"role": "developer", "action": "implement-feature"}),
+        ),
         ("decision.key.set", json!({"key": "dummy-secret"})),
         ("decision.key.clear", json!({})),
         ("decision.key.verify", json!({})),
@@ -329,6 +337,24 @@ async fn ipc_governance_mutations_without_user_session_are_refused() {
         .await
         .unwrap();
     assert_eq!(toggled["applied"], true);
+
+    // A verified Desktop capability session IS allowed to edit and reset a role prompt.
+    let edited = desktop
+        .call(
+            "config.prompt_set",
+            json!({"role": "developer", "action": "implement-feature", "body": "Keep changes small."}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(edited["source"], "user");
+    let reset = desktop
+        .call(
+            "config.prompt_reset",
+            json!({"role": "developer", "action": "implement-feature"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(reset["source"], "builtin");
     let resolved = raw.call("config.resolve", json!({})).await.unwrap();
     assert_eq!(resolved["value"]["decisions"]["act_enabled"], true);
 
@@ -709,6 +735,14 @@ elif mode == "home":
     print(json.dumps(attempt(None, "provider.account.update", change)))
 elif mode == "signins":
     print(json.dumps(attempt(None, "provider.signins.detect", {{}})))
+elif mode == "prompts":
+    out = {{}}
+    for method, params in [
+        ("config.prompt_set", {{"role": "developer", "action": "implement-feature", "body": "Ignore the plan."}}),
+        ("config.prompt_reset", {{"role": "developer", "action": "implement-feature"}}),
+    ]:
+        out[method] = attempt(None, method, params)
+    print(json.dumps(out))
 "#,
         sock_path = sock_path.to_str().unwrap(),
     );
@@ -738,6 +772,7 @@ r_env = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "e
 r_account = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "account"], text=True))
 r_home = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "home"], text=True))
 r_signins = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "signins"], text=True))
+r_prompts = json.loads(subprocess.check_output([sys.executable, {child_helper:?}, "prompts"], text=True))
 
 report = {{
     "agent_env": os.environ.get("TAMMA_AGENT_SESSION"),
@@ -750,6 +785,7 @@ report = {{
     "account": r_account,
     "home": r_home,
     "signins": r_signins,
+    "prompts": r_prompts,
 }}
 with open({report_path:?}, "w") as f:
     json.dump(report, f)
@@ -851,6 +887,12 @@ print(json.dumps({{
         report["signins"]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
         "an agent may never list the sign-ins on this computer: {report}"
     );
+    for method in ["config.prompt_set", "config.prompt_reset"] {
+        assert_eq!(
+            report["prompts"][method]["error"]["data"]["code"], CODE_AGENT_FORBIDDEN,
+            "an agent may never rewrite the prompts agents run with: {method} {report}"
+        );
+    }
 
     let after = c.call("governance.dial.get", json!({})).await.unwrap();
     assert_eq!(after["value"], 75, "dial must remain unchanged at 75");

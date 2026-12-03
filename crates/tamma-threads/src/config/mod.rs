@@ -15,6 +15,7 @@
 
 pub mod builtin;
 pub(crate) mod commands;
+pub mod role_prompts;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1127,16 +1128,17 @@ fn strs(v: &Value) -> Vec<&str> {
         .unwrap_or_default()
 }
 
-/// `{{ident}}` placeholders; `Err` on unbalanced or malformed braces.
-pub fn placeholders(template: &str) -> Result<Vec<String>, String> {
+/// One `{{ name }}` span: its byte range in the template and its trimmed name.
+fn placeholder_spans(template: &str) -> Result<Vec<(std::ops::Range<usize>, &str)>, String> {
     let mut out = Vec::new();
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        let after = &rest[start + 2..];
-        let end = after
+    let mut from = 0;
+    while let Some(rel) = template[from..].find("{{") {
+        let start = from + rel;
+        let inner = start + 2;
+        let close = template[inner..]
             .find("}}")
             .ok_or_else(|| "unterminated `{{` placeholder".to_owned())?;
-        let name = after[..end].trim();
+        let name = template[inner..inner + close].trim();
         if name.is_empty()
             || !name
                 .bytes()
@@ -1144,37 +1146,52 @@ pub fn placeholders(template: &str) -> Result<Vec<String>, String> {
         {
             return Err(format!("invalid placeholder `{{{{{name}}}}}`"));
         }
-        if !out.iter().any(|n| n == name) {
-            out.push(name.to_owned());
-        }
-        rest = &after[end + 2..];
+        let end = inner + close + 2;
+        out.push((start..end, name));
+        from = end;
     }
     Ok(out)
 }
 
-/// Renders `{{ident}}` placeholders; every placeholder must be supplied.
+/// `{{ident}}` placeholders (whitespace inside the braces is allowed); `Err` on unbalanced or
+/// malformed braces.
+pub fn placeholders(template: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for (_, name) in placeholder_spans(template)? {
+        if !out.iter().any(|n| n == name) {
+            out.push(name.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// Renders `{{ident}}` placeholders, with any whitespace inside the braces; every placeholder
+/// must be supplied.
 pub fn render(template: &str, vars: &Map<String, Value>) -> Result<String, String> {
-    let names = placeholders(template)?;
-    let missing: Vec<&String> = names.iter().filter(|n| !vars.contains_key(*n)).collect();
+    let spans = placeholder_spans(template)?;
+    let mut missing: Vec<&str> = Vec::new();
+    for (_, name) in &spans {
+        if !vars.contains_key(*name) && !missing.contains(name) {
+            missing.push(name);
+        }
+    }
     if !missing.is_empty() {
         return Err(format!(
             "missing template variables: {}",
-            missing
-                .iter()
-                .map(|s| s.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
+            missing.join(", ")
         ));
     }
-    let mut out = template.to_owned();
-    for n in names {
-        let v = match &vars[&n] {
-            Value::String(s) => s.clone(),
-            other => other.to_string(),
-        };
-        out = out.replace(&format!("{{{{{n}}}}}", n = n), &v);
-        out = out.replace(&format!("{{{{ {n} }}}}"), &v);
+    let mut out = String::with_capacity(template.len());
+    let mut last = 0;
+    for (range, name) in spans {
+        out.push_str(&template[last..range.start]);
+        match &vars[name] {
+            Value::String(s) => out.push_str(s),
+            other => out.push_str(&other.to_string()),
+        }
+        last = range.end;
     }
+    out.push_str(&template[last..]);
     Ok(out)
 }
 
