@@ -13551,6 +13551,23 @@ fn infer_bash_facts(cmd0: &str, argv: &[String], ctx: &MatchContext, facts: &mut
                     }
                 }
             }
+            Some("init") => {
+                // `git init` makes a repository in the folder it runs in (a directory operand
+                // never matches `git.init`'s form). That folder is the `path.scope`.
+                if !facts.contains_key("path.scope") {
+                    if let Some(c) = cwd {
+                        let here = ResolvedPath {
+                            path: normalize_path(c),
+                            raw_joined: c.to_path_buf(),
+                            unplaceable: false,
+                            expanded_raw: c.to_string_lossy().into_owned(),
+                        };
+                        if let Some(sc) = infer_path_scope(&here, ctx) {
+                            facts.set("path.scope", sc);
+                        }
+                    }
+                }
+            }
             Some("clean") => {
                 if !facts.contains_key("path.scope") {
                     let mut worst: Option<&str> = None;

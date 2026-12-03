@@ -76,6 +76,17 @@ pub trait ProjectHost: Send + Sync + std::fmt::Debug {
     fn thread(&self, thread_id: &str) -> Result<Option<HostThread>>;
     /// The project's own thread (its Tamma chat).
     fn project_thread(&self, project_id: &str) -> Result<Option<String>>;
+    /// Makes registered project `project_id`'s folder (`folder`) a Git repository: `git init`
+    /// only, refused inside a repository or where a `.git` already is. Only when the person
+    /// asked for one (`git.init`).
+    fn init_git(&self, project_id: &str, folder: &std::path::Path) -> Result<()> {
+        let _ = project_id;
+        let git = tamma_git::Git::system().map_err(|_| {
+            WorkflowError::invalid(tamma_git::init::InitError::GitUnavailable.to_string())
+        })?;
+        tamma_git::init::init_repository(&git, folder)
+            .map_err(|e| WorkflowError::invalid(e.to_string()))
+    }
 }
 
 /// Longest `thread_wait` (an orchestrator turn waits at most this long).
@@ -192,6 +203,9 @@ struct CreateArgs {
     workspace_root: Option<String>,
     #[serde(default)]
     create_workspace_root_if_missing: Option<bool>,
+    /// Make the folder a Git repository (`git init` only). Only when the person asked for one.
+    #[serde(default)]
+    git: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -586,7 +600,7 @@ impl Workflows {
         };
         let folder = self.check_new_folder(&folder)?;
         // A plain, empty folder: Tamma never makes a Git repository on its own. It is added
-        // like any folder without Git.
+        // like any folder without Git, and made a repository below only with `git`.
         let creating = named.is_none() || !folder.exists();
         if creating {
             if named.is_some() && a.create_workspace_root_if_missing != Some(true) {
@@ -606,15 +620,30 @@ impl Workflows {
         let p = host
             .register(&folder)
             .map_err(fixed("Could not add that folder as a project."))?;
+        // A Git repository only when the person asked for one (`git`, gated on `git.init`).
+        // The project is added either way; a refused `git init` is reported, not undone.
+        let git_error = if a.git {
+            host.init_git(&p.id, &p.workspace_root)
+                .err()
+                .map(|e| e.message)
+        } else {
+            None
+        };
+        let git = a.git && git_error.is_none();
         self.tx(|tx| {
             ev(
                 "ORC.PROJECT.CREATED",
-                json!({"projectId": project, "newProjectId": p.id, "made": creating}),
+                json!({"projectId": project, "newProjectId": p.id, "made": creating, "git": git}),
             )
             .tag("projectId", project)
             .emit(tx)
         })?;
-        Ok(json!({"id": p.id, "title": p.title, "workspaceRoot": p.workspace_root}))
+        let mut out =
+            json!({"id": p.id, "title": p.title, "workspaceRoot": p.workspace_root, "git": git});
+        if let Some(e) = git_error {
+            out["gitError"] = json!(e);
+        }
+        Ok(out)
     }
 
     fn project_clone_tool(&self, project: &str, a: CloneArgs) -> Result<Value> {

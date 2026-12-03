@@ -538,6 +538,79 @@ fn hand_off_tools_stay_inside_their_rules() {
 }
 
 #[test]
+fn project_create_makes_a_git_repository_only_when_asked() {
+    let f = fx();
+    // The default: a plain folder, no repository.
+    let plain = turn(&f, "web", "project_create", json!({"title": "Plain"}));
+    assert_eq!(plain["status"], "completed", "{plain}");
+    assert_eq!(plain["result"]["git"], false);
+    assert!(!f.h.base.join("Plain/.git").exists());
+    let no = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Also-plain", "git": false}),
+    );
+    assert_eq!(no["status"], "completed", "{no}");
+    assert!(!f.h.base.join("Also-plain/.git").exists());
+
+    // With `git`: `git init` only, no commit, README or other file.
+    let made = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Ledger", "git": true}),
+    );
+    assert_eq!(made["status"], "completed", "{made}");
+    assert_eq!(made["result"]["git"], true, "{made}");
+    let folder = f.h.base.join("Ledger");
+    assert!(folder.join(".git").is_dir());
+    let names: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [".git"]);
+    let head = std::process::Command::new("git")
+        .current_dir(&folder)
+        .args(["rev-parse", "--verify", "--quiet", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(!head.status.success(), "no commit");
+
+    // A folder inside a repository is added, but no repository is made in it: the result
+    // says so plainly, without a path.
+    let outer = f.h.base.join("outer");
+    std::fs::create_dir_all(&outer).unwrap();
+    common::git(&outer, &["init", "-q"]);
+    let inside = outer.join("inner");
+    let refused = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Inner", "workspaceRoot": inside,
+               "createWorkspaceRootIfMissing": true, "git": true}),
+    );
+    assert_eq!(refused["status"], "completed", "{refused}");
+    assert_eq!(refused["result"]["git"], false, "{refused}");
+    let why = refused["result"]["gitError"].as_str().unwrap();
+    assert!(why.contains("inside a Git repository"), "{why}");
+    assert!(!why.contains('/'), "{why}");
+    assert!(!inside.join(".git").exists());
+
+    // Below its level, the person decides first: nothing is made.
+    f.wf.governance_dial_set(json!({"value": 75}), "local:test")
+        .unwrap();
+    let asked = turn(
+        &f,
+        "web",
+        "project_create",
+        json!({"title": "Asked", "git": true}),
+    );
+    assert_eq!(asked["status"], "approval_required", "{asked}");
+    assert!(!f.h.base.join("Asked").exists());
+}
+
+#[test]
 fn project_create_makes_a_plain_empty_folder_next_to_the_others_and_registers_it() {
     let f = fx();
     let made = turn(&f, "web", "project_create", json!({"title": "Billing"}));

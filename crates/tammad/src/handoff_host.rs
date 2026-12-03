@@ -145,6 +145,19 @@ impl ProjectHost for ThreadsHost {
     fn project_thread(&self, project_id: &str) -> tamma_workflows::Result<Option<String>> {
         self.threads.project_thread(project_id).map_err(err)
     }
+
+    /// The same `project.git_init` the person's own click in Desktop runs: the folder checks,
+    /// `git init` only, and the events that light up the project's Git features.
+    fn init_git(&self, project_id: &str, _folder: &Path) -> tamma_workflows::Result<()> {
+        self.threads
+            .call(
+                "project.git_init",
+                PRINCIPAL,
+                json!({"project_id": project_id}),
+            )
+            .map(|_| ())
+            .map_err(err)
+    }
 }
 
 #[cfg(test)]

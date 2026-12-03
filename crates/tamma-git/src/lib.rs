@@ -13,12 +13,14 @@
 //! * [`diff`] — bounded, paged, normalized turn diff hunks shared by unified and split views.
 //! * [`restore`] — guarded rollback that refuses before writing.
 //! * [`hygiene`] — a name-only scan for files that should not be in git (never opens a file).
+//! * [`init`] — `git init` in a folder the person asked to make a repository (never on its own).
 
 pub mod attribution;
 pub mod checkpoint;
 pub mod diff;
 pub mod error;
 pub mod hygiene;
+pub mod init;
 pub mod reconcile;
 pub mod registry;
 pub mod repo_lock;

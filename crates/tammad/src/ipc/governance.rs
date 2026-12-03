@@ -189,6 +189,9 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         // Jev reasoning sends model-written text to a paid service: only the person (Desktop,
         // or `tamma unattended jev-reasoning` while setup is open), never an agent.
         "project.jev_reasoning.set" => Some("turn Jev reasoning on or off for a project"),
+        // `git.init` from Desktop is the person's own click ("Make this a Git repo"), never an
+        // agent's: Tamma asks for one through `project_create` with `git`, which the dial gates.
+        "project.git_init" => Some("make a project's folder a Git repository"),
         // An agent must never rewrite the prompts other agents run with.
         "config.prompt_set" | "config.prompt_reset" => Some("change agent prompts"),
         "decision.key.set" | "decision.key.clear" | "decision.key.verify" => {
@@ -950,6 +953,8 @@ mod tests {
             Some("turn Jev reasoning on or off for a project")
         );
         assert_eq!(required_action("project.jev_reasoning.get", None), None);
+        assert!(required_action("project.git_init", None).is_some());
+        assert_eq!(required_action("project.git_status", None), None);
 
         assert!(required_action(
             "command.submit",

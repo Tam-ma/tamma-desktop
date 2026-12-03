@@ -514,6 +514,29 @@ export class DaemonStore {
     return id ? { instance_id: id, model: s(first["model"]) } : null;
   }
 
+  /** Whether the project's folder has Git now (read from the folder, not remembered). */
+  async projectGitStatus(projectId: string): Promise<boolean> {
+    const git = b(obj(await this.call({ op: "project_git_status", project_id: projectId }))["git"]);
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (project) project.git = git;
+    return git;
+  }
+
+  /**
+   * "Make this a Git repo": `git init` in the project's own folder (`git.init`). The person's
+   * own click, so it runs without asking. Returns Git's identity warning, if any.
+   */
+  async makeProjectGitRepo(projectId: string): Promise<string | null> {
+    const raw = obj(await this.call({ op: "project_git_init", project_id: projectId }));
+    const project = this.state.projects.find((p) => p.id === projectId);
+    if (project) {
+      project.git = true;
+      const branch = sOrNull(raw["branch"]);
+      if (branch) project.branch = branch;
+    }
+    return sOrNull(raw["git_identity_warning"]);
+  }
+
   /** Whether the project's Tamma may ask Jev while it reasons (`project.jev_reasoning`). */
   async projectJevReasoning(projectId: string): Promise<boolean> {
     return b(obj(await this.call({ op: "project_jev_reasoning_get", project_id: projectId }))["enabled"]);

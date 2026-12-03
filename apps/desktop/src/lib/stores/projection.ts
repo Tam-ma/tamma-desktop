@@ -768,6 +768,8 @@ export function projectStoredEvent(state: DaemonState, ev: StoredEvent, effects:
       const repoPath = str(p, "repoPath") ?? str(p, "repo_path") ?? str(p, "path");
       if (repoPath) proj.repoPath = repoPath;
       proj.branch = str(p, "branch") ?? proj.branch;
+      const git = bool(p, "git");
+      if (git !== null) proj.git = git;
       proj.currentTask = str(p, "currentTask") ?? proj.currentTask;
       proj.scratch = bool(p, "scratch") ?? proj.scratch;
       return;

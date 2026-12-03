@@ -215,6 +215,7 @@ impl Threads {
                     None
                 }
             };
+            let has_git = repo.is_some();
             let legacy_path =
                 std::fs::canonicalize(&path).map_err(|e| ThreadsError::invalid(e.to_string()))?;
             let legacy_path = legacy_path.to_string_lossy();
@@ -237,9 +238,9 @@ impl Threads {
                     "SELECT id,name FROM projects WHERE path IN (?1,?2)", params![path, legacy_path],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )?;
-                ev("PROJECT.REGISTRATION.RECORDED", json!({"project_id":id,"projectId":id,"name":name,"registered":true}))
+                ev("PROJECT.REGISTRATION.RECORDED", json!({"project_id":id,"projectId":id,"name":name,"registered":true,"git":has_git}))
                     .tag("projectId", &id).emit(tx)?;
-                Ok(json!({"project_id":id,"name":name,"path":path,"git_identity_warning":warning}))
+                Ok(json!({"project_id":id,"name":name,"path":path,"git":has_git,"git_identity_warning":warning}))
             });
         }
         let id = field("project_id")?;
@@ -267,6 +268,112 @@ impl Threads {
             ev(event, payload).tag("projectId", id).emit(tx)?;
             Ok(json!({"project_id":id}))
         })
+    }
+}
+
+/// One `git init` at a time, so two requests can't both find no repository and both make one.
+static GIT_INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+impl Threads {
+    /// The registered folder of `project_id` by its real path, refused when it moved or is gone.
+    fn registered_real_folder(&self, raw: &Value) -> Result<(String, std::path::PathBuf)> {
+        let (id, folder) = self.registered_folder(raw)?;
+        let refused = || {
+            ThreadsError::invalid_coded(
+                tamma_git::init::InitError::NotAFolder.code(),
+                tamma_git::init::InitError::NotAFolder.to_string(),
+            )
+        };
+        let real = tamma_core::paths::canonicalize(&folder).map_err(|_| refused())?;
+        if real != folder || !real.is_dir() {
+            return Err(refused());
+        }
+        Ok((id, real))
+    }
+
+    /// `project.git_status {project_id}`: whether the project's folder has Git now (`git`) and
+    /// the branch its `HEAD` names. Read each time, so a repository made later shows at once.
+    pub(crate) fn project_git_status(&self, raw: Value) -> Result<Value> {
+        let (id, folder) = self.registered_folder(&raw)?;
+        let path = folder.to_string_lossy();
+        let git = !self.without_git(&path);
+        let branch = if git {
+            tamma_git::Git::system()
+                .ok()
+                .and_then(|g| tamma_git::init::head_branch(&g, &folder))
+        } else {
+            None
+        };
+        Ok(json!({"project_id": id, "git": git, "branch": branch}))
+    }
+
+    /// `project.git_init {project_id}`: makes the registered project folder itself a Git
+    /// repository (`git.init`), only because the person asked: their own click in Desktop, or
+    /// Tamma's `project_create` with `git`, which went through the dial first. Never a parent
+    /// folder, the home folder, the top of a drive, a hidden folder or Tamma's data; never a
+    /// folder inside a repository, and an existing `.git` is never touched. `git init` only:
+    /// no template, hook, file or commit. Records `PROJECT.GIT.INITIALIZED` and the project's
+    /// registration again with `git: true`, so its Git features (branch, worktrees, coding
+    /// runs) work without adding the project again.
+    pub(crate) fn project_git_init(&self, raw: Value, principal: &str) -> Result<Value> {
+        if raw
+            .as_object()
+            .is_some_and(|m| m.keys().any(|k| k != "project_id"))
+        {
+            return Err(ThreadsError::invalid("only project_id may be given"));
+        }
+        let (id, folder) = self.registered_real_folder(&raw)?;
+        let coded =
+            |e: tamma_git::init::InitError| ThreadsError::invalid_coded(e.code(), e.to_string());
+        let _one = GIT_INIT
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let git = tamma_git::Git::system()
+            .map_err(|_| coded(tamma_git::init::InitError::GitUnavailable))?;
+        // Already a repository, or inside one: say which, before the folder checks (which
+        // would call a `.git` unreadable).
+        if let Ok(repo) = tamma_git::RepoIdentity::discover(&git, &folder) {
+            return Err(coded(if repo.toplevel == folder {
+                tamma_git::init::InitError::AlreadyGit
+            } else {
+                tamma_git::init::InitError::InsideRepository
+            }));
+        }
+        self.plain_folder_check(&folder)?;
+        tamma_git::init::init_repository(&git, &folder).map_err(coded)?;
+        let branch = tamma_git::init::head_branch(&git, &folder);
+        let warning = git
+            .configured_identity(&folder)
+            .ok()
+            .flatten()
+            .is_none()
+            .then_some(tamma_git::runner::IDENTITY_FIX);
+        let name = self.read(|db| {
+            Ok(
+                db.query_row("SELECT name FROM projects WHERE id=?1", [&id], |r| {
+                    r.get::<_, String>(0)
+                })?,
+            )
+        })?;
+        self.tx(|tx| {
+            ev(
+                "PROJECT.GIT.INITIALIZED",
+                json!({"project_id": id, "projectId": id, "action": "git.init", "by": principal}),
+            )
+            .tag("projectId", &id)
+            .emit(tx)?;
+            ev(
+                "PROJECT.REGISTRATION.RECORDED",
+                json!({"project_id": id, "projectId": id, "name": name, "registered": true,
+                       "git": true, "branch": branch}),
+            )
+            .tag("projectId", &id)
+            .emit(tx)?;
+            Ok(())
+        })?;
+        Ok(
+            json!({"project_id": id, "git": true, "branch": branch, "git_identity_warning": warning}),
+        )
     }
 }
 
