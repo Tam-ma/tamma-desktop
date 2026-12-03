@@ -786,6 +786,8 @@ async fn implementation_report(scenario: &str) {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
     );
+    // The person works on another branch, so landing on `main` moves only its ref.
+    git(&repo, &["checkout", "-q", "-b", "side"]);
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
     fake_provider::register(&mut c,home.dir.path(),json!([
@@ -806,7 +808,7 @@ async fn implementation_report(scenario: &str) {
         )
         .await;
     }
-    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"dry_run":true});
+    let mut args = json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"base_ref":"main","dry_run":true});
     assert_eq!(
         call(&mut c, "workflow.start", args.clone()).await["status"],
         "dry_run_completed"
@@ -888,6 +890,11 @@ async fn implementation_report(scenario: &str) {
         git(&repo, &["rev-parse", "main"]),
         state["head"].as_str().unwrap()
     );
+    assert!(
+        !repo.join("regression.test.js").exists(),
+        "the checkout is untouched"
+    );
+    git(&repo, &["checkout", "-q", "main"]);
     assert!(repo.join("regression.test.js").exists());
     assert!(Command::new("node")
         .arg("--test")
@@ -981,6 +988,8 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         &repo,
         &["-c", "commit.gpgsign=false", "commit", "-qm", "original"],
     );
+    // The person works on another branch, so landing on `main` moves only its ref.
+    git(&repo, &["checkout", "-q", "-b", "side"]);
 
     let daemon = home.start().await;
     let mut c = client(&daemon).await;
@@ -1083,6 +1092,7 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
             "project_id": "role-models",
             "brief": "Fix the failing regression test.",
             "repo_path": repo,
+            "base_ref": "main",
             "dry_run": false,
         }),
     )

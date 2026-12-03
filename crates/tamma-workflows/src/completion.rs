@@ -1087,7 +1087,9 @@ impl Workflows {
                 .ok_or_else(missing)?;
             let base = receipt["base"].as_str().ok_or_else(missing)?;
             let branch = format!("refs/heads/{base}");
-            if receipt["merged"] != true
+            // A ready-to-merge receipt counts once the person merged the branch themselves;
+            // the ancestry check below proves it.
+            if (receipt["merged"] != true && receipt["ready_to_merge"] != true)
                 || implementation["head"] != head
                 || implementation["base_branch"] != branch
             {
@@ -1297,10 +1299,9 @@ impl Workflows {
         // Evaluate cheap checks before running any heavy post-merge test/lint suite or Tamma turn.
         let (working, pending_approval) = self.cfg.ports.agent.outstanding(&wf.workflow_id);
         let nothing_waiting_ok = !waiting && !pending_approval;
-        let is_local_merge_receipt = wf
-            .outputs
-            .get("merge")
-            .is_some_and(|m| m["mode"] == "local" && m["merged"] == true);
+        let is_local_merge_receipt = wf.outputs.get("merge").is_some_and(|m| {
+            m["mode"] == "local" && (m["merged"] == true || m["ready_to_merge"] == true)
+        });
         let end = !working
             && wf.stage_index == wf.graph.len()
             && !active
@@ -1426,6 +1427,14 @@ impl Workflows {
             let implementation = wf.outputs.get("implement").unwrap_or(&Value::Null);
             let pr = self.verified_pr(wf);
             landed = base.landed_local || base.pr_open || base.pr_merged;
+            if let Some(msg) = wf
+                .outputs
+                .get("merge")
+                .filter(|m| !landed && m["ready_to_merge"] == true)
+                .and_then(|m| m["message"].as_str())
+            {
+                landed_reason = msg.to_owned();
+            }
             summary = base.summary.clone();
             test_count = base.tests.len();
             test_cache = base.test_cache.clone();

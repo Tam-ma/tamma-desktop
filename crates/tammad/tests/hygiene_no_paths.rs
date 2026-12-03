@@ -317,16 +317,26 @@ async fn the_repository_check_never_lets_a_file_name_out() {
     assert_eq!(status["outcome"], "secret-tracked-rotate", "{status}");
     assert_eq!(status["secret_to_replace"], 1);
     assert_eq!(status["files_untracked"], 1);
+    // The fix is committed on its own branch; the person's checkout and index are untouched.
+    assert!(tracked(&repo).contains("CANARY_HYG_7Q.env"));
+    let on_branch = std::process::Command::new("git")
+        .current_dir(&repo)
+        .args(["ls-tree", "-r", "--name-only", &format!("tamma/{wf_id}")])
+        .output()
+        .unwrap();
+    assert!(on_branch.status.success());
     assert!(
-        !tracked(&repo).contains("CANARY_HYG_7Q.env"),
-        "still tracked"
+        !String::from_utf8_lossy(&on_branch.stdout).contains("CANARY_HYG_7Q.env"),
+        "still tracked on the fix branch"
     );
     assert!(
         repo.join("CANARY_HYG_7Q.env").exists(),
         "working copy removed"
     );
 
-    // "I replaced it" clears the warning; the .key kept out of the rules still shows.
+    // The person merges the fix. "I replaced it" clears the warning; the .key kept out of the
+    // rules still shows.
+    git(&repo, &["merge", "-q", &format!("tamma/{wf_id}")]);
     let replaced = c
         .call(
             "repo.hygiene.replaced",
