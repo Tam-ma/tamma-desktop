@@ -175,6 +175,8 @@ export type DaemonOp =
   | { op: "project_add"; drop_token?: string; path?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
+  | { op: "project_git_status"; project_id: string }
+  | { op: "project_git_init"; project_id: string }
   | { op: "project_jev_reasoning_get"; project_id: string }
   | { op: "project_jev_reasoning_set"; project_id: string; enabled: boolean }
   | { op: "repo_hygiene_status"; project_id: string }

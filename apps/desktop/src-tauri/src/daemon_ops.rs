@@ -775,6 +775,15 @@ pub enum DaemonOp {
     ProjectRemove {
         project_id: String,
     },
+    /// Whether a project's folder has Git now, and its branch.
+    ProjectGitStatus {
+        project_id: String,
+    },
+    /// "Make this a Git repo": `git init` in the project's own folder (`git.init`), the
+    /// person's own request.
+    ProjectGitInit {
+        project_id: String,
+    },
     /// Whether a project's Tamma may ask Jev while it reasons (`project.jev_reasoning`).
     ProjectJevReasoningGet {
         project_id: String,
@@ -2910,6 +2919,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.remove"
         }
+        DaemonOp::ProjectGitStatus { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.git_status"
+        }
+        DaemonOp::ProjectGitInit { project_id } => {
+            m.insert("project_id".into(), json!(id("project_id", project_id)?));
+            "project.git_init"
+        }
         DaemonOp::ProjectJevReasoningGet { project_id } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             "project.jev_reasoning.get"
@@ -4563,6 +4580,14 @@ mod tests {
             (
                 json!({"op":"project_tamma_model_clear","project_id":"p"}),
                 "provider.routing.chain.remove",
+            ),
+            (
+                json!({"op":"project_git_status","project_id":"p"}),
+                "project.git_status",
+            ),
+            (
+                json!({"op":"project_git_init","project_id":"p"}),
+                "project.git_init",
             ),
             (
                 json!({"op":"project_jev_reasoning_get","project_id":"p"}),

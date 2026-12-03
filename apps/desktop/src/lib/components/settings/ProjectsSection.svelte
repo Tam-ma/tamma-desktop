@@ -5,6 +5,7 @@
 -->
 <script lang="ts">
   import { thisComputer } from "../../shell/add-project-target.svelte";
+  import { addProjectError } from "../../shell/new-project.svelte";
   import { openExternal } from "../../shell/open-external";
   import { i18n } from "../../i18n/i18n.svelte";
   import { formatWorktreeSize, groupWorktreesByProject, normalizeWorktrees, shortWorktreeBranch } from "../../inspect/pr";
@@ -103,6 +104,31 @@
       input.checked = jev[projectId] === true;
     }
   }
+  // Git per project: read from the folder for a project Tamma hasn't said about yet, so
+  // "Make this a Git repo" shows only for a project without Git.
+  $effect(() => {
+    if (show === "worktrees" || daemon.connection.phase !== "connected") return;
+    for (const p of projects.filter((p) => p.registered && p.git === undefined)) {
+      const id = p.id;
+      untrack(() => void daemon.projectGitStatus(id).catch(() => {}));
+    }
+  });
+  let gitBusy = $state<Record<string, boolean>>({});
+  /** "Make this a Git repo": the person's own click, so `git init` runs without asking. */
+  async function makeGitRepo(projectId: string, projectName: string) {
+    if (gitBusy[projectId]) return;
+    error = "";
+    warning = "";
+    gitBusy[projectId] = true;
+    try {
+      const identity = await daemon.makeProjectGitRepo(projectId);
+      warning = identity ?? i18n.t("project.git.init.done", { name: projectName });
+    } catch (e) {
+      error = addProjectError(e);
+    } finally {
+      delete gitBusy[projectId];
+    }
+  }
   // The repository check: an outcome and counts per project (never file names).
   $effect(() => {
     if (show === "worktrees" || daemon.connection.phase !== "connected") return;
@@ -167,6 +193,12 @@
             {#if project.registered}
               <button onclick={() => { editing=project.id; name=project.name; }} data-testid="project-rename-{project.id}">Rename</button>
               <button onclick={() => void change({op:"project_remove",project_id:project.id})} data-testid="project-remove-{project.id}">Remove</button>
+              {#if project.git === false}
+                <button disabled={!daemon.isLive || gitBusy[project.id] === true} aria-busy={gitBusy[project.id] === true}
+                  onclick={() => void makeGitRepo(project.id, project.name)} data-testid="project-git-init-{project.id}">
+                  {gitBusy[project.id] ? i18n.t("project.git.init.busy") : i18n.t("project.git.init.action")}
+                </button>
+              {/if}
             {/if}
           {/if}
           {#if project.branch}<span class="shrink-0 truncate font-mono text-xs text-faint">{project.branch}</span>{/if}

@@ -44,6 +44,12 @@ const SCRUBBED_ENV: &[&str] = &[
     "GIT_GLOB_PATHSPECS",
     "GIT_NOGLOB_PATHSPECS",
     "GIT_ICASE_PATHSPECS",
+    // Another config file (`GIT_CONFIG`), templates (hooks among them) and git's own programs.
+    // The person's GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM stay: their identity and credential
+    // settings may live there. Commands that must not see them (`init`) set them per command.
+    "GIT_CONFIG",
+    "GIT_TEMPLATE_DIR",
+    "GIT_EXEC_PATH",
 ];
 
 /// Stderr kept in errors (bounded so a noisy failure cannot bloat logs or responses).

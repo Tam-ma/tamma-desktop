@@ -2,7 +2,8 @@
  * The computer Add project works on. Every option (local folder, new project, clone from a
  * connected host, Git URL) runs its steps through one `AddProjectTarget`: browsing for a
  * folder, the projects root, previews, making a new project's (plain, Git-free) folder, the
- * clone, and the final registration (`addProjectFromPath`, the same checks as a typed path).
+ * clone, the final registration (`addProjectFromPath`, the same checks as a typed path), and
+ * `git init` when the person asks for a Git repository.
  *
  * Today there is one target, this computer. A paired computer (multi-device sync, #284) can
  * later register its own target that runs the same steps on that machine, with that
@@ -44,6 +45,11 @@ export interface AddProjectTarget {
   previewClone(url: string): Promise<ProjectTarget>;
   /** Makes the plain empty folder `<root>/<name>` (no Git: Tamma never makes a repository on its own). */
   create(name: string): Promise<ProjectTarget>;
+  /**
+   * Makes registered project `projectId`'s own folder a Git repository (`git init` only), when
+   * the person asked for one. Resolves to Git's identity warning, if any.
+   */
+  initGit(projectId: string): Promise<string | null>;
   /** Clones `url` into `<root>/<name>`; progress comes as `shell.clone_progress` for `requestId`. */
   clone(url: string, requestId: string): Promise<ProjectTarget>;
   cancelClone(requestId: string): Promise<boolean>;
@@ -69,6 +75,7 @@ export const thisComputer: AddProjectTarget = {
   previewNew: (name) => daemon.request("project_new_preview", { name }),
   previewClone: (url) => daemon.request("project_clone_preview", { url }),
   create: (name) => daemon.request("project_create", { name }),
+  initGit: (projectId) => daemon.makeProjectGitRepo(projectId),
   clone: (url, requestId) => daemon.request("project_clone", { url, requestId }),
   cancelClone: (requestId) => daemon.request("project_clone_cancel", { requestId }),
   async cloneHosts() {
