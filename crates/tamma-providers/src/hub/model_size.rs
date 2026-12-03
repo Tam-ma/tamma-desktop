@@ -112,10 +112,8 @@ impl ProviderHub {
         );
         point.map_action = Some(|_, answers| size(answers));
         // In `full` mode the task text goes along as untrusted data.
-        point.context = tamma_decide::point_context::PointContext::p3(
-            self.decisions.context_mode(None),
-            task,
-        );
+        point.context =
+            tamma_decide::point_context::PointContext::p3(self.decisions.context_mode(None), task);
         let operation = uuid::Uuid::now_v7();
         point.correlation_id = Some(operation);
         let state = DecisionState::ModelSize(ModelSizeState {

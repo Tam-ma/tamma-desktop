@@ -92,7 +92,9 @@ impl fmt::Debug for PointContext {
 impl PointContext {
     /// P1 (chat intent): the user's chat message.
     pub fn p1(mode: ContextMode, message: &str) -> Option<Self> {
-        Self::build(mode, |c| c.piece("message", message, MESSAGE_CAP, Keep::Head))
+        Self::build(mode, |c| {
+            c.piece("message", message, MESSAGE_CAP, Keep::Head)
+        })
     }
 
     /// P2 (clarity check): the issue text.
@@ -145,7 +147,9 @@ impl PointContext {
 
     /// P7 (notifications): a short summary of the event.
     pub fn p7(mode: ContextMode, summary: &str) -> Option<Self> {
-        Self::build(mode, |c| c.piece("summary", summary, SUMMARY_CAP, Keep::Head))
+        Self::build(mode, |c| {
+            c.piece("summary", summary, SUMMARY_CAP, Keep::Head)
+        })
     }
 
     /// `jev.decide` in `full` mode: the orchestrator's context, already checked by
@@ -299,13 +303,9 @@ mod tests {
         assert!(PointContext::p2(a, "Export fails on empty runs").is_none());
         assert!(PointContext::p3(a, "Fix the cart total").is_none());
         assert!(PointContext::p4(a, "Bash", &json!({"command": "cargo test"})).is_none());
-        assert!(PointContext::p5(
-            a,
-            "Looks fine",
-            [("severity_0".into(), "x".into())],
-            []
-        )
-        .is_none());
+        assert!(
+            PointContext::p5(a, "Looks fine", [("severity_0".into(), "x".into())], []).is_none()
+        );
         assert!(PointContext::p6(a, "test: failed", "assertion failed").is_none());
         assert!(PointContext::p7(a, "Implement finished").is_none());
     }
@@ -420,9 +420,14 @@ mod tests {
         assert_eq!(ctx.get("log"), None);
         assert_eq!(ctx.get("failure"), Some("tool_error: read failed"));
         // Templates and public keys are not secret files.
-        let ctx = PointContext::p4(FULL, "Bash", &json!({"command": "cp .env.example .env.test"}));
+        let ctx = PointContext::p4(
+            FULL,
+            "Bash",
+            &json!({"command": "cp .env.example .env.test"}),
+        );
         assert!(ctx.is_some_and(|c| c.get("command").is_none()));
-        let ctx = PointContext::p4(FULL, "Bash", &json!({"command": "cat id_ed25519.pub"})).unwrap();
+        let ctx =
+            PointContext::p4(FULL, "Bash", &json!({"command": "cat id_ed25519.pub"})).unwrap();
         assert_eq!(ctx.get("command"), Some("cat id_ed25519.pub"));
     }
 
@@ -453,7 +458,11 @@ mod tests {
             .all(|l| l.len() <= REVIEW_ITEM_CAP + "[severity_00] ".len()));
         // A cut never makes a secret name out of a public one.
         let filler = "x".repeat(COMMAND_CAP - CUT.len() - " id_rsa".len());
-        let ctx = PointContext::p4(FULL, "Bash", &json!({"command": format!("{filler} id_rsa.pub")}));
+        let ctx = PointContext::p4(
+            FULL,
+            "Bash",
+            &json!({"command": format!("{filler} id_rsa.pub")}),
+        );
         assert!(ctx.unwrap().get("command").is_none());
     }
 

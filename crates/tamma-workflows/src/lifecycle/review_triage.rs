@@ -84,8 +84,15 @@ fn project_issue(issue: &Value, file_kinds: &mut BTreeSet<FileKind>) -> ReviewIs
 
 /// A review issue as text: its description, proposed action and location.
 fn issue_text(issue: &Value) -> String {
-    let mut text = issue["description"].as_str().unwrap_or_default().trim().to_owned();
-    if let Some(action) = issue["proposedAction"].as_str().filter(|a| !a.trim().is_empty()) {
+    let mut text = issue["description"]
+        .as_str()
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+    if let Some(action) = issue["proposedAction"]
+        .as_str()
+        .filter(|a| !a.trim().is_empty())
+    {
         text.push_str(" Proposed: ");
         text.push_str(action.trim());
     }
@@ -383,7 +390,12 @@ mod tests {
             mode: ContextMode::Full,
             context: Default::default(),
         };
-        assert!(needs_round(&full, || None, &mut review.clone(), Some(&prior)));
+        assert!(needs_round(
+            &full,
+            || None,
+            &mut review.clone(),
+            Some(&prior)
+        ));
         let context = full.context.lock().expect("lock").take().expect("context");
         assert_eq!(
             context.get("review_summary"),
@@ -402,7 +414,12 @@ mod tests {
             mode: ContextMode::Abstract,
             context: Default::default(),
         };
-        assert!(needs_round(&none, || None, &mut review.clone(), Some(&prior)));
+        assert!(needs_round(
+            &none,
+            || None,
+            &mut review.clone(),
+            Some(&prior)
+        ));
         assert!(none.context.lock().expect("lock").is_none());
     }
 

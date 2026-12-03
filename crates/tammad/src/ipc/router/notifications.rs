@@ -71,8 +71,8 @@ pub(super) async fn dispatch(
             tokio::task::spawn_blocking(move || {
                 evaluate(engine.as_ref(), event.event_id, class, &summary)
             })
-                .await
-                .unwrap_or("baseline")
+            .await
+            .unwrap_or("baseline")
         })
         .await;
     Ok(json!({"action": action}))
@@ -175,7 +175,11 @@ mod tests {
         fn context_mode(&self, run_id: Option<&str>) -> ContextMode {
             self.0.context_mode(run_id)
         }
-        fn evaluate(&self, point: &DecisionPoint, state: &DecisionState) -> tamma_decide::Evaluation {
+        fn evaluate(
+            &self,
+            point: &DecisionPoint,
+            state: &DecisionState,
+        ) -> tamma_decide::Evaluation {
             self.0.evaluate(point, state)
         }
     }
@@ -185,13 +189,26 @@ mod tests {
         let payload = json!({"stage_id": "implement",
             "failure": {"code": "test_failed", "message": "2 tests failed in cart"}});
         let summary = summary(&payload, NotificationClass::Failure);
-        assert_eq!(summary, "implement failed (test_failed): 2 tests failed in cart");
+        assert_eq!(
+            summary,
+            "implement failed (test_failed): 2 tests failed in cart"
+        );
         let full = Observing(engine(ContextMode::Full));
-        evaluate(&full, uuid::Uuid::now_v7(), NotificationClass::Failure, &summary);
+        evaluate(
+            &full,
+            uuid::Uuid::now_v7(),
+            NotificationClass::Failure,
+            &summary,
+        );
         let sent = full.0.contexts.lock().unwrap()[0].clone().unwrap();
         assert_eq!(sent.get("summary"), Some(summary.as_str()));
         let none = Observing(engine(ContextMode::Abstract));
-        evaluate(&none, uuid::Uuid::now_v7(), NotificationClass::Failure, &summary);
+        evaluate(
+            &none,
+            uuid::Uuid::now_v7(),
+            NotificationClass::Failure,
+            &summary,
+        );
         assert_eq!(none.0.contexts.lock().unwrap()[0], None);
         assert_eq!(
             super::summary(&json!({}), NotificationClass::Approval),

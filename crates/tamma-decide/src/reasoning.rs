@@ -680,10 +680,12 @@ mod tests {
         crate::DecisionEngine::evaluate(&engine, &point, &req.state());
         let sent: Value =
             serde_json::from_slice(wire.requests()[0].body.as_ref().unwrap()).unwrap();
-        assert!(sent["state"][crate::point_context::UNTRUSTED_FIELD]["context"]
-            .as_str()
-            .unwrap()
-            .starts_with("fn total"));
+        assert!(
+            sent["state"][crate::point_context::UNTRUSTED_FIELD]["context"]
+                .as_str()
+                .unwrap()
+                .starts_with("fn total")
+        );
         assert!(!sent["questions"].to_string().contains("fn total"));
         // Known credential shapes are redacted, never sent.
         let token = format!("ghp_{}", "x1".repeat(18));
@@ -695,8 +697,8 @@ mod tests {
         assert!(!context.contains(&token));
         assert!(context.contains("[REDACTED]"));
         // Abstract context stays with the question, as before; there is no untrusted field.
-        let req = parse(json!({"question": "Retry?", "context": "Two prior attempts failed."}))
-            .unwrap();
+        let req =
+            parse(json!({"question": "Retry?", "context": "Two prior attempts failed."})).unwrap();
         let point = req.point();
         assert!(point.context.is_none());
         let Question::Noul { instructions } = &point.questions[ANSWER] else {
