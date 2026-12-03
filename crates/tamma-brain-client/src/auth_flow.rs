@@ -457,6 +457,16 @@ impl DeviceAuthClient {
 
 // ── managed seat (silent refresh) ───────────────────────────────────────────────────────────
 
+/// What a background refresh did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RefreshAhead {
+    Refreshed,
+    /// Not within a minute of expiry (another refresh got there first).
+    NotDue,
+    /// No refresh value, or one bound to another identity portal.
+    NotRefreshable,
+}
+
 /// The stored seat session used as a Brain bearer, refreshed silently.
 pub struct SeatAuth {
     session: SessionStore,
@@ -537,6 +547,25 @@ impl SeatAuth {
                 tracing::debug!(code = %e.stable_code(), "seat refresh failed; using current value");
                 Ok(s.seat_jwt)
             }
+        }
+    }
+
+    /// Background refresh ([`crate::seat_refresh`]): the same refresh as [`Self::bearer`],
+    /// under the same lock, so a refresh value is never presented by both. Refreshes only
+    /// when the stored seat is due ([`SeatSession::needs_refresh`]), re-checked under the lock.
+    pub(crate) async fn refresh_ahead(&self) -> BrainResult<RefreshAhead> {
+        let _guard = self.refresh_lock.lock().await;
+        let s = self.load()?;
+        if !self.can_refresh(&s) {
+            return Ok(RefreshAhead::NotRefreshable);
+        }
+        if !s.needs_refresh(now_ms()) {
+            return Ok(RefreshAhead::NotDue);
+        }
+        match self.refresh(&s).await {
+            // `Cancelled`: refreshed into another seat; the new session is stored all the same.
+            Ok(_) | Err(BrainClientError::Cancelled) => Ok(RefreshAhead::Refreshed),
+            Err(e) => Err(e),
         }
     }
 
@@ -724,6 +753,8 @@ pub(crate) struct LoginFlow {
     pub initial_retried: bool,
     /// Cancels live remote runs (used when the Brain origin changes).
     pub cancel_runs: Arc<dyn Fn() + Send + Sync>,
+    /// Woken when the sign-in stores a new session (the background refresher re-plans).
+    pub seat_changed: Arc<tokio::sync::Notify>,
 }
 
 impl std::fmt::Debug for LoginFlow {
@@ -940,6 +971,7 @@ impl LoginFlow {
                 email: email.clone(),
             })?;
         }
+        self.seat_changed.notify_one();
         self.store
             .set_seat_tier(unverified_seat_tier(&seat_value).unwrap_or(seat.seat_tier))?;
         // A new seat may belong to another account: registration must be re-proven.

@@ -12,7 +12,7 @@
 //! `cnf.jkt` (the device key thumbprint); each one is added to the shared
 //! [`SeatLedger`] so a [`crate::mock::MockBrain`] built on the same ledger accepts it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -106,6 +106,10 @@ struct AuthState {
     counter: u32,
     reuse_detected: bool,
     revoked: u32,
+    /// Every refresh value presented to `token/refresh`, in order.
+    presented_refresh: Vec<String>,
+    /// Answers for the next `token/refresh` calls (status, code), before the value is checked.
+    refresh_failures: VecDeque<(u16, String)>,
 }
 
 /// Running mock portal.
@@ -278,6 +282,22 @@ impl MockAuthServer {
     /// Whether a rotated refresh value was ever presented again.
     pub fn reuse_detected(&self) -> bool {
         self.with(|s| s.reuse_detected).unwrap_or(false)
+    }
+
+    /// Every refresh value presented to `token/refresh`, in order.
+    pub fn presented_refresh(&self) -> Vec<String> {
+        self.with(|s| s.presented_refresh.clone())
+            .unwrap_or_default()
+    }
+
+    /// The next `times` `token/refresh` calls fail with `status` and `code` (the presented
+    /// value stays usable).
+    pub fn fail_refreshes(&self, status: u16, code: &str, times: usize) {
+        let _ = self.with(|s| {
+            for _ in 0..times {
+                s.refresh_failures.push_back((status, code.to_owned()));
+            }
+        });
     }
 
     /// Number of refresh values revoked through `token/revoke`.
@@ -517,6 +537,10 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         }
         auth_paths::TOKEN_REFRESH => {
             let presented = field(&body, "refresh_token").to_owned();
+            st.presented_refresh.push(presented.clone());
+            if let Some((status, code)) = st.refresh_failures.pop_front() {
+                return fail(status, &code);
+            }
             let entry = match st.refresh.get_mut(&presented) {
                 Some(e) if e.device_id == device_id && e.thumb == thumb => e,
                 _ => return fail(401, "INVALID_GRANT"),

@@ -770,17 +770,20 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     responses.push(done);
     responses.push(st);
 
-    // Silent refresh before expiry, then after the Brain rejects an expired seat.
+    // Silent refresh before expiry, then after the Brain rejects an expired seat. The 30 s
+    // seat is already inside the refresh window: the background refresher may renew it first
+    // (once, then the minimum gap holds it back), or a request does.
     rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_not_done_locally(&run);
-    assert_eq!(auth.count("/api/v1/token/refresh"), 1);
+    let refreshed = auth.count("/api/v1/token/refresh");
+    assert!((1..=2).contains(&refreshed), "{refreshed}");
     let current = auth.minted_seats().last().cloned().unwrap();
     mock.ledger().revoke(&current);
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();
     assert_not_done_locally(&run);
-    assert_eq!(auth.count("/api/v1/token/refresh"), 2);
+    assert_eq!(auth.count("/api/v1/token/refresh"), refreshed + 1);
     assert!(!auth.reuse_detected());
     responses.push(run);
 
