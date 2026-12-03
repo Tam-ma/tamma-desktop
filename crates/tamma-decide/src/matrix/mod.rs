@@ -23,7 +23,7 @@ pub use command_map::{
     CommandFormSpec, CommandMap, CommandMapError, CommandMapSpec, CommandShape, DoubleDashPolicy,
     DroppedForm, FormGuard, MapRejectionReason, OptionArity, OptionDefSpec, PositionalRepeat,
     PositionalSlotSpec, PositionalsSpec, VerifiedCommandMap, COMMAND_MAP_DOMAIN, COMMAND_MAP_KIND,
-    COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS,
+    COMMAND_MAP_SCHEMA_VERSION, MAX_COMMAND_MAP_BYTES, MAX_COMMAND_MAP_FORMS, BUILTIN_COMMAND_MAP_TOML,
     PROD_COMMAND_MAP_KEYS,
 };
 pub use matcher::{

@@ -49,6 +49,9 @@ const MAX_SHAPE_OPTION_BODY_LEN: usize = 40;
 /// must NEVER appear here.
 pub const PROD_COMMAND_MAP_KEYS: &[TrustedKey] = &[];
 
+/// The reviewed built-in command map (see [`CommandMap::builtin`]).
+pub const BUILTIN_COMMAND_MAP_TOML: &str = include_str!("command-map-v1.toml");
+
 /// Errors that reject an entire command-map envelope or top-level payload.
 ///
 /// Per-form schema or safety problems do NOT return an error here; they drop only the offending
@@ -952,6 +955,38 @@ impl CommandMap {
             allow_s1_git_commit_push_chain: raw.allow_s1_git_commit_push_chain,
             dropped_forms,
         })
+    }
+
+    /// The built-in map compiled into this binary from the reviewed `command-map-v1.toml`, with
+    /// the same trust as the embedded action matrix (it ships inside the signed release). This is
+    /// the live baseline. No other unsigned map is ever loaded: not from disk, the environment,
+    /// the project, a worktree or Tamma's data folder. A future signed map goes through
+    /// [`Self::from_signed_envelope`], which accepts nothing until [`PROD_COMMAND_MAP_KEYS`]
+    /// holds a production key.
+    pub fn builtin(matrix: &ActionMatrix) -> Result<Self, CommandMapError> {
+        let mut root: serde_json::Value = toml::from_str(BUILTIN_COMMAND_MAP_TOML)
+            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        let obj = root
+            .as_object_mut()
+            .ok_or_else(|| CommandMapError::MalformedPayload("not a table".into()))?;
+        let forms = obj.remove("form").unwrap_or(serde_json::Value::Array(Vec::new()));
+        obj.insert("forms".into(), forms);
+        let json = serde_json::to_vec(&root)
+            .map_err(|e| CommandMapError::MalformedPayload(e.to_string()))?;
+        Self::from_canonical_json_bytes(&json, matrix)
+    }
+
+    /// The built-in map for the shipped matrix, parsed once. Fails closed to the empty map (every
+    /// shell command then falls back and asks) if the embedded file cannot be read, which a test
+    /// rules out for every build.
+    pub fn builtin_ref() -> &'static Self {
+        static BUILTIN: LazyLock<CommandMap> = LazyLock::new(|| {
+            CommandMap::builtin(crate::matrix::shipped_matrix()).unwrap_or_else(|e| {
+                tracing::error!(error = %e, "built-in command map failed to load; every command asks");
+                CommandMap::empty()
+            })
+        });
+        &BUILTIN
     }
 
     /// Test/fixture constructor bypassing Ed25519 envelope verification.

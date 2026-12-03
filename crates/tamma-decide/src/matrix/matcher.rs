@@ -5241,7 +5241,7 @@ fn classify_bash_depth(
                 matrix,
                 &sub_ctx,
                 fn_body,
-                CommandMap::empty_ref(),
+                map,
                 resolver,
                 depth + 1,
             );
@@ -5252,7 +5252,7 @@ fn classify_bash_depth(
                     matrix,
                     uc,
                     fn_body,
-                    CommandMap::empty_ref(),
+                    map,
                     resolver,
                     depth + 1,
                 );
@@ -5273,7 +5273,7 @@ fn classify_bash_depth(
             matrix,
             &sub_ctx,
             body,
-            CommandMap::empty_ref(),
+            map,
             resolver,
             depth + 1,
         );
@@ -5283,7 +5283,7 @@ fn classify_bash_depth(
                 matrix,
                 uc,
                 body,
-                CommandMap::empty_ref(),
+                map,
                 resolver,
                 depth + 1,
             ));
@@ -5335,7 +5335,7 @@ fn classify_bash_depth(
                     matrix,
                     &sub_ctx,
                     &payload,
-                    CommandMap::empty_ref(),
+                    map,
                     resolver,
                     depth + 1,
                 );
@@ -5346,7 +5346,7 @@ fn classify_bash_depth(
                         matrix,
                         uc,
                         &payload,
-                        CommandMap::empty_ref(),
+                        map,
                         resolver,
                         depth + 1,
                     );
@@ -5362,7 +5362,7 @@ fn classify_bash_depth(
             matrix,
             &sub_ctx,
             &sub_cmd,
-            CommandMap::empty_ref(),
+            map,
             resolver,
             depth + 1,
         );
@@ -5372,7 +5372,7 @@ fn classify_bash_depth(
                 matrix,
                 uc,
                 &sub_cmd,
-                CommandMap::empty_ref(),
+                map,
                 resolver,
                 depth + 1,
             ));

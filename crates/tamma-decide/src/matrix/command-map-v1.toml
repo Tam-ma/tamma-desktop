@@ -1,0 +1,886 @@
+# Tamma built-in command map, version 1. Source of truth for shell lowering; reviewed in PRs.
+# Compiled into the binary (include_str!) with the same trust as action-matrix-v2.toml.
+# Each [[form]] lowers one exact command shape to one action of the matrix. A command no form
+# matches is ACTION.MISSING: the fix is a new form here, never a wider fallback.
+# Schema: tamma_decide::matrix::CommandFormSpec. Unsigned maps from disk, env, the project,
+# a worktree or ~/.tamma are never loaded; a signed map (from_signed_envelope) needs a
+# production key in PROD_COMMAND_MAP_KEYS.
+
+schema_version = 1
+allow_s1_git_commit_push_chain = false
+
+[[form]]
+id = "ls.read"
+command = "ls"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-l", "-a", "-A", "-h", "-t", "-r", "-S", "-1", "-d", "-F", "-p", "-G", "-C", "-m", "-i", "-s", "-X", "-v", "-U", "-f", "-q", "--all", "--almost-all", "--human-readable", "--reverse", "--directory", "--classify", "--group-directories-first", "--no-group", "--full-time"], arity = "flag" },
+  { names = ["-R", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "cat.read"
+command = "cat"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-n", "-b", "-s", "-E", "-T", "-A", "-v", "-e", "-t", "-u"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "head.read"
+command = "head"
+action_id = "fs.read"
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-q", "-v", "-z"], arity = "flag" },
+  { names = ["-n", "-c"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--lines", "--bytes"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "tail.read"
+command = "tail"
+action_id = "fs.read"
+allow_short_clusters = true
+short_numeric_flag = true
+options = [
+  { names = ["-q", "-v", "-z", "-r"], arity = "flag" },
+  { names = ["-n", "-c"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--lines", "--bytes"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "wc.read"
+command = "wc"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-l", "-w", "-c", "-m", "-L", "--lines", "--words", "--bytes", "--chars", "--max-line-length"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "pwd.read"
+command = "pwd"
+action_id = "fs.read"
+double_dash = "forbidden"
+options = [
+  { names = ["-L", "-P"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "stat.read"
+command = "stat"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-x", "-t"], arity = "flag" },
+  { names = ["-f", "-c"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "file.read"
+command = "file"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-b", "-i", "-I", "-z", "-s", "--brief", "--mime", "--mime-type", "--mime-encoding"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "echo.read"
+command = "echo"
+action_id = "fs.read"
+options = [
+  { names = ["-n", "-e", "-E"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "printf.read"
+command = "printf"
+action_id = "fs.read"
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "true.noop"
+command = "true"
+action_id = "fs.read"
+double_dash = "forbidden"
+positionals = {  }
+
+[[form]]
+id = "false.noop"
+command = "false"
+action_id = "fs.read"
+double_dash = "forbidden"
+positionals = {  }
+
+[[form]]
+id = "colon.noop"
+command = ":"
+action_id = "fs.read"
+double_dash = "forbidden"
+positionals = {  }
+
+[[form]]
+id = "sort.read"
+command = "sort"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-r", "-n", "-u", "-f", "-b", "-d", "-g", "-h", "-M", "-R", "-V", "-c", "-C", "-s", "-z", "--reverse", "--numeric-sort", "--unique", "--ignore-case", "--human-numeric-sort", "--version-sort"], arity = "flag" },
+  { names = ["-k", "-t"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--key", "--field-separator"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "uniq.read"
+command = "uniq"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-c", "-d", "-D", "-u", "-i", "-z", "--count", "--repeated", "--unique", "--ignore-case"], arity = "flag" },
+  { names = ["-f", "-s", "-w"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "cut.read"
+command = "cut"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-s", "-z", "--only-delimited"], arity = "flag" },
+  { names = ["-f", "-b", "-c", "-d"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--fields", "--bytes", "--characters", "--delimiter", "--output-delimiter"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "tr.pipe"
+command = "tr"
+action_id = "fs.read"
+allow_short_clusters = true
+guards = ["pipe_rhs_only"]
+options = [
+  { names = ["-c", "-C", "-d", "-s", "-t"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "non_empty_text" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "rg.pattern"
+command = "rg"
+action_id = "fs.read"
+allow_short_clusters = true
+guards = ["reject_recursive_secret_walk_rg_dotfiles"]
+options = [
+  { names = ["-n", "-N", "-i", "-S", "-s", "-w", "-F", "-v", "-c", "-l", "-H", "-I", "-q", "-o", "-p", "-a", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--fixed-strings", "--invert-match", "--count", "--files-with-matches", "--files-without-match", "--quiet", "--only-matching", "--no-heading", "--heading", "--json", "--vimgrep", "--stats", "--no-filename", "--with-filename"], arity = "flag" },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count", "--max-depth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-t", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { any = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "rg.expr"
+command = "rg"
+action_id = "fs.read"
+allow_short_clusters = true
+required_any_option = ["-e", "--regexp"]
+guards = ["reject_recursive_secret_walk_rg_dotfiles"]
+options = [
+  { names = ["-n", "-N", "-i", "-S", "-s", "-w", "-F", "-v", "-c", "-l", "-H", "-I", "-q", "-o", "-p", "-a", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--fixed-strings", "--invert-match", "--count", "--files-with-matches", "--files-without-match", "--quiet", "--only-matching", "--no-heading", "--heading", "--json", "--vimgrep", "--stats", "--no-filename", "--with-filename"], arity = "flag" },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count", "--max-depth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-t", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
+  { names = ["--regexp"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "rg.files"
+command = "rg"
+action_id = "fs.read"
+allow_short_clusters = true
+required_any_option = ["--files"]
+guards = ["reject_recursive_secret_walk_rg_dotfiles"]
+options = [
+  { names = ["-n", "-N", "-i", "-S", "-s", "-w", "-F", "-v", "-c", "-l", "-H", "-I", "-q", "-o", "-p", "-a", "--line-number", "--no-line-number", "--ignore-case", "--smart-case", "--case-sensitive", "--word-regexp", "--fixed-strings", "--invert-match", "--count", "--files-with-matches", "--files-without-match", "--quiet", "--only-matching", "--no-heading", "--heading", "--json", "--vimgrep", "--stats", "--no-filename", "--with-filename"], arity = "flag" },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count", "--max-depth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-t", "-T"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" }, cluster_tail = true },
+  { names = ["--type", "--type-not"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--files"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "grep.pattern"
+command = "grep"
+action_id = "fs.read"
+allow_short_clusters = true
+options = [
+  { names = ["-n", "-H", "-h", "-i", "-w", "-x", "-v", "-c", "-l", "-L", "-q", "-o", "-E", "-F", "-G", "-P", "-s", "-I", "-a", "-b", "--line-number", "--ignore-case", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--quiet", "--only-matching", "--extended-regexp", "--fixed-strings"], arity = "flag" },
+  { names = ["-r", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk"] },
+  { names = ["-R", "--dereference-recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk", "reject_recursive_symlink_escape"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+]
+positionals = { any = [{ kind = { kind = "safe_pattern" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "grep.expr"
+command = "grep"
+action_id = "fs.read"
+allow_short_clusters = true
+required_any_option = ["-e", "--regexp"]
+options = [
+  { names = ["-n", "-H", "-h", "-i", "-w", "-x", "-v", "-c", "-l", "-L", "-q", "-o", "-E", "-F", "-G", "-P", "-s", "-I", "-a", "-b", "--line-number", "--ignore-case", "--word-regexp", "--invert-match", "--count", "--files-with-matches", "--quiet", "--only-matching", "--extended-regexp", "--fixed-strings"], arity = "flag" },
+  { names = ["-r", "--recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk"] },
+  { names = ["-R", "--dereference-recursive"], arity = "flag", adds_guards = ["reject_recursive_secret_walk", "reject_recursive_symlink_escape"] },
+  { names = ["--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["-A", "-B", "-C", "-m"], arity = "separate_or_attached", value_kind = { kind = "int" }, cluster_tail = true },
+  { names = ["--after-context", "--before-context", "--context", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-e"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" }, cluster_tail = true },
+  { names = ["--regexp"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "find.read"
+command = "find"
+action_id = "fs.read"
+double_dash = "forbidden"
+guards = ["reject_recursive_secret_walk"]
+options = [
+  { names = ["-not", "-and", "-or", "-a", "-o", "-print", "-print0", "-empty", "-prune", "-depth", "-xdev"], arity = "flag" },
+  { names = ["-name", "-iname", "-path", "-ipath", "-size", "-mtime"], arity = "separate_or_attached", value_kind = { kind = "safe_pattern" } },
+  { names = ["-type"], arity = "separate_or_attached", value_kind = { kind = "literal_one_of", values = ["f", "d", "l", "b", "c", "p", "s"] } },
+  { names = ["-maxdepth", "-mindepth"], arity = "separate_or_attached", value_kind = { kind = "int" } },
+  { names = ["-newer"], arity = "separate_or_attached", value_kind = { kind = "path_in_project" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "path_in_project" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.status"
+command = "git"
+subcommand = ["status"]
+action_id = "git.read"
+allow_short_clusters = true
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-s", "--short", "-b", "--branch", "--long", "--show-stash", "--ignored", "-z", "--no-renames", "--renames"], arity = "flag" },
+  { names = ["-v", "--verbose"], arity = "flag", adds_guards = ["requires_clean_index"] },
+  { names = ["-u", "--untracked-files", "--porcelain"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.diff.summary"
+command = "git"
+subcommand = ["diff"]
+action_id = "git.read"
+required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat"]
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "--cached", "--staged", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "-w", "-b", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--merge-base", "-q", "--quiet", "--exit-code"], arity = "flag" },
+  { names = ["--stat", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.diff.worktree"
+command = "git"
+subcommand = ["diff"]
+action_id = "git.read"
+guards = ["requires_same_repo", "requires_clean_index"]
+options = [
+  { names = ["--cached", "--staged", "--no-color", "--check", "-w", "-b", "--ignore-space-change", "--ignore-all-space", "--ignore-blank-lines", "--minimal", "--patience", "--histogram", "--no-ext-diff", "--no-textconv", "--no-renames", "-q", "--quiet", "--exit-code"], arity = "flag" },
+  { names = ["--stat", "--color", "--color-words", "--word-diff"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.log.metadata"
+command = "git"
+subcommand = ["log"]
+action_id = "git.read"
+allow_short_clusters = true
+short_numeric_flag = true
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order", "--help"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--author", "--since", "--until", "--after", "--before", "--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.reflog"
+command = "git"
+subcommand = ["reflog"]
+action_id = "git.read"
+allow_short_clusters = true
+short_numeric_flag = true
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order", "--help"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--author", "--since", "--until", "--after", "--before", "--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_head_relative" }, repeat = { type = "optional" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.reflog.show"
+command = "git"
+subcommand = ["reflog", "show"]
+action_id = "git.read"
+allow_short_clusters = true
+short_numeric_flag = true
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-s", "--no-patch", "-g", "--walk-reflogs", "--oneline", "--graph", "--no-decorate", "--all", "--name-only", "--name-status", "--shortstat", "--numstat", "--no-merges", "--merges", "--first-parent", "--reverse", "--follow", "--no-follow", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--tags", "--remotes", "--topo-order", "--date-order", "--help"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--stat", "--color", "--branches"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n"], arity = "separate_or_attached", value_kind = { kind = "positive_int" }, cluster_tail = true },
+  { names = ["--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+  { names = ["--author", "--since", "--until", "--after", "--before", "--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_head_relative" }, repeat = { type = "optional" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.show.summary"
+command = "git"
+subcommand = ["show"]
+action_id = "git.read"
+required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch"]
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "-s", "--no-patch", "--oneline", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "--no-notes", "--help"], arity = "flag" },
+  { names = ["--stat", "--pretty", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_head_relative" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.blame.file"
+command = "git"
+subcommand = ["blame"]
+action_id = "git.read"
+double_dash = "forbidden"
+guards = ["requires_same_repo", "requires_clean_index"]
+options = [
+  { names = ["-s", "-l", "-t", "-e", "-f", "-n", "-w", "-p", "--porcelain", "--line-porcelain", "--incremental", "--show-email", "--show-name", "--show-number", "--show-stats", "--root", "--color-lines", "--color-by-age"], arity = "flag" },
+  { names = ["-C", "-M", "--abbrev"], arity = "optional_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-L"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "existing_worktree_path" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.blame.rev_dd"
+command = "git"
+subcommand = ["blame"]
+action_id = "git.read"
+double_dash = "required"
+guards = ["requires_same_repo", "requires_clean_index"]
+options = [
+  { names = ["-s", "-l", "-t", "-e", "-f", "-n", "-w", "-p", "--porcelain", "--line-porcelain", "--incremental", "--show-email", "--show-name", "--show-number", "--show-stats", "--root", "--color-lines", "--color-by-age"], arity = "flag" },
+  { names = ["-C", "-M", "--abbrev"], arity = "optional_attached", value_kind = { kind = "positive_int" } },
+  { names = ["-L"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--date"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.branch.list"
+command = "git"
+subcommand = ["branch"]
+action_id = "git.read"
+allow_short_clusters = true
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-l", "--list", "-a", "--all", "-r", "--remotes", "-v", "--verbose", "--show-current", "--merged", "--no-merged", "--no-color"], arity = "flag" },
+  { names = ["--color", "--sort", "--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+]
+positionals = {  }
+
+[[form]]
+id = "git.rev_parse"
+command = "git"
+subcommand = ["rev-parse"]
+action_id = "git.read"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--show-toplevel", "--git-dir", "--git-common-dir", "--is-inside-work-tree", "--verify", "--symbolic-full-name", "-q", "--quiet"], arity = "flag" },
+  { names = ["--short", "--abbrev-ref"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.ls_files"
+command = "git"
+subcommand = ["ls-files"]
+action_id = "git.read"
+allow_short_clusters = true
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-c", "--cached", "-o", "--others", "-i", "--ignored", "-m", "--modified", "-d", "--deleted", "--exclude-standard", "-z", "-s", "--stage", "--error-unmatch"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }], post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.merge_base"
+command = "git"
+subcommand = ["merge-base"]
+action_id = "git.read"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--is-ancestor", "--fork-point", "--octopus", "--all"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "exact", count = 2 } }] }
+
+[[form]]
+id = "git.describe"
+command = "git"
+subcommand = ["describe"]
+action_id = "git.read"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--tags", "--always", "--long", "--exact-match", "--all", "--first-parent"], arity = "flag" },
+  { names = ["--abbrev", "--dirty"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "rev_no_colon" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "git.config.local_list"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+required_any_option = ["-l", "--list"]
+required_all_options = ["--local"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--local", "--no-includes", "-l", "--list", "--name-only", "-z", "--null"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "git.config.local_list_sub"
+command = "git"
+subcommand = ["config", "list"]
+action_id = "git.read"
+required_all_options = ["--local"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--local", "--no-includes", "--name-only", "-z", "--null"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "git.config.local_get"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+required_all_options = ["--local"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--local", "--no-includes", "--get", "--get-all", "--bool", "--int"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.config.worktree_list"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+required_any_option = ["-l", "--list"]
+required_all_options = ["--worktree"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--worktree", "--no-includes", "-l", "--list", "--name-only", "-z", "--null"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "git.config.worktree_list_sub"
+command = "git"
+subcommand = ["config", "list"]
+action_id = "git.read"
+required_all_options = ["--worktree"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--worktree", "--no-includes", "--name-only", "-z", "--null"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "git.config.worktree_get"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+required_all_options = ["--worktree"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--worktree", "--no-includes", "--get", "--get-all", "--bool", "--int"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.config.file_list"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+required_any_option = ["-f", "--file"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-f", "--file"], arity = "separate_or_attached", value_kind = { kind = "git_config_file_in_project" } },
+  { names = ["-l", "--list", "--no-includes", "--name-only", "-z", "--null"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "git.config.file_get"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+required_any_option = ["-f", "--file"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-f", "--file"], arity = "separate_or_attached", value_kind = { kind = "git_config_file_in_project" } },
+  { names = ["--get", "--get-all", "--no-includes"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "non_empty_text" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.config.default_safe_key"
+command = "git"
+subcommand = ["config"]
+action_id = "git.read"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--get", "--no-includes"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "safe_git_config_key" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.config.get_safe_key"
+command = "git"
+subcommand = ["config", "get"]
+action_id = "git.read"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--no-includes"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "safe_git_config_key" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.fetch"
+command = "git"
+subcommand = ["fetch"]
+action_id = "git.fetch"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--all", "--prune", "-p", "--tags", "--no-tags", "--quiet", "-q", "--verbose", "-v", "--dry-run", "--atomic", "--no-recurse-submodules"], arity = "flag" },
+  { names = ["--depth"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "remote_name" }, repeat = { type = "optional" } }, { kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "git.remote.list"
+command = "git"
+subcommand = ["remote"]
+action_id = "git.fetch"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-v", "--verbose"], arity = "flag" },
+]
+positionals = {  }
+
+[[form]]
+id = "git.ls_remote"
+command = "git"
+subcommand = ["ls-remote"]
+action_id = "git.fetch"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--heads", "--tags", "--refs", "-q", "--quiet", "--symref", "--exit-code"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "remote_name" }, repeat = { type = "optional" } }, { kind = { kind = "branch_name" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.switch.create"
+command = "git"
+subcommand = ["switch"]
+action_id = "git.branch.create"
+required_any_option = ["-c", "-C", "--create", "--force-create"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-c", "-C", "--create", "--force-create", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.checkout.create"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.branch.create"
+required_any_option = ["-b"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-b", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "exact", count = 1 } }] }
+
+[[form]]
+id = "git.branch.delete_local"
+command = "git"
+subcommand = ["branch"]
+action_id = "git.branch.delete.local"
+required_any_option = ["-d", "--delete"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-d", "--delete", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "git.branch.delete_local_unmerged"
+command = "git"
+subcommand = ["branch"]
+action_id = "git.branch.delete.local.unmerged"
+required_any_option = ["-D"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-D", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "git.stash.push"
+command = "git"
+subcommand = ["stash"]
+action_id = "git.stash"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-k", "--keep-index", "-q", "--quiet", "-S", "--staged"], arity = "flag" },
+  { names = ["-m", "--message"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.stash.push_sub"
+command = "git"
+subcommand = ["stash", "push"]
+action_id = "git.stash"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-k", "--keep-index", "-q", "--quiet", "-S", "--staged"], arity = "flag" },
+  { names = ["-m", "--message"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "zero_or_more" } }] }
+
+[[form]]
+id = "git.stash.list"
+command = "git"
+subcommand = ["stash", "list"]
+action_id = "git.stash"
+short_numeric_flag = true
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--oneline", "--no-decorate", "--no-color", "--abbrev-commit", "--no-abbrev-commit", "-s", "--no-patch"], arity = "flag" },
+  { names = ["--pretty", "--decorate", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+  { names = ["--format"], arity = "attached_only", value_kind = { kind = "non_empty_text" } },
+  { names = ["-n", "--max-count"], arity = "separate_or_attached", value_kind = { kind = "positive_int" } },
+]
+positionals = {  }
+
+[[form]]
+id = "git.stash.show"
+command = "git"
+subcommand = ["stash", "show"]
+action_id = "git.stash"
+required_any_option = ["--stat", "--name-only", "--name-status", "--shortstat", "--numstat"]
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--name-only", "--name-status", "--shortstat", "--numstat", "--no-color"], arity = "flag" },
+  { names = ["--stat", "--color"], arity = "optional_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "stash_ref" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "mkdir.write"
+command = "mkdir"
+action_id = "fs.write"
+allow_short_clusters = true
+options = [
+  { names = ["-p", "--parents", "-v", "--verbose"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "touch.write"
+command = "touch"
+action_id = "fs.write"
+options = [
+  { names = ["-c", "--no-create"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "cp.write"
+command = "cp"
+action_id = "fs.write"
+allow_short_clusters = true
+options = [
+  { names = ["-p", "-P", "-f", "-n", "-v", "-i"], arity = "flag" },
+  { names = ["-r", "-R", "--recursive", "-a", "--archive"], arity = "flag", adds_guards = ["reject_recursive_symlink_escape", "reject_recursive_secret_walk"] },
+]
+positionals = { any = [{ kind = { kind = "path_in_project" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "mv.write"
+command = "mv"
+action_id = "fs.write"
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-n", "-v", "-i"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "exact", count = 1 } }, { kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "git.pull"
+command = "git"
+subcommand = ["pull"]
+action_id = "git.pull"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--ff-only", "--no-ff", "--rebase", "--no-rebase", "--stat", "--no-stat", "-q", "--quiet", "-v", "--verbose"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "remote_name" }, repeat = { type = "optional" } }, { kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "git.merge.local"
+command = "git"
+subcommand = ["merge"]
+action_id = "git.merge.local"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--ff-only", "--no-ff", "--squash", "--no-commit", "--no-edit", "--abort", "--continue", "--stat", "-q", "--quiet"], arity = "flag" },
+  { names = ["-m"], arity = "separate_or_attached", value_kind = { kind = "non_empty_text" } },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "git.restore.file"
+command = "git"
+subcommand = ["restore"]
+action_id = "git.restore.file"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--staged", "-S", "--worktree", "-W", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "git.checkout.restore_file"
+command = "git"
+subcommand = ["checkout"]
+action_id = "git.restore.file"
+double_dash = "required"
+guards = ["requires_same_repo"]
+positionals = { post_dd = [{ kind = { kind = "git_path_in_repo" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "git.rebase"
+command = "git"
+subcommand = ["rebase"]
+action_id = "git.rebase"
+double_dash = "forbidden"
+guards = ["requires_same_repo"]
+options = [
+  { names = ["--abort", "--continue", "--skip", "--no-stat", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { pre_dd = [{ kind = { kind = "branch_name" }, repeat = { type = "optional" } }] }
+
+[[form]]
+id = "rm.tracked"
+command = "rm"
+action_id = "fs.delete"
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-r", "-R", "-i", "-v", "-d"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "rm.untracked"
+command = "rm"
+action_id = "fs.delete.untracked"
+allow_short_clusters = true
+options = [
+  { names = ["-f", "-r", "-R", "-i", "-v", "-d"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
+
+[[form]]
+id = "git.rm"
+command = "git"
+subcommand = ["rm"]
+action_id = "fs.delete"
+allow_short_clusters = true
+guards = ["requires_same_repo"]
+options = [
+  { names = ["-f", "-r", "-n", "--dry-run", "--cached", "-q", "--quiet"], arity = "flag" },
+]
+positionals = { any = [{ kind = { kind = "path_in_project_not_repo_root" }, repeat = { type = "one_or_more" } }] }
