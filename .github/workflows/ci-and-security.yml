@@ -290,6 +290,9 @@ jobs:
             Copy-Item $from $to -Recurse
             $to >> $env:GITHUB_PATH
           }
+      # Every target that does not build on Windows, in one pass.
+      - name: Build all tests
+        run: cargo check --locked --workspace --all-targets --keep-going
       - name: Test
         env:
           TAMMA_REQUIRE_HEADLESS_CHROME: "1"
