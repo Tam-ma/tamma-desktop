@@ -14,6 +14,7 @@ pub mod agent_pids;
 pub mod command;
 pub mod error;
 pub mod event;
+pub mod homes;
 pub mod os_keychain;
 pub mod paths;
 pub mod protocol;

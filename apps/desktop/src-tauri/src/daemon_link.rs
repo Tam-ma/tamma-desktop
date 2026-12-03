@@ -31,6 +31,15 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 pub const AUTOSPAWN_WAIT: Duration = Duration::from_secs(5);
 /// Interval between connect probes while waiting for an auto-started `tammad`.
 const AUTOSPAWN_POLL: Duration = Duration::from_millis(150);
+/// How long Quit may spend stopping the service before the app exits anyway. The service the
+/// app launched stops by itself once the app is gone (`tammad::parent_watch`).
+pub const QUIT_BUDGET: Duration = Duration::from_secs(16);
+/// How long Quit waits for the service to say how much work is running.
+const ACTIVITY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Environment variable naming the parent-death pipe's read end in the service
+/// (`tammad::parent_pipe::DESKTOP_PIPE_ENV`).
+#[cfg(unix)]
+const PARENT_PIPE_ENV: &str = "TAMMA_DESKTOP_PIPE_FD";
 /// Upper bound on events hydrated into the UI on attach (older history pages
 /// in on demand; the renderer caps its own projections too).
 pub const HYDRATE_CAP: u64 = 5_000;
@@ -364,6 +373,8 @@ struct Inner {
     exiting: bool,
     restarting: bool,
     child: Option<std::process::Child>,
+    /// Kept with `child` for as long as this app runs (see [`ParentLink`]).
+    parent_link: ParentLink,
     owned_instance: Option<String>,
     publication: Option<(PathBuf, Vec<u8>)>,
     user_session_secret: Option<UserSessionSecret>,
@@ -389,6 +400,25 @@ pub struct DaemonLink {
     /// Serializes connection attempts so startup and the first `daemon_status`
     /// share one dial instead of racing two.
     connecting: Mutex<()>,
+    /// An update is being installed ([`Self::install_when_ready`]): Quit waits for it instead of
+    /// exiting midway.
+    installing: std::sync::atomic::AtomicBool,
+}
+
+/// Marks an update install for as long as it lives.
+struct Installing<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl<'a> Installing<'a> {
+    fn start(flag: &'a std::sync::atomic::AtomicBool) -> Self {
+        flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        Installing(flag)
+    }
+}
+
+impl Drop for Installing<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(crate) fn user_home() -> Option<PathBuf> {
@@ -445,7 +475,7 @@ pub(crate) fn find_tammad_binary() -> Option<PathBuf> {
 fn spawn_tammad(
     root: &std::path::Path,
     secret: &UserSessionSecret,
-) -> Result<(std::process::Child, StderrTail), SpawnError> {
+) -> Result<(std::process::Child, StderrTail, ParentLink), SpawnError> {
     let bin = find_tammad_binary().ok_or_else(|| SpawnError {
         code: start_code::MISSING_PART,
         message: "A part of Tamma is missing from this installation. Reinstalling should fix it"
@@ -454,11 +484,85 @@ fn spawn_tammad(
     spawn_tammad_bin(&bin, root, secret)
 }
 
+/// Held for as long as this app runs. On Unix it is the write end of the parent-death pipe whose
+/// read end the service it launched watches: the kernel closes it when the app exits, however it
+/// exits (crash and force quit included), and the service then stops (`tammad::parent_watch`).
+#[derive(Debug, Default)]
+pub(crate) struct ParentLink {
+    #[cfg(unix)]
+    _write: Option<std::os::fd::OwnedFd>,
+}
+
+/// A pipe with both ends close-on-exec, so nothing else this app starts inherits either; the
+/// service's launch clears the flag on the read end in the child only. Linux creates it that way
+/// atomically (`pipe2`). macOS has no `pipe2`: the flag is set right after `pipe`, and a process
+/// another thread starts in between could keep the write end open. The app's spawners share no
+/// lock to prevent that; the service's pid watch still sees this app exit.
+#[cfg(unix)]
+fn parent_death_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::{FromRawFd as _, OwnedFd};
+    let mut fds: [libc::c_int; 2] = [-1; 2];
+    // SAFETY: `pipe`/`pipe2` write two descriptors into this array, which we own.
+    #[cfg(target_os = "linux")]
+    let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+    #[cfg(not(target_os = "linux"))]
+    let rc = unsafe { libc::pipe(fds.as_mut_ptr()) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: both descriptors were just created by `pipe` and are owned by nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    #[cfg(not(target_os = "linux"))]
+    for fd in [&read, &write] {
+        use std::os::fd::AsRawFd as _;
+        // SAFETY: only sets the close-on-exec flag of a descriptor we own.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok((read, write))
+}
+
+/// Unix: hands `cmd` the read end of a fresh parent-death pipe. Returns `(read, write)`: the
+/// caller closes `read` once the child is spawned and keeps `write`. `None` (the service then
+/// watches the app's pid only) if no pipe can be made.
+#[cfg(unix)]
+fn pass_parent_pipe(
+    cmd: &mut std::process::Command,
+) -> Option<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    let (read, write) = match parent_death_pipe() {
+        Ok(ends) => ends,
+        Err(e) => {
+            eprintln!("Tamma: no parent pipe for the background service ({e})");
+            return None;
+        }
+    };
+    let fd = read.as_raw_fd();
+    // Standard streams are replaced in the child before this runs; never pass one of them.
+    if fd <= 2 {
+        return None;
+    }
+    cmd.env(PARENT_PIPE_ENV, fd.to_string());
+    // SAFETY: runs in the forked child before exec and only calls `fcntl`, which is
+    // async-signal-safe. The caller keeps `read` open in this process until after the spawn.
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    Some((read, write))
+}
+
 fn spawn_tammad_bin(
     bin: &std::path::Path,
     root: &std::path::Path,
     secret: &UserSessionSecret,
-) -> Result<(std::process::Child, StderrTail), SpawnError> {
+) -> Result<(std::process::Child, StderrTail, ParentLink), SpawnError> {
     let _ = std::fs::create_dir_all(root);
 
     let mut cmd = std::process::Command::new(bin);
@@ -475,6 +579,13 @@ fn spawn_tammad_bin(
     // Lets the service tell that this app is gone even if it exits while the service starts
     // (`tammad::parent_watch`). An older `tammad` ignores it.
     cmd.env("TAMMA_DESKTOP_PID", std::process::id().to_string());
+    #[cfg(unix)]
+    let pipe = pass_parent_pipe(&mut cmd);
+    // Without a pipe of its own, the service must never adopt a descriptor this app inherited.
+    #[cfg(unix)]
+    if pipe.is_none() {
+        cmd.env_remove(PARENT_PIPE_ENV);
+    }
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::null())
         // Kept (bounded) so an immediate exit can be explained; see `classify_early_exit`.
@@ -504,7 +615,12 @@ fn spawn_tammad_bin(
         .take()
         .map(StderrTail::drain)
         .unwrap_or_default();
-    Ok((child, tail))
+    // Only the child holds the read end from here on.
+    let link = ParentLink {
+        #[cfg(unix)]
+        _write: pipe.map(|(_read, write)| write),
+    };
+    Ok((child, tail, link))
 }
 
 fn autospawn_allowed() -> bool {
@@ -545,6 +661,11 @@ fn owned_instance(
 }
 
 impl DaemonLink {
+    /// Whether an update is being installed right now.
+    pub fn installing(&self) -> bool {
+        self.installing.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub async fn client(&self) -> Option<Arc<DaemonClient>> {
         let g = self.inner.lock().await;
         g.client.clone().filter(|c| !c.is_closed())
@@ -707,9 +828,10 @@ impl DaemonLink {
             }
             let secret = UserSessionSecret::generate();
             match spawn_tammad(&root, &secret) {
-                Ok((child, tail)) => {
+                Ok((child, tail, link)) => {
                     spawned = true;
                     g.child = Some(child);
+                    g.parent_link = link;
                     g.user_session_secret = Some(secret.clone());
                     let deadline = tokio::time::Instant::now() + AUTOSPAWN_WAIT;
                     while tokio::time::Instant::now() < deadline {
@@ -809,17 +931,43 @@ impl DaemonLink {
 
     /// Serialize quit with startup. Only the connection proven to belong to
     /// our child (possibly from an earlier launch) receives shutdown.
+    ///
+    /// Bounded by [`QUIT_BUDGET`]: a service that does not answer or stop in time, or a startup
+    /// that holds the link that long, never keeps the app from quitting. An update being
+    /// installed is the exception: Quit waits for it to finish. `Some(count)` asks the person
+    /// first; `None` means exit now.
     pub async fn quit(&self, confirmed: bool) -> Option<i64> {
-        let _attempt = self.connecting.lock().await;
-        let mut g = self.inner.lock().await;
-        if g.exiting {
-            return None;
+        self.quit_within(confirmed, QUIT_BUDGET).await
+    }
+
+    async fn quit_within(&self, confirmed: bool, budget: Duration) -> Option<i64> {
+        let deadline = tokio::time::Instant::now() + budget;
+        let stop = async {
+            let _attempt = self.connecting.lock().await;
+            let mut g = self.inner.lock().await;
+            if g.exiting {
+                return None;
+            }
+            let count = Self::stop_for_exit(&mut g, confirmed, false, deadline)
+                .await
+                .unwrap_or(None);
+            g.exiting = count.is_none();
+            count
+        };
+        tokio::pin!(stop);
+        // A moment past the deadline, for ending a child that ignored the request.
+        match tokio::time::timeout_at(deadline + Duration::from_secs(2), &mut stop).await {
+            Ok(count) => count,
+            // Exiting now could leave a half-installed app.
+            Err(_) if self.installing() => {
+                eprintln!("Tamma: quitting once the update is installed");
+                stop.await
+            }
+            Err(_) => {
+                eprintln!("Tamma: the background service did not stop in time; quitting anyway");
+                None
+            }
         }
-        let count = Self::stop_for_exit(&mut g, confirmed, false)
-            .await
-            .unwrap_or(None);
-        g.exiting = count.is_none();
-        count
     }
 
     pub(crate) async fn install_when_ready(
@@ -827,12 +975,15 @@ impl DaemonLink {
         confirmed: bool,
         install: impl FnOnce() -> Result<(), ()>,
     ) -> Result<Option<i64>, ()> {
+        // Set before taking the link, so a Quit that times out waiting for it knows why.
+        let _installing = Installing::start(&self.installing);
         let _attempt = self.connecting.lock().await;
         let mut g = self.inner.lock().await;
         if g.exiting {
             return Ok(None);
         }
-        if let Some(count) = Self::stop_for_exit(&mut g, confirmed, true).await? {
+        let deadline = tokio::time::Instant::now() + QUIT_BUDGET;
+        if let Some(count) = Self::stop_for_exit(&mut g, confirmed, true, deadline).await? {
             return Ok(Some(count));
         }
         install()?;
@@ -842,16 +993,18 @@ impl DaemonLink {
 
     // An explicit quit can terminate our child at the deadline. Installation
     // needs a clean shutdown and can be retried if the service is still busy.
+    // Every wait, including each request, ends by `deadline`.
     async fn stop_for_exit(
         g: &mut Inner,
         confirmed: bool,
         require_clean: bool,
+        deadline: tokio::time::Instant,
     ) -> Result<Option<i64>, ()> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(16);
+        let left = || deadline.saturating_duration_since(tokio::time::Instant::now());
         if let (Some(_), Some(client)) = (&g.owned_instance, &g.client) {
             if !confirmed {
                 let count = client
-                    .call("daemon.activity", json!({}))
+                    .call_with_timeout("daemon.activity", json!({}), ACTIVITY_TIMEOUT.min(left()))
                     .await
                     .ok()
                     .and_then(|v| v.as_i64())
@@ -860,7 +1013,7 @@ impl DaemonLink {
                     return Ok(Some(count));
                 }
             }
-            let acknowledged = client.shutdown().await;
+            let acknowledged = client.shutdown_within(left()).await;
             if require_clean && !matches!(acknowledged, Ok(true)) {
                 return Err(());
             }
@@ -1001,7 +1154,7 @@ impl DaemonLink {
         }
 
         let secret = UserSessionSecret::generate();
-        let (child, tail) = match spawn_tammad(&root, &secret) {
+        let (child, tail, link) = match spawn_tammad(&root, &secret) {
             Ok(c) => c,
             Err(e) => {
                 g.restarting = false;
@@ -1012,6 +1165,7 @@ impl DaemonLink {
             }
         };
         g.child = Some(child);
+        g.parent_link = link;
         g.user_session_secret = Some(secret.clone());
 
         let mut attempt = Err((None, ClientError::Closed));
@@ -1564,7 +1718,7 @@ mod tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(50)),
             }
         }
-        let (mut child, tail) = spawned.expect("fake service starts");
+        let (mut child, tail, _link) = spawned.expect("fake service starts");
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let exit = loop {
             if let Some(exit) = early_exit(&mut child, &tail) {
@@ -1585,6 +1739,61 @@ mod tests {
         assert!(!failure.detail.contains(&root.display().to_string()));
         assert!(!failure.detail.contains("Operation not permitted"));
         assert!(failure.detail.contains("exit code 1"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The service gets the read end of a pipe whose write end only the app holds: it reads
+    /// end-of-file once the app lets go of it (as when the app exits, however it exits).
+    #[cfg(unix)]
+    #[test]
+    fn the_service_sees_the_app_go_through_its_parent_pipe() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "tamma-parent-pipe-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("tammad");
+        // Exits 0 once its pipe reports end-of-file; 3 if it was given none.
+        std::fs::write(
+            &bin,
+            "#!/bin/sh
+[ -n \"$TAMMA_DESKTOP_PIPE_FD\" ] || exit 3
+cat <&\"$TAMMA_DESKTOP_PIPE_FD\" >/dev/null
+exit 0
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut spawned = None;
+        for _ in 0..20 {
+            match spawn_tammad_bin(&bin, &dir.join("data"), &UserSessionSecret::generate()) {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(50)),
+            }
+        }
+        let (mut child, _tail, link) = spawned.expect("fake service starts");
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the app still holds its end"
+        );
+        drop(link);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the service never saw the app go"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(status.code(), Some(0));
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -1705,6 +1914,101 @@ mod tests {
             assert_eq!(service.shutdown_seen.load(Ordering::SeqCst), stopped);
         }
         let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    /// Quit never waits on a service that stopped answering: the activity check and the stop
+    /// request each end by the budget, a child that ignored the request is ended at the deadline,
+    /// and the app is told to exit.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn quit_exits_within_its_budget_when_the_service_hangs() {
+        use std::sync::atomic::Ordering;
+        let service = daemon_client::tests::mock::spawn("quit-hang").await;
+        service.hang.store(true, Ordering::SeqCst);
+        std::fs::write(service.root.join("desktop-service"), "current").unwrap();
+        let (_, client, _) = DaemonLink::try_dial_once(&service.root, CONNECT_TIMEOUT, None)
+            .await
+            .unwrap();
+        let status = client.status().await.unwrap();
+        let link = DaemonLink::default();
+        {
+            let mut g = link.inner.lock().await;
+            g.owned_instance = owned_instance(&service.root, &status, None);
+            assert!(g.owned_instance.is_some());
+            g.client = Some(client);
+            // Stands in for the service process: it ignores the stop request.
+            g.child = Some(
+                std::process::Command::new("sleep")
+                    .arg("600")
+                    .spawn()
+                    .unwrap(),
+            );
+        }
+        let budget = Duration::from_millis(800);
+
+        // Unconfirmed: the activity check gives up and asks the person (count unknown).
+        let started = std::time::Instant::now();
+        assert_eq!(link.quit_within(false, budget).await, Some(-1));
+        assert!(started.elapsed() < Duration::from_secs(3));
+
+        // Confirmed: no answer to the stop request, the child is ended, and the app exits.
+        let started = std::time::Instant::now();
+        assert_eq!(link.quit_within(true, budget).await, None);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
+        let g = link.inner.lock().await;
+        assert!(g.child.is_none(), "the child was ended and reaped");
+        assert!(g.exiting);
+        drop(g);
+        let _ = std::fs::remove_dir_all(service.root);
+    }
+
+    /// Quit during an update install waits for the install instead of exiting midway, then exits.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn quit_waits_for_an_update_being_installed() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let link = Arc::new(DaemonLink::default());
+        let installed = Arc::new(AtomicBool::new(false));
+        let install = {
+            let (link, installed) = (link.clone(), installed.clone());
+            tokio::spawn(async move {
+                link.install_when_ready(true, || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    installed.store(true, Ordering::SeqCst);
+                    Ok(())
+                })
+                .await
+            })
+        };
+        while !link.installing() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            link.quit_within(true, Duration::from_millis(100)).await,
+            None
+        );
+        assert!(
+            installed.load(Ordering::SeqCst),
+            "Quit returned before the install finished"
+        );
+        assert_eq!(install.await.unwrap(), Ok(None));
+        assert!(!link.installing());
+    }
+
+    /// A startup or reconnect that holds the link past the budget does not keep the app open.
+    #[tokio::test]
+    async fn quit_exits_even_while_startup_holds_the_link() {
+        let link = DaemonLink::default();
+        let _startup = link.connecting.lock().await;
+        let started = std::time::Instant::now();
+        assert_eq!(
+            link.quit_within(true, Duration::from_millis(300)).await,
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(4));
     }
 
     #[cfg(unix)]

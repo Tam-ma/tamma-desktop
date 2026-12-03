@@ -5082,7 +5082,6 @@ dependencies = [
  "base64 0.22.1",
  "ed25519-dalek",
  "getrandom 0.2.17",
- "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "serde",
@@ -5094,7 +5093,6 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
- "unicode-normalization",
  "uuid",
  "zeroize",
 ]
@@ -5147,6 +5145,7 @@ dependencies = [
  "sha2 0.10.9",
  "thiserror 2.0.21",
  "time",
+ "unicode-normalization",
  "uuid",
  "windows-permissions",
 ]
@@ -5392,6 +5391,7 @@ dependencies = [
  "hex",
  "if-addrs",
  "keyring",
+ "libc",
  "mdns-sd",
  "notify",
  "security-framework",

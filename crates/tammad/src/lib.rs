@@ -20,6 +20,8 @@ mod handoff_host;
 pub mod ipc;
 pub mod lock;
 pub mod logging;
+#[cfg(unix)]
+pub mod parent_pipe;
 pub mod parent_watch;
 pub mod telemetry;
 pub mod tool_path;
