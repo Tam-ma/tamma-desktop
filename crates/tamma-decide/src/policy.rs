@@ -48,7 +48,16 @@ impl PointPolicy {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DecisionSettings {
+    /// The raw consent switch. Use [`DecisionSettings::consented`]: a consent only counts
+    /// under the current consent text.
     pub consent: bool,
+    /// The consent text version `consent` was given under (stamped by the daemon when consent
+    /// is given). Missing means a consent from before versioning.
+    #[serde(default)]
+    pub consent_version: u32,
+    /// Read only from Tamma-owned runtime config (see `Threads::decision_settings`).
+    #[serde(default)]
+    pub context_mode: ContextMode,
     /// Experimental opt-in allowing `JevDecider` to act (tighten-only) in the shared decision module.
     /// Always off by default; runtime also requires `consent == true` and a saved TypeSafe key.
     #[serde(default)]
@@ -74,6 +83,8 @@ impl<'de> Deserialize<'de> for DecisionSettings {
                 A: serde::de::MapAccess<'de>,
             {
                 let mut consent = None;
+                let mut consent_version = None;
+                let mut context_mode = None;
                 let mut act_enabled = None;
                 let mut points = BTreeMap::new();
                 while let Some(key) = map.next_key::<String>()? {
@@ -82,6 +93,16 @@ impl<'de> Deserialize<'de> for DecisionSettings {
                             return Err(serde::de::Error::duplicate_field("consent"));
                         }
                         consent = Some(map.next_value::<bool>()?);
+                    } else if key == "consent_version" {
+                        if consent_version.is_some() {
+                            return Err(serde::de::Error::duplicate_field("consent_version"));
+                        }
+                        consent_version = Some(map.next_value::<u32>()?);
+                    } else if key == "context_mode" {
+                        if context_mode.is_some() {
+                            return Err(serde::de::Error::duplicate_field("context_mode"));
+                        }
+                        context_mode = Some(map.next_value::<ContextMode>()?);
                     } else if key == "act_enabled" {
                         if act_enabled.is_some() {
                             return Err(serde::de::Error::duplicate_field("act_enabled"));
@@ -101,6 +122,8 @@ impl<'de> Deserialize<'de> for DecisionSettings {
                 let consent = consent.ok_or_else(|| serde::de::Error::missing_field("consent"))?;
                 Ok(DecisionSettings {
                     consent,
+                    consent_version: consent_version.unwrap_or(0),
+                    context_mode: context_mode.unwrap_or_default(),
                     act_enabled: act_enabled.unwrap_or(false),
                     points,
                 })
@@ -113,6 +136,8 @@ impl Default for DecisionSettings {
     fn default() -> Self {
         Self {
             consent: false,
+            consent_version: 0,
+            context_mode: ContextMode::Full,
             act_enabled: false,
             points: POINT_IDS
                 .iter()
@@ -121,7 +146,15 @@ impl Default for DecisionSettings {
         }
     }
 }
+/// Keys of the `decisions` section other than point ids.
+pub const SETTINGS_KEYS: [&str; 4] = ["consent", "consent_version", "context_mode", "act_enabled"];
+
 impl DecisionSettings {
+    /// Consent given under the current consent text. An older consent does not count.
+    pub fn consented(&self) -> bool {
+        self.consent && self.consent_version >= CONSENT_VERSION
+    }
+
     /// Retains only active point IDs (`POINT_IDS`), dropping retired/unknown keys.
     pub fn strip_unknown_points(&mut self) {
         self.points.retain(|id, _| POINT_IDS.contains(&id.as_str()));
@@ -179,9 +212,33 @@ mod tests {
         assert_eq!(parsed.points["P7"].mode, DecisionMode::Recommend);
         assert_eq!(parsed.points["P7"].deadline_ms, 1300);
 
+        // A consent from before the consent text changed does not count.
+        assert!(!parsed.consented());
+        assert_eq!(parsed.context_mode, ContextMode::Full);
+
         let reserialized = serde_json::to_value(&parsed).unwrap();
         assert!(reserialized.get("P1").is_none());
         assert!(reserialized.get("P2").is_none());
         assert_eq!(reserialized["consent"], json!(true));
+    }
+
+    #[test]
+    fn only_a_consent_under_the_current_text_counts() {
+        let settings =
+            |v: serde_json::Value| -> DecisionSettings { serde_json::from_value(v).unwrap() };
+        assert!(!settings(json!({"consent": true})).consented());
+        assert!(!settings(json!({"consent": true, "consent_version": 1})).consented());
+        assert!(
+            !settings(json!({"consent": false, "consent_version": CONSENT_VERSION})).consented()
+        );
+        assert!(settings(json!({"consent": true, "consent_version": CONSENT_VERSION})).consented());
+        assert_eq!(
+            settings(json!({"consent": false, "context_mode": "abstract"})).context_mode,
+            ContextMode::Abstract
+        );
+        assert!(serde_json::from_value::<DecisionSettings>(
+            json!({"consent": false, "context_mode": "everything"})
+        )
+        .is_err());
     }
 }

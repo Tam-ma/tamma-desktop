@@ -13,7 +13,8 @@
 //!
 //! `tamma unattended approvals` answers what waits for a person (tool approvals via
 //! `provider.turn.approval.respond`, workflow gates such as push, PR and merge via
-//! `task.respond`) in a folder of unattended origin, also after runs have started.
+//! `task.respond`, of the kinds in `tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP`) in a
+//! folder of unattended origin, also after runs have started.
 
 use std::io::Read as _;
 use std::path::Path;
@@ -302,8 +303,10 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
         .await
         .map_err(answer_refused)?
     {
-        // An automation-level request is setup, not an approval: only Desktop answers it.
-        if t["kind"] == tamma_workflows::tasks::GOVERNANCE_CHANGE_TASK {
+        // Only what the daemon lets this client answer (the same list): never an
+        // automation-level request (setup) or a peer message, which stay Desktop's.
+        let kind = t["kind"].as_str().unwrap_or_default();
+        if !tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP.contains(&kind) {
             continue;
         }
         out.push(json!({

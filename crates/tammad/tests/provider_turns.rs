@@ -116,6 +116,7 @@ async fn streaming_turn_with_approval_and_steering_completes() {
             approval_tool: Some("Bash".into()),
             wait_for_steer: true,
             text_after: " done".into(),
+            ..Default::default()
         });
 
     let started = c
@@ -266,6 +267,7 @@ async fn cancel_and_approval_timeout_fail_closed() {
         approval_tool: Some("Write".into()),
         wait_for_steer: false,
         text_after: "".into(),
+        ..Default::default()
     });
     let started = c
         .call(
@@ -296,6 +298,7 @@ async fn cancel_and_approval_timeout_fail_closed() {
         approval_tool: Some("Bash".into()),
         wait_for_steer: true,
         text_after: "".into(),
+        ..Default::default()
     });
     let started = c
         .call(

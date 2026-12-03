@@ -157,6 +157,8 @@ pub const GOVERNANCE_CONFIG_KEYS: &[&str] = &[
     "decisions.act_enabled",
 ];
 
+const BENCHMARK_RUN_ACTION: &str = "set a benchmark run's Fast-decisions settings";
+
 /// Returns `Some(human_action_description)` when `(method, params)` mutates governance,
 /// policy, overrides, approval decisions, trust configuration, terminals, or login PTYs and
 /// therefore requires a verified Desktop capability session.
@@ -242,6 +244,14 @@ pub(crate) fn required_action(method: &str, raw: Option<&Value>) -> Option<&'sta
         "provider.routing.switching.set" => Some("change how Tamma switches AI accounts"),
         // A person's check of an out-of-usage account: it may send one small real request.
         "provider.limits.try_again" => Some("check whether an account is available again"),
+        // A benchmark run's Jev act thresholds and context mode: never from an agent. (With a
+        // turn pick as well, the pick's Desktop-only rule below applies.)
+        "orc.chat"
+            if raw.and_then(|v| v.get("jev")).is_some_and(|v| !v.is_null())
+                && !names_turn_pick(raw) =>
+        {
+            Some(BENCHMARK_RUN_ACTION)
+        }
         // A person's pick of the account, model or options for one turn (the message box, a
         // live switch). The ranking is still checked; only Desktop may make the pick.
         "orc.chat" | "provider.turn.run" if names_turn_pick(raw) => {
@@ -349,7 +359,12 @@ pub(crate) async fn enforce_if_required(
     }
     match peer.user_session {
         UserSessionKind::DesktopCapability => Ok(()),
-        UserSessionKind::None if unattended_answer_allowed(state, method, raw) => Ok(()),
+        UserSessionKind::None if unattended_answer_allowed(state, method) => Ok(()),
+        // The benchmark kit (a plain local client, already known not to be an agent) starts
+        // its runs in a benchmark folder; the decision service refuses them anywhere else.
+        UserSessionKind::None if state.unattended_origin && action == BENCHMARK_RUN_ACTION => {
+            Ok(())
+        }
         UserSessionKind::None => Err(user_session_required(action)),
     }
 }
@@ -382,11 +397,12 @@ fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
                 && field("scope").is_none_or(|s| s.as_str() == Some("runtime"))
         }
         // `tamma unattended automation-level <n>`: the global level only (no per-document
-        // overrides).
+        // overrides), recorded as set from the CLI.
         "governance.dial.set" => {
             only_keys(raw, &["value", "surface"])
                 && level("value")
-                && field("surface").is_none_or(|s| s.as_str() == Some("cli"))
+                // Required: without it the change would be recorded as made in Desktop.
+                && field("surface").and_then(Value::as_str) == Some("cli")
         }
         // `tamma unattended tutorial --complete`; the daemon checks the ticks themselves.
         "governance.tutorial.complete" => {
@@ -434,30 +450,18 @@ fn only_keys(raw: Option<&Value>, allowed: &[&str]) -> bool {
 
 /// Whether a plain local client, already known not to be an agent process (checked above),
 /// may answer without Tamma Desktop (#207, #216): a Tamma AI question (`brain.run.respond`),
-/// a tool approval (`provider.turn.approval.respond`) or a workflow gate such as push, PR or
-/// merge (`task.respond`). Only when this daemon started in a data folder of unattended
-/// origin (the benchmark kit, before or after its runs started), decided at start
-/// ([`ServerState::unattended_origin`]), never from files now. An automation-level request is
-/// not an approval: changing the level is setup, so it still needs Tamma Desktop.
-fn unattended_answer_allowed(state: &ServerState, method: &str, raw: Option<&Value>) -> bool {
-    if !state.unattended_origin {
-        return false;
-    }
-    match method {
-        "brain.run.respond" | "provider.turn.approval.respond" => true,
-        "task.respond" => {
-            let Some(task_id) = raw.and_then(|r| r["task_id"].as_str()) else {
-                // Malformed: let the method itself say so.
-                return true;
-            };
-            state.workflows.as_ref().is_some_and(|wf| {
-                wf.task_kind(task_id).is_ok_and(|kind| {
-                    kind.as_deref() != Some(tamma_workflows::tasks::GOVERNANCE_CHANGE_TASK)
-                })
-            })
-        }
-        _ => false,
-    }
+/// a tool approval (`provider.turn.approval.respond`) or a workflow task (`task.respond`).
+/// Only when this daemon started in a data folder of unattended origin (the benchmark kit,
+/// before or after its runs started), decided at start ([`ServerState::unattended_origin`]),
+/// never from files now. Which tasks such a client may answer is decided inside the answer's
+/// own transaction (`Workflows::task_respond_from`, an allowlist of kinds), never here: a
+/// separate read before it would race the card being created.
+fn unattended_answer_allowed(state: &ServerState, method: &str) -> bool {
+    state.unattended_origin
+        && matches!(
+            method,
+            "brain.run.respond" | "provider.turn.approval.respond" | "task.respond"
+        )
 }
 
 fn user_session_required(action: &str) -> RpcError {
@@ -884,6 +888,20 @@ mod tests {
             );
         }
         assert!(required_action("orc.chat", Some(&json!({"text": "hi", "model": null}))).is_none());
+        // A benchmark run's Jev settings never come from an agent; with a turn pick as well,
+        // the pick's Desktop-only rule applies.
+        let jev = json!({"text": "go", "run_id": "b1", "jev": {"context_mode": "abstract"}});
+        assert_eq!(
+            required_action("orc.chat", Some(&jev)),
+            Some(BENCHMARK_RUN_ACTION)
+        );
+        let mut picked = jev.clone();
+        picked["options"] = json!({"fast_mode": true});
+        assert_eq!(
+            required_action("orc.chat", Some(&picked)),
+            Some("choose the account or model for a turn")
+        );
+        assert!(required_action("orc.chat", Some(&json!({"text": "hi", "jev": null}))).is_none());
         assert!(required_action("provider.turn.run", Some(&json!({"input": "hi"}))).is_none());
         assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": true}))).is_some());
         assert!(required_action("forge.pr.merge", Some(&json!({"confirmed": false}))).is_none());
@@ -1431,8 +1449,11 @@ mod tests {
                 "governance.dial.set",
                 json!({"value": 90, "surface": "cli"}),
             ),
-            ("governance.dial.set", json!({"value": 0})),
-            ("governance.dial.set", json!({"value": 100})),
+            ("governance.dial.set", json!({"value": 0, "surface": "cli"})),
+            (
+                "governance.dial.set",
+                json!({"value": 100, "surface": "cli"}),
+            ),
             (
                 "governance.tutorial.complete",
                 json!({"version": 1, "level": 75, "ticks": ticks}),
@@ -1450,7 +1471,13 @@ mod tests {
         }
         assert!(unattended_setup("brain.workflow_consent", None));
         let refused = [
-            ("governance.dial.set", json!({"value": 101})),
+            (
+                "governance.dial.set",
+                json!({"value": 101, "surface": "cli"}),
+            ),
+            // No surface (or null) would be recorded as a Desktop change.
+            ("governance.dial.set", json!({"value": 90})),
+            ("governance.dial.set", json!({"value": 90, "surface": null})),
             ("governance.dial.set", json!({"value": -1})),
             (
                 "governance.dial.set",

@@ -11,6 +11,7 @@ import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import {
   FAST_DECISIONS_CONSENT_TEXT,
+  FAST_DECISIONS_CONSENT_VERSION,
   defaultFastDecisionSettings,
   explainDecision,
   extractFastDecisionSettings,
@@ -120,8 +121,13 @@ class DecisionsTestTransport implements Transport {
           return this.resolveOverride as CommandResult<K>;
         }
         const defaultPoint = () => ({ mode: "off", thresholds: {}, deadline_ms: 1500, retry_budget: 1 });
+        const consent = this.persistedLocal.get("decisions.consent") ?? false;
         const decisions: Record<string, unknown> = {
-          consent: this.persistedLocal.get("decisions.consent") ?? false,
+          consent,
+          // The daemon stamps the current consent text version when consent is given.
+          consent_version:
+            this.persistedLocal.get("decisions.consent_version") ?? (consent === true ? FAST_DECISIONS_CONSENT_VERSION : 0),
+          context_mode: this.persistedLocal.get("decisions.context_mode") ?? "full",
           act_enabled: this.persistedLocal.get("decisions.act_enabled") ?? false,
         };
         for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
@@ -138,6 +144,9 @@ class DecisionsTestTransport implements Transport {
       }
       if (op.op === "config_set_local") {
         this.persistedLocal.set(op.path, op.value);
+        if (op.path === "decisions.consent" && op.value === true) {
+          this.persistedLocal.set("decisions.consent_version", FAST_DECISIONS_CONSENT_VERSION);
+        }
         this.generation += 1;
         return {
           applied: true,
@@ -239,10 +248,11 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     transport.seedKey(true);
     render(FastDecisionsPanel);
 
-    // Exact abstract-only consent text is shown before acceptance.
+    // The consent says plainly that real code and text go to TypeSafe under its data terms.
     expect(await screen.findByTestId("fast-decisions-consent-text")).toHaveTextContent(
-      "Fast decisions sends TypeSafe only action types, your automation level and abstract counts and categories. Never code, commands, file paths, issue text or your messages.",
+      "Fast decisions sends TypeSafe the real code and text each decision you turn on needs, such as parts of files, commands, issue and review text, and log lines, under TypeSafe's published data terms. Known keys and tokens are removed first, and secret files such as .env or SSH keys are never sent.",
     );
+    expect(screen.getByTestId("fast-decisions-consent-text").textContent).not.toMatch(/never code|abstract counts/i);
     expect(screen.getByTestId("fast-decisions-consent-text")).toHaveTextContent(
       FAST_DECISIONS_CONSENT_TEXT,
     );
@@ -296,6 +306,48 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
       op: "config_set_local",
       payload: { op: "config_set_local", path: "decisions.consent", value: false },
     });
+  });
+
+  it("does not count a consent given under the old consent text until it is given again", async () => {
+    transport.seedKey(true);
+    transport.seedLocal("decisions.consent", true);
+    transport.seedLocal("decisions.consent_version", 1);
+    render(FastDecisionsPanel);
+
+    expect(await screen.findByTestId("fast-decisions-consent-renew")).toBeInTheDocument();
+    expect(screen.getByTestId("fast-decisions-consent-pill")).toHaveTextContent("Consent required");
+    expect(daemon.state.fastDecisions.consent).toBe(false);
+    expect(
+      extractFastDecisionSettings({ value: { decisions: { consent: true } } }).consent,
+    ).toBe(false);
+    expect(
+      extractFastDecisionSettings({
+        value: { decisions: { consent: true, consent_version: FAST_DECISIONS_CONSENT_VERSION } },
+      }).consent,
+    ).toBe(true);
+
+    await userEvent.click(screen.getByTestId("fast-decisions-consent-checkbox"));
+    await userEvent.click(screen.getByTestId("fast-decisions-consent-accept"));
+    await waitFor(() =>
+      expect(screen.getByTestId("fast-decisions-consent-pill")).toHaveTextContent("Consent accepted"),
+    );
+    expect(screen.queryByTestId("fast-decisions-consent-renew")).not.toBeInTheDocument();
+  });
+
+  it("sends full context by default and offers abstract as an opt-in privacy mode", async () => {
+    render(FastDecisionsPanel);
+    const privacy = (await screen.findByTestId("fast-decisions-privacy-mode")) as HTMLInputElement;
+    expect(daemon.state.fastDecisions.contextMode).toBe("full");
+    expect(privacy.checked).toBe(false);
+
+    await userEvent.click(privacy);
+    await waitFor(() => expect(daemon.state.fastDecisions.contextMode).toBe("abstract"));
+    expect(transport.calls).toContainEqual({
+      op: "config_set_local",
+      payload: { op: "config_set_local", path: "decisions.context_mode", value: "abstract" },
+    });
+    await userEvent.click(privacy);
+    await waitFor(() => expect(daemon.state.fastDecisions.contextMode).toBe("full"));
   });
 
   it("supports save, last-4 display, check key, replace, confirmed remove, get-a-key link, platform labels, and never echoes the secret", async () => {

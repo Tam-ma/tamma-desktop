@@ -657,18 +657,7 @@ async fn setup_runs_while_open_and_answering_outlives_the_seal() {
     std::fs::create_dir(&fake_home).unwrap();
     let home = tmp.path().join("h");
     expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
-    // Scripted provider drivers: a signed-in account without binaries or network.
-    let mut cfg = tammad::DaemonConfig::new(StateRoot::open(&home).unwrap());
-    cfg.inject_tamma_mcp = false;
-    cfg.providers = tamma_providers::HubConfig {
-        providers_dir: home.join("providers"),
-        factory: tamma_providers::drivers::ScriptedFactory::new(),
-        clock: Arc::new(tamma_providers::clock::SystemClock),
-        ambient: tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
-        default_mcp_servers: Vec::new(),
-        env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
-        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
-    };
+    let (cfg, _) = scripted_config(&home);
     let daemon = tammad::start(cfg).await.unwrap();
     let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
         .await
@@ -819,4 +808,325 @@ async fn ordinary_folders_refuse_setup_and_answering() {
             REFUSED,
         );
     }
+}
+
+/// A daemon config for `home` whose provider accounts are scripted drivers: signed in, with no
+/// binaries or network.
+fn scripted_config(
+    home: &Path,
+) -> (
+    tammad::DaemonConfig,
+    Arc<tamma_providers::drivers::ScriptedFactory>,
+) {
+    let factory = tamma_providers::drivers::ScriptedFactory::new();
+    let mut cfg = tammad::DaemonConfig::new(StateRoot::open(home).unwrap());
+    cfg.inject_tamma_mcp = false;
+    cfg.schedule_tick = None;
+    cfg.providers = tamma_providers::HubConfig {
+        providers_dir: home.join("providers"),
+        factory: factory.clone(),
+        clock: Arc::new(tamma_providers::clock::SystemClock),
+        ambient: tamma_providers::AmbientEnv::Fixed(vec![("PATH".into(), "/usr/bin:/bin".into())]),
+        default_mcp_servers: Vec::new(),
+        env_secrets: Arc::new(tamma_providers::env_secrets::NoKeychain),
+        sign_in_keychain: Arc::new(tamma_providers::sign_ins::NoKeychainItems),
+    };
+    (cfg, factory)
+}
+
+fn git_repo(dir: &Path) {
+    std::fs::create_dir_all(dir).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "commit.gpgsign", "false"],
+        &["config", "user.name", "Test"],
+        &["config", "user.email", "test@example.invalid"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+    std::fs::write(dir.join("README.md"), "hi\n").unwrap();
+    for args in [
+        &["add", "-A"][..],
+        &["commit", "-q", "--no-verify", "-m", "init"],
+    ] {
+        assert!(Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .unwrap()
+            .success());
+    }
+}
+
+/// The pending items `approvals list` shows, and its whole output.
+async fn listed(fake_home: &Path, home: &Path) -> (Vec<Value>, String) {
+    let out = run(cmd(fake_home, Some(home), &["approvals", "list"]), None).await;
+    let v = expect(&out, 0);
+    (v["approvals"].as_array().unwrap().clone(), text(&out))
+}
+
+/// #216 end to end, after runs have started (the folder is sealed): the kit sees and answers a
+/// real tool approval (never seeing its input) and a real workflow gate. A peer message card
+/// and an automation-level request stay Desktop's: not listed, and refused if answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_kit_answers_real_approvals_but_never_desktop_cards() {
+    let tmp = tempfile::Builder::new().prefix("tu").tempdir().unwrap();
+    let fake_home = tmp.path().join("u");
+    std::fs::create_dir(&fake_home).unwrap();
+    let home = tmp.path().join("h");
+    expect(&run(cmd(&fake_home, Some(&home), &["init"]), None).await, 0);
+    let (cfg, factory) = scripted_config(&home);
+    let daemon = tammad::start(cfg).await.unwrap();
+    // Tamma Desktop's session stands in for whatever starts the work; the kit is a plain client.
+    let mut desktop = client(&daemon).await;
+    let mut kit = tammad::Client::connect_and_hello(daemon.endpoint(), "kit")
+        .await
+        .unwrap();
+    let step = |args: Vec<String>| {
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(cmd(&fake_home, Some(&home), &args), None)
+    };
+    let code_of = |e: tammad::ClientError| {
+        e.rpc()
+            .and_then(|r| r.data.as_ref())
+            .and_then(|d| d["code"].as_str())
+            .map(str::to_owned)
+    };
+
+    // An account, ranked by the kit while setup is open.
+    desktop
+        .call(
+            "provider.account.register",
+            json!({"instance_id": "work", "driver": "claude", "account": "work", "models": ["opus"]}),
+        )
+        .await
+        .unwrap();
+    desktop
+        .call(
+            "provider.routing.chain.set",
+            json!({"chain": {"id": "work-chain", "scope": {"project": "work", "role": "orchestrator"},
+                   "entries": [{"instance_id": "work", "model": "opus"}]}}),
+        )
+        .await
+        .unwrap();
+    expect(
+        &step(vec!["ranking".into(), "--accept-suggested".into()]).await,
+        0,
+    );
+
+    // A tool approval whose input holds a canary: the turn seals the folder.
+    let canary = ["canary", "tool", "input", "7731"].join("-");
+    factory
+        .account("work")
+        .next_interactive_turn(tamma_providers::drivers::InteractiveTurn {
+            text_before: "t".into(),
+            approval_tool: Some("Bash".into()),
+            approval_input: Some(json!({"command": format!("echo {canary}")})),
+            ..Default::default()
+        });
+    let started = desktop
+        .call(
+            "provider.turn.start",
+            json!({"workflow_id": "wf-kit", "project_id": "work", "input": "go"}),
+        )
+        .await
+        .unwrap();
+    let turn_id = started["turn_id"].as_str().unwrap().to_owned();
+    let page = |turn_id: String| json!({"turn_id": turn_id, "after_seq": u64::MAX, "limit": 1});
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        let v = desktop
+            .call("provider.turn.events", page(turn_id.clone()))
+            .await
+            .unwrap();
+        if v["pending_approvals"]
+            .as_array()
+            .is_some_and(|p| !p.is_empty())
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "no tool approval");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(home.join(tamma_core::unattended::SEALED_FILE).is_file());
+
+    // A workflow gate: before the tutorial is finished the run waits for an approval.
+    let repo = tmp.path().join("repo");
+    git_repo(&repo);
+    let wf = desktop
+        .call(
+            "workflow.start",
+            json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-1", "project_id": "work",
+                   "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wf["status"], "waiting", "{wf}");
+
+    // A peer message between two projects on this computer: a Desktop-only card.
+    let mut projects = Vec::new();
+    for name in ["alpha", "beta"] {
+        let dir = tmp.path().join(name);
+        git_repo(&dir);
+        let added = desktop
+            .call("project.add", json!({"path": dir.to_string_lossy()}))
+            .await
+            .unwrap();
+        projects.push(added["project_id"].as_str().unwrap().to_owned());
+    }
+    let peer = desktop
+        .call(
+            "orc.peer.send",
+            json!({"message_id": "kit-pm-1", "from_project_id": projects[0],
+                   "to_project_id": projects[1], "text": "hello"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(peer["state"], "needs_you", "{peer}");
+    let peer_task = peer["task_id"].as_str().unwrap().to_owned();
+    // And an automation-level request.
+    kit.call(
+        "governance.dial.request",
+        json!({"value": 100, "surface": "cli", "command_id": tamma_core::CommandId::generate().to_string()}),
+    )
+    .await
+    .unwrap();
+
+    // The list: the tool approval (no input) and the workflow gate, nothing Desktop's.
+    let (items, out) = listed(&fake_home, &home).await;
+    assert!(
+        !out.contains(&canary),
+        "the tool input leaked into the list"
+    );
+    let tool = items
+        .iter()
+        .find(|i| i["type"] == "tool")
+        .expect("the tool approval is listed")
+        .clone();
+    assert_eq!(tool["tool"], "Bash");
+    let gate = items
+        .iter()
+        .find(|i| i["type"] == "task")
+        .expect("the workflow gate is listed")
+        .clone();
+    assert_eq!(gate["kind"], "action");
+    assert_eq!(items.len(), 2, "only the two approvals are listed");
+    assert!(items.iter().all(|i| i["id"] != peer_task.as_str()));
+
+    // A peer message card is refused, whether through the CLI or straight to the daemon.
+    expect(
+        &step(vec![
+            "approvals".into(),
+            "answer".into(),
+            peer_task.clone(),
+            "allow".into(),
+        ])
+        .await,
+        NOT_FOUND,
+    );
+    let inbox = kit
+        .call("task.inbox", json!({"state": "pending"}))
+        .await
+        .unwrap();
+    let card = inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == peer_task.as_str())
+        .unwrap()
+        .clone();
+    let err = kit
+        .call(
+            "task.respond",
+            json!({"task_id": peer_task, "expected_revision": card["revision"],
+                   "command_id": tamma_core::CommandId::generate().to_string(), "response": "accept"}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        code_of(err).as_deref(),
+        Some(tammad::CODE_USER_SESSION_REQUIRED)
+    );
+
+    // An agent (this test process plays one; the `tamma` it starts is its descendant) may not
+    // answer, even what the kit may.
+    let agent = daemon.agent_pids().register(std::process::id());
+    let id = gate["id"].as_str().unwrap().to_owned();
+    let v = expect(
+        &step(vec![
+            "approvals".into(),
+            "answer".into(),
+            id.clone(),
+            "allow".into(),
+        ])
+        .await,
+        REFUSED,
+    );
+    assert_eq!(
+        v["error"]["daemonCode"],
+        tammad::CODE_AGENT_FORBIDDEN,
+        "{v}"
+    );
+    drop(agent);
+
+    // The kit answers both.
+    let v = expect(
+        &step(vec![
+            "approvals".into(),
+            "answer".into(),
+            tool["id"].as_str().unwrap().into(),
+            "allow".into(),
+        ])
+        .await,
+        0,
+    );
+    assert_eq!(v["decision"], "allowed");
+    let v = desktop
+        .call("provider.turn.events", page(turn_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(v["pending_approvals"], json!([]), "{v}");
+    let v = expect(
+        &step(vec![
+            "approvals".into(),
+            "answer".into(),
+            id.clone(),
+            "deny".into(),
+            "-m".into(),
+            "not in this run".into(),
+        ])
+        .await,
+        0,
+    );
+    assert_eq!(v["decision"], "denied");
+    let (items, _) = listed(&fake_home, &home).await;
+    assert_eq!(items, Vec::<Value>::new());
+    let all = kit
+        .call("task.inbox", json!({"state": "all"}))
+        .await
+        .unwrap();
+    let answered = all["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["task_id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(answered["state"], "resolved", "{answered}");
+    // The peer message card is still waiting for Desktop.
+    let inbox = kit
+        .call("task.inbox", json!({"state": "pending"}))
+        .await
+        .unwrap();
+    assert!(inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["task_id"] == peer_task.as_str()));
+    daemon.shutdown().await;
 }

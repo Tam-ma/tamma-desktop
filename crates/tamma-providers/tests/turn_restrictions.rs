@@ -199,6 +199,7 @@ fn scripted_interactive_turns_enforce_the_allowlist_and_turn_budget() {
         approval_tool: Some(tool.into()),
         wait_for_steer: false,
         text_after: "b".into(),
+        ..Default::default()
     };
 
     // A tool outside the allowlist is denied by the driver even though the operator allows all.

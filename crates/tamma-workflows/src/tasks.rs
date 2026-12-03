@@ -582,15 +582,22 @@ pub(crate) struct RespondParams {
     pub choice: Option<String>,
 }
 
-/// Task kind of a CLI automation-level request (`governance.dial.request`).
-pub const GOVERNANCE_CHANGE_TASK: &str = "governance_change";
+/// The task kinds a caller without Tamma Desktop's session (the benchmark kit's `tamma
+/// unattended approvals`) may answer: workflow gates (push, pull request, merge and other
+/// actions), acceptance, questions and escalations. Anything else, including an automation
+/// level request (`governance_change`), a peer message (`peer_message`) and any kind added
+/// later, stays Desktop's. The kit lists only these, so what it shows and what it may answer
+/// cannot drift apart.
+pub const ANSWERABLE_WITHOUT_DESKTOP: &[&str] = &[
+    "action",
+    "acceptance",
+    "clarification",
+    "escalation",
+    crate::orc::agent::HELP_GATE,
+    REVIEWER_TASK,
+];
 
 impl Workflows {
-    /// The kind of task `task_id` (`None` when there is no such task).
-    pub fn task_kind(&self, task_id: &str) -> Result<Option<String>> {
-        self.read(|c| Ok(get_task(c, task_id)?.map(|t| t.kind)))
-    }
-
     /// `task.inbox`: the same projection backs listing, counts and badges.
     pub fn task_inbox(&self, raw: Value) -> Result<Value> {
         let p: InboxParams = parse(raw)?;
@@ -635,6 +642,14 @@ impl Workflows {
 
     /// `task.respond`: revisioned, first-completion-wins.
     pub fn task_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        self.task_respond_from(raw, principal, true)
+    }
+
+    /// `task.respond` from a local client; `desktop` is whether it holds Tamma Desktop's
+    /// session. Without it only [`ANSWERABLE_WITHOUT_DESKTOP`] kinds may be answered, checked
+    /// in the answer's own transaction, so a card created between any earlier check and this
+    /// answer can never slip through.
+    pub fn task_respond_from(&self, raw: Value, principal: &str, desktop: bool) -> Result<Value> {
         let p: RespondParams = parse(raw)?;
         let normalized = serde_json::to_value(&p)?;
         let now = self.now();
@@ -644,6 +659,13 @@ impl Workflows {
                 return Ok((previous, None, true));
             }
             let task = get_task(tx, &p.task_id)?.ok_or_else(|| WorkflowError::not_found(format!("task {} not found", p.task_id)))?;
+            if !desktop && !ANSWERABLE_WITHOUT_DESKTOP.contains(&task.kind.as_str()) {
+                return Err(WorkflowError::coded(
+                    tamma_core::ErrorCode::InvalidRequest,
+                    "GOVERNANCE.USER_SESSION_REQUIRED",
+                    "only Tamma Desktop can answer this request",
+                ));
+            }
             let conflict = |why: &str| {
                 WorkflowError::conflict(format!("task {} {why}", task.task_id)).with_data(json!({
                     "code": "TASK.REVISION.CONFLICT",

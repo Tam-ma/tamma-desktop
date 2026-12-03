@@ -34,6 +34,8 @@ pub struct InteractiveTurn {
     pub wait_for_steer: bool,
     /// Streamed last.
     pub text_after: String,
+    /// The approved tool's input (default: a fixed `echo` command).
+    pub approval_input: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -606,7 +608,10 @@ impl ScriptedDriver {
         }
         if let Some(tool) = &script.approval_tool {
             let call_id = format!("call-{}", req.attempt_id);
-            let input = serde_json::json!({"command": "echo scripted"});
+            let input = script
+                .approval_input
+                .clone()
+                .unwrap_or_else(|| serde_json::json!({"command": "echo scripted"}));
             sink.on_event(TurnEvent::ToolCallStarted {
                 call_id: call_id.clone(),
                 name: tool.clone(),

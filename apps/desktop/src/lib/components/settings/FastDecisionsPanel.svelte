@@ -13,7 +13,6 @@
     DECISION_MODE_LABELS,
     DECISION_POINT_IDS,
     DECISION_POINT_META,
-    FAST_DECISIONS_CONSENT_TEXT,
     TYPESAFE_KEYS_URL,
     explainDecision,
     hasCalibratedThresholds,
@@ -43,6 +42,8 @@
   let consentAck = $state(false);
   let consentBusy = $state(false);
   let consentError = $state<string | null>(null);
+  let contextModeBusy = $state(false);
+  let contextModeError = $state<string | null>(null);
   let actBusy = $state(false);
   let actError = $state<string | null>(null);
   let actStatus = $state<string | null>(null);
@@ -233,6 +234,18 @@
     }
   }
 
+  async function updatePrivacyMode(abstractOnly: boolean): Promise<void> {
+    contextModeBusy = true;
+    contextModeError = null;
+    try {
+      await daemon.setFastDecisionContextMode(abstractOnly ? "abstract" : "full");
+    } catch {
+      contextModeError = i18n.t("fastDecisions.contextMode.saveError");
+    } finally {
+      contextModeBusy = false;
+    }
+  }
+
   async function updateActEnabled(next: boolean): Promise<void> {
     if (next && !canLetAct) return;
     actBusy = true;
@@ -396,7 +409,7 @@
         <div>
           <h3 class="text-[13px] font-semibold">Privacy & consent</h3>
           <p class="mt-1 text-xs leading-relaxed text-fg" data-testid="fast-decisions-consent-text">
-            {FAST_DECISIONS_CONSENT_TEXT}
+            {i18n.t("fastDecisions.consent.text")}
           </p>
           <p class="mt-1 text-2xs leading-relaxed text-muted">
             Fast decisions are optional and stay off until you opt in. Turning consent off stops all TypeSafe requests right away, even if a key is still saved.
@@ -405,6 +418,11 @@
       </div>
 
       {#if !settings.consent}
+        {#if settings.consentOutdated}
+          <p class="rounded-lg bg-warn/10 px-3 py-2 text-xs text-fg" role="status" data-testid="fast-decisions-consent-renew">
+            {i18n.t("fastDecisions.consent.renew")}
+          </p>
+        {/if}
         <label class="flex cursor-pointer items-start gap-2 text-xs text-fg">
           <input
             type="checkbox"
@@ -413,7 +431,7 @@
             disabled={consentBusy}
             data-testid="fast-decisions-consent-checkbox"
           />
-          <span>I understand and allow abstract categories, action types, and counts to be sent to TypeSafe for the decision points I turn on.</span>
+          <span>{i18n.t("fastDecisions.consent.ack")}</span>
         </label>
         <div class="flex items-center gap-2">
           <button
@@ -443,6 +461,24 @@
 
       {#if consentError}
         <p class="text-xs text-danger" role="alert" data-testid="fast-decisions-consent-error">{consentError}</p>
+      {/if}
+
+      <label class="flex cursor-pointer items-start gap-2 border-t border-line pt-3 text-xs text-fg">
+        <input
+          type="checkbox"
+          class="mt-0.5"
+          checked={settings.contextMode === "abstract"}
+          disabled={contextModeBusy}
+          data-testid="fast-decisions-privacy-mode"
+          onchange={(e) => void updatePrivacyMode(e.currentTarget.checked)}
+        />
+        <span>
+          <span class="font-medium">{i18n.t("fastDecisions.contextMode.title")}</span>
+          <span class="mt-0.5 block text-2xs leading-relaxed text-muted">{i18n.t("fastDecisions.contextMode.description")}</span>
+        </span>
+      </label>
+      {#if contextModeError}
+        <p class="text-xs text-danger" role="alert" data-testid="fast-decisions-privacy-mode-error">{contextModeError}</p>
       {/if}
     </section>
 

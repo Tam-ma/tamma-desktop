@@ -1591,6 +1591,35 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 );
                 Ok(Outcome::ok("ai.run.respond", v, human))
             }
+            AiRunAction::JevCalls { run_id } => {
+                let v = s
+                    .client
+                    .call("decision.jev_calls", json!({"run_id": run_id}))
+                    .await?;
+                let mut human = table_of(
+                    &array(&v, "calls"),
+                    &[
+                        ("POINT", &["point"]),
+                        ("MODE", &["mode"]),
+                        ("CONTEXT", &["context_mode"]),
+                        ("ACTION", &["chosen_action"]),
+                        ("CHANGED", &["changed_outcome"]),
+                        ("FALLBACK", &["fallback_reason"]),
+                        ("TOKENS", &["input_tokens"]),
+                    ],
+                    "no Jev calls",
+                );
+                let t = &v["totals"];
+                let _ = write!(
+                    human,
+                    "\n{} calls, {} changed the outcome, {} input tokens, ${:.6}",
+                    cell(t, &["calls"]),
+                    cell(t, &["changed"]),
+                    cell(t, &["input_tokens"]),
+                    t["cost_usd"].as_f64().unwrap_or(0.0)
+                );
+                Ok(Outcome::ok("ai.run.jev_calls", v, human))
+            }
             AiRunAction::Events { run_id, after } => {
                 let mut p = json!({"run_id": run_id});
                 if let Some(a) = after {

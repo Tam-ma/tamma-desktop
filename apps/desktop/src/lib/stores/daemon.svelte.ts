@@ -29,6 +29,7 @@ import {
 import {
   extractFastDecisionSettings,
   toPointPolicyWire,
+  type DecisionContextMode,
   type DecisionKeyStatus,
   type DecisionKeyVerifyResult,
   type DecisionKeyVerifyStatus,
@@ -547,6 +548,25 @@ export class DaemonStore {
       const next: FastDecisionSettings = {
         ...this.state.fastDecisions,
         consent,
+        // The daemon records the current consent text version with the consent.
+        consentOutdated: false,
+        generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
+      };
+      this.state.fastDecisions = next;
+      return next;
+    });
+  }
+
+  /** `abstract` is the opt-in privacy mode; `full` (the default) sends real code and text. */
+  async setFastDecisionContextMode(contextMode: DecisionContextMode): Promise<FastDecisionSettings> {
+    return this.enqueueFastDecisionWrite(async () => {
+      const result = await this.request("daemon_call", {
+        op: { op: "config_set_local", path: "decisions.context_mode", value: contextMode },
+      });
+      const gen = obj(result)["generation"];
+      const next: FastDecisionSettings = {
+        ...this.state.fastDecisions,
+        contextMode,
         generation: typeof gen === "number" && Number.isFinite(gen) ? gen : this.state.fastDecisions.generation,
       };
       this.state.fastDecisions = next;

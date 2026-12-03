@@ -563,6 +563,7 @@ impl Conn {
                 || m.starts_with("worktree.")
                 || m.starts_with("pty.")
                 || m.starts_with("decision.key.")
+                || m == "decision.jev_calls"
                 || m.starts_with("activity.")
                 || m.starts_with("provider.")
                 || super::workflows::handles(m)
@@ -928,7 +929,7 @@ async fn dispatch(
     if method.starts_with("pty.") {
         return super::terminal::dispatch(state, peer, conn_id, method, raw).await;
     }
-    if method.starts_with("decision.key.") {
+    if method.starts_with("decision.key.") || method == "decision.jev_calls" {
         return crate::decisions::dispatch(state, method, raw).await;
     }
     if method.starts_with("activity.") {
