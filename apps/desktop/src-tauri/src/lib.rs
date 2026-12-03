@@ -19,18 +19,19 @@ pub mod native_consent;
 mod notifications;
 pub mod providers;
 pub mod shell;
+pub mod single_instance;
 mod updates;
 pub mod window_buttons;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // One app per Tamma home: a later launch on the same home hands its arguments
+    // (and deep link) to the running app and exits here, before anything starts
+    // (D5-1 AC2/AC8). Another home, such as a benchmark copy's, runs on its own.
+    let instance = single_instance::claim_or_exit();
     tauri::Builder::default()
-        // Must be registered first so second launches are forwarded before
-        // any other plugin initialises (D5-1 AC2/AC8).
-        .plugin(tauri_plugin_single_instance::init(
-            shell::on_second_instance,
-        ))
         .plugin(tauri_plugin_deep_link::init())
+        .plugin(single_instance::plugin(instance, shell::on_second_instance))
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_process::init())

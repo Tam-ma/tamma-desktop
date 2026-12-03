@@ -207,9 +207,16 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
 
     {
         use tauri_plugin_deep_link::DeepLinkExt;
+        // Only the copy on the default home claims `tamma://`; another home's copy (the
+        // benchmark build) runs alongside it and must not redirect the person's links.
         #[cfg(any(windows, target_os = "linux"))]
-        if let Err(e) = app.deep_link().register_all() {
-            eprintln!("tamma:// registration failed: {e}");
+        if crate::single_instance::is_default_home(
+            std::env::var("TAMMA_HOME").ok().as_deref(),
+            crate::daemon_link::user_home().as_deref(),
+        ) {
+            if let Err(e) = app.deep_link().register_all() {
+                eprintln!("tamma:// registration failed: {e}");
+            }
         }
         let h = handle.clone();
         app.deep_link().on_open_url(move |event| {
@@ -227,8 +234,8 @@ pub fn setup<R: Runtime>(app: &mut App<R>) -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Second launches (and their deep links, forwarded by the single-instance
-/// plugin's `deep-link` feature) focus the existing instance.
+/// Second launches on the same Tamma home (their deep links already handed to the
+/// deep-link plugin by [`crate::single_instance`]) focus the existing instance.
 pub fn on_second_instance<R: Runtime>(app: &AppHandle<R>, _argv: Vec<String>, _cwd: String) {
     ipc::show_main_window(app);
 }
