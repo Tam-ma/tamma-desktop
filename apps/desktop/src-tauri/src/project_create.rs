@@ -567,18 +567,73 @@ pub fn destination(root: &Path, name: &str) -> Result<PathBuf, CommandError> {
     Ok(dest)
 }
 
-/// Whether `dest` is still the plain folder [`reserve`] made: a real directory (not a link or
-/// junction) whose real path is `dest` itself.
-fn still_made(dest: &Path) -> bool {
-    std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
-        && dunce::canonicalize(dest).is_ok_and(|real| real == dest)
+/// A folder's identity, read without following a link: device and inode on Unix, an open
+/// handle (volume and file id) on Windows.
+#[cfg(unix)]
+type FolderId = (u64, u64);
+#[cfg(not(unix))]
+type FolderId = same_file::Handle;
+
+/// The identity of the folder at `path`; `None` for a link, a junction or anything else.
+fn folder_id(path: &Path) -> Option<FolderId> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        same_file::Handle::from_path(path).ok()
+    }
 }
 
-/// Removes a folder [`reserve`] made, only while it is still that folder, so nothing is ever
-/// deleted through a link that replaced it or the root.
-fn remove_made(dest: &Path) {
-    if still_made(dest) {
-        let _ = std::fs::remove_dir_all(dest);
+/// A `\\?\` path (a long or UNC path on Windows), which git and the UI can't take as is.
+fn verbatim(path: &Path) -> bool {
+    path.to_string_lossy().starts_with(r"\\?\")
+}
+
+/// The root path git and the UI get: its real path when that is a plain path, else the path as
+/// given (a long or UNC root on Windows). The folders' identities, not this path, are what
+/// later checks compare.
+fn plain_root(root: &Path) -> Option<PathBuf> {
+    if verbatim(root) {
+        return None;
+    }
+    let real = dunce::canonicalize(root).ok()?;
+    Some(if verbatim(&real) {
+        root.to_path_buf()
+    } else {
+        real
+    })
+}
+
+/// The folder [`reserve`] made, with its and the root's identities from when it was made.
+#[derive(Debug)]
+struct Made {
+    root: PathBuf,
+    path: PathBuf,
+    id: FolderId,
+    root_id: FolderId,
+}
+
+impl Made {
+    /// Whether the folder is still the one made, directly in the same root: neither has been
+    /// swapped for a link or another folder.
+    fn intact(&self) -> bool {
+        folder_id(&self.root).as_ref() == Some(&self.root_id)
+            && folder_id(&self.path).as_ref() == Some(&self.id)
+            // The physical parent (`..` of the folder itself, not of the path's text).
+            && (cfg!(not(unix)) || folder_id(&self.path.join("..")).as_ref() == Some(&self.root_id))
+    }
+
+    /// Removes the folder only while it is intact, checked just before; otherwise nothing is
+    /// touched, so no one else's folder is ever deleted.
+    fn remove(&self) -> bool {
+        self.intact() && std::fs::remove_dir_all(&self.path).is_ok()
     }
 }
 
@@ -589,12 +644,12 @@ fn root_invalid() -> CommandError {
     )
 }
 
-/// Makes the project's empty folder (and the root, if needed) and returns its real path, which
-/// every later step uses, so a root swapped for a link afterwards changes nothing.
-/// `create_dir` fails when the folder appeared in the meantime, so an existing folder is never
-/// reused. The root is checked again with its links resolved, before and after, and the new
-/// folder must be a plain folder directly in it; otherwise it is removed.
-fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<PathBuf, CommandError> {
+/// Makes the project's empty folder (and the root, if needed) under the root's real path, which
+/// every later step uses, and records both folders' identities. `create_dir` fails when the
+/// folder appeared in the meantime, so an existing folder is never reused. The root is checked
+/// again with its links resolved, before and after, and the new folder must be a plain folder
+/// directly in it; otherwise it is removed.
+fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<Made, CommandError> {
     let unavailable = || {
         err(
             "PROJECT.ROOT_UNAVAILABLE",
@@ -603,8 +658,9 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<PathBuf
     };
     validate_root(root, tamma_home)?;
     std::fs::create_dir_all(root).map_err(|_| unavailable())?;
-    let real_root = dunce::canonicalize(root).map_err(|_| unavailable())?;
+    let real_root = plain_root(root).ok_or_else(unavailable)?;
     validate_root(&real_root, tamma_home)?;
+    let root_id = folder_id(&real_root).ok_or_else(root_invalid)?;
     let dest = destination(&real_root, name)?;
     match std::fs::create_dir(&dest) {
         Ok(()) => {}
@@ -621,16 +677,26 @@ fn reserve(root: &Path, name: &str, tamma_home: Option<&Path>) -> Result<PathBuf
             ))
         }
     }
-    let inside = still_made(&dest)
-        && dest.parent() == Some(real_root.as_path())
-        && validate_root(root, tamma_home).is_ok()
-        && validate_root(&real_root, tamma_home).is_ok();
-    if !inside {
-        // `remove_dir` never follows a link, and only removes an empty folder.
-        let _ = std::fs::remove_dir(&dest);
+    let Some(id) = folder_id(&dest) else {
         return Err(root_invalid());
+    };
+    let made = Made {
+        root: real_root,
+        path: dest,
+        id,
+        root_id,
+    };
+    if made.intact()
+        && validate_root(root, tamma_home).is_ok()
+        && validate_root(&made.root, tamma_home).is_ok()
+    {
+        return Ok(made);
     }
-    Ok(dest)
+    // Only the empty folder just made, and only while it is still that folder.
+    if folder_id(&made.path).as_ref() == Some(&made.id) {
+        let _ = std::fs::remove_dir(&made.path);
+    }
+    Err(root_invalid())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -802,27 +868,30 @@ pub fn create_project(
     name: &str,
 ) -> Result<PathBuf, CommandError> {
     let name = validate_name(name)?;
-    let dest = reserve(root, &name, tamma_home)?;
-    if !still_made(&dest) {
-        return Err(root_invalid());
-    }
+    let made = reserve(root, &name, tamma_home)?;
     let mut cmd = git_command(
         git,
         env,
         &["init".into(), "--quiet".into(), "--template=".into()],
     );
-    cmd.current_dir(&dest);
+    cmd.current_dir(&made.path);
+    if !made.intact() {
+        return Err(root_invalid());
+    }
     let ok =
         crate::connectors::run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
             .is_ok_and(|out| out.status.success());
     if !ok {
-        remove_made(&dest);
+        made.remove();
         return Err(err(
             "GIT.INIT_FAILED",
             "git couldn't start a repository in the new folder",
         ));
     }
-    Ok(dest)
+    if !made.intact() {
+        return Err(root_invalid());
+    }
+    Ok(made.path.clone())
 }
 
 /// New project: makes the folder under the projects root and runs `git init`.
@@ -1255,16 +1324,10 @@ pub fn clone_project(
     if job.is_cancelled() {
         return Err(cancelled());
     }
-    let dest = reserve(root, url.name(), tamma_home)?;
+    let made = reserve(root, url.name(), tamma_home)?;
     let fail = |e: CommandError| {
-        remove_made(&dest);
+        made.remove();
         Err(e)
-    };
-    if !still_made(&dest) {
-        return fail(root_invalid());
-    }
-    let Some(parent) = dest.parent() else {
-        return fail(root_invalid());
     };
     let env = with_ssh_batch_mode(git, env);
     let mut cmd = git_command(
@@ -1277,12 +1340,17 @@ pub fn clone_project(
             "--no-recurse-submodules".into(),
             "--".into(),
             url.as_str().to_owned(),
-            dest.to_string_lossy().into_owned(),
+            made.path.to_string_lossy().into_owned(),
         ],
     );
-    cmd.current_dir(parent)
+    cmd.current_dir(&made.root)
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
+    // Checked right before git starts (the ssh lookup above can take seconds). A folder that
+    // is no longer ours is left alone.
+    if !made.intact() {
+        return Err(root_invalid());
+    }
     progress(ClonePhase::Connecting, None);
     let Ok(mut child) = spawn_git(&mut cmd) else {
         return fail(err(
@@ -1342,7 +1410,12 @@ pub fn clone_project(
     let (status, tail) = status;
     // A clone git finished is kept, even when Cancel or the timer came just after.
     if status.is_some_and(|s| s.success()) {
-        return Ok(dest.clone());
+        // Still ours after the clone, or an error that deletes nothing.
+        return if made.intact() {
+            Ok(made.path.clone())
+        } else {
+            Err(root_invalid())
+        };
     }
     if job.is_cancelled() {
         return fail(cancelled());
@@ -1672,12 +1745,44 @@ mod tests {
     }
 
     #[test]
+    fn git_and_the_ui_never_get_a_verbatim_windows_path() {
+        assert!(verbatim(Path::new(r"\\?\UNC\server\share\Projects")));
+        assert!(verbatim(Path::new(r"\\?\C:\Users\me\Projects")));
+        assert!(!verbatim(Path::new(r"\\server\share\Projects")));
+        assert!(!verbatim(Path::new("/home/me/Projects")));
+        assert_eq!(
+            plain_root(Path::new(r"\\?\UNC\server\share\Projects")),
+            None
+        );
+    }
+
+    /// A root longer than 260 characters keeps a plain path (dunce leaves it in `\\?\` form)
+    /// and is checked by identity, not by comparing paths.
+    #[cfg(windows)]
+    #[test]
+    fn a_long_windows_root_keeps_a_plain_path() {
+        let dir = tmp();
+        let mut root = dir.path().to_path_buf();
+        while root.as_os_str().len() < 300 {
+            root.push("projects-folder-part");
+        }
+        let made = reserve(&root, "app", None).unwrap();
+        assert!(!verbatim(&made.root) && !verbatim(&made.path));
+        assert!(made.intact());
+        let path = made.path.clone();
+        assert!(made.remove());
+        // The identity handles close with `made`.
+        drop(made);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn an_existing_folder_or_file_is_never_reused() {
         let dir = tmp();
         let root = dir.path().join("Projects");
         // The root is made when it doesn't exist yet.
         let made = reserve(&root, "app", None).unwrap();
-        assert!(made.is_dir());
+        assert!(made.path.is_dir());
         assert_eq!(
             destination(&root, "app").unwrap_err().code,
             "PROJECT.EXISTS"
@@ -2038,7 +2143,7 @@ mod tests {
             let ok = home.join("Mine");
             std::os::unix::fs::symlink(&real, &ok).unwrap();
             assert_eq!(
-                reserve(&ok, "app", None).unwrap(),
+                reserve(&ok, "app", None).unwrap().path,
                 dunce::canonicalize(&real).unwrap().join("app")
             );
             assert!(real.join("app").is_dir());
@@ -2069,30 +2174,61 @@ mod tests {
             std::fs::create_dir_all(&real).unwrap();
             let root = dir.path().join("Projects");
             std::os::unix::fs::symlink(&real, &root).unwrap();
-            let dest = reserve(&root, "app", None).unwrap();
-            assert_eq!(dest, dunce::canonicalize(&real).unwrap().join("app"));
-            assert!(still_made(&dest));
+            let made = reserve(&root, "app", None).unwrap();
+            let real_root = dunce::canonicalize(&real).unwrap();
+            assert_eq!(made.root, real_root);
+            assert_eq!(made.path, real_root.join("app"));
+            assert!(made.intact());
 
-            // The root swapped for a link to ~/.ssh afterwards: the real folder is still the
-            // one removed, never `~/.ssh/app`.
+            // The typed root swapped for a link to ~/.ssh afterwards: the real folder is
+            // still the one removed, never `~/.ssh/app`.
             let ssh = dir.path().join(".ssh");
             std::fs::create_dir_all(ssh.join("app")).unwrap();
             std::fs::write(ssh.join("app").join("id_ed25519"), b"key").unwrap();
             std::fs::remove_file(&root).unwrap();
             std::os::unix::fs::symlink(&ssh, &root).unwrap();
-            remove_made(&dest);
-            assert!(!dest.exists());
+            assert!(made.remove());
+            assert!(!made.path.exists());
             assert!(ssh.join("app").join("id_ed25519").exists());
+        }
 
-            // The project folder swapped for a link to a sibling: nothing runs in it or is
-            // removed through it.
-            let sibling = real.join("other");
+        #[test]
+        fn only_the_folder_tamma_made_is_ever_removed() {
+            let dir = tmp();
+            let root = dir.path().join("Projects");
+
+            // Replaced by a link to a sibling.
+            let made = reserve(&root, "app", None).unwrap();
+            let sibling = made.root.join("other");
             std::fs::create_dir_all(&sibling).unwrap();
             std::fs::write(sibling.join("keep"), b"x").unwrap();
-            std::os::unix::fs::symlink(&sibling, &dest).unwrap();
-            assert!(!still_made(&dest));
-            remove_made(&dest);
+            std::fs::remove_dir(&made.path).unwrap();
+            std::os::unix::fs::symlink(&sibling, &made.path).unwrap();
+            assert!(!made.intact());
+            assert!(!made.remove());
             assert!(sibling.join("keep").exists());
+
+            // Replaced by another real folder (someone's work) with the same name.
+            let made = reserve(&root, "notes", None).unwrap();
+            std::fs::remove_dir(&made.path).unwrap();
+            std::fs::create_dir(&made.path).unwrap();
+            std::fs::write(made.path.join("work.txt"), b"mine").unwrap();
+            assert!(!made.intact());
+            assert!(!made.remove());
+            assert!(made.path.join("work.txt").exists());
+
+            // The real root itself swapped for a link to ~/.ssh: nothing is removed.
+            let made = reserve(&root, "site", None).unwrap();
+            let ssh = dir.path().join(".ssh");
+            std::fs::create_dir_all(ssh.join("site")).unwrap();
+            std::fs::write(ssh.join("site").join("id_ed25519"), b"key").unwrap();
+            let moved = dir.path().join("Moved");
+            std::fs::rename(&made.root, &moved).unwrap();
+            std::os::unix::fs::symlink(&ssh, &made.root).unwrap();
+            assert!(!made.intact());
+            assert!(!made.remove());
+            assert!(ssh.join("site").join("id_ed25519").exists());
+            assert!(moved.join("site").is_dir());
         }
 
         #[test]
