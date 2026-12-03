@@ -61,6 +61,7 @@ pub mod plan_sources;
 pub mod pricing;
 pub mod probers;
 pub mod profiles;
+pub mod project_checks;
 pub mod registry;
 pub mod roles;
 pub mod session_usage;

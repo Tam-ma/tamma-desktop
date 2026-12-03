@@ -125,8 +125,32 @@ function approvalHint(value: unknown): PendingApproval["hint"] {
   }
 }
 
+/** One thing a project check runs that changed since it was pinned (#244). */
+export interface CheckChange {
+  /** `scripts.<name>`, a package.json field, or a project-relative file path. */
+  item: string;
+  kind: "added" | "removed" | "changed" | "unreadable";
+  /** A script's pinned text and its text now, when the change is to a script. */
+  before: string | null;
+  after: string | null;
+}
+
+function checkChanges(value: unknown): CheckChange[] {
+  const kinds = ["added", "removed", "changed", "unreadable"] as const;
+  return arr(value).flatMap((x) => {
+    const c = obj(x);
+    const kind = kinds.find((k) => k === c["kind"]);
+    const item = s(c["item"]);
+    if (!kind || !item) return [];
+    const text = (v: unknown) => (typeof v === "string" ? v : null);
+    return [{ item, kind, before: text(c["before"]), after: text(c["after"]) }];
+  });
+}
+
 export interface PendingApproval {
   hint?: { run: number; ask: number; refuse: number };
+  /** What the project check in this request runs that changed since it was pinned. */
+  checkChanges?: CheckChange[];
   turnId: string;
   requestId: string;
   toolName: string;
@@ -269,7 +293,8 @@ export function normalizeTurnPage(raw: unknown): TurnPage {
       const summary = editPreview ? editPreview.summaryPath : summarizeInput(req["input"]);
       const detail = formatApprovalInput(req["input"]) || summary;
       const hint = approvalHint(p["hint"]);
-      return [{ ...(hint ? { hint } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
+      const changes = checkChanges(p["check_changes"]);
+      return [{ ...(hint ? { hint } : {}), ...(changes.length ? { checkChanges: changes } : {}), turnId, requestId, toolName, summary, detail, expiresAt: nOrNull(p["expires_at_ms"]) }];
     }),
   };
 }

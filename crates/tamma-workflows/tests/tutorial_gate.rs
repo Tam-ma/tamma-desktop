@@ -746,6 +746,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
         dial: effective_dial_before,
         worktree_edits: true,
         commands: vec![vec!["npm".into(), "test".into()]],
+        ..Default::default()
     };
     let sample_calls = [
         ApprovalRequest {
@@ -816,6 +817,7 @@ fn v2_level_resolver_and_matcher_respect_the_tutorial_gate() {
         dial: effective_dial_after,
         worktree_edits: true,
         commands: vec![vec!["npm".into(), "test".into()]],
+        ..Default::default()
     };
     let (read_dec, _) = active_read_policy.decide_with_audit(
         "proj",

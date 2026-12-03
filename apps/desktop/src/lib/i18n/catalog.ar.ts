@@ -1003,6 +1003,11 @@ export const ar: Record<MessageKey, string> = {
   "approval.showLess": "عرض أقل",
   "approval.details": "التفاصيل",
   "approval.collapse": "طيّ",
+  "approval.checkChanged": "تغيّر ما يشغّله هذا الفحص منذ بدء التشغيل. «السماح مرة واحدة» يقبل هذه النسخة لبقية الدور.",
+  "approval.checkItem.added": "أُضيف {item}",
+  "approval.checkItem.removed": "أُزيل {item}",
+  "approval.checkItem.changed": "تغيّر {item}",
+  "approval.checkItem.unreadable": "تعذّر على Tamma قراءة {item}",
 
   "tasks.emptyTitle": "لا توجد مهام متصلة بعد",
   "tasks.emptyBody": "اربط Linear أو GitHub أو Jira في الموصّلات لمزامنة المهام هنا.",

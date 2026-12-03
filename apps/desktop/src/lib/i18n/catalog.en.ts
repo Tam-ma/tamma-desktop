@@ -1002,6 +1002,11 @@ export const en = {
   "approval.showLess": "Show less",
   "approval.details": "Details",
   "approval.collapse": "Collapse",
+  "approval.checkChanged": "What this check runs changed since the run started. Allow once accepts this version for the rest of the turn.",
+  "approval.checkItem.added": "{item} was added",
+  "approval.checkItem.removed": "{item} was removed",
+  "approval.checkItem.changed": "{item} changed",
+  "approval.checkItem.unreadable": "Tamma could not read {item}",
 
   "tasks.emptyTitle": "No issues connected yet",
   "tasks.emptyBody": "Connect Linear, GitHub, or Jira in Connectors to sync issues here.",

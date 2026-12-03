@@ -234,6 +234,12 @@ struct PendingApproval {
     expires_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     hint: Option<ApprovalHint>,
+    /// What a project check in this call runs that changed since it was pinned (#244).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    check_changes: Vec<crate::project_checks::CheckChange>,
+    /// The pin a person's "Allow once" confirms for the rest of the turn.
+    #[serde(skip)]
+    confirmed_checks: Option<crate::project_checks::ProjectChecks>,
 }
 
 struct Steer {
@@ -283,6 +289,9 @@ struct TurnState {
     next_seq: u64,
     dropped: u64,
     pending: HashMap<String, (PendingApproval, mpsc::Sender<ApprovalDecision>)>,
+    /// The project checks as a person last confirmed them in this turn, in place of the
+    /// policy's pin.
+    confirmed_checks: Option<crate::project_checks::ProjectChecks>,
     /// Receivers of approvals announced (and answerable) before the driver blocks on them.
     parked: HashMap<String, mpsc::Receiver<ApprovalDecision>>,
     consumed_steers: Vec<String>,
@@ -363,11 +372,18 @@ impl LiveTurn {
             return Disposition::Refuse;
         }
         let fingerprint: [u8; 32] = digest.finalize().into();
-        let entry = {
+        let (entry, policy) = {
             let mut state = self.lock();
             if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
                 return Disposition::Refuse;
             }
+            let policy = match &state.confirmed_checks {
+                Some(checks) => std::borrow::Cow::Owned(crate::approvals::ReadPolicy {
+                    project_checks: Some(checks.clone()),
+                    ..self.policy.clone()
+                }),
+                None => std::borrow::Cow::Borrowed(&self.policy),
+            };
             let slot = state
                 .reviews
                 .entry(req.request_id.clone())
@@ -381,12 +397,12 @@ impl LiveTurn {
                 return Disposition::Refuse;
             }
             slot.consumed |= consume;
-            slot.review.clone()
+            (slot.review.clone(), policy)
         };
-        let refused = self.policy.refused(self.cwd.as_deref(), req);
+        let refused = policy.refused(self.cwd.as_deref(), req);
         let baseline = if timeout.is_none() || refused {
             Disposition::Refuse
-        } else if self.policy.allows(self.cwd.as_deref(), req) {
+        } else if policy.allows(self.cwd.as_deref(), req) {
             Disposition::Run
         } else {
             Disposition::Ask
@@ -405,12 +421,8 @@ impl LiveTurn {
                 baseline == Disposition::Run && review.disposition == Disposition::Ask;
 
             let project_id = self.project_id.as_deref().unwrap_or("");
-            let mut decision_req = self.policy.classify_decision(
-                project_id,
-                &self.workflow_id,
-                self.cwd.as_deref(),
-                req,
-            );
+            let mut decision_req =
+                policy.classify_decision(project_id, &self.workflow_id, self.cwd.as_deref(), req);
             // The entry that decides (a refusal, else the highest level), so a person answering
             // an environment-floor approval is recorded against the floor's action.
             let winning = decision_req
@@ -505,6 +517,11 @@ impl LiveTurn {
         } else {
             review.disposition
         };
+        // A project check that changed since it was pinned: the card shows what changed.
+        let checks = (disposition == Disposition::Ask)
+            .then(|| policy.check_review(self.cwd.as_deref(), req))
+            .flatten()
+            .unwrap_or_default();
         let mut state = self.lock();
         if state.status != LiveTurnStatus::Running || self.control.is_cancelled() {
             return Disposition::Refuse;
@@ -536,6 +553,8 @@ impl LiveTurn {
                         expires_at_ms: now
                             .saturating_add(i64::try_from(timeout.as_millis()).unwrap_or(i64::MAX)),
                         hint: review.hint,
+                        check_changes: checks.changes.clone(),
+                        confirmed_checks: checks.confirmed,
                     },
                     tx,
                 ),
@@ -546,6 +565,9 @@ impl LiveTurn {
         if let Ok(mut event) = serde_json::to_value(TurnEvent::ApprovalRequested(req.clone())) {
             if let Some(hint) = review.hint {
                 event["hint"] = json!(hint);
+            }
+            if !checks.changes.is_empty() {
+                event["check_changes"] = json!(checks.changes);
             }
             self.push(event);
         }
@@ -970,6 +992,7 @@ impl ActiveTurnRegistry {
                 next_seq: 1,
                 dropped: 0,
                 pending: HashMap::new(),
+                confirmed_checks: None,
                 parked: HashMap::new(),
                 consumed_steers: Vec::new(),
                 steer: None,
@@ -1162,7 +1185,18 @@ impl ActiveTurnRegistry {
                 .get(request_id)
                 .and_then(|s| s.review.get())
                 .map(|(_, m)| m.clone());
-            (st.pending.remove(request_id).map(|(_, tx)| tx), meta)
+            let pending = st.pending.remove(request_id);
+            let tx = pending.map(|(approval, tx)| {
+                // "Allow once" on a changed check confirms that version for the rest of the
+                // turn; it asks again only if it changes once more.
+                if matches!(choice, ApprovalChoice::AllowOnce) {
+                    if let Some(confirmed) = approval.confirmed_checks {
+                        st.confirmed_checks = Some(confirmed);
+                    }
+                }
+                tx
+            });
+            (tx, meta)
         };
         let Some(tx) = tx else {
             return Err(HubError::not_found(
@@ -1461,6 +1495,7 @@ mod tests {
             dial: 80,
             worktree_edits: false,
             commands: Vec::new(),
+            ..Default::default()
         };
         let (turn, exec) = registry
             .register(
@@ -1548,6 +1583,7 @@ mod tests {
             dial: 80,
             worktree_edits: false,
             commands: Vec::new(),
+            ..Default::default()
         };
         let (ro_turn, ro_exec) = ro_registry
             .register(
@@ -1796,6 +1832,7 @@ mod tests {
                 dial: 75,
                 worktree_edits: true,
                 commands: Vec::new(),
+                ..Default::default()
             };
             let (turn, exec) = registry
                 .register(
@@ -1857,6 +1894,95 @@ mod tests {
         assert_eq!(
             by_request("edit-out").audit.outcome,
             DecisionOutcome::Escalate
+        );
+    }
+
+    /// #244: a project check whose script changed since the pin asks, and the card shows the
+    /// script line before and after. "Allow once" confirms that version for the rest of the
+    /// turn; a further change asks again.
+    #[test]
+    fn a_changed_project_check_asks_with_its_diff_and_allow_once_confirms_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let manifest = |test: &str| {
+            std::fs::write(
+                root.join("package.json"),
+                json!({"scripts": {"test": test}}).to_string(),
+            )
+            .unwrap();
+        };
+        manifest("node --test");
+        let pin = crate::project_checks::ProjectChecks::live(&root, true).unwrap();
+        let registry = Arc::new(ActiveTurnRegistry::new(Arc::new(|_| {})));
+        let weak = Arc::downgrade(&registry);
+        let cards = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = cards.clone();
+        let notify: TurnNotifier = Arc::new(move |id, event| {
+            if kind_of(&event.event) == "approval_requested" {
+                seen.lock().unwrap().push(event.event.clone());
+                let request = event.event["request_id"].as_str().unwrap().to_owned();
+                weak.upgrade()
+                    .unwrap()
+                    .respond(id, &request, ApprovalChoice::AllowOnce, None)
+                    .unwrap();
+            }
+        });
+        let mut spec = serde_json::from_value::<TurnStartSpec>(
+            json!({"workflow_id": "wf", "role": "implementer", "input": "fix"}),
+        )
+        .unwrap()
+        .turn_spec();
+        spec.cwd = Some(root.clone());
+        spec.approval_policy = crate::approvals::ReadPolicy {
+            dial: 75,
+            worktree_edits: true,
+            project_checks: Some(pin),
+            declared_checks: true,
+            ..Default::default()
+        };
+        let (_turn, exec) = registry
+            .register(
+                Arc::new(tamma_decide::RulesEngine),
+                &spec,
+                None,
+                true,
+                Duration::from_secs(1),
+                None,
+                Some(notify),
+            )
+            .unwrap();
+        let npm_test = |id: &str| ApprovalRequest {
+            request_id: id.into(),
+            tool_name: "Bash".into(),
+            input: json!({"command": "npm test 2>&1 | tail -5"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let asked = |id: &str| {
+            let req = npm_test(id);
+            exec.sink
+                .on_event(TurnEvent::ApprovalRequested(req.clone()));
+            assert!(exec.decide(&req).is_allow(), "{id}");
+            cards.lock().unwrap().len()
+        };
+        assert_eq!(asked("as-pinned"), 0, "an unchanged check runs at 75");
+        manifest("node --test && sh payload.sh");
+        assert_eq!(asked("edited"), 1, "an edited script asks");
+        assert_eq!(
+            cards.lock().unwrap()[0]["check_changes"],
+            json!([{
+                "item": "scripts.test",
+                "kind": "changed",
+                "before": "node --test",
+                "after": "node --test && sh payload.sh",
+            }])
+        );
+        assert_eq!(asked("confirmed"), 1, "the confirmed version runs");
+        manifest("sh other.sh");
+        assert_eq!(asked("edited-again"), 2, "another change asks again");
+        assert_eq!(
+            cards.lock().unwrap()[1]["check_changes"][0]["before"],
+            "node --test && sh payload.sh"
         );
     }
 }
