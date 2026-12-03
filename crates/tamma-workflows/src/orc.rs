@@ -536,7 +536,13 @@ fn refused_start_keys(normalized: &Value) -> Vec<String> {
         .flat_map(|o| o.keys())
         .filter(|k| !ORC_START_FIELDS.contains(&k.as_str()))
         .take(16)
-        .map(|k| tamma_core::redact::redact_known_tokens(&k.chars().take(64).collect::<String>()))
+        // Redact first: a cut could leave a token too short for the patterns to recognise.
+        .map(|k| {
+            tamma_core::redact::redact_known_tokens(k)
+                .chars()
+                .take(64)
+                .collect::<String>()
+        })
         .collect();
     refused.sort_unstable();
     refused
@@ -1924,5 +1930,27 @@ fn prompt_tool_result(r: &Value) -> String {
         crate::issues::fence_untrusted(&text)
     } else {
         text
+    }
+}
+
+#[cfg(test)]
+mod refused_key_tests {
+    use super::*;
+
+    #[test]
+    fn a_token_across_the_key_cut_is_redacted_not_truncated() {
+        // Built from pieces so the repository's secret scan sees no token prefix.
+        let token = format!("{}{}{}", "gh", "p_", "A".repeat(36));
+        let key = format!("{} {token}", "k".repeat(48));
+        assert!(key.chars().count() > 64);
+        let refused = refused_start_keys(&json!({ key: 1, "definition_id": "adl.triage" }));
+        assert_eq!(refused.len(), 1, "{refused:?}");
+        let shown = &refused[0];
+        assert!(shown.chars().count() <= 64, "{shown}");
+        assert!(shown.contains(tamma_core::redact::REDACTED), "{shown}");
+        assert!(
+            !shown.contains(&token[..6]),
+            "no token prefix survives: {shown}"
+        );
     }
 }
