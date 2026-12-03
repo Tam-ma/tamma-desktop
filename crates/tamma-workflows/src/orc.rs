@@ -406,6 +406,12 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
     ),
 ];
 
+/// Jev as a reasoning step (benchmark setups): listed and callable only when the project sets
+/// `project.jev_reasoning = true`, and answered only with Fast decisions consent and a key.
+const JEV_DECIDE: &str = "jev.decide";
+const JEV_REASONING_KEY: &str = "jev_reasoning";
+const JEV_DECIDE_DESCRIPTION: &str = "Ask Jev, a fast decision model, an abstract question and get its answer. Never include paths, file, repository or issue names, issue text, links or secrets: describe the situation in general terms. Args: question; optional context; optional options ({\"short_id\": \"abstract description\"}, 2-8; without options it is a yes/no question). If it fails, carry on without it.";
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ChatParams {
@@ -843,6 +849,9 @@ impl Workflows {
             for (name, action, _, description) in TOOLS {
                 out.push_str(&format!("- {name}: {description}{}\n", action.map(|a| format!(" [governed by {a}]")).unwrap_or_default()));
             }
+            if configured[JEV_REASONING_KEY] == true {
+                out.push_str(&format!("- {JEV_DECIDE}: {JEV_DECIDE_DESCRIPTION}\n"));
+            }
             out.push_str("Recent context (oldest first):\n");
             let mut stmt = c.prepare(
                 "SELECT channel, kind, body, state FROM (SELECT seq, channel, kind, body, state FROM orc_messages
@@ -979,6 +988,47 @@ impl Workflows {
             }))
     }
 
+    /// `project.jev_reasoning`: the per-project switch for the `jev.decide` tool (off by default).
+    fn jev_reasoning_enabled(&self, root: Option<&(String, String)>) -> bool {
+        let (Some((_, path)), Some(resolve)) =
+            (root, crate::service::lock(&self.project_config).clone())
+        else {
+            return false;
+        };
+        resolve(Path::new(path)).is_ok_and(|config| config[JEV_REASONING_KEY] == true)
+    }
+
+    /// `jev.decide`: sends the model's abstract question to Jev (Fast decisions) and returns
+    /// its answer. Any failure is a typed error the model reads before carrying on without it.
+    fn orc_jev_decide(
+        &self,
+        project: &str,
+        call: &ToolCall,
+        chat: &ChatRequest,
+        root: Option<&(String, String)>,
+    ) -> Value {
+        let outcome = if self.jev_reasoning_enabled(root) {
+            tamma_decide::ReasoningRequest::parse(call.args.clone()).and_then(|request| {
+                let usage = tamma_decide::UsageScope {
+                    project_id: Some(project.to_owned()),
+                    run_id: chat.run_id.clone(),
+                };
+                self.cfg.ports.decisions.reason(&request, &usage)
+            })
+        } else {
+            Err(tamma_decide::ReasoningError::Disabled)
+        };
+        match outcome {
+            Ok(answer) => json!({"tool": JEV_DECIDE, "status": "completed", "result": answer}),
+            Err(tamma_decide::ReasoningError::Disabled) => {
+                json!({"tool": JEV_DECIDE, "status": "denied", "error": "jev.disabled", "reason": "not in the orchestrator toolset"})
+            }
+            Err(e) => {
+                json!({"tool": JEV_DECIDE, "status": "failed", "error": e.code(), "reason": format!("{e}. Continue without Jev.")})
+            }
+        }
+    }
+
     fn orc_tool(
         &self,
         orc_id: &str,
@@ -988,6 +1038,9 @@ impl Workflows {
         cloud_enabled: bool,
         root: Option<&(String, String)>,
     ) -> Value {
+        if call.tool == JEV_DECIDE {
+            return self.orc_jev_decide(project, call, chat, root);
+        }
         if let Some(tool) = crate::tools::builtin_tool(&call.tool) {
             return self.orc_builtin_tool(orc_id, project, tool, call);
         }

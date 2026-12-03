@@ -17,8 +17,9 @@ use tamma_connectors::{
 };
 use tamma_core::{ErrorCode, EventType, NewEvent};
 use tamma_decide::{
-    DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation, JevEngine, RulesEngine,
-    DECISION_EVALUATED, DEFAULT_NOUL_CERTAINTY,
+    DecisionEngine, DecisionMode, DecisionPoint, DecisionState, Evaluation, JevEngine,
+    ReasoningAnswer, ReasoningError, ReasoningRequest, RulesEngine, DECISION_EVALUATED,
+    DEFAULT_NOUL_CERTAINTY,
 };
 use tamma_store::{AppendRequest, Store};
 
@@ -150,7 +151,7 @@ impl DecisionService {
         let outcome = JevEngine::check_key(&secret, self.transport.as_ref());
         Ok((outcome.is_valid(), outcome.as_str()))
     }
-    fn record(&self, point: &DecisionPoint, e: &Evaluation) -> bool {
+    fn record(&self, point: &DecisionPoint, e: &Evaluation, usage: &UsageRow<'_>) -> bool {
         let correlation = point.correlation_id.unwrap_or_else(uuid::Uuid::now_v7);
         let event = |name: &str, payload: Value| {
             let mut event =
@@ -166,17 +167,32 @@ impl DecisionService {
             events.push(event(tamma_providers::events::TURN_COMPLETED,json!({"accountId":"TypeSafe/Jev","model":e.model,"usage":{"input_tokens":e.input_tokens,"output_tokens":e.output_tokens.unwrap_or(0),"cost_usd":e.cost_usd}})));
             events.push(event(
                 tamma_providers::events::TURN_USAGE_RECORDED,
-                json!(decision_usage_record(&self.pricing, correlation, e)),
+                json!(decision_usage_record(&self.pricing, correlation, e, usage)),
             ));
         }
         self.store.append(AppendRequest::events(events)).is_ok()
     }
 }
-/// The usage record for one fast decision, priced like any other turn.
+/// Who a Jev call's usage row belongs to: fixed fast decisions (`decisions`) or the
+/// orchestrator's reasoning step (`jev`, with its project and run).
+pub(crate) struct UsageRow<'a> {
+    pub role: &'static str,
+    pub scope: &'a tamma_decide::UsageScope,
+}
+const FAST_DECISIONS: UsageRow<'static> = UsageRow {
+    role: "decisions",
+    scope: &tamma_decide::UsageScope {
+        project_id: None,
+        run_id: None,
+    },
+};
+
+/// The usage record for one Jev call, priced like any other turn.
 pub(crate) fn decision_usage_record(
     pricing: &tamma_providers::pricing::Pricing,
     correlation: uuid::Uuid,
     e: &Evaluation,
+    usage: &UsageRow<'_>,
 ) -> tamma_providers::turn_usage::TurnUsageRecord {
     use tamma_providers::turn_usage::{
         price_turn, ModelSource, TokenCount, TurnFacts, TurnTokens, UsageSource,
@@ -197,9 +213,9 @@ pub(crate) fn decision_usage_record(
         TurnFacts {
             turn_id: format!("decision:{correlation}:{}", e.inputs_hash),
             at_ms: now,
-            project_id: None,
-            run_id: None,
-            role: "decisions".into(),
+            project_id: usage.scope.project_id.clone(),
+            run_id: usage.scope.run_id.clone(),
+            role: usage.role.into(),
             agent_id: "jev".into(),
             account_id: "TypeSafe/Jev".into(),
             provider: "typesafe".into(),
@@ -223,6 +239,30 @@ pub(crate) fn decision_usage_record(
 }
 
 impl DecisionEngine for DecisionService {
+    fn reason(
+        &self,
+        request: &ReasoningRequest,
+        usage: &tamma_decide::UsageScope,
+    ) -> Result<ReasoningAnswer, ReasoningError> {
+        let start = std::time::Instant::now();
+        if !self.has_consent() {
+            return Err(ReasoningError::NoConsent);
+        }
+        let engine = JevEngine::gated(true, self.cached_key(), self.transport.clone())
+            .ok_or(ReasoningError::NoKey)?;
+        let mut point = request.point();
+        point.correlation_id = Some(uuid::Uuid::now_v7());
+        let result = engine.evaluate_since(&point, &request.state(), start);
+        let row = UsageRow {
+            role: "jev",
+            scope: usage,
+        };
+        if !self.record(&point, &result, &row) {
+            tracing::warn!("decision ledger unavailable");
+            return Err(ReasoningError::Unavailable("ledger_unavailable".into()));
+        }
+        request.answer(&result)
+    }
     fn decision_module_act_enabled(&self) -> bool {
         self.settings().is_some_and(|s| s.consent && s.act_enabled) && self.cached_key().is_some()
     }
@@ -306,7 +346,7 @@ impl DecisionEngine for DecisionService {
             }
         };
         result.latency_ms = start.elapsed().as_millis() as u64;
-        if !self.record(&effective, &result) {
+        if !self.record(&effective, &result, &FAST_DECISIONS) {
             tracing::warn!("decision ledger unavailable");
             result.chosen_action = "baseline".into();
             result.engine = "rules".into();
@@ -526,6 +566,101 @@ mod tests {
         assert_eq!(wire.requests().len(), 3);
         assert_eq!(wire.requests()[1].method, "GET");
         assert_eq!(wire.requests()[1].url, "https://api.typesafe.ai/v1/models");
+    }
+
+    #[test]
+    fn reasoning_records_a_jev_usage_row_for_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = StateRoot::open(dir.path()).unwrap();
+        let store = Store::open(&root, Default::default()).unwrap();
+        let config = DaemonConfig::new(root);
+        let wire = Arc::new(Scripted::new());
+        let mut service = DecisionService::new(&config, store.clone());
+        service.vault = Arc::new(MemoryVault::default());
+        service.transport = wire.clone();
+        let catalog = Arc::new(
+            tamma_threads::Threads::open(config.threads.clone(), tamma_threads::null_sink())
+                .unwrap(),
+        );
+        service.attach_catalog(&catalog);
+        let request = ReasoningRequest::parse(
+            json!({"question": "A step failed twice the same way. Retry once more?"}),
+        )
+        .unwrap();
+        let scope = tamma_decide::UsageScope {
+            project_id: Some("shop".into()),
+            run_id: Some("wf-7".into()),
+        };
+
+        // No consent, then no key: typed errors and nothing sent.
+        assert_eq!(
+            service.reason(&request, &scope),
+            Err(ReasoningError::NoConsent)
+        );
+        catalog
+            .call(
+                "config.set_local",
+                "test",
+                json!({"path": "decisions.consent", "value": true}),
+            )
+            .unwrap();
+        service.initialize();
+        assert_eq!(service.reason(&request, &scope), Err(ReasoningError::NoKey));
+        assert!(wire.requests().is_empty());
+
+        service
+            .update(Some(Secret::new("ts_test_fake_key_9942").unwrap()))
+            .unwrap();
+        wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({
+            "answers": {"answer": {"type": "noul", "noul": 0.2}},
+            "model": "jev-1.14.0", "usage": {"input_tokens": 300, "output_tokens": 5}}),
+            ),
+        );
+        let answer = service.reason(&request, &scope).unwrap();
+        assert_eq!(answer.yes, Some(0.2));
+        assert_eq!(wire.requests().len(), 1);
+
+        let events = store
+            .read_page(&tamma_store::EventQuery::after(Seq::ZERO))
+            .unwrap()
+            .events;
+        let record = events.last().unwrap();
+        assert_eq!(
+            record.event_type.as_str(),
+            tamma_providers::events::TURN_USAGE_RECORDED
+        );
+        let row: tamma_providers::turn_usage::TurnUsageRecord =
+            serde_json::from_value(record.payload.clone()).unwrap();
+        assert_eq!(row.role, "jev");
+        assert_eq!(row.run_id.as_deref(), Some("wf-7"));
+        assert_eq!(row.project_id.as_deref(), Some("shop"));
+        assert_eq!(row.tokens.input.get(), Some(300));
+        assert_eq!(row.tokens.output.get(), Some(5));
+        assert!(row.equivalent_cost_micros.is_some_and(|c| c > 0));
+        // Per-run totals pick the row up under the `jev` role.
+        use tamma_providers::turn_usage::{summarize, GroupBy, TotalsFilter};
+        let filter = TotalsFilter {
+            run_id: Some("wf-7".into()),
+            ..TotalsFilter::default()
+        };
+        let totals = summarize([&row], &filter, &[GroupBy::Role]);
+        let jev = &totals.groups[&GroupBy::Role][0];
+        assert_eq!((jev.key.as_str(), jev.turns), ("jev", 1));
+        assert_eq!(
+            jev.equivalent_cost_micros,
+            totals.total.equivalent_cost_micros
+        );
+        // The question text stays out of the ledger.
+        assert!(
+            !json!(events.iter().map(|e| &e.payload).collect::<Vec<_>>())
+                .to_string()
+                .contains("Retry once more")
+        );
     }
 
     #[test]

@@ -565,6 +565,8 @@ pub enum DecisionState {
     FailureTriage(FailureTriageState),
     Notification(NotificationState),
     Module(ModuleDecisionState),
+    /// An orchestrator reasoning request; its abstract text travels in the question.
+    Reasoning(crate::ReasoningState),
 }
 
 #[cfg(test)]
