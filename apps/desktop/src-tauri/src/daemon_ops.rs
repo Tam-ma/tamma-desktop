@@ -750,6 +750,9 @@ pub enum DaemonOp {
     // -- D9-4 thread tree, config studio, legacy import -------------------------
     ProjectAdd {
         drop_token: Option<String>,
+        /// A folder path the person typed or pasted, used instead of the dialog.
+        #[serde(default)]
+        path: Option<TypedFolderPath>,
     },
     ProjectRename {
         project_id: String,
@@ -1230,6 +1233,63 @@ impl std::fmt::Debug for AccountEnvValue {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("AccountEnvValue([REDACTED])")
     }
+}
+
+/// A folder path typed or pasted in Add project. `Debug` never prints it.
+#[derive(Clone, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct TypedFolderPath(pub(crate) String);
+
+impl std::fmt::Debug for TypedFolderPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TypedFolderPath([REDACTED])")
+    }
+}
+
+/// Turns a typed or pasted folder path into the path the folder dialog would have returned:
+/// surrounding whitespace and one pair of quotes are dropped and a leading `~` is the home
+/// folder. A relative path is refused. The daemon then checks it exactly as a picked folder.
+/// No error repeats the path.
+pub fn typed_folder(
+    raw: &str,
+    home: Option<&std::path::Path>,
+) -> Result<std::path::PathBuf, CommandError> {
+    let fail = |code: &str, message: &str| CommandError {
+        code: code.into(),
+        message: message.into(),
+    };
+    let mut p = raw.trim();
+    for q in ['"', '\'', '`'] {
+        if p.len() >= 2 && p.starts_with(q) && p.ends_with(q) {
+            p = p[1..p.len() - 1].trim();
+            break;
+        }
+    }
+    if p.is_empty() {
+        return Err(fail("PROJECT.PATH_EMPTY", "Type or paste a folder path"));
+    }
+    if p.len() > MAX_PATH || p.chars().any(char::is_control) {
+        return Err(fail("PROJECT.PATH_INVALID", "That folder path isn't valid"));
+    }
+    let path = match p.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with(['/', '\\']) => {
+            let home = home.ok_or_else(|| {
+                fail(
+                    "PROJECT.PATH_INVALID",
+                    "Tamma couldn't find your home folder",
+                )
+            })?;
+            home.join(rest.trim_start_matches(['/', '\\']))
+        }
+        _ => std::path::PathBuf::from(p),
+    };
+    if !path.is_absolute() {
+        return Err(fail(
+            "PROJECT.PATH_RELATIVE",
+            "Type the folder's full path, starting from / or ~, not a relative path",
+        ));
+    }
+    Ok(path)
 }
 
 /// A sign-in code pasted in Settings. `Debug` never prints it, and no error repeats it.
@@ -2691,7 +2751,14 @@ pub fn plan(op: &DaemonOp) -> Result<(&'static str, Value), CommandError> {
             put(&mut m, "estimated_input_tokens", *estimated_input_tokens);
             "provider.routing.simulate"
         }
-        DaemonOp::ProjectAdd { .. } => "project.add",
+        DaemonOp::ProjectAdd { drop_token, path } => {
+            if drop_token.is_some() && path.is_some() {
+                return Err(bad(
+                    "Add a project from a dropped folder or a typed path, not both",
+                ));
+            }
+            "project.add"
+        }
         DaemonOp::ProjectRename { project_id, name } => {
             m.insert("project_id".into(), json!(id("project_id", project_id)?));
             m.insert("name".into(), json!(text("name", name, 200)?));
@@ -3809,14 +3876,20 @@ pub async fn daemon_call(
     run_daemon_op(
         &op,
         || async {
+            use tauri::Manager;
             if let DaemonOp::ProjectAdd {
                 drop_token: Some(token),
+                ..
             } = &op
             {
-                use tauri::Manager;
                 Ok(app
                     .state::<crate::ipc::BridgeState>()
                     .take_dropped_folder(token))
+            } else if let DaemonOp::ProjectAdd {
+                path: Some(typed), ..
+            } = &op
+            {
+                typed_folder(&typed.0, app.path().home_dir().ok().as_deref()).map(Some)
             } else {
                 pick_folder_with_plugin(&app, None).await
             }
@@ -5116,7 +5189,10 @@ mod tests {
         let mut called_with: Option<(&'static str, Value)> = None;
 
         let result = run_daemon_op(
-            &DaemonOp::ProjectAdd { drop_token: None },
+            &DaemonOp::ProjectAdd {
+                drop_token: None,
+                path: None,
+            },
             || async move { Ok(Some(picked_for_closure)) },
             |method, params| {
                 called_with = Some((method, params.clone()));
@@ -5143,7 +5219,10 @@ mod tests {
         let mut called = false;
 
         let result = run_daemon_op(
-            &DaemonOp::ProjectAdd { drop_token: None },
+            &DaemonOp::ProjectAdd {
+                drop_token: None,
+                path: None,
+            },
             || async { Ok(None) },
             |_method, _params| {
                 called = true;
@@ -5162,7 +5241,10 @@ mod tests {
         let mut called = false;
 
         let err = run_daemon_op(
-            &DaemonOp::ProjectAdd { drop_token: None },
+            &DaemonOp::ProjectAdd {
+                drop_token: None,
+                path: None,
+            },
             || async {
                 Err(CommandError {
                     code: "DIALOG.CLOSED".into(),
@@ -5179,6 +5261,87 @@ mod tests {
 
         assert!(!called, "picker error must not call project.add");
         assert_eq!(err.code, "DIALOG.CLOSED");
+    }
+
+    #[test]
+    fn typed_folder_trims_quotes_expands_home_and_refuses_relative_paths() {
+        let home = std::env::temp_dir().join("home-for-typed-folder");
+        let abs = std::env::temp_dir().join("my repo");
+        let abs_s = abs.to_str().unwrap();
+        // A pasted path keeps working with whitespace and quotes around it.
+        for raw in [
+            abs_s.to_owned(),
+            format!("  {abs_s}\n"),
+            format!("\"{abs_s}\""),
+            format!(" '{abs_s}' "),
+        ] {
+            assert_eq!(typed_folder(&raw, Some(&home)).unwrap(), abs, "{raw:?}");
+        }
+        assert_eq!(typed_folder("~", Some(&home)).unwrap(), home);
+        assert_eq!(
+            typed_folder("\"~/code/app\"", Some(&home)).unwrap(),
+            home.join("code/app")
+        );
+        for (raw, code) in [
+            ("code/app", "PROJECT.PATH_RELATIVE"),
+            ("./app", "PROJECT.PATH_RELATIVE"),
+            ("~someone/app", "PROJECT.PATH_RELATIVE"),
+            ("  \"\"  ", "PROJECT.PATH_EMPTY"),
+            ("/a\u{7}b", "PROJECT.PATH_INVALID"),
+        ] {
+            let err = typed_folder(raw, Some(&home)).unwrap_err();
+            assert_eq!(err.code, code, "{raw:?}");
+            assert!(
+                !err.message.contains("app"),
+                "an error never repeats the path"
+            );
+        }
+        assert_eq!(
+            typed_folder("~/app", None).unwrap_err().code,
+            "PROJECT.PATH_INVALID"
+        );
+        assert_eq!(
+            format!("{:?}", TypedFolderPath("/secret/place".into())),
+            "TypedFolderPath([REDACTED])"
+        );
+    }
+
+    #[test]
+    fn project_add_takes_a_dropped_folder_or_a_typed_path_not_both() {
+        let typed = op(json!({"op":"project_add","path":"/tmp/repo"})).unwrap();
+        assert_eq!(plan(&typed).unwrap().0, "project.add");
+        let both = op(json!({"op":"project_add","path":"/tmp/repo","drop_token":"t"})).unwrap();
+        assert!(plan(&both).is_err());
+    }
+
+    #[tokio::test]
+    async fn project_add_sends_a_typed_path_like_a_picked_one() {
+        let repo = std::env::temp_dir().join("demo-repo");
+        let typed = DaemonOp::ProjectAdd {
+            drop_token: None,
+            path: Some(TypedFolderPath(format!("'{}'", repo.display()))),
+        };
+        let mut sent = Value::Null;
+        run_daemon_op(
+            &typed,
+            || async {
+                let DaemonOp::ProjectAdd {
+                    path: Some(raw), ..
+                } = &typed
+                else {
+                    unreachable!()
+                };
+                typed_folder(&raw.0, None).map(Some)
+            },
+            |method, params| {
+                assert_eq!(method, "project.add");
+                sent = params.clone();
+                async { Ok(json!({"project_id":"p"})) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["path"], json!(repo));
     }
 
     #[test]

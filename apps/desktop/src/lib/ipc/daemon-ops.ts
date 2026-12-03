@@ -171,7 +171,7 @@ export type DaemonOp =
   // D9-4
   | { op: "thread_list"; project_id?: string; limit?: number }
   | { op: "thread_tree"; thread_id: string }
-  | { op: "project_add"; drop_token?: string }
+  | { op: "project_add"; drop_token?: string; path?: string }
   | { op: "project_remove"; project_id:string }
   | { op: "project_rename"; project_id:string; name:string }
   | { op: "repo_hygiene_status"; project_id: string }
