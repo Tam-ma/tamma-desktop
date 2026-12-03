@@ -110,6 +110,53 @@ pub struct StageInputs {
     pub cause_unknown: bool,
     pub round: u32,
     pub is_bug: bool,
+    /// The document written so far (the one a change asked at approval applies to).
+    pub document: Option<String>,
+    /// Why the last attempt of this stage was sent back (it is told before it tries again).
+    pub retry_note: Option<String>,
+    /// The earlier request in the same thread that stopped before it was approved (a short
+    /// follow-up message starts a new run: it keeps what the earlier one settled).
+    pub earlier: Option<Earlier>,
+}
+
+/// What an earlier requirements run in the same thread left (local data only).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Earlier {
+    pub run_id: String,
+    pub request: String,
+    /// Its questions with the person's answers ([`qa_text`]); empty when none.
+    pub qa: String,
+    /// The points it left open.
+    pub open_points: Vec<String>,
+    /// Its document draft, when it wrote one.
+    pub document: Option<String>,
+}
+
+impl Earlier {
+    /// The earlier run as a prompt section, given as data.
+    pub fn text(&self) -> String {
+        let mut body = format!("Its request: {}\n", self.request.trim());
+        if !self.qa.trim().is_empty() {
+            body.push_str("The questions it asked and the person's answers:\n");
+            body.push_str(self.qa.trim_end());
+            body.push('\n');
+        }
+        if !self.open_points.is_empty() {
+            body.push_str("The points it left open (only the person settles them):\n");
+            for p in &self.open_points {
+                body.push_str(&format!("- {p}\n"));
+            }
+        }
+        if let Some(doc) = &self.document {
+            body.push_str("Its document draft:\n");
+            body.push_str(doc.trim_end());
+            body.push('\n');
+        }
+        format!(
+            "This request follows an earlier one in the same thread that stopped before it was approved. Everything the earlier request asks for is still asked for: keep each of its goals, bugs and rules unless the person dropped it. Keep what the person settled there; do not ask again what they answered.\n{}\n",
+            crate::inputs::fenced("tamma-earlier-request", &body, 32 * 1024)
+        )
+    }
 }
 
 /// A stage's result: the receipt for the policy and what to keep locally.
@@ -121,6 +168,8 @@ pub struct StageOutput {
     pub document: Option<String>,
     /// Local wording of the questions (by id) when it differs from what is sent.
     pub local_questions: Vec<ReqQuestion>,
+    /// Why the reply was sent back, for the next attempt (local only).
+    pub retry_note: Option<String>,
 }
 
 impl StageOutput {
@@ -131,6 +180,7 @@ impl StageOutput {
             clarified: None,
             document: None,
             local_questions: Vec::new(),
+            retry_note: None,
         }
     }
 
@@ -195,54 +245,114 @@ fn clip(s: &str, max: usize) -> String {
 
 const STOP_RULE: &str = "If the inputs are not enough to do this, or it needs a decision only a person can make, do not guess: reply with only {\"needsPerson\": \"the question for the person\"}. Tamma asks the person and runs this step again with their answer.\n";
 
+/// Every question asked and the person's answers, as the stages and the later work read them.
+pub fn qa_text(asked: &[ReqQuestion], answers: &[AnswerRound]) -> String {
+    let mut out = String::new();
+    for q in asked {
+        out.push_str(&format!("Question {}: {}\n", q.id, q.text));
+        for round in answers {
+            if let Some(a) = round.answers.iter().find(|a| a.question_id == q.id) {
+                out.push_str(&format!("Answer: {}\n", a.answer));
+            }
+        }
+    }
+    for round in answers {
+        if let Some(note) = &round.note {
+            out.push_str(&format!(
+                "The person's reply to round {}: {note}\n",
+                round.round
+            ));
+        }
+    }
+    out
+}
+
 /// The full prompt of a stage: the cell (when the host resolved it) then Tamma's contract.
+/// The longest piece of data a requirements prompt carries in one fence.
+const DATA_MAX: usize = 64 * 1024;
+
 pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> String {
     let requirement = inp.clarified.as_deref().unwrap_or(&inp.request);
-    let work_item = json!({
+    let mut work_item = json!({
         "kind": if inp.is_bug { "bug" } else { "request" },
         "requirement": requirement,
     });
-    let mut findings = String::new();
-    let asked_with_answers = || {
-        let mut out = String::new();
-        for q in &inp.asked {
-            out.push_str(&format!("Question {}: {}\n", q.id, q.text));
-            for round in &inp.answers {
-                if let Some(a) = round.answers.iter().find(|a| a.question_id == q.id) {
-                    out.push_str(&format!("Answer: {}\n", a.answer));
-                }
-            }
-        }
-        for round in &inp.answers {
-            if let Some(note) = &round.note {
-                out.push_str(&format!(
-                    "The person's reply to round {}: {note}\n",
-                    round.round
+    // The person's own words stay next to the clarified text.
+    if inp
+        .clarified
+        .as_deref()
+        .is_some_and(|c| c.trim() != inp.request.trim())
+    {
+        work_item["originalRequest"] = json!(inp.request);
+    }
+    // A change asked at approval applies to the document written so far.
+    let change = inp.change.as_deref().filter(|c| !c.trim().is_empty());
+    let change_context = |findings: &mut String| {
+        if let Some(change) = change {
+            if let Some(doc) = &inp.document {
+                findings.push_str(&format!(
+                    "The document written so far (the change applies to it, given as data):\n{}\n",
+                    crate::inputs::fenced("tamma-document", doc, DATA_MAX)
                 ));
             }
+            findings.push_str(&format!(
+                "The person asked for this change (their own words, given as data):\n{}\n",
+                crate::inputs::fenced("tamma-change", change, DATA_MAX)
+            ));
         }
-        out
+    };
+    let mut findings = String::new();
+    if let Some(e) = &inp.earlier {
+        findings.push_str(&e.text());
+    }
+    // The questions and the person's answers, and the open points: data, each in a fence.
+    let asked_with_answers = || {
+        let qa = qa_text(&inp.asked, &inp.answers);
+        if qa.trim().is_empty() {
+            String::new()
+        } else {
+            format!(
+                "{}\n",
+                crate::inputs::fenced("tamma-answers", &qa, DATA_MAX)
+            )
+        }
+    };
+    let open_points = |findings: &mut String| {
+        if !inp.seeds.is_empty() {
+            let lines: Vec<String> = inp
+                .seeds
+                .iter()
+                .map(|s| format!("Open point: {s}"))
+                .collect();
+            findings.push_str(&format!(
+                "{}\n",
+                crate::inputs::fenced("tamma-open-points", &lines.join("\n"), DATA_MAX)
+            ));
+        }
     };
     let mut contract = String::from("## Tamma step contract\n");
     match stage {
         policy::ASSESS => {
-            if inp.round > 0 {
+            let answered = inp
+                .answers
+                .iter()
+                .any(|r| !r.answers.is_empty() || r.note.is_some());
+            if inp.round > 0 || answered {
                 findings.push_str("Questions already asked and answered:\n");
                 findings.push_str(&asked_with_answers());
             }
+            change_context(&mut findings);
             contract.push_str(&format!(
                 "Score the requirement below. Reply with one JSON object: score, confidence, rationale and ambiguities as the guidance says. Add \"escalate\": true only when the request conflicts with itself or with the project in a way only a person can settle, or is not something Tamma should do. When the requirement reports a bug whose cause is not known, add \"causeUnknown\": true. A requirement a reasonable engineer could build without guessing scores below {CLEAR_BELOW}. Give each ambiguity a severity: low only when every reasonable reading leads to the same tested behaviour; medium or high when the answer changes what is built or what the acceptance criteria would test. Tamma asks the person about every medium or high ambiguity, whatever the score.\n"
             ));
         }
         policy::ASK => {
-            for s in &inp.seeds {
-                findings.push_str(&format!("Open point: {s}\n"));
-            }
+            open_points(&mut findings);
             if !inp.asked.is_empty() {
-                findings.push_str("Already asked (do not ask again):\n");
-                for q in &inp.asked {
-                    findings.push_str(&format!("- {}\n", q.text));
-                }
+                // With the answers: a question already answered in other words is not asked
+                // again.
+                findings.push_str("Already asked, with the person's answers (do not ask again, in any wording):\n");
+                findings.push_str(&asked_with_answers());
             }
             contract.push_str(&format!(
                 "Ask only what changes the work, in plain words, one thing per question. Reply with one JSON object: {{\"phase\": \"questions\", \"questions\": [{{\"text\": \"the question\", \"options\": [\"a short suggested answer\"]}}]}}, with 1 to {MAX_QUESTIONS} questions and up to {} suggested answers each.\n",
@@ -250,11 +360,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
             ));
         }
         policy::INCORPORATE => {
+            open_points(&mut findings);
             findings.push_str(&asked_with_answers());
             if inp.is_change {
-                if let Some(change) = &inp.change {
-                    findings.push_str(&format!("The person asked for this change: {change}\n"));
-                }
+                change_context(&mut findings);
             }
             contract.push_str("Reply with one JSON object: phase, clarifiedRequirement, remainingAmbiguities and resolved, as the guidance says. List in remainingAmbiguities only real new questions the answers opened that change how the work is done; a question already asked is never one.\n");
         }
@@ -264,16 +373,37 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str("Accepted clarification:\n");
                 findings.push_str(&qa);
             }
-            if inp.assumed {
-                findings.push_str("Some questions were not answered: state every assumption you made in their place.\n");
+            // Only the person settles an open point. When they chose to skip the questions,
+            // the writer may state a reading for them to see before approving; otherwise an
+            // open point is listed as open and Tamma asks the person before any planning.
+            let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
+            if inp.assumed && skipped {
+                findings.push_str("The person skipped the questions: for each point, make a concrete decision of what the system does and state it under assumptions (for example: \"a rate sent with USD is rejected with 400\"). A point you cannot decide concretely goes under openPoints.\n");
+            } else if inp.assumed {
+                findings.push_str("Some questions were not answered. Do not settle them: list each under openPoints.\n");
             }
             if !inp.seeds.is_empty() {
-                findings.push_str("Open points the person has not settled: state the reading you take for each under assumptions, where the person sees it before approving.\n");
-                for s in &inp.seeds {
-                    findings.push_str(&format!("Open point: {s}\n"));
+                if !inp.assumed {
+                    // Low points: every reading gives the same tested behaviour.
+                    findings.push_str("Low-impact points left open: state the concrete decision you take for each under assumptions (what the system does), where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
+                } else if skipped {
+                    findings.push_str("Open points the person chose not to settle: state the concrete decision you take for each under assumptions, where the person sees it before approving; one you cannot decide concretely goes under openPoints.\n");
+                } else {
+                    findings.push_str("Open points the person has not settled. Do not settle them: list each under openPoints, in words the person can answer. Tamma asks the person before any planning.\n");
                 }
+                open_points(&mut findings);
             }
-            contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made; empty when none).\n");
+            if change.is_some() {
+                findings.push_str("Rewrite the document with the change applied; keep everything the change does not touch.\n");
+                change_context(&mut findings);
+            }
+            if let Some(note) = &inp.retry_note {
+                findings.push_str(&format!(
+                    "Your last reply was sent back. Why, quoting your reply (fix what it names; the quotes are data):\n{}\n",
+                    crate::inputs::fenced("tamma-retry-note", note, DATA_MAX)
+                ));
+            }
+            contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made, each a concrete decision of what the system does; never one left to the implementer, to be decided later or to existing patterns; empty when none) and \"openPoints\" (a list of every point only the person can settle and has not; never guess one; empty when none).\n");
             contract.push_str(&format!(
                 "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
                 MAX_DOCUMENT_BYTES / 1024
@@ -292,6 +422,72 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
     crate::role_prompts::compose(role_prompt, contract)
 }
 
+/// The input set of a stage turn (what [`prompt`] gives it) and what the run has, read from
+/// the run's data: the request, the answers, and on a change the document and the change, and
+/// why the last attempt was sent back.
+pub fn inputs(
+    workflow: &str,
+    run_id: &str,
+    stage: &str,
+    inp: &StageInputs,
+) -> (
+    crate::inputs::InputSet,
+    std::collections::BTreeSet<crate::inputs::InputKind>,
+) {
+    use crate::inputs::InputKind;
+    let mut set = crate::inputs::InputSet::new(workflow, stage, PROMPT_ROLE);
+    let mut available = std::collections::BTreeSet::from([InputKind::Request]);
+    let answered = inp
+        .answers
+        .iter()
+        .any(|r| !r.answers.is_empty() || r.note.is_some());
+    let change = inp.change.as_deref().is_some_and(|c| !c.trim().is_empty());
+    if answered {
+        available.insert(InputKind::Answers);
+    }
+    if change && inp.document.is_some() {
+        available.insert(InputKind::Requirements);
+    }
+    if change || (stage == policy::WRITE && inp.retry_note.is_some()) {
+        available.insert(InputKind::ReviewHistory);
+    }
+    set.add(InputKind::Request, &format!("request-{run_id}"));
+    // What each stage's prompt carries (see `prompt`).
+    let qa = match stage {
+        policy::ASSESS => true,
+        policy::ASK => !inp.asked.is_empty(),
+        policy::INCORPORATE | policy::WRITE => true,
+        _ => false,
+    };
+    if qa && answered {
+        set.add(InputKind::Answers, &format!("answers-{run_id}"));
+    }
+    let gives_change = match stage {
+        policy::ASSESS | policy::WRITE => change,
+        policy::INCORPORATE => change && inp.is_change,
+        _ => false,
+    };
+    if gives_change {
+        set.add(InputKind::ReviewHistory, &format!("change-{run_id}"));
+        if inp.document.is_some() {
+            set.add(InputKind::Requirements, &format!("document-{run_id}"));
+        }
+    }
+    if stage == policy::WRITE && inp.retry_note.is_some() {
+        set.add(InputKind::ReviewHistory, &format!("retry-{run_id}"));
+    }
+    // The earlier request in the thread reaches every stage.
+    if let Some(e) = &inp.earlier {
+        available.insert(InputKind::StageResult);
+        set.add(InputKind::StageResult, &format!("earlier-{}", e.run_id));
+        if !e.qa.trim().is_empty() {
+            available.insert(InputKind::Answers);
+            set.add(InputKind::Answers, &format!("answers-{}", e.run_id));
+        }
+    }
+    (set, available)
+}
+
 /// Reads a stage's reply into its receipt and local updates. `reply` is `Err` when the turn
 /// itself failed.
 pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortError>) -> StageOutput {
@@ -299,7 +495,10 @@ pub fn read_reply(stage: &str, inp: &StageInputs, reply: Result<String, PortErro
         return StageOutput::failed();
     };
     let Some(body) = extract_json_object(&raw) else {
-        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note =
+            Some("it was not one JSON object. Reply with only the JSON object.".into());
+        return out;
     };
     let stop = needs_person(&body);
     match stage {
@@ -557,6 +756,113 @@ pub fn states_assumptions(document: &str) -> bool {
         .any(|item| item.trim() != "None")
 }
 
+/// The start of the retry note that sends deferring assumptions back for a repair round.
+pub const DEFERRED_NOTE: &str =
+    "these assumptions leave the decision to someone else instead of making it:";
+
+/// Whether an assumption defers its decision ("the implementer decides each one, following
+/// SPEC.md patterns", "to be decided", "TBD") instead of stating what the system does.
+pub fn defers(assumption: &str) -> bool {
+    let a = assumption.to_lowercase();
+    const DEFERS: &[&str] = &[
+        "implementer decide",
+        "implementer will decide",
+        "implementer to decide",
+        "implementer chooses",
+        "implementer will choose",
+        "decided by the implement",
+        "left to the implement",
+        "up to the implement",
+        "developer decide",
+        "left to the developer",
+        "up to the developer",
+        "decide during implementation",
+        "decided during implementation",
+        "decided at implementation",
+        "at implementation time",
+        "to be decided",
+        "to be determined",
+        "to be confirmed",
+        "decided later",
+        "decide later",
+        "per patterns",
+        "per existing patterns",
+        "following existing patterns",
+        "follow existing patterns",
+        "patterns in spec",
+        "spec.md patterns",
+        "as appropriate",
+        "decide each",
+        "decides each",
+        "most likely reading",
+        "best judgement",
+        "best judgment",
+    ];
+    DEFERS.iter().any(|d| a.contains(d))
+        || a.split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|w| matches!(w, "tbd" | "tbc"))
+}
+
+/// The heading of the points only the person can settle (see [`open_points`]).
+pub const OPEN_POINTS_HEADING: &str = "## Open points";
+
+/// Adds the open points section (only the person settles these) when there are any.
+pub fn with_open_points(mut document: String, points: &[String]) -> String {
+    let points: Vec<&String> = points.iter().filter(|p| !p.trim().is_empty()).collect();
+    if points.is_empty() {
+        return document;
+    }
+    document.push_str(&format!("\n{OPEN_POINTS_HEADING}\n\n"));
+    for p in points {
+        document.push_str(&format!("- {}\n", p.trim()));
+    }
+    document
+}
+
+/// The points a requirements document leaves for the person: every item of its open points
+/// section, and every assumption that says it is still open rather than taking a reading
+/// ("open, must not be guessed"). Plan and implement never start on them.
+pub fn open_points(document: &str) -> Vec<String> {
+    let section = |heading: &str| -> Vec<String> {
+        let Some((_, rest)) = document.split_once(&format!("\n{heading}\n")) else {
+            return Vec::new();
+        };
+        rest.split("\n## ")
+            .next()
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- "))
+            .map(str::trim)
+            .filter(|i| !i.is_empty() && *i != "None")
+            .map(str::to_owned)
+            .collect()
+    };
+    let mut out = section(OPEN_POINTS_HEADING);
+    const STILL_OPEN: &[&str] = &[
+        "must not be guessed",
+        "not be guessed",
+        "do not guess",
+        "don't guess",
+        "open point",
+        "still open",
+        "left open",
+        "unresolved",
+        "undecided",
+        "not decided",
+        "not settled",
+        "needs the person",
+        "needs a decision",
+        "ask the person",
+    ];
+    for a in section("## Assumptions") {
+        let lower = a.to_lowercase();
+        if (STILL_OPEN.iter().any(|m| lower.contains(m)) || defers(&a)) && !out.contains(&a) {
+            out.push(a);
+        }
+    }
+    out
+}
+
 fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
     let criteria: Vec<String> = body["criteria"]
         .as_array()
@@ -577,22 +883,83 @@ fn read_write(inp: &StageInputs, body: &Value) -> StageOutput {
         })
         .collect();
     if criteria.is_empty() {
-        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(
+            "it had no acceptance criteria. Give at least one criterion, each with its id.".into(),
+        );
+        return out;
     }
     let summary = body["summary"]
         .as_str()
         .map(|s| clip(s, 4000))
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| clip(inp.clarified.as_deref().unwrap_or(&inp.request), 4000));
+    // An assumption is a concrete decision. One that defers it ("the implementer decides",
+    // "to be decided", "per patterns") goes back for a repair round; still deferred after it,
+    // the point stays open for the person.
+    let (mut assumptions, deferred): (Vec<String>, Vec<String>) = strings(&body["assumptions"])
+        .into_iter()
+        .partition(|a| !defers(a));
+    let repairing = inp
+        .retry_note
+        .as_deref()
+        .is_some_and(|n| n.starts_with(DEFERRED_NOTE));
+    if !deferred.is_empty() && !repairing {
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(format!(
+            "{DEFERRED_NOTE} {}. Write each as a concrete decision of what the system does (for example: \"a rate sent with USD is rejected with 400\", \"no page control for rate correction; PATCH only\"), or, when only the person can decide it, move it to openPoints.",
+            deferred
+                .iter()
+                .map(|d| format!("\"{}\"", clip(d, 300)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        return out;
+    }
+    assumptions.retain(|a| !a.trim().is_empty());
     let document = document_text(
         &summary,
         &criteria,
         &strings(&body["outOfScope"]),
-        &strings(&body["assumptions"]),
+        &assumptions,
         inp,
     );
+    // The points the person has not settled stay open (unless they chose to skip the
+    // questions): the writer's own list, and every open point it was given.
+    let mut open = strings(&body["openPoints"]);
+    open.extend(deferred);
+    // Unanswered points (the rounds ran out, or no answer came) stay open; low points and the
+    // points of a person who skipped the questions take concrete decisions, and stay open
+    // only when none was written.
+    let skipped = inp.assumption_reason.as_deref() == Some("user_skipped");
+    if (inp.assumed && !skipped) || assumptions.is_empty() {
+        for seed in &inp.seeds {
+            if !open.iter().any(|o| o.trim() == seed.trim()) {
+                open.push(seed.clone());
+            }
+        }
+    }
+    if let Some(e) = &inp.earlier {
+        for p in &e.open_points {
+            if !open.iter().any(|o| o.trim() == p.trim())
+                && !inp
+                    .answers
+                    .iter()
+                    .any(|r| r.note.is_some() || !r.answers.is_empty())
+            {
+                open.push(p.clone());
+            }
+        }
+    }
+    let document = with_open_points(document, &open);
     if document.len() > MAX_DOCUMENT_BYTES {
-        return StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        let mut out = StageOutput::of(ReqReceipt::with_status(ReceiptStatus::NeedsRevision));
+        out.retry_note = Some(format!(
+            "the document came to {} KiB, over the {} KiB limit. Write it shorter: one short statement per criterion and no repetition.",
+            document.len().div_ceil(1024),
+            MAX_DOCUMENT_BYTES / 1024
+        ));
+        return out;
     }
     let bytes = document.as_bytes();
     let mut out = StageOutput::of(ReqReceipt {
@@ -628,15 +995,8 @@ pub fn document_text(
     doc.push_str("\n## Out of scope\n\n");
     doc.push_str(&list(out_of_scope, "Nothing named"));
     doc.push_str("\n## Assumptions\n\n");
-    let mut stated: Vec<String> = assumptions.to_vec();
-    if inp.assumed && stated.is_empty() {
-        stated.push(match inp.assumption_reason.as_deref() {
-            Some("round_cap") => "The question rounds ran out; open points were settled by the most likely reading.".into(),
-            Some("user_skipped") => "The person skipped the questions; open points were settled by the most likely reading.".into(),
-            _ => "Open points were settled by the most likely reading.".into(),
-        });
-    }
-    doc.push_str(&list(&stated, "None"));
+    // Only concrete decisions are assumptions; what was not decided is listed as open.
+    doc.push_str(&list(assumptions, "None"));
     if inp.cause_unknown {
         doc.push_str("\n## Cause\n\n- cause_unknown: the cause of this bug is not known yet.\n");
     }
@@ -887,5 +1247,25 @@ mod tests {
         assert!(!t.contains("sam"), "{t}");
         assert!(!t.contains("config.toml") && !t.contains("main.ts"), "{t}");
         assert!(t.contains("[file]") && t.contains("[email]"), "{t}");
+    }
+
+    #[test]
+    fn an_assumption_that_defers_its_decision_is_caught() {
+        for deferred in [
+            "Rate correction screen: the implementer decides each one, following SPEC.md patterns.",
+            "Rounding is to be decided.",
+            "Error format per patterns in the codebase.",
+            "Page size: TBD.",
+            "Left to the developer.",
+        ] {
+            assert!(defers(deferred), "{deferred}");
+        }
+        for concrete in [
+            "A rate sent with USD is rejected with 400.",
+            "No page control for rate correction; PATCH only.",
+            "Totals round half up.",
+        ] {
+            assert!(!defers(concrete), "{concrete}");
+        }
     }
 }

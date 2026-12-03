@@ -441,7 +441,9 @@ async fn verify_completion(
         {"match":"You are Tamma.","reply":{"tool":"workflow.start","args":{"definition_id":"adl.issue-to-pr","project":project_id,"request":request,"requires_approval":false,"test_command":["node","test.js"],"lint_command":["node","lint.js"]}}},
         {"match":"Write a failing regression test","approval":if revise {"Write"} else {"Bash"},"wait_for_steer":revise,"files":{"regression.test.js":regression_test}},
         {"match":"Implement the plan and make","approval":"Bash","command":"node test.js","files":{"page.js":format!("// FIXME\n{corrected}")}},
-        {"match":comment,"approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
+        // The review fix, matched on the implementer's own instruction: the re-review also
+        // carries the comment (its earlier issue), and must not take this rule.
+        {"match":"Address the review comments","approval":"Write","reply":{"changed_files":["page.js"],"summary":"rounding - Documented how partial pages round up."},"files":{"page.js":format!("// Round up partial pages.\n{corrected}")}},
         {"match":"Fix the diagnosed verification failure","files":{"page.js":corrected}}
     ]}),"codex").await;
 

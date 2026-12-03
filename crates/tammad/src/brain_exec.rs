@@ -182,13 +182,44 @@ impl DaemonExecutor {
         let d = ctx.directive;
         let mut input = Zeroizing::new(String::with_capacity(d.compiled_brief.len() + 256));
         input.push_str(&d.compiled_brief);
-        // The request and its approved requirements never went to the server: the step reads
-        // them here.
-        if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref()) {
-            if let Ok(Some(brief)) = w.requirements_brief(wf) {
-                input.push_str("\n\n");
-                input.push_str(&brief);
+        // The change under work, read before an implementing step starts a new one: the
+        // reviewer reviews it and the repairer repairs it.
+        let diff = match role {
+            Role::Reviewer | Role::Repairer if delivery.change.is_some() => {
+                match self.review_diff(ctx, delivery) {
+                    Ok(d) => Some(Zeroizing::new(String::from_utf8_lossy(&d).into_owned())),
+                    Err(()) => return CallOutcome::blocked("git_action.failed"),
+                }
             }
+            _ => None,
+        };
+        // The request, the person's answers, the approved requirements and the earlier steps'
+        // outputs never went to the server (it has hashes only): the step reads them here,
+        // with the change and Tamma's own check output its role needs.
+        let local = match (self.workflows.upgrade(), self.workflow.as_ref()) {
+            (Some(w), Some(wf)) => {
+                let run_id = ctx.run_id.to_string();
+                let checks = (!delivery.check_output.trim().is_empty())
+                    .then_some(delivery.check_output.as_str());
+                let step = tamma_workflows::cloud_inputs::CloudStep {
+                    role: role.as_str(),
+                    stage_id: &d.stage_id,
+                    step_seq: d.step_seq,
+                    run_id: &run_id,
+                    diff: diff.as_deref().map(String::as_str),
+                    checks: matches!(role, Role::Reviewer | Role::Repairer)
+                        .then_some(checks)
+                        .flatten(),
+                };
+                match w.cloud_turn_inputs(wf, &step) {
+                    Ok(text) => Some(Zeroizing::new(text)),
+                    Err(_) => return CallOutcome::blocked("inputs.missing"),
+                }
+            }
+            _ => None,
+        };
+        if let Some(text) = &local {
+            input.push_str(text);
         }
         if !d.acceptance_checks.is_empty() {
             input.push_str("\n\nAcceptance checks:\n");
@@ -206,19 +237,19 @@ impl DaemonExecutor {
                 let _ = w.record_cloud_review(wf, false, 0);
             }
         }
-        if role == Role::Repairer {
-            input.push_str("\nLocal verification output:\n");
-            input.push_str(&delivery.check_output);
+        // Without a local work run the change and the checks still reach their roles.
+        if local.is_none() {
+            if role == Role::Repairer {
+                input.push_str("\nLocal verification output:\n");
+                input.push_str(&delivery.check_output);
+            }
+            if let (Role::Reviewer, Some(diff)) = (role, &diff) {
+                input.push_str("\nLocal diff to review:\n");
+                input.push_str(diff);
+            }
         }
         if role == Role::Reviewer {
             delivery.approved = false;
-            if delivery.change.is_some() {
-                let Ok(diff) = self.review_diff(ctx, delivery) else {
-                    return CallOutcome::blocked("git_action.failed");
-                };
-                input.push_str("\nLocal diff to review:\n");
-                input.push_str(&String::from_utf8_lossy(&diff));
-            }
             input.push_str(
                 r#"
 Return a JSON object with:
@@ -352,6 +383,14 @@ Return a JSON object with:
                     delivery.approved = verdict == Some(Some(true));
                     if let (Some(w), Some(wf)) = (self.workflows.upgrade(), self.workflow.as_ref())
                     {
+                        // Kept on this computer for the later steps (the server gets a hash).
+                        let _ = w.keep_cloud_output(
+                            wf,
+                            role.as_str(),
+                            &d.stage_id,
+                            d.step_seq,
+                            &String::from_utf8_lossy(&output),
+                        );
                         if role == Role::Reviewer {
                             let _ = w.record_cloud_review(wf, delivery.approved, open_comments);
                         } else if role == Role::Planner && d.stage_id != "clarify" {
@@ -725,13 +764,9 @@ impl DaemonExecutor {
         let Some(root) = self.worktree.get().cloned() else {
             return Err(BrainClientError::NoWorkspace);
         };
-        let request = w
-            .requirements_brief(work)
-            .ok()
-            .flatten()
-            .or_else(|| work.params["brief"].as_str().map(str::to_owned))
-            .or_else(|| work.params["title"].as_str().map(str::to_owned))
-            .unwrap_or_default();
+        // What was asked; the requirements, the answers, the plan, the test specification and
+        // the review reach every turn of the child from the work run, read fresh each turn.
+        let request = tamma_workflows::engine::work_request_text(&work.params);
         let start = tamma_workflows::devruns::DevStart {
             kind: tamma_workflows::devruns::Kind::Coding,
             project_id: work.project_id.clone(),
@@ -746,7 +781,8 @@ impl DaemonExecutor {
             request_id: Some(work.workflow_id.clone()),
             test_command: self.confirmed_command(&root, "tests", "test_command"),
             lint_command: self.confirmed_command(&root, "lint", "lint_command"),
-            base_oid: None,
+            // The child's own change is what it reviews: its base is where it starts.
+            base_oid: head_oid(&root),
         };
         let directive = child.directive;
         // The issue cycle stops (cancelled, or the work run ended): the child stops with it,
@@ -1153,10 +1189,7 @@ impl ChatPlanner {
         let root = exec.worktree.get().cloned().ok_or_else(|| {
             tamma_workflows::WorkflowError::conflict("Project worktree unavailable.")
         })?;
-        let request = w
-            .requirements_brief(workflow)?
-            .or_else(|| workflow.params["brief"].as_str().map(str::to_owned))
-            .unwrap_or_default();
+        let request = tamma_workflows::engine::work_request_text(&workflow.params);
         // The same run context as the requirements run that named `desktop-debug`.
         let source = w.requirements_source(workflow)?;
         let id = w.devrun_start(&DevStart {
@@ -1175,12 +1208,24 @@ impl ChatPlanner {
             request_id: Some(source.map_or_else(|| workflow.workflow_id.clone(), |s| s.request_id)),
             test_command: exec.confirmed_command(&root, "tests", "test_command"),
             lint_command: exec.confirmed_command(&root, "lint", "lint_command"),
-            base_oid: None,
+            base_oid: head_oid(&root),
         })?;
         // Driven in the background; the cloud stage watches its status.
         w.devrun_kick(&id);
         Ok(id)
     }
+}
+
+/// The commit a worktree is at, when git can tell.
+fn head_oid(root: &std::path::Path) -> Option<String> {
+    let git = tamma_git::Git::system().ok()?;
+    let out = git
+        .cmd(root)
+        .args(["rev-parse", "--verify", "HEAD"])
+        .run()
+        .ok()?;
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (oid.len() >= 40 && oid.bytes().all(|b| b.is_ascii_hexdigit())).then_some(oid)
 }
 
 pub(crate) fn workflow_error(

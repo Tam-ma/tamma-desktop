@@ -352,10 +352,14 @@ fn questions_do_not_spend_the_review_budget() {
     h.agent
         .push_body(K::Plan, needs_person("Per user or per key?"));
     h.agent.push_body(K::Plan, needs_person("What limit?"));
-    for _ in 0..2 {
+    // The re-review keeps the answered issue open with a reason.
+    for description in [
+        "Missing rollback task.",
+        "still open: the revision has no rollback task.",
+    ] {
         h.agent.push(K::Review, Scripted::Review {
             verdict: "request_changes".into(),
-            issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": "Missing rollback task.", "proposedAction": "Add a rollback task."})],
+            issues: vec![json!({"id": "i-1", "severity": "major", "category": "correctness", "description": description, "proposedAction": "Add a rollback task."})],
         });
     }
     let s = start(&wf, "adl.plan");
