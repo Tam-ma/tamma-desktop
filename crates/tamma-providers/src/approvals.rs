@@ -1504,10 +1504,25 @@ struct GitPrograms {
     /// turn these off.
     diff: bool,
     /// One those flags don't turn off: a clean filter (`filter.<name>.clean` or `.process`,
-    /// other than Git LFS's own), a pager (`core.pager`, `pager.<command>`, `GIT_PAGER`,
-    /// other than `less`, `more` or `cat`) or an fsmonitor hook (`core.fsmonitor` naming a
-    /// program).
+    /// other than Git LFS's own) that an attributes file names, or an fsmonitor hook
+    /// (`core.fsmonitor` naming a program rather than `true` or `false`).
+    ///
+    /// Pagers don't count: Tamma starts every agent with `GIT_PAGER=cat`
+    /// ([`crate::launch_env::AGENT_GIT_PAGER`]), which wins over git's pager settings.
     other: bool,
+}
+
+/// Runs git in `cwd` with Tamma's environment; its output when it exits with one of `codes`.
+fn git_output(cwd: &Path, args: &[&str], codes: &[i32]) -> Option<(i32, Vec<u8>)> {
+    let env: Vec<(String, String)> = std::env::vars().collect();
+    let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+    let mut cmd = crate::detect::build_command_no_window("git", &args, &env);
+    cmd.current_dir(cwd)
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let out = cmd.output().ok()?;
+    let code = out.status.code()?;
+    codes.contains(&code).then_some((code, out.stdout))
 }
 
 /// The programs git would start in `cwd`. When git can't tell, both kinds count.
@@ -1516,75 +1531,141 @@ fn git_programs(cwd: &Path) -> GitPrograms {
         diff: true,
         other: true,
     };
-    let pager_ok = |v: &str| {
-        let v = v.trim();
-        let program = v.split_whitespace().next().unwrap_or_default();
-        v.is_empty()
-            || matches!(
-                v,
-                "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
-            )
-            || (matches!(program, "less" | "more" | "cat")
-                && v.chars()
-                    .all(|c| c.is_ascii_alphanumeric() || " -+=".contains(c)))
-    };
     let mut found = GitPrograms {
         diff: std::env::var_os("GIT_EXTERNAL_DIFF").is_some(),
-        other: std::env::var("GIT_PAGER").is_ok_and(|v| !pager_ok(&v))
-            || std::env::var_os("GIT_PAGER").is_some_and(|v| v.to_str().is_none()),
+        other: false,
     };
-    let env: Vec<(String, String)> = std::env::vars().collect();
-    let args = [
-        "config",
-        "--includes",
-        "--null",
-        "--get-regexp",
-        r"^(diff|filter|pager)\.|^core\.(pager|fsmonitor)$",
-    ]
-    .map(String::from);
-    let mut cmd = crate::detect::build_command_no_window("git", &args, &env);
-    cmd.current_dir(cwd)
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let Ok(out) = cmd.output() else {
+    let Some((code, stdout)) = git_output(
+        cwd,
+        &[
+            "config",
+            "--includes",
+            "--null",
+            "--get-regexp",
+            r"^(diff|filter)\.|^core\.fsmonitor$",
+        ],
+        &[0, 1],
+    ) else {
         return unknown;
     };
-    match out.status.code() {
+    if code == 1 {
         // None of these settings.
-        Some(1) => found,
-        Some(0) => {
-            // Each entry is `key\nvalue\0` (or `key\0` with no value): a name can't hide
-            // behind a blank.
-            for entry in out.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
-                let Ok(entry) = std::str::from_utf8(entry) else {
-                    return unknown;
-                };
-                let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
-                let key = key.to_ascii_lowercase();
-                if key.starts_with("diff.") {
-                    found.diff |= key == "diff.external"
-                        || key.ends_with(".command")
-                        || key.ends_with(".textconv");
-                } else if key.starts_with("filter.") {
-                    let lfs = matches!(
-                        value.trim(),
-                        "git-lfs clean -- %f" | "git-lfs smudge -- %f" | "git-lfs filter-process"
-                    );
-                    found.other |= (key.ends_with(".clean") || key.ends_with(".process")) && !lfs;
-                } else if key == "core.fsmonitor" {
-                    found.other |= !matches!(
-                        value.trim().to_ascii_lowercase().as_str(),
-                        "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
-                    );
-                } else {
-                    // `core.pager`, `pager.<command>`.
-                    found.other |= !pager_ok(value);
-                }
-            }
-            found
-        }
-        _ => unknown,
+        return found;
     }
+    let mut filters = Vec::new();
+    // Each entry is `key\nvalue\0` (or `key\0` with no value): a name can't hide behind a
+    // blank. Git gives the section and the name in lower case, a driver's name as written.
+    for entry in stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
+        let Ok(entry) = std::str::from_utf8(entry) else {
+            return unknown;
+        };
+        let (key, value) = entry.split_once('\n').unwrap_or((entry, ""));
+        if key.starts_with("diff.") {
+            found.diff |=
+                key == "diff.external" || key.ends_with(".command") || key.ends_with(".textconv");
+        } else if let Some(rest) = key.strip_prefix("filter.") {
+            let lfs = matches!(
+                value.trim(),
+                "git-lfs clean -- %f" | "git-lfs filter-process"
+            );
+            let name = rest
+                .strip_suffix(".clean")
+                .or_else(|| rest.strip_suffix(".process"));
+            if let (Some(name), false) = (name, lfs) {
+                filters.push(name.to_owned());
+            }
+        } else if key == "core.fsmonitor" {
+            // `true` and `false` are git's own daemon, or none; anything else is a hook.
+            found.other |= !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "true" | "false" | "yes" | "no" | "on" | "off" | "1" | "0"
+            );
+        }
+    }
+    if !filters.is_empty() && filters_named(cwd, &filters) != Some(false) {
+        found.other = true;
+    }
+    found
+}
+
+/// Most entries walked looking for `.gitattributes` files.
+const MAX_ATTRIBUTE_WALK: usize = 50_000;
+
+/// Whether any attributes git reads in `cwd` names one of `filters` (`filter=<name>`, also in
+/// a macro): the `.gitattributes` files of the work tree, the repository's
+/// `info/attributes`, and the global and system files. `None` when Tamma can't tell.
+fn filters_named(cwd: &Path, filters: &[String]) -> Option<bool> {
+    let names = |text: &str| {
+        text.split_whitespace().any(|w| {
+            w.strip_prefix("filter=")
+                .is_some_and(|n| filters.iter().any(|f| f == n))
+        })
+    };
+    let read = |p: &Path| match std::fs::read(p) {
+        Ok(bytes) => Some(names(&String::from_utf8_lossy(&bytes))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    };
+    let line = |args: &[&str]| -> Option<Option<PathBuf>> {
+        let (code, out) = git_output(cwd, args, &[0, 1])?;
+        let text = String::from_utf8_lossy(&out).trim().to_owned();
+        Some((code == 0 && !text.is_empty()).then(|| PathBuf::from(text)))
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    // The repository's own, and the global and system files (git 2.42 or later names them).
+    if let Some(Some(info)) = line(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-path",
+        "info/attributes",
+    ]) {
+        files.push(info);
+    }
+    files.extend(line(&["var", "GIT_ATTR_GLOBAL"])?);
+    if std::env::var_os("GIT_ATTR_NOSYSTEM").is_none() {
+        files.extend(line(&["var", "GIT_ATTR_SYSTEM"])?);
+    }
+    // `core.attributesFile` from any config, besides the default global place.
+    if let Some(Some(custom)) = line(&[
+        "config",
+        "--includes",
+        "--path",
+        "--get",
+        "core.attributesFile",
+    ]) {
+        files.push(custom);
+    }
+    for f in &files {
+        if read(f)? {
+            return Some(true);
+        }
+    }
+    // Every `.gitattributes` in the work tree (links not followed, `.git` skipped).
+    let Some(Some(top)) = line(&["rev-parse", "--show-toplevel"]) else {
+        return Some(false);
+    };
+    let mut stack = vec![top];
+    let mut seen = 0;
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        for entry in entries {
+            seen += 1;
+            if seen > MAX_ATTRIBUTE_WALK {
+                return None;
+            }
+            let entry = entry.ok()?;
+            let kind = entry.file_type().ok()?;
+            let name = entry.file_name();
+            if kind.is_dir() && name != ".git" {
+                stack.push(entry.path());
+            } else if kind.is_file() && name == ".gitattributes" && read(&entry.path())? {
+                return Some(true);
+            }
+        }
+    }
+    Some(false)
 }
 
 /// What a read-only command may name besides paths inside the turn's root.

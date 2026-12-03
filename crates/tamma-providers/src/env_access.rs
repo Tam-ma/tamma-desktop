@@ -1137,7 +1137,9 @@ mod tests {
 
     /// A repo whose config names a text conversion or external diff program: plain git diff,
     /// log and show no longer run by themselves (git would start that program), unless they
-    /// turn both off. Status starts none and still runs.
+    /// turn both off; status starts none and still runs. A filter an attributes file uses, or
+    /// an fsmonitor hook, stops every git read. A pager, git's own fsmonitor or an unused
+    /// filter stops nothing.
     #[test]
     fn a_configured_diff_program_stops_plain_git() {
         let r = run("run-gitcfg");
@@ -1174,31 +1176,49 @@ mod tests {
         assert!(!runs(&policy, &r.wt, &shell("git diff")));
         git(&["config", "--remove-section", "diff.a\u{a0}b"]);
         assert!(runs(&policy, &r.wt, &shell("git diff")));
-        // Programs the two flags don't turn off stop every git read, status too.
+        // Settings many machines have don't stop anything: a pager (agents run with
+        // `GIT_PAGER=cat`), git's own fsmonitor, and a filter no attributes file uses.
+        let reads = [
+            "git status --short",
+            "git diff --stat",
+            "git diff --no-ext-diff --no-textconv",
+        ];
         for (key, value) in [
-            ("core.fsmonitor", "sh -c 'echo x'"),
+            ("core.pager", "delta"),
+            ("pager.diff", "delta --side-by-side"),
+            ("core.fsmonitor", "true"),
             ("filter.x.clean", "sh -c 'cat'"),
-            ("core.pager", "sh -c 'cat'"),
-            ("pager.diff", "./x"),
+            ("filter.lfs.process", "git-lfs filter-process"),
         ] {
             git(&["config", key, value]);
-            for c in [
-                "git status --short",
-                "git diff --no-ext-diff --no-textconv",
-                &format!("git diff {NO_PROGRAMS} {} {}", r.base, r.head),
-            ] {
-                assert!(!runs(&policy, &r.wt, &shell(c)), "{key}: {c}");
+            for c in reads {
+                assert!(runs(&policy, &r.wt, &shell(c)), "{key}: {c}");
             }
-            git(&["config", "--unset", key]);
         }
-        // Git LFS's own filter and a plain pager are fine.
-        git(&["config", "filter.lfs.process", "git-lfs filter-process"]);
-        git(&["config", "core.pager", "less -FRX"]);
-        assert!(runs(
-            &policy,
-            &r.wt,
-            &shell("git status --short; git diff --stat")
-        ));
+        // A filter an attributes file uses, and an fsmonitor hook, stop every git read
+        // (status too, and with the flags).
+        let strict = format!("git diff {NO_PROGRAMS} {} {}", r.base, r.head);
+        let stopped = |why: &str| {
+            for c in reads.iter().copied().chain([strict.as_str()]) {
+                assert!(!runs(&policy, &r.wt, &shell(c)), "{why}: {c}");
+            }
+        };
+        std::fs::create_dir_all(r.wt.join("docs")).unwrap();
+        std::fs::write(r.wt.join("docs/.gitattributes"), "*.txt filter=x\n").unwrap();
+        stopped("used filter");
+        std::fs::write(
+            r.wt.join("docs/.gitattributes"),
+            "[attr]text-ish filter=x\n*.txt text-ish\n",
+        )
+        .unwrap();
+        stopped("filter in a macro");
+        std::fs::write(r.wt.join("docs/.gitattributes"), "*.bin filter=lfs\n").unwrap();
+        for c in reads {
+            assert!(runs(&policy, &r.wt, &shell(c)), "lfs: {c}");
+        }
+        git(&["config", "core.fsmonitor", "./hook.sh"]);
+        stopped("fsmonitor hook");
+        git(&["config", "core.fsmonitor", "false"]);
         // The folder git runs in decides: a repo below with its own diff program.
         let sub = r.wt.join("sub");
         std::fs::create_dir_all(&sub).unwrap();
