@@ -186,7 +186,9 @@ async fn a_paid_seat_that_chose_lite_records_the_engine_of_its_run() {
     assert_eq!(st["engine_choosable"], true);
     assert_eq!(st["device_registered"], true, "{st}");
     assert_eq!(mock.count("/v1/lite/devices/register"), 1);
-    assert_eq!(mock.count("/v1/devices/register"), 0);
+    // Also registered with the full Brain (GitHub updates and requirements stay there).
+    assert_eq!(mock.count("/v1/devices/register"), 1);
+    assert_eq!(st["full_registered"], true, "{st}");
     rank_an_account(&mut c).await;
 
     let run = c.call("brain.run.start", start_params(true)).await.unwrap();

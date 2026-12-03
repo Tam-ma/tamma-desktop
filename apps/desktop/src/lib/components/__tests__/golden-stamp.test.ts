@@ -617,6 +617,7 @@ describe("Tam golden completion stamp", () => {
       deviceId: "dev-1",
       thumbprint: "abcdef1234567890",
       registered: true,
+      fullRegistered: true,
       signedIn: true,
       seatTier: "pro",
       engine: "full",

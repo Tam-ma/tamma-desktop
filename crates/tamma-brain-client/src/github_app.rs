@@ -808,7 +808,7 @@ impl GithubApp {
         // A stale attempt (reset, another seat) records nothing: the state it would write
         // belongs to nobody now, and must not overwrite a newer attempt.
         let stale_view = || to_json(&fail(copy::CANCELLED));
-        if let Err(e) = self.brain.check_can_run() {
+        if let Err(e) = self.brain.check_can_use(crate::engine::Engine::Full) {
             return failed(plain(&e));
         }
         let Some(a) = self.attempt() else {
@@ -1001,7 +1001,9 @@ impl GithubApp {
             return Err(copy::CANCELLED);
         }
         // Tamma AI off, signed out or not set up: nothing is sent.
-        self.brain.check_can_run().map_err(|e| plain(&e))?;
+        self.brain
+            .check_can_use(crate::engine::Engine::Full)
+            .map_err(|e| plain(&e))?;
         let client = self.client_for(a).map_err(|e| plain(&e))?;
         let resp = self.guarded(a, client.github_confirm(ticket)).await;
         if !self.still(a) {
@@ -1060,7 +1062,10 @@ impl GithubApp {
             }
             return to_json(&self.connect_view());
         };
-        let outcome = match (self.brain.check_can_run(), self.attempt()) {
+        let outcome = match (
+            self.brain.check_can_use(crate::engine::Engine::Full),
+            self.attempt(),
+        ) {
             (Err(e), _) => Err(plain(&e)),
             (Ok(()), None) => Err(copy::SIGN_IN),
             (Ok(()), Some(a)) => {
@@ -1103,7 +1108,7 @@ impl GithubApp {
         let _sync = self.sync_lock.lock().await;
         let mut unbound = 0usize;
         // With Tamma AI off nothing is sent: the bindings then lapse on their own (30 days).
-        let a = match self.brain.check_can_run() {
+        let a = match self.brain.check_can_use(crate::engine::Engine::Full) {
             Ok(()) => self.attempt(),
             Err(_) => None,
         };
@@ -1412,7 +1417,7 @@ impl GithubApp {
                 self.pause(self.cfg.idle_check).await;
                 continue;
             }
-            if let Err(e) = self.brain.check_can_run() {
+            if let Err(e) = self.brain.check_can_use(crate::engine::Engine::Full) {
                 self.set_live_for(&a, Mode::Paused, Some(plain(&e)));
                 self.pause(self.cfg.idle_check).await;
                 continue;

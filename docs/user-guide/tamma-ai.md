@@ -22,7 +22,7 @@ Tamma AI has two engines: the full Tamma AI, and Tamma AI Lite, which runs a sma
 - A free plan always uses Lite.
 - A paid plan uses the full Tamma AI unless you choose Lite in **Settings → Tamma AI account → Engine**. Without Desktop, while an unattended folder's setup is open, run `tamma unattended engine lite|full`.
 
-The choice applies to runs you start afterwards; a run already started stays on its engine. Tamma AI Lite does not gather requirements, so with Lite they are gathered on this computer. Each run records `TAMMA_AI.RUN.ENGINE` with its run id, workflow id and engine only.
+The choice applies to runs you start afterwards; a run already started stays on its engine. Tamma AI Lite does not gather requirements, so with Lite they are gathered on this computer. Work that follows a requirements run gathered by the full Tamma AI stays on the full Tamma AI. GitHub updates use the full Tamma AI, so a paid plan that chose Lite links this computer to both. Each run records `TAMMA_AI.RUN.ENGINE` once, with its run id, workflow id and engine only; the steps a run starts use the same engine.
 
 ## Privacy
 

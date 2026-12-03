@@ -81,6 +81,7 @@ export class DemoBrain {
       device_id: this.deviceId,
       key_thumbprint: "q7Xn2c9VdemoThumbprintFv0sKpL3aZ1yR8wE5tUo",
       device_registered: this.registered,
+      full_registered: this.registered && this.signedIn,
       signed_in: this.signedIn,
       email: this.signedIn ? "demo@tamma.dev" : null,
       seat_tier: this.signedIn ? "pro" : "free",

@@ -124,8 +124,14 @@ class TammaAiStore {
   }
 
   /** A paid seat's engine for new runs (tammad registers this computer for it if needed). */
+  /**
+   * Sets a paid seat's engine. tammad then registers this computer for it when needed; a
+   * registration that failed shows as a link failure, as one from `link()` does.
+   */
   async setEngine(engine: BrainEngine): Promise<void> {
-    await this.act({ op: "brain_configure", engine });
+    const out = await this.act({ op: "brain_configure", engine });
+    const code = out && typeof out === "object" ? (out as Record<string, unknown>)["auto_register_error"] : undefined;
+    this.linkFailure = typeof code === "string" && code ? linkFailureFor(this.status, code) : null;
   }
 
   /**
@@ -142,7 +148,10 @@ class TammaAiStore {
     try {
       if (!this.status?.enabled) await this.call({ op: "brain_configure", tamma_ai_enabled: true });
       if (acceptNotice) await this.call({ op: "brain_workflow_consent" });
-      if (!this.status?.registered) await this.call({ op: "brain_device_register", label: DESKTOP_LABEL });
+      // A paid seat that chose Lite also registers with the full Brain (GitHub updates).
+      const st = this.status;
+      const needsFull = !!st && st.seatTier !== "free" && !st.fullRegistered;
+      if (!st?.registered || needsFull) await this.call({ op: "brain_device_register", label: DESKTOP_LABEL });
     } catch (e) {
       code = toTransportError(e).code;
     } finally {

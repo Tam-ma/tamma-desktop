@@ -130,6 +130,17 @@ impl BrainSettings {
             self.device_registered
         }
     }
+
+    /// Whether this device is registered with `engine`'s backend. The ordinary registration
+    /// reached Lite while the seat is free and the full Brain while it is paid (the store
+    /// clears it when the seat moves between the two, see [`BrainStore::set_seat_tier`]).
+    pub fn registered_on(&self, engine: Engine) -> bool {
+        let free = self.seat_tier == SeatTier::Free;
+        match engine {
+            Engine::Full => !free && self.device_registered,
+            Engine::Lite => self.lite_device_registered || (free && self.device_registered),
+        }
+    }
 }
 
 /// Opaque run metadata row.
@@ -325,9 +336,15 @@ impl BrainStore {
         Ok(())
     }
 
+    /// The seat's tier. A move between free and paid clears the ordinary registration: the
+    /// edge router sends a free seat's `devices/register` to Lite and a paid seat's to the
+    /// full Brain, so it was made with the other backend.
     pub fn set_seat_tier(&self, tier: SeatTier) -> BrainResult<()> {
         self.lock()?.execute(
-            "UPDATE brain_config SET seat_tier = ?1, updated_at = ?2 WHERE id = 1",
+            "UPDATE brain_config SET seat_tier = ?1,
+                device_registered = CASE WHEN (seat_tier = 'free') = (?1 = 'free')
+                    THEN device_registered ELSE 0 END,
+                updated_at = ?2 WHERE id = 1",
             params![tier.as_str(), now()],
         )?;
         Ok(())
@@ -534,6 +551,31 @@ mod tests {
         s.set_device_registered(false).unwrap();
         let cfg = s.settings().unwrap();
         assert!(!cfg.device_registered && !cfg.lite_device_registered);
+    }
+
+    #[test]
+    fn a_move_between_free_and_paid_voids_the_ordinary_registration() {
+        let s = BrainStore::open_in_memory().unwrap();
+        s.set_device_registered(true).unwrap();
+        assert!(s.settings().unwrap().registered_on(Engine::Lite));
+        assert!(!s.settings().unwrap().registered_on(Engine::Full));
+        // Free → pro: the ordinary registration was made with Lite.
+        s.set_seat_tier(SeatTier::Pro).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(!cfg.device_registered);
+        assert!(!cfg.registered_on(Engine::Full) && !cfg.registered_on(Engine::Lite));
+        s.set_device_registered(true).unwrap();
+        s.set_registered_for(Route::ChosenLite).unwrap();
+        // Pro → team keeps it (both reach the full Brain).
+        s.set_seat_tier(SeatTier::Team).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(cfg.registered_on(Engine::Full) && cfg.registered_on(Engine::Lite));
+        // Paid → free: the full-Brain registration no longer counts; Lite's does.
+        s.set_seat_tier(SeatTier::Free).unwrap();
+        let cfg = s.settings().unwrap();
+        assert!(!cfg.device_registered && cfg.lite_device_registered);
+        assert!(!cfg.registered_on(Engine::Full) && cfg.registered_on(Engine::Lite));
+        assert!(!cfg.registered_for(Route::FreeSeat));
     }
 
     #[test]

@@ -1020,12 +1020,30 @@ async fn dispatch(
     }
 }
 
+/// The event aggregate only the daemon writes (`TAMMA_AI.RUN.ENGINE`).
+const RESERVED_TAMMA_AI_AGGREGATE: &str = "TAMMA_AI";
+
 async fn submit(
     state: &Arc<ServerState>,
     peer: &Peer,
     raw: Option<Value>,
 ) -> Result<Value, RpcError> {
     let p: SubmitParams = params(raw)?;
+    // `TAMMA_AI.*` events are the daemon's own record of Tamma AI runs (which engine a run
+    // used): a client can't write one.
+    if let Some(e) = p
+        .events
+        .iter()
+        .find(|e| e.event_type.aggregate() == RESERVED_TAMMA_AI_AGGREGATE)
+    {
+        return Err(RpcError::new(
+            ErrorCode::InvalidParams,
+            format!(
+                "`{}` events are recorded by the daemon only",
+                e.event_type.as_str()
+            ),
+        ));
+    }
     // Digest the *normalized* params (defaults filled, keys canonicalized) so equivalent
     // retries match and any semantic change is detected as ID reuse.
     let normalized =

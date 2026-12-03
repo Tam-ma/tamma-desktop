@@ -150,6 +150,8 @@ export function deriveAccount(status: BrainStatus | null, failure: LinkFailure |
   const entitled = signedIn && status.entitled;
   const notice = status.workflowConsent;
   const ready = linked && tammaAiOn && notice;
+  // GitHub updates are the full Brain's: a paid seat that chose Lite needs that registration too.
+  const githubLinked = linked && (status.fullRegistered || status.seatTier === "free");
   // Shown until the computer is ready, even when the step that failed wasn't registration.
   const code = signedIn && !ready ? failedCode : null;
   const failed = code !== null && !linked;
@@ -170,7 +172,7 @@ export function deriveAccount(status: BrainStatus | null, failure: LinkFailure |
       ? "signedOut"
       : !entitled
         ? "notEntitled"
-        : !linked
+        : !githubLinked
           ? failed
             ? "linkFailed"
             : "notLinked"

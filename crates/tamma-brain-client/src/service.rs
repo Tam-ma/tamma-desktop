@@ -521,6 +521,9 @@ impl BrainService {
             "device_id": device.device_id(),
             "key_thumbprint": device.thumbprint(),
             "device_registered": s.registered_for(route),
+            // Registered with the full Brain: GitHub updates and `desktop-requirements` need
+            // it whatever engine new runs use.
+            "full_registered": s.registered_on(Engine::Full),
             "signed_in": signed_in,
             "email": email,
             "seat_tier": s.seat_tier,
@@ -586,7 +589,8 @@ impl BrainService {
             && s.tamma_ai_enabled
             && self.signed_in()
             && self.store.workflow_consent()?
-            && !s.registered_for(s.route())
+            && (!s.registered_for(s.route())
+                || (s.route().is_chosen_lite() && !s.registered_on(Engine::Full)))
         {
             match self.register_device(RegisterParams::default()).await {
                 Ok(_) => out = self.status()?,
@@ -816,9 +820,10 @@ impl BrainService {
         }
         drop(previous);
         self.session.save(&origin, &p.seat_jwt)?;
-        let tier = p
-            .seat_tier
-            .or_else(|| unverified_seat_tier(&p.seat_jwt))
+        // The tier the edge router reads from the seat value wins over the caller's hint: it
+        // picks the engine.
+        let tier = unverified_seat_tier(&p.seat_jwt)
+            .or(p.seat_tier)
             .unwrap_or_default();
         self.store.set_seat_tier(tier)?;
         // A new session may belong to another seat: registration must be re-proven, and
@@ -857,16 +862,8 @@ impl BrainService {
         self.require_enabled()?;
         let label = valid_label(p.label)?;
         let client = self.client()?;
-        let device_id = client.device().device_id().to_owned();
-        let thumbprint = client.device().thumbprint();
         let route = client.route().await?;
-        let resp = client.register_device_on(route, label, None).await?;
-        if resp.device_id != device_id || resp.key_thumbprint != thumbprint {
-            return Err(BrainClientError::Protocol(
-                "registration acknowledged a different device key".into(),
-            ));
-        }
-        self.store.set_registered_for(route)?;
+        let resp = client.register_and_record(route, label).await?;
         Ok(json!({
             "device_id": resp.device_id,
             "key_thumbprint": resp.key_thumbprint,
@@ -917,7 +914,8 @@ impl BrainService {
     }
 
     /// Starts the workflow a finished `desktop-requirements` run named next
-    /// (`desktop-issue-cycle`) with the same run context, on protocol v2.
+    /// (`desktop-issue-cycle`) with the same run context, on protocol v2. It starts on the full
+    /// Brain, where the requirements run was, also after the seat chose Lite for new runs.
     pub async fn run_in_context(
         &self,
         p: RunStartParams,
@@ -933,11 +931,22 @@ impl BrainService {
         self.check_ready(|s| s.registered_for(s.route()))
     }
 
-    /// [`Self::check_can_run`] for the later calls of a full-Brain run (`desktop-requirements`
-    /// only runs there): what counts is the ordinary registration, also after the seat chose
-    /// Lite for new runs.
-    pub(crate) fn check_can_continue_on_full(&self) -> BrainResult<()> {
-        self.check_ready(|s| s.device_registered)
+    /// [`Self::check_can_run`] for a call that only `engine` serves (`desktop-requirements`
+    /// and GitHub updates are the full Brain's, also after the seat chose Lite for new runs),
+    /// or for a later call of a run that engine sealed.
+    pub fn check_can_use(&self, engine: Engine) -> BrainResult<()> {
+        self.check_ready(|s| s.registered_on(engine))
+    }
+
+    /// [`Self::check_can_run`] for a later call of the run sealed by `run_token`: the engine
+    /// that sealed it must know this device (either engine when the token doesn't say).
+    pub(crate) fn check_can_continue(&self, run_token: Option<&str>) -> BrainResult<()> {
+        match run_token.and_then(token_engine) {
+            Some(engine) => self.check_can_use(engine),
+            None => {
+                self.check_ready(|s| s.registered_on(Engine::Full) || s.registered_on(Engine::Lite))
+            }
+        }
     }
 
     fn check_ready(
@@ -964,7 +973,12 @@ impl BrainService {
         observer: Option<LocalRunObserver>,
         context: Option<crate::protocol::RunContext>,
     ) -> BrainResult<Value> {
-        self.check_can_run()?;
+        // A hand-off continues a full-Brain run there.
+        let pinned = context.is_some().then_some(Route::Full);
+        match pinned {
+            Some(route) => self.check_can_use(route.engine())?,
+            None => self.check_can_run()?,
+        }
         let workflow_id = p.workflow_id.trim().to_owned();
         let raw_issue = IssueContext {
             title: scrub_request_text(p.issue.title.trim()),
@@ -998,7 +1012,16 @@ impl BrainService {
             .with_retry(self.cfg.retry)
             .with_human_waits(self.waits.clone())
             .with_event_poll(self.cfg.event_poll);
-        let (started, inserted, route) = driver.start_routed(&req).await?;
+        let (started, inserted, route) = match pinned {
+            Some(route) => driver
+                .start_on(route, &req)
+                .await
+                .map(|(s, i)| (s, i, route))?,
+            None => driver.start_routed(&req).await?,
+        };
+        // Also on a replay: the event is recorded once per run (a crash between the start and
+        // the record is mended by the retry).
+        self.report_engine(&req.workflow_id, route, &started.run_id, &started.run_token);
         if !inserted {
             // Server replay of client_request_id. Never reset the local receipt or
             // execute the first directive again after a restart or a concurrent retry.
@@ -1007,7 +1030,6 @@ impl BrainService {
             });
         }
         let run_id = started.run_id.clone();
-        self.report_engine(&req.workflow_id, route, &run_id, &started.run_token);
         let (pack_version, workflow_version) = (
             started.pack_version.clone(),
             started.workflow_version.clone(),
@@ -1154,7 +1176,9 @@ impl BrainService {
     /// `brain.run.events`: the run's events from the Brain (`POST /v1/workflows/events`).
     /// Only id- and code-shaped values are passed on.
     pub async fn run_events(&self, p: RunEventsParams) -> BrainResult<Value> {
-        self.check_can_run()?;
+        // Readiness first (no store read when Tamma AI is off), then the engine that sealed
+        // this run must know the device.
+        self.check_ready(|s| s.registered_on(Engine::Full) || s.registered_on(Engine::Lite))?;
         let r = self
             .store
             .run(&p.run_id)?
@@ -1162,6 +1186,7 @@ impl BrainService {
         let run_token = r.run_token.ok_or_else(|| {
             BrainClientError::NotFound(format!("brain run `{}` has no events", p.run_id))
         })?;
+        self.check_can_continue(Some(&run_token))?;
         let resp = self
             .client()?
             .run_events(&RunEventsRequest {
@@ -1262,7 +1287,7 @@ impl BrainService {
         let Some(run_token) = record.run_token else {
             return Ok(CellRunPresence::Unknown);
         };
-        if self.check_can_run().is_err() {
+        if self.check_can_continue(Some(&run_token)).is_err() {
             return Ok(CellRunPresence::Unknown);
         }
         let client = match self.client() {

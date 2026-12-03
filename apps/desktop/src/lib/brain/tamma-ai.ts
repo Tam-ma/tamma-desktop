@@ -40,6 +40,8 @@ export interface BrainStatus {
   deviceId: string;
   thumbprint: string;
   registered: boolean;
+  /** Registered with the full Brain, which serves GitHub updates (also for a paid seat that chose Lite). */
+  fullRegistered: boolean;
   signedIn: boolean;
   email?: string | null;
   seatTier: SeatTier;
@@ -285,6 +287,8 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
   const enabled = b(o["tamma_ai_enabled"]);
   const signedIn = b(o["signed_in"]);
   const email = sOrNull(o["email"]);
+  const registered = b(o["device_registered"]);
+  const seatTier = tierOf(o["seat_tier"]) ?? "free";
   return {
     mode: enabled ? "paid_tamma_ai" : "free_basic_local",
     enabled,
@@ -292,10 +296,12 @@ export function normalizeBrainStatus(v: unknown): BrainStatus {
     brainUrl: s(o["brain_url"]),
     deviceId: s(o["device_id"]),
     thumbprint: s(o["key_thumbprint"]),
-    registered: b(o["device_registered"]),
+    registered,
+    // An older tammad has no engine choice: a paid seat's registration is the full Brain's.
+    fullRegistered: o["full_registered"] === undefined ? registered && seatTier !== "free" : b(o["full_registered"]),
     signedIn,
     email: signedIn && email && email.includes("@") && email.length <= 254 ? email.trim() : null,
-    seatTier: tierOf(o["seat_tier"]) ?? "free",
+    seatTier,
     engine: engineOf(o["engine"]) ?? "full",
     engineChoice: engineOf(o["engine_choice"]) ?? "full",
     engineChoosable: signedIn && b(o["engine_choosable"]),

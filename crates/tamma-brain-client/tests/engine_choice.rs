@@ -193,7 +193,10 @@ async fn a_paid_seat_that_chose_lite_registers_and_starts_on_the_lite_paths() {
         .await
         .unwrap();
     assert_eq!(reg["engine"], "lite");
-    assert_eq!(s.svc.status().unwrap()["device_registered"], true);
+    let st = s.svc.status().unwrap();
+    assert_eq!(st["device_registered"], true);
+    // Also registered with the full Brain: GitHub updates and requirements are served there.
+    assert_eq!(st["full_registered"], true);
     let v = s.svc.run_start(start("feature.v1")).await.unwrap();
     assert_eq!(v["status"], "completed", "{v}");
 
@@ -202,9 +205,8 @@ async fn a_paid_seat_that_chose_lite_registers_and_starts_on_the_lite_paths() {
     for p in LITE {
         assert_eq!(s.mock.count(p), 1, "{p}");
     }
-    for p in ORDINARY {
-        assert_eq!(s.mock.count(p), 0, "{p}");
-    }
+    assert_eq!(s.mock.count("/v1/devices/register"), 1);
+    assert_eq!(s.mock.count("/v1/workflows/start"), 0);
     assert!(s.mock.count("/v1/workflows/next-step") > 0);
     assert!(s
         .mock
@@ -325,12 +327,14 @@ async fn reconciling_lists_full_brain_runs_after_choosing_lite() {
     s.svc.requirements_cancel(&started.run_token).await.unwrap();
     assert_eq!(s.mock.count("/v1/workflows/cancel"), 1);
 
+    // Registered on Lite only (the full Brain registration failed or never happened).
     let lite_only = seat("pro", Engine::Lite).await;
     lite_only
         .svc
-        .register_device(RegisterParams::default())
-        .await
+        .store()
+        .set_registered_for(tamma_brain_client::Route::ChosenLite)
         .unwrap();
+    assert!(lite_only.svc.check_can_run().is_ok());
     let before = lite_only.mock.request_count();
     let err = lite_only
         .svc
@@ -349,4 +353,27 @@ async fn reconciling_lists_full_brain_runs_after_choosing_lite() {
         "{err:?}"
     );
     assert_eq!(lite_only.mock.request_count(), before);
+}
+
+/// The hand-off from a full-Brain requirements run starts on the full Brain also after the
+/// seat chose Lite, and is reported as such.
+#[tokio::test]
+async fn a_hand_off_stays_on_the_full_brain() {
+    let s = seat("pro", Engine::Lite).await;
+    s.svc
+        .register_device(RegisterParams::default())
+        .await
+        .unwrap();
+    let v = s
+        .svc
+        .run_in_context(start("feature.v1"), context(), Arc::new(Ok))
+        .await
+        .unwrap();
+    assert_eq!(s.mock.count("/v1/workflows/start"), 1);
+    assert_eq!(s.mock.count("/v1/lite/workflows/start"), 0);
+    let used = s.used.lock().unwrap().clone();
+    assert_eq!(used.len(), 1, "{used:?}");
+    assert_eq!(used[0].run_id, v["run_id"].as_str().unwrap());
+    assert_eq!(used[0].engine, Engine::Full);
+    assert_eq!(used[0].requested, Engine::Full);
 }

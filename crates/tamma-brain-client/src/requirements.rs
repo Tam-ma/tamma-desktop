@@ -4,7 +4,7 @@
 //! digest: never the request text, the answers or the document (the start's issue title is
 //! the fixed [`REQUEST_TITLE`]).
 
-use crate::engine::Engine;
+use crate::engine::{Engine, Route};
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::{
     ActiveRunsRequest, ActiveRunsResponse, CancelRunRequest, IssueContext, NextStepRequest,
@@ -42,7 +42,7 @@ impl BrainService {
     /// `desktop-requirements`, so a free seat, or a paid one that chose Lite, gathers
     /// requirements on this computer. No network I/O.
     pub fn requirements_available(&self) -> bool {
-        self.check_can_run().is_ok()
+        self.check_can_use(Engine::Full).is_ok()
             && self
                 .store()
                 .settings()
@@ -56,7 +56,7 @@ impl BrainService {
         context: RunContext,
         client_request_id: &str,
     ) -> BrainResult<StartRunResponse> {
-        self.check_can_run()?;
+        self.check_can_use(Engine::Full)?;
         if !context.is_bounded() {
             return Err(BrainClientError::Invalid(
                 "the run context has an empty or overlong id".into(),
@@ -64,7 +64,7 @@ impl BrainService {
         }
         let client = self.client()?;
         let route = client.route().await?;
-        if route.engine() != Engine::Full {
+        if route != Route::Full {
             return Err(BrainClientError::Invalid(
                 "Tamma AI Lite does not gather requirements; they are gathered on this computer"
                     .into(),
@@ -87,7 +87,7 @@ impl BrainService {
         &self,
         req: &NextStepRequest,
     ) -> BrainResult<NextStepResponse> {
-        self.check_can_continue_on_full()?;
+        self.check_can_continue(Some(&req.run_token))?;
         self.client()?.next_step(req).await
     }
 
@@ -107,7 +107,7 @@ impl BrainService {
             resume_state: None,
             client_request_id: Some(format!("{wait_id}:{choice}")),
         };
-        self.check_can_continue_on_full()?;
+        self.check_can_continue(Some(run_token))?;
         self.client()?.respond(&req).await
     }
 
@@ -127,7 +127,8 @@ impl BrainService {
         &self,
         req: &ActiveRunsRequest,
     ) -> BrainResult<ActiveRunsResponse> {
-        self.check_can_continue_on_full()?;
+        // `/workflows/active` is served by the full Brain only.
+        self.check_can_use(Engine::Full)?;
         self.client()?.active_runs(req).await
     }
 }

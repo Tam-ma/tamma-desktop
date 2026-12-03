@@ -598,6 +598,18 @@ impl RemoteRunDriver {
         req: &StartRunRequest,
     ) -> BrainResult<(StartRunResponse, bool, crate::engine::Route)> {
         let route = self.brain.route().await?;
+        self.start_on(route, req)
+            .await
+            .map(|(resp, inserted)| (resp, inserted, route))
+    }
+
+    /// [`Self::start`] on `route` whatever the seat's choice (a hand-off from a full-Brain
+    /// run stays on the full Brain).
+    pub async fn start_on(
+        &self,
+        route: crate::engine::Route,
+        req: &StartRunRequest,
+    ) -> BrainResult<(StartRunResponse, bool)> {
         let resp = self
             .with_retries(|| self.brain.start_run_on(route, req))
             .await?;
@@ -612,7 +624,7 @@ impl RemoteRunDriver {
             step_seq: resp.directive.step_seq,
             run_token: &resp.run_token,
         })?;
-        Ok((resp, inserted, route))
+        Ok((resp, inserted))
     }
 
     /// Drives a run (root or child) to a terminal outcome and records it.

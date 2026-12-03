@@ -306,6 +306,41 @@ async fn untrusted_verification_links_are_rejected() {
     }
 }
 
+/// A refresh after a `401` that moves the seat from paid to free: the start chosen for the
+/// full Brain is not sent again with the free seat (the edge router would take it to Lite),
+/// and the registration made with the full Brain no longer counts.
+#[tokio::test]
+async fn a_refresh_that_moves_the_seat_to_free_does_not_resend_the_start() {
+    let r = rig(MockAuthOptions::default(), true).await;
+    let done = signed_in(&r).await;
+    assert_eq!(done["device_registered"], true, "{done}");
+    r.auth
+        .set_seat_tier(tamma_brain_client::protocol::SeatTier::Free);
+    let current = r.auth.minted_seats().last().cloned().unwrap();
+    r.brain.ledger().revoke(&current);
+
+    let e = r.svc.run_start(run_params()).await.unwrap_err();
+    assert!(e.is_unauthorized(), "{e:?}");
+    assert_eq!(r.auth.count(auth_paths::TOKEN_REFRESH), 1);
+    let starts: Vec<u16> = r
+        .brain
+        .seen()
+        .iter()
+        .filter(|s| s.path == "/v1/workflows/start")
+        .map(|s| s.status)
+        .collect();
+    assert_eq!(starts, vec![401], "sent once, with the old seat only");
+    let st = r.svc.status().unwrap();
+    assert_eq!(st["seat_tier"], "free", "{st}");
+    assert_eq!(st["engine"], "lite", "{st}");
+    assert_eq!(st["device_registered"], false, "{st}");
+    assert_eq!(st["full_registered"], false, "{st}");
+    let before = r.brain.request_count();
+    let e = r.svc.run_start(run_params()).await.unwrap_err();
+    assert_eq!(e.stable_code(), "BRAIN.DEVICE_NOT_REGISTERED", "{e:?}");
+    assert_eq!(r.brain.request_count(), before);
+}
+
 #[tokio::test]
 async fn seats_refresh_silently_before_expiry_and_after_a_401() {
     // The first seat expires within the refresh window.
