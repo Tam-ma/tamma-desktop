@@ -573,7 +573,7 @@ mod tests {
 
     #[test]
     fn ids_never_carry_paths_or_file_names() {
-        assert_eq!(safe_id("/Users/me/x.rs"), "_Users_me_x_rs");
+        assert_eq!(safe_id("/srv/me/x.rs"), "_srv_me_x_rs");
         assert!(safe_id(&"a".repeat(500)).len() <= 96);
         let mut set = InputSet::new("adl.debug", "fix", "implementer");
         set.add(Checks, "C:\\repo\\out.log");
