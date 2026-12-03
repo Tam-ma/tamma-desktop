@@ -544,6 +544,19 @@ fn restart_redelivers_child_wakeups_and_keeps_pending_approvals() {
     assert_eq!(state(&t, &worker), "completed");
     assert_eq!(state(&t, &parent), "waiting_for_children");
 
+    // Tamma itself (an agent, a schedule) can't answer, even in-process.
+    for agent in ["agent:worker", "schedule:nightly", "tamma:jev"] {
+        assert!(
+            t.call(
+                "thread.respond",
+                agent,
+                json!({"thread_id": approver, "decision": "approve"})
+            )
+            .is_err(),
+            "{agent}"
+        );
+    }
+    assert_eq!(get(&t, &approver)["approvals"][0]["state"], "pending");
     t.set_local_device(std::sync::Arc::new(|| Some("dev-here".to_owned())));
     ok(
         &t,

@@ -927,6 +927,8 @@ impl Workflows {
             r.pending_choice = Some(choice.into());
             r.choice_at_ms = Some(now_ms);
             r.answered_by = Some(HANDOFF.into());
+            // No computer answered this round; an earlier person's device is stale.
+            r.answered_on_device_id = None;
             r.updated_at_ms = now_ms;
             store::save(tx, &r)?;
             event(tx, "DEVRUN.RUN.ANSWERED", &r, json!({"waitId": wait.wait_id, "choice": choice, "answeredBy": HANDOFF, "debugRunId": child.run_id}))

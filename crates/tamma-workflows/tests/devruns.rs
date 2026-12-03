@@ -401,6 +401,8 @@ fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_ca
     let coding_run = get(&wf, &coding_id);
     assert_eq!(coding_run["status"], "completed", "{coding_run}");
     assert_eq!(coding_run["answered_by"], "debug_handoff");
+    // The hand-off answered, not a computer: no device is recorded for it.
+    assert_eq!(coding_run["answered_on_device_id"], Value::Null);
     assert_eq!(coding_run["summary"]["debug_rounds"], 1);
     // Green's retry read the root cause the debug run confirmed (locally).
     let green = f

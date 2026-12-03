@@ -906,6 +906,8 @@ impl Workflows {
                         row.pending_choice = Some(policy::CHOICE_APPROVE.into());
                         row.choice_at_ms = Some(now_ms);
                         row.answered_by = Some("automation".into());
+                        // No computer answered this round; an earlier person's device is stale.
+                        row.answered_on_device_id = None;
                         event(tx, "REQUIREMENTS.RUN.ANSWERED", &row, json!({"waitId": wait_id, "choice": policy::CHOICE_APPROVE, "answeredBy": "automation", "answers": 0}))?;
                     }
                 }

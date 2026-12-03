@@ -1242,12 +1242,15 @@ impl Threads {
     // -------------------------------------------------------------- approvals
 
     pub(crate) fn thread_respond(&self, raw: Value, principal: &str) -> Result<Value> {
+        // Only the person answers an approval, whoever calls in-process: IPC governance alone
+        // doesn't cover callers inside the daemon.
+        if tamma_workflows::is_agent_principal(principal) {
+            return Err(ThreadsError::invalid(
+                "Only the person can answer an approval.",
+            ));
+        }
         let normalized = raw.clone();
-        let answered_by = if tamma_workflows::is_agent_principal(principal) {
-            "tamma"
-        } else {
-            "person"
-        };
+        let answered_by = "person";
         let on_device = self.device_of(principal);
         let p: RespondParams = parse(raw)?;
         if !matches!(p.decision.as_str(), "approve" | "reject") {
