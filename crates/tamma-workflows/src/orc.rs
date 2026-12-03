@@ -634,7 +634,7 @@ fn bounded_text(text: &str) -> Result<String> {
 
 /// Where the Orchestrator's shell runs. Without it, the model cd'd into the person's folder from
 /// the prompt, and every read-only command there asked for approval.
-pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project at the same commit. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
+pub(crate) const ORC_CHECKOUT_NOTE: &str = "\nYour shell and file tools start in your own checkout of this project. Read and run things there with relative paths; do not cd to the project folder above, because commands outside your checkout need the person's approval.";
 
 /// Model-selected inputs. Paths, execution mode and idempotency keys come from the daemon.
 const ORC_START_FIELDS: &[&str] = &[

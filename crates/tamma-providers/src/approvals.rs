@@ -1207,12 +1207,13 @@ fn grep_options(args: &[&str], flag: impl Fn(&str) -> bool) -> usize {
     while let Some(word) = args.get(i) {
         if flag(word) {
             i += 1;
-        } else if matches!(*word, "-A" | "-B" | "-C") && args.get(i + 1).is_some_and(|n| decimal(n))
+        } else if matches!(*word, "-A" | "-B" | "-C")
+            && args.get(i + 1).is_some_and(|n| context_lines(n))
         {
             i += 2;
         } else if ["-A", "-B", "-C"]
             .iter()
-            .any(|p| word.strip_prefix(p).is_some_and(decimal))
+            .any(|p| word.strip_prefix(p).is_some_and(context_lines))
         {
             i += 1;
         } else {
@@ -1230,6 +1231,11 @@ fn grep_flags(word: &str, allowed: &str) -> bool {
 
 fn decimal(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// A grep context count: a plain decimal of at most 999 lines.
+fn context_lines(s: &str) -> bool {
+    (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Walk from the canonical root so missing leaves can be created safely. Reject
@@ -1317,12 +1323,16 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path) -> bool {
         }
         "rg" if args == ["--files"] => return true,
         "grep" | "rg" => {
-            // rg reads some of grep's letters differently (`-E` names an encoding there).
-            let flag = |s: &str| match program {
-                "grep" => grep_flags(s, "nirlLEFvwcoxhHs"),
-                _ => matches!(s, "-n" | "-i" | "-r" | "-rn" | "-l"),
+            // rg reads some of grep's letters differently (`-E` names an encoding there, `-r`
+            // takes a replacement, `-A` and friends are not parsed here): only plain flags.
+            let skip = match program {
+                "grep" => grep_options(args, |s| grep_flags(s, "nirlLEFvwcoxhHs")),
+                _ => args
+                    .iter()
+                    .take_while(|s| matches!(**s, "-n" | "-i" | "-l"))
+                    .count(),
             };
-            let args = &args[grep_options(args, flag)..];
+            let args = &args[skip..];
             let Some((pattern, paths)) = args.split_first() else {
                 return false;
             };
@@ -2492,6 +2502,8 @@ mod tests {
             r#"cat -n README.md | grep -A 2 -B2 "x""#,
             r#"cat -n README.md | grep -E "\(""#,
             r#"cd src && grep -n -A3 "a\|b" duration.js"#,
+            r#"grep -A 999 "x" README.md"#,
+            r#"rg -n -i "a" README.md src"#,
         ] {
             let req = bash(command, None);
             assert!(policy.allows(Some(&worktree), &req), "{command}");
@@ -2514,6 +2526,13 @@ mod tests {
             r#"grep -n "a\\" README.md"#.into(),
             "grep -n \"a\\\nb\" README.md".into(),
             r#"grep -n a\|b README.md"#.into(),
+            // Context counts are small plain numbers.
+            r#"grep -A 99999 "x" README.md"#.into(),
+            r#"grep -A1e3 "x" README.md"#.into(),
+            // rg takes a replacement after -r and its own context syntax: not read here.
+            r#"rg -r x "a" README.md"#.into(),
+            r#"rg -rn "a" README.md"#.into(),
+            r#"rg -A3 "a" README.md"#.into(),
         ] {
             assert!(
                 !policy.allows(Some(&worktree), &bash(&command, None)),
