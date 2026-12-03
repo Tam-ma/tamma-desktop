@@ -268,6 +268,10 @@ pub fn prompt(stage: &str, role_prompt: Option<&str>, inp: &StageInputs) -> Stri
                 findings.push_str("Some questions were not answered: state every assumption you made in their place.\n");
             }
             contract.push_str("Reply with one JSON object: issueId and criteria as the guidance says, plus \"summary\" (one paragraph: what is being built), \"outOfScope\" (a list of what this work does not include) and \"assumptions\" (a list of every assumption made; empty when none).\n");
+            contract.push_str(&format!(
+                "Keep the whole document under {} KiB: one short statement per criterion and no repetition. Every later stage reads it whole, so a longer one is sent back to be written shorter.\n",
+                MAX_DOCUMENT_BYTES / 1024
+            ));
         }
         _ => {}
     }
@@ -663,6 +667,8 @@ mod tests {
         let w = read_reply(policy::WRITE, &i, Ok(long.to_string()));
         assert_eq!(w.receipt.status, ReceiptStatus::NeedsRevision);
         assert!(w.document.is_none());
+        // The writer is told the limit up front, so a retry knows to write it shorter.
+        assert!(prompt(policy::WRITE, None, &i).contains("under 60 KiB"));
     }
 
     #[test]
