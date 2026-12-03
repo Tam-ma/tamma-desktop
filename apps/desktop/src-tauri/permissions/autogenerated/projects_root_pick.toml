@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-projects-root-pick"
+description = "Enables the projects_root_pick command without any pre-configured scope."
+commands.allow = ["projects_root_pick"]
+
+[[permission]]
+identifier = "deny-projects-root-pick"
+description = "Denies the projects_root_pick command without any pre-configured scope."
+commands.deny = ["projects_root_pick"]

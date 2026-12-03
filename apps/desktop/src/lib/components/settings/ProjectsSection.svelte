@@ -13,6 +13,7 @@
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
+  import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
@@ -140,6 +141,7 @@
   {#if show !== "worktrees"}
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Projects</h3>{/if}
     <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void pickProject()} data-testid="projects-add">{i18n.t("project.add")}</button>
+    <ProjectsRootSetting />
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">

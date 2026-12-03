@@ -1,46 +1,343 @@
+<!--
+  Add project: a local folder (dialog, drop or typed path), a new project, a clone from a
+  connected GitHub or GitLab account, a pasted Git URL, or no project at all (the scratch
+  thread). Every option that makes a folder ends in `addProjectFromPath`, the same checks as a
+  typed path. Used in the empty states and in the Add project dialog.
+-->
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import { i18n } from "../../i18n/i18n.svelte";
+  import type { MessageKey } from "../../i18n/catalog.en";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
-  import { addProjectFromPath, addProjectFromWindow } from "../../shell/add-project";
+  import { addProjectFromPath, addProjectFromWindow, type AddProjectNotice } from "../../shell/add-project";
+  import {
+    ADD_PROJECT_OPTIONS, addProjectError, cancelClone, checkGitUrl, cloneIntoProjects, cloneProgress, createNewProject,
+    filterRepos, listCloneHosts, listHostRepos, projectNameError, readProjectsRoot, repoCloneUrl, startWithoutProject,
+    type AddProjectOption, type CloneHost,
+  } from "../../shell/new-project.svelte";
+
+  let { initial = "folder", ondone = undefined }: { initial?: AddProjectOption; ondone?: () => void } = $props();
 
   const uid = $props.id();
+  // svelte-ignore state_referenced_locally
+  let option = $state<AddProjectOption>(initial);
+  const OPTION_LABELS: Record<AddProjectOption, MessageKey> = {
+    folder: "project.option.folder", new: "project.option.new", host: "project.option.host", url: "project.option.url",
+  };
+
+  // -- Local folder: a typed or pasted path goes through the same checks as the dialog's folder.
   let path = $state("");
   let error = $state("");
   let busy = $state(false);
 
-  // A typed or pasted path goes through the same checks as the dialog's folder.
+  /** Shows a notice from adding the folder; true when the project was added. */
+  function finish(notice: AddProjectNotice | undefined, setError: (m: string) => void): boolean {
+    if (notice?.level === "error") {
+      setError(notice.message);
+      return false;
+    }
+    if (notice) ui.notice = notice;
+    ondone?.();
+    return true;
+  }
+
   async function addTyped(event: SubmitEvent) {
     event.preventDefault();
     if (busy) return;
     busy = true;
     error = "";
     try {
-      const notice = await addProjectFromPath(path);
-      if (notice?.level === "error") {
-        error = notice.message;
-        return;
-      }
-      path = "";
-      if (notice) ui.notice = notice;
+      if (finish(await addProjectFromPath(path), (m) => (error = m))) path = "";
     } finally {
       busy = false;
     }
   }
+
+  async function addFromDialog() {
+    const before = daemon.state.activeProjectId;
+    await addProjectFromWindow();
+    if (daemon.state.activeProjectId !== before) ondone?.();
+  }
+
+  // -- The projects root, shown under New project and the clone options.
+  let root = $state("");
+  $effect(() => {
+    if (option === "folder" || !daemon.isLive) return;
+    readProjectsRoot().then((r) => (root = r.path), () => (root = ""));
+  });
+
+  function openSettings(section: "git" | "connectors", page: string) {
+    ui.showSettings(section, page);
+    ondone?.();
+  }
+
+  // -- Previews: "Creates <path>" / "Clones into <path>", checked by the native host.
+  let preview = $state("");
+  let previewError = $state("");
+  let previewSeq = 0;
+  function runPreview(request: () => Promise<{ path: string }>) {
+    const seq = ++previewSeq;
+    request().then(
+      (r) => { if (seq === previewSeq) { preview = r.path; previewError = ""; } },
+      (e) => { if (seq === previewSeq) { preview = ""; previewError = addProjectError(e); } },
+    );
+  }
+  function clearPreview() {
+    previewSeq += 1;
+    preview = "";
+    previewError = "";
+  }
+
+  // -- New project
+  let name = $state("");
+  const nameKey = $derived(name.trim() ? projectNameError(name) : null);
+  $effect(() => {
+    if (option !== "new") return;
+    const n = name;
+    if (!n.trim() || projectNameError(n) || !daemon.isLive) return clearPreview();
+    const t = setTimeout(() => runPreview(() => daemon.request("project_new_preview", { name: n })), 120);
+    return () => clearTimeout(t);
+  });
+
+  async function create(event: SubmitEvent) {
+    event.preventDefault();
+    const key = projectNameError(name);
+    if (key) { error = i18n.t(key); return; }
+    if (busy) return;
+    busy = true;
+    error = "";
+    try {
+      if (finish(await createNewProject(name), (m) => (error = m))) name = "";
+    } finally {
+      busy = false;
+    }
+  }
+
+  // -- Clone (a Git URL, or a repository of a connected host), with progress and Cancel.
+  let requestId = $state<string | null>(null);
+  const progress = $derived(requestId ? cloneProgress.byRequest[requestId] : undefined);
+  const progressText = $derived(progress
+    ? progress.percent === null
+      ? `${i18n.t(`project.clone.phase.${progress.phase}`)}…`
+      : i18n.t("project.clone.percent", { phase: i18n.t(`project.clone.phase.${progress.phase}`), percent: progress.percent })
+    : i18n.t("project.clone.phase.connecting") + "…");
+
+  async function clone(url: string): Promise<boolean> {
+    if (busy) return false;
+    busy = true;
+    error = "";
+    const id = crypto.randomUUID();
+    requestId = id;
+    try {
+      return finish(await cloneIntoProjects(url, id), (m) => (error = m));
+    } finally {
+      requestId = null;
+      busy = false;
+    }
+  }
+
+  function cancel() {
+    if (requestId) void cancelClone(requestId);
+  }
+  onDestroy(cancel);
+
+  // -- Git URL
+  let url = $state("");
+  const urlCheck = $derived(url.trim() ? checkGitUrl(url) : null);
+  $effect(() => {
+    if (option !== "url") return;
+    const u = url;
+    if (!checkGitUrl(u).ok || !daemon.isLive) return clearPreview();
+    const t = setTimeout(() => runPreview(() => daemon.request("project_clone_preview", { url: u })), 120);
+    return () => clearTimeout(t);
+  });
+
+  async function cloneUrl(event: SubmitEvent) {
+    event.preventDefault();
+    const check = checkGitUrl(url);
+    if (!check.ok) { error = i18n.t(check.error); return; }
+    if (await clone(url)) url = "";
+  }
+
+  // -- From a connected host
+  let hosts = $state<CloneHost[] | null>(null);
+  let hostsFailed = $state(false);
+  let accountId = $state("");
+  let repos = $state<string[] | null>(null);
+  let reposFailed = $state(false);
+  let search = $state("");
+  let repo = $state("");
+  const host = $derived(hosts?.find((h) => h.accountId === accountId) ?? null);
+  const shown = $derived(filterRepos(repos ?? [], search).slice(0, 50));
+
+  $effect(() => {
+    if (option !== "host" || hosts !== null || !daemon.isLive) return;
+    listCloneHosts().then(
+      (list) => { hosts = list; accountId = list[0]?.accountId ?? ""; },
+      () => { hosts = []; hostsFailed = true; },
+    );
+  });
+  $effect(() => {
+    const id = accountId;
+    repos = null;
+    reposFailed = false;
+    repo = "";
+    if (option !== "host" || !id) return;
+    let live = true;
+    listHostRepos(id).then(
+      (list) => { if (live) repos = list; },
+      () => { if (live) { repos = []; reposFailed = true; } },
+    );
+    return () => { live = false; };
+  });
+  $effect(() => {
+    if (option !== "host") return;
+    const h = host;
+    const r = repo;
+    if (!h || !r || !daemon.isLive) return clearPreview();
+    runPreview(() => daemon.request("project_clone_preview", { url: repoCloneUrl(h.host, r) }));
+  });
+
+  async function cloneRepo(event: SubmitEvent) {
+    event.preventDefault();
+    if (!host || !repo) return;
+    if (await clone(repoCloneUrl(host.host, repo))) repo = "";
+  }
+
+  function choose(next: AddProjectOption) {
+    if (busy) return;
+    option = next;
+    error = "";
+    clearPreview();
+  }
+
+  const fieldError = $derived(error || (option === "new" && nameKey ? i18n.t(nameKey) : "")
+    || (option === "url" && urlCheck && !urlCheck.ok ? i18n.t(urlCheck.error) : "") || previewError);
 </script>
 
-<div class="flex flex-col items-center gap-2 py-3">
-  <button class="btn btn-primary" disabled={!daemon.isLive} onclick={() => void addProjectFromWindow()} data-testid="add-project-prompt">{i18n.t("project.folder")}</button>
-  <p class="text-xs text-muted">{i18n.t("project.drop")}</p>
-  <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={addTyped} data-testid="add-project-path-form">
-    <label class="text-xs text-muted" for="{uid}-path">{i18n.t("project.path.label")}</label>
-    <div class="flex gap-1.5">
-      <input id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
-        placeholder={i18n.t("project.path.placeholder")}
-        aria-invalid={error ? "true" : undefined} aria-describedby={error ? `${uid}-error` : undefined}
-        bind:value={path} oninput={() => (error = "")} disabled={!daemon.isLive} data-testid="add-project-path" />
-      <button type="submit" class="btn !h-8" disabled={!daemon.isLive || busy || !path.trim()} data-testid="add-project-path-submit">{i18n.t("project.path.add")}</button>
+<div class="flex w-full flex-col items-center gap-3 py-3" data-testid="add-project-options" data-option={option}>
+  <div class="flex flex-wrap justify-center gap-1" role="group" aria-label={i18n.t("project.options.label")}>
+    {#each ADD_PROJECT_OPTIONS as o (o)}
+      <button type="button" class="chip {option === o ? 'border-accent text-accent' : ''}" aria-pressed={option === o}
+        disabled={busy && option !== o} onclick={() => choose(o)} data-testid="add-project-tab-{o}">{i18n.t(OPTION_LABELS[o])}</button>
+    {/each}
+  </div>
+
+  {#if option === "folder"}
+    <button class="btn btn-primary" disabled={!daemon.isLive} onclick={() => void addFromDialog()} data-testid="add-project-prompt">{i18n.t("project.folder")}</button>
+    <p class="text-xs text-muted">{i18n.t("project.drop")}</p>
+    <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={addTyped} data-testid="add-project-path-form">
+      <label class="text-xs text-muted" for="{uid}-path">{i18n.t("project.path.label")}</label>
+      <div class="flex gap-1.5">
+        <input id="{uid}-path" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+          placeholder={i18n.t("project.path.placeholder")}
+          aria-invalid={error ? "true" : undefined} aria-describedby={error ? `${uid}-error` : undefined}
+          bind:value={path} oninput={() => (error = "")} disabled={!daemon.isLive} data-testid="add-project-path" />
+        <button type="submit" class="btn !h-8" disabled={!daemon.isLive || busy || !path.trim()} data-testid="add-project-path-submit">{i18n.t("project.path.add")}</button>
+      </div>
+      {#if error}<p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-path-error">{error}</p>{/if}
+    </form>
+  {:else if option === "new"}
+    <form class="flex w-full max-w-sm flex-col gap-1" onsubmit={create} data-testid="add-project-new-form">
+      <label class="text-xs text-muted" for="{uid}-name">{i18n.t("project.new.label")}</label>
+      <div class="flex gap-1.5">
+        <input id="{uid}-name" class="field !h-8 min-w-0 flex-1 text-xs" type="text" autocomplete="off" spellcheck="false"
+          placeholder={i18n.t("project.new.placeholder")}
+          aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
+          bind:value={name} oninput={() => (error = "")} disabled={!daemon.isLive || busy} data-testid="add-project-new-name" />
+        <button type="submit" class="btn btn-primary !h-8" disabled={!daemon.isLive || busy || !name.trim() || !!nameKey} data-testid="add-project-new-submit">
+          {busy ? i18n.t("project.new.busy") : i18n.t("project.new.submit")}
+        </button>
+      </div>
+      {#if fieldError}
+        <p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-new-error">{fieldError}</p>
+      {:else if preview}
+        <p id="{uid}-preview" class="truncate text-xs text-muted" data-testid="add-project-new-preview">{i18n.t("project.new.preview", { path: preview })}</p>
+      {/if}
+    </form>
+  {:else if option === "url"}
+    <form class="flex w-full max-w-md flex-col gap-1" onsubmit={cloneUrl} data-testid="add-project-url-form">
+      <label class="text-xs text-muted" for="{uid}-url">{i18n.t("project.url.label")}</label>
+      <div class="flex gap-1.5">
+        <input id="{uid}-url" class="field !h-8 min-w-0 flex-1 font-mono text-xs" type="text" dir="ltr" autocomplete="off" spellcheck="false"
+          placeholder={i18n.t("project.url.placeholder")}
+          aria-invalid={fieldError ? "true" : undefined} aria-describedby={fieldError ? `${uid}-error` : preview ? `${uid}-preview` : undefined}
+          bind:value={url} oninput={() => (error = "")} disabled={!daemon.isLive || busy} data-testid="add-project-url" />
+        <button type="submit" class="btn btn-primary !h-8" disabled={!daemon.isLive || busy || !urlCheck?.ok} data-testid="add-project-url-submit">{i18n.t("project.url.submit")}</button>
+      </div>
+      {#if fieldError}
+        <p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-url-error">{fieldError}</p>
+      {:else if preview && !busy}
+        <p id="{uid}-preview" class="truncate text-xs text-muted" data-testid="add-project-url-preview">{i18n.t("project.url.preview", { path: preview })}</p>
+      {/if}
+    </form>
+  {:else}
+    <form class="flex w-full max-w-md flex-col gap-2" onsubmit={cloneRepo} data-testid="add-project-host-form">
+      {#if hosts === null}
+        <p class="text-xs text-muted" role="status">{i18n.t("project.host.loading")}</p>
+      {:else if hosts.length === 0}
+        <p class="text-xs text-muted" data-testid="add-project-host-none">{hostsFailed ? i18n.t("project.host.loadFailed") : i18n.t("project.host.none")}</p>
+        <button type="button" class="btn btn-sm self-center" onclick={() => openSettings("connectors", "main")} data-testid="add-project-host-connect">{i18n.t("project.host.connect")}</button>
+      {:else}
+        <div class="flex flex-col gap-1">
+          <label class="text-xs text-muted" for="{uid}-host">{i18n.t("project.host.label")}</label>
+          <select id="{uid}-host" class="field !h-8 text-xs" bind:value={accountId} disabled={busy} data-testid="add-project-host-select">
+            {#each hosts as h (h.accountId)}
+              <option value={h.accountId}>{h.label}</option>
+            {/each}
+          </select>
+        </div>
+        <div class="flex flex-col gap-1">
+          <label class="text-xs text-muted" for="{uid}-search">{i18n.t("project.host.search")}</label>
+          <input id="{uid}-search" class="field !h-8 text-xs" type="search" dir="ltr" autocomplete="off" spellcheck="false"
+            bind:value={search} disabled={busy || repos === null} data-testid="add-project-host-search" />
+        </div>
+        {#if repos === null}
+          <p class="text-xs text-muted" role="status">{i18n.t("project.host.loading")}</p>
+        {:else if reposFailed}
+          <p class="text-xs text-danger" role="alert" data-testid="add-project-host-error">{i18n.t("project.host.loadFailed")}</p>
+        {:else if shown.length === 0}
+          <p class="text-xs text-muted" data-testid="add-project-host-empty">{i18n.t("project.host.empty")}</p>
+        {:else}
+          <fieldset class="max-h-48 overflow-y-auto rounded-control border border-line p-1" data-testid="add-project-host-repos">
+            <legend class="sr-only">{i18n.t("project.host.repos")}</legend>
+            {#each shown as r (r)}
+              <label class="flex cursor-pointer items-center gap-2 rounded-control px-2 py-1 text-xs hover:bg-hover {repo === r ? 'text-accent' : ''}">
+                <input type="radio" name="{uid}-repo" value={r} bind:group={repo} disabled={busy} data-testid="add-project-host-repo" data-repo={r} />
+                <span class="truncate font-mono" dir="ltr">{r}</span>
+              </label>
+            {/each}
+          </fieldset>
+        {/if}
+        {#if host}<p class="text-2xs text-faint">{i18n.t("project.host.hint", { host: host.host })}</p>{/if}
+        {#if fieldError}
+          <p class="text-xs text-danger" role="alert" data-testid="add-project-host-clone-error">{fieldError}</p>
+        {:else if preview && !busy}
+          <p class="truncate text-xs text-muted" data-testid="add-project-host-preview">{i18n.t("project.url.preview", { path: preview })}</p>
+        {/if}
+        <button type="submit" class="btn btn-primary !h-8 self-end" disabled={!daemon.isLive || busy || !repo || !!previewError} data-testid="add-project-host-submit">{i18n.t("project.url.submit")}</button>
+      {/if}
+    </form>
+  {/if}
+
+  {#if requestId}
+    <div class="flex w-full max-w-md items-center gap-2" data-testid="add-project-clone-progress">
+      <progress class="h-1.5 min-w-0 flex-1" max="100" value={progress?.percent ?? undefined} aria-label={progressText}></progress>
+      <span class="shrink-0 text-xs text-muted" role="status" aria-live="polite">{progressText}</span>
+      <button type="button" class="btn btn-sm" onclick={cancel} data-testid="add-project-clone-cancel">{i18n.t("project.clone.cancel")}</button>
     </div>
-    {#if error}<p id="{uid}-error" class="text-xs text-danger" role="alert" data-testid="add-project-path-error">{error}</p>{/if}
-  </form>
+  {/if}
+
+  {#if option !== "folder" && root}
+    <p class="text-2xs text-faint" data-testid="add-project-root">
+      <span class="font-mono" dir="ltr">{i18n.t("project.root.in", { path: root })}</span>
+      <button type="button" class="ms-1 underline hover:text-fg" onclick={() => openSettings("git", "projects")} data-testid="add-project-root-change">{i18n.t("project.root.change")}</button>
+    </p>
+  {/if}
+
+  {#if daemon.scratch}
+    <button type="button" class="btn-ghost btn btn-sm" title={i18n.t("project.scratch.hint")} disabled={busy}
+      onclick={() => { if (startWithoutProject()) ondone?.(); }} data-testid="add-project-scratch">{i18n.t("project.scratch")}</button>
+  {/if}
 </div>
