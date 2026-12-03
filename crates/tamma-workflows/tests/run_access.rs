@@ -15,6 +15,8 @@ use tamma_providers::driver::ApprovalRequest;
 use tamma_workflows::documents::DocumentTypeKey as K;
 use tamma_workflows::ports::ImplementPhase;
 
+/// The flags every git diff, log and show must carry.
+const G: &str = "--no-ext-diff --no-textconv";
 fn req(tool: &str, input: serde_json::Value) -> ApprovalRequest {
     serde_json::from_value(json!({"request_id": "r", "tool_name": tool, "input": input})).unwrap()
 }
@@ -130,9 +132,9 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
         read(&file),
         shell(format!("cat {}", file.display())),
         shell(format!("ls {}", dir.display())),
-        shell(format!("git diff {base} {head}")),
-        shell(format!("git diff --stat {base}..{head}")),
-        shell(format!("git log --oneline {base}..{head}")),
+        shell(format!("git diff {G} {base} {head}")),
+        shell(format!("git diff {G} --stat {base}..{head}")),
+        shell(format!("git log {G} --oneline {base}..{head}")),
     ] {
         assert!(reviewer_at_75.allows(Some(&wt), &r), "{:?}", r.input);
     }
@@ -149,8 +151,13 @@ fn reviewers_and_implementers_read_the_runs_records_and_diff_but_nothing_else() 
         shell(format!("cat {}", other.join("README.txt").display())),
         read(&store),
         shell(format!("cat {}", store.display())),
-        shell(format!("git diff {base} main")),
-        shell("git diff 1234567890abcdef1234567890abcdef12345678".into()),
+        shell(format!("git diff {G} {base} main")),
+        shell(format!(
+            "git diff {G} 1234567890abcdef1234567890abcdef12345678"
+        )),
+        // Without the flags that keep git from running other programs.
+        shell(format!("git diff {base} {head}")),
+        shell(format!("git log {base}..{head}")),
     ] {
         assert!(!reviewer_at_75.allows(Some(&wt), &r), "{:?}", r.input);
         assert!(

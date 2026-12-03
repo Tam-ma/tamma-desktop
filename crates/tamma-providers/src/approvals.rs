@@ -279,6 +279,30 @@ impl ReadPolicy {
                     abs,
                 )
             }
+            // A search in scope reads its folder: the same levels as a read there. Out of
+            // scope it stays an unknown tool (a person decides).
+            "Grep" | "Glob" if scope == ScopeKind::ReadOnly => {
+                let from = req.input["path"].as_str().unwrap_or(".");
+                let dir = validated_cwd
+                    .as_ref()
+                    .and_then(|cwd| tamma_core::paths::canonicalize(cwd.join(from)).ok())
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let read_root = canonical_root.as_ref().and_then(|r| {
+                    self.readable_roots(r)
+                        .into_iter()
+                        .find(|rr| Path::new(&dir).starts_with(rr))
+                });
+                let ctx = match read_root {
+                    Some(rr) => match_ctx.clone().with_scratch_root(rr),
+                    None => match_ctx.clone(),
+                };
+                let cls = classify_call(matrix, &ctx, &ToolCall::Read { path: dir });
+                (
+                    ActionEntry::known(&cls.action_id, &cls.about, cls.level),
+                    AbstractContext::from_classification(&cls),
+                )
+            }
             "Edit" | "Write" | "MultiEdit" => {
                 let raw_path = req.input["file_path"].as_str().unwrap_or("");
                 let cls = classify_call(
@@ -429,7 +453,7 @@ impl ReadPolicy {
         };
 
         // 5i: the environment access floor rides next to the action and only ever raises it.
-        let floor = crate::env_access::floor_entry(root, req, self.floor_roots(root, req));
+        let floor = crate::env_access::floor_entry(root, req, &self.floor_roots(root, req));
         let outside = self.outside_project(root, req);
         let effective_level = entry.level.map_or(ALWAYS_HUMAN, |level| {
             level.max(floor.as_ref().and_then(|f| f.level).unwrap_or(0))
@@ -484,7 +508,7 @@ impl ReadPolicy {
 
     /// True when the environment access floor denies this request: no person may allow it.
     pub fn env_denied(&self, root: Option<&Path>, req: &ApprovalRequest) -> bool {
-        crate::env_access::denied(root, req, self.floor_roots(root, req))
+        crate::env_access::denied(root, req, &self.floor_roots(root, req))
     }
 
     /// The refused entry when a project's Tamma aims a write outside its own project.
@@ -561,6 +585,28 @@ impl ReadPolicy {
                     .as_str()
                     .is_some_and(|s| readable(&root, &roots, &cwd, s))
                 {
+                    ScopeKind::ReadOnly
+                } else {
+                    ScopeKind::OutOfScope
+                }
+            }
+            // A search from a readable folder, with a pattern that stays under it.
+            "Grep" | "Glob" => {
+                let roots = self.readable_roots(&root);
+                let from = match &req.input["path"] {
+                    serde_json::Value::Null => true,
+                    v => v.as_str().is_some_and(|s| readable(&root, &roots, &cwd, s)),
+                };
+                let key = if req.tool_name == "Glob" {
+                    "pattern"
+                } else {
+                    "glob"
+                };
+                let pattern = match &req.input[key] {
+                    serde_json::Value::Null => true,
+                    v => v.as_str().is_some_and(relative_glob),
+                };
+                if from && pattern {
                     ScopeKind::ReadOnly
                 } else {
                     ScopeKind::OutOfScope
@@ -733,22 +779,37 @@ impl ReadPolicy {
         Some(review)
     }
 
-    /// The read roots that exist, canonical, leaving out any that holds the turn's root.
+    /// The read roots a turn may use: real folders with no link anywhere in their path, that
+    /// do not hold the turn's root, and that hold only plain files (each with one name) and
+    /// folders. A root with anything else in it (a link, a second name for some other file,
+    /// a device) is left out whole, so nothing reached through it is read.
     fn readable_roots(&self, root: &Path) -> Vec<PathBuf> {
         self.read_roots
             .iter()
-            .filter_map(|r| tamma_core::paths::canonicalize(r).ok())
-            .filter(|r| r.is_dir() && !root.starts_with(r))
+            .filter(|r| r.is_absolute() && clean_tree(r))
+            .filter(|r| tamma_core::paths::canonicalize(r).is_ok_and(|c| &c == *r))
+            .filter(|r| !root.starts_with(r))
+            .cloned()
             .collect()
     }
 
-    /// The read roots the state-root floor lets a command name: only for a command already
-    /// scoped as read-only, which names nothing outside the turn's root and these.
-    fn floor_roots(&self, root: Option<&Path>, req: &ApprovalRequest) -> &[PathBuf] {
-        if !self.read_roots.is_empty() && self.scope_kind(root, req) == ScopeKind::ReadOnly {
-            &self.read_roots
+    /// The read roots the state-root floor lets a request name: for a tool that only reads,
+    /// or a command already scoped as read-only (which names nothing outside the turn's root
+    /// and these). The same roots, checked the same way, as the read scope uses.
+    fn floor_roots(&self, root: Option<&Path>, req: &ApprovalRequest) -> Vec<PathBuf> {
+        if self.read_roots.is_empty() {
+            return Vec::new();
+        }
+        let Some(canonical) = root.and_then(|p| tamma_core::paths::canonicalize(p).ok()) else {
+            return Vec::new();
+        };
+        let read_tool = crate::env_access::READ_TOOLS
+            .contains(&req.tool_name.to_ascii_lowercase().as_str())
+            && crate::env_access::command_of(req).is_none();
+        if read_tool || self.scope_kind(root, req) == ScopeKind::ReadOnly {
+            self.readable_roots(&canonical)
         } else {
-            &[]
+            Vec::new()
         }
     }
 
@@ -1335,6 +1396,59 @@ fn readable(root: &Path, roots: &[PathBuf], cwd: &Path, arg: &str) -> bool {
     contained(root, cwd, arg) || roots.iter().any(|r| scoped_path(r, cwd, arg).is_some())
 }
 
+/// A search pattern that stays under the folder it starts from: relative, with no `..` part
+/// and no drive or home spelling.
+fn relative_glob(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with(['/', '\\', '~', '$', '%'])
+        && !pattern.contains(':')
+        && !pattern.split(['/', '\\']).any(|part| part == "..")
+}
+
+/// True when `dir` is a real folder (not a link) holding only real folders and plain files
+/// with a single name each, at most 1024 entries in all.
+fn clean_tree(dir: &Path) -> bool {
+    let mut stack = vec![dir.to_path_buf()];
+    let mut seen = 0usize;
+    while let Some(at) = stack.pop() {
+        match std::fs::symlink_metadata(&at) {
+            Ok(m) if m.file_type().is_dir() => {}
+            _ => return false,
+        }
+        let Ok(entries) = std::fs::read_dir(&at) else {
+            return false;
+        };
+        for entry in entries {
+            seen += 1;
+            let Ok(entry) = entry else { return false };
+            let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            let kind = meta.file_type();
+            if seen > 1024 || kind.is_symlink() {
+                return false;
+            }
+            if kind.is_dir() {
+                stack.push(entry.path());
+            } else if !kind.is_file() || !single_name(&meta) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn single_name(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    meta.nlink() == 1
+}
+
+#[cfg(not(unix))]
+fn single_name(_meta: &std::fs::Metadata) -> bool {
+    true
+}
+
 /// What a read-only command may name besides paths inside the turn's root.
 struct Readable<'a> {
     /// Canonical read roots.
@@ -1347,22 +1461,57 @@ impl Readable<'_> {
         readable(root, self.roots, cwd, arg)
     }
 
-    /// `HEAD`, one of the run's commits, or a range of those (`a..b`, `a...b`).
-    fn revision(&self, arg: &str) -> bool {
-        let one = |r: &str| {
-            r == "HEAD"
-                || ((7..=64).contains(&r.len())
-                    && r.bytes().all(|b| b.is_ascii_hexdigit())
-                    && self.revisions.iter().any(|k| {
-                        k.len() >= r.len()
-                            && k.bytes().all(|b| b.is_ascii_hexdigit())
-                            && k[..r.len()].eq_ignore_ascii_case(r)
-                    }))
+    /// `HEAD` or one of the run's commits, spelled exactly as a full id (a short id or a
+    /// name could be a ref someone made).
+    fn commit(&self, arg: &str) -> bool {
+        arg == "HEAD"
+            || ((40..=64).contains(&arg.len())
+                && arg.bytes().all(|b| b.is_ascii_hexdigit())
+                && self.revisions.iter().any(|k| k.eq_ignore_ascii_case(arg)))
+    }
+
+    /// A range of the run's commits: `a..b` or `a...b`.
+    fn range(&self, arg: &str) -> bool {
+        arg.split_once("...")
+            .or_else(|| arg.split_once(".."))
+            .is_some_and(|(a, b)| self.commit(a) && self.commit(b))
+    }
+
+    /// `git show`, `git diff` or `git log` that reads only the run's commits: the options
+    /// that turn off external diff and text conversion programs, a few read-only display
+    /// options, then the run's commits (for `log`, exactly one range of them), then paths
+    /// inside the root after `--`. Any other option, commit spelling or path is out.
+    fn git_read(&self, sub: &str, args: &[&str], root: &Path, cwd: &Path) -> bool {
+        let (before, paths) = match args.iter().position(|a| *a == "--") {
+            Some(at) => (&args[..at], &args[at + 1..]),
+            None => (args, &[][..]),
         };
-        match arg.split_once("...").or_else(|| arg.split_once("..")) {
-            Some((a, b)) => one(a) && one(b),
-            None => one(arg),
+        let mut no_ext = false;
+        let mut no_conv = false;
+        let mut commits = 0;
+        let mut ranges = 0;
+        for a in before {
+            match *a {
+                "--no-ext-diff" => no_ext = true,
+                "--no-textconv" => no_conv = true,
+                "--stat" | "--oneline" | "--name-only" | "--name-status" | "--short" => {}
+                "--cached" | "--staged" if sub == "diff" => {}
+                a if self.commit(a) => commits += 1,
+                a if self.range(a) => ranges += 1,
+                _ => return false,
+            }
         }
+        let commits_ok = match sub {
+            "log" => ranges == 1 && commits == 0,
+            "show" => ranges == 0 && commits <= 1,
+            _ => (ranges == 1 && commits == 0) || (ranges == 0 && commits <= 2),
+        };
+        no_ext
+            && no_conv
+            && commits_ok
+            && paths
+                .iter()
+                .all(|p| !p.starts_with('-') && !p.starts_with(':') && contained(root, cwd, p))
     }
 }
 
@@ -1430,33 +1579,9 @@ fn read_command(words: &[&str], root: &Path, cwd: &Path, extra: &Readable<'_>) -
             (paths, &[])
         }
         "git" => match args {
-            ["show" | "log" | "diff", "HEAD"] => return true,
-            ["log", "-n", n] if n.parse::<u32>().is_ok() => return true,
-            // The run's own commits: a reviewer reads the change against its base.
-            ["show" | "log" | "diff", rest @ ..] => {
-                let mut paths = false;
-                return rest.iter().all(|a| {
-                    if *a == "--" {
-                        paths = true;
-                        return true;
-                    }
-                    if paths {
-                        return !a.starts_with('-') && contained(root, cwd, a);
-                    }
-                    matches!(
-                        *a,
-                        "--stat"
-                            | "--oneline"
-                            | "--name-only"
-                            | "--name-status"
-                            | "--no-ext-diff"
-                            | "--no-textconv"
-                            | "--cached"
-                            | "--staged"
-                            | "--short"
-                    ) || extra.revision(a)
-                        || (!a.starts_with('-') && contained(root, cwd, a))
-                });
+            // Only the run's own commits: a reviewer reads the change against its base.
+            [sub @ ("show" | "log" | "diff"), rest @ ..] => {
+                return extra.git_read(sub, rest, root, cwd);
             }
             ["status", rest @ ..] => (
                 rest,
@@ -1709,7 +1834,7 @@ mod tests {
             "cat a.txt | head -50",
             "grep -r foo src | wc -l",
             "ls -la 2>&1",
-            "git log --oneline | head",
+            "git diff --no-ext-diff --no-textconv --stat | head",
             "rg x 2>/dev/null | sort | uniq -c",
         ] {
             let req = ApprovalRequest {
@@ -1739,8 +1864,18 @@ mod tests {
         };
         for (command, expected) in [
             // The first list is the original positive regression case from main.
-            ("git status && git diff; git log --oneline", true),
-            ("git status; git log --oneline | head", true),
+            (
+                "git status && git diff --no-ext-diff --no-textconv; git status --short",
+                true,
+            ),
+            (
+                "git status; git diff --no-ext-diff --no-textconv --stat | head",
+                true,
+            ),
+            // git diff, log and show run no external diff or text conversion program, and a
+            // log walks only the run's range.
+            ("git status && git diff; git log --oneline", false),
+            ("git status; git log --oneline | head", false),
             ("ls 2>&1&&grep 'x;y && z' .||rg \"x||y\" | wc -l", true),
             ("cd src && ls", true),
             ("cd src && cat data | head", true),
@@ -1783,7 +1918,8 @@ mod tests {
         let root = dir.path();
         let policy = ReadPolicy::default();
         for (cmd, expected) in [
-            ("git log --oneline | head", true),
+            ("git status --short | head", true),
+            ("git log --oneline | head", false),
             ("ls 2>/dev/null", false),
             ("ls >/dev/null", false),
             ("ls | sort", false),
@@ -1840,12 +1976,12 @@ mod tests {
                     "ls | awk '{print $1}'",
                     "ls | sed -n '1p'",
                     "cat 'sample file' | jq '.name'",
-                    "git status && git diff; git log --oneline",
+                    "git status && git diff --no-ext-diff --no-textconv; git status --short",
                     "ls; ls",
                     "ls && ls",
                     "ls | head -50 || ls",
                     "ls || ls",
-                    "git show HEAD",
+                    "git show --no-ext-diff --no-textconv HEAD",
                     "cargo test",
                     "cargo test | head",
                     "cargo test 2>&1",
@@ -1916,6 +2052,15 @@ mod tests {
                     "find . -exec sh",
                     "rg --pre cmd data .",
                     "git diff --output file",
+                    "git diff --no-ext-diff --no-textconv --output=file",
+                    "git diff",
+                    "git show HEAD",
+                    "git log --oneline",
+                    "git log --no-ext-diff --no-textconv -n 5",
+                    "git -c diff.external=sh diff --no-ext-diff --no-textconv",
+                    "git --git-dir=.git diff --no-ext-diff --no-textconv",
+                    "git --work-tree=/ diff --no-ext-diff --no-textconv",
+                    "GIT_EXTERNAL_DIFF=sh git diff --no-ext-diff --no-textconv",
                     "git status\nls",
                     "env ls",
                     "git -C / status",
@@ -2345,9 +2490,17 @@ mod tests {
             "cat -n README.md; cat -n src/lint.mjs; npm run test 2>&1 | tail -30; npm run lint 2>&1 | tail -10",
             "npm run lint 2>&1 | tail -3",
             "npm test 2>&1 | tail -8 && npm run lint 2>&1 | tail -2",
-            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --stat",
+            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --no-ext-diff --no-textconv --stat",
             "cd src || npm test",
         ];
+        // The benchmark's plain `git diff --stat` runs no longer by itself: git diff, log and
+        // show run without external diff and text conversion programs. It asks a person.
+        let plain = shell(
+            "npm test; npm run lint 2>&1 | tail -1; git status --short; git diff --stat",
+            None,
+        );
+        assert!(!policy.allows(Some(&worktree), &plain));
+        assert!(!policy.refused(Some(&worktree), &plain));
         for command in automatic {
             let req = shell(command, None);
             assert!(policy.allows(Some(&worktree), &req), "{command}");
@@ -2504,7 +2657,7 @@ mod tests {
             "cat -n test/duration.test.js; cat -n scripts/lint.mjs; cat -n README.md; npm run test 2>&1 | tail -30; npm run lint 2>&1 | tail -5",
             // 4. and 5. Implement: tests, lint and status, filtered with a quoted pattern.
             r#"npm test 2>&1 | grep -E "^(✔|✖|ℹ (pass|fail|tests))"; npm run lint 2>&1 | tail -2; git status --short"#,
-            r#"npm test 2>&1 | grep -E "^ℹ (tests|pass|fail)"; npm run lint 2>&1 | tail -1; git diff --stat; git status --short"#,
+            r#"npm test 2>&1 | grep -E "^ℹ (tests|pass|fail)"; npm run lint 2>&1 | tail -1; git diff --no-ext-diff --no-textconv --stat; git status --short"#,
             "npm test 2>&1 | grep -vc 'ok' | head -n 5",
         ];
         let reads = [
@@ -2512,7 +2665,7 @@ mod tests {
             r#"grep -E '^(a|b)$' README.md"#,
             "cat -n README.md | grep -E \"^ +1\"",
             "ls -la",
-            "git diff",
+            "git diff --no-ext-diff --no-textconv",
             "rg --files",
         ];
         for policy in [&orchestrator, &implement] {
