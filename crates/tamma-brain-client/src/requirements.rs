@@ -1,5 +1,6 @@
 //! `desktop-requirements`: the server holds the requirements policy; every stage runs on this
-//! computer. The calls here carry only opaque ids, the questions, choices and the document's
+//! computer. Every call but cancel needs Tamma AI on (see [`BrainService::check_can_run`]).
+//! The calls here carry only opaque ids, question fingerprints, choices and the document's
 //! digest: never the request text, the answers or the document (the start's issue title is
 //! the fixed [`REQUEST_TITLE`]).
 
@@ -64,6 +65,7 @@ impl BrainService {
         &self,
         req: &NextStepRequest,
     ) -> BrainResult<NextStepResponse> {
+        self.check_can_run()?;
         self.client()?.next_step(req).await
     }
 
@@ -83,10 +85,13 @@ impl BrainService {
             resume_state: None,
             client_request_id: Some(format!("{wait_id}:{choice}")),
         };
+        self.check_can_run()?;
         self.client()?.respond(&req).await
     }
 
-    /// `POST /v1/workflows/cancel`: the server answers `halt` with code `cancelled`.
+    /// `POST /v1/workflows/cancel`: the server answers `halt` with code `cancelled`. Ending a
+    /// run is cleanup, so it needs only the session: it still goes out after Tamma AI is
+    /// turned off.
     pub async fn requirements_cancel(&self, run_token: &str) -> BrainResult<NextStepResponse> {
         self.client()?
             .cancel_run(&CancelRunRequest {
@@ -100,6 +105,7 @@ impl BrainService {
         &self,
         req: &ActiveRunsRequest,
     ) -> BrainResult<ActiveRunsResponse> {
+        self.check_can_run()?;
         self.client()?.active_runs(req).await
     }
 }

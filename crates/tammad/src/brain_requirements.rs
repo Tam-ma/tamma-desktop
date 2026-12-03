@@ -21,7 +21,22 @@ use tamma_workflows::requirements::{
 };
 use tamma_workflows::{Result, WorkflowError};
 
-use crate::brain_exec::workflow_error;
+/// A Brain failure in the runtime's terms: its stable code and a fixed message. The server's
+/// own text never reaches the run, the thread or the logs (it could hold anything, an email
+/// included).
+fn remote_error(e: BrainClientError) -> WorkflowError {
+    let code = e.stable_code().replacen("BRAIN.", "TAMMA_AI.", 1);
+    let message = match e {
+        BrainClientError::NotSignedIn => "Sign in to Tamma AI to continue.",
+        BrainClientError::TammaAiDisabled => "Tamma AI is off. Turn it on to continue.",
+        BrainClientError::ConsentRequired => "Accept the Tamma AI notice to continue.",
+        BrainClientError::DeviceNotRegistered => {
+            "Register this computer with Tamma AI to continue."
+        }
+        _ => "Tamma AI could not take this step. Tamma tries again.",
+    };
+    WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
+}
 
 /// `desktop-requirements` through the signed-in seat.
 pub(crate) struct BrainRequirements {
@@ -37,8 +52,9 @@ impl std::fmt::Debug for BrainRequirements {
 
 impl BrainRequirements {
     /// Runs one Brain call to completion from the workflow runtime's (synchronous) threads.
-    /// Inside a runtime context the call runs on a scoped thread of its own, so it never
-    /// blocks a runtime worker.
+    /// The runtime calls its backends only from blocking threads (`spawn_blocking`, the
+    /// kicker, recovery), never from an async task; inside a runtime context the call still
+    /// runs on a scoped thread of its own so it never re-enters that runtime.
     fn block<F>(&self, f: F) -> F::Output
     where
         F: Future + Send,
@@ -267,7 +283,7 @@ impl RequirementsBackend for BrainRequirements {
         let ctx = self.wire_context(ctx)?;
         let started = self
             .block(self.service.requirements_start(ctx, run_id))
-            .map_err(workflow_error)?;
+            .map_err(remote_error)?;
         Ok(Advance {
             token: started.run_token,
             decision: ReqDecision::Execute {
@@ -294,28 +310,37 @@ impl RequirementsBackend for BrainRequirements {
         };
         self.block(self.service.requirements_next_step(&req))
             .map(advance)
-            .map_err(workflow_error)
+            .map_err(remote_error)
     }
 
     fn respond(&self, token: &str, wait_id: &str, choice: &str, _: i64) -> Result<Advance> {
         self.block(self.service.requirements_respond(token, wait_id, choice))
             .map(advance)
-            .map_err(workflow_error)
+            .map_err(remote_error)
     }
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         match self.block(self.service.requirements_cancel(token)) {
             Ok(r) => Ok(advance(r)),
             // Already finished on the server: nothing left to end there.
-            Err(e) if e.code() == Some(ErrorCode::InstanceFinished) => Ok(Advance {
-                token: token.to_owned(),
-                decision: ReqDecision::Halt {
-                    code: "cancelled".into(),
-                    message: "The run had already finished on Tamma AI.".into(),
-                },
-                remote_run_id: None,
-            }),
-            Err(e) => Err(workflow_error(e)),
+            // Already finished on the server, or a child run its root ends: nothing left to
+            // end from here.
+            Err(e)
+                if matches!(
+                    e.code(),
+                    Some(ErrorCode::InstanceFinished | ErrorCode::NotARoot)
+                ) =>
+            {
+                Ok(Advance {
+                    token: token.to_owned(),
+                    decision: ReqDecision::Halt {
+                        code: "cancelled".into(),
+                        message: "The run had already finished on Tamma AI.".into(),
+                    },
+                    remote_run_id: None,
+                })
+            }
+            Err(e) => Err(remote_error(e)),
         }
     }
 
@@ -337,9 +362,10 @@ impl RequirementsBackend for BrainRequirements {
             Err(
                 BrainClientError::NotSignedIn
                 | BrainClientError::TammaAiDisabled
-                | BrainClientError::ConsentRequired,
+                | BrainClientError::ConsentRequired
+                | BrainClientError::DeviceNotRegistered,
             ) => Ok(None),
-            Err(e) => Err(workflow_error(e)),
+            Err(e) => Err(remote_error(e)),
         }
     }
 }
@@ -349,6 +375,28 @@ impl RequirementsBackend for BrainRequirements {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_server_error_keeps_its_code_and_never_its_text() {
+        for e in [
+            BrainClientError::Api {
+                status: 409,
+                code: Some(ErrorCode::Conflict),
+                message: "run of sam@example.com is busy".into(),
+                retry_after_ms: None,
+            },
+            BrainClientError::Transport("sam@example.com refused".into()),
+        ] {
+            let code = e.stable_code();
+            let w = remote_error(e);
+            assert!(!w.to_string().contains("sam@example.com"), "{w}");
+            assert!(!format!("{w:?}").contains("sam@example.com"), "{w:?}");
+            assert_eq!(
+                w.stable_code(),
+                Some(code.replacen("BRAIN.", "TAMMA_AI.", 1).as_str())
+            );
+        }
+    }
 
     #[test]
     fn a_receipt_carries_only_the_fixed_fields() {

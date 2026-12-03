@@ -448,7 +448,14 @@ fn a_clear_request_skips_the_questions() {
             &wf,
             "Add a CSV export button to the invoices page for admins",
         );
-        let r = get(&wf, &run);
+        let mut r = get(&wf, &run);
+        if brain.is_some() {
+            // Automation approves local runs only: a Tamma AI approval is the person's.
+            assert_eq!(r["stage"], "approve", "{r}");
+            assert_eq!(r["waiting_for_you"], true, "{r}");
+            respond(&wf, &run, "approve");
+            r = get(&wf, &run);
+        }
         assert_eq!(r["status"], "completed", "{r}");
         assert_eq!(model.stages(), ["assess", "write"], "no questions");
         assert_eq!(r["assumed"], false);
@@ -966,4 +973,64 @@ fn a_run_and_its_work_left_half_ended_by_a_crash_are_settled_on_resume() {
     assert_eq!(get(&wf, &run_b)["status"], "cancelled");
     assert_eq!(get(&wf, &run_a)["status"], "cancelled");
     let _ = work_b;
+}
+
+#[test]
+fn a_cancel_the_server_missed_is_sent_again_and_brain_waits_are_never_automated() {
+    let h = Harness::new();
+    let model = Model::new();
+    let brain = FakeBrain::new();
+    let wf = open(&h, &model, Some(&brain), 3);
+    set_dial(&wf, 0);
+    model.push("assess", vague());
+    let (work, run) = start(&wf, "Let people export invoices");
+    let remote = get(&wf, &run)["remote_run_id"].as_str().unwrap().to_owned();
+
+    // Offline: the run ends here, and the server's run stays open for now.
+    brain.offline.store(true, Ordering::SeqCst);
+    wf.requirements_cancel(json!({"run_id": run}), "local:test")
+        .unwrap();
+    assert_eq!(get(&wf, &run)["status"], "cancelled");
+    assert_eq!(work_status(&wf, &work), "cancelled");
+    assert!(!brain.state(&remote).is_terminal());
+
+    // Back online with nothing open here: resume ends it there, once.
+    brain.offline.store(false, Ordering::SeqCst);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(
+        brain.state(&remote).reason_code.as_deref(),
+        Some("cancelled")
+    );
+    let cancels = || {
+        brain
+            .received
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.contains("\"cancel\""))
+            .count()
+    };
+    assert_eq!(cancels(), 1);
+    wf.requirements_resume(json!({})).unwrap();
+    assert_eq!(cancels(), 1, "confirmed, then left alone");
+
+    // Full automation approves local runs, never a Tamma AI wait.
+    set_dial(&wf, 100);
+    model.push(
+        "assess",
+        json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": []}),
+    );
+    let (_, run) = start(
+        &wf,
+        "Add a CSV export button for admins on the invoices page",
+    );
+    let r = get(&wf, &run);
+    assert_eq!(r["stage"], "approve", "{r}");
+    assert_eq!(r["waiting_for_you"], true, "{r}");
+    assert!(!brain
+        .received
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.contains("\"respond\"")));
 }

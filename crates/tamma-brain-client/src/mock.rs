@@ -1423,10 +1423,12 @@ const REQUIREMENTS_WORKFLOW: &str = "desktop-requirements";
 /// Rounds of questions before the mock writes on stated assumptions.
 const REQUIREMENTS_MAX_ROUNDS: u32 = 3;
 
-/// A `desktop-requirements` run: `assess` → (`ask` → wait → `incorporate`)* → `write` →
-/// approval wait → `complete` naming `desktop-issue-cycle`. `assess` reporting `proceed`
-/// skips the questions; `incorporate` reporting `new_questions` asks again until the round
-/// cap, then writes on assumptions.
+/// A `desktop-requirements` run, as the server's policy routes it: `assess` → (`ask` → wait
+/// → `incorporate` → `assess`)* → `write` → approval wait → `complete` naming
+/// `desktop-issue-cycle`. `assess` reporting `proceed` skips the questions; after a round it
+/// asks again only when `incorporate` reported new questions, and never past the round cap
+/// (it then writes on assumptions). A change at the approval goes back through
+/// `incorporate`.
 #[derive(Debug, Default)]
 struct ReqRun {
     token: String,
@@ -1437,6 +1439,10 @@ struct ReqRun {
     step_seq: u32,
     round: u32,
     assumed: bool,
+    /// What the last `incorporate` reported (`new_questions`).
+    new_questions: bool,
+    /// When the open wait expires.
+    wait_expires_at_ms: u64,
     /// `(wait_id, stage_id, questions)` of the open wait.
     waiting: Option<(String, String, Vec<Value>)>,
     document: Option<Value>,
@@ -1482,8 +1488,8 @@ fn req_execute(ctx: &Ctx, r: &mut ReqRun, run_id: &str, stage: &str) -> (u16, Va
     req_ok(token, json!(d))
 }
 
-fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) -> (u16, Value) {
-    let (kind, question, options) = if stage == "approve" {
+fn req_wait_shape(stage: &str) -> (&'static str, &'static str, Value) {
+    if stage == "approve" {
         (
             "plan_decision",
             "Approve the requirements?",
@@ -1496,17 +1502,22 @@ fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) ->
             json!([{"id": "answer", "label": "Answer"}, {"id": "proceed", "label": "Proceed"},
                    {"id": "escalate", "label": "Escalate"}]),
         )
-    };
+    }
+}
+
+fn req_wait(r: &mut ReqRun, run_id: &str, stage: &str, questions: Vec<Value>) -> (u16, Value) {
+    let (kind, question, options) = req_wait_shape(stage);
     let wait_id = format!("{run_id}-w{}", r.step_seq + 1);
     r.stage = stage.to_owned();
     r.waiting = Some((wait_id.clone(), stage.to_owned(), questions.clone()));
+    r.wait_expires_at_ms = now_ms() + 86_400_000;
     let token = req_mint(r, run_id);
     req_ok(
         token,
         json!({"kind": "await_human", "body": {
             "wait_id": wait_id, "step_seq": r.step_seq + 1, "stage_id": stage, "kind": kind,
             "question": question, "options": options, "questions": questions,
-            "expires_at_ms": now_ms() + 86_400_000}}),
+            "expires_at_ms": r.wait_expires_at_ms}}),
     )
 }
 
@@ -1591,6 +1602,10 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 });
                 req_ok(token, json!(d))
             }
+            _ if r.round >= REQUIREMENTS_MAX_ROUNDS || (r.round > 0 && !r.new_questions) => {
+                r.assumed = true;
+                req_execute(ctx, r, &run_id, "write")
+            }
             _ => req_execute(ctx, r, &run_id, "ask"),
         },
         "ask" => {
@@ -1607,18 +1622,14 @@ fn requirements_next(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value) {
                 })
                 .collect();
             if questions.is_empty() {
+                r.assumed = true;
                 return req_execute(ctx, r, &run_id, "write");
             }
             req_wait(r, &run_id, "ask", questions)
         }
         "incorporate" => {
-            if rq.new_questions == Some(true) {
-                if r.round < REQUIREMENTS_MAX_ROUNDS {
-                    return req_execute(ctx, r, &run_id, "ask");
-                }
-                r.assumed = true;
-            }
-            req_execute(ctx, r, &run_id, "write")
+            r.new_questions = rq.new_questions == Some(true);
+            req_execute(ctx, r, &run_id, "assess")
         }
         "write" => {
             let Some(doc) = req.receipt.documents.first() else {
@@ -1656,7 +1667,7 @@ fn requirements_respond(ctx: &Ctx, st: &mut State, body: &Value) -> (u16, Value)
             r.assumed = true;
             req_execute(ctx, r, &run_id, "write")
         }
-        ("approve", "change") => req_execute(ctx, r, &run_id, "write"),
+        ("approve", "change") => req_execute(ctx, r, &run_id, "incorporate"),
         ("approve", "approve") => {
             r.finished = true;
             let token = req_mint(r, &run_id);
@@ -1717,10 +1728,10 @@ fn requirements_active(st: &State, body: &Value) -> (u16, Value) {
         .into_iter()
         .map(|(id, r)| {
             let wait = r.waiting.as_ref().map(|(wait_id, stage, questions)| {
-                json!({"wait_id": wait_id, "stage_id": stage,
-                       "kind": if stage == "approve" { "plan_decision" } else { "question" },
-                       "question": if stage == "approve" { "Approve the requirements?" } else { "Answer the open questions" },
-                       "questions": questions})
+                let (kind, question, options) = req_wait_shape(stage);
+                json!({"wait_id": wait_id, "stage_id": stage, "kind": kind,
+                       "question": question, "options": options, "questions": questions,
+                       "expires_at_ms": r.wait_expires_at_ms})
             });
             json!({"run_id": id, "workflow_id": REQUIREMENTS_WORKFLOW, "workflow_version": "1",
                    "stage_id": r.stage, "stage_label": r.stage,

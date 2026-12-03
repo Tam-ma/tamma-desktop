@@ -21,11 +21,28 @@ const MARKER: &str = "SENTINEL-requirements-brain";
 const SEAT: &str = "h.e30.s";
 const REQUEST: &str = "ZEBRA-REQUEST: export invoices from src/billing/export_service.rs";
 
-#[derive(Debug)]
-struct Model;
+/// The local model for every stage; it keeps the prompts it was given.
+#[derive(Debug, Default)]
+struct Model {
+    prompts: std::sync::Mutex<Vec<(String, String)>>,
+}
+
+impl Model {
+    fn saw(&self, stage: &str, needle: &str) -> bool {
+        self.prompts
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(s, p)| s == stage && p.contains(needle))
+    }
+}
 
 impl RequirementsModel for Model {
     fn turn(&self, turn: &RequirementsTurn) -> Result<String, PortError> {
+        self.prompts
+            .lock()
+            .unwrap()
+            .push((turn.stage.clone(), turn.prompt.clone()));
         Ok(match turn.stage.as_str() {
             "assess" if !turn.prompt.contains("already asked and answered") => json!({
                 "score": 0.8, "confidence": 0.8, "rationale": "Who may export is open.",
@@ -45,12 +62,17 @@ impl RequirementsModel for Model {
     }
 }
 
-async fn daemon(home: &Home, mock: &MockBrain, chat: &Arc<ScriptedChat>) -> RunningDaemon {
+async fn daemon(
+    home: &Home,
+    mock: &MockBrain,
+    chat: &Arc<ScriptedChat>,
+    model: &Arc<Model>,
+) -> RunningDaemon {
     let mut cfg = home.config();
     cfg.brain.url_override = Some(mock.url());
     cfg.workflow_ports_injected = true;
     cfg.workflows.ports.chat = chat.clone();
-    cfg.workflows.ports.requirements = Arc::new(Model);
+    cfg.workflows.ports.requirements = model.clone();
     cfg.workflows.requirements.gate_work = true;
     tammad::start(cfg).await.unwrap()
 }
@@ -139,6 +161,75 @@ async fn answer(c: &mut Client, run: &Value) {
     .unwrap();
 }
 
+async fn all_events(c: &mut Client) -> String {
+    let mut out = String::new();
+    let mut after = json!("0");
+    loop {
+        let page = c
+            .call("events.replay", json!({"after_seq": after, "limit": 128}))
+            .await
+            .unwrap();
+        out.push_str(&page["events"].to_string());
+        if page["has_more"] != true {
+            break;
+        }
+        after = page["next_after_seq"].clone();
+    }
+    out
+}
+
+/// The answers, the change and the document never reach the event store.
+async fn assert_events_private(c: &mut Client) {
+    let events = all_events(c).await;
+    // Failure messages name the canary by position only: payloads are never printed.
+    for (i, canary) in ["MANGO-ANSWER", "PAPAYA-CHANGE", "KIWI-DOC"]
+        .into_iter()
+        .enumerate()
+    {
+        assert!(!events.contains(canary), "canary #{i} reached the events");
+    }
+}
+
+/// Starts issue work on the bound project; it waits on its requirements.
+async fn start_issue_work(c: &mut Client) -> Value {
+    c.call(
+        "workflow.start",
+        json!({"definition_id": "adl.plan", "project_id": "shop", "title": "Export",
+            "brief": REQUEST, "wait": false,
+            "requirements": {"origin": "issue", "request_id": "issue-12"}}),
+    )
+    .await
+    .unwrap()["workflow_id"]
+        .clone()
+}
+
+/// Stops the daemon and starts it again on the same home; waits until startup recovery has
+/// asked Tamma AI for its open runs (when this computer has some).
+async fn restart(
+    d: RunningDaemon,
+    home: &Home,
+    mock: &MockBrain,
+    chat: &Arc<ScriptedChat>,
+    model: &Arc<Model>,
+    open_runs: bool,
+) -> (RunningDaemon, Client) {
+    d.shutdown().await;
+    let asked = mock.count("/v1/workflows/active");
+    let d = daemon(home, mock, chat, model).await;
+    let c = client(&d).await;
+    if !open_runs {
+        return (d, c);
+    }
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mock.count("/v1/workflows/active") == asked {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("startup recovery asks Tamma AI for its open runs");
+    (d, c)
+}
+
 fn assert_private(mock: &MockBrain) {
     let sent = mock
         .request_bodies()
@@ -146,16 +237,20 @@ fn assert_private(mock: &MockBrain) {
         .map(Value::to_string)
         .collect::<Vec<_>>()
         .join("\n");
-    for secret in [
+    for (i, canary) in [
         "ZEBRA-REQUEST",
         "MANGO-ANSWER",
+        "PAPAYA-CHANGE",
         "KIWI-DOC",
         "export_service",
         "src/billing",
         "Admins only",
         "orc:shop",
-    ] {
-        assert!(!sent.contains(secret), "{secret} reached Tamma AI: {sent}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(!sent.contains(canary), "canary #{i} reached Tamma AI");
     }
 }
 
@@ -165,7 +260,8 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
     let home = Home::new();
     home.seed_finished_tutorial();
     let chat = ScriptedChat::new();
-    let d = daemon(&home, &mock, &chat).await;
+    let model = Arc::new(Model::default());
+    let d = daemon(&home, &mock, &chat, &model).await;
     let mut c = client(&d).await;
     sign_in(&mut c, &home).await;
 
@@ -241,50 +337,34 @@ async fn a_chat_request_gathers_requirements_on_tamma_ai_then_starts_the_issue_c
     let done = runs(&mut c).await;
     assert_eq!(done[0]["status"], "completed");
     assert_private(&mock);
+    assert_events_private(&mut c).await;
     d.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_restart_while_tamma_waits_resumes_from_tamma_ai_and_cancel_ends_it_there() {
+async fn a_restart_at_each_wait_resumes_the_same_step_and_the_person_finishes_it() {
     let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
     let home = Home::new();
     home.seed_finished_tutorial();
     let chat = ScriptedChat::new();
-    let d = daemon(&home, &mock, &chat).await;
+    let model = Arc::new(Model::default());
+    let d = daemon(&home, &mock, &chat, &model).await;
     let mut c = client(&d).await;
     sign_in(&mut c, &home).await;
-    let started = c
-        .call(
-            "workflow.start",
-            json!({"definition_id": "adl.plan", "project_id": "shop", "title": "Export",
-                "brief": REQUEST, "wait": false,
-                "requirements": {"origin": "issue", "request_id": "issue-12"}}),
-        )
-        .await
-        .unwrap();
-    let work = started["workflow_id"].clone();
+    let work = start_issue_work(&mut c).await;
     let before = waiting_at(&mut c, "ask").await;
-    d.shutdown().await;
+    assert_eq!(before["engine"], "brain", "{before}");
 
-    let active_calls = mock.count("/v1/workflows/active");
-    let d = daemon(&home, &mock, &chat).await;
-    let mut c = client(&d).await;
-    // Startup recovery asks the server for its open runs.
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while mock.count("/v1/workflows/active") == active_calls {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("resumed from the server");
+    // Restart while Tamma waits for answers: the same run, wait and round, still answerable.
+    let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
     let after = waiting_at(&mut c, "ask").await;
-    assert_eq!(after["last_error"], Value::Null, "{after}");
     assert_eq!(after["run_id"], before["run_id"]);
     assert_eq!(
         after["wait"]["wait_id"], before["wait"]["wait_id"],
         "the same wait"
     );
     assert_eq!(after["round"], before["round"]);
+    assert_eq!(after["last_error"], Value::Null, "{after}");
     assert_eq!(mock.requirements_runs().len(), 1, "never restarted");
     let listed = c
         .call(
@@ -294,18 +374,118 @@ async fn a_restart_while_tamma_waits_resumes_from_tamma_ai_and_cancel_ends_it_th
         .await
         .unwrap();
     assert_eq!(listed["runs"][0]["waiting_for_you"], true, "{listed}");
+    answer(&mut c, &after).await;
 
-    c.call("requirements.cancel", json!({"run_id": after["run_id"]}))
+    // Full automation still leaves a Tamma AI approval to the person.
+    c.call("governance.dial.set", json!({"value": 100}))
+        .await
+        .unwrap();
+    let approve = waiting_at(&mut c, "approve").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        runs(&mut c).await[0]["wait"]["wait_id"],
+        approve["wait"]["wait_id"],
+        "nothing answered the approval for the person"
+    );
+    assert_eq!(
+        mock.count("/v1/workflows/respond"),
+        1,
+        "only the person's answer"
+    );
+
+    // Restart at the approval: the same wait; a change goes back through incorporate.
+    let (d, mut c) = restart(d, &home, &mock, &chat, &model, true).await;
+    let approve_after = waiting_at(&mut c, "approve").await;
+    assert_eq!(approve_after["wait"]["wait_id"], approve["wait"]["wait_id"]);
+    c.call(
+        "requirements.respond",
+        json!({"run_id": approve_after["run_id"], "wait_id": approve_after["wait"]["wait_id"],
+            "choice": "change", "change": "PAPAYA-CHANGE admins and owners"}),
+    )
+    .await
+    .unwrap();
+    let rewritten = waiting_at(&mut c, "approve").await;
+    assert_ne!(rewritten["wait"]["wait_id"], approve["wait"]["wait_id"]);
+    assert!(
+        model.saw("incorporate", "PAPAYA-CHANGE"),
+        "the change reached the stage that folds it in"
+    );
+    c.call(
+        "requirements.respond",
+        json!({"run_id": rewritten["run_id"], "wait_id": rewritten["wait"]["wait_id"], "choice": "approve"}),
+    )
+    .await
+    .unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let r = runs(&mut c).await.into_iter().next().unwrap();
+            if r["status"] != "active" {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(done["status"], "completed", "{done}");
+    let status = c
+        .call("workflow.status", json!({"workflow_id": work}))
+        .await
+        .unwrap();
+    assert_ne!(status["status"], "cancelled", "{status}");
+    assert_private(&mock);
+    assert_events_private(&mut c).await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancel_ends_the_run_there_and_a_cancel_that_failed_is_sent_again() {
+    let mock = MockBrain::start(SEAT, MARKER).await.unwrap();
+    let home = Home::new();
+    home.seed_finished_tutorial();
+    let chat = ScriptedChat::new();
+    let model = Arc::new(Model::default());
+    let d = daemon(&home, &mock, &chat, &model).await;
+    let mut c = client(&d).await;
+    sign_in(&mut c, &home).await;
+    let work = start_issue_work(&mut c).await;
+    let run = waiting_at(&mut c, "ask").await;
+
+    // The server refuses the first cancel: the run still ends here, cleanly, with an event.
+    mock.inject(
+        "/v1/workflows/cancel",
+        409,
+        tamma_brain_client::protocol::ErrorCode::Conflict,
+    );
+    c.call("requirements.cancel", json!({"run_id": run["run_id"]}))
         .await
         .unwrap();
     assert_eq!(mock.count("/v1/workflows/cancel"), 1);
-    let run = runs(&mut c).await.into_iter().next().unwrap();
-    assert_eq!(run["status"], "cancelled");
+    let cancelled = runs(&mut c).await.into_iter().next().unwrap();
+    assert_eq!(cancelled["status"], "cancelled");
     let status = c
         .call("workflow.status", json!({"workflow_id": work}))
         .await
         .unwrap();
     assert_eq!(status["status"], "cancelled");
+    let events = all_events(&mut c).await;
+    assert!(events.contains("REQUIREMENTS.RUN.CANCELLED"), "{events}");
+
+    // With nothing open here any more, the next start still ends the server's run, once.
+    let (d, mut c) = restart(d, &home, &mock, &chat, &model, false).await;
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while mock.count("/v1/workflows/cancel") < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cancel is sent again");
+    c.call("requirements.resume", json!({})).await.unwrap();
+    assert_eq!(
+        mock.count("/v1/workflows/cancel"),
+        2,
+        "confirmed once, then left alone"
+    );
     assert_private(&mock);
     d.shutdown().await;
 }
