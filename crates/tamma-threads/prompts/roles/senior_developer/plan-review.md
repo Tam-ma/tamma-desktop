@@ -1,8 +1,8 @@
 ---
-variables: subjectJson, planJson, tasksJson, conventions, repairNotes
+variables: subjectJson, planJson, workItemJson, tasksJson, previousReviews, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
 Review the planning document below for technical soundness.
 
@@ -14,9 +14,17 @@ Review the planning document below for technical soundness.
 {{planJson}}
 [/document]
 
+[work_item]
+{{workItemJson}}
+[/work_item]
+
 [tasks]
 {{tasksJson}}
 [/tasks]
+
+[previous_reviews]
+{{previousReviews}}
+[/previous_reviews]
 
 [conventions]
 {{conventions}}
@@ -28,7 +36,9 @@ Review the planning document below for technical soundness.
 
 Check task ordering, coupling between tasks that the document does not acknowledge, and whether each complexity estimate fits the work the task describes. `[tasks]` holds the task list derived from the document when the tasks are under review too; when it is empty, review `[document]` alone.
 
-You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+You judge the document; you do not rewrite it. `[work_item]` is the work item the document answers: check the document against it, and raise a requirement the document misses. When `[work_item]` is empty, review what the document says, and raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+
+`[previous_reviews]` holds the reviews the reviewers before you on this panel gave, as a JSON array of `{role, review}`; it is `[]` when you are the first or the reviews run on their own. Do not repeat an issue they already raised. When you disagree with one, say so in `summary`.
 
 Decision:
 - `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.

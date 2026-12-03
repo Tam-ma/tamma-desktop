@@ -3940,11 +3940,15 @@ impl Workflows {
                 get(crate::ux_design::STAGE_ID)?,
             ))
         })?;
+        let repo_dir = wf.params["repo_path"].as_str().map(std::path::Path::new);
         let role_prompt = self.stage_role_prompt(
-            wf.params["repo_path"].as_str().map(std::path::Path::new),
+            repo_dir,
             stage_id,
             crate::role_prompts::issue_is_bug(&wf.params),
         )?;
+        // Red writes failing tests and leaves the code alone: it runs the tester's test cell,
+        // never the implementation cells (which say to make the tests pass).
+        let red_prompt = self.stage_role_prompt(repo_dir, "test", false)?;
         let implement = |phase: ImplementPhase,
                          diagnosis: Option<Value>,
                          attempt: u32|
@@ -3964,7 +3968,11 @@ impl Workflows {
                     design_brief: design_brief.clone(),
                     diagnosis,
                     attempt,
-                    role_prompt: role_prompt.clone(),
+                    role_prompt: if phase == ImplementPhase::Red {
+                        red_prompt.clone()
+                    } else {
+                        role_prompt.clone()
+                    },
                 })
                 .map_err(|e| {
                     WorkflowError::coded(

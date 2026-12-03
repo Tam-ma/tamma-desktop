@@ -1,8 +1,8 @@
 ---
-variables: subjectJson, planJson, conventions, repairNotes
+variables: subjectJson, planJson, workItemJson, conventions, repairNotes
 enableTools: false
 maxTokens: 4096
-version: 2
+version: 3
 ---
 Review the design document below (a UI spec, user flow or design proposal) for usability.
 
@@ -14,6 +14,10 @@ Review the design document below (a UI spec, user flow or design proposal) for u
 {{planJson}}
 [/document]
 
+[work_item]
+{{workItemJson}}
+[/work_item]
+
 [conventions]
 {{conventions}}
 [/conventions]
@@ -24,7 +28,7 @@ Review the design document below (a UI spec, user flow or design proposal) for u
 
 Judge it as the user's advocate against these heuristics: fit to the user's task, consistency, feedback for every action, error prevention and recovery, and cognitive load. Tie each issue to the heuristic it breaks.
 
-You judge the document; you do not rewrite it. Review what the document says: the work item it came from is not among your inputs unless the document quotes it, so raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
+You judge the document; you do not rewrite it. `[work_item]` is the work item the document answers: check the document against it, and raise a requirement the document misses. When `[work_item]` is empty, review what the document says, and raise a missing requirement only when the document's own text shows the gap. Each issue names the part of the document it concerns (a task id, section or field), what is wrong, and the change that resolves it. Stay inside your review area; other reviewers cover the rest.
 
 Decision:
 - `approve`: nothing has to change before the document is used. Minor issues and suggestions may remain.
