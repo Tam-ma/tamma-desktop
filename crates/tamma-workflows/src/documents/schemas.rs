@@ -198,6 +198,14 @@ fn decomposition() -> Shape {
 fn plan() -> Shape {
     obj(vec![
         opt(
+            "acceptanceTests",
+            arr(
+                obj(vec![req("criterion", stable_id()), req("test", title())]),
+                0,
+                256,
+            ),
+        ),
+        opt(
             "addressedComments",
             arr(
                 obj(vec![

@@ -1120,6 +1120,12 @@ async fn open_brain(
                 .as_ref()
                 .map(Arc::downgrade)
                 .unwrap_or_default();
+            // The folder a standalone run works in, found as its executor finds it.
+            let workspace_root = config
+                .workspace_roots
+                .iter()
+                .find_map(|p| std::fs::canonicalize(p).ok());
+            let projects = state.threads.as_ref().map(Arc::downgrade);
             let engines = workflows.clone();
             let svc = svc.with_engine_observer(Arc::new(move |used| {
                 // `TAMMA_AI.RUN.ENGINE`: ids and the engine only, once per run.
@@ -1136,14 +1142,20 @@ async fn open_brain(
             }));
             Some(Arc::new(svc.with_standalone_observer(Arc::new(
                 move |id, status| {
-                    // Only record a failure verdict for standalone Brain runs that did not
-                    // complete. Completed standalone runs have no project workflow or landed
-                    // git artifact and must remain completed with no completion verdict.
-                    if status == "completed" {
-                        return;
-                    }
+                    // Every standalone run gets Tamma's own check when it ends, a run the
+                    // server marked completed included: it is shown and reported as done
+                    // only if that check passes.
                     if let Some(workflows) = workflows.upgrade() {
-                        if let Err(e) = workflows.standalone_completion(id, status) {
+                        let folder = workspace_root
+                            .clone()
+                            .or_else(|| {
+                                let projects = projects.as_ref()?.upgrade()?;
+                                projects.sole_project_path().ok()?.map(PathBuf::from)
+                            })
+                            .and_then(|p| std::fs::canonicalize(p).ok());
+                        if let Err(e) =
+                            workflows.standalone_completion(id, status, folder.as_deref())
+                        {
                             tracing::warn!(error = %e, "could not record local completion check");
                         }
                     }
