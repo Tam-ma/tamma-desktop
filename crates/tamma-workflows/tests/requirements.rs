@@ -413,11 +413,22 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             .into_iter()
             .find(|c| c.document_type == tamma_workflows::documents::DocumentTypeKey::Plan)
             .expect("planning ran");
-        assert!(
-            plan.brief.contains("Approved requirements") && plan.brief.contains("AC-1"),
-            "{}",
-            plan.brief
+        // The document is one of the planner's inputs, not just brief text.
+        let req = plan
+            .inputs
+            .iter()
+            .find(|i| i.document_id == format!("requirements-{run}"))
+            .expect("the approved requirements are a planner input");
+        assert_eq!(
+            req.document_type,
+            tamma_workflows::documents::DocumentTypeKey::AcceptanceCriteria
         );
+        let text = req.body.as_str().unwrap();
+        assert!(
+            text.contains("AC-1") && text.contains("Approved by the person."),
+            "{text}"
+        );
+        assert!(plan.render_prompt().contains("## Acceptance criteria"));
         let types: Vec<String> = events(&h, "REQUIREMENTS.")
             .iter()
             .map(|e| e.event_type.clone())
@@ -434,6 +445,77 @@ fn a_vague_request_asks_then_writes_the_document_and_planning_reads_it() {
             let id = r["remote_run_id"].as_str().unwrap();
             assert_eq!(b.state(id).stage, "complete");
         }
+    }
+}
+
+/// The plan reviewer reads what the plan was made from: the approved requirements and
+/// acceptance criteria, the findings and the ambiguity assessment; the stored review records
+/// those documents as its inputs. Requirements approved by the automation level say so.
+#[test]
+fn the_plan_reviewer_reads_the_approved_requirements_findings_and_ambiguity() {
+    use tamma_workflows::documents::DocumentTypeKey as K;
+    let h = Harness::new();
+    let model = Model::new();
+    let wf = open(&h, &model, None, 3);
+    set_dial(&wf, 100);
+    let (work, run) = start(
+        &wf,
+        "Add a CSV export button to the invoices page for admins",
+    );
+    assert_eq!(get(&wf, &run)["status"], "completed");
+    let calls = h.agent.calls();
+    let plan = calls.iter().find(|c| c.document_type == K::Plan).unwrap();
+    let review = calls
+        .iter()
+        .find(|c| {
+            c.document_type == K::Review
+                && c.inputs.first().is_some_and(|i| i.document_type == K::Plan)
+        })
+        .expect("the plan was reviewed");
+    let requirements = format!("requirements-{run}");
+    for call in [plan, review] {
+        let input = call
+            .inputs
+            .iter()
+            .find(|i| i.document_id == requirements)
+            .unwrap_or_else(|| panic!("{:?} turn lacks the requirements", call.document_type));
+        let text = input.body.as_str().unwrap();
+        assert!(
+            text.contains("AC-1: An admin can export invoices as CSV."),
+            "{text}"
+        );
+        assert!(
+            text.contains("automation level, not read by the person"),
+            "{text}"
+        );
+    }
+    let kinds: Vec<K> = review.inputs.iter().map(|i| i.document_type).collect();
+    assert_eq!(kinds[0], K::Plan, "the subject comes first: {kinds:?}");
+    for k in [K::AcceptanceCriteria, K::Findings, K::AmbiguityAssessment] {
+        assert!(kinds.contains(&k), "{k:?} in {kinds:?}");
+    }
+    let docs = wf
+        .document_list(json!({"workflow_id": work, "limit": 100}))
+        .unwrap();
+    let docs = docs["documents"].as_array().unwrap();
+    let id_of = |t: &str| {
+        docs.iter()
+            .find(|d| d["envelope"]["documentType"] == t)
+            .map(|d| d["envelope"]["documentId"].as_str().unwrap().to_owned())
+            .unwrap_or_else(|| panic!("no {t} document"))
+    };
+    let stored = docs
+        .iter()
+        .find(|d| d["envelope"]["documentType"] == "review")
+        .expect("the review is stored");
+    let inputs: Vec<&str> = stored["envelope"]["inputIds"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    for t in ["plan", "findings", "ambiguity-assessment"] {
+        assert!(inputs.contains(&id_of(t).as_str()), "{t} in {inputs:?}");
     }
 }
 

@@ -213,6 +213,7 @@ impl AgentRequest {
     /// The bounded prompt sent to a model (contract + brief + pinned inputs + repair context).
     pub fn render_prompt(&self) -> String {
         const MAX_INPUT: usize = 16 * 1024;
+        const MAX_TEXT_INPUT: usize = 64 * 1024;
         let mut out = prompt_contract(self.document_type);
         out.push_str(&format!(
             "\nRole: {} / action: {}\n",
@@ -235,15 +236,21 @@ impl AgentRequest {
                 out.push('\n');
                 continue;
             }
-            let mut body = input.body.to_string();
+            // A text input (the approved requirements) is given as written, with room for the
+            // whole document: planning on a cut-off half of it is worse than a long prompt.
             // The document under review is given whole: a reviewer that cannot see the end of
             // a plan cannot check the answers there.
             let is_subject = self
                 .subject
                 .as_ref()
                 .is_some_and(|s| s.id == input.document_id);
-            if body.len() > MAX_INPUT && !is_subject {
-                let mut cut = MAX_INPUT;
+            let (mut body, max) = match &input.body {
+                Value::String(text) => (format!("\n{text}"), MAX_TEXT_INPUT),
+                b if is_subject => (b.to_string(), usize::MAX),
+                b => (b.to_string(), MAX_INPUT),
+            };
+            if body.len() > max {
+                let mut cut = max;
                 while !body.is_char_boundary(cut) {
                     cut -= 1;
                 }

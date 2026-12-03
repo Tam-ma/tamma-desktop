@@ -3167,9 +3167,15 @@ impl Workflows {
                 extra.push(text);
             }
         }
-        if let Some(doc) = self.read(|c| crate::requirements::driver::approved_document(c, wf))? {
+        // The approved requirements are an input of every stage (planner and reviewers alike),
+        // not just brief text.
+        let requirements = self
+            .read(|c| crate::requirements::driver::approved_requirements(c, wf))?
+            .map(|a| a.agent_input());
+        if let Some(r) = &requirements {
             extra.push(format!(
-                "Approved requirements (the person approved this document; plan and build to it, and the final review checks the result against it):\n{doc}"
+                "Approved requirements: input {} (acceptance-criteria). Plan and build to them; the reviews check the work against them.",
+                r.document_id
             ));
         }
         let cwd = self.stage_cwd(wf)?;
@@ -3187,6 +3193,7 @@ impl Workflows {
             correlation_id: wf.correlation_id.clone(),
             generation: wf.generation,
             inputs,
+            requirements,
             brief_extra: extra,
             repo_path: wf.params["repo_path"].as_str().map(PathBuf::from),
             issue_is_bug: crate::role_prompts::issue_is_bug(&wf.params),
