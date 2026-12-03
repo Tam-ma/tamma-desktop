@@ -50,6 +50,7 @@ pub const ALLOWED_TRIAGE_FIELDS: &[&str] = &[
     "automation",
     "split",
     "child_count",
+    "cause_unknown",
 ];
 
 /// Closed `triage.clarity` values (`ambiguity.score`).
@@ -97,6 +98,7 @@ pub const ALLOWED_TAMMA_LABELS: &[&str] = &[
     "tamma:investigation",
     "tamma:chore",
     "tamma:question",
+    "tamma:cause-unknown",
 ];
 
 /// Whether `stage_id` is one of the `desktop-triage` stages from PR #608.
@@ -180,6 +182,9 @@ pub struct TriageReceipt {
     pub split: Option<bool>,
     #[serde(default)]
     pub child_count: Option<u32>,
+    /// `decision.draft`: a bug whose cause is not known (the work goes to `desktop-debug`).
+    #[serde(default)]
+    pub cause_unknown: Option<bool>,
 }
 
 #[derive(Serialize)]
@@ -196,6 +201,8 @@ struct WireTriageReceipt<'a> {
     split: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     child_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cause_unknown: Option<bool>,
 }
 
 impl Serialize for TriageReceipt {
@@ -207,6 +214,7 @@ impl Serialize for TriageReceipt {
             automation: self.automation.as_deref().and_then(allow_automation),
             split: self.split,
             child_count: self.child_count,
+            cause_unknown: self.cause_unknown,
         };
         wire.serialize(serializer)
     }
@@ -234,6 +242,7 @@ impl TriageReceipt {
                 .map(str::to_owned),
             split: self.split,
             child_count: self.child_count,
+            cause_unknown: self.cause_unknown,
         };
         (!out.is_empty()).then_some(out)
     }
@@ -246,6 +255,7 @@ impl TriageReceipt {
             && self.automation.is_none()
             && self.split.is_none()
             && self.child_count.is_none()
+            && self.cause_unknown.is_none()
     }
 
     /// Builds a sanitized [`TriageReceipt`] by reading only keys in [`ALLOWED_TRIAGE_FIELDS`]
@@ -270,6 +280,7 @@ impl TriageReceipt {
                 "child_count" => {
                     out.child_count = val.as_u64().and_then(|n| u32::try_from(n).ok());
                 }
+                "cause_unknown" => out.cause_unknown = val.as_bool(),
                 _ => {}
             }
         }
@@ -295,6 +306,9 @@ impl TriageReceipt {
         if let Some(v) = other.child_count {
             self.child_count = Some(v);
         }
+        if let Some(v) = other.cause_unknown {
+            self.cause_unknown = Some(v);
+        }
     }
 
     /// Keeps only the fields valid for `stage_id`, failing closed on unknown stages.
@@ -310,6 +324,7 @@ impl TriageReceipt {
                 priority: clean.priority,
                 automation: clean.automation,
                 split: clean.split,
+                cause_unknown: clean.cause_unknown,
                 ..Default::default()
             },
             "split.decompose" | "split.create" => TriageReceipt {
@@ -370,6 +385,8 @@ pub fn sanitize_desktop_triage_receipt(stage_id: &str, receipt: &StepReceipt) ->
         action_outcome: None,
         action_key: None,
         requirements: None,
+        debug: None,
+        coding: None,
     }
 }
 
@@ -403,6 +420,8 @@ pub fn sanitize_desktop_triage_receipt_json(stage_id: &str, raw: &Value) -> Step
             action_outcome: None,
             action_key: None,
             requirements: None,
+            debug: None,
+            coding: None,
         },
     )
 }
@@ -454,6 +473,8 @@ pub fn build_desktop_triage_receipt(stage_id: &str, outcomes: Vec<CallOutcome>) 
         action_outcome: None,
         action_key: None,
         requirements: None,
+        debug: None,
+        coding: None,
     };
     sanitize_desktop_triage_receipt(stage_id, &candidate)
 }
@@ -502,6 +523,7 @@ mod tests {
                     automation: Some("tamma-auto".into()),
                     split: Some(false),
                     child_count: Some(3),
+                    cause_unknown: None,
                 }),
                 changed: None,
                 action_outcome: None,
@@ -600,6 +622,7 @@ mod tests {
             automation: Some("human-label".into()),
             split: None,
             child_count: None,
+            cause_unknown: None,
         };
         assert!(dirty.sanitize().is_none());
         let receipt = StepReceipt {
@@ -615,9 +638,45 @@ mod tests {
             action_outcome: None,
             action_key: None,
             requirements: None,
+            debug: None,
+            coding: None,
         };
         let wire = serde_json::to_value(&receipt).unwrap();
         assert_eq!(wire, json!({"status": "succeeded"}));
+    }
+
+    #[test]
+    fn an_unknown_cause_rides_only_on_the_decision_draft() {
+        let raw = json!({"kind": "backend-bug", "cause_unknown": true, "cause": "the CSV writer"});
+        let parsed = TriageReceipt::from_allowlisted_json(&raw).unwrap();
+        assert_eq!(parsed.cause_unknown, Some(true));
+        let draft = build_desktop_triage_receipt(
+            "decision.draft",
+            vec![CallOutcome {
+                status: CallStatus::Succeeded,
+                triage: Some(parsed.clone()),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            serde_json::to_value(&draft).unwrap(),
+            json!({"status": "succeeded", "triage": {"kind": "backend-bug", "cause_unknown": true}})
+        );
+        let score = build_desktop_triage_receipt(
+            "ambiguity.score",
+            vec![CallOutcome {
+                status: CallStatus::Succeeded,
+                triage: Some(parsed),
+                ..Default::default()
+            }],
+        );
+        assert_eq!(
+            serde_json::to_value(&score).unwrap(),
+            json!({"status": "succeeded"})
+        );
+        // Only a boolean counts.
+        let text = TriageReceipt::from_allowlisted_json(&json!({"cause_unknown": "yes"}));
+        assert!(text.is_none());
     }
 
     #[test]
@@ -662,6 +721,7 @@ mod tests {
                 status: CallStatus::Succeeded,
                 triage: Some(TriageReceipt {
                     child_count: Some(4),
+                    cause_unknown: None,
                     kind: Some("feature".into()),
                     ..Default::default()
                 }),

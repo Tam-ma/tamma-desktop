@@ -40,6 +40,16 @@ pub const RED_REVIEW: &str = "red_review";
 pub const REFACTOR: &str = "refactor";
 pub const VERIFY: &str = "verify";
 pub const SELF_REVIEW: &str = "self_review";
+/// Every stage of the flow.
+pub const STAGE_IDS: [&str; 7] = [
+    DESIGN,
+    RED,
+    GREEN,
+    RED_REVIEW,
+    REFACTOR,
+    VERIFY,
+    SELF_REVIEW,
+];
 const COMPLETE: &str = "complete";
 const ESCALATE: &str = "escalate";
 const HALT: &str = "halt";
