@@ -9,8 +9,9 @@
 use std::collections::BTreeMap;
 use std::fmt::Debug;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use serde::{Deserialize, Serialize};
@@ -1154,6 +1155,9 @@ pub struct TurnExecutionContext {
     steer: Option<Mutex<mpsc::Receiver<String>>>,
     durable_steer: Option<Box<dyn Fn() -> Option<String> + Send + Sync>>,
     pub approval_timeout: Duration,
+    /// Milliseconds this turn spent waiting for approval decisions (a person's time, which
+    /// the turn's time limit does not count).
+    approval_wait_ms: AtomicU64,
 }
 
 impl Debug for TurnExecutionContext {
@@ -1227,6 +1231,7 @@ impl TurnExecutionContext {
             steer: None,
             durable_steer: None,
             approval_timeout: DEFAULT_APPROVAL_TIMEOUT,
+            approval_wait_ms: AtomicU64::new(0),
         }
     }
 
@@ -1277,18 +1282,36 @@ impl TurnExecutionContext {
         self.steer.as_ref()?.lock().ok()?.try_recv().ok()
     }
 
-    /// Asks the attached handler (or fails closed), bounded by `approval_timeout`.
+    /// Asks the attached handler (or fails closed), bounded by `approval_timeout`. The wait
+    /// is added to [`Self::approval_wait`].
     pub fn decide(&self, req: &ApprovalRequest) -> ApprovalDecision {
         let Some(handler) = self.approvals.clone() else {
             return DenyAllApprovals.decide(req);
         };
+        let asked = Instant::now();
         let (tx, rx) = mpsc::channel();
         let owned = req.clone();
         std::thread::spawn(move || {
             let _ = tx.send(handler.decide(&owned));
         });
-        rx.recv_timeout(self.approval_timeout)
-            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"))
+        let decision = rx
+            .recv_timeout(self.approval_timeout)
+            .unwrap_or_else(|_| ApprovalDecision::deny("approval timed out"));
+        let waited = u64::try_from(asked.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.approval_wait_ms.fetch_add(waited, Ordering::Relaxed);
+        decision
+    }
+
+    /// How long this turn has waited for approval decisions so far.
+    pub fn approval_wait(&self) -> Duration {
+        Duration::from_millis(self.approval_wait_ms.load(Ordering::Relaxed))
+    }
+
+    /// The turn's time since `started`, less its approval waits: what the turn's time limit
+    /// counts, so a person's time to answer never runs a turn out of time.
+    pub fn working_time(&self, now: Instant, started: Instant) -> Duration {
+        now.saturating_duration_since(started)
+            .saturating_sub(self.approval_wait())
     }
 }
 
@@ -1339,6 +1362,46 @@ mod streaming_tests {
             |_: &ApprovalRequest| ApprovalDecision::AllowSession,
         )));
         assert_eq!(yes.decide(&req), ApprovalDecision::AllowSession);
+    }
+
+    #[test]
+    fn approval_waits_are_not_working_time() {
+        let req = ApprovalRequest {
+            request_id: "r1".into(),
+            tool_name: "Bash".into(),
+            input: serde_json::json!({"command": "ls"}),
+            tool_use_id: None,
+            suggestions: None,
+        };
+        let started = Instant::now();
+        let exec = TurnExecutionContext::default().with_approvals(Arc::new(FnApprovals(
+            |_: &ApprovalRequest| {
+                std::thread::sleep(Duration::from_millis(60));
+                ApprovalDecision::AllowOnce
+            },
+        )));
+        assert_eq!(exec.approval_wait(), Duration::ZERO);
+        assert!(exec.decide(&req).is_allow());
+        assert!(exec.decide(&req).is_allow());
+        let waited = exec.approval_wait();
+        assert!(waited >= Duration::from_millis(120), "{waited:?}");
+        let now = Instant::now();
+        assert_eq!(
+            exec.working_time(now, started),
+            now.duration_since(started) - waited
+        );
+        // A timed-out ask counts as waiting too; no handler asks nobody.
+        let slow = TurnExecutionContext::default()
+            .with_approvals(Arc::new(FnApprovals(|_: &ApprovalRequest| {
+                std::thread::sleep(Duration::from_millis(300));
+                ApprovalDecision::AllowOnce
+            })))
+            .with_approval_timeout(Duration::from_millis(40));
+        assert!(!slow.decide(&req).is_allow());
+        assert!(slow.approval_wait() >= Duration::from_millis(40));
+        let none = TurnExecutionContext::default();
+        assert!(!none.decide(&req).is_allow());
+        assert_eq!(none.approval_wait(), Duration::ZERO);
     }
 
     #[test]

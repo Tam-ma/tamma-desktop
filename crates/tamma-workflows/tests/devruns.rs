@@ -1819,3 +1819,120 @@ fn design_notes_are_required_before_red() {
     );
     assert!(calls[2].prompt.contains("Design: greet() returns hi"));
 }
+
+/// A provider turn stopped before it finished (a person's stop, the daemon stopping, a cancel
+/// while it waited for an approval).
+fn stopped_turn() -> tamma_workflows::ports::PortError {
+    tamma_workflows::ports::PortError {
+        reason: Some(tamma_workflows::ports::TURN_CANCELLED.into()),
+        ..tamma_workflows::ports::PortError::fatal("turn cancelled by the operator")
+    }
+}
+
+fn red_prompts(agent: &ScriptedDevAgent) -> Vec<String> {
+    agent
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == coding::RED)
+        .map(|c| c.prompt)
+        .collect()
+}
+
+#[test]
+fn a_stopped_red_turn_runs_again_without_spending_an_attempt() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    for _ in 0..tamma_workflows::devruns::MAX_INTERRUPTED_TURNS {
+        f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red, measured once
+    f.runner.push(101, RED2); // after the red turn that finished
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["summary"]["tests_written"], 2);
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 3);
+    // Each run of the step is the same first attempt: no revision note.
+    assert!(
+        prompts.iter().all(|p| !p.contains("## Revision")),
+        "{prompts:?}"
+    );
+    // The stopped turns ran no tests: the baseline and the finished red turn only, then on.
+    let calls = f.runner.calls.lock().unwrap().len();
+    assert!(calls >= 2, "{calls}");
+}
+
+#[test]
+fn a_turn_stopped_past_the_cap_spends_one_attempt_and_the_next_step_may_be_stopped_again() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let cap = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize;
+    // Past the cap the stopped turn counts as a failed attempt; the next step starts a new
+    // count.
+    for _ in 0..cap + 1 + cap {
+        f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    }
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(0, PASS4); // after the stopped turn that counted (no tests yet)
+    f.runner.push(101, RED2); // after the red turn that finished
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    let prompts = red_prompts(&f.agent);
+    assert_eq!(prompts.len(), 2 * cap + 2);
+    assert!(prompts[..=cap].iter().all(|p| !p.contains("## Revision")));
+    // Only the turn past the cap spent an attempt.
+    assert!(prompts[cap + 1..]
+        .iter()
+        .all(|p| p.contains("## Revision 1")));
+}
+
+#[test]
+fn a_red_turn_that_keeps_being_stopped_still_ends_after_a_bounded_number_of_turns() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    let cap = tamma_workflows::devruns::MAX_INTERRUPTED_TURNS as usize;
+    for _ in 0..3 * (cap + 1) {
+        f.agent.fail(Kind::Coding, coding::RED, stopped_turn());
+    }
+    f.runner.push(0, PASS4); // before red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "escalated", "{run}");
+    assert_eq!(run["outcome_code"], "retries_exhausted", "{run}");
+    // Three counted attempts, each after its uncounted reruns: a bounded number of turns.
+    assert_eq!(red_prompts(&f.agent).len(), 3 * (cap + 1));
+}

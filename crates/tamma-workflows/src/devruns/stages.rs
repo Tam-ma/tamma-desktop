@@ -79,6 +79,8 @@ impl DevAgent for UnavailableDevAgent {
 pub struct ScriptedTurn {
     pub reply: Value,
     pub files: Vec<(String, String)>,
+    /// The turn ends with this error instead of the reply (after writing its files).
+    pub error: Option<PortError>,
 }
 
 /// A test agent: replies queued per (kind, stage), in order. Files are written in the turn's
@@ -134,6 +136,19 @@ impl ScriptedDevAgent {
                     .iter()
                     .map(|(p, c)| ((*p).to_owned(), (*c).to_owned()))
                     .collect(),
+                error: None,
+            });
+    }
+
+    /// The next turn of `stage` ends with `error` (a stopped or failed provider turn).
+    pub fn fail(&self, kind: Kind, stage: &str, error: PortError) {
+        lock(&self.queues)
+            .entry((kind.as_str().to_owned(), stage.to_owned()))
+            .or_default()
+            .push_back(ScriptedTurn {
+                reply: Value::Null,
+                files: Vec::new(),
+                error: Some(error),
             });
     }
 
@@ -181,6 +196,9 @@ impl DevAgent for ScriptedDevAgent {
                 }
                 std::fs::write(&path, contents).map_err(|e| PortError::fatal(e.to_string()))?;
             }
+        }
+        if let Some(e) = next.error {
+            return Err(e);
         }
         Ok(DevReply {
             raw: next.reply.to_string(),

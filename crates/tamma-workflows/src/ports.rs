@@ -54,6 +54,9 @@ pub const WAITING_FOR_LIMITS: &str = "provider_turn.waiting_for_limits";
 /// A step that stopped because the daemon is stopping: the run is not failed, it goes on
 /// after the restart.
 pub const DAEMON_STOPPING: &str = "WORKFLOW.DAEMON_STOPPING";
+/// The reason of a provider turn that was stopped before it finished (a person's stop, the
+/// daemon stopping, a cancel while it waited for an approval): not the agent's own failure.
+pub const TURN_CANCELLED: &str = "cancelled";
 /// Marks the wait details (JSON) at the end of a [`WAITING_FOR_LIMITS`] message, so they
 /// survive the message prefixes stages add.
 const LIMITS_WAIT_MARKER: &str = " limits-wait:";

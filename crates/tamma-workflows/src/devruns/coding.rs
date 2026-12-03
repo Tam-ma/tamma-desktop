@@ -233,6 +233,9 @@ pub struct State {
     pub steps: u32,
     #[serde(default)]
     pub attempts: BTreeMap<String, u32>,
+    /// Why each spent attempt of a budget failed, as closed codes (the escalation names them).
+    #[serde(default)]
+    pub failures: BTreeMap<String, Vec<String>>,
     pub max_green_attempts: u32,
     #[serde(default)]
     pub last_notes: Option<String>,
@@ -378,6 +381,7 @@ impl State {
                 .any(|l| l.trim().eq_ignore_ascii_case(REVISION_LABEL)),
             steps: 0,
             attempts: BTreeMap::new(),
+            failures: BTreeMap::new(),
             max_green_attempts: DEFAULT_MAX_GREEN_ATTEMPTS,
             last_notes: None,
             is_revision: false,
@@ -494,24 +498,33 @@ impl State {
             }
             Outcome::Succeeded => {}
             Outcome::Failed | Outcome::NeedsRevision => {
+                let code = match (receipt, outcome) {
+                    (None, _) => "receipt_unreadable",
+                    (_, Outcome::NeedsRevision) => "needs_revision",
+                    _ => "step_failed",
+                };
                 return match stage.as_str() {
-                    GREEN => next.revise(GREEN, GREEN, None, true),
-                    VERIFY => next.revise(VERIFY, GREEN, Some(VERIFY_FAILED_NOTE), true),
-                    RED_REVIEW => {
-                        next.revise(RED_REVIEW, GREEN, Some(RED_CHANGE_REJECTED_NOTE), false)
-                    }
-                    SELF_REVIEW => next.revise(SELF_REVIEW, GREEN, None, true),
-                    s => next.revise(s, s, None, true),
+                    GREEN => next.revise(GREEN, GREEN, None, true, code),
+                    VERIFY => next.revise(VERIFY, GREEN, Some(VERIFY_FAILED_NOTE), true, code),
+                    RED_REVIEW => next.revise(
+                        RED_REVIEW,
+                        GREEN,
+                        Some(RED_CHANGE_REJECTED_NOTE),
+                        false,
+                        code,
+                    ),
+                    SELF_REVIEW => next.revise(SELF_REVIEW, GREEN, None, true, code),
+                    s => next.revise(s, s, None, true, code),
                 };
             }
         }
         let Some(receipt) = receipt else {
-            return next.revise(&stage, &stage, None, true);
+            return next.revise(&stage, &stage, None, true, "receipt_unreadable");
         };
         let gaps = evidence_gaps(&stage, receipt.coding.as_ref());
         if !gaps.is_empty() {
             let note = format!("The receipt is missing evidence for: {}. Report each checklist item with the commands run and a summary of their output.", gaps.join(", "));
-            return next.revise(&stage, &stage, Some(&note), true);
+            return next.revise(&stage, &stage, Some(&note), true, "evidence_missing");
         }
         next.merge_checks(&stage, receipt.coding.as_ref());
         next.merge_documents(receipt);
@@ -524,7 +537,13 @@ impl State {
                     .iter()
                     .any(|d| d.kind == DocKind::Plan && d.byte_len > 0) =>
             {
-                next.revise(DESIGN, DESIGN, Some(DESIGN_NOTES_MISSING_NOTE), true)
+                next.revise(
+                    DESIGN,
+                    DESIGN,
+                    Some(DESIGN_NOTES_MISSING_NOTE),
+                    true,
+                    "design_notes_missing",
+                )
             }
             DESIGN => next.go(RED),
             RED => {
@@ -544,25 +563,31 @@ impl State {
                         let passing = written - c.tests_failed.unwrap_or(0);
                         next.red_rewrites += 1;
                         let note = format!("{passing} of the {written} new tests already pass, so they do not test the missing behaviour. Rewrite them so each one fails until the task is done.");
-                        next.revise(RED, RED, Some(&note), true)
+                        next.revise(RED, RED, Some(&note), true, "tests_already_pass")
                     }
                     RedVerdict::WrongReason => {
                         next.red_rewrites += 1;
                         let note = format!("The new tests fail for the wrong reason ({}). Fix the tests so they fail on the missing behaviour (an assertion, or code that does not exist yet).", c.fail_reason.as_deref().unwrap_or("none reported"));
-                        next.revise(RED, RED, Some(&note), true)
+                        next.revise(RED, RED, Some(&note), true, "wrong_fail_reason")
                     }
-                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true),
+                    RedVerdict::NoRunEvidence => next.revise(RED, RED, Some("The receipt does not show a real test run. Run the tests and report tests_written, tests_failed from the run output, fail_reason, red_tests_sha256 and the run output as a test_report document."), true, "no_run_evidence"),
                 }
             }
             GREEN => {
                 if receipt.tests_passed != Some(true) {
-                    return next.revise(GREEN, GREEN, Some("The red tests do not pass yet."), true);
+                    return next.revise(
+                        GREEN,
+                        GREEN,
+                        Some("The red tests do not pass yet."),
+                        true,
+                        "tests_not_passing",
+                    );
                 }
                 let Some(accepted) = self.red_tests_sha256.clone() else {
                     return next.after_green();
                 };
                 let Some(sha) = c.red_tests_sha256.clone() else {
-                    return next.revise(GREEN, GREEN, Some("Report coding.red_tests_sha256 so the cell can check the red tests were not edited."), true);
+                    return next.revise(GREEN, GREEN, Some("Report coding.red_tests_sha256 so the cell can check the red tests were not edited."), true, "red_hash_missing");
                 };
                 if sha == accepted {
                     return next.after_green();
@@ -573,7 +598,13 @@ impl State {
                     .map(str::trim)
                     .filter(|r| !r.is_empty())
                 {
-                    None => next.revise(GREEN, GREEN, Some(RED_TESTS_EDITED_NOTE), true),
+                    None => next.revise(
+                        GREEN,
+                        GREEN,
+                        Some(RED_TESTS_EDITED_NOTE),
+                        true,
+                        "red_tests_edited",
+                    ),
                     Some(reason) => {
                         next.proposed_red_tests_sha256 = Some(sha);
                         next.proposed_red_change_reason = Some(truncate(reason, MAX_REASON_CHARS));
@@ -584,7 +615,13 @@ impl State {
             }
             RED_REVIEW => {
                 if receipt.review_approved != Some(true) {
-                    return next.revise(RED_REVIEW, GREEN, Some(RED_CHANGE_REJECTED_NOTE), false);
+                    return next.revise(
+                        RED_REVIEW,
+                        GREEN,
+                        Some(RED_CHANGE_REJECTED_NOTE),
+                        false,
+                        "red_change_rejected",
+                    );
                 }
                 next.red_tests_sha256 = next.proposed_red_tests_sha256.take();
                 next.proposed_red_change_reason = None;
@@ -593,23 +630,29 @@ impl State {
             }
             REFACTOR => {
                 if receipt.tests_passed != Some(true) {
-                    return next.revise(REFACTOR, REFACTOR, Some("Tests are not green after the refactor. Keep the behaviour and the tests green."), true);
+                    return next.revise(REFACTOR, REFACTOR, Some("Tests are not green after the refactor. Keep the behaviour and the tests green."), true, "tests_not_passing");
                 }
                 if self.red_tests_sha256.is_some() && c.red_tests_sha256 != self.red_tests_sha256 {
-                    return next.revise(REFACTOR, REFACTOR, Some("The refactor changed the red tests. Restore them; refactor the code only."), true);
+                    return next.revise(REFACTOR, REFACTOR, Some("The refactor changed the red tests. Restore them; refactor the code only."), true, "red_tests_edited");
                 }
                 next.refactor_done = true;
                 next.go(VERIFY)
             }
             VERIFY => {
                 if receipt.tests_passed != Some(true) {
-                    return next.revise(VERIFY, GREEN, Some(VERIFY_FAILED_NOTE), true);
+                    return next.revise(
+                        VERIFY,
+                        GREEN,
+                        Some(VERIFY_FAILED_NOTE),
+                        true,
+                        "verify_failed",
+                    );
                 }
                 next.go(SELF_REVIEW)
             }
             SELF_REVIEW => {
                 if receipt.review_approved != Some(true) {
-                    return next.revise(SELF_REVIEW, GREEN, None, true);
+                    return next.revise(SELF_REVIEW, GREEN, None, true, "review_not_approved");
                 }
                 next.terminal(COMPLETE, "completed", "The change is tested and reviewed.")
             }
@@ -702,12 +745,23 @@ impl State {
         }
     }
 
-    /// Spends one attempt of `from`'s budget and goes to `to` as a revision. When the green
-    /// budget runs out the task goes to debugging.
-    fn revise(mut self, from: &str, to: &str, note: Option<&str>, keep_proposal: bool) -> State {
+    /// Spends one attempt of `from`'s budget, failed for `code`, and goes to `to` as a
+    /// revision. When the green budget runs out the task goes to debugging.
+    fn revise(
+        mut self,
+        from: &str,
+        to: &str,
+        note: Option<&str>,
+        keep_proposal: bool,
+        code: &str,
+    ) -> State {
         let key = Self::budget_key(from).to_owned();
         let used = self.attempts.get(&key).copied().unwrap_or(0) + 1;
         self.attempts.insert(key.clone(), used);
+        self.failures
+            .entry(key.clone())
+            .or_default()
+            .push(code.to_owned());
         if let Some(n) = note {
             self.last_notes = Some(n.to_owned());
         }
@@ -719,7 +773,10 @@ impl State {
             if key == GREEN {
                 return self.debug_handoff();
             }
-            let m = format!("The {from} stage did not succeed after {used} attempts.");
+            let m = format!(
+                "The {from} stage did not succeed after {used} attempts ({}).",
+                self.failures_of(&key)
+            );
             return self.terminal(ESCALATE, "retries_exhausted", &m);
         }
         self.stage = to.into();
@@ -730,12 +787,25 @@ impl State {
     fn debug_handoff(self) -> State {
         if self.debug_rounds >= MAX_DEBUG_ROUNDS {
             let m = format!(
-                "The implementation still fails after {} debug rounds.",
-                self.debug_rounds
+                "The implementation still fails after {} debug rounds ({}).",
+                self.debug_rounds,
+                self.failures_of(GREEN)
             );
             return self.terminal(ESCALATE, "retries_exhausted", &m);
         }
         self.needs_debug_wait("")
+    }
+
+    /// Why each attempt of a budget failed, in order: "attempt 1: evidence_missing; …".
+    fn failures_of(&self, key: &str) -> String {
+        self.failures
+            .get(key)
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, code)| format!("attempt {}: {code}", i + 1))
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 
     fn needs_debug_wait(mut self, prefix: &str) -> State {
@@ -765,6 +835,7 @@ impl State {
         self.last_notes = Some(note);
         self.debug_rounds += 1;
         self.attempts.insert(GREEN.into(), 0);
+        self.failures.remove(GREEN);
         self
     }
 
@@ -875,7 +946,7 @@ pub fn stage_label(stage: &str, waiting_for_human: bool) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::super::receipt::{ActionOutcome, CodingCheck};
+    use super::super::receipt::{ActionOutcome, CodingCheck, Status};
     use super::*;
 
     const SHA: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -1021,6 +1092,80 @@ mod tests {
             judge_red(&red(2, 3, "assertion")),
             RedVerdict::NoRunEvidence
         );
+    }
+
+    #[test]
+    fn genuine_red_failures_still_exhaust_at_three_and_the_escalation_says_why() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        let mut no_report = red(4, 4, "assertion");
+        no_report.documents.clear();
+        let s = s.advance(Some(&red(4, 1, "assertion")), 0);
+        assert_eq!((s.stage.as_str(), s.attempts[RED]), (RED, 1));
+        let s = s.advance(Some(&red(4, 4, "test_error")), 0);
+        assert_eq!((s.stage.as_str(), s.attempts[RED]), (RED, 2));
+        let s = s.advance(Some(&no_report), 0);
+        let DevDecision::Escalate {
+            stage_id,
+            reason_code,
+            message,
+        } = s.decision()
+        else {
+            panic!("not escalated: {:?}", s.stage);
+        };
+        assert_eq!(
+            (stage_id.as_str(), reason_code.as_str()),
+            (RED, "retries_exhausted")
+        );
+        assert_eq!(
+            message,
+            "The red stage did not succeed after 3 attempts (attempt 1: tests_already_pass; \
+             attempt 2: wrong_fail_reason; attempt 3: no_run_evidence)."
+        );
+    }
+
+    #[test]
+    fn the_escalation_names_failed_turns_and_missing_evidence_by_code_only() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        // A reply with no checklist (the run's evidence text never reaches the message).
+        let mut bare = red(2, 2, "assertion");
+        if let Some(c) = bare.coding.as_mut() {
+            c.checks = None;
+        }
+        let s = s.advance(Some(&bare), 0);
+        assert!(s.brief().contains("missing evidence for: acceptance"));
+        let s = s.advance(Some(&StepReceipt::with_status(Status::Failed)), 0);
+        let s = s.advance(None, 0);
+        assert_eq!(s.reason_code.as_deref(), Some("retries_exhausted"));
+        assert_eq!(
+            s.message.as_deref(),
+            Some(
+                "The red stage did not succeed after 3 attempts (attempt 1: evidence_missing; \
+                 attempt 2: step_failed; attempt 3: receipt_unreadable)."
+            )
+        );
+    }
+
+    #[test]
+    fn a_red_run_with_many_new_failing_tests_is_accepted() {
+        let s = State::initial(&[], 0).advance(Some(&ok(DESIGN, CodingReceipt::default())), 0);
+        let s = s.advance(Some(&red(33, 33, "assertion")), 0);
+        assert_eq!((s.stage.as_str(), s.tests_written), (GREEN, 33));
+        assert!(s.failures.is_empty());
+    }
+
+    #[test]
+    fn a_debug_retry_starts_the_green_failures_afresh() {
+        let mut s = at_green();
+        for _ in 0..DEFAULT_MAX_GREEN_ATTEMPTS {
+            s = s.advance(Some(&green(false, SHA)), 0);
+        }
+        assert_eq!(s.failures[GREEN].len(), 3);
+        let s = s.apply_human(
+            Some(CHOICE_RETRY),
+            Some("The cache key ignores the locale."),
+            0,
+        );
+        assert!(!s.failures.contains_key(GREEN));
     }
 
     #[test]

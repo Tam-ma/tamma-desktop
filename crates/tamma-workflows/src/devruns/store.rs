@@ -462,6 +462,12 @@ pub struct Facts {
     /// The model's notes of the last step (shown in the next revision prompt).
     #[serde(default)]
     pub notes: Option<String>,
+    /// Turns of step `interrupted_step` that were stopped before they finished; each ran the
+    /// step again without a receipt (capped by the driver).
+    #[serde(default)]
+    pub interrupted_step: u32,
+    #[serde(default)]
+    pub interrupted_turns: u32,
 }
 
 /// The local data of a run.

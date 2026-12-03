@@ -244,6 +244,11 @@ fn clip(text: &str, max: usize) -> String {
 
 /// The most of a diff a stage prompt carries.
 const MAX_DIFF: usize = 48 * 1024;
+/// How many times one step runs again after its turn was stopped before it finished (a
+/// person's stop, the daemon stopping, a cancel during an approval wait). Such a turn is not
+/// the agent's failure, so it spends none of the stage's attempts; past this cap the stopped
+/// turn counts as a failed attempt, so a turn that keeps being stopped cannot loop forever.
+pub const MAX_INTERRUPTED_TURNS: u32 = 2;
 
 /// The start of `text`, at most `max` bytes (a diff is read from its start).
 fn head(text: &str, max: usize) -> String {
@@ -1321,6 +1326,14 @@ impl Workflows {
                     e.message,
                 ))
             }
+            // Stopped before it finished while the run goes on: nothing is measured or
+            // recorded, and the step runs again without spending an attempt (up to a cap).
+            Err(e)
+                if e.reason.as_deref() == Some(crate::ports::TURN_CANCELLED)
+                    && self.devrun_turn_interrupted(row)? =>
+            {
+                return Ok(None);
+            }
             Err(_) => stages::DevReply::default(),
         };
         let mut parsed = stages::read_reply(kind, &stage, row.round, &reply.raw, &facts);
@@ -1406,6 +1419,29 @@ impl Workflows {
             store::save_facts(tx, &row.run_id, &facts)?;
             Ok(Some(receipt))
         })
+    }
+
+    /// Counts a stopped turn of the row's step. `true`: the step may run again uncounted.
+    fn devrun_turn_interrupted(&self, row: &DevRunRow) -> Result<bool> {
+        let again = self.tx(|tx| {
+            let r = store::load(tx, &row.run_id)?;
+            if r.status != status::ACTIVE || r.step_seq != row.step_seq {
+                return Ok(true);
+            }
+            let mut facts = store::data(tx, &row.run_id)?.facts;
+            if facts.interrupted_step != row.step_seq {
+                facts.interrupted_step = row.step_seq;
+                facts.interrupted_turns = 0;
+            }
+            if facts.interrupted_turns >= MAX_INTERRUPTED_TURNS {
+                return Ok(false);
+            }
+            facts.interrupted_turns += 1;
+            store::save_facts(tx, &row.run_id, &facts)?;
+            Ok(true)
+        })?;
+        tracing::info!(run_id = %row.run_id, step = row.step_seq, again, "devrun turn stopped before it finished");
+        Ok(again)
     }
 
     #[allow(clippy::too_many_arguments)]
