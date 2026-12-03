@@ -4270,7 +4270,7 @@ impl Workflows {
                 return self.finish_effect(serde_json::from_str(result)?);
             }
         }
-        let req = EffectRequest {
+        let mut req = EffectRequest {
             repo_path: wf.params["repo_path"].as_str().map(PathBuf::from),
             project_id: wf.project_id.clone(),
             base_branch: implement
@@ -4294,6 +4294,7 @@ impl Workflows {
                 .and_then(|s| s.lines().next())
                 .map_or_else(|| format!("Resolve {}", wf.issue_id), str::to_owned),
             previous,
+            merge_allowed: false,
         };
         let now = self.now();
         let skipped = self
@@ -4318,6 +4319,9 @@ impl Workflows {
                 return Ok(step);
             }
         }
+        // A local merge may fast-forward the project root once the merge gate above allowed
+        // it: the automation level, or a person who approved the merge (#217).
+        req.merge_allowed = action_key == "effect:forge.pr.merge";
         let enrich = |mut v: Value| {
             if let Some(obj) = v.as_object_mut() {
                 if let Some(wt_id) = &req.worktree_id {
@@ -4393,7 +4397,7 @@ impl Workflows {
                  ON CONFLICT(effect_key) DO UPDATE SET state='done', result=excluded.result, updated_at=excluded.updated_at",
                 params![effect_key, wf.workflow_id, action_key, serde_json::to_string(&req)?, serde_json::to_string(&result)?, now],
             )?;
-            wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}}))
+            wf_event(tx, "WORKFLOW.EFFECT.COMPLETED", wf, "running", json!({"stage_id": stage_id, "action_key": action_key, "effect_key": effect_key, "reconciled": row.is_some(), "local_merge_base": if result["mode"] == "local" && result["merged"] == true {result["base"].as_str()} else {None}, "root_fast_forward": result.get("root_fast_forward")}))
         })?;
         self.finish_effect(result)
     }

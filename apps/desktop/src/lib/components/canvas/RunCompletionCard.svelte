@@ -6,8 +6,11 @@
   - `not_finished` (or partly finished): never shows the stamp; shows
     "Not finished: <reason>" and a button for `next_step.label`.
   - `ready_to_merge`: the work is on its `tamma/` branch because the base is
-    checked out in the person's checkout; shows the message, the git command
-    with a copy button, and "Check again" once they have merged.
+    checked out in the person's checkout and Tamma could not fast-forward it
+    (the checkout is not clean, not on the base, or not a fast-forward; the
+    message says which); shows
+    the message, the git command with a copy button, and "Check again" once
+    they have merged.
   - Both: the run's tokens and API-equivalent cost (all turns, Tamma's own
     included) with a per-role breakdown, from `provider.usage.totals`.
 -->

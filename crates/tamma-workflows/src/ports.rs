@@ -1004,6 +1004,11 @@ pub struct EffectRequest {
     pub title: String,
     #[serde(default)]
     pub previous: Option<Value>,
+    /// Set on `effect:forge.pr.merge` once its gate allowed the merge (the automation level,
+    /// or a person's approval). Only then may a local merge fast-forward the project root
+    /// (#217).
+    #[serde(default)]
+    pub merge_allowed: bool,
 }
 
 /// Remote forge (Git push, pull requests, merges).

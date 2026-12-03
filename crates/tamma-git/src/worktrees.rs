@@ -32,7 +32,9 @@ pub struct WorktreeSize {
     pub approximate: bool,
 }
 
-/// How work reached a local branch. Tamma never writes in a checkout it does not manage.
+/// How work reached a local branch. Tamma never writes in a checkout it does not manage, with
+/// one exception (#217): [`Workspace::land_local_into_root`] may fast-forward the project root
+/// with `git merge --ff-only` when it is clean and on the target branch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Landing {
@@ -66,6 +68,86 @@ pub struct MergeBack {
     pub landing: Landing,
     /// Set when the work waits on its branch.
     pub message: Option<String>,
+}
+
+/// What [`Workspace::land_local_into_root`] did with the project root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootUpdate {
+    /// The root was on the target branch, clean, and fast-forwarded to the work.
+    FastForwarded,
+    /// The root was left exactly as it was.
+    Blocked(RootBlock),
+}
+
+impl RootUpdate {
+    /// Event payload: `{"fast_forwarded": bool, "blocked_by"?: code, "reason"?: text}`.
+    /// Never names files.
+    pub fn to_json(self) -> serde_json::Value {
+        match self {
+            RootUpdate::FastForwarded => serde_json::json!({"fast_forwarded": true}),
+            RootUpdate::Blocked(why) => serde_json::json!({
+                "fast_forwarded": false,
+                "blocked_by": why.code(),
+                "reason": why.reason(),
+            }),
+        }
+    }
+}
+
+/// Why the project root was not fast-forwarded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RootBlock {
+    /// Another worktree has the branch checked out (or paused mid-rebase on it).
+    CheckedOutElsewhere,
+    /// The root's HEAD is detached or on another branch.
+    NotOnBranch,
+    /// A merge, rebase, cherry-pick, revert or bisect is in progress in the root.
+    OperationInProgress,
+    /// A tracked file has staged or unstaged changes.
+    UncommittedChanges,
+    /// The branch moved on: it is not an ancestor of the work.
+    NotFastForward,
+    /// Untracked or ignored files would be overwritten.
+    UntrackedInTheWay,
+    /// The work adds, removes or changes a submodule, or changes a path's type.
+    SubmoduleOrTypeChange,
+    /// Git refused for another reason.
+    GitRefused,
+}
+
+impl RootBlock {
+    pub fn code(self) -> &'static str {
+        match self {
+            RootBlock::CheckedOutElsewhere => "checked_out_elsewhere",
+            RootBlock::NotOnBranch => "not_on_branch",
+            RootBlock::OperationInProgress => "operation_in_progress",
+            RootBlock::UncommittedChanges => "uncommitted_changes",
+            RootBlock::NotFastForward => "not_fast_forward",
+            RootBlock::UntrackedInTheWay => "untracked_in_the_way",
+            RootBlock::SubmoduleOrTypeChange => "submodule_or_type_change",
+            RootBlock::GitRefused => "git_refused",
+        }
+    }
+
+    /// What blocked it, for the person. Never names files.
+    pub fn reason(self) -> &'static str {
+        match self {
+            RootBlock::CheckedOutElsewhere => "the branch is checked out in another worktree",
+            RootBlock::NotOnBranch => "the project folder is not on the target branch",
+            RootBlock::OperationInProgress => {
+                "a merge, rebase or cherry-pick is in progress in the project folder"
+            }
+            RootBlock::UncommittedChanges => "the project folder has uncommitted changes",
+            RootBlock::NotFastForward => "not a fast-forward: the target branch moved on",
+            RootBlock::UntrackedInTheWay => {
+                "untracked files in the project folder would be overwritten"
+            }
+            RootBlock::SubmoduleOrTypeChange => {
+                "the work changes a submodule or replaces a file with another kind of entry"
+            }
+            RootBlock::GitRefused => "Git refused to fast-forward the project folder",
+        }
+    }
 }
 
 /// Live per-worktree status computed for `worktree.list`. Every field is optional so a single
@@ -151,13 +233,62 @@ impl Workspace {
     /// tree has `base` checked out, the ref fast-forwards with a compare-and-swap; otherwise it
     /// is left alone and the work waits on its own branch.
     pub fn land_local(&self, repo: &Path, base: &str, new: &str) -> Result<Landing> {
+        Ok(self.land(repo, base, new, false)?.0)
+    }
+
+    /// [`Self::land_local`], except that when only the project root (the checkout at `repo`)
+    /// has `base` checked out, the root is fast-forwarded with `git merge --ff-only`. This is
+    /// the one place Tamma writes in the person's checkout (#217), and only once the merge
+    /// gate allowed the local merge (the automation level, or a person's approval). Every
+    /// condition is checked right before the merge: the root's HEAD is on `base` with no
+    /// merge, rebase, cherry-pick, revert or bisect in progress; no tracked file is changed;
+    /// and `base` is an ancestor of `new`.
+    /// Nothing is stashed, reset, checked out, cleaned or forced: when Git refuses (an
+    /// untracked file in the way), the work waits on its branch as with [`Self::land_local`].
+    ///
+    /// The second value is set when the root was considered: whether it moved, or why not.
+    pub fn land_local_into_root(
+        &self,
+        repo: &Path,
+        base: &str,
+        new: &str,
+    ) -> Result<(Landing, Option<RootUpdate>)> {
+        self.land(repo, base, new, true)
+    }
+
+    fn land(
+        &self,
+        repo: &Path,
+        base: &str,
+        new: &str,
+        into_root: bool,
+    ) -> Result<(Landing, Option<RootUpdate>)> {
         let short = base.strip_prefix("refs/heads/").unwrap_or(base);
         let full = format!("refs/heads/{short}");
-        if self.git_worktrees(repo)?.iter().any(|e| {
-            e.branch.as_deref() == Some(full.as_str())
-                || (e.detached && !e.bare && self.paused_on(&e.path, short, &full))
-        }) {
-            return Ok(Landing::ReadyToMerge);
+        let holders: Vec<GitWorktreeEntry> = self
+            .git_worktrees(repo)?
+            .into_iter()
+            .filter(|e| {
+                e.branch.as_deref() == Some(full.as_str())
+                    || (e.detached && !e.bare && self.paused_on(&e.path, short, &full))
+            })
+            .collect();
+        if !holders.is_empty() {
+            if !into_root {
+                return Ok((Landing::ReadyToMerge, None));
+            }
+            let root = RepoIdentity::discover(&self.git, repo)?.toplevel;
+            let update = match holders.as_slice() {
+                [only] if same_path(&only.path, &root) => {
+                    self.fast_forward_root(&root, &full, new)?
+                }
+                _ => RootUpdate::Blocked(RootBlock::CheckedOutElsewhere),
+            };
+            let landing = match update {
+                RootUpdate::FastForwarded => Landing::Merged,
+                RootUpdate::Blocked(_) => Landing::ReadyToMerge,
+            };
+            return Ok((landing, Some(update)));
         }
         let old = self.git.resolve_commit(repo, &full)?.oid;
         if !self.git.is_ancestor(repo, &old, new)? {
@@ -171,7 +302,183 @@ impl Workspace {
                 .args(["update-ref", "--end-of-options", &full, new, &old])
                 .run()?;
         }
-        Ok(Landing::Merged)
+        Ok((Landing::Merged, None))
+    }
+
+    /// Fast-forwards the project root at `root` to `new` when it is safe; see
+    /// [`Self::land_local_into_root`]. Never writes anything when a check fails.
+    fn fast_forward_root(&self, root: &Path, full: &str, new: &str) -> Result<RootUpdate> {
+        let blocked = |why| Ok(RootUpdate::Blocked(why));
+        let head = self
+            .git
+            .cmd(root)
+            .args(["symbolic-ref", "-q", "HEAD"])
+            .run_allow_fail()?;
+        if !head.success() || head.text() != full {
+            return blocked(RootBlock::NotOnBranch);
+        }
+        let dir = PathBuf::from(
+            self.git
+                .cmd(root)
+                .args(["rev-parse", "--absolute-git-dir"])
+                .run()?
+                .text(),
+        );
+        if [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "BISECT_START",
+            "rebase-merge",
+            "rebase-apply",
+            "sequencer",
+        ]
+        .iter()
+        .any(|f| std::fs::symlink_metadata(dir.join(f)).is_ok())
+        {
+            return blocked(RootBlock::OperationInProgress);
+        }
+        // Submodule `ignore` settings must not hide a dirty submodule.
+        let status = self
+            .git
+            .cmd(root)
+            .args([
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=no",
+                "--ignore-submodules=untracked",
+            ])
+            .run()?;
+        if !status.stdout.is_empty() {
+            return blocked(RootBlock::UncommittedChanges);
+        }
+        // Edits to assume-unchanged (lowercase tag) or skip-worktree (`S`) files do not show in
+        // status, so any such entry counts as uncommitted.
+        let flagged = self
+            .git
+            .cmd(root)
+            .args(["ls-files", "-v", "-z"])
+            .run()?
+            .stdout
+            .split(|b| *b == 0)
+            .any(|e| {
+                e.first()
+                    .is_some_and(|t| t.is_ascii_lowercase() || *t == b'S')
+            });
+        if flagged {
+            return blocked(RootBlock::UncommittedChanges);
+        }
+        let old = self.git.resolve_commit(root, full)?.oid;
+        if !self.git.is_ancestor(root, &old, new)? {
+            return blocked(RootBlock::NotFastForward);
+        }
+        // Git overwrites ignored files without asking, so check every path the merge creates.
+        if let Some(why) = self.in_the_way(root, &old, new)? {
+            return blocked(why);
+        }
+        // No hook runs in the person's checkout: `HEAD` is a file, so nothing can exist below
+        // it on any platform.
+        let no_hooks = dir.join("HEAD").join("no-hooks");
+        let out = self
+            .git
+            .cmd(root)
+            .arg("-c")
+            .arg({
+                let mut v = std::ffi::OsString::from("core.hooksPath=");
+                v.push(no_hooks.as_os_str());
+                v
+            })
+            .args([
+                "merge",
+                "--ff-only",
+                "--no-autostash",
+                "--no-verify",
+                "--quiet",
+                "--end-of-options",
+                new,
+            ])
+            .run_allow_fail()?;
+        if !out.success() {
+            // Git checks the working tree before it writes anything, so a refusal leaves the
+            // root as it was. Its message names files, so only the kind of refusal is kept.
+            return blocked(if out.stderr.contains("untracked working tree files") {
+                RootBlock::UntrackedInTheWay
+            } else if out.stderr.contains("local changes to the following files") {
+                RootBlock::UncommittedChanges
+            } else {
+                RootBlock::GitRefused
+            });
+        }
+        Ok(RootUpdate::FastForwarded)
+    }
+
+    /// Why the fast-forward from `old` to `new` could lose something on disk, if it could:
+    /// - a type change or a submodule (old or new) anywhere in the diff;
+    /// - an added path that already exists;
+    /// - an added path below an existing symlink, or below a file the merge keeps;
+    /// - a directory that becomes a file while it still holds files the merge keeps.
+    ///
+    /// Only checks whether paths exist; never reads them. Known, conservative limits: a
+    /// case-only rename on a case-insensitive disk, or a symlink the merge deletes above an
+    /// added path, blocks although the merge would be safe.
+    fn in_the_way(&self, root: &Path, old: &str, new: &str) -> Result<Option<RootBlock>> {
+        // Plumbing, so no `diff.*` or submodule setting can hide an entry.
+        let out = self
+            .git
+            .cmd(root)
+            .args([
+                "diff-tree",
+                "-r",
+                "--raw",
+                "--no-renames",
+                "-z",
+                "--ignore-submodules=none",
+                "--end-of-options",
+                old,
+                new,
+            ])
+            .run()?;
+        let mut fields = out.stdout.split(|b| *b == 0).filter(|f| !f.is_empty());
+        let mut added = Vec::new();
+        let mut deleted = std::collections::HashSet::new();
+        // Each entry is `:<old mode> <new mode> <old oid> <new oid> <status>`, then the path.
+        while let (Some(meta), Some(path)) = (fields.next(), fields.next()) {
+            let meta = String::from_utf8_lossy(meta);
+            let parts: Vec<&str> = meta.trim_start_matches(':').split(' ').collect();
+            let [old_mode, new_mode, _, _, status] = parts.as_slice() else {
+                return Ok(Some(RootBlock::GitRefused));
+            };
+            if status.starts_with('T') || *old_mode == "160000" || *new_mode == "160000" {
+                return Ok(Some(RootBlock::SubmoduleOrTypeChange));
+            }
+            let path = rel_path(path);
+            if status.starts_with('A') {
+                added.push(path);
+            } else if status.starts_with('D') {
+                deleted.insert(path);
+            }
+        }
+        let in_the_way = Some(RootBlock::UntrackedInTheWay);
+        for path in &added {
+            let mut ancestor = path.parent();
+            while let Some(a) = ancestor.filter(|a| !a.as_os_str().is_empty()) {
+                if let Ok(meta) = std::fs::symlink_metadata(root.join(a)) {
+                    // Never look through a symlink, even one the merge deletes.
+                    if meta.file_type().is_symlink() || (!meta.is_dir() && !deleted.contains(a)) {
+                        return Ok(in_the_way);
+                    }
+                }
+                ancestor = a.parent();
+            }
+            let Ok(meta) = std::fs::symlink_metadata(root.join(path)) else {
+                continue;
+            };
+            if !meta.is_dir() || holds_kept_files(root, path, &deleted)? {
+                return Ok(in_the_way);
+            }
+        }
+        Ok(None)
     }
 
     /// True when the checkout at `path` is mid-rebase or mid-bisect on the branch: its HEAD is
@@ -1161,6 +1468,41 @@ pub fn parse_worktree_porcelain(bytes: &[u8]) -> Vec<GitWorktreeEntry> {
 }
 
 /// Path equality that tolerates aliases (canonicalizes when both exist).
+/// A repository-relative path from Git's `-z` output.
+fn rel_path(raw: &[u8]) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        PathBuf::from(std::ffi::OsStr::from_bytes(raw))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(raw).into_owned())
+    }
+}
+
+/// True when the directory `rel` under `root` holds a file or symlink, at any depth, that is
+/// not in `deleted`.
+fn holds_kept_files(
+    root: &Path,
+    rel: &Path,
+    deleted: &std::collections::HashSet<PathBuf>,
+) -> Result<bool> {
+    for entry in std::fs::read_dir(root.join(rel))? {
+        let entry = entry?;
+        let child = rel.join(entry.file_name());
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
+            if holds_kept_files(root, &child, deleted)? {
+                return Ok(true);
+            }
+        } else if !deleted.contains(&child) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 pub(crate) fn same_path(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;

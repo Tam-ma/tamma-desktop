@@ -1084,6 +1084,13 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
         json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": ["node", "--test"]}),
     )
     .await;
+    // An uncommitted edit to a tracked file the work does not touch: although the merge is
+    // allowed, the root is not fast-forwarded (#217), so the run waits for the person to merge.
+    std::fs::write(
+        repo.join("original.test.js"),
+        "require('assert').equal(require('./sum')(1,2),3);\n",
+    )
+    .unwrap();
 
     // 1. Chat turn uses orchestrator -> model-chat.
     let _chat = call(
@@ -1108,10 +1115,17 @@ async fn each_workflow_stage_and_chat_uses_its_configured_role_model() {
     )
     .await;
     assert_eq!(result["status"], "completed", "{result}");
-    // `main` is checked out in the person's checkout: the run is ready to merge, not unfinished,
-    // and the checkout is untouched.
+    // `main` is checked out in the person's checkout and has uncommitted changes: the run is
+    // ready to merge, not unfinished, says why, and the checkout is untouched.
     let check = &result["completion_check"];
     assert_eq!(check["verdict"], "ready_to_merge", "{result}");
+    assert!(
+        check["ready_to_merge"]["message"]
+            .as_str()
+            .unwrap()
+            .ends_with("(Not merged automatically: the project folder has uncommitted changes.)"),
+        "{check}"
+    );
     let branch = check["ready_to_merge"]["branch"]
         .as_str()
         .unwrap()

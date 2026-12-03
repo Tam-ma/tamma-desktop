@@ -87,6 +87,26 @@ async fn dial_94_asks_only_for_merge() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_75_an_approved_merge_lands_in_a_clean_root() {
+    tokio::time::timeout(
+        Duration::from_secs(59),
+        verify_completion(false, false, Some(75), None, false),
+    )
+    .await
+    .expect("approved merge timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_75_an_approved_merge_into_a_dirty_root_waits() {
+    tokio::time::timeout(
+        Duration::from_secs(59),
+        verify_completion(false, false, Some(75), None, true),
+    )
+    .await
+    .expect("approved merge into a dirty root timed out");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bridge_requires_consent_for_registration_and_previously_registered_runs() {
     use tamma_brain_client::{mock::MockBrain, store::BrainStore};
     let home = Home::new();
@@ -269,14 +289,14 @@ impl tamma_connectors::http::HttpTransport for TestForge {
 }
 
 async fn golden_path(revise: bool, remote: bool, dial: Option<u8>) {
-    verify_completion(revise, remote, dial, None).await;
+    verify_completion(revise, remote, dial, None, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn green_worktree_with_failing_base_test_is_unfinished() {
     tokio::time::timeout(
         Duration::from_secs(59),
-        verify_completion(false, false, Some(100), Some("tests_on_base")),
+        verify_completion(false, false, Some(100), Some("tests_on_base"), false),
     )
     .await
     .expect("base test failure check timed out");
@@ -286,19 +306,31 @@ async fn green_worktree_with_failing_base_test_is_unfinished() {
 async fn partially_fulfilled_request_is_unfinished() {
     tokio::time::timeout(
         Duration::from_secs(59),
-        verify_completion(false, false, Some(100), Some("ask_completed")),
+        verify_completion(false, false, Some(100), Some("ask_completed"), false),
     )
     .await
     .expect("partial request check timed out");
 }
 
-async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure: Option<&str>) {
+/// `dirty_root` leaves an uncommitted edit to a tracked file the work does not touch in the
+/// person's checkout, so the root cannot be fast-forwarded (#217).
+async fn verify_completion(
+    revise: bool,
+    remote: bool,
+    dial: Option<u8>,
+    failure: Option<&str>,
+    dirty_root: bool,
+) {
     let start = std::time::Instant::now();
     let progress = |step: &str| eprintln!("[{:?}] {step}", start.elapsed());
     let home = Home::new();
     let repo = home.dir.path().join("example");
     std::fs::create_dir(&repo).unwrap();
     git(&repo, &["init", "-q", "-b", "main"]);
+    // This helper skips the system config, but Tamma's git reads it (on Windows it sets
+    // `core.autocrlf=true`). The repo's own setting keeps both sides reading files the same
+    // way, so a racily clean file Tamma checked out does not look modified here.
+    git(&repo, &["config", "core.autocrlf", "false"]);
     std::fs::write(
         repo.join("page.js"),
         "module.exports = (n,s) => Math.floor(n/s);",
@@ -317,6 +349,10 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
     );
     git(&repo, &["config", "user.name", "Local Developer"]);
     git(&repo, &["config", "user.email", "local@example.invalid"]);
+    let dirty_lint = "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');\n";
+    if dirty_root {
+        std::fs::write(repo.join("lint.js"), dirty_lint).unwrap();
+    }
     progress("starting daemon");
     let forge = std::sync::Arc::new(TestForge {
         repo: repo.clone(),
@@ -364,7 +400,14 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         call(&mut c,"connector.account.bind",json!({"account_id":"fixture","kind":"github","credential":{"secret":"fixture-token"},"scopes":["repo"],"bindings":[{"project_id":project_id,"purpose":"forge"}]})).await;
     }
     if let Some(value) = dial {
-        call(&mut c, "governance.dial.set", json!({"value": value})).await;
+        // Below 94 the chat's `workflow.start` would ask first: start at 94, then lower the
+        // dial once the run has started.
+        call(
+            &mut c,
+            "governance.dial.set",
+            json!({"value": value.max(94)}),
+        )
+        .await;
     } else {
         // Dial 24 < workflow.start (25) so the initial chat proposes start approval.
         call(&mut c, "governance.dial.set", json!({"value": 24})).await;
@@ -419,6 +462,9 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         )
         .await
     };
+    if let Some(value) = dial.filter(|d| *d < 94) {
+        call(&mut c, "governance.dial.set", json!({"value": value})).await;
+    }
     let id = &started["workflow_id"];
     let steer_id = if dial.is_none() {
         progress("waiting for plan acceptance");
@@ -613,15 +659,48 @@ async fn verify_completion(revise: bool, remote: bool, dial: Option<u8>, failure
         }
         tokio::time::sleep(Duration::from_millis(25)).await;
     };
-    if !remote {
-        // `main` is checked out in the person's checkout, so Tamma never merges into it: the
-        // run is ready to merge and the checkout is untouched.
+    if !remote && !dirty_root {
+        // The merge is allowed (by the dial, or by the person's approval) and the person's
+        // checkout is clean and on `main`: Tamma fast-forwards it with `git merge --ff-only`
+        // (#217).
+        assert_eq!(result["status"], "completed", "{result}");
+        assert_eq!(
+            result["outputs"]["merge"]["root_fast_forward"],
+            json!({"fast_forwarded": true}),
+            "{result}"
+        );
+        assert_eq!(result["outputs"]["merge"]["merged"], true, "{result}");
+        assert_eq!(
+            git(&repo, &["rev-parse", "HEAD"]),
+            result["outputs"]["implement"]["head"].as_str().unwrap()
+        );
+        assert_eq!(git(&repo, &["status", "--porcelain=v1", "-uno"]), "");
+    } else if !remote {
+        // The person's checkout has uncommitted changes, so Tamma does not write it: the run is
+        // ready to merge, says why, and the checkout is untouched.
         assert_eq!(result["status"], "completed", "{result}");
         let check = &result["completion_check"];
         assert_eq!(check["verdict"], "ready_to_merge", "{check}");
         assert_eq!(
+            result["outputs"]["merge"]["root_fast_forward"]["blocked_by"], "uncommitted_changes",
+            "{result}"
+        );
+        assert!(
+            check["ready_to_merge"]["message"]
+                .as_str()
+                .unwrap()
+                .ends_with(
+                    "(Not merged automatically: the project folder has uncommitted changes.)"
+                ),
+            "{check}"
+        );
+        assert_eq!(
             git(&repo, &["log", "-1", "--format=%s", "main"]),
             "baseline"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("lint.js")).unwrap(),
+            dirty_lint
         );
         let branch = check["ready_to_merge"]["branch"]
             .as_str()
