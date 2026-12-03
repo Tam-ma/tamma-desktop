@@ -729,6 +729,7 @@ fn spawn_tammad_bin(
 }
 
 /// How long a service asked to stop by signal may take before it is ended.
+#[cfg(unix)]
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
 
 /// Ends a service this app launched but can't reach: asks it to stop (SIGTERM on Unix), then
