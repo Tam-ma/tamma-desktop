@@ -372,8 +372,19 @@ fn prob(v: f64) -> bool {
 fn distribution(p: &BTreeMap<String, f64>) -> bool {
     p.values().all(|v| prob(*v)) && (p.values().sum::<f64>() - 1.).abs() < 0.01
 }
+/// The `confidence` Jev reports for a Choice whose chosen option has probability `p_max` among
+/// `n` options: `(p_max - 1/n) / (1 - 1/n)`, 0 for an even spread and 1 when all the mass is on
+/// one option (<https://docs.typesafe.ai/confidence>). It is a rescaled top probability, not
+/// the probability itself. `None` for a single option, where the formula is undefined.
+pub fn choice_confidence(p_max: f64, n: usize) -> Option<f64> {
+    (n >= 2).then(|| {
+        let even = 1.0 / n as f64;
+        (p_max - even) / (1.0 - even)
+    })
+}
 /// Shape checks fail as `invalid_response`; a Choice whose chosen option is not the argmax of
-/// its probabilities, or whose confidence disagrees with them, fails with its own reason code.
+/// its probabilities, or whose confidence disagrees with the documented formula
+/// ([`choice_confidence`]), fails with its own reason code.
 fn check_answer(question: &Question, answer: &Answer) -> Result<(), &'static str> {
     if let (
         Question::Choice { criteria, .. },
@@ -396,7 +407,9 @@ fn check_answer(question: &Question, answer: &Answer) -> Result<(), &'static str
         if probabilities.values().any(|p| *p > chosen + 0.005) {
             return Err("choice_not_argmax");
         }
-        if (confidence - chosen).abs() > CONFIDENCE_TOLERANCE {
+        if choice_confidence(chosen, criteria.len())
+            .is_some_and(|expected| (confidence - expected).abs() > CONFIDENCE_TOLERANCE)
+        {
             return Err("confidence_mismatch");
         }
         return Ok(());

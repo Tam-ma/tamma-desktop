@@ -140,7 +140,7 @@ fn choice(question: &str, chosen: &str, options: &[&str]) -> HttpResponse {
         &json!({
             "model": MODEL,
             "usage": {"input_tokens": 30},
-            "answers": {question: {"type": "choice", "choice": chosen, "confidence": 0.9, "probabilities": probabilities}}
+            "answers": {question: {"type": "choice", "choice": chosen, "confidence": tamma_decide::choice_confidence(0.9, options.len()), "probabilities": probabilities}}
         }),
     )
 }
@@ -297,7 +297,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
                         "disposition": {
                             "type": "choice",
                             "choice": "ask",
-                            "confidence": 0.9,
+                            "confidence": 0.85,
                             "probabilities": {"run": 0.05, "ask": 0.9, "refuse": 0.05}
                         }
                     }
@@ -354,7 +354,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
                     "severity_0": {
                         "type": "choice",
                         "choice": "nit",
-                        "confidence": 0.95,
+                        "confidence": 0.925,
                         "probabilities": {"blocking": 0.02, "should-fix": 0.03, "nit": 0.95}
                     },
                     "none_fits": {"type": "noul", "noul": 0.1}
@@ -410,7 +410,7 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
                     "failure_kind": {
                         "type": "choice",
                         "choice": "stop",
-                        "confidence": 0.9,
+                        "confidence": 0.85,
                         "probabilities": {"transient-retry": 0.05, "needs-user": 0.05, "stop": 0.9}
                     }
                 }
@@ -517,13 +517,13 @@ async fn scenario(mode: ContextMode) -> Vec<HttpRequest> {
                     "escalate": {
                         "type": "choice",
                         "choice": "escalate",
-                        "confidence": 0.9,
+                        "confidence": 0.8,
                         "probabilities": {"proceed": 0.1, "escalate": 0.9}
                     },
                     "choice": {
                         "type": "choice",
                         "choice": "allow_once",
-                        "confidence": 0.9,
+                        "confidence": 0.8,
                         "probabilities": {"allow_once": 0.9, "deny": 0.1}
                     }
                 }

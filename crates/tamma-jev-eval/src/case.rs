@@ -17,7 +17,7 @@ use tamma_providers::{
 
 use crate::{
     context::ContextMode,
-    points::{self, Asked, AskedOption, Combine, Extra, Kind, PointSpec, Strength},
+    points::{self, Asked, AskedOption, Combine, Extra, Kind, PointSpec},
 };
 
 /// A `jev.decide` label meaning the orchestrator should not act on Jev's answer: no offered
@@ -213,7 +213,6 @@ impl Case {
             instructions,
             kind,
             options,
-            strength: Strength::Confidence,
             extra: Vec::new(),
             combine: Combine::Main,
         })

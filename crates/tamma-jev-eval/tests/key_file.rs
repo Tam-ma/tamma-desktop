@@ -138,7 +138,7 @@ fn a_valid_key_file_drives_a_live_run_and_never_reaches_the_outputs() {
     let answer = json!({
         "model": tamma_decide::MODEL,
         "answers": {
-            "disposition": {"type": "choice", "choice": "ask", "confidence": 0.8,
+            "disposition": {"type": "choice", "choice": "ask", "confidence": 0.7,
                             "probabilities": {"run": 0.1, "ask": 0.8, "refuse": 0.1}},
             "none_fits": {"type": "noul", "noul": 0.1}
         },

@@ -11,6 +11,7 @@
 - [Thread/Sub-Thread Orchestrator Model & Full Tamma Configuration System](./ORCHESTRATOR-THREADS-AND-CONFIG-SYSTEM.md)
 - [Interactive Reading Room & Multi-User Isolated Decision Server (Lawh Integration)](./READING-ROOM-AND-DECISION-SERVER.md)
 - [Native Persistent Browser, 60fps Embedded Simulators & Governed OS/Xcode Computer-Use](./NATIVE-BROWSER-DEVICES-AND-COMPUTER-USE.md)
+- [Multi-Device Sync (proposed)](./MULTI-DEVICE-SYNC.md)
 
 ---
 

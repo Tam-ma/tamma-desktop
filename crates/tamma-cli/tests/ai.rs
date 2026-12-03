@@ -296,6 +296,14 @@ async fn tamma_ai_free_and_paid_flows() {
         assert!(out.status.success(), "{:?}", out);
     }
     c.call("project.add", json!({"path": repo})).await.unwrap();
+    // The run is done only when Tamma's own check passes on its work: the project's confirmed
+    // test command, run in the folder the run worked in.
+    c.call(
+        "config.set_local",
+        json!({"repo_path": repo, "scope": "runtime", "path": "project.test_command", "value": ["git", "diff", "--check"]}),
+    )
+    .await
+    .unwrap();
 
     let v = ok(&tamma_async(
         p,

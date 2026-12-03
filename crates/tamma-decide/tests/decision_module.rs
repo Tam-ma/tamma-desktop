@@ -13,7 +13,9 @@ use tamma_decide::decision::{
     DecisionModule, DecisionOutcome, DecisionReason, DecisionRequest, JevDecider, LocalContext,
     PlanVerdict, PlannedAction, ReasonCode, RulesDecider, ALWAYS_HUMAN, DECISION_MADE_EVENT,
 };
-use tamma_decide::{DecisionSettings, JevEngine, RulesEngine, MODEL, NONE_FITS_QUESTION};
+use tamma_decide::{
+    choice_confidence, DecisionSettings, JevEngine, RulesEngine, MODEL, NONE_FITS_QUESTION,
+};
 
 #[derive(Debug)]
 struct ScriptedDecider {
@@ -595,8 +597,12 @@ fn jev_choice_response(
     escalate_conf: f64,
     choice: &str,
     choice_probs: serde_json::Value,
-    choice_conf: f64,
+    choice_p: f64,
 ) -> HttpResponse {
+    // Jev reports confidence as the chosen probability rescaled from the even spread.
+    let escalate_conf_wire = choice_confidence(escalate_conf, 2).unwrap();
+    let n = choice_probs.as_object().map_or(0, |o| o.len());
+    let choice_conf = choice_confidence(choice_p, n).unwrap_or(1.0);
     let (p_proc, p_esc) = if escalate == "escalate" {
         (1.0 - escalate_conf, escalate_conf)
     } else {
@@ -611,7 +617,7 @@ fn jev_choice_response(
                 "escalate": {
                     "type": "choice",
                     "choice": escalate,
-                    "confidence": escalate_conf,
+                    "confidence": escalate_conf_wire,
                     "probabilities": {"proceed": p_proc, "escalate": p_esc}
                 },
                 "choice": {

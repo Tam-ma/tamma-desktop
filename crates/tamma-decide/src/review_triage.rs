@@ -41,13 +41,16 @@ pub fn questions(issues: usize, prior_blockers: usize) -> BTreeMap<String, Quest
 
 /// Combines the answers: any issue not judged a nit, or any prior blocker not confirmed
 /// addressed, asks for another round at the strongest such probability; otherwise the nits
-/// are accepted at the weakest probability among all answers.
+/// are accepted at the weakest probability among all answers. A prior-blocker answer in the
+/// uncertain band can only block acceptance: it gives no decision when nothing else asks for
+/// another round, and it does not hide an issue that does.
 pub fn action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Option<Candidate> {
     if answers.is_empty() {
         return None;
     }
     let mut weakest: f64 = 1.0;
     let mut outstanding: Option<f64> = None;
+    let mut uncertain = false;
     for (name, answer) in answers {
         // The engine's companion question is not a review blocker.
         if name == NONE_FITS_QUESTION {
@@ -59,7 +62,13 @@ pub fn action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Opti
                 probabilities,
                 ..
             } => (choice == "nit", *probabilities.get(choice)?),
-            Answer::Noul { noul } => (point.noul_verdict(*noul)?, noul.max(1.0 - noul)),
+            Answer::Noul { noul } => match point.noul_verdict(*noul) {
+                Some(addressed) => (addressed, noul.max(1.0 - noul)),
+                None => {
+                    uncertain = true;
+                    continue;
+                }
+            },
             _ => return None,
         };
         weakest = weakest.min(probability);
@@ -67,13 +76,62 @@ pub fn action(point: &DecisionPoint, answers: &BTreeMap<String, Answer>) -> Opti
             outstanding = Some(outstanding.unwrap_or(0.0).max(probability));
         }
     }
-    Some(Candidate {
-        action: if outstanding.is_some() {
-            "review_again"
-        } else {
-            "accept_nits"
+    match outstanding {
+        Some(probability) => Some(Candidate {
+            action: "review_again".into(),
+            probability,
+        }),
+        None if uncertain => None,
+        None => Some(Candidate {
+            action: "accept_nits".into(),
+            probability: weakest,
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn severity(choice: &str, p: f64) -> Answer {
+        let rest = (1.0 - p) / 2.0;
+        Answer::Choice {
+            choice: choice.into(),
+            confidence: crate::choice_confidence(p, 3).unwrap_or(1.0),
+            probabilities: ["blocking", "should-fix", "nit"]
+                .map(|o| (o.into(), if o == choice { p } else { rest }))
+                .into(),
         }
-        .into(),
-        probability: outstanding.unwrap_or(weakest),
-    })
+    }
+
+    #[test]
+    fn an_uncertain_prior_blocker_only_blocks_acceptance() {
+        let point = DecisionPoint::new("P5");
+        let answers = |issue: Answer, noul: f64| -> BTreeMap<String, Answer> {
+            [
+                (severity_name(0), issue),
+                (addresses_name(0), Answer::Noul { noul }),
+            ]
+            .into()
+        };
+        // An outstanding issue decides, whatever the uncertain prior-blocker answer says.
+        let decided = action(&point, &answers(severity("should-fix", 0.97), 0.5)).unwrap();
+        assert_eq!(
+            (decided.action.as_str(), decided.probability),
+            ("review_again", 0.97)
+        );
+        // Only nits: an uncertain prior blocker leaves no decision.
+        assert!(action(&point, &answers(severity("nit", 0.97), 0.5)).is_none());
+        // A certain one decides either way, as before.
+        let decided = action(&point, &answers(severity("nit", 0.97), 0.9)).unwrap();
+        assert_eq!(
+            (decided.action.as_str(), decided.probability),
+            ("accept_nits", 0.9)
+        );
+        let decided = action(&point, &answers(severity("nit", 0.97), 0.1)).unwrap();
+        assert_eq!(
+            (decided.action.as_str(), decided.probability),
+            ("review_again", 0.9)
+        );
+    }
 }
