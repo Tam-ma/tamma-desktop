@@ -8,7 +8,8 @@
 //! OS keychain) and `config.set_local decisions.consent`; and, in the shape Desktop sends
 //! them, `governance.dial.set` (automation level), `provider.roles.set` (the suggested
 //! rankings), `governance.tutorial.complete`, `brain.configure` (Tamma AI on or off) and
-//! `brain.workflow_consent`, and `project.jev_reasoning.set` (a project's Jev reasoning
+//! `brain.workflow_consent`, `brain.configure {engine}` (a paid seat's Tamma AI engine, as
+//! Settings → Tamma AI sends it), and `project.jev_reasoning.set` (a project's Jev reasoning
 //! switch, as Settings → Projects sends it). Secrets come from a file, stdin or (the key)
 //! `TAMMA_JEV_KEY`, never argv, and are never printed.
 //!
@@ -162,6 +163,37 @@ pub async fn run(ctx: &Ctx, action: &UnattendedAction) -> Result<Outcome, CliErr
                 json!({"tamma_ai_enabled": v["tamma_ai_enabled"], "mode": v["mode"]}),
                 format!("Tamma AI {}", if on { "on" } else { "off" }),
             ))
+        }
+        UnattendedAction::Engine { engine } => {
+            let engine = engine.as_str();
+            let mut s = ctx.session().await?;
+            crate::ops::require(&s, "brain", "`tamma unattended engine`")?;
+            let v = s
+                .client
+                .call("brain.configure", json!({"engine": engine}))
+                .await
+                .map_err(|e| classify(e.into()))?;
+            // Never report success for a choice that was not stored.
+            if v["engine_choice"] != json!(engine) {
+                return Err(CliError::new(
+                    Exit::Config,
+                    "the Tamma AI engine did not change",
+                ));
+            }
+            let mut data = json!({
+                "engine_choice": v["engine_choice"],
+                "engine": v["engine"],
+                "seat_tier": v["seat_tier"],
+            });
+            let mut human = format!("Tamma AI engine set to {engine}");
+            if v["engine_choosable"] == json!(false) && v["signed_in"] == json!(true) {
+                human.push_str(" (a free seat always uses Lite)");
+            }
+            if let Some(code) = v["auto_register_error"].as_str() {
+                data["auto_register_error"] = json!(code);
+                human.push_str(&format!("; registering this device for it failed ({code})"));
+            }
+            Ok(Outcome::ok("unattended.engine", data, human))
         }
         UnattendedAction::WorkflowConsent => {
             let mut s = ctx.session().await?;
@@ -666,6 +698,7 @@ pub fn refuse_argv_secret(action: &UnattendedAction) -> Result<(), CliError> {
         | UnattendedAction::Ranking { .. }
         | UnattendedAction::Tutorial { .. }
         | UnattendedAction::BrainConfigure { .. }
+        | UnattendedAction::Engine { .. }
         | UnattendedAction::WorkflowConsent
         | UnattendedAction::JevReasoning { .. }
         | UnattendedAction::Approvals { .. }

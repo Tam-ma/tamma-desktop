@@ -29,6 +29,17 @@ describe("Wave 14C Tamma AI normalizers", () => {
     expect(normalizeBrainStatus(null).deviceId).toBe("");
   });
 
+  it("reads the engine defensively: full by default, choosable only for a signed-in paid seat", () => {
+    const odd = normalizeBrainStatus({ engine: "fast", engine_choice: 3, engine_choosable: true, signed_in: false });
+    expect(odd.engine).toBe("full");
+    expect(odd.engineChoice).toBe("full");
+    expect(odd.engineChoosable).toBe(false);
+    const lite = normalizeBrainStatus({ engine: "lite", engine_choice: "lite", engine_choosable: true, signed_in: true });
+    expect(lite.engine).toBe("lite");
+    expect(lite.engineChoice).toBe("lite");
+    expect(lite.engineChoosable).toBe(true);
+  });
+
   it("normalizes runs one level deep and maps guidance codes", () => {
     const run = normalizeBrainRun({
       run_id: "r1",
@@ -88,6 +99,40 @@ describe("Wave 14C Tamma AI panel", () => {
     const sent = opsSent(spy);
     expect(sent.map((o) => o["op"])).toEqual(expect.arrayContaining(["brain_status", "brain_configure", "brain_workflow_consent", "brain_device_register", "brain_device_revoke"]));
     for (const op of sent) for (const k of Object.keys(op)) expect(allowed.has(k), `${String(op["op"])}.${k}`).toBe(true);
+  });
+
+  it("lets a paid seat choose the engine and shows why a signed-out one cannot", async () => {
+    const spy = vi.spyOn(daemon, "request");
+    render(TammaAiPanel);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-mode")).toBeInTheDocument());
+    // Only shown with Tamma AI on.
+    expect(screen.queryByTestId("tamma-ai-engine")).toBeNull();
+    await tammaAi.setEnabled(true);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine")).toHaveAttribute("data-engine", "full"));
+    const full = screen.getByTestId("tamma-ai-engine-full");
+    const lite = screen.getByTestId("tamma-ai-engine-lite");
+    expect(full).toHaveAttribute("aria-checked", "true");
+    expect(lite).toBeEnabled();
+    expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Lite runs a smaller set of workflows");
+
+    // Signed in and connected, the account names the engine in use.
+    expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
+    await tammaAi.link(true);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI (full)"));
+
+    await userEvent.click(lite);
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine")).toHaveAttribute("data-engine", "lite"));
+    expect(screen.getByTestId("tamma-ai-engine-in-use")).toHaveTextContent("Engine in use: Tamma AI Lite");
+    expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
+    expect(opsSent(spy)).toContainEqual({ op: "brain_configure", engine: "lite" });
+
+    // Signed out, the seat counts as free: Lite, and the choice is disabled with the reason.
+    await tammaAi.signOut();
+    await waitFor(() => expect(screen.getByTestId("tamma-ai-engine-full")).toBeDisabled());
+    expect(screen.getByTestId("tamma-ai-engine-lite")).toBeDisabled();
+    expect(screen.getByTestId("tamma-ai-engine-lite")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("tamma-ai-engine-note")).toHaveTextContent("Sign in with a paid plan to choose the engine.");
+    expect(screen.queryByTestId("tamma-ai-engine-in-use")).toBeNull();
   });
 
   it("shows entitlement guidance in Free mode and retirement guidance for a retired playbook", async () => {

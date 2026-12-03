@@ -231,6 +231,18 @@ async fn command_submit_is_idempotent_and_detects_id_reuse() {
     let err = c.call("command.submit", bad).await.unwrap_err();
     assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
 
+    // `TAMMA_AI.*` events are the daemon's own record: a client can't write one.
+    let forged = submit_params(
+        CommandId::generate(),
+        json!([task_event("t4", "wf-1"), {
+            "type": "TAMMA_AI.RUN.ENGINE",
+            "payload": {"runId": "run-1", "workflowId": "issue-to-pr", "engine": "full", "requested": "full"},
+            "tags": [],
+        }]),
+    );
+    let err = c.call("command.submit", forged).await.unwrap_err();
+    assert_eq!(code(&err), Some(ErrorCode::InvalidParams));
+
     assert_eq!(
         c.call("daemon.status", json!({})).await.unwrap()["head"],
         "1"
