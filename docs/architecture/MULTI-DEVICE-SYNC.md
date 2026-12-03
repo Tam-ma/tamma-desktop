@@ -23,7 +23,7 @@ The model is T3 Code's environments. Its docs were read for reference only (`rem
    - **The Tamma AI gateway:** the address book, plus an encrypted relay for computers that aren't on the same network.
 
    Content is end-to-end encrypted on every path. The gateway never sees content, tokens or keys.
-5. **Paired computers get full remote use by default.** Each paired computer can be revoked, or switched to read-only. A remote can never open a terminal, read secrets, change the home's settings, or pair and revoke devices.
+5. **Paired computers get full remote use by default.** Each paired computer can be revoked, or switched to read-only. A remote can change a project's settings, which is `operate` and attributed. App-wide settings stay per computer. A remote can never open a terminal, read secrets, or pair and revoke devices.
 
 ## 2. The model
 
@@ -140,7 +140,7 @@ T3 makes every RPC declare its required scope. We do the same with a closed tabl
 | Class | Allowed for | Examples |
 |---|---|---|
 | `read` | Full and read-only remotes | `project.list` (new: id, name, repo identity hash; no path), `thread.list` / `get` / `read` / `messages`, `workflow.list` / `read` / `status`, `inbox.list`, `task.inbox`, `document.list` / `get`, `diff.read`, `worktree.list` / `diff`, `remote.file.read` / `remote.file.tree` (new, §6.3), `quota.read`, `provider.usage.totals`, `events.resume`, `command.status`, `requirements.list`, `devruns.list` |
-| `operate` | Full remotes only | `orc.chat` / `prompt` / `steer` / `stop`, `thread.send` / `steer` / `interrupt` / `delegate` / `respond`, `task.respond`, `provider.turn.approval.respond`, `workflow.start` / `cancel` / `resume`, `requirements.respond` / `cancel`, `devruns.respond` / `cancel`, `worktree.create` / `checkpoint` / `restore` / `integrate`, `peer.*`, the add-project methods (§6.5, §12.3), `handoff.receive` (Phase 6) |
+| `operate` | Full remotes only | `orc.chat` / `prompt` / `steer` / `stop`, `thread.send` / `steer` / `interrupt` / `delegate` / `respond`, `task.respond`, `provider.turn.approval.respond`, `workflow.start` / `cancel` / `resume`, `requirements.respond` / `cancel`, `devruns.respond` / `cancel`, `worktree.create` / `checkpoint` / `restore` / `integrate`, `peer.*`, the add-project methods (§6.5, §12.3), project settings (§6.6), `secret.provide` (Phase 3, §6.7), `handoff.receive` (Phase 6) |
 | `local_only` | Never remote | See §9.4 |
 
 - **Full** is the default for a paired computer.
@@ -262,6 +262,51 @@ Limits:
 - The phone allowlist (`allowlist.rs`) gains these methods. Phones keep every other restriction.
 - Phones can't use "Local folder" outside the browse roots either.
 
+### 6.6 Project settings from a remote
+
+Project settings are `operate`, as in T3 Code. They are recorded with the sending computer's `device_id` like any other command.
+
+- **Allowed:**
+  - `project.test_command` and `project.lint_command`;
+  - `project.jev_reasoning.set`;
+  - project-scoped `config.set_local` / `config.reset_section`.
+- **How a project is named:** a remote names it by `project_id`. The home resolves that to its own folder. A `repo_path` sent by a remote is refused, so a remote can't write settings for a folder that isn't one of the home's projects.
+- **App-wide settings stay per computer in v1** and are `local_only`:
+  - the autonomy dial (`config.autonomy`);
+  - providers and accounts (`provider.*` writes);
+  - roles (`provider.roles.set`) and routing;
+  - budgets, prompts (`config.prompt_*`), `governance.*`, `remote.*`;
+  - any `config.set_local` without a project.
+- **App-wide keys can't be set per project either.** A project-scoped write to one of those sections (autonomy, providers, roles, routing, remote, governance) is refused with `REMOTE.APP_SETTING`.
+- **Visibility on the home:** the project's settings page shows "Changed from Windows PC" next to the value.
+
+### 6.7 Credentials typed on a remote (Phase 3)
+
+Sometimes a run on the home needs a credential, for example a provider key or a secret the project's tools ask for. Safe secret requests come from #125.
+
+- **Phases 1 and 2:** the remote shows the card as **Needs you on Mac Studio**, and the credential is entered on the home.
+- **From Phase 3:** it can be typed on the remote, as follows.
+
+1. **The home asks.** It creates the secret request with:
+   - a `request_id`;
+   - a target, which names where the value will be stored (a keychain item on the home). The target is never a value;
+   - a one-time X25519 key pair for this request only;
+   - an expiry of 10 minutes.
+
+   The card the remote receives carries `{request_id, label, target_kind, ephemeral_public, expires_at_ms}`.
+2. **The remote seals it.** The person types the value into a password field on the remote. The webview passes it once to the local `tammad`, which seals it straight away to `ephemeral_public`, with the request id and the remote's `device_id` bound as associated data. The plaintext buffer is zeroed.
+3. **The remote sends it.** `secret.provide {request_id, sealed}` goes over the Noise session, so it is encrypted twice.
+   - It is **live-only, never queued or held.** If the home is offline, the remote refuses and keeps nothing.
+4. **The home stores it.** The home opens it with the one-time key, then deletes that key. It writes the value only to its OS keychain and zeroes the buffer. It records `SECRET.PROVIDED {request_id, target_kind, device_id}`, which holds no value.
+   - The request is single use. A second `secret.provide` for the same id gets `SECRET.REQUEST_CLOSED`.
+
+The remote never keeps or logs the value:
+
+- It is not in drafts, the cache, events, receipts or crash reports.
+- The `REMOTE.COMMAND.ACCEPTED` record holds only `param_keys`, and the receipt result is `{stored: true}`.
+
+The general `provider.account.credential.set` / `env.set` methods stay `local_only`. A remote can only answer a request the home made.
+
 ## 7. Transports and pairing
 
 ### 7.1 LAN pairing by code (no seat)
@@ -330,7 +375,8 @@ Nothing is replicated. A remote reads the home live. "Sync" means every computer
 | Cards and approvals | The home | First answer wins (`expected_revision`). |
 | Brain runs | The Brain cell, through the home's ongoing store | The server wins (existing). |
 | Computer labels | The address book (seat), or local pairing rows without a seat | Last writer wins. |
-| Settings, provider accounts, autonomy dial | Each computer | Not synced in v1. |
+| Project settings (test and lint commands, project-scoped config) | The home | Commands from any computer, applied in arrival order (last writer wins), attributed. |
+| App-wide settings: autonomy dial, providers, roles | Each computer | Not synced and not remote in v1. |
 | Remote cache | – | Never wins over live data. |
 
 ## 9. Security model
@@ -382,11 +428,11 @@ These methods are `local_only`, whatever the device's setting:
 - **Terminals:** `pty.*`, `terminal.*`, `shell.*`, `tty.*`, `provider.account.login.terminal`.
   - Raw terminals are out of scope. A remote terminal would need its own design and an explicit per-computer opt-in, off by default.
 - **Secrets and accounts:**
-  - `provider.account.*` changes, credentials, env values and sign-in;
+  - `provider.account.*` changes, credentials, env values and sign-in, except answering a home's own secret request through `secret.provide` (§6.7);
   - the seat and Tamma AI sign-in;
   - the `jev` and provider keychain items;
   - secret files (§6.3).
-- **Settings:** `config.*` writes, `provider.roles.set`, `provider.routing.*` writes, `provider.budget.set`, `governance.*` writes, and the autonomy dial.
+- **App-wide settings:** the autonomy dial, `provider.*` writes (including roles, routing and budgets), `config.prompt_*`, `governance.*` writes, and `config.*` writes without a project. Project settings are allowed (§6.6).
 - **Devices:** pairing, approving or revoking other devices, and `remote.config.set`.
 - **Projects:**
   - `project.remove` (see question 1);
@@ -400,7 +446,7 @@ These methods are `local_only`, whatever the device's setting:
 - Work runs on the home with the home's provider accounts, keychain and environment. A remote command names *what* to do, never *with which credentials*.
 - No method returns a token, key, credential or env value. Secret files are refused.
 - Replies are token-scrubbed before sealing (§6.3).
-- Secret prompts (provider sign-in, a missing credential) are shown on remotes as "Needs you on Mac Studio". They are answered only on the home (see question 3).
+- Secret requests are shown on remotes as "Needs you on Mac Studio" until Phase 3. From Phase 3, they can be answered from a remote (§6.7): sealed to a one-time key of the home, stored only in the home's keychain, and never kept or logged on the remote.
 - The gateway and the relay see no content, tokens or keys. The pairing material they hold is public: bundles and fingerprints. The invitation travels sealed.
 
 ### 9.6 Storage and logs
@@ -609,7 +655,8 @@ The gateway owns tokens. The cell owns attribution and who a run belongs to.
 | `remote.file.read {project_id, worktree_id?, path, offset?, length?}` → `{bytes_b64, size, eof}` | read | live |
 | `project.list {}` → `{projects:[{project_id, name, repo_identity}]}` | read | live |
 | `peer.unpair {}` → `{ok}` | operate (any paired computer) | live |
-| Every `operate` method | operate | live, or queued and held for up to 24 h |
+| `secret.provide {request_id, sealed}` → `{stored: true}` | operate | live only, never queued or held (Phase 3) |
+| Every other `operate` method | operate | live, or queued and held for up to 24 h |
 | `handoff.receive {bundle}` → `{ack}` | operate | live (Phase 6) |
 
 **Add a project on another computer** (Phase 2). Computers call these as `computer_id`-targeted IPC. Phones call them directly over their Saqr session. All are `operate`, live-only, never held, and refused for read-only computers and when the target has **Let other computers add projects here** off (`REMOTE.ADD_PROJECT_OFF`).
@@ -667,7 +714,7 @@ One PR per step, each with tests. Each phase is usable on its own.
 |---|---|---|---|---|
 | **1. Pair on LAN and work remotely** | Pair two computers on the same network with a code, approved on both screens. Each sees the other's projects in the sidebar, opens their threads and chats in them. Commands run on the home and record the sending computer. Revoke and read-only. | Yes | – | – |
 | **2. Add projects on other computers** | From any paired computer or a phone, add a project on another computer: browse its allowed folders, create a new project, or clone from GitHub/GitLab or a Git URL. The project lives and runs there. | Yes (+ iOS/Android screen) | – | – |
-| **3. Full remote use** | Start work, answer cards, approve, see diffs and files, follow and answer Brain runs on the home. Queued commands for a sleeping home (local outbox, 24 h). | Yes | `on_device_id` | `device_id`, `on_device_id` on events |
+| **3. Full remote use** | Start work, answer cards, approve, see diffs and files, change project settings, follow and answer Brain runs on the home. Queued commands for a sleeping home (local outbox, 24 h). Credentials typed on a remote (§6.7, after #125). | Yes | `on_device_id` | `device_id`, `on_device_id` on events |
 | **4. Away from home** | Address book, pairing across networks, encrypted relay through the gateway, revoke from anywhere | Yes | Yes | – |
 | **5. Tailscale** | Tailnet routes, learned routes, background route upgrade | Yes | – | – |
 | **6. Hand-off** | Move a thread to another computer that has the project (git remote required) | Yes | Yes | Yes |
@@ -735,7 +782,7 @@ Phases 4 and 5 are independent and can swap order.
 
 | Rule | Where it holds |
 |---|---|
-| No tokens, keys or file contents leave a computer unless the owner turns that on | Tokens and keys never leave (§9.5). File contents leave only to computers the person paired, which is the explicit opt-in. The pairing screen says so: "This computer will be able to see and use your projects here, including files and diffs. It can't see your secrets." Secret files are refused. The gateway sees none of it. |
+| No tokens, keys or file contents leave a computer unless the owner turns that on | Tokens and keys never leave (§9.5). File contents leave only to computers the person paired, which is the explicit opt-in. The pairing screen says so: "This computer will be able to see and use your projects here, including files and diffs. It can't see your secrets." Secret files are refused. A credential typed on a remote (Phase 3) goes only to the home that asked for it, sealed to a one-time key, and is kept only in the home's keychain. The gateway sees none of it. |
 | The pairing code is never pasted into chat and never logged | §7.4 |
 | Every action records which computer did it | §5.2 |
 | Simple conflicts | §8: the home wins, first answer wins, the server wins, last writer wins |
@@ -760,6 +807,4 @@ Phases 4 and 5 are independent and can swap order.
 
 ## 16. Open product questions
 
-1. **Removing a project from a remote.** Adding is allowed (§6.5). Should a remote also be able to remove a project from its home? This removes it from Tamma, not from the disk. Proposed: no in v1.
-2. **Changing the home's settings from a remote.** Settings stay per computer in v1. Should a remote at least be able to change a project's settings on its home (test and lint commands, roles), or none at all? Proposed: none in v1.
-3. **Secret prompts.** When a run on the home needs a credential, should the person be able to type it on a remote, sealed end to end to the home and stored only in the home's keychain? Proposed: no in v1. Show "Needs you on Mac Studio".
+1. **Removing a project from a remote.** Adding projects, project settings and credentials from a remote are now settled (§6.5–§6.7). Should a remote also be able to remove a project from its home? This removes it from Tamma, not from the disk. Proposed: no in v1. `project.remove` stays `local_only` until this is answered.
