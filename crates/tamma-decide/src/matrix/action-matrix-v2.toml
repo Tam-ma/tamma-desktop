@@ -2461,7 +2461,7 @@ aliases  = ["effect:env.shell"]
 [[action]]
 id       = "project.create"
 level    = 85
-about    = "Make a new project on this computer: a new git repository, or a clone of one."
+about    = "Make a new project on this computer: a new empty folder, or a clone of a repository."
 examples = ["project_create", "project_clone"]
 match    = ["mcp__tamma__tamma_project_create", "mcp__tamma__tamma_project_clone"]
 traits   = { group = "source-control-write", scope = "machine", undo = "easy", affects = "user", cost = "none", flags = ["mutating"] }

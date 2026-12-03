@@ -614,7 +614,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "project_create",
         Some("tool:project.create"),
         "mutation",
-        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes a git repository from title next to the other projects, with a README and a first commit (commitError on failure; the project still exists). Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
+        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes an empty folder named title next to the other projects. It is a plain folder with no Git repository; Tamma never makes one. Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
     ),
     (
         "project_clone",
