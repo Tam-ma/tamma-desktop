@@ -274,7 +274,11 @@ fn a_finished_run_starts_the_failure_count_again() {
         .unwrap();
     common::assert_ended(&done);
     failing_run(&wf, &repo, orc, json!({}));
-    let rows = triggers(&h);
+    // The finished run may wake the Orchestrator too (not done, or fixing): only failures count.
+    let rows: Vec<_> = triggers(&h)
+        .into_iter()
+        .filter(|r| r.1 == "run.failed")
+        .collect();
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[2].2["retries"], 0);
     assert_eq!(rows[2].2["must_ask"], false);

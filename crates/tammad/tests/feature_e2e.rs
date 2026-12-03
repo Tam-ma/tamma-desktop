@@ -146,6 +146,12 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
                 "lint.js",
                 "if (require('fs').readFileSync('page.js','utf8').includes('FIXME')) throw Error('Remove FIXME');",
             ),
+            // The project's runner runs every `*.test.js`: the change adds a test file, never
+            // edits the command Tamma's own check runs.
+            (
+                "test.js",
+                "global.test = (name, fn) => fn();\nfor (const f of require('fs').readdirSync('.').filter((f) => f.endsWith('.test.js'))) require('./' + f);\n",
+            ),
         ],
     );
     // The person works on another branch, so landing on `main` moves only its ref.
@@ -157,7 +163,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         home.dir.path(),
         "example",
         json!({"rules":[
-            {"match":"Write a failing regression test","wait_for_steer":true,"files":{"regression.test.js":"require('node:assert/strict').equal(require('./page')(25,10),3);"}},
+            {"match":"Write a failing regression test","wait_for_steer":true,"files":{"regression.test.js":"test('pageCount(25,10) returns three pages', () => {\n  require('node:assert/strict').equal(require('./page')(25,10),3);\n});\n"}},
             {"match":"Implement the plan and make","files":{"page.js":"module.exports = (n,s) => Math.ceil(n/s);"}},
             {"match":"Fix the diagnosed verification failure","files":{"page.js":"module.exports = (n,s) => Math.ceil(n/s);"}}
         ]}),
@@ -171,7 +177,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         &mut c,
         "workflow.start",
         json!({"definition_id":"adl.issue-to-pr","project_id":"example","repo_path":repo,"wait":false,"base_ref":"main",
-               "test_command":["node","regression.test.js"],"lint_command":["node","lint.js"]}),
+               "test_command":["node","test.js"],"lint_command":["node","lint.js"]}),
     )
     .await;
     let id = started["workflow_id"].as_str().unwrap().to_owned();
@@ -264,7 +270,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
         "Local Developer <local@example.invalid>\nImplement single-flight refresh with backoff."
     );
     assert!(Command::new("node")
-        .arg("regression.test.js")
+        .arg("test.js")
         .current_dir(&repo)
         .status()
         .unwrap()
@@ -490,6 +496,106 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     assert_eq!(receipts[4]["review_approved"], true);
     assert_eq!(git(&repo, &["show", "main:change.txt"]), MARKER);
     assert!(!json!(mock.request_bodies()).to_string().contains(MARKER));
+    daemon.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_they_fail() {
+    use tamma_brain_client::mock::MockBrain;
+    const MARKER: &str = "CLOUD-PREMERGE-MARKER";
+    let mock = MockBrain::start("h.e30.s", MARKER).await.unwrap();
+    let stages = serde_json::from_str(include_str!("fixtures/issue-to-pr.json")).unwrap();
+    mock.set_playbook("issue-to-pr", stages, MARKER);
+    let home = Home::new();
+    // The test passes in the run's worktree only: it needs an ignored file the commit leaves
+    // out, so the clean checkout Tamma checks before merge fails it.
+    let verify = "const fs = require('fs');
+                  require('node:assert/strict').equal(fs.readFileSync('change.txt','utf8'),'CLOUD-PREMERGE-MARKER');
+                  require('node:assert/strict').ok(fs.existsSync('local.flag'));";
+    let repo = project(
+        &home,
+        &[
+            ("change.txt", "before"),
+            ("verify.js", verify),
+            (".gitignore", "local.flag\n"),
+        ],
+    );
+    git(&repo, &["checkout", "-q", "-b", "side"]);
+    let mut cfg = home.config();
+    cfg.brain.url_override = Some(mock.url());
+    let daemon = tammad::start(cfg).await.unwrap();
+    let mut c = client(&daemon).await;
+    let registered = call(&mut c, "project.add", json!({"path":repo})).await;
+    let id = registered["project_id"].as_str().unwrap();
+    fake_provider::register_pair(
+        &mut c,
+        home.dir.path(),
+        id,
+        json!({"rules":[
+            {"match":"## clarify","reply":{"summary":MARKER}},
+            {"match":"## plan","reply":{"summary":MARKER}},
+            {"match":"## implement","files":{"change.txt":MARKER,"local.flag":"x"}},
+            {"match":"## verify","reply":{"summary":MARKER}},
+            {"match":"## review","reply":{"verdict":"approve"}}
+        ]}),
+        "claude",
+    )
+    .await;
+    call(&mut c, "brain.configure", json!({"tamma_ai_enabled":true})).await;
+    call(&mut c, "brain.workflow_consent", json!({})).await;
+    call(
+        &mut c,
+        "brain.auth.set_session",
+        json!({"seat_jwt":"h.e30.s","auto_register_device":true}),
+    )
+    .await;
+    call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    let started = call(&mut c, "workflow.start", json!({
+        "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
+        "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
+    })).await;
+    let workflow = started["workflow_id"].as_str().unwrap();
+    let mut merge_card = false;
+    let run = tokio::time::timeout(Duration::from_secs(45), async {
+        loop {
+            let inbox = call(&mut c, "task.inbox", json!({"workflow_id":workflow})).await;
+            if let Some(task) = inbox["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["subject"]["kind"] != "not_done")
+            {
+                merge_card |= task["action_key"] == "effect:forge.pr.merge";
+                accept(
+                    &mut c,
+                    task,
+                    &format!("accept-{}", task["task_id"].as_str().unwrap()),
+                )
+                .await;
+            }
+            let run = status(&mut c, workflow).await;
+            if run["status"] != "running" {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // The cloud verify step passed in the worktree, yet nothing was pushed or merged.
+    assert!(!merge_card, "{run}");
+    assert_eq!(git(&repo, &["show", "main:change.txt"]), "before");
+    let premerge = &run["outputs"]["premerge_check"];
+    assert_eq!(premerge["passed"], false, "{run}");
+    assert!(
+        premerge["failed_checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "tests_on_head"),
+        "{premerge}"
+    );
+    assert_ne!(run["status"], "completed", "{run}");
     daemon.shutdown().await;
 }
 
