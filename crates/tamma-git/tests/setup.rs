@@ -147,9 +147,10 @@ fn skipped_is_recorded() {
 fn failing_script_is_failed_and_the_worktree_is_kept() {
     // `create` returns the record as it is once the setup started, and a script that exits at
     // once may already be recorded as failed by then. On Unix the script waits for the test's
-    // go-ahead, so the record returned is always the one from before it fails.
+    // go-ahead (about 10 s at most, so it never outlives the test), so the record returned is
+    // always the one from before it fails.
     let command = if cfg!(unix) {
-        "while [ ! -e .go-ahead ]; do sleep 0.05; done; exit 3"
+        "i=0; while [ ! -e .go-ahead ] && [ $i -lt 200 ]; do i=$((i+1)); sleep 0.05 2>/dev/null || sleep 1; done; exit 3"
     } else {
         "exit 3"
     };
@@ -158,14 +159,23 @@ fn failing_script_is_failed_and_the_worktree_is_kept() {
         env: vec![],
     });
     let rec = fx.create("wf-fail");
-    if cfg!(unix) {
-        assert_eq!(rec.setup, Some(SetupStatus::Started));
-        std::fs::write(rec.worktree_path.join(".go-ahead"), "").unwrap();
-    } else {
-        assert!(matches!(
-            rec.setup,
-            Some(SetupStatus::Started | SetupStatus::Failed)
-        ));
+    {
+        // Written however this block ends, a failed assertion included.
+        struct GoAhead(std::path::PathBuf);
+        impl Drop for GoAhead {
+            fn drop(&mut self) {
+                let _ = std::fs::write(&self.0, "");
+            }
+        }
+        let _go = GoAhead(rec.worktree_path.join(".go-ahead"));
+        if cfg!(unix) {
+            assert_eq!(rec.setup, Some(SetupStatus::Started));
+        } else {
+            assert!(matches!(
+                rec.setup,
+                Some(SetupStatus::Started | SetupStatus::Failed)
+            ));
+        }
     }
     wait_for("failed status", || {
         fx.ws.get(&rec.worktree_id).unwrap().setup == Some(SetupStatus::Failed)
