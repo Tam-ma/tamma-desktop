@@ -438,15 +438,23 @@ fn read_probe_stream(mut r: impl Read + Send + 'static) -> std::thread::JoinHand
 }
 
 /// Runs a bounded probe command with `MISE_OFFLINE=1` and `CREATE_NO_WINDOW` (Windows).
+///
+/// Like every process Tamma starts, it is marked as an agent session
+/// ([`tamma_core::AGENT_SESSION_ENV`]), takes `agent_pids`' pre-launch step (which seals an
+/// unattended data folder unless `agent_pids` is the
+/// [`for_quiet_checks`](tamma_core::agent_pids::AgentPidRegistry::for_quiet_checks) view), and
+/// stays tracked until it is reaped: neither it nor its children can act as the person.
 pub fn run_probe_command(
     program: &str,
     args: &[String],
     env: &[(String, String)],
     cwd: Option<&Path>,
     timeout: Duration,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> std::io::Result<ProbeOutput> {
     let mut probe_env: BTreeMap<String, String> = env.iter().cloned().collect();
     probe_env.insert("MISE_OFFLINE".into(), "1".into());
+    probe_env.insert(tamma_core::AGENT_SESSION_ENV.into(), "1".into());
     let env_vec: Vec<(String, String)> = probe_env.into_iter().collect();
 
     let mut cmd = build_command_no_window(program, args, &env_vec);
@@ -461,7 +469,10 @@ pub fn run_probe_command(
         }
     }
 
+    agent_pids.ensure_sealed()?;
     let mut child = cmd.spawn()?;
+    // Held until the child is reaped (below), so its PID can't be reused meanwhile.
+    let _pid_guard = agent_pids.register(child.id());
     let out = child.stdout.take().map(read_probe_stream);
     let err = child.stderr.take().map(read_probe_stream);
     let deadline = Instant::now() + timeout;
@@ -593,14 +604,26 @@ pub fn detect_driver(
     env: &[(String, String)],
     cwd: Option<&Path>,
     now_ms: i64,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> DriverDetection {
-    detect_account(driver, binary_override, env, cwd, false, None, now_ms)
+    detect_account(
+        driver,
+        binary_override,
+        env,
+        cwd,
+        false,
+        None,
+        now_ms,
+        agent_pids,
+    )
 }
 
 /// [`detect_driver`] for one account. `own_sign_in` is set for an account that keeps a sign-in
 /// of its own (a separate account, or an existing folder), and `own_folder` is that folder. For
 /// Antigravity 1.5.22+ (decided from `--version`), no status command runs at all (it would
-/// answer as this computer's account): the account's own sign-in file decides.
+/// answer as this computer's account): the account's own sign-in file decides. Every program
+/// it runs goes through `agent_pids` ([`run_probe_command`]).
+#[allow(clippy::too_many_arguments)]
 pub fn detect_account(
     driver: &DriverKind,
     binary_override: Option<&str>,
@@ -609,6 +632,7 @@ pub fn detect_account(
     own_sign_in: bool,
     own_folder: Option<&Path>,
     now_ms: i64,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
 ) -> DriverDetection {
     // Every agy run Tamma makes has automatic updates off: updates happen only from Settings.
     let agy_env;
@@ -684,6 +708,7 @@ pub fn detect_account(
         env,
         cwd,
         VERSION_PROBE_TIMEOUT,
+        agent_pids,
     );
     let (installed, version, version_err) = match version_out {
         Ok(out) => {
@@ -767,7 +792,14 @@ pub fn detect_account(
         check_gemini_auth(env)
     } else if let Some(status_args) = driver_status_args(driver) {
         let owned_args: Vec<String> = status_args.iter().map(|s| (*s).to_owned()).collect();
-        match run_probe_command(&resolved_str, &owned_args, env, cwd, AUTH_PROBE_TIMEOUT) {
+        match run_probe_command(
+            &resolved_str,
+            &owned_args,
+            env,
+            cwd,
+            AUTH_PROBE_TIMEOUT,
+            agent_pids,
+        ) {
             Ok(out) => {
                 if matches!(driver, DriverKind::OpenCode) {
                     interpret_opencode_auth_list(&out)
@@ -964,7 +996,7 @@ example   small-model  16K      4K       no        no";
         let bin = tmp.path().join("claude");
         std::fs::write(
             &bin,
-            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.3.4 (Claude Code)\"\n  exit 0\nfi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"dev@example.com\"}'\n  exit 0\nfi\nexit 1\n",
+            "#!/bin/sh\necho \"session=$TAMMA_AGENT_SESSION\" >> \"$HOME/seen\"\nif [ \"$1\" = \"--version\" ]; then\n  echo \"2.3.4 (Claude Code)\"\n  exit 0\nfi\nif [ \"$1\" = \"auth\" ] && [ \"$2\" = \"status\" ]; then\n  echo '{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"dev@example.com\"}'\n  exit 0\nfi\nexit 1\n",
         )
         .unwrap();
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -973,7 +1005,21 @@ example   small-model  16K      4K       no        no";
             ("PATH".into(), tmp.path().to_string_lossy().into_owned()),
             ("HOME".into(), tmp.path().to_string_lossy().into_owned()),
         ];
-        let result = detect_driver(&DriverKind::ClaudeAgent, None, &env, Some(tmp.path()), 42);
+        // Every probe is tracked and marked as an agent session: neither it nor its children
+        // can act as the person. Run on the sealing registry, the probe seals first.
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        let result = detect_driver(
+            &DriverKind::ClaudeAgent,
+            None,
+            &env,
+            Some(tmp.path()),
+            42,
+            &pids,
+        );
+        assert!(pids.ever_registered());
+        assert!(pids.snapshot().is_empty(), "reaped, then no longer tracked");
+        let seen = std::fs::read_to_string(tmp.path().join("seen")).unwrap();
+        assert_eq!(seen, "session=1\nsession=1\n");
         assert!(result.installed);
         assert_eq!(result.version.as_deref(), Some("2.3.4"));
         assert_eq!(result.auth_state, AuthState::Authenticated);
@@ -999,6 +1045,7 @@ example   small-model  16K      4K       no        no";
             &env,
             Some(tmp.path()),
             99,
+            &tamma_core::agent_pids::AgentPidRegistry::new(),
         );
         assert!(!result.installed);
         assert!(result.binary_path.is_none());

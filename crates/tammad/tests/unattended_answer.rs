@@ -1,7 +1,8 @@
-//! #207 / #216: in a benchmark data folder (unattended origin: a kit's marker or seal, decided
-//! once at daemon start) a plain local client may answer a Tamma AI question
-//! (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`) or a workflow gate
-//! (`task.respond`) without Tamma Desktop. Agent processes never may, Desktop folders still
+//! #207 / #216 / #247: in a benchmark data folder (unattended origin: a kit's marker or seal,
+//! decided once at daemon start) a plain local client may answer a Tamma AI question
+//! (`brain.run.respond`), a tool approval (`provider.turn.approval.respond`), a workflow gate
+//! (`task.respond`), Tamma's proposal to start a run (`orc.approve_start`) or confirm a
+//! project's test command (`config.set_local project.test_command`) without Tamma Desktop. Agent processes never may, Desktop folders still
 //! need Desktop's session, and a seal file written after start opens nothing.
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -15,10 +16,19 @@ fn answer() -> Value {
     json!({"run_id": "run-1", "wait_id": "wait-1", "choice": "approve"})
 }
 
-/// A tool approval and a workflow gate that do not exist: the gate decides before the method
-/// finds that out.
-fn other_answers() -> [(&'static str, Value); 2] {
+/// A tool approval, a workflow gate and a start proposal that do not exist, and a test command
+/// for a folder that does not: the gate decides before the method finds that out.
+fn other_answers() -> [(&'static str, Value); 4] {
     [
+        (
+            "orc.approve_start",
+            json!({"project_id": "p-missing", "proposal_id": "m-missing"}),
+        ),
+        (
+            "config.set_local",
+            json!({"repo_path": "/nonexistent-project", "scope": "runtime",
+                "path": "project.test_command", "value": ["node", "--test"]}),
+        ),
         (
             "provider.turn.approval.respond",
             json!({"turn_id": "turn-missing", "request_id": "req-1", "decision": "allow_once"}),
@@ -53,6 +63,12 @@ async fn gate_on(client: &mut Client, method: &str, params: Value) -> Option<Str
     }
 }
 
+/// An Antigravity account running a program of the caller's choosing.
+fn add_account() -> Value {
+    json!({"instance_id": "x", "driver": "antigravity", "account_home": "isolated",
+        "config": {"binary": "/nonexistent-agy/agy"}})
+}
+
 async fn plain(daemon: &tammad::RunningDaemon) -> Client {
     Client::connect_and_hello(daemon.endpoint(), "kit")
         .await
@@ -79,9 +95,15 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
     for (method, params) in other_answers() {
         assert_eq!(gate_on(&mut kit, method, params).await, None, "{method}");
     }
-    // Setup itself is closed once sealed.
+    // Setup itself is closed once sealed, adding an account included.
     assert_eq!(
         gate_on(&mut kit, "governance.dial.set", json!({"value": 90}))
+            .await
+            .as_deref(),
+        Some(CODE_USER_SESSION_REQUIRED)
+    );
+    assert_eq!(
+        gate_on(&mut kit, "provider.account.register", add_account())
             .await
             .as_deref(),
         Some(CODE_USER_SESSION_REQUIRED)
@@ -115,9 +137,16 @@ async fn a_plain_client_answers_in_a_sealed_benchmark_folder_but_an_agent_never(
         Some(CODE_USER_SESSION_REQUIRED)
     );
 
-    // An agent process (this test process plays one) is refused all the same.
+    // An agent process (this test process plays one) is refused all the same, and never adds
+    // an account (whose checks would run a program it chose).
     let _agent = daemon.agent_pids().register(std::process::id());
     assert_eq!(gate(&mut kit).await.as_deref(), Some(CODE_AGENT_FORBIDDEN));
+    assert_eq!(
+        gate_on(&mut kit, "provider.account.register", add_account())
+            .await
+            .as_deref(),
+        Some(CODE_AGENT_FORBIDDEN)
+    );
     for (method, params) in other_answers() {
         assert_eq!(
             gate_on(&mut kit, method, params).await.as_deref(),

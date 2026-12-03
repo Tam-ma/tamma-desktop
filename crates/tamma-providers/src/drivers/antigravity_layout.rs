@@ -159,8 +159,12 @@ fn cache() -> &'static Mutex<HashMap<PathBuf, (Fingerprint, AgyLayout)>> {
 
 /// The layout of the `agy` at `program`, run with `env`. `antigravity-acp` is the older layout
 /// without asking; anything else is found the way it is launched (`PATH`, `PATHEXT`) and asked
-/// for its version once per build.
-pub fn layout(program: &str, env: &BTreeMap<String, String>) -> AgyLayout {
+/// for its version once per build, through `agent_pids` ([`crate::detect::run_probe_command`]).
+pub fn layout(
+    program: &str,
+    env: &BTreeMap<String, String>,
+    agent_pids: &tamma_core::agent_pids::AgentPidRegistry,
+) -> AgyLayout {
     if is_legacy_binary(program) {
         return AgyLayout::GeminiHome;
     }
@@ -185,6 +189,7 @@ pub fn layout(program: &str, env: &BTreeMap<String, String>) -> AgyLayout {
         &pairs,
         None,
         crate::detect::VERSION_PROBE_TIMEOUT,
+        agent_pids,
     ) else {
         return AgyLayout::KeyringSignIn;
     };
@@ -204,7 +209,7 @@ pub fn layout(program: &str, env: &BTreeMap<String, String>) -> AgyLayout {
 
 /// The layout of this account's `agy`.
 pub fn account_layout(ctx: &DriverContext) -> AgyLayout {
-    layout(&program(ctx), ctx.env.vars())
+    layout(&program(ctx), ctx.env.vars(), &ctx.agent_pids)
 }
 
 /// Whether this account keeps a sign-in of its own (a separate account, or an existing folder).
@@ -232,7 +237,7 @@ pub fn own_folder(ctx: &DriverContext) -> Option<PathBuf> {
 pub fn needs_file_sign_in(ctx: &DriverContext, program: &str) -> bool {
     ctx.instance.driver == DriverKind::Antigravity
         && wants_own_sign_in(&ctx.instance.account_home)
-        && layout(program, ctx.env.vars()) == AgyLayout::KeyringSignIn
+        && layout(program, ctx.env.vars(), &ctx.agent_pids) == AgyLayout::KeyringSignIn
 }
 
 /// [`needs_file_sign_in`] for this account's own `agy`.
@@ -263,7 +268,7 @@ pub fn launch_args(ctx: &DriverContext, program: &str) -> Option<Vec<String>> {
     if !tamma_args(ctx, program) {
         return None;
     }
-    Some(match layout(program, ctx.env.vars()) {
+    Some(match layout(program, ctx.env.vars(), &ctx.agent_pids) {
         AgyLayout::GeminiHome => vec!["acp".into()],
         AgyLayout::KeyringSignIn => {
             let mut args = vec!["acp".to_owned()];
@@ -789,12 +794,30 @@ mod tests {
     #[test]
     fn the_older_binary_is_never_asked() {
         let env = BTreeMap::new();
-        assert_eq!(layout("antigravity-acp", &env), AgyLayout::GeminiHome);
         assert_eq!(
-            layout("/nowhere/antigravity-acp", &env),
+            layout(
+                "antigravity-acp",
+                &env,
+                &tamma_core::agent_pids::AgentPidRegistry::new()
+            ),
             AgyLayout::GeminiHome
         );
-        assert_eq!(layout("/nowhere/agy", &env), AgyLayout::KeyringSignIn);
+        assert_eq!(
+            layout(
+                "/nowhere/antigravity-acp",
+                &env,
+                &tamma_core::agent_pids::AgentPidRegistry::new(),
+            ),
+            AgyLayout::GeminiHome
+        );
+        assert_eq!(
+            layout(
+                "/nowhere/agy",
+                &env,
+                &tamma_core::agent_pids::AgentPidRegistry::new()
+            ),
+            AgyLayout::KeyringSignIn
+        );
     }
 
     #[cfg(unix)]
@@ -818,18 +841,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let env = BTreeMap::from([("PATH".to_owned(), dir.path().display().to_string())]);
         let agy = fake_agy(dir.path(), "1.5.21");
-        assert_eq!(layout("agy", &env), AgyLayout::GeminiHome);
-        assert_eq!(layout(&agy.to_string_lossy(), &env), AgyLayout::GeminiHome);
+        let pids = tamma_core::agent_pids::AgentPidRegistry::new();
+        assert_eq!(layout("agy", &env, &pids), AgyLayout::GeminiHome);
+        assert_eq!(
+            layout(&agy.to_string_lossy(), &env, &pids),
+            AgyLayout::GeminiHome
+        );
         // A self-update rewrites the same file in place, at the same size: still a new answer.
         fake_agy(dir.path(), "1.5.22");
         assert_eq!(
-            layout(&agy.to_string_lossy(), &env),
+            layout(&agy.to_string_lossy(), &env, &pids),
             AgyLayout::KeyringSignIn
         );
         // And one replaced by a new file.
         std::fs::remove_file(&agy).unwrap();
         fake_agy(dir.path(), "1.5.20");
-        assert_eq!(layout(&agy.to_string_lossy(), &env), AgyLayout::GeminiHome);
+        assert_eq!(
+            layout(&agy.to_string_lossy(), &env, &pids),
+            AgyLayout::GeminiHome
+        );
     }
 
     #[test]

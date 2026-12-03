@@ -257,6 +257,28 @@ pub enum UnattendedAction {
         #[command(subcommand)]
         action: UnattendedApprovalsAction,
     },
+    /// Approve Tamma's proposal to start a run, as Start on its card in Tamma Desktop does.
+    /// The proposal id is in the chat's answer (`proposal_id`). Also after runs have started.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    ApproveStart {
+        /// The project the proposal belongs to.
+        #[arg(long, value_name = "ID")]
+        project: String,
+        /// The proposal's id.
+        proposal: String,
+    },
+    /// Confirm a project's test command, so runs in that project may use it. Saved in this
+    /// data folder for that project folder, never in the repository. Also after runs have
+    /// started.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    TestCommand {
+        /// The project's folder.
+        #[arg(long, value_name = "PATH")]
+        repo: PathBuf,
+        /// The test command and its arguments, after `--` (e.g. `-- npm test`).
+        #[arg(required = true, last = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

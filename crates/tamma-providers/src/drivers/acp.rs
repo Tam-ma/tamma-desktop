@@ -589,6 +589,7 @@ impl AcpDriver {
                         program: &launch.program,
                         env: &launch.env,
                         cwd: &launch.cwd,
+                        agent_pids: &ctx.agent_pids,
                     },
                     crate::clock::Clock::now_ms(&crate::clock::SystemClock),
                     &account_models(ctx),
@@ -700,6 +701,9 @@ impl AcpDriver {
         ctx: &DriverContext,
         exec: &TurnExecutionContext,
     ) -> Result<(RpcConn, String), ProviderError> {
+        // Also before a pooled process is reused: a quiet check may have started it without
+        // sealing (#246), and a turn must not run on it before the folder is sealed.
+        ProviderError::seal_before_launch(&ctx.agent_pids)?;
         let launch = self.launch(ctx)?;
         let slot = pool_slot(&ctx.instance, &launch);
         if let Some(conn) = self.pool.take(&slot, self.limits.idle_ttl) {
@@ -1422,6 +1426,7 @@ impl ProviderDriver for AcpDriver {
                 &launch.env.into_iter().collect::<Vec<_>>(),
                 Some(&launch.cwd),
                 std::time::Duration::from_secs(10),
+                &ctx.agent_pids,
             )
             .map_err(|_| ProviderError::new(ErrorKind::Unavailable, "could not start agy"))?;
             if result.success {
