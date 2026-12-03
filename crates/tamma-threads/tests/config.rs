@@ -636,3 +636,152 @@ fn giving_consent_stamps_the_current_consent_version() {
     assert_eq!(settings(&t).consent_version, tamma_decide::CONSENT_VERSION);
     assert!(settings(&t).consented());
 }
+
+/// #245: `project.jev_reasoning` is a normal project setting: set by project id (Settings or
+/// `tamma unattended jev-reasoning`), kept only in Tamma-owned runtime config, and announced by
+/// an event that carries no path and no text.
+#[test]
+fn jev_reasoning_is_a_project_setting_set_by_project_id() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let project = ok(&t, "project.add", json!({"path": fx.repo_str()}))["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let get = |t: &tamma_threads::Threads| {
+        ok(
+            t,
+            "project.jev_reasoning.get",
+            json!({"project_id": project}),
+        )["enabled"]
+            .clone()
+    };
+    let effective = |t: &tamma_threads::Threads| {
+        t.workflow_project_config(&fx.repo).unwrap()["jev_reasoning"].clone()
+    };
+    assert_eq!(get(&t), json!(false), "off by default");
+
+    // A repository file still never turns it on, and the setting reads the same.
+    write(
+        &fx.repo.join(".tamma/local.toml"),
+        "[project]\njev_reasoning = true\n",
+    );
+    assert_eq!(get(&t), json!(false));
+    std::fs::remove_file(fx.repo.join(".tamma/local.toml")).unwrap();
+
+    let set = ok(
+        &t,
+        "project.jev_reasoning.set",
+        json!({"project_id": project, "enabled": true}),
+    );
+    assert_eq!(set["enabled"], true);
+    assert_eq!(get(&t), json!(true));
+    // What the orchestrator reads for the project's chats.
+    assert_eq!(effective(&t), json!(true));
+    // Stored in Tamma's runtime config, never written into the repository.
+    assert!(!fx.repo.join(".tamma/local.toml").exists());
+
+    let events = fx.events_of("PROJECT.JEV_REASONING.CHANGED");
+    assert_eq!(
+        events,
+        vec![json!({"project_id": project, "projectId": project, "enabled": true})]
+    );
+    let raw = serde_json::to_string(&events).unwrap();
+    assert!(!raw.contains(&fx.repo_str()) && !raw.contains('/'), "{raw}");
+    assert!(fx.rejected().is_empty(), "{:?}", fx.rejected());
+
+    ok(
+        &t,
+        "project.jev_reasoning.set",
+        json!({"project_id": project, "enabled": false}),
+    );
+    assert_eq!((get(&t), effective(&t)), (json!(false), json!(false)));
+    assert_eq!(fx.count("PROJECT.JEV_REASONING.CHANGED"), 2);
+
+    // Only a registered project, only a boolean, and never a path.
+    assert_eq!(
+        err_code(
+            &t,
+            "project.jev_reasoning.set",
+            json!({"project_id": "nope", "enabled": true})
+        ),
+        err_code(
+            &t,
+            "project.rename",
+            json!({"project_id": "nope", "name": "x"})
+        )
+    );
+    for bad in [
+        json!({"project_id": project, "enabled": "yes"}),
+        json!({"project_id": project}),
+        json!({"project_id": project, "enabled": true, "repo_path": fx.repo_str()}),
+    ] {
+        err_code(&t, "project.jev_reasoning.set", bad);
+    }
+    assert_eq!(get(&t), json!(false));
+    assert_eq!(fx.count("PROJECT.JEV_REASONING.CHANGED"), 2);
+
+    // A project whose settings are already broken: turning it on is refused (it would only
+    // store a value that silently takes effect once the files are fixed); off still works.
+    write(&fx.repo.join(".tamma/config.toml"), "autonomy = [\n");
+    assert_eq!(
+        err_code(
+            &t,
+            "project.jev_reasoning.set",
+            json!({"project_id": project, "enabled": true})
+        ),
+        "CONFIG.VALIDATION_FAILED"
+    );
+    assert_eq!(fx.count("PROJECT.JEV_REASONING.CHANGED"), 2, "no event");
+    let off = ok(
+        &t,
+        "project.jev_reasoning.set",
+        json!({"project_id": project, "enabled": false}),
+    );
+    assert_eq!(off["enabled"], false);
+    std::fs::remove_file(fx.repo.join(".tamma/config.toml")).unwrap();
+    // Nothing was stored while it was broken: fixing the files does not turn it on.
+    assert_eq!((get(&t), effective(&t)), (json!(false), json!(false)));
+}
+
+/// #245: the event commits with the write, under the config lock, so concurrent changes from
+/// Settings and the CLI can never leave the last event disagreeing with what is stored.
+#[test]
+fn jev_reasoning_events_follow_the_stored_order() {
+    let fx = Fx::new();
+    let t = std::sync::Arc::new(fx.threads());
+    let project = ok(&t, "project.add", json!({"path": fx.repo_str()}))["project_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let writers: Vec<_> = [true, false]
+        .into_iter()
+        .map(|on| {
+            let t = t.clone();
+            let project = project.clone();
+            std::thread::spawn(move || {
+                for _ in 0..15 {
+                    t.call(
+                        "project.jev_reasoning.set",
+                        "test",
+                        json!({"project_id": project, "enabled": on}),
+                    )
+                    .unwrap();
+                }
+            })
+        })
+        .collect();
+    for w in writers {
+        w.join().unwrap();
+    }
+    let stored = ok(
+        &t,
+        "project.jev_reasoning.get",
+        json!({"project_id": project}),
+    )["enabled"]
+        .clone();
+    let events = fx.events_of("PROJECT.JEV_REASONING.CHANGED");
+    assert_eq!(events.len(), 30);
+    assert_eq!(events.last().unwrap()["enabled"], stored);
+    assert!(fx.rejected().is_empty(), "{:?}", fx.rejected());
+}

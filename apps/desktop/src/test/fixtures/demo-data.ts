@@ -50,6 +50,7 @@ export function demoSnapshot(now = Date.now()): DaemonSnapshot {
       id: "tamma-desktop",
       name: "TammaDesktop",
       scratch: false,
+      registered: true,
       branch: "feat/d5-1-tauri2-svelte5-shell",
       pr: { number: 2, state: "open", checks: "pending", url: "https://github.com/Tam-ma/tamma-desktop/pulls" },
       status: "running",

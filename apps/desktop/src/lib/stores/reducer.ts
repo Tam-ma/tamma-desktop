@@ -103,6 +103,11 @@ export interface DaemonState {
   workflowRuns: Record<string, WorkflowRunState>;
   /** Latest repository check per project (`REPO.HYGIENE.RECORDED`, `repo_hygiene_status`). */
   repoHygiene: Record<string, RepoHygieneState>;
+  /**
+   * Bumped per project on each `PROJECT.JEV_REASONING.CHANGED`, so an open Settings page reads
+   * the switch again (it never trusts the event's value: the daemon's answer is the truth).
+   */
+  jevReasoningRevision: Record<string, number>;
   quota: QuotaState;
   autonomy: number;
   decisions: LawhDecision[];
@@ -171,6 +176,7 @@ export function initialDaemonState(): DaemonState {
     subThreads: [],
     workflowRuns: {},
     repoHygiene: {},
+    jevReasoningRevision: {},
     quota: { provider: "—", account: "—", sessionPct: null, weeklyPct: null, level: "unknown" },
     autonomy: 75,
     decisions: [],
