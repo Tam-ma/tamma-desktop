@@ -28,6 +28,10 @@ interface Fake {
   entitled: boolean;
   expiresAtMs: number | null;
   refreshable: boolean;
+  /** The engine tammad reports for new runs. */
+  engine?: "full" | "lite";
+  /** Registered with the full Brain (defaults to `registered`). */
+  fullRegistered?: boolean;
   /** When set, `brain_device_register` fails with this code (and a message holding a secret). */
   registerFails: string | null;
 }
@@ -51,9 +55,13 @@ function statusOf(f: Fake): Record<string, unknown> {
     device_id: "dev-1",
     key_thumbprint: "thumb-test",
     device_registered: f.registered,
+    full_registered: f.fullRegistered ?? f.registered,
     signed_in: f.signedIn,
     email: f.signedIn ? "ada@example.com" : null,
     seat_tier: f.signedIn ? "pro" : "free",
+    engine: f.engine ?? "full",
+    engine_choice: f.engine ?? "full",
+    engine_choosable: f.signedIn,
     tamma_ai_entitled: f.entitled,
     seat_expires_at_ms: f.signedIn ? f.expiresAtMs : null,
     seat_refreshable: f.signedIn && f.refreshable,
@@ -75,6 +83,11 @@ function serve(f: Fake, login: Record<string, unknown> | null = null) {
         return statusOf(f);
       case "brain_configure":
         if (op.tamma_ai_enabled !== undefined) f.enabled = op.tamma_ai_enabled;
+        if (op.engine !== undefined) {
+          f.engine = op.engine;
+          // tammad registers for the new engine itself and reports a failure this way.
+          if (f.registerFails) return { ...statusOf(f), auto_register_error: f.registerFails };
+        }
         return statusOf(f);
       case "brain_workflow_consent":
         f.consent = true;
@@ -83,6 +96,7 @@ function serve(f: Fake, login: Record<string, unknown> | null = null) {
         if (!f.enabled) throw new TransportError("ENTITLEMENT.TAMMA_AI_REQUIRED", "Tamma AI is off");
         if (f.registerFails) throw new TransportError(f.registerFails, "refused: server detail QX-77 for ada@example.com");
         f.registered = true;
+        f.fullRegistered = true;
         return { device_registered: true };
       case "brain_login_status":
         return login;
@@ -361,6 +375,9 @@ describe("deriveAccount", () => {
       // An expired seat that tammad can renew is still signed in.
       [{ expiresAtMs: NOW - 1, refreshable: true }, null, "notLinked", "notLinked"],
       [{}, "BRAIN.NOT_SIGNED_IN", "expired", "expired"],
+      // A paid seat that chose Lite, registered there only: GitHub updates need the full Brain.
+      [{ enabled: true, registered: true, consent: true, engine: "lite", fullRegistered: false }, null, "ready", "notLinked"],
+      [{ enabled: true, registered: true, consent: true, engine: "lite", fullRegistered: true }, null, "ready", null],
     ];
     for (const [f, code, phase, blocker] of rows) {
       const a = derive(f, code);
@@ -368,6 +385,40 @@ describe("deriveAccount", () => {
     }
     expect(deriveAccount(null).phase).toBe("unknown");
     expect(deriveAccount(null).githubBlocker).toBe("unknown");
+  });
+
+  it("links a Lite-only paid seat with the full Brain for GitHub updates", async () => {
+    const f: Fake = { ...base, enabled: true, registered: true, consent: true, engine: "lite", fullRegistered: false };
+    const ops = serve(f);
+    await tammaAi.refresh();
+    expect(tammaAi.account.githubFixable).toBe(true);
+    expect(await tammaAi.link()).toBe(true);
+    expect(ops.filter((o) => o.op === "brain_device_register")).toHaveLength(1);
+    expect(tammaAi.account.githubBlocker).toBeNull();
+  });
+
+  it("shows a registration that failed after choosing an engine as a link failure", async () => {
+    const f: Fake = { ...base, enabled: true, consent: true, registerFails: "BRAIN.RATE_LIMITED" };
+    serve(f);
+    await tammaAi.refresh();
+    await tammaAi.setEngine("lite");
+    expect(tammaAi.account.phase).toBe("linkFailed");
+    expect(tammaAi.account.linkErrorCode).toBe("BRAIN.RATE_LIMITED");
+    f.registerFails = null;
+    f.registered = true;
+    await tammaAi.setEngine("full");
+    expect(tammaAi.account.phase).toBe("ready");
+    expect(tammaAi.account.linkErrorCode).toBeNull();
+  });
+
+  it("names the engine in use only once linked with Tamma AI on", () => {
+    const ready = { enabled: true, registered: true, consent: true };
+    expect(derive(ready, null).engine).toBe("full");
+    expect(derive({ ...ready, engine: "lite" }, null).engine).toBe("lite");
+    expect(derive({ registered: true, consent: true, engine: "lite" }, null).engine).toBeNull();
+    expect(derive({ enabled: true, engine: "lite" }, null).engine).toBeNull();
+    expect(derive({ ...ready, signedIn: false }, null).engine).toBeNull();
+    expect(deriveAccount(null).engine).toBeNull();
   });
 
   it("maps failures to fixed reasons and drops codes that aren't stable codes", () => {

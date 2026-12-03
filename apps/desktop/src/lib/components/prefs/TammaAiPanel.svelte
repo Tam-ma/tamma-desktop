@@ -91,6 +91,28 @@
       <dt class="text-muted">{i18n.t("tammaAi.registered")}</dt>
       <dd data-testid="tamma-ai-registered" data-linked={account.linked}>{account.linked ? i18n.t("tammaAi.linked") : i18n.t("tammaAi.notLinked")}</dd>
     </dl>
+    {#if paid}
+      <!-- The engine a paid seat's new runs use; a free seat always uses Lite. -->
+      {@const choosable = account.signedIn && st.engineChoosable}
+      <div class="flex flex-col gap-1.5" data-testid="tamma-ai-engine" data-engine={st.engine} data-choice={st.engineChoice}>
+        <span id="prefs-tamma-ai-engine" class="text-xs text-muted">{i18n.t("tammaAi.engine")}</span>
+        <div class="seg self-start" role="radiogroup" aria-labelledby="prefs-tamma-ai-engine">
+          {#each ["full", "lite"] as const as engine (engine)}
+            <button
+              type="button"
+              role="radio"
+              aria-checked={choosable ? st.engineChoice === engine : st.engine === engine}
+              disabled={!choosable || tammaAi.busy}
+              onclick={() => tammaAi.setEngine(engine)}
+              data-testid={`tamma-ai-engine-${engine}`}>{i18n.t(`tammaAi.engine.${engine}`)}</button
+            >
+          {/each}
+        </div>
+        <p class="text-xs text-muted" data-testid="tamma-ai-engine-note">
+          {#if choosable}{i18n.t("tammaAi.engine.body")}{:else if account.signedIn}{i18n.t("tammaAi.engine.freeOnly")}{:else}{i18n.t("tammaAi.engine.signedOut")}{/if}
+        </p>
+      </div>
+    {/if}
     <!-- Technical identifiers: useful for support and self-hosting, out of the way otherwise. -->
     <details class="text-xs" data-testid="tamma-ai-advanced">
       <summary class="cursor-pointer select-none text-muted" aria-label={i18n.t("tammaAi.advanced")} data-testid="tamma-ai-advanced-toggle">{i18n.t("tammaAi.advanced")}</summary>
@@ -130,6 +152,9 @@
         <button type="button" class="btn btn-sm self-start" onclick={() => tammaAi.cancelSignIn()} data-testid="tamma-ai-sign-in-cancel"><Icon name="x" size={13} />{i18n.t("tammaAi.signIn.cancel")}</button>
       {:else if account.signedIn}
         <p class="text-xs" data-testid="tamma-ai-signed-in" data-tier={st.seatTier}>{i18n.t("tammaAi.signedIn", { tier: i18n.t(`tammaAi.tier.${st.seatTier}`) })}</p>
+        {#if account.engine}
+          <p class="text-xs" data-testid="tamma-ai-engine-in-use" data-engine={account.engine}>{i18n.t("tammaAi.engine.inUse", { engine: i18n.t(`tammaAi.engine.name.${account.engine}`) })}</p>
+        {/if}
         {#if !st.entitled}
           <p class="text-xs text-warn" data-testid="tamma-ai-not-entitled">{i18n.t("tammaAi.notEntitled")}</p>
         {/if}

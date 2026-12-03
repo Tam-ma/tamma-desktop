@@ -450,11 +450,16 @@ fn unattended_setup(method: &str, raw: Option<&Value>) -> bool {
                         })
                     })
         }
-        // `tamma unattended brain-configure --tamma-ai on|off`: Tamma AI on or off, as Desktop
-        // sends it; never the Brain URL.
+        // `tamma unattended brain-configure --tamma-ai on|off` and `tamma unattended engine
+        // lite|full`: Tamma AI on or off, and a paid seat's engine, as Desktop sends them;
+        // never the Brain URL.
         "brain.configure" => {
-            only_keys(raw, &["tamma_ai_enabled"])
-                && field("tamma_ai_enabled").is_some_and(Value::is_boolean)
+            let engine = field("engine");
+            let enabled = field("tamma_ai_enabled");
+            only_keys(raw, &["tamma_ai_enabled", "engine"])
+                && (engine.is_some() || enabled.is_some())
+                && enabled.is_none_or(Value::is_boolean)
+                && engine.is_none_or(|e| matches!(e.as_str(), Some("lite" | "full")))
         }
         // `tamma unattended workflow-consent`.
         "brain.workflow_consent" => only_keys(raw, &[]),
@@ -1835,6 +1840,12 @@ mod tests {
             ),
             ("brain.configure", json!({"tamma_ai_enabled": true})),
             ("brain.configure", json!({"tamma_ai_enabled": false})),
+            ("brain.configure", json!({"engine": "lite"})),
+            ("brain.configure", json!({"engine": "full"})),
+            (
+                "brain.configure",
+                json!({"tamma_ai_enabled": true, "engine": "lite"}),
+            ),
             ("brain.workflow_consent", json!({})),
             (
                 "provider.account.register",
@@ -1906,6 +1917,14 @@ mod tests {
                 json!({"brain_url": "https://elsewhere.example"}),
             ),
             ("brain.configure", json!({"tamma_ai_enabled": "yes"})),
+            ("brain.configure", json!({})),
+            ("brain.configure", json!({"engine": "fast"})),
+            ("brain.configure", json!({"engine": true})),
+            ("brain.configure", json!({"engine": null})),
+            (
+                "brain.configure",
+                json!({"engine": "lite", "brain_url": "https://elsewhere.example"}),
+            ),
             ("brain.workflow_consent", json!({"accepted": true})),
             // Jev reasoning: one project's switch only, never a repository path or other keys.
             ("project.jev_reasoning.set", json!({"project_id": "shop"})),

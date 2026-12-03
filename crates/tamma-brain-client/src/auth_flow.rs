@@ -30,8 +30,8 @@ use crate::client::{
     api_error, is_loopback, read_bounded, transport_reason, validate_brain_url, RemoteWorkflowBrain,
 };
 use crate::device::{
-    now_ms, sanitize_email, unverified_seat_email, DeviceIdentity, SeatSession, SessionStore,
-    MAX_BEARER_CHARS,
+    now_ms, sanitize_email, unverified_seat_email, unverified_seat_tier, DeviceIdentity,
+    SeatSession, SessionStore, MAX_BEARER_CHARS,
 };
 use crate::error::{BrainClientError, BrainResult};
 use crate::protocol::SeatTier;
@@ -618,7 +618,10 @@ impl SeatAuth {
             self.store.gh_reset()?;
         }
         self.session.save_session(&next)?;
-        self.store.set_seat_tier(r.seat_tier)?;
+        // The tier the edge router reads from the seat value picks the engine (a move between
+        // free and paid voids the ordinary registration, see `BrainStore::set_seat_tier`).
+        self.store
+            .set_seat_tier(unverified_seat_tier(&next.seat_jwt).unwrap_or(r.seat_tier))?;
         tracing::info!(seat_tier = r.seat_tier.as_str(), "tamma ai seat refreshed");
         if changed {
             // The request that asked for this refresh was made for the old seat (an events
@@ -937,7 +940,8 @@ impl LoginFlow {
                 email: email.clone(),
             })?;
         }
-        self.store.set_seat_tier(seat.seat_tier)?;
+        self.store
+            .set_seat_tier(unverified_seat_tier(&seat_value).unwrap_or(seat.seat_tier))?;
         // A new seat may belong to another account: registration must be re-proven.
         self.store.set_device_registered(false)?;
         tracing::info!(
@@ -961,16 +965,15 @@ impl LoginFlow {
                 Some(seat_value),
                 self.store.clone(),
             );
-            match brain.register_device(self.label.clone(), None).await {
-                Ok(r)
-                    if r.device_id == device.device_id()
-                        && r.key_thumbprint == device.thumbprint() =>
-                {
-                    self.store.set_device_registered(true)?;
-                    done.device_registered = true;
-                }
+            // The seat's tier and engine choice pick the path (`/v1/lite/devices/register`
+            // for a paid seat that chose Lite).
+            let registered = match brain.route().await {
+                Ok(route) => brain.register_and_record(route, self.label.clone()).await,
+                Err(e) => Err(e),
+            };
+            match registered {
+                Ok(_) => done.device_registered = true,
                 Err(BrainClientError::ConsentRequired) => {}
-                Ok(_) => done.detail = Some("BRAIN.PROTOCOL".into()),
                 Err(e) => done.detail = Some(e.stable_code()),
             }
         }

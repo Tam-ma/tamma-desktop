@@ -292,6 +292,14 @@ impl MockAuthServer {
         }
     }
 
+    /// Changes the tier of seats minted from now on (a refresh can then move the seat between
+    /// free and paid).
+    pub fn set_seat_tier(&self, tier: SeatTier) {
+        if let Ok(mut o) = self.opts.lock() {
+            o.seat_tier = tier;
+        }
+    }
+
     /// Changes the seat and tenant ids of seats minted from now on (a refresh can then turn
     /// into another seat).
     pub fn set_identity(&self, subject: Option<&str>, tenant: Option<&str>) {

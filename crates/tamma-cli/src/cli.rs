@@ -236,6 +236,14 @@ pub enum UnattendedAction {
         #[arg(long, value_enum, value_name = "on|off")]
         tamma_ai: OnOff,
     },
+    /// Choose the Tamma AI engine a paid seat's runs use, as Settings → Tamma AI does: the full
+    /// Brain (the default) or Tamma AI Lite. A free seat always uses Lite. Runs already started
+    /// stay on their engine.
+    #[command(after_help = UNATTENDED_EXIT_CODES)]
+    Engine {
+        #[arg(value_enum, value_name = "lite|full")]
+        engine: TammaAiEngine,
+    },
     /// Accept the Tamma AI cloud workflow notice (workflow consent).
     #[command(after_help = UNATTENDED_EXIT_CODES)]
     WorkflowConsent,
@@ -279,6 +287,22 @@ pub enum UnattendedAction {
         #[arg(required = true, last = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
+}
+
+/// A Tamma AI engine (`tamma unattended engine`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum TammaAiEngine {
+    Lite,
+    Full,
+}
+
+impl TammaAiEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            TammaAiEngine::Lite => "lite",
+            TammaAiEngine::Full => "full",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]

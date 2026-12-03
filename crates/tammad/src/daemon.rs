@@ -1126,6 +1126,20 @@ async fn open_brain(
                 .iter()
                 .find_map(|p| std::fs::canonicalize(p).ok());
             let projects = state.threads.as_ref().map(Arc::downgrade);
+            let engines = workflows.clone();
+            let svc = svc.with_engine_observer(Arc::new(move |used| {
+                // `TAMMA_AI.RUN.ENGINE`: ids and the engine only, once per run.
+                if let Some(workflows) = engines.upgrade() {
+                    if let Err(e) = workflows.record_tamma_ai_engine(
+                        &used.run_id,
+                        &used.workflow_id,
+                        used.engine.as_str(),
+                        used.requested.as_str(),
+                    ) {
+                        tracing::warn!(error = %e, "could not record a Tamma AI run's engine");
+                    }
+                }
+            }));
             Some(Arc::new(svc.with_standalone_observer(Arc::new(
                 move |id, status| {
                     // Every standalone run gets Tamma's own check when it ends, a run the
