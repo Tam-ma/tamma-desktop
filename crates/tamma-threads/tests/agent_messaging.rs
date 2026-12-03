@@ -447,3 +447,37 @@ fn a_turn_started_by_an_agent_waits_until_the_tutorial_is_finished() {
     driver.join().unwrap();
     assert!(!turns.is_empty(), "the person's message ran the thread");
 }
+
+#[test]
+fn migration_adds_who_answered_an_approval() {
+    let h = Harness::new("human");
+    h.root("p");
+    drop(h.t);
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    db.execute_batch(
+        "ALTER TABLE thread_approvals DROP COLUMN answered_by;
+         ALTER TABLE thread_approvals DROP COLUMN answered_on_device_id;
+         UPDATE meta SET value='3' WHERE key='schema_version';",
+    )
+    .unwrap();
+    drop(db);
+    drop(h.fx.threads());
+    let db = rusqlite::Connection::open(h.fx.home.join("threads/threads.sqlite")).unwrap();
+    let columns: Vec<String> = db
+        .prepare("SELECT name FROM pragma_table_info('thread_approvals')")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    assert!(columns.iter().any(|c| c == "answered_by"));
+    assert!(columns.iter().any(|c| c == "answered_on_device_id"));
+    let version: String = db
+        .query_row(
+            "SELECT value FROM meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(version, "4");
+}

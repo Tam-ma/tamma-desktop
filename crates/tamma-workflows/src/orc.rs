@@ -1829,7 +1829,10 @@ impl Workflows {
             &orc_id,
             &message_id,
             &text,
-            person,
+            crate::requirements::driver::ChatAuthor {
+                person,
+                device: self.device_of(principal),
+            },
             p.command_id.as_deref(),
             &normalized,
         )? {

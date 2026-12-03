@@ -554,6 +554,19 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         }
     }
     server_state.brain = open_brain(&config, &server_state).await;
+    // Answers and approvals given on this computer record its device id (read live, so a
+    // re-registered device is picked up).
+    if let Some(brain) = &server_state.brain {
+        let brain = Arc::downgrade(brain);
+        let local: tamma_core::origin::LocalDeviceId =
+            Arc::new(move || brain.upgrade().map(|b| b.device().device_id().to_owned()));
+        if let Some(workflows) = &server_state.workflows {
+            workflows.set_local_device(local.clone());
+        }
+        if let Some(threads) = &server_state.threads {
+            threads.set_local_device(local);
+        }
+    }
     if let Some(brain) = &server_state.brain {
         let host = crate::github_host::DaemonGithubHost::new(
             server_state

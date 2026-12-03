@@ -916,3 +916,19 @@ fn a_duplicate_arriving_mid_run_waits_and_never_runs_twice() {
         "at-most-once execution"
     );
 }
+
+#[test]
+fn a_device_cannot_pair_under_this_computers_own_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let h = host(dir.path());
+    let phone = DeviceKeys::generate();
+    let own = phone.device_id.clone();
+    h.saqr.set_local_device(Arc::new(move || Some(own.clone())));
+    let (qr, bundle) = h.start();
+    let client = PairingClient::new(&phone, qr, &bundle, "Test Phone", "ios").unwrap();
+    let (m1, _) = client.request(h.now()).unwrap();
+    let refused = h.call("remote.pair.handshake", json!({"message": b64url(&m1)}));
+    assert_eq!(refused.err().map(|e| e.code), Some(codes::INVALID_PARAMS));
+    // Any other device still pairs.
+    h.pair(&DeviceKeys::generate());
+}
