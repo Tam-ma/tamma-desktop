@@ -519,6 +519,41 @@ impl crate::requirements::stages::RequirementsModel for HubRequirements {
     }
 }
 
+/// Provider-backed debug and coding turns: one fenced turn per stage in the run's worktree,
+/// routed by the stage (`implementer` for stages that edit), under the work run's approval
+/// policy. The prompt and the reply stay on this computer.
+impl crate::devruns::stages::DevAgent for HubAgent {
+    fn turn(
+        &self,
+        turn: &crate::devruns::stages::DevTurn,
+    ) -> Result<crate::devruns::stages::DevReply, PortError> {
+        let mut spec: tamma_providers::hub::TurnSpec = serde_json::from_value(json!({
+            "workflow_id": turn.workflow_id,
+            "input": turn.prompt,
+            "project_id": turn.project_id,
+            "role": turn.routing_role,
+            "phase": turn.action,
+            "task": format!("{}: {}", turn.kind.as_str(), turn.stage),
+            "max_output_tokens": 8192,
+            "long_task": true,
+        }))
+        .map_err(|e| PortError::fatal(format!("turn spec: {e}")))?;
+        spec.cwd = turn.cwd.clone();
+        spec.approval_policy = turn.approval_policy.clone();
+        let sub = format!("{}:{}", turn.workflow_id, turn.kind.as_str());
+        let v = self.run_owned(spec, &sub)?;
+        Ok(crate::devruns::stages::DevReply {
+            raw: v["output"].as_str().unwrap_or_default().to_owned(),
+            provider_instance_id: v["selected"]["instance_id"].as_str().map(str::to_owned),
+            model: v["model_used"]
+                .as_str()
+                .or(v["selected"]["model"].as_str())
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned),
+        })
+    }
+}
+
 /// An agent that always fails (no provider account is available).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct UnavailableAgent;

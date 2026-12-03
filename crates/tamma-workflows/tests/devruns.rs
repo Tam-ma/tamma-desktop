@@ -1,0 +1,850 @@
+//! Debugging (`adl.debug`) and test-first coding (`adl.coding`) behind the implement stage, end
+//! to end in the local engine: the stages in order, the waits and a restart at each one, the
+//! coding run's hand-off to debugging, the values Desktop trusts (counted from the runner and
+//! hashed from the files, never read from the model), the evidence documents, a fix that masks
+//! the symptom, routing an unknown-cause bug to debugging, and what never reaches the events.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::*;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tamma_workflows::devruns::stages::ScriptedDevAgent;
+use tamma_workflows::devruns::{coding, debug, DevStart, Kind};
+use tamma_workflows::ports::{CommandOutcome, CommandRunner};
+use tamma_workflows::Workflows;
+
+// ---------------------------------------------------------------------------------------
+// A runner whose output carries test counts: queued outcomes, then passing.
+
+#[derive(Debug)]
+struct TextRunner {
+    queue: Mutex<VecDeque<(i32, String)>>,
+    calls: Mutex<Vec<Vec<String>>>,
+}
+
+impl TextRunner {
+    fn new() -> Arc<TextRunner> {
+        Arc::new(TextRunner {
+            queue: Mutex::new(VecDeque::new()),
+            calls: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn push(&self, code: i32, text: &str) {
+        self.queue.lock().unwrap().push_back((code, text.into()));
+    }
+}
+
+impl CommandRunner for TextRunner {
+    fn run(&self, _cwd: &Path, argv: &[String], _timeout: Duration) -> CommandOutcome {
+        self.calls.lock().unwrap().push(argv.to_vec());
+        let (code, text) = self
+            .queue
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or((0, "test result: ok. 6 passed; 0 failed; 0 ignored".into()));
+        CommandOutcome {
+            exit_code: Some(code),
+            timed_out: false,
+            output_tail: text,
+        }
+    }
+}
+
+const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
+const RED2: &str = "test result: FAILED. 4 passed; 2 failed; 0 ignored";
+const GREEN_FAIL: &str = "test result: FAILED. 5 passed; 1 failed; 0 ignored";
+
+const RED_TEST: &str = "#[test]\nfn greets() { assert_eq!(greet(), \"hi\"); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
+/// What only the task's own text holds (never in an event).
+const SECRET_TASK: &str = "Greet the admin reported by dev@example.invalid";
+
+struct Fx {
+    h: Harness,
+    repo: PathBuf,
+    agent: Arc<ScriptedDevAgent>,
+    runner: Arc<TextRunner>,
+}
+
+fn fx() -> Fx {
+    let (mut h, repo) = Harness::new().with_git();
+    let agent = ScriptedDevAgent::new();
+    let runner = TextRunner::new();
+    h.dev_agent = Some(agent.clone());
+    h.test_runner = Some(runner.clone());
+    Fx {
+        h,
+        repo,
+        agent,
+        runner,
+    }
+}
+
+impl Fx {
+    fn open(&self) -> Workflows {
+        let wf = self.h.open();
+        wf.governance_dial_set(json!({"value": 90}), "local:test")
+            .unwrap();
+        wf
+    }
+
+    fn start(&self, wf: &Workflows, title: &str, input: Value) -> String {
+        let s = wf
+            .workflow_start(
+                json!({
+                    "definition_id": "adl.issue-to-pr",
+                    "issue_id": "ISSUE-9",
+                    "project_id": "proj",
+                    "repo_path": self.repo.to_string_lossy(),
+                    "test_command": ["cargo", "test"],
+                    "title": title,
+                    "brief": SECRET_TASK,
+                    "input": input,
+                }),
+                "local:test",
+            )
+            .unwrap();
+        s["workflow_id"].as_str().unwrap().to_owned()
+    }
+}
+
+fn ok_checks_coding(stage: &str) -> Value {
+    json!(coding::required_checks(stage)
+        .iter()
+        .map(|id| json!({"id": id, "status": "done", "evidence": "ran the project's tests: all good"}))
+        .collect::<Vec<_>>())
+}
+
+fn ok_checks_debug(stage: &str) -> Value {
+    let (report, _) = debug::required_checks(stage).unwrap();
+    json!(report
+        .iter()
+        .map(|c| json!({"check": c, "status": "done", "commands": ["cargo test --package app"]}))
+        .collect::<Vec<_>>())
+}
+
+fn script_coding_design_red(agent: &ScriptedDevAgent) {
+    agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "document": "Design: greet() returns hi; errors are logged once.", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    // The model claims counts the run does not show: they are not read.
+    agent.on_with_files(
+        Kind::Coding,
+        coding::RED,
+        json!({"status": "succeeded", "tests_written": 99, "tests_failed": 99, "fail_reason": "assertion",
+            "document": "Two tests for greet.", "checks": ok_checks_coding(coding::RED)}),
+        &[("tests/greet_test.rs", RED_TEST)],
+    );
+}
+
+fn script_coding_rest(agent: &ScriptedDevAgent, greens: usize) {
+    for _ in 0..greens {
+        agent.on_with_files(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+            &[(
+                "src/greet.rs",
+                "pub fn greet() -> &'static str { \"hi\" }\n",
+            )],
+        );
+    }
+    agent.on(
+        Kind::Coding,
+        coding::REFACTOR,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::REFACTOR)}),
+    );
+    agent.on(
+        Kind::Coding,
+        coding::VERIFY,
+        json!({"status": "succeeded", "checks": [
+            {"id": "build", "status": "done", "evidence": "cargo build: finished"},
+            {"id": "tests", "status": "done", "evidence": "cargo test: 6 passed"},
+            {"id": "lint", "status": "n/a", "evidence": "the project declares no linter"},
+            {"id": "run", "status": "done", "evidence": "ran greet from the binary: hi"},
+            {"id": "logs", "status": "done", "evidence": "read the log: one info line"},
+            {"id": "traces", "status": "n/a", "evidence": "the project has no tracing"},
+            {"id": "data", "status": "n/a", "evidence": "the change writes no data"}
+        ]}),
+    );
+    agent.on(
+        Kind::Coding,
+        coding::SELF_REVIEW,
+        json!({"status": "succeeded", "review_approved": true, "document": "Diff summary: greet added.", "checks": ok_checks_coding(coding::SELF_REVIEW)}),
+    );
+}
+
+fn devruns(wf: &Workflows) -> Vec<Value> {
+    wf.devruns_list(json!({"open_only": false})).unwrap()["runs"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+fn run_of(wf: &Workflows, kind: &str) -> Value {
+    devruns(wf)
+        .into_iter()
+        .find(|r| r["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} run"))
+}
+
+fn get(wf: &Workflows, run: &str) -> Value {
+    wf.devruns_get(json!({"run_id": run})).unwrap()
+}
+
+fn respond(wf: &Workflows, run: &str, choice: &str) -> Value {
+    let r = get(wf, run);
+    wf.devruns_respond(
+        json!({"run_id": run, "wait_id": r["wait"]["wait_id"], "choice": choice}),
+        "local:test",
+    )
+    .unwrap()
+}
+
+fn work_status(wf: &Workflows, work: &str) -> String {
+    wf.workflow_status(json!({"workflow_id": work})).unwrap()["status"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The work run sealed the run's change and went on to review it.
+fn assert_past_implement(wf: &Workflows, work: &str) {
+    let st = wf.workflow_status(json!({"workflow_id": work})).unwrap();
+    assert_eq!(st["outputs"]["implement"]["passed"], true, "{st}");
+    assert!(
+        st["outputs"]["implement"]["head"].as_str().is_some(),
+        "{st}"
+    );
+    assert!(st["accepted"]["diff_review"].as_str().is_some(), "{st}");
+    assert!(st["outputs"]["implement"]["authors"]
+        .as_array()
+        .is_some_and(|a| a.iter().any(|x| x == "scripted-dev-agent")));
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(bytes);
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Every debug/coding event and thread note: none carries the task, a path, an email or a
+/// document's text.
+fn assert_no_leaks(h: &Harness, forbidden: &[&str]) {
+    let events: Vec<String> = h
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|e| {
+            e.event_type.starts_with("DEVRUN.")
+                || (e.event_type == "ORC.MESSAGE.APPENDED" && e.payload["kind"] == "devrun")
+        })
+        .map(|e| e.payload.to_string())
+        .collect();
+    assert!(!events.is_empty());
+    for e in &events {
+        for f in forbidden {
+            assert!(!e.contains(f), "{f:?} leaked into {e}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["workflow_id"], coding::LOCAL_WORKFLOW_ID);
+    assert_eq!(run["engine"], "local");
+    // Counted from the runner's output (4 before, 2 failing of 6 after), not the claimed 99.
+    assert_eq!(run["summary"]["tests_written"], 2);
+    assert_eq!(run["summary"]["tests_failed"], 2);
+    assert_eq!(run["summary"]["tests_passed"], true);
+    // The red tests' hash is the files' own: path then content, sorted by path.
+    let mut buf = b"tests/greet_test.rs\0".to_vec();
+    buf.extend_from_slice(RED_TEST.as_bytes());
+    buf.push(0);
+    assert_eq!(run["summary"]["red_tests_sha256"], sha256_hex(&buf));
+    // Every stage ran in order, each with its prompt cell.
+    let stages: Vec<String> = f.agent.calls().iter().map(|c| c.stage.clone()).collect();
+    assert_eq!(
+        stages,
+        [
+            "design",
+            "red",
+            "green",
+            "refactor",
+            "verify",
+            "self_review"
+        ]
+    );
+    let red = &f.agent.calls()[1];
+    assert_eq!(
+        (red.role.as_str(), red.action.as_str()),
+        ("tester", "write-tests")
+    );
+    assert!(red.approval_policy.worktree_edits);
+    assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
+    // The work run moved past implement with the run's change.
+    assert_past_implement(&wf, &work);
+    let detail = get(&wf, run["run_id"].as_str().unwrap());
+    assert!(detail["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["kind"] == "test_report" && d["stage"] == "red"));
+    assert_no_leaks(
+        &f.h,
+        &[
+            SECRET_TASK,
+            "dev@example.invalid",
+            "greet_test",
+            "Design: greet",
+            "/home/",
+        ],
+    );
+}
+
+#[test]
+fn green_failing_three_times_hands_off_to_debugging_and_retries_with_the_root_cause() {
+    let f = fx();
+    let wf = f.open();
+    script_coding_design_red(&f.agent);
+    f.runner.push(0, PASS4);
+    f.runner.push(101, RED2);
+    for _ in 0..3 {
+        f.agent.on(
+            Kind::Coding,
+            coding::GREEN,
+            json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        );
+        f.runner.push(101, GREEN_FAIL);
+    }
+    // The debug hand-off asks the person a question first: the coding run waits on it.
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "The greeting test fails.", "environment": "local",
+            "verdict": "clarify", "questions": [{"text": "Should greet trim spaces?", "options": ["Yes", "No"]}]}),
+    );
+    let work = f.start(&wf, "Add greeting", json!({"labels": ["feature"]}));
+    let coding_run = run_of(&wf, "coding");
+    let coding_id = coding_run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(coding_run["status"], "active");
+    assert_eq!(coding_run["waiting_for"], "debug");
+    assert_eq!(coding_run["wait"]["reason_code"], coding::NEEDS_DEBUG);
+    let child = run_of(&wf, "debug");
+    assert_eq!(child["parent_run_id"], coding_id.as_str());
+    assert_eq!(child["waiting_for_you"], true);
+    assert_eq!(work_status(&wf, &work), "waiting");
+    // Nobody but Desktop answers the hand-off with a retry, and the person can only stop it.
+    let refused = wf.devruns_respond(
+        json!({"run_id": coding_id, "wait_id": coding_run["wait"]["wait_id"], "choice": "retry"}),
+        "local:test",
+    );
+    assert!(refused.is_err());
+
+    // Restart while both wait: nothing moves on its own.
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &coding_id)["waiting_for"], "debug");
+    let child_id = child["run_id"].as_str().unwrap().to_owned();
+    // An agent never answers the debug run's question.
+    let wait = get(&wf, &child_id)["wait"].clone();
+    assert_eq!(wait["questions"][0]["text"], "Should greet trim spaces?");
+    let by_agent = wf.devruns_respond(
+        json!({"run_id": child_id, "wait_id": wait["wait_id"], "choice": "proceed"}),
+        "agent:local",
+    );
+    assert!(by_agent.is_err());
+
+    script_debug_hunt(&f.agent, "ROOT CAUSE: greet returns the wrong case.");
+    f.agent.on_with_files(
+        Kind::Coding,
+        coding::GREEN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::GREEN)}),
+        &[(
+            "src/greet.rs",
+            "pub fn greet() -> &'static str { \"hi\" }\n",
+        )],
+    );
+    script_coding_rest(&f.agent, 0);
+    respond(&wf, &child_id, "proceed");
+
+    let child = get(&wf, &child_id);
+    assert_eq!(child["status"], "completed", "{child}");
+    let coding_run = get(&wf, &coding_id);
+    assert_eq!(coding_run["status"], "completed", "{coding_run}");
+    assert_eq!(coding_run["answered_by"], "debug_handoff");
+    assert_eq!(coding_run["summary"]["debug_rounds"], 1);
+    // Green's retry read the root cause the debug run confirmed (locally).
+    let green = f
+        .agent
+        .calls()
+        .into_iter()
+        .rfind(|c| c.stage == coding::GREEN)
+        .unwrap();
+    assert!(green
+        .prompt
+        .contains("ROOT CAUSE: greet returns the wrong case."));
+    assert_past_implement(&wf, &work);
+    assert_no_leaks(
+        &f.h,
+        &[
+            SECRET_TASK,
+            "dev@example.invalid",
+            "ROOT CAUSE",
+            "trim spaces",
+        ],
+    );
+}
+
+/// Scripts a debug run that goes straight from gather to a fix: evidence, reproduction, one
+/// confirmed hypothesis, the root cause, an approved review, a fix, verification, review.
+fn script_debug_hunt(agent: &ScriptedDevAgent, root_cause: &str) {
+    agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Bug report.", "environment": "local", "verdict": "ready"}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "succeeded", "document": "Logs show the failing call.", "evidence": "enough", "checks": ok_checks_debug(debug::GATHER)}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::REPRODUCE,
+        json!({"status": "succeeded", "document": "cargo test greets: fails", "reproduced": true, "checks": ok_checks_debug(debug::REPRODUCE)}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::HYPOTHESIZE,
+        json!({"status": "succeeded", "document": "h1: wrong case; h2: stale build.", "hypotheses": [
+            {"rank": 1, "text": "greet upper-cases", "evidence_for": "output HI", "evidence_against": "none", "experiment": "print greet()"},
+            {"rank": 2, "text": "stale build", "evidence_for": "none", "evidence_against": "clean build", "experiment": "cargo clean"}
+        ]}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::EXPERIMENT,
+        json!({"status": "succeeded", "document": "Printed greet(): HI.", "instrumentation_added": false,
+            "results": [{"id": "r0h1", "prediction": "prints HI", "variables": 1, "result": "confirmed", "evidence": "printed HI"}]}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::ROOT_CAUSE,
+        json!({"status": "succeeded", "document": root_cause,
+            "sections": ["cause", "evidence", "ruled_out", "blast_radius", "instrumentation", "observability_followups"]}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::ROOT_CAUSE_REVIEW,
+        json!({"status": "succeeded", "document": "The evidence confirms it.", "review_approved": true}),
+    );
+    agent.on_with_files(
+        Kind::Debug,
+        debug::FIX,
+        json!({"status": "succeeded", "document": "Fixed the case; cargo test passes.", "repro_passed": true, "checks": [
+            {"check": "error_handling", "status": "done", "commands": ["cargo test"]},
+            {"check": "logging", "status": "done", "commands": ["cargo test"]},
+            {"check": "tracing", "status": "not_applicable", "commands": []},
+            {"check": "regression_test", "status": "done", "commands": ["cargo test"]},
+            {"check": "failure_path_tests", "status": "done", "commands": ["cargo test"]}
+        ]}),
+        &[("src/greet.rs", "pub fn greet() -> &'static str { \"hi\" }\n")],
+    );
+    agent.on(
+        Kind::Debug,
+        debug::VERIFY,
+        json!({"status": "succeeded", "document": "Repro passes; logs clean.", "repro_passed": true,
+            "matches_root_cause": true, "masking": [], "checks": ok_checks_debug(debug::VERIFY)}),
+    );
+    agent.on(
+        Kind::Debug,
+        debug::REVIEW,
+        json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
+    );
+}
+
+#[test]
+fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected() {
+    let f = fx();
+    let wf = f.open();
+    let a = &f.agent;
+    a.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export crashes for dev@example.invalid in /home/dev/shop.",
+            "environment": "target_runtime", "verdict": "clarify",
+            "questions": [{"text": "Which export format crashes?", "options": ["CSV", "PDF"]}]}),
+    );
+    let work = f.start(&wf, "Fix crash on export", json!({"cause_unknown": true}));
+    let run = run_of(&wf, "debug");
+    let id = run["run_id"].as_str().unwrap().to_owned();
+    assert_eq!(run["workflow_id"], debug::LOCAL_WORKFLOW_ID);
+    assert_eq!(run["waiting_for_you"], true);
+    assert_eq!(run["wait"]["reason_code"], "clarifying_questions");
+    assert_eq!(work_status(&wf, &work), "waiting");
+    assert!(devruns(&wf).iter().all(|r| r["kind"] != "coding"));
+
+    // Restart at the intake question.
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(
+        r["wait"]["questions"][0]["text"],
+        "Which export format crashes?"
+    );
+    a.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Export to CSV crashes.", "environment": "target_runtime", "verdict": "ready"}),
+    );
+    // The first gather has no evidence document: it is sent back.
+    a.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "succeeded", "evidence": "enough", "checks": ok_checks_debug(debug::GATHER)}),
+    );
+    a.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "succeeded", "document": "wrangler dev logs: TypeError in export.", "evidence": "enough", "checks": ok_checks_debug(debug::GATHER)}),
+    );
+    for _ in 0..2 {
+        a.on(
+            Kind::Debug,
+            debug::REPRODUCE,
+            json!({"status": "succeeded", "document": "Ran the export: no crash.", "reproduced": false, "checks": ok_checks_debug(debug::REPRODUCE)}),
+        );
+    }
+    let answers = vec![json!({"question_id": r["wait"]["questions"][0]["id"], "answer": "CSV"})];
+    wf.devruns_respond(
+        json!({"run_id": id, "wait_id": r["wait"]["wait_id"], "choice": "answer", "answers": answers}),
+        "local:test",
+    )
+    .unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "not_reproduced", "{r}");
+    let gathers: Vec<_> = a
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::GATHER)
+        .collect();
+    assert_eq!(gathers.len(), 2);
+    assert!(gathers[1].prompt.contains("evidence_document"));
+    assert!(a
+        .calls()
+        .iter()
+        .rfind(|c| c.stage == debug::INTAKE)
+        .unwrap()
+        .prompt
+        .contains("A: CSV"));
+
+    // Restart at "could not reproduce"; the person adds information and it reproduces.
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &id)["wait"]["reason_code"], "not_reproduced");
+    a.on_with_files(
+        Kind::Debug,
+        debug::REPRODUCE,
+        json!({"status": "succeeded", "document": "cargo test export_csv: panics", "reproduced": true, "checks": ok_checks_debug(debug::REPRODUCE)}),
+        &[("tests/export_test.rs", "#[test]\nfn export_csv() { assert!(export().is_ok()); }\n")],
+    );
+    a.on(
+        Kind::Debug,
+        debug::HYPOTHESIZE,
+        json!({"status": "succeeded", "document": "Two hypotheses.", "hypotheses": [
+            {"rank": 1, "text": "null customer name", "evidence_for": "TypeError", "evidence_against": "none", "experiment": "export one row with a null name"},
+            {"rank": 2, "text": "wrong encoding", "evidence_for": "none", "evidence_against": "ascii data", "experiment": "export ascii only"}
+        ]}),
+    );
+    a.on(
+        Kind::Debug,
+        debug::EXPERIMENT,
+        json!({"status": "succeeded", "document": "One null row reproduces the panic.", "instrumentation_added": false,
+            "results": [{"id": "r0h1", "prediction": "a null name panics", "variables": 1, "result": "confirmed", "evidence": "panic at export.rs"}]}),
+    );
+    a.on(
+        Kind::Debug,
+        debug::ROOT_CAUSE,
+        json!({"status": "succeeded", "document": "Cause: export.rs unwraps a null name.",
+            "sections": ["cause", "evidence", "ruled_out", "blast_radius", "instrumentation", "observability_followups"]}),
+    );
+    a.on(
+        Kind::Debug,
+        debug::ROOT_CAUSE_REVIEW,
+        json!({"status": "succeeded", "document": "Confirmed.", "review_approved": true}),
+    );
+    let fix_reply = json!({"status": "succeeded", "document": "Handled the null name; cargo test passes.", "repro_passed": true, "checks": [
+        {"check": "error_handling", "status": "done", "commands": ["cargo test"]},
+        {"check": "logging", "status": "done", "commands": ["cargo test"]},
+        {"check": "tracing", "status": "not_applicable", "commands": []},
+        {"check": "regression_test", "status": "done", "commands": ["cargo test"]},
+        {"check": "failure_path_tests", "status": "done", "commands": ["cargo test"]}
+    ]});
+    // The first fix skips the failing test: it masks the symptom.
+    a.on_with_files(
+        Kind::Debug,
+        debug::FIX,
+        fix_reply.clone(),
+        &[(
+            "tests/export_test.rs",
+            "#[test]\n#[ignore]\nfn export_csv() { assert!(export().is_ok()); }\n",
+        )],
+    );
+    let verify = json!({"status": "succeeded", "document": "Repro passes.", "repro_passed": true,
+        "matches_root_cause": true, "masking": [], "checks": ok_checks_debug(debug::VERIFY)});
+    a.on(Kind::Debug, debug::VERIFY, verify.clone());
+    a.on_with_files(
+        Kind::Debug,
+        debug::FIX,
+        fix_reply,
+        &[
+            (
+                "tests/export_test.rs",
+                "#[test]\nfn export_csv() { assert!(export().is_ok()); }\n",
+            ),
+            (
+                "src/export.rs",
+                "pub fn export() -> Result<(), String> { Ok(()) }\n",
+            ),
+        ],
+    );
+    a.on(Kind::Debug, debug::VERIFY, verify);
+    a.on(
+        Kind::Debug,
+        debug::REVIEW,
+        json!({"status": "succeeded", "document": "Approved.", "review_approved": true}),
+    );
+    respond(&wf, &id, "more_info");
+
+    let run = get(&wf, &id);
+    assert_eq!(run["status"], "completed", "{run}");
+    // Verify rejected the masking fix (Desktop read the skip in the diff), and the next fix
+    // was told why.
+    let fixes: Vec<_> = a
+        .calls()
+        .into_iter()
+        .filter(|c| c.stage == debug::FIX)
+        .collect();
+    assert_eq!(fixes.len(), 2);
+    assert!(
+        fixes[1].prompt.contains("masking:skipped_test"),
+        "{}",
+        fixes[1].prompt
+    );
+    // The hunt as the thread shows it.
+    let hs = run["hypotheses"].as_array().unwrap();
+    assert_eq!(hs[0]["status"], "confirmed");
+    assert_eq!(hs[0]["text"], "null customer name");
+    assert_eq!(run["experiments"][0]["prediction"], "a null name panics");
+    assert!(run["summary"]["root_cause_sha256"].as_str().is_some());
+    assert!(run["summary"]["fix_sha256"].as_str().is_some());
+    assert!(run["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|d| d["kind"] == "patch" && d["stage"] == "fix"));
+    assert_past_implement(&wf, &work);
+    assert_no_leaks(
+        &f.h,
+        &[
+            SECRET_TASK,
+            "dev@example.invalid",
+            "/home/dev",
+            "null customer name",
+            "export.rs",
+            "Which export format",
+        ],
+    );
+}
+
+#[test]
+fn no_root_cause_waits_for_the_person_across_a_restart() {
+    let f = fx();
+    let wf = f.open();
+    let a = &f.agent;
+    a.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Report.", "environment": "local", "verdict": "ready"}),
+    );
+    a.on(
+        Kind::Debug,
+        debug::GATHER,
+        json!({"status": "succeeded", "document": "Logs.", "evidence": "enough", "checks": ok_checks_debug(debug::GATHER)}),
+    );
+    a.on(
+        Kind::Debug,
+        debug::REPRODUCE,
+        json!({"status": "succeeded", "document": "Fails.", "reproduced": true, "checks": ok_checks_debug(debug::REPRODUCE)}),
+    );
+    for round in 0..debug::DEFAULT_MAX_ROUNDS {
+        a.on(
+            Kind::Debug,
+            debug::HYPOTHESIZE,
+            json!({"status": "succeeded", "document": "One idea.", "hypotheses": [{"rank": 1, "text": format!("idea {round}")}]}),
+        );
+        a.on(
+            Kind::Debug,
+            debug::EXPERIMENT,
+            json!({"status": "succeeded", "document": "Ruled out.", "instrumentation_added": false,
+                "results": [{"id": format!("r{round}h1"), "prediction": "it fails", "variables": 1, "result": "ruled_out"}]}),
+        );
+    }
+    let id = wf
+        .devrun_start(&DevStart {
+            kind: Kind::Debug,
+            project_id: "proj".into(),
+            thread_id: None,
+            work_workflow_id: "wf-none".into(),
+            work_stage: "implement".into(),
+            parent_run_id: None,
+            request: "The app hangs.".into(),
+            labels: vec!["bug".into()],
+            worktree: f.repo.clone(),
+            origin: "chat".into(),
+            request_id: None,
+            test_command: None,
+            lint_command: None,
+            base_oid: None,
+        })
+        .unwrap();
+    wf.devrun_drive(&id).unwrap();
+    let r = get(&wf, &id);
+    assert_eq!(r["wait"]["reason_code"], "no_root_cause", "{r}");
+    assert_eq!(r["round"], debug::DEFAULT_MAX_ROUNDS);
+    assert_eq!(r["summary"]["hypotheses"].as_array().unwrap().len(), 4);
+    drop(wf);
+    let wf = f.open();
+    wf.devruns_resume(json!({})).unwrap();
+    assert_eq!(get(&wf, &id)["wait"]["reason_code"], "no_root_cause");
+    respond(&wf, &id, "escalate");
+    let r = get(&wf, &id);
+    assert_eq!(r["status"], "escalated");
+    assert_eq!(r["outcome_code"], "needs_person");
+}
+
+#[test]
+fn routing_sends_unknown_causes_to_debugging_and_code_tasks_to_coding() {
+    use tamma_workflows::devruns::{route_for, DebugRoute};
+    let accepted = |extra: Value| {
+        let mut p = json!({"requirements": {"state": "accepted"}});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            for (k, v) in e {
+                o.insert(k.clone(), v.clone());
+            }
+        }
+        p
+    };
+    let unknown = json!({"requirements": {"state": "accepted", "cause_unknown": true}});
+    assert_eq!(route_for(&unknown, true), DebugRoute::Debug);
+    let named = json!({"requirements": {"state": "accepted", "next_workflow_id": "desktop-debug"}});
+    assert_eq!(route_for(&named, true), DebugRoute::Debug);
+    assert_eq!(
+        route_for(
+            &accepted(json!({"labels": ["tamma:docs", "feature"]})),
+            true
+        ),
+        DebugRoute::Builtin
+    );
+    assert_eq!(
+        route_for(
+            &accepted(json!({"labels": ["docs", "tamma:feature"]})),
+            true
+        ),
+        DebugRoute::Coding
+    );
+    assert_eq!(route_for(&unknown, false), DebugRoute::Builtin);
+}
+
+#[test]
+fn requirements_that_mark_the_cause_unknown_start_a_debug_run() {
+    // The local requirements engine marks a bug's cause unknown; the released work's implement
+    // stage starts `adl.debug` (not a coding run).
+    #[derive(Debug)]
+    struct Model;
+    impl tamma_workflows::requirements::stages::RequirementsModel for Model {
+        fn turn(
+            &self,
+            turn: &tamma_workflows::requirements::stages::RequirementsTurn,
+        ) -> Result<String, tamma_workflows::ports::PortError> {
+            Ok(match turn.stage.as_str() {
+                "assess" => json!({"score": 0.1, "confidence": 0.9, "rationale": "Clear.", "ambiguities": [], "causeUnknown": true}),
+                "write" => json!({"issueId": "local", "criteria": [{"id": "AC-1", "form": "checklist", "statement": "Export no longer crashes."}],
+                    "summary": "Fix the export crash.", "outOfScope": [], "assumptions": []}),
+                _ => json!({}),
+            }
+            .to_string())
+        }
+    }
+    let f = fx();
+    let mut cfg = f.h.config();
+    cfg.ports.requirements = Arc::new(Model);
+    cfg.requirements.gate_work = true;
+    let wf = Workflows::open(cfg, Arc::new(|_| Ok(()))).unwrap();
+    f.h.seed_finished_tutorial();
+    wf.governance_dial_set(json!({"value": 90}), "local:test")
+        .unwrap();
+    f.agent.on(
+        Kind::Debug,
+        debug::INTAKE,
+        json!({"status": "succeeded", "document": "Report.", "environment": "local", "verdict": "clarify",
+            "questions": [{"text": "When did it start?"}]}),
+    );
+    let s = wf
+        .workflow_start(
+            json!({"definition_id": "adl.issue-to-pr", "project_id": "proj", "issue_id": "ISSUE-3",
+                "repo_path": f.repo.to_string_lossy(), "test_command": ["cargo", "test"],
+                "title": "Fix crash on export", "brief": "Export crashes.",
+                "requirements": {"origin": "chat", "request_id": "msg-1"}}),
+            "local:test",
+        )
+        .unwrap();
+    let work = s["workflow_id"].as_str().unwrap();
+    let req = wf.requirements_list(json!({"open_only": false})).unwrap();
+    let req = &req["runs"][0];
+    if req["status"] == "active" {
+        // The person approves the requirements document.
+        let r = wf
+            .requirements_get(json!({"run_id": req["run_id"]}))
+            .unwrap();
+        wf.requirements_respond(
+            json!({"run_id": req["run_id"], "wait_id": r["wait"]["wait_id"], "choice": "approve"}),
+            "local:test",
+        )
+        .unwrap();
+        wf.drive(work).unwrap();
+    }
+    let req = &wf.requirements_list(json!({"open_only": false})).unwrap()["runs"][0];
+    assert_eq!(req["cause_unknown"], true, "{req}");
+    let runs = devruns(&wf);
+    assert_eq!(runs.len(), 1, "{runs:?}");
+    assert_eq!(runs[0]["kind"], "debug");
+    assert_eq!(runs[0]["work_workflow_id"], work);
+}

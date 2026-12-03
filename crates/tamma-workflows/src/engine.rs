@@ -1418,6 +1418,7 @@ impl Workflows {
         self.cfg.ports.agent.cancel(&p.workflow_id);
         self.cancel_cleanup(&p.workflow_id);
         self.requirements_cancel_for_work(&p.workflow_id);
+        self.devruns_cancel_for_work(&p.workflow_id);
         Ok(result)
     }
 
@@ -1452,6 +1453,9 @@ impl Workflows {
     pub fn drive(&self, workflow_id: &str) -> Result<String> {
         if workflow_id.starts_with(crate::requirements::driver::RUN_PREFIX) {
             return self.requirements_drive(workflow_id);
+        }
+        if crate::devruns::is_run_id(workflow_id) {
+            return self.devrun_drive(workflow_id);
         }
         let Some(mut claim) = DriveClaim::take(self, workflow_id) else {
             // Another thread is driving and will look again (rerun flag); wait for it so the
@@ -3065,7 +3069,10 @@ impl Workflows {
     /// project's checks pinned at the run's base commit, so a confirmed check whose script an
     /// agent changed asks. Only the implement and fix turns declare the pinned checks
     /// ([`Self::implement_policy`]).
-    fn approval_policy(&self, wf: &WorkflowRow) -> Result<tamma_providers::approvals::ReadPolicy> {
+    pub(crate) fn approval_policy(
+        &self,
+        wf: &WorkflowRow,
+    ) -> Result<tamma_providers::approvals::ReadPolicy> {
         let project_checks = match &self.cfg.ports.workspace {
             Some(ws) => existing_checkout(ws, wf)
                 .ok()
@@ -4050,88 +4057,113 @@ impl Workflows {
                 json!({"derived": report.derived, "provider": report.provider, "provider_instance_id": report.provider_instance_id, "model": report.model, "lint": lint_result, "test": outcome, "changed_files": report.changed_files, "summary": report.summary, "passed": passed, "exit_code": outcome.exit_code, "timed_out": outcome.timed_out, "output_tail": output_tail}),
             )
         };
-        // 2. Red: failing tests first.
-        if state.get("red").is_none() {
-            let red = implement(ImplementPhase::Red, None, 0)?;
-            state["red"] = red;
-            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
-        }
-        // 3. Green.
-        if state.get("green").is_none() {
-            let green = implement(ImplementPhase::Green, None, 0)?;
-            state["passed"] = green["passed"].clone();
-            state["last_failure"] = green["output_tail"].clone();
-            state["green"] = green;
-            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
-        }
-        if let Some(feedback) = state
-            .as_object_mut()
-            .and_then(|s| s.remove("pending_review"))
-        {
-            let fix = implement(ImplementPhase::Fix, Some(feedback.clone()), 0)?;
-            let addressed = crate::review_history::addressed_comments(&feedback, &fix["summary"]);
-            state["previous_review"] = feedback;
-            state["passed"] = fix["passed"].clone();
-            state["last_failure"] = fix["output_tail"].clone();
-            let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "model":fix["model"], "verification":fix}));
-            state["fixes"] = json!(fixes);
-            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
-        }
-        // 4. Bounded diagnose → fix → verify loop.
-        while state["passed"] != true {
-            let attempt =
-                u32::try_from(state["fix_attempt"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
-            if attempt >= self.cfg.limits.max_fix_attempts {
-                match self.implement_escalation(wf, stage_id, attempt, &state)? {
-                    Some(step) => return Ok(step),
-                    None => {
-                        state["fix_attempt"] = json!(0);
-                        state["escalations"] =
-                            json!(state["escalations"].as_u64().unwrap_or(0) + 1);
-                        self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
-                        continue;
+        // A code task (or a bug whose cause is unknown) is handed to a test-first coding run
+        // (or a debug run) when one can run here; the stage waits for it, then seals as below.
+        let route = if self.devruns_enabled() {
+            crate::devruns::route_for(&wf.params, true)
+        } else {
+            crate::devruns::DebugRoute::Builtin
+        };
+        if route != crate::devruns::DebugRoute::Builtin {
+            if let Some(step) = self.implement_via_devrun(
+                wf,
+                stage_id,
+                route,
+                &root,
+                &argv,
+                lint.as_ref(),
+                &plan,
+                test_spec.as_ref(),
+                review_round,
+                &mut state,
+            )? {
+                return Ok(step);
+            }
+        } else {
+            // 2. Red: failing tests first.
+            if state.get("red").is_none() {
+                let red = implement(ImplementPhase::Red, None, 0)?;
+                state["red"] = red;
+                self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+            }
+            // 3. Green.
+            if state.get("green").is_none() {
+                let green = implement(ImplementPhase::Green, None, 0)?;
+                state["passed"] = green["passed"].clone();
+                state["last_failure"] = green["output_tail"].clone();
+                state["green"] = green;
+                self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+            }
+            if let Some(feedback) = state
+                .as_object_mut()
+                .and_then(|s| s.remove("pending_review"))
+            {
+                let fix = implement(ImplementPhase::Fix, Some(feedback.clone()), 0)?;
+                let addressed =
+                    crate::review_history::addressed_comments(&feedback, &fix["summary"]);
+                state["previous_review"] = feedback;
+                state["passed"] = fix["passed"].clone();
+                state["last_failure"] = fix["output_tail"].clone();
+                let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
+                fixes.push(json!({"review_id":state["pending_review_id"],"addressedComments":addressed,"passed":fix["passed"],"provider_instance_id":fix["provider_instance_id"], "model":fix["model"], "verification":fix}));
+                state["fixes"] = json!(fixes);
+                self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+            }
+            // 4. Bounded diagnose → fix → verify loop.
+            while state["passed"] != true {
+                let attempt =
+                    u32::try_from(state["fix_attempt"].as_u64().unwrap_or(0)).unwrap_or(u32::MAX);
+                if attempt >= self.cfg.limits.max_fix_attempts {
+                    match self.implement_escalation(wf, stage_id, attempt, &state)? {
+                        Some(step) => return Ok(step),
+                        None => {
+                            state["fix_attempt"] = json!(0);
+                            state["escalations"] =
+                                json!(state["escalations"].as_u64().unwrap_or(0) + 1);
+                            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
+                            continue;
+                        }
                     }
                 }
+                let n = attempt
+                    + 1
+                    + 10 * u32::try_from(state["escalations"].as_u64().unwrap_or(0)).unwrap_or(0);
+                let spec = StageSpec {
+                    stage_id: format!("{stage_id}-diagnose-{n}"),
+                    document_type: DocumentTypeKey::Diagnosis,
+                    role: "debugger".into(),
+                    action: "diagnose-failure".into(),
+                    brief: "Diagnose the failing local test run and rank hypotheses.".into(),
+                    input_stages: vec![plan_stage.to_owned()],
+                    reviewers: 0,
+                    subject: None,
+                    refs: ReferenceSets::default(),
+                };
+                let failure = format!(
+                    "Failing test output: {}",
+                    state["last_failure"].as_str().unwrap_or_default()
+                );
+                let mut ctx = self.stage_ctx(wf, &spec.input_stages, vec![failure])?;
+                ctx.cwd = Some(root.clone());
+                let diagnosis_id = match self.run_stage(&ctx, &spec)? {
+                    StageOutcome::Accepted { document_id } => document_id,
+                    other => return Ok(other.into()),
+                };
+                let diagnosis = self
+                    .read(|c| require_document(c, &diagnosis_id))?
+                    .envelope
+                    .body;
+                let fix = implement(ImplementPhase::Fix, Some(diagnosis), attempt + 1)?;
+                state["passed"] = fix["passed"].clone();
+                state["last_failure"] = fix["output_tail"].clone();
+                state["fix_attempt"] = json!(attempt + 1);
+                let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
+                fixes.push(
+                    json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "model": fix["model"], "verification": fix}),
+                );
+                state["fixes"] = json!(fixes);
+                self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
             }
-            let n = attempt
-                + 1
-                + 10 * u32::try_from(state["escalations"].as_u64().unwrap_or(0)).unwrap_or(0);
-            let spec = StageSpec {
-                stage_id: format!("{stage_id}-diagnose-{n}"),
-                document_type: DocumentTypeKey::Diagnosis,
-                role: "debugger".into(),
-                action: "diagnose-failure".into(),
-                brief: "Diagnose the failing local test run and rank hypotheses.".into(),
-                input_stages: vec![plan_stage.to_owned()],
-                reviewers: 0,
-                subject: None,
-                refs: ReferenceSets::default(),
-            };
-            let failure = format!(
-                "Failing test output: {}",
-                state["last_failure"].as_str().unwrap_or_default()
-            );
-            let mut ctx = self.stage_ctx(wf, &spec.input_stages, vec![failure])?;
-            ctx.cwd = Some(root.clone());
-            let diagnosis_id = match self.run_stage(&ctx, &spec)? {
-                StageOutcome::Accepted { document_id } => document_id,
-                other => return Ok(other.into()),
-            };
-            let diagnosis = self
-                .read(|c| require_document(c, &diagnosis_id))?
-                .envelope
-                .body;
-            let fix = implement(ImplementPhase::Fix, Some(diagnosis), attempt + 1)?;
-            state["passed"] = fix["passed"].clone();
-            state["last_failure"] = fix["output_tail"].clone();
-            state["fix_attempt"] = json!(attempt + 1);
-            let mut fixes = state["fixes"].as_array().cloned().unwrap_or_default();
-            fixes.push(
-                json!({"diagnosis_id": diagnosis_id, "passed": fix["passed"], "provider_instance_id": fix["provider_instance_id"], "model": fix["model"], "verification": fix}),
-            );
-            state["fixes"] = json!(fixes);
-            self.save_stage_state(&wf.workflow_id, stage_id, &state)?;
         }
         // 5. Seal the checkpoint: the exact diff becomes the review subject.
         let sealed = match ws.checkpoint(&checkpoint.checkpoint_id).map_err(git_err)? {
@@ -4146,6 +4178,7 @@ impl Workflows {
         for step in [&state["red"], &state["green"]]
             .into_iter()
             .chain(state["fixes"].as_array().into_iter().flatten())
+            .chain(state["devrun_authors"].as_array().into_iter().flatten())
         {
             // One account that wrote with two models is two authors: neither model reviews.
             if let Some(id) = step["provider_instance_id"].as_str() {
@@ -4247,6 +4280,138 @@ impl Workflows {
             document_id: None,
             output: Some(state),
         })
+    }
+
+    /// The implement stage through a debug or coding run (see [`crate::devruns`]). `Some`: the
+    /// stage waits for the run or ends with it; `None`: the run finished and `state` holds its
+    /// result for sealing.
+    #[allow(clippy::too_many_arguments)]
+    fn implement_via_devrun(
+        &self,
+        wf: &WorkflowRow,
+        stage_id: &str,
+        route: crate::devruns::DebugRoute,
+        root: &std::path::Path,
+        argv: &[String],
+        lint: Option<&Vec<String>>,
+        plan: &Value,
+        test_spec: Option<&Value>,
+        review_round: u64,
+        state: &mut Value,
+    ) -> Result<Option<Step>> {
+        use crate::devruns::{DebugRoute, Kind};
+        let key = if review_round == 0 {
+            "devrun".to_owned()
+        } else {
+            format!("devrun_r{review_round}")
+        };
+        let feedback = state.get("pending_review").cloned();
+        let run_id = match state[&key].as_str() {
+            Some(id) => id.to_owned(),
+            None => {
+                // A review fix round is a coding revision whatever the first route was.
+                let kind = if route == DebugRoute::Debug && review_round == 0 {
+                    Kind::Debug
+                } else {
+                    Kind::Coding
+                };
+                let mut labels = crate::devruns::labels_of(&wf.params);
+                if review_round > 0 {
+                    labels.push(crate::devruns::coding::REVISION_LABEL.into());
+                }
+                let mut request = self
+                    .requirements_brief(wf)?
+                    .or_else(|| wf.params["brief"].as_str().map(str::to_owned))
+                    .or_else(|| wf.params["title"].as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                if !plan.is_null() {
+                    request.push_str(&format!("\n\nAccepted plan:\n{plan}"));
+                }
+                if let Some(spec) = test_spec {
+                    request.push_str(&format!("\n\nTest specification:\n{spec}"));
+                }
+                if let Some(review) = &feedback {
+                    request.push_str(&format!(
+                        "\n\nThe review asked for these changes; make them:\n{review}"
+                    ));
+                }
+                let id = self.devrun_start(&crate::devruns::DevStart {
+                    kind,
+                    project_id: wf.project_id.clone(),
+                    thread_id: None,
+                    work_workflow_id: wf.workflow_id.clone(),
+                    work_stage: stage_id.to_owned(),
+                    parent_run_id: None,
+                    request,
+                    labels,
+                    worktree: root.to_path_buf(),
+                    origin: wf.params["requirements"]["origin"]
+                        .as_str()
+                        .unwrap_or("issue")
+                        .to_owned(),
+                    request_id: Some(wf.workflow_id.clone()),
+                    test_command: Some(argv.to_vec()),
+                    lint_command: lint.cloned(),
+                    base_oid: state["base_oid"].as_str().map(str::to_owned),
+                })?;
+                state[&key] = json!(id);
+                self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+                self.kick_devrun(&id);
+                id
+            }
+        };
+        let run = self.read(|c| crate::devruns::store::load(c, &run_id))?;
+        match run.status.as_str() {
+            "active" => Ok(Some(Step::Waiting {
+                bookmark_id: run_id,
+                kind: "devrun".into(),
+            })),
+            "completed" => {
+                let summary = match crate::devruns::Kind::parse(&run.kind) {
+                    Some(Kind::Debug) => "Debugged to a confirmed root cause, fixed and verified.",
+                    _ => "Written test-first: design notes, failing tests, the change, checks and a self-review.",
+                };
+                state["passed"] = json!(true);
+                state["green"] = json!({"summary": summary, "devrun_id": run_id});
+                // Who wrote the change (the run and its debug hand-offs): the reviewer is
+                // chosen against every one of them.
+                let mut authors = state["devrun_authors"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                for (id, model) in self.read(|c| crate::devruns::authors(c, &run_id))? {
+                    let entry = json!({"provider_instance_id": id, "model": model});
+                    if !authors.contains(&entry) {
+                        authors.push(entry);
+                    }
+                }
+                state["devrun_authors"] = json!(authors);
+                if let Some(feedback) = state
+                    .as_object_mut()
+                    .and_then(|s| s.remove("pending_review"))
+                {
+                    state["previous_review"] = feedback;
+                }
+                self.save_stage_state(&wf.workflow_id, stage_id, state)?;
+                // The run woke this work run: it runs on from here.
+                let now = self.now();
+                self.tx(|tx| {
+                    tx.execute(
+                        "UPDATE workflows SET status = 'running', updated_at = ?2 WHERE workflow_id = ?1 AND status = 'waiting'",
+                        params![wf.workflow_id, now],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(None)
+            }
+            _ => Ok(Some(Step::Rejected {
+                reason: format!(
+                    "The {} run ended without a change ({}).",
+                    run.kind,
+                    run.outcome_code.as_deref().unwrap_or("stopped")
+                ),
+            })),
+        }
     }
 
     /// Fix budget exhausted: typed escalation (a human may grant another round or reject).
