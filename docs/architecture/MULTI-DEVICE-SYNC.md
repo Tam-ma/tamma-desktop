@@ -116,8 +116,9 @@ Rules:
 
 `events.resume` returns only `{seq, type}`, and a snapshot flag past 128 events. Remotes use it as an invalidation signal. They never treat an event as content.
 
-- **Subjects.** For desktop remotes, each event in a page gains a `subject`: `{kind: project|thread|task|workflow|run|worktree, id}`.
-  - Event types come from a closed list. Anything else is dropped before sealing.
+- **Subjects.** For desktop remotes, each event in a page gains a `subject`: `{kind: thread|run|worktree|workflow|project, id}`, the most specific item it names, in that order.
+  - Event types come from a closed list of families: `PROJECT`, `THREAD`, `SUBTHREAD`, `ORC`, `TASK`, `APPROVAL`, `WORKFLOW`, `REQUIREMENTS`, `DEVRUN` and `WORKTREE`. Anything else (computer use, browser, terminal, repository hygiene, unknown types) is dropped before sealing.
+  - A page reports `hasMore` when the home has more events after it; a malformed cursor is refused.
   - Payloads are never forwarded.
 - **Re-fetch.** The remote re-fetches only the affected item with the `read` methods: `thread.messages {after}`, `inbox.list`, `workflow.read`, `project.list`, and so on. Fetches are coalesced to at most 4 per second per item.
 - **Snapshot.** A gap over 128 events, an unknown store or a cursor ahead of the home returns `snapshot: true`. The remote then re-fetches the lists the UI is showing: the project list, the open thread and the inbox.

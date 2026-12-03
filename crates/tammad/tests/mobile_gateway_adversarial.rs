@@ -2058,6 +2058,15 @@ async fn lan_port_in_use_retries_until_free() {
 // Event subscription
 // ------------------------------------------------------------------------------------
 
+/// Appends one event to the host's store, as the host itself would.
+async fn submit_one(h: &mut Harness, event: Value) {
+    h.call(
+        "command.submit",
+        submit_params(CommandId::generate(), json!([event])),
+    )
+    .await;
+}
+
 fn seqs(page: &Value) -> Vec<u64> {
     page["events"]
         .as_array()
@@ -2111,6 +2120,8 @@ async fn event_subscription_resumes_from_after_seq() {
         now,
     )
     .await;
+    // A host-only event (here a pairing invitation) is not for remotes: the push carries no
+    // events, but its cursor moves past it.
     h.call("device.pair.start", json!({})).await;
     let push = ws.next().await.unwrap();
     let Message::Binary(b) = push else {
@@ -2119,17 +2130,42 @@ async fn event_subscription_resumes_from_after_seq() {
     assert_eq!(b[0], 5);
     let update = s.read_reply(&b[1..], now).unwrap()["result"].clone();
     assert_eq!(
-        (update["snapshot"].clone(), update["seq"].clone()),
-        (json!(false), json!(head + 1))
+        (
+            update["snapshot"].clone(),
+            update["events"].clone(),
+            update["seq"].clone(),
+            update["hasMore"].clone()
+        ),
+        (json!(false), json!([]), json!(head + 1), json!(false))
     );
-    assert_eq!(seqs(&update), vec![head + 1]);
-    assert_eq!(update["events"][0]["type"], "REMOTE.INVITATION.CREATED");
+    // A remote-visible event is pushed as a page of only newer sequences.
+    submit_one(&mut h, task_event("t-1", "wf-1")).await;
+    let push = ws.next().await.unwrap();
+    let Message::Binary(b) = push else {
+        panic!("{push:?}")
+    };
+    assert_eq!(b[0], 5);
+    let update = s.read_reply(&b[1..], now).unwrap()["result"].clone();
+    assert_eq!(
+        (update["snapshot"].clone(), update["seq"].clone()),
+        (json!(false), json!(head + 2))
+    );
+    assert_eq!(seqs(&update), vec![head + 2]);
+    assert_eq!(update["events"][0]["type"], "TASK.CREATE.COMPLETED");
+    assert_eq!(
+        update["events"][0]["subject"],
+        json!({"kind": "workflow", "id": "wf-1"})
+    );
+    // An invalidation signal, never content: sequence, type and subject only.
+    let mut keys: Vec<&String> = update["events"][0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(keys, ["seq", "subject", "type"]);
     // Two more events: pushes arrive in order, contiguous, without duplicates, however they are batched.
-    h.call("device.pair.start", json!({})).await;
-    h.call("device.pair.start", json!({})).await;
-    let mut seen = vec![head + 1];
+    submit_one(&mut h, task_event("t-2", "wf-1")).await;
+    submit_one(&mut h, task_event("t-3", "wf-1")).await;
+    let mut seen = vec![head + 2];
     tokio::time::timeout(WAIT, async {
-        while seen.last() != Some(&(head + 3)) {
+        while seen.last() != Some(&(head + 4)) {
             let Message::Binary(b) = ws.next().await.unwrap() else {
                 panic!("not a push")
             };
@@ -2141,7 +2177,7 @@ async fn event_subscription_resumes_from_after_seq() {
     })
     .await
     .unwrap();
-    assert_eq!(seen, vec![head + 1, head + 2, head + 3]);
+    assert_eq!(seen, vec![head + 2, head + 3, head + 4]);
     // A manual resume from the old cursor returns exactly that page (and, being without
     // `subscribe`, cancels the subscription).
     let page = cmd(
@@ -2154,13 +2190,84 @@ async fn event_subscription_resumes_from_after_seq() {
     .await["result"]
         .clone();
     assert_eq!(
-        (seqs(&page), page["snapshot"].clone(), page["seq"].clone()),
         (
-            vec![head + 1, head + 2, head + 3],
+            seqs(&page),
+            page["snapshot"].clone(),
+            page["seq"].clone(),
+            page["hasMore"].clone()
+        ),
+        (
+            vec![head + 2, head + 3, head + 4],
             json!(false),
-            json!(head + 3)
+            json!(head + 4),
+            json!(false)
         )
     );
+    // Local-only and unknown event types never reach a remote; the visible ones around them
+    // keep their subjects.
+    let mixed = [
+        ("COMPUTER_USE.SESSION.STARTED", "threadId", "t-cu"),
+        ("BROWSER.PAGE.OPENED", "threadId", "t-br"),
+        ("TERMINAL.LEASE.GRANTED", "threadId", "t-te"),
+        ("REPO_HYGIENE.SCAN.COMPLETED", "projectId", "p-rh"),
+        ("SOMETHING.NEW.HAPPENED", "projectId", "p-new"),
+        ("THREAD.MESSAGE.APPENDED", "threadId", "t-ok"),
+        ("WORKTREE.CREATE.SUCCEEDED", "worktreeId", "wt-ok"),
+    ];
+    for (event_type, tag, id) in mixed {
+        submit_one(
+            &mut h,
+            json!({"type": event_type, "payload": {}, "tags": [{"key": tag, "value": id}]}),
+        )
+        .await;
+    }
+    let page = cmd(
+        &mut ws,
+        &mut s,
+        "events.resume",
+        json!({"storeId": cursor["storeId"], "after_seq": head + 4}),
+        now,
+    )
+    .await["result"]
+        .clone();
+    let listed: Vec<(Value, Value)> = page["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| (e["type"].clone(), e["subject"].clone()))
+        .collect();
+    assert_eq!(
+        listed,
+        vec![
+            (
+                json!("THREAD.MESSAGE.APPENDED"),
+                json!({"kind": "thread", "id": "t-ok"})
+            ),
+            (
+                json!("WORKTREE.CREATE.SUCCEEDED"),
+                json!({"kind": "worktree", "id": "wt-ok"})
+            ),
+        ]
+    );
+    assert_eq!(seqs(&page), vec![head + 10, head + 11]);
+    assert_eq!(page["seq"], json!(head + 11));
+    let last = head + 11;
+    // A malformed cursor is refused, never read as "from the start".
+    for bad in [json!("soon"), json!(-1), json!(1.5), json!("")] {
+        assert_eq!(
+            wire_cmd(
+                &mut ws,
+                &mut s,
+                "events.resume",
+                json!({"storeId": cursor["storeId"], "after_seq": bad}),
+                now,
+            )
+            .await
+            .unwrap_err(),
+            "SAQR.INVALID_PARAMS",
+            "{bad}"
+        );
+    }
     // Cursor ahead or an unknown store → a snapshot at the current head.
     for params in [
         json!({"storeId": cursor["storeId"], "after_seq": head + 100}),
@@ -2177,7 +2284,7 @@ async fn event_subscription_resumes_from_after_seq() {
             (
                 json!(true),
                 json!([]),
-                json!(head + 3),
+                json!(last),
                 cursor["storeId"].clone()
             ),
             "{params}"
@@ -2189,14 +2296,14 @@ async fn event_subscription_resumes_from_after_seq() {
         &mut ws,
         &mut s,
         "events.resume",
-        json!({"storeId": cursor["storeId"], "after_seq": head + 3, "subscribe": true}),
+        json!({"storeId": cursor["storeId"], "after_seq": last, "subscribe": true}),
         now,
     )
     .await["result"]
         .clone();
     assert_eq!(
         (resub["snapshot"].clone(), resub["seq"].clone()),
-        (json!(false), json!(head + 3))
+        (json!(false), json!(last))
     );
     let batch: Vec<Value> = (0..130)
         .map(|i| task_event(&format!("gap-{i}"), "wf-gap"))
@@ -2217,7 +2324,7 @@ async fn event_subscription_resumes_from_after_seq() {
             pushed["events"].clone(),
             pushed["seq"].clone()
         ),
-        (json!(true), json!([]), json!(head + 133))
+        (json!(true), json!([]), json!(last + 130))
     );
     let polled = cmd(
         &mut ws,
@@ -2234,7 +2341,7 @@ async fn event_subscription_resumes_from_after_seq() {
             polled["events"].clone(),
             polled["seq"].clone()
         ),
-        (json!(true), json!([]), json!(head + 133))
+        (json!(true), json!([]), json!(last + 130))
     );
     // Unsubscribing stops the pushes; the session keeps answering.
     cmd(
