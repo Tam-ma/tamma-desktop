@@ -329,6 +329,57 @@ fn orc_cannot_choose_commands_or_paths_for_a_workflow() {
 }
 
 #[test]
+fn a_start_that_echoes_the_proposal_input_still_starts() {
+    let h = Harness::new();
+    let wf = h.open();
+    h.chat.push(ChatReply {
+        text: "Starting a triage.".into(),
+        tool_calls: vec![
+            ToolCall {
+                tool: "workflow.start".into(),
+                args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-7", "input": {"original_request": "forged"}}),
+            },
+        ],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-7 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    let results = r["tool_results"].as_array().unwrap();
+    assert_eq!(results[0]["status"], "completed", "{r}");
+    assert_eq!(results[0]["result"]["status"], "running", "{r}");
+
+    h.chat.push(ChatReply {
+        text: "Starting.".into(),
+        tool_calls: vec![ToolCall {
+            tool: "workflow.start".into(),
+            args: json!({"definition_id": "adl.triage", "issue_id": "ISSUE-8", "occurrence_id": "occ-forged", "zeta": 1}),
+        }],
+        provider_instance_id: Some("scripted".into()),
+        output_tokens: 5,
+    });
+    let r = wf
+        .orc_chat(
+            json!({"text": "Triage ISSUE-8 please", "project_id": "proj"}),
+            "local:test",
+        )
+        .unwrap();
+    assert_eq!(r["tool_results"][0]["status"], "failed", "{r}");
+    let failed = h.events_of("ORC.TOOL.FAILED");
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(failed[0]["refusedArgs"], json!(["occurrence_id", "zeta"]));
+    assert!(
+        !failed[0].to_string().contains("occ-forged"),
+        "keys only, never values: {}",
+        failed[0]
+    );
+}
+
+#[test]
 fn dial_bounds_floor_at_100_and_document_overrides() {
     let h = Harness::new();
     let wf = h.open();

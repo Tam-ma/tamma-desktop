@@ -502,9 +502,8 @@ const ORC_START_FIELDS: &[&str] = &[
     "lint_command",
 ];
 
-/// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
-/// [`ORC_START_FIELDS`] (an explicit failure the model can see, not a silent drop).
-fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) -> Result<Value> {
+/// Maps the shapes the model echoes back from earlier proposals onto [`ORC_START_FIELDS`].
+fn normalize_start_args(args: &Value) -> Value {
     let mut normalized = args.clone();
     if let Some(fields) = normalized.as_object_mut() {
         if let Some(request) = fields.remove("request") {
@@ -516,18 +515,43 @@ fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) 
         // The daemon binds the current project and governs the start proposal.
         fields.remove("project");
         fields.remove("requires_approval");
+        // `input` is the daemon's own field (start proposals show it), so a model copying a
+        // proposal sends it back. Its `original_request` always comes from the chat text; only
+        // a proposed lint command is kept, and it is validated like a top-level one.
+        if let Some(input) = fields.remove("input") {
+            if let Some(lint) = input.get("lint_command") {
+                fields.entry("lint_command").or_insert_with(|| lint.clone());
+            }
+        }
     }
-    let args = &normalized;
-    let Some(obj) = args.as_object() else {
-        return Err(WorkflowError::invalid("`workflow.start` takes an object"));
-    };
-    let mut refused: Vec<&str> = obj
-        .keys()
-        .map(String::as_str)
-        .filter(|k| !ORC_START_FIELDS.contains(k))
+    normalized
+}
+
+/// Argument keys `workflow.start` refuses, sorted. Key names only, redacted and capped, so the
+/// failure event can show a schema mismatch without carrying model-chosen values.
+fn refused_start_keys(normalized: &Value) -> Vec<String> {
+    let mut refused: Vec<String> = normalized
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .filter(|k| !ORC_START_FIELDS.contains(&k.as_str()))
+        .take(16)
+        .map(|k| tamma_core::redact::redact_known_tokens(&k.chars().take(64).collect::<String>()))
         .collect();
+    refused.sort_unstable();
+    refused
+}
+
+/// Builds the `workflow.start` params for an orc tool call, rejecting any field outside
+/// [`ORC_START_FIELDS`] (an explicit failure the model can see, not a silent drop).
+fn orc_start_args(args: &Value, project: &str, root: Option<&(String, String)>) -> Result<Value> {
+    let normalized = normalize_start_args(args);
+    let args = &normalized;
+    if !args.is_object() {
+        return Err(WorkflowError::invalid("`workflow.start` takes an object"));
+    }
+    let refused = refused_start_keys(args);
     if !refused.is_empty() {
-        refused.sort_unstable();
         return Err(WorkflowError::invalid(format!(
             "Tamma cannot set {} on `workflow.start` (allowed: {})",
             refused.join(", "),
@@ -1179,7 +1203,10 @@ impl Workflows {
                         }
                     }
                 }
-                Err(e) => Err(e),
+                Err(e) => {
+                    let refused = refused_start_keys(&normalize_start_args(&args));
+                    return json!({"tool":name,"status":"failed","reason":e.message,"refused_args":refused});
+                }
             },
             "workflow.cancel" => self
                 .own_row("workflows", "workflow_id", &args, project)
@@ -1690,7 +1717,7 @@ impl Workflows {
                         body: json!({"tool":r["tool"], "status":r["status"], "workflow_id":r["result"]["workflow_id"], "reason":r["reason"]}),
                         correlation_id: command_id, causation_id: Some(&message_id),
                     }, &self.now())?;
-                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"]}))
+                    ev(ty, json!({"orcId": orc_id, "projectId": project, "tool": r["tool"], "messageId": message_id, "reason": r["reason"], "actionKey": r["action_key"], "proposalId": r["proposal_id"], "proposal":r["proposal"], "flowTitle":r["flow_title"], "workflowId":r["result"]["workflow_id"], "refusedArgs":r["refused_args"]}))
                         .tag("projectId", &project)
                         .tag("orcId", &orc_id)
                         .emit(tx)
