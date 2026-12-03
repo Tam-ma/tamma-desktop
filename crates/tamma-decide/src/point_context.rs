@@ -112,6 +112,11 @@ impl PointContext {
     pub fn p4(mode: ContextMode, tool: &str, input: &Value) -> Option<Self> {
         Self::build(mode, |c| {
             c.piece("tool", tool, TOOL_CAP, Keep::Head);
+            // Serialized JSON escapes quotes and newlines (`\"password\"`, `.env\ncargo`), so
+            // every raw string in the arguments is checked on its own as well.
+            if sensitive_leaf(input) {
+                return;
+            }
             let command = match input.get("command").and_then(Value::as_str) {
                 Some(command) => command.to_owned(),
                 None if input.is_null() => String::new(),
@@ -230,10 +235,38 @@ impl PointContext {
     }
 }
 
-/// One piece of text as it may be sent: redacted, with control characters replaced, cut to
+/// Whether any raw string in `value` (keys included) names or quotes a secret, checked the
+/// way [`clean`] checks a piece: ANSI escapes removed and known tokens redacted first.
+fn sensitive_leaf(value: &Value) -> bool {
+    let sensitive = |text: &str| {
+        let text = tamma_core::redact::redact_known_tokens(&strip_ansi(text));
+        crate::reasoning::check_sensitive(&text).is_err()
+    };
+    match value {
+        Value::String(text) => sensitive(text),
+        Value::Array(items) => items.iter().any(sensitive_leaf),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, v)| sensitive(key) || sensitive_leaf(v)),
+        _ => false,
+    }
+}
+
+/// Removes ANSI escape sequences (colours, cursor moves, terminal titles), so `\x1b[31m` can
+/// never glue itself to a token or a file name and hide it from the checks.
+fn strip_ansi(text: &str) -> std::borrow::Cow<'_, str> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
+            .expect("static regex")
+    })
+    .replace_all(text, "")
+}
+
+/// One piece of text as it may be sent: ANSI escapes removed, redacted, with control characters replaced, cut to
 /// `cap` bytes, and dropped (`None`) when it is empty or names or quotes a secret.
 fn clean(text: &str, cap: usize, keep: Keep) -> Option<String> {
-    let redacted = tamma_core::redact::redact_known_tokens(text);
+    let redacted = tamma_core::redact::redact_known_tokens(&strip_ansi(text));
     let plain: String = redacted
         .chars()
         .map(|c| {
@@ -420,6 +453,9 @@ mod tests {
         assert_eq!(ctx.get("log"), None);
         assert_eq!(ctx.get("failure"), Some("tool_error: read failed"));
         // Templates and public keys are not secret files.
+        let ctx = PointContext::p4(FULL, "Bash", &json!({"command": "cat .env.example"})).unwrap();
+        assert_eq!(ctx.get("command"), Some("cat .env.example"));
+        // Copying a template onto a real secret file names one.
         let ctx = PointContext::p4(
             FULL,
             "Bash",
@@ -468,9 +504,136 @@ mod tests {
 
     #[test]
     fn control_characters_never_reach_the_wire_and_debug_shows_no_text() {
-        let ctx = PointContext::p7(FULL, "done\u{1b}[31m red\u{0}").unwrap();
-        assert_eq!(ctx.get("summary"), Some("done [31m red"));
+        // ANSI colours and terminal titles go whole; other control characters become spaces.
+        let ctx =
+            PointContext::p7(FULL, "done \u{1b}[31mred\u{1b}[0m\u{1b}]0;title\u{7}\u{0}").unwrap();
+        assert_eq!(ctx.get("summary"), Some("done red"));
         let shown = format!("{ctx:?}");
         assert!(shown.contains("summary") && !shown.contains("red"));
+    }
+
+    /// Wraps `text` in an ANSI colour, as terminal output does.
+    fn coloured(text: &str) -> String {
+        format!("build output \u{1b}[31m{text}\u{1b}[0m done")
+    }
+
+    #[test]
+    fn ansi_colours_never_hide_a_token_or_a_secret_file() {
+        // Assembled at runtime so the source holds no token-shaped literal.
+        let gh = format!("{}_{}", "ghp", "x1".repeat(18));
+        let ant = format!("{}-ant-{}", "sk", "api03-".to_owned() + &"x1".repeat(24));
+        let bearer = format!("{} {}", "Bearer", "abcdefgh12345678");
+        // Rows by index, never by value.
+        for (n, token) in [gh.as_str(), ant.as_str(), bearer.as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            let ctx = PointContext::p6(FULL, "build failed", &coloured(token));
+            let log = ctx.as_ref().and_then(|c| c.get("log")).unwrap_or_default();
+            assert!(!log.contains(token), "token row #{n}");
+            assert!(!log.contains('\u{1b}'), "token row #{n}");
+        }
+        let ts = format!("{}_{}", "ts", "live_abcd1234567890");
+        for (n, secret) in [ts.as_str(), ".env.local", "id_rsa", ".ssh/config"]
+            .into_iter()
+            .enumerate()
+        {
+            let ctx = PointContext::p6(FULL, "build failed", &coloured(secret)).unwrap();
+            assert_eq!(ctx.get("log"), None, "secret row #{n}");
+        }
+    }
+
+    #[test]
+    fn json_escaped_tool_arguments_are_checked_raw() {
+        // A file write whose content is JSON with a password.
+        let secret = format!("{}_{}", "my_secret", "pass");
+        let write = json!({"file_path": "config.json",
+            "content": format!("{{\"password\": \"{secret}\"}}")});
+        // An edit whose old text sources `.env` on its own line.
+        let edit = json!({"file_path": "Makefile", "old_string": "source .env\ncargo run",
+            "new_string": "cargo run"});
+        let single = json!({"command": format!("curl -d \"{{'password': '{secret}'}}\" x")});
+        let escaped =
+            json!({"command": format!("curl -d \"{{\\\"password\\\": \\\"{secret}\\\"}}\" x")});
+        for (n, (tool, input)) in [
+            ("Write", write),
+            ("Edit", edit),
+            ("Bash", single),
+            ("Bash", escaped),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = PointContext::p4(FULL, tool, &input).unwrap();
+            assert_eq!(ctx.get("command"), None, "row #{n}");
+            assert_eq!(ctx.get("tool"), Some(tool), "row #{n}");
+        }
+        // Ordinary arguments still go.
+        let ctx = PointContext::p4(
+            FULL,
+            "Edit",
+            &json!({"file_path": "src/a.rs",
+            "old_string": "let x = 1;\nlet y = 2;"}),
+        )
+        .unwrap();
+        assert!(ctx.get("command").unwrap().contains("src/a.rs"));
+    }
+
+    #[test]
+    fn shell_operators_and_url_queries_never_hide_a_secret_file() {
+        for (n, command) in [
+            "cat .env&&echo ok",
+            "cat id_rsa&",
+            "cat server.pem&",
+            "cat .env#note",
+            "cat .env*",
+            "curl https://example.test/get?file=.env&x=1",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = PointContext::p4(FULL, "Bash", &json!({"command": command})).unwrap();
+            assert_eq!(ctx.get("command"), None, "row #{n}");
+        }
+        // Globs over secret folders still match; ordinary operators still pass.
+        let ctx = PointContext::p4(FULL, "Bash", &json!({"command": "ls ~/.kube/*"})).unwrap();
+        assert_eq!(ctx.get("command"), None);
+        let ok = "cargo build && cargo test # all";
+        let ctx = PointContext::p4(FULL, "Bash", &json!({"command": ok})).unwrap();
+        assert_eq!(ctx.get("command"), Some(ok));
+    }
+
+    #[test]
+    fn url_passwords_and_authorization_headers_are_never_sent() {
+        let pw = format!("{}{}", "s3cr3t", "Pass");
+        let short = format!("{}{}", "abc", "12345");
+        let basic = format!("{}{}", "dXNl", "cjox");
+        let apikey = format!("{}_{}", "my_secret", "99");
+        for (n, command) in [
+            format!("psql postgres://admin:{pw}@db.internal:5432/prod"),
+            format!("redis-cli -u redis://:{pw}@10.0.0.5:6379"),
+            format!("git clone https://alice:{pw}@github.com/org/repo.git"),
+            format!("curl -H \"Authorization: Basic {basic}\" x"),
+            format!("curl -H \"Authorization: Bearer {short}\" x"),
+            format!("curl -H \"Authorization: apikey {apikey}\" x"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = PointContext::p4(FULL, "Bash", &json!({"command": command})).unwrap();
+            assert_eq!(ctx.get("command"), None, "row #{n}");
+        }
+        // A URL without a password, and wording about headers, still go.
+        for (n, ok) in [
+            "git clone https://github.com/org/repo.git",
+            "ssh git@github.com",
+            "the Authorization header is missing",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let ctx = PointContext::p4(FULL, "Bash", &json!({"command": ok})).unwrap();
+            assert_eq!(ctx.get("command"), Some(ok), "ok row #{n}");
+        }
     }
 }

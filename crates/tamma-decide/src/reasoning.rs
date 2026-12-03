@@ -162,23 +162,34 @@ fn opaque_value(raw: &str) -> bool {
         || v.chars().skip(1).any(|c| c.is_ascii_uppercase())
 }
 
-/// Credential values in prose: `Bearer <token>`, `api_key=<value>`, `"secret": "<value>"`,
-/// `token: <non-word>`. Ordinary wording ("basic approach", "token rotation",
-/// "missing password: ask?") is not a credential.
+/// Credential values in prose: `Bearer <token>`, `api_key=<value>`, `"secret": "<value>"`
+/// (also with `\"` or `'` quotes, as in JSON inside JSON), `token: <non-word>`, a password in
+/// a URL (`scheme://user:pass@host`), and an `Authorization:` header with a value. Ordinary
+/// wording ("basic approach", "token rotation", "missing password: ask?") is not a credential.
 fn credential_value(text: &str) -> bool {
-    static RE: OnceLock<[Regex; 4]> = OnceLock::new();
-    let [auth, assign, quoted, colon] = RE.get_or_init(|| {
+    static RE: OnceLock<[Regex; 6]> = OnceLock::new();
+    let [auth, assign, quoted, colon, userinfo, header] = RE.get_or_init(|| {
         const KEY: &str = r"[\w-]*(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|credential|private[_-]?key)[\w-]*";
+        // An optional quote, escaped or not: `"`, `\"` or `'`.
+        const Q: &str = r#"(?:\\?["'])"#;
         [
-            Regex::new(r"(?i)\b(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{12,})"),
-            Regex::new(&format!(r"(?i)\b{KEY}\s*=\s*\S")),
-            Regex::new(&format!(r#"(?i)"{KEY}"\s*:\s*""#)),
-            Regex::new(&format!(r"(?i)\b{KEY}\s*:\s*(\S+)")),
+            Regex::new(r"(?i)\b(?:bearer|basic|token)\s+([A-Za-z0-9._~+/=-]{8,})"),
+            Regex::new(&format!(r"(?i)\b{KEY}{Q}?\s*=\s*\S")),
+            Regex::new(&format!(r"(?i){Q}{KEY}{Q}\s*:\s*{Q}")),
+            Regex::new(&format!(r#"(?i)\b{KEY}{Q}?\s*:\s*{Q}?([^\s\\"']+)"#)),
+            Regex::new(r"://[^/\s@]*:[^/\s@]+@"),
+            Regex::new(&format!(r"(?i)\bauthorization{Q}?\s*:\s*\S+\s+(\S+)")),
         ]
         .map(|r| r.expect("static regex"))
     });
     assign.is_match(text)
         || quoted.is_match(text)
+        || userinfo.is_match(text)
+        || header.captures_iter(text).any(|c| {
+            !c[1]
+                .trim_start_matches(['"', '\'', '\\'])
+                .starts_with("[REDACTED]")
+        })
         || [auth, colon]
             .iter()
             .any(|re| re.captures_iter(text).any(|c| opaque_value(&c[1])))
@@ -225,9 +236,14 @@ pub(crate) fn check_sensitive(text: &str) -> Result<String, ReasoningError> {
     if credential_value(text) || text.contains("-----BEGIN ") || typesafe_key.is_match(text) {
         return Err(ReasoningError::Sensitive("credential"));
     }
+    // Shell operators (`&&`, `&`, `#`) and URL query separators (`?`, `&`, `=`) split words
+    // too, so `cat .env&&ls` or `?file=.env&x=1` still name `.env`.
     let names_secret = text
-        .split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;|=".contains(c))
-        .map(|w| path_candidate(w.trim_end_matches(['.', ':', '!', '?'])))
+        .split(|c: char| c.is_whitespace() || "\"'`()[]{}<>,;|=&#?".contains(c))
+        .map(|w| w.trim_end_matches(['.', ':', '!']))
+        // A trailing glob (`.env*`) is checked without it too; `.docker/*` keeps its own.
+        .flat_map(|w| [w, w.trim_end_matches('*')])
+        .map(path_candidate)
         .filter(|w| {
             w.contains(['/', '.']) || BARE_SECRET_NAMES.contains(&w.to_ascii_lowercase().as_str())
         })
@@ -736,6 +752,29 @@ mod tests {
                     .map_err(|e| e.code()),
                 Err("jev.sensitive"),
                 "row #{n}"
+            );
+        }
+        // The shared checks also catch shell operators, escaped JSON, URL passwords and
+        // Authorization headers; rows by index.
+        let pw = format!("{}{}", "s3cr3t", "Pass");
+        let short = format!("{}{}", "abc", "12345");
+        for (n, text) in [
+            "Did cat .env&&ls work?".to_owned(),
+            "Was ?file=.env&x=1 the request?".to_owned(),
+            format!("The body was {{\\\"password\\\": \\\"{pw}\\\"}}; resend?"),
+            format!("The body was {{'password': '{pw}'}}; resend?"),
+            format!("Connect with postgres://admin:{pw}@db.internal:5432/prod?"),
+            format!("Send Authorization: Bearer {short} again?"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(
+                full(json!({"question": "Go on?", "context": text}))
+                    .map(|_| ())
+                    .map_err(|e| e.code()),
+                Err("jev.sensitive"),
+                "shared row #{n}"
             );
         }
         // Templates and public keys are not secret.
