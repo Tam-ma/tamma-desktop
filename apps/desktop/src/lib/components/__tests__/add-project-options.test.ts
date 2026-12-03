@@ -39,6 +39,8 @@ function resetDaemon(live = true): void {
 let existing: Set<string>;
 /** Resolves a running clone (tests control when git "finishes"). */
 let finishClone: ((outcome: "ok" | "cancelled") => void) | null;
+/** When set, `git init` is refused with this code. */
+let refuseGitInit: string | null = null;
 
 const NAME_ERRORS: [RegExp, string][] = [[/[/\\]/, "PROJECT.NAME_SEPARATOR"], [/\.\./, "PROJECT.NAME_DOTS"], [/^con$/i, "PROJECT.NAME_RESERVED"]];
 
@@ -80,8 +82,11 @@ function fakeHost() {
       case "project_add": {
         const path = op.path ?? "";
         const name = path.split("/").pop() ?? path;
-        return { project_id: `p-${name}`, name, path };
+        return { project_id: `p-${name}`, name, path, git: false };
       }
+      case "project_git_init":
+        if (refuseGitInit) throw new TransportError(refuseGitInit, "refused");
+        return { project_id: op.project_id, git: true, branch: "main", git_identity_warning: null };
       case "connector_account_list":
         return { accounts: [
           { account_id: "gh1", kind: "github", host: "github.com", principal: { login: "octo" }, status: "active" },
@@ -107,6 +112,8 @@ describe("Add project options", () => {
     i18n.setLocale("en");
     existing = new Set(["taken"]);
     finishClone = null;
+    refuseGitInit = null;
+    ui.notice = null;
   });
   afterEach(() => {
     cleanup();
@@ -141,6 +148,55 @@ describe("Add project options", () => {
       await waitFor(() => expect(daemon.state.activeProjectId).toBe("p-shop"));
       expect(ondone).toHaveBeenCalled();
       expect(field).toHaveValue("");
+    });
+
+    it("makes a plain folder unless Make it a Git repo is ticked", async () => {
+      const { call } = fakeHost();
+      render(AddProjectPrompt, { props: { initial: "new" } });
+      const box = screen.getByTestId("add-project-new-git");
+      expect(box).toHaveAccessibleName(en["project.git.init.option"]);
+      expect(box).not.toBeChecked();
+      await userEvent.type(screen.getByTestId("add-project-new-name"), "plain");
+      await userEvent.click(screen.getByTestId("add-project-new-submit"));
+      await waitFor(() => expect(call).toHaveBeenCalledWith({ op: "project_add", path: `${ROOT}/plain` }));
+      expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ op: "project_git_init" }));
+      await waitFor(() => expect(daemon.state.projects.find((p) => p.id === "p-plain")?.git).toBe(false));
+    });
+
+    it("runs git init in the new folder, once added, when Make it a Git repo is ticked", async () => {
+      const { request, call } = fakeHost();
+      const ondone = vi.fn();
+      render(AddProjectPrompt, { props: { initial: "new", ondone } });
+      await userEvent.type(screen.getByTestId("add-project-new-name"), "shop");
+      await userEvent.click(screen.getByTestId("add-project-new-git"));
+      await userEvent.click(screen.getByTestId("add-project-new-submit"));
+      await waitFor(() => expect(call).toHaveBeenCalledWith({ op: "project_git_init", project_id: "p-shop" }));
+      // The folder is made plain by the native host, added, then made a repository.
+      expect(request).toHaveBeenCalledWith("project_create", { name: "shop" });
+      const order = call.mock.calls.map(([op]) => op.op).filter((o) => o === "project_add" || o === "project_git_init");
+      expect(order).toEqual(["project_add", "project_git_init"]);
+      await waitFor(() => expect(ondone).toHaveBeenCalled());
+      const project = daemon.state.projects.find((p) => p.id === "p-shop");
+      expect(project?.git).toBe(true);
+      expect(project?.branch).toBe("main");
+    });
+
+    it("keeps the project added and says why when git init is refused", async () => {
+      fakeHost();
+      refuseGitInit = "PROJECT.INSIDE_REPOSITORY";
+      const ondone = vi.fn();
+      render(AddProjectPrompt, { props: { initial: "new", ondone } });
+      await userEvent.type(screen.getByTestId("add-project-new-name"), "inner");
+      await userEvent.click(screen.getByTestId("add-project-new-git"));
+      await userEvent.click(screen.getByTestId("add-project-new-submit"));
+      await waitFor(() => expect(ondone).toHaveBeenCalled());
+      expect(ui.notice).toEqual({
+        level: "error",
+        message: en["project.git.init.addedWithoutGit"].replace("{reason}", en["project.git.error.insideRepo"]),
+      });
+      expect(daemon.state.projects.find((p) => p.id === "p-inner")?.git).toBe(false);
+      expect(ar["project.git.init.option"]).toBeTruthy();
+      expect(ar["project.git.error.insideRepo"]).toBeTruthy();
     });
 
     it.each([
@@ -399,6 +455,7 @@ describe("Add project targets (the computer each option runs on)", () => {
       previewNew: async (name) => ({ path: `/srv/other/Code/${name}` }),
       previewClone: async (url) => ({ path: `/srv/other/Code/${url.split("/").pop()?.replace(/\.git$/, "")}` }),
       create: async (name) => { steps.push(`create ${name}`); return { path: `/srv/other/Code/${name}` }; },
+      initGit: async (projectId) => { steps.push(`initGit ${projectId}`); return null; },
       clone: async (url) => { steps.push(`clone ${url}`); return { path: "/srv/other/Code/shop" }; },
       cancelClone: async () => true,
       cloneHosts: async () => [{ accountId: "gh-other", kind: "github", host: "github.com", label: "GitHub · other" }],

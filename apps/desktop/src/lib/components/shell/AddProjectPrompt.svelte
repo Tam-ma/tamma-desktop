@@ -117,6 +117,8 @@
 
   // -- New project
   let name = $state("");
+  /** "Make it a Git repo": off unless the person ticks it (Tamma never makes one on its own). */
+  let makeGit = $state(false);
   const nameKey = $derived(name.trim() ? projectNameError(name) : null);
   $effect(() => {
     if (option !== "new") return;
@@ -135,7 +137,10 @@
     busy = true;
     error = "";
     try {
-      if (finish(await createNewProject(name, target))) name = "";
+      if (finish(await createNewProject(name, target, { git: makeGit }))) {
+        name = "";
+        makeGit = false;
+      }
     } finally {
       busy = false;
     }
@@ -318,6 +323,12 @@
       {:else if preview}
         <p id="{uid}-preview" class="truncate text-xs text-muted" data-testid="add-project-new-preview">{i18n.t("project.new.preview", { path: preview })}</p>
       {/if}
+      <label class="mt-1 flex items-center gap-2 text-xs">
+        <input type="checkbox" bind:checked={makeGit} disabled={!daemon.isLive || busy}
+          aria-describedby="{uid}-git-hint" data-testid="add-project-new-git" />
+        <span>{i18n.t("project.git.init.option")}</span>
+      </label>
+      <p id="{uid}-git-hint" class="text-xs text-faint">{i18n.t("project.git.init.optionHint")}</p>
     </form>
   {:else if option === "url"}
     <form class="flex w-full max-w-md flex-col gap-1" onsubmit={cloneUrl} data-testid="add-project-url-form">

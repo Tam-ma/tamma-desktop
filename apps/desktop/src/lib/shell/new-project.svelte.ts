@@ -38,6 +38,12 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   "PROJECT.PATH_EMPTY": "project.path.empty",
   "PROJECT.PATH_RELATIVE": "project.path.relative",
   "PROJECT.PATH_INVALID": "project.path.invalid",
+  // `git init` ("Make it a Git repo"): Tamma's refusals.
+  "PROJECT.ALREADY_GIT": "project.git.error.already",
+  "PROJECT.INSIDE_REPOSITORY": "project.git.error.insideRepo",
+  "PROJECT.GIT_INIT_FAILED": "project.git.error.init",
+  "PROJECT.FOLDER_REFUSED": "project.add.folderRefused",
+  "PROJECT.GIT_UNREADABLE": "project.add.gitUnreadable",
   "GIT.CLONE_TIMEOUT": "project.git.error.timeout",
   "GIT.NOT_FOUND": "project.git.error.notFound",
   "GIT.AUTH": "project.git.error.auth",
@@ -174,22 +180,44 @@ export type AddOutcome =
   | { kind: "error"; message: string };
 
 /** Registers the folder the target just made; a refusal says the folder is there but not added. */
-async function addMade(target: AddProjectTarget, path: string): Promise<AddOutcome> {
-  const { added, notice } = await target.addFolder(path);
-  if (added) return notice ? { kind: "added", notice } : { kind: "added" };
-  const reason = notice?.message ?? i18n.t("project.add.notConnected");
-  return { kind: "error", message: i18n.t("project.add.madeNotAdded", { path, reason }) };
+async function addMade(target: AddProjectTarget, path: string, git = false): Promise<AddOutcome> {
+  const { added, projectId, notice } = await target.addFolder(path);
+  if (!added) {
+    const reason = notice?.message ?? i18n.t("project.add.notConnected");
+    return { kind: "error", message: i18n.t("project.add.madeNotAdded", { path, reason }) };
+  }
+  if (git && projectId) {
+    // The person asked for a Git repository: `git init` in the folder just added. A refusal
+    // leaves the project added (as a folder without Git) and says why.
+    try {
+      const warning = await target.initGit(projectId);
+      if (warning) return { kind: "added", notice: { level: "info", message: warning } };
+    } catch (error) {
+      const reason = addProjectError(error);
+      return { kind: "added", notice: { level: "error", message: i18n.t("project.git.init.addedWithoutGit", { reason }) } };
+    }
+  }
+  return notice ? { kind: "added", notice } : { kind: "added" };
 }
 
-/** Makes the plain empty folder `<root>/<name>` on the target (no Git), then adds it like a typed folder. */
-export async function createNewProject(name: string, target: AddProjectTarget = thisComputer): Promise<AddOutcome> {
+/** What New project makes besides the folder. */
+export interface NewProjectOptions {
+  /** "Make it a Git repo": `git init` in the new folder once it is added. Off unless chosen. */
+  git?: boolean;
+}
+
+/**
+ * Makes the plain empty folder `<root>/<name>` on the target, then adds it like a typed folder.
+ * Only with `git` (the person's choice) is it then made a Git repository.
+ */
+export async function createNewProject(name: string, target: AddProjectTarget = thisComputer, options: NewProjectOptions = {}): Promise<AddOutcome> {
   let path: string;
   try {
     ({ path } = await target.create(name));
   } catch (error) {
     return { kind: "error", message: addProjectError(error) };
   }
-  return addMade(target, path);
+  return addMade(target, path, options.git === true);
 }
 
 /** Clones a Git URL into `<root>/<name>` on the target, then adds it like a typed folder. */

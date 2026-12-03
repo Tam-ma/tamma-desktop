@@ -57,7 +57,7 @@ describe("no raw JSON-RPC codes in UI errors", () => {
     }
     // A folder without Git is added like any other: no error, no notice.
     vi.spyOn(daemon, "call").mockResolvedValueOnce({ project_id: "p-notes", name: "notes", path: "/srv/work/notes", git_identity_warning: null });
-    expect(await addPathResult("/srv/work/notes")).toEqual({ added: true });
+    expect(await addPathResult("/srv/work/notes")).toEqual({ added: true, projectId: "p-notes" });
     vi.restoreAllMocks();
   });
 });

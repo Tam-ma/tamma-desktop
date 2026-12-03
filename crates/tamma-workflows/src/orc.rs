@@ -542,6 +542,32 @@ fn project_status(conn: &Connection, project_id: &str) -> Result<Value> {
 }
 
 /// `(name, governing action key, kind, description)`.
+/// `git.init`'s key: a `project_create` with `git` is decided on it as well.
+const GIT_INIT_KEY: &str = "tool:git.init";
+
+/// The action keys a tool call is decided on: the tool's own, plus `git.init` for a
+/// `project_create` that asks for a Git repository.
+pub(crate) fn action_keys(
+    name: &str,
+    own: Option<&'static str>,
+    args: &Value,
+) -> Vec<&'static str> {
+    let mut keys: Vec<&'static str> = own.into_iter().collect();
+    if name == "project_create" && args.get("git") == Some(&Value::Bool(true)) {
+        keys.push(GIT_INIT_KEY);
+    }
+    keys
+}
+
+/// How strict a decision is: run, ask the person, refuse.
+fn strictness(d: &Decision) -> u8 {
+    match d {
+        Decision::Automated => 0,
+        Decision::Human => 1,
+        Decision::Denied => 2,
+    }
+}
+
 const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
     (
         "workflow.list",
@@ -614,7 +640,7 @@ const TOOLS: &[(&str, Option<&str>, &str, &str)] = &[
         "project_create",
         Some("tool:project.create"),
         "mutation",
-        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes an empty folder named title next to the other projects. It is a plain folder with no Git repository; Tamma never makes one. Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing.",
+        "Register a project folder. createWorkspaceRootIfMissing creates it. No workspaceRoot: makes an empty folder named title next to the other projects. It is a plain folder with no Git repository unless git is true. Set git (default false) only when the person asked for a Git repository: it runs git init there (no commit or files) and needs its own approval (git.init). Clone first with project_clone if needed. Args: title, workspaceRoot, createWorkspaceRootIfMissing, git.",
     ),
     (
         "project_clone",
@@ -1425,13 +1451,19 @@ impl Workflows {
             return json!({"tool": call.tool, "status": "denied", "reason": "not in the orchestrator toolset"});
         };
         let principal = principal(project, orc_id);
-        let decision = match action {
-            Some(action) => match self.read(|c| crate::policy::decide(c, action)) {
-                Ok(r) => r.decision,
+        // Every action the call takes; the strictest answer decides, and names its key.
+        let mut decision = Decision::Automated;
+        let mut action = *action;
+        for key in action_keys(name, action, &call.args) {
+            match self.read(|c| crate::policy::decide(c, key)) {
+                Ok(r) if strictness(&r.decision) > strictness(&decision) => {
+                    decision = r.decision;
+                    action = Some(key);
+                }
+                Ok(_) => {}
                 Err(e) => return json!({"tool": name, "status": "failed", "reason": e.message}),
-            },
-            None => Decision::Automated,
-        };
+            }
+        }
         if decision == Decision::Denied {
             return json!({"tool": name, "status": "denied", "action_key": action, "reason": "disabled by policy"});
         }
@@ -2464,5 +2496,51 @@ mod refused_key_tests {
             !shown.contains(&token[..6]),
             "no token prefix survives: {shown}"
         );
+    }
+}
+
+#[cfg(test)]
+mod action_key_tests {
+    use super::*;
+
+    #[test]
+    fn project_create_with_git_is_also_decided_on_git_init() {
+        let own = Some("tool:project.create");
+        assert_eq!(
+            action_keys("project_create", own, &json!({"title": "x"})),
+            vec!["tool:project.create"]
+        );
+        assert_eq!(
+            action_keys("project_create", own, &json!({"title": "x", "git": false})),
+            vec!["tool:project.create"]
+        );
+        assert_eq!(
+            action_keys("project_create", own, &json!({"title": "x", "git": true})),
+            vec!["tool:project.create", GIT_INIT_KEY]
+        );
+        // Only project_create takes the option.
+        assert_eq!(
+            action_keys(
+                "project_clone",
+                Some("tool:project.clone"),
+                &json!({"git": true})
+            ),
+            vec!["tool:project.clone"]
+        );
+        // The key is the matrix's git.init, whose level lives only in its matrix entry.
+        let m = tamma_decide::matrix::shipped_matrix();
+        assert_eq!(m.canonical_action_id(GIT_INIT_KEY), Some("git.init"));
+        assert_eq!(
+            crate::governance::shipped_catalog()
+                .get(GIT_INIT_KEY)
+                .map(|d| d.shipped_min_autonomy),
+            m.action_by_id("git.init").map(|a| a.level)
+        );
+    }
+
+    #[test]
+    fn the_strictest_decision_wins() {
+        assert!(strictness(&Decision::Denied) > strictness(&Decision::Human));
+        assert!(strictness(&Decision::Human) > strictness(&Decision::Automated));
     }
 }
