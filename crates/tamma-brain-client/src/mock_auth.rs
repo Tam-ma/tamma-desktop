@@ -12,7 +12,7 @@
 //! `cnf.jkt` (the device key thumbprint); each one is added to the shared
 //! [`SeatLedger`] so a [`crate::mock::MockBrain`] built on the same ledger accepts it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -47,6 +47,8 @@ pub struct MockAuthOptions {
     pub subject: Option<String>,
     /// Tenant id (`tid`) of minted seats; none when unset.
     pub tenant: Option<String>,
+    /// How long `token/refresh` waits before answering.
+    pub refresh_delay_ms: u64,
 }
 
 impl Default for MockAuthOptions {
@@ -62,6 +64,7 @@ impl Default for MockAuthOptions {
             email: None,
             subject: None,
             tenant: None,
+            refresh_delay_ms: 0,
         }
     }
 }
@@ -106,6 +109,12 @@ struct AuthState {
     counter: u32,
     reuse_detected: bool,
     revoked: u32,
+    /// Every refresh value presented to `token/refresh`, in order.
+    presented_refresh: Vec<String>,
+    /// Answers for the next `token/refresh` calls (status, code), before the value is checked.
+    refresh_failures: VecDeque<(u16, String)>,
+    /// The next this many `token/refresh` calls are carried out but never answered.
+    lost_refresh_answers: usize,
 }
 
 /// Running mock portal.
@@ -280,6 +289,35 @@ impl MockAuthServer {
         self.with(|s| s.reuse_detected).unwrap_or(false)
     }
 
+    /// Every refresh value presented to `token/refresh`, in order.
+    pub fn presented_refresh(&self) -> Vec<String> {
+        self.with(|s| s.presented_refresh.clone())
+            .unwrap_or_default()
+    }
+
+    /// The next `times` `token/refresh` calls fail with `status` and `code` (the presented
+    /// value stays usable).
+    pub fn fail_refreshes(&self, status: u16, code: &str, times: usize) {
+        let _ = self.with(|s| {
+            for _ in 0..times {
+                s.refresh_failures.push_back((status, code.to_owned()));
+            }
+        });
+    }
+
+    /// The next `times` `token/refresh` calls rotate the value as usual, then close the
+    /// connection without answering (the answer is lost).
+    pub fn lose_refresh_answers(&self, times: usize) {
+        let _ = self.with(|s| s.lost_refresh_answers += times);
+    }
+
+    /// `token/refresh` waits this long before answering.
+    pub fn set_refresh_delay_ms(&self, ms: u64) {
+        if let Ok(mut o) = self.opts.lock() {
+            o.refresh_delay_ms = ms;
+        }
+    }
+
     /// Number of refresh values revoked through `token/revoke`.
     pub fn revoked_count(&self) -> u32 {
         self.with(|s| s.revoked).unwrap_or(0)
@@ -333,13 +371,28 @@ async fn serve(mut stream: TcpStream, ctx: Ctx) -> std::io::Result<()> {
     let Some(req) = read_request(&mut stream).await? else {
         return Ok(());
     };
+    let refresh = req.path == auth_paths::TOKEN_REFRESH;
+    if refresh {
+        let delay = ctx.opts.lock().map(|o| o.refresh_delay_ms).unwrap_or(0);
+        if delay > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
+        }
+    }
     let (status, body) = handle(&ctx, &req);
+    let mut lose = false;
     if let Ok(mut s) = ctx.state.lock() {
         s.seen.push(Seen {
             method: req.method.clone(),
             path: req.path.clone(),
             status,
         });
+        if refresh && s.lost_refresh_answers > 0 {
+            s.lost_refresh_answers -= 1;
+            lose = true;
+        }
+    }
+    if lose {
+        return Ok(());
     }
     let text = body.to_string();
     let reply = format!(
@@ -517,6 +570,10 @@ fn handle(ctx: &Ctx, req: &Request) -> (u16, Value) {
         }
         auth_paths::TOKEN_REFRESH => {
             let presented = field(&body, "refresh_token").to_owned();
+            st.presented_refresh.push(presented.clone());
+            if let Some((status, code)) = st.refresh_failures.pop_front() {
+                return fail(status, &code);
+            }
             let entry = match st.refresh.get_mut(&presented) {
                 Some(e) if e.device_id == device_id && e.thumb == thumb => e,
                 _ => return fail(401, "INVALID_GRANT"),

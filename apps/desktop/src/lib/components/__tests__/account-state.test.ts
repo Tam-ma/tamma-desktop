@@ -34,6 +34,8 @@ interface Fake {
   fullRegistered?: boolean;
   /** When set, `brain_device_register` fails with this code (and a message holding a secret). */
   registerFails: string | null;
+  /** tammad runs with `TAMMA_BORROWED_SEAT=1` (another computer's sign-in). */
+  borrowed?: boolean;
 }
 
 const base: Fake = {
@@ -68,6 +70,7 @@ function statusOf(f: Fake): Record<string, unknown> {
     auth_url: "https://desktop.tamma.dev",
     active_login: null,
     active_runs: 0,
+    borrowed_seat: f.borrowed ?? false,
   };
 }
 
@@ -229,6 +232,32 @@ describe("the account page tells one story", () => {
     expect(screen.getByTestId("tamma-ai-registered")).toHaveTextContent("Not linked");
     expect(screen.getByTestId("github-app-connect")).toBeDisabled();
     expect(screen.getByTestId("github-app-blocked")).toHaveAttribute("data-blocker", "expired");
+  });
+
+  it("another computer's sign-in: says so and offers no sign out or unlink", async () => {
+    serve({ ...base, enabled: true, registered: true, consent: true, borrowed: true });
+    await renderPage();
+    expect(screen.getByTestId("tamma-ai-connection")).toHaveTextContent("Connected to Tamma AI");
+    expect(screen.getByTestId("tamma-ai-borrowed")).toHaveTextContent("This app is using another computer's Tamma AI sign-in");
+    expect(screen.getByTestId("tamma-ai-signed-in")).toBeInTheDocument();
+    expect(screen.queryByTestId("tamma-ai-sign-out")).toBeNull();
+    expect(screen.queryByTestId("tamma-ai-revoke")).toBeNull();
+  });
+
+  it("another computer's sign-in, expired or signed out: no sign-in button", async () => {
+    serve({ ...base, enabled: true, registered: true, consent: true, borrowed: true, expiresAtMs: NOW - 86_400_000, refreshable: false });
+    await renderPage();
+    expect(screen.getByTestId("tamma-ai-expired")).toBeInTheDocument();
+    expect(screen.getByTestId("tamma-ai-borrowed")).toBeInTheDocument();
+    expect(screen.queryByTestId("tamma-ai-sign-in")).toBeNull();
+    expect(screen.queryByTestId("tamma-ai-sign-out")).toBeNull();
+    cleanup();
+    vi.restoreAllMocks();
+    tammaAi.reset();
+    serve({ ...base, signedIn: false, borrowed: true });
+    await renderPage();
+    expect(screen.getByTestId("tamma-ai-borrowed")).toBeInTheDocument();
+    expect(screen.queryByTestId("tamma-ai-sign-in")).toBeNull();
   });
 
   it("one GitHub button turns Tamma AI on, accepts the notice shown, links, then continues to GitHub", async () => {

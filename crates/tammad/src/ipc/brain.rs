@@ -25,6 +25,11 @@
 //! device code are never returned (sign-in responses carry the user code and verification
 //! link only), and none of these methods write events, so they can never reach the event
 //! store or logs.
+//!
+//! With `TAMMA_BORROWED_SEAT=1` in tammad's environment (an app using a copy of another
+//! computer's sign-in), `brain.login.start`, `brain.logout`, `brain.device.revoke` and
+//! `brain.github.disconnect` fail with `BRAIN.BORROWED_SEAT` before any network I/O or local
+//! change; `brain.status` reports `borrowed_seat: true`.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,7 +54,8 @@ fn rpc_error(e: BrainClientError) -> RpcError {
         BrainClientError::TammaAiDisabled
         | BrainClientError::ConsentRequired
         | BrainClientError::NotSignedIn
-        | BrainClientError::DeviceNotRegistered => ErrorCode::InvalidRequest,
+        | BrainClientError::DeviceNotRegistered
+        | BrainClientError::BorrowedSeat => ErrorCode::InvalidRequest,
         BrainClientError::Api { status: 409, .. } => ErrorCode::Conflict,
         BrainClientError::Api { status: 404, .. } => ErrorCode::NotFound,
         _ => ErrorCode::Internal,
