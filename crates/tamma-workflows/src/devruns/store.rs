@@ -373,6 +373,9 @@ pub struct RunCounts {
     pub failed: Option<u32>,
     #[serde(default)]
     pub compile_error: bool,
+    /// The failed build is a missing symbol, with test files that parse (red's missing code).
+    #[serde(default)]
+    pub missing_code: bool,
 }
 
 /// What a run keeps on this computer besides its documents: the closed values the UI shows
@@ -446,6 +449,12 @@ pub struct Facts {
     /// The debug hand-off's confirmed root cause (for green's next attempt).
     #[serde(default)]
     pub root_cause: Option<String>,
+    /// The debug hand-off's fix and how it verified it (green's next attempt reads it).
+    #[serde(default)]
+    pub debug_fix: Option<String>,
+    /// The tail of Desktop's last lint run (local; the next prompt reads it).
+    #[serde(default)]
+    pub last_lint_output: Option<String>,
     // --- both ---
     /// Who wrote the run's turns: (provider instance, model).
     #[serde(default)]

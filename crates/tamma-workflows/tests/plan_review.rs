@@ -74,7 +74,8 @@ fn a_brief_keeps_the_persons_own_words_too() {
     .unwrap();
     let plan = &calls_of(&h, K::Plan)[0];
     assert!(
-        plan.brief.contains("Issue brief: Rate limiting"),
+        plan.brief
+            .contains("Issue brief:\n<tamma-request untrusted=\"true\">\nRate limiting\n"),
         "{}",
         plan.brief
     );
@@ -420,7 +421,11 @@ fn a_blocker_downgraded_twice_still_blocks() {
             K::Review,
             review(
                 "request_changes",
-                vec![issue("LIMIT_KEY", "minor", "The key is still not stated.")],
+                vec![issue(
+                    "LIMIT_KEY",
+                    "minor",
+                    "still open: the key is still not stated.",
+                )],
             ),
         );
     }
@@ -638,4 +643,181 @@ fn replay_of_a_plan_loop_that_ran_out_of_rounds() {
         fifth_review.contains("LEGACY_PARTS [major]"),
         "{fifth_review}"
     );
+}
+
+fn reviews_of(wf: &tamma_workflows::Workflows, id: &str) -> Vec<Value> {
+    wf.document_list(json!({"workflow_id": id, "document_type": "review"}))
+        .unwrap()["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["envelope"]["body"].clone())
+        .collect()
+}
+
+fn issue_of(id: &str, severity: &str, category: &str, description: &str) -> Value {
+    json!({"id": id, "severity": severity, "category": category,
+           "description": description, "proposedAction": format!("Fix {id}.")})
+}
+
+/// A plan: the example, with `summary` and an answer to each of `answered`.
+fn plan_with(summary: &str, answered: &[&str]) -> Value {
+    let mut plan = tamma_workflows::documents::examples::valid_example(K::Plan);
+    plan["summary"] = json!(summary);
+    plan["addressedComments"] = json!(answered
+        .iter()
+        .map(|id| json!({"issueId": id, "response": format!("fixed: the plan now handles {id}.")}))
+        .collect::<Vec<_>>());
+    plan
+}
+
+const FIRST: &str = "First plan.";
+
+/// Round 1 of the tabby-shaped loop (synthetic): a correctness issue and a test issue.
+fn round_one() -> Scripted {
+    review(
+        "request_changes",
+        vec![
+            issue_of(
+                "PATCH_NULL_BODY",
+                "major",
+                "correctness",
+                "A null PATCH body returns 500, not 400.",
+            ),
+            issue_of(
+                "NO_NULL_TEST",
+                "major",
+                "test",
+                "No test sends a null PATCH body.",
+            ),
+        ],
+    )
+}
+
+/// One run: round 1, a revision (`revision` summary, both issues answered), then `rest`.
+fn run_loop(revision: &str, rest: Vec<Scripted>) -> (Harness, tamma_workflows::Workflows, String) {
+    let h = Harness::new();
+    let wf = h.open();
+    h.agent.push_body(K::Plan, plan_with(FIRST, &[]));
+    h.agent.push_body(
+        K::Plan,
+        plan_with(revision, &["PATCH_NULL_BODY", "NO_NULL_TEST"]),
+    );
+    h.agent.push(K::Review, round_one());
+    for r in rest {
+        h.agent.push(K::Review, r);
+    }
+    let s = start_from_chat(&wf);
+    let id = s["workflow_id"].as_str().unwrap().to_owned();
+    (h, wf, id)
+}
+
+fn repeat_of(id: &str, category: &str, description: &str) -> Scripted {
+    review(
+        "request_changes",
+        vec![issue_of(id, "major", category, description)],
+    )
+}
+
+/// Shaped like the tabby smoke run's plan loop (synthetic): the planner answers each issue
+/// "fixed:" in a changed plan, and the next review raises one again.
+#[test]
+fn an_answered_issue_comes_back_only_with_a_reason() {
+    // A test issue repeated with no reason, twice: one repair turn, then a follow-up only.
+    let (h, wf, id) = run_loop(
+        "Revised plan.",
+        vec![
+            repeat_of("NO_NULL_TEST", "test", "No test sends a null PATCH body."),
+            repeat_of("NO_NULL_TEST", "test", "No test sends a null PATCH body."),
+        ],
+    );
+    common::assert_ended(&status(&wf, &id));
+    assert_eq!(calls_of(&h, K::Plan).len(), 2, "one revision, no loop");
+    let reviews = calls_of(&h, K::Review);
+    assert_eq!(reviews.len(), 3, "review, re-review, its repair");
+    assert!(
+        reviews[1]
+            .brief
+            .contains("start its description with \"still open:\""),
+        "{}",
+        reviews[1].brief
+    );
+    let repair = reviews[2].render_prompt();
+    assert!(
+        repair.contains("issue NO_NULL_TEST was answered"),
+        "{repair}"
+    );
+    let stored = reviews_of(&wf, &id);
+    let last = stored.last().unwrap();
+    assert_eq!(last["verdict"], "approve", "{last}");
+    assert_eq!(
+        last["issues"][0]["severity"], "minor",
+        "a follow-up: {last}"
+    );
+
+    // A correctness issue repeated with no reason is never demoted: the plan goes back.
+    let (h, wf, id) = run_loop(
+        "Revised plan.",
+        vec![
+            repeat_of(
+                "PATCH_NULL_BODY",
+                "correctness",
+                "A null PATCH body returns 500.",
+            ),
+            repeat_of(
+                "PATCH_NULL_BODY",
+                "correctness",
+                "A null PATCH body returns 500.",
+            ),
+        ],
+    );
+    assert_eq!(calls_of(&h, K::Plan).len(), 3, "sent back, not approved");
+    let stored = reviews_of(&wf, &id);
+    assert_eq!(stored[1]["verdict"], "request_changes", "{:?}", stored[1]);
+    assert_eq!(stored[1]["issues"][0]["severity"], "major");
+
+    // The repair turn's reply is not a review: the issue stays blocking.
+    let (h, wf, id) = run_loop(
+        "Revised plan.",
+        vec![
+            repeat_of("NO_NULL_TEST", "test", "No test sends a null PATCH body."),
+            Scripted::Raw("not a review".into()),
+        ],
+    );
+    assert_eq!(calls_of(&h, K::Plan).len(), 3, "sent back, not approved");
+    let stored = reviews_of(&wf, &id);
+    assert_eq!(stored[1]["verdict"], "request_changes", "{:?}", stored[1]);
+    assert_eq!(stored[1]["issues"][0]["severity"], "major");
+
+    // A reason in any letter case keeps it open without a repair turn.
+    let (h, wf, id) = run_loop(
+        "Revised plan.",
+        vec![repeat_of(
+            "NO_NULL_TEST",
+            "test",
+            "Still Open - the added test sends an empty object, not null.",
+        )],
+    );
+    assert_eq!(calls_of(&h, K::Review).len(), 3, "no repair turn");
+    assert_eq!(
+        calls_of(&h, K::Plan).len(),
+        3,
+        "the reason sends the plan back"
+    );
+    let stored = reviews_of(&wf, &id);
+    assert_eq!(stored[1]["issues"][0]["severity"], "major");
+
+    // "fixed:" on a plan that did not change answers nothing: no repair, still blocking.
+    let (h, wf, id) = run_loop(
+        FIRST,
+        vec![repeat_of(
+            "NO_NULL_TEST",
+            "test",
+            "No test sends a null PATCH body.",
+        )],
+    );
+    assert_eq!(calls_of(&h, K::Review).len(), 3, "no repair turn");
+    let stored = reviews_of(&wf, &id);
+    assert_eq!(stored[1]["verdict"], "request_changes", "{:?}", stored[1]);
+    assert_eq!(stored[1]["issues"][0]["severity"], "major");
 }

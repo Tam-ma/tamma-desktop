@@ -229,7 +229,8 @@ async fn decision_key_rpc_never_echoes_secret_and_respects_gates() {
         Some(ErrorCode::InvalidParams)
     );
 
-    // Exercise set → check → verify → clear; handle headless CI environments without an OS secret service.
+    // Exercise set → check → verify → clear against the in-memory vault from `Home::config`
+    // (never the real keychain).
     match c.call("decision.key.set", json!({"key": sentinel})).await {
         Ok(set_resp) => {
             assert_eq!(set_resp, json!({"present": true, "last4": "leak"}));

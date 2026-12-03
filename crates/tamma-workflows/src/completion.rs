@@ -2307,12 +2307,72 @@ impl Workflows {
                 && (base.landed_local || base.pr_open || base.pr_merged)
                 && original_request(wf).is_some()
             {
+                // The reviews (each verdict, its issues and the answers to them) and the app
+                // screen check are evidence of what was done, next to the diff.
+                let reviews = self
+                    .read(|c| crate::review_history::read(c, wf))
+                    .ok()
+                    .map(|h| {
+                        tamma_core::redact::truncate_to_budget(&h.to_string(), 24 * 1024)
+                            .to_string()
+                    });
+                let visual = wf
+                    .outputs
+                    .get("visual_verify")
+                    .and_then(|v| {
+                        serde_json::from_value::<crate::visual_verify::VisualVerifyResult>(
+                            v.clone(),
+                        )
+                        .ok()
+                    })
+                    .map(|v| crate::visual_verify::format_review_brief(&v));
+                {
+                    use crate::inputs::InputKind;
+                    let mut set =
+                        crate::inputs::InputSet::new(&wf.definition_id, "completion", "chat");
+                    set.add(InputKind::Request, "request");
+                    let requirements_run = wf.params["requirements"]["run_id"].as_str();
+                    if let Some(run) = requirements_run.filter(|_| requirements.is_some()) {
+                        set.add(InputKind::Requirements, &format!("requirements-{run}"));
+                    }
+                    set.add_if(sources.len() > 1, InputKind::Answers, "answers:sources");
+                    set.add_if(
+                        plan.as_array().is_some_and(|p| !p.is_empty()),
+                        InputKind::Plan,
+                        "plan:tasks",
+                    );
+                    set.add_if(
+                        !base.diff.is_empty(),
+                        InputKind::Diff,
+                        &format!("diff:{}", base.revision),
+                    );
+                    set.add_if(!base.tests.is_empty(), InputKind::Checks, "checks:landed");
+                    set.add_if(reviews.is_some(), InputKind::ReviewHistory, "reviews");
+                    set.add_if(visual.is_some(), InputKind::StageResult, "visual_verify");
+                    let _ = self.tx(|tx| {
+                        crate::inputs::record(
+                            tx,
+                            crate::inputs::TurnOf {
+                                workflow_id: &wf.workflow_id,
+                                project_id: &wf.project_id,
+                                run_id: None,
+                                turn_id: &format!(
+                                    "{}:completion:{}",
+                                    wf.workflow_id, wf.generation
+                                ),
+                            },
+                            &set,
+                        )
+                    });
+                }
                 let data = json!({
                     "sources": sources,
                     "plan_tasks": plan,
                     "merged_diff": tamma_core::redact::truncate_to_budget(&base.diff, 96 * 1024),
                     "base_commit": base.revision,
                     "test_results": base.tests,
+                    "reviews": reviews,
+                    "screen_check": visual,
                     "landing": base.summary,
                     "pull_request": pr.map(|p| json!({
                         "number": p["number"],

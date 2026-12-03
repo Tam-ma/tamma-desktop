@@ -18,6 +18,7 @@ use tammad::Client;
 
 fn spawn(home: &Path) -> Child {
     Command::new(env!("CARGO_BIN_EXE_tammad"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["run", "--home"])
         .arg(home)
         .env_remove("TAMMA_HOME")
@@ -133,6 +134,7 @@ fn status_and_stop_subcommands() {
     let mut daemon = spawn(home.dir.path());
     assert_eq!(first_line(&mut daemon)["status"], "ready");
     let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["status", "--home"])
         .arg(home.dir.path())
         .output()
@@ -141,6 +143,7 @@ fn status_and_stop_subcommands() {
     let status: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(status["head"], "0");
     let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["stop", "--home"])
         .arg(home.dir.path())
         .output()
@@ -148,6 +151,7 @@ fn status_and_stop_subcommands() {
     assert!(out.status.success());
     assert!(wait_exit(&mut daemon, WAIT).success());
     let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["status", "--home"])
         .arg(home.dir.path())
         .output()
@@ -167,6 +171,7 @@ fn the_sign_in_link_helper_never_reaches_the_rest_of_tammad() {
                 &redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=st-1";
     let helper = |args: &[&str], flag: &str| {
         let mut child = Command::new(env!("CARGO_BIN_EXE_tammad"))
+            .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
             .args(args)
             .env("TAMMA_AGY_SIGN_IN_LINK", flag)
             .env("TAMMA_HOME", home.dir.path())
@@ -204,6 +209,7 @@ fn the_sign_in_link_helper_never_reaches_the_rest_of_tammad() {
     );
     // The daemon was never stopped.
     let out = Command::new(env!("CARGO_BIN_EXE_tammad"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["status", "--home"])
         .arg(home.dir.path())
         .output()
@@ -219,6 +225,7 @@ fn the_sign_in_link_helper_never_reaches_the_rest_of_tammad() {
 #[allow(clippy::zombie_processes)]
 async fn spawn_under_parent(home: &Path, extra: &[&str]) -> (Child, u64) {
     let mut parent = Command::new("/bin/sh")
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .arg("-c")
         .arg("h=\"$1\"; shift; \"$0\" run --home \"$h\" \"$@\" </dev/null >/dev/null 2>&1 & wait")
         .arg(env!("CARGO_BIN_EXE_tammad"))
