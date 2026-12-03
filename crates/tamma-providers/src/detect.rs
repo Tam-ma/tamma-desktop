@@ -1382,7 +1382,7 @@ example   small-model  16K      4K       no        no";
             0,
             &pids,
         );
-        assert!(!found.installed, "{found:?}");
+        assert!(!found.installed, "a planted program was found");
         for rel in [r".\claude.exe", r"bin\claude.exe", "claude.exe"] {
             assert_eq!(resolve_executable_in_env(rel, &env, true), None, "{rel}");
         }
