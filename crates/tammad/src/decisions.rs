@@ -214,7 +214,7 @@ pub(crate) fn decision_usage_record(
             turn_id: format!("decision:{correlation}:{}", e.inputs_hash),
             at_ms: now,
             project_id: usage.scope.project_id.clone(),
-            run_id: usage.scope.run_id.clone(),
+            run_id: usage.scope.run_id.clone().filter(|r| !r.is_empty()),
             role: usage.role.into(),
             agent_id: "jev".into(),
             account_id: "TypeSafe/Jev".into(),
@@ -643,18 +643,69 @@ mod tests {
         assert_eq!(row.tokens.output.get(), Some(5));
         assert!(row.equivalent_cost_micros.is_some_and(|c| c > 0));
         // Per-run totals pick the row up under the `jev` role.
-        use tamma_providers::turn_usage::{summarize, GroupBy, TotalsFilter};
+        // Filtering totals by the run returns both the orchestrator's turn and its `jev` call.
+        use tamma_providers::turn_usage::{
+            price_turn, summarize, GroupBy, ModelSource, TokenCount, TotalsFilter, TurnFacts,
+            TurnTokens, UsageSource,
+        };
+        let orchestrator = price_turn(
+            &service.pricing,
+            TurnFacts {
+                turn_id: "attempt-1".into(),
+                at_ms: 0,
+                project_id: Some("shop".into()),
+                run_id: Some("wf-7".into()),
+                role: "orchestrator".into(),
+                agent_id: "orc-shop".into(),
+                account_id: "claude-work".into(),
+                provider: "anthropic".into(),
+                billing: "subscription".into(),
+                model: "claude-sonnet-4-5".into(),
+                model_source: ModelSource::Reported,
+                tokens: TurnTokens {
+                    input: TokenCount::reported(1_000),
+                    output: TokenCount::reported(100),
+                    ..TurnTokens::default()
+                },
+                usage_source: UsageSource::Turn,
+                duration_ms: None,
+                provider_reported_cost_micros: None,
+                single_request: false,
+            },
+        );
         let filter = TotalsFilter {
             run_id: Some("wf-7".into()),
             ..TotalsFilter::default()
         };
-        let totals = summarize([&row], &filter, &[GroupBy::Role]);
+        let totals = summarize([&row, &orchestrator], &filter, &[GroupBy::Role]);
+        let roles: Vec<(&str, u64)> = totals.groups[&GroupBy::Role]
+            .iter()
+            .map(|g| (g.key.as_str(), g.turns))
+            .collect();
+        assert_eq!(roles, vec![("jev", 1), ("orchestrator", 1)]);
+        assert_eq!(totals.total.turns, 2);
         let jev = &totals.groups[&GroupBy::Role][0];
-        assert_eq!((jev.key.as_str(), jev.turns), ("jev", 1));
-        assert_eq!(
-            jev.equivalent_cost_micros,
-            totals.total.equivalent_cost_micros
+        assert!(jev.equivalent_cost_micros > 0);
+
+        // An empty run id is no run.
+        let empty = tamma_decide::UsageScope {
+            project_id: None,
+            run_id: Some(String::new()),
+        };
+        let record = decision_usage_record(
+            &service.pricing,
+            uuid::Uuid::now_v7(),
+            &Evaluation {
+                engine: "jev".into(),
+                input_tokens: 1,
+                ..RulesEngine.evaluate(&request.point(), &request.state())
+            },
+            &UsageRow {
+                role: "jev",
+                scope: &empty,
+            },
         );
+        assert_eq!(record.run_id, None);
         // The question text stays out of the ledger.
         assert!(
             !json!(events.iter().map(|e| &e.payload).collect::<Vec<_>>())

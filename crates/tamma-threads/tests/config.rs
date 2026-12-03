@@ -522,3 +522,35 @@ fn worktree_setup_comes_only_from_tamma_owned_runtime_config() {
     write(&fx.repo.join(".tamma/config.toml"), "autonomy = [\n");
     assert_eq!(t.worktree_setup_plan(&fx.repo), SetupPlan::Skip);
 }
+
+#[test]
+fn jev_reasoning_comes_only_from_tamma_owned_runtime_config() {
+    let fx = Fx::new();
+    let t = fx.threads();
+    let repo = fx.repo_str();
+    let on = |t: &tamma_threads::Threads| {
+        t.workflow_project_config(&fx.repo).unwrap()["jev_reasoning"].clone()
+    };
+    assert_eq!(on(&t), json!(false), "off by default");
+
+    // A repository can commit `.tamma/local.toml`; it never switches Jev reasoning on.
+    write(
+        &fx.repo.join(".tamma/local.toml"),
+        "[project]\njev_reasoning = true\n",
+    );
+    assert_eq!(on(&t), json!(false));
+    std::fs::remove_file(fx.repo.join(".tamma/local.toml")).unwrap();
+
+    // The person (or the benchmark kit) sets it in runtime config.
+    t.call(
+        "config.set_local",
+        "test",
+        json!({"repo_path": repo, "scope": "runtime", "path": "project.jev_reasoning", "value": true}),
+    )
+    .unwrap();
+    assert_eq!(on(&t), json!(true));
+
+    // A broken config fails closed.
+    write(&fx.repo.join(".tamma/config.toml"), "autonomy = [\n");
+    assert_eq!(on(&t), json!(false));
+}

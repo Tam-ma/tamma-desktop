@@ -27,6 +27,7 @@ const MAX_QUESTION_CHARS: usize = 600;
 const MAX_CONTEXT_CHARS: usize = 1200;
 const MAX_OPTION_CHARS: usize = 200;
 const MAX_OPTIONS: usize = 8;
+const MAX_OPTION_ID_CHARS: usize = 20;
 
 /// Typed state for a reasoning request: no free text, only the shape of the question.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,39 +105,69 @@ struct Args {
     #[serde(default)]
     context: Option<String>,
     #[serde(default)]
-    options: BTreeMap<String, String>,
+    options: Option<BTreeMap<String, String>>,
 }
 
-fn file_name() -> &'static Regex {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?i)\b[\w-]{2,}\.[a-z][a-z0-9]{0,5}\b").expect("static regex"))
+/// Concrete shapes refused in a reasoning request, with what each one names.
+fn concrete_patterns() -> &'static [(Regex, &'static str)] {
+    static RE: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    RE.get_or_init(|| {
+        [
+            // TypeSafe keys, PEM headers, and opaque runs (keys, hashes, ids).
+            (r"\bts_[A-Za-z0-9_]{8,}", "credential"),
+            (r"-----BEGIN ", "credential"),
+            (r"[A-Za-z0-9_+=]*[0-9][A-Za-z0-9_+=]*", "opaque"),
+            (r"(?i)(?:://|\bwww\.)", "web address"),
+            (r"[@#]", "issue, account or person reference"),
+            (r"(?i)\blocalhost\b", "host"),
+            (r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "host"),
+            (r"\b[A-Za-z][\w.-]*:\d{2,5}\b", "host"),
+            (r"[/\\~]", "path"),
+            // A Windows drive (`C:\`, `C:Makefile`), but not `option a: retry`.
+            (r"(?i)(?:^|[^\w])[a-z]:\S", "path"),
+            // Dotfiles (`.env`, `.npmrc`).
+            (r#"(?:^|[\s"'(\[{`,;:])\.[A-Za-z][\w.-]*"#, "file name"),
+            // `name.ext`, any stem with a letter and any short extension (`a.rs`, `archive.7z`).
+            (r"\b[\w-]*[A-Za-z][\w-]*\.[A-Za-z0-9]{1,12}\b", "file name"),
+            // Linear / Jira issue keys (`ENG-12`).
+            (r"\b[A-Z]{2,10}-[0-9]+\b", "issue reference"),
+        ]
+        .into_iter()
+        .map(|(p, what)| (Regex::new(p).expect("static regex"), what))
+        .collect()
+    })
 }
 
 /// Refuses text that names something concrete. Returns what was found.
 pub fn check_abstract(text: &str) -> Result<(), ReasoningError> {
     let refuse = |what| Err(ReasoningError::NotAbstract(what));
-    if tamma_core::redact::redact_known_tokens(text) != text {
+    if tamma_core::redact::redact_known_tokens(text) != text
+        || tamma_core::redact::redact(text) != text
+    {
         return refuse("credential");
     }
-    // Long opaque tokens (keys, hashes, ids) mixing letters and digits.
-    if text.split_whitespace().any(|w| {
-        w.chars().count() >= 24
-            && w.chars().any(|c| c.is_ascii_digit())
-            && w.chars().any(|c| c.is_ascii_alphabetic())
-    }) {
-        return refuse("credential");
+    // `e.g.` and `i.e.` are the only dotted short forms allowed.
+    let mut plain = text.to_owned();
+    for allowed in ["e.g.", "E.g.", "i.e.", "I.e."] {
+        plain = plain.replace(allowed, " ");
     }
-    if text.contains("://") || text.contains("www.") {
-        return refuse("web address");
-    }
-    if text.contains(['/', '\\', '~']) {
-        return refuse("path");
-    }
-    if file_name().is_match(text) {
-        return refuse("file name");
-    }
-    if text.contains('@') || text.contains('#') {
-        return refuse("issue, account or person reference");
+    for (re, what) in concrete_patterns() {
+        let hit = if *what == "opaque" {
+            // A run of 20+ characters with a digit, or of 24+ without one.
+            re.find_iter(&plain).any(|m| m.as_str().len() >= 20)
+                || plain
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || "_+=".contains(c)))
+                    .any(|w| w.len() >= 24)
+        } else {
+            re.is_match(&plain)
+        };
+        if hit {
+            return refuse(if *what == "opaque" {
+                "credential"
+            } else {
+                what
+            });
+        }
     }
     Ok(())
 }
@@ -163,18 +194,20 @@ impl ReasoningRequest {
             .filter(|c| !c.trim().is_empty())
             .map(|c| bounded(&c, MAX_CONTEXT_CHARS, "context"))
             .transpose()?;
-        if a.options.len() == 1 || a.options.len() > MAX_OPTIONS {
+        let raw_options = a.options.unwrap_or_default();
+        if raw_options.len() == 1 || raw_options.len() > MAX_OPTIONS {
             return Err(ReasoningError::Invalid("options"));
         }
         let mut options = BTreeMap::new();
-        for (id, description) in a.options {
-            if !(1..=32).contains(&id.len())
+        for (id, description) in raw_options {
+            if !(1..=MAX_OPTION_ID_CHARS).contains(&id.len())
                 || !id
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
             {
                 return Err(ReasoningError::Invalid("option id"));
             }
+            check_abstract(&id)?;
             options.insert(id, bounded(&description, MAX_OPTION_CHARS, "option")?);
         }
         Ok(Self {
@@ -305,6 +338,83 @@ mod tests {
                 .unwrap_err()
                 .code(),
             "jev.invalid_request"
+        );
+    }
+
+    #[test]
+    fn review_bypasses_are_refused() {
+        let q = |s: &str| json!({ "question": format!("Should I look at {s} first?") });
+        // Assembled at runtime so the source holds no token-shaped literal.
+        let ts_key = format!("ts_{}", "test_fake_key_9942");
+        let basic = format!("Basic {}", "dXNlcjpwYXNz");
+        let bearer = format!("Bearer {}", "my_super_secret_token_abc");
+        let pem = format!("-----BEGIN {} KEY-----", "RSA PRIVATE");
+        let lower_key = format!("sk_live_{}", "0123456789abcdef");
+        let gh = format!("ghp_{}", "a1b2c3d4e5f6g7h8i9j0k1l2");
+        let lin = format!("lin_api_{}", "0123456789abcdef");
+        for (text, what) in [
+            (ts_key.as_str(), "credential"),
+            (&basic, "credential"),
+            (&bearer, "credential"),
+            ("api_key=my_secret_value", "credential"),
+            ("password=hunter2", "credential"),
+            (&pem, "credential"),
+            (&lower_key, "credential"),
+            (&gh, "credential"),
+            (&lin, "credential"),
+            ("abcdefabcdefabcdefabcdef", "credential"),
+            ("0123456789abcdef0123", "credential"),
+            ("123456789012345678901234", "credential"),
+            ("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "credential"),
+            (".env", "file name"),
+            (".gitignore", "file name"),
+            (".npmrc", "file name"),
+            (".DS_Store", "file name"),
+            ("a.rs", "file name"),
+            ("x.py", "file name"),
+            ("a.out", "file name"),
+            ("schema.graphql", "file name"),
+            ("app.properties", "file name"),
+            ("data.sqlite3", "file name"),
+            ("App.xcodeproj", "file name"),
+            ("archive.7z", "file name"),
+            ("backup.001", "file name"),
+            ("Cargo.toml", "file name"),
+            ("C:Makefile", "path"),
+            ("owner/repo", "path"),
+            ("ENG-12", "issue reference"),
+            ("TAM-182", "issue reference"),
+            ("127.0.0.1", "host"),
+            ("192.168.1.5:8080", "host"),
+            ("localhost:3000", "host"),
+            ("WWW.example", "web address"),
+            ("alice@example.com", "issue, account or person reference"),
+        ] {
+            match ReasoningRequest::parse(q(text)) {
+                Err(ReasoningError::NotAbstract(found)) => assert_eq!(found, what, "{text}"),
+                other => panic!("{text} was not refused: {other:?}"),
+            }
+        }
+        // Option ids are checked too, and kept short.
+        let opts = |id: &str| json!({"question": "Which first?", "options": {id: "first", "other": "second"}});
+        assert!(ReasoningRequest::parse(opts(&lower_key.to_lowercase())).is_err());
+        assert_eq!(
+            ReasoningRequest::parse(opts("a_twenty_one_chars_xx")),
+            Err(ReasoningError::Invalid("option id"))
+        );
+        assert!(ReasoningRequest::parse(opts("retry_with_backoff")).is_ok());
+        // Ordinary abstract phrasing still passes, and `options: null` is a yes/no question.
+        for ok in [
+            "Option a: retry, option b: stop. Which is safer, e.g. after 2 failures in 10:30 minutes?",
+            "The plan is 0.8 done, i.e. most steps passed. Continue?",
+        ] {
+            assert!(ReasoningRequest::parse(json!({"question": ok})).is_ok(), "{ok}");
+        }
+        let yes_no =
+            ReasoningRequest::parse(json!({"question": "Retry?", "options": null})).unwrap();
+        assert_eq!(
+            yes_no.state(),
+            DecisionState::Reasoning(ReasoningState { option_count: 0 })
         );
     }
 

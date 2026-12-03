@@ -425,6 +425,9 @@ struct ChatParams {
     model: Option<tamma_providers::hub::ModelPin>,
     #[serde(default)]
     options: Option<tamma_providers::driver::TurnOptions>,
+    /// The run this turn's usage counts toward (a benchmark run spanning several turns).
+    #[serde(default)]
+    run_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1296,6 +1299,9 @@ impl Workflows {
             .clone()
             .unwrap_or_else(|| DEFAULT_PROJECT.into());
         stable_id("project_id", &project)?;
+        if let Some(run_id) = &p.run_id {
+            stable_id("run_id", run_id)?;
+        }
         let root = match root {
             Some(root) => Some(root),
             None => self
@@ -1380,6 +1386,7 @@ impl Workflows {
             normalized: Some(&normalized),
             model: p.model.clone(),
             options: p.options.clone(),
+            run_id: p.run_id.as_deref(),
             root: root.as_ref(),
             allow_cloud: true,
         })
@@ -1486,6 +1493,27 @@ impl Workflows {
         })
     }
 
+    /// The run a Tamma turn's usage (its own rows and `jev` rows) counts toward: the caller's
+    /// run id, else the project's one active workflow, else this turn alone.
+    fn orc_run_key(&self, project: &str, message_id: &str, given: Option<&str>) -> Result<String> {
+        if let Some(run) = given {
+            return Ok(run.to_owned());
+        }
+        let active: Vec<String> = self.read(|c| {
+            let mut stmt = c.prepare(
+                "SELECT workflow_id FROM workflows WHERE project_id = ?1 AND status IN ('running','waiting') LIMIT 2",
+            )?;
+            let rows = stmt
+                .query_map([project], |r| r.get(0))?
+                .collect::<rusqlite::Result<Vec<String>>>()?;
+            Ok(rows)
+        })?;
+        Ok(match active.as_slice() {
+            [one] => one.clone(),
+            _ => format!("orc-turn-{message_id}"),
+        })
+    }
+
     /// One Tamma turn (+ governed tool calls) → one reply, for a chat message or a wake-up.
     fn orc_turn(&self, t: OrcTurn<'_>) -> Result<Value> {
         let project = t.project.to_owned();
@@ -1523,7 +1551,7 @@ impl Workflows {
             text: text.clone(),
             allowed_tools: None,
             workflow_id: None,
-            run_id: None,
+            run_id: Some(self.orc_run_key(&project, &message_id, t.run_id)?),
             model: t.model.clone(),
             options: t.options.clone(),
         };
@@ -1759,6 +1787,7 @@ impl Workflows {
             normalized: None,
             model: None,
             options: None,
+            run_id: None,
             root: root.as_ref(),
             allow_cloud: false,
         });
@@ -1801,6 +1830,8 @@ struct OrcTurn<'a> {
     /// wake-up follows the routing order.
     model: Option<tamma_providers::hub::ModelPin>,
     options: Option<tamma_providers::driver::TurnOptions>,
+    /// The run key for usage; `None` uses [`Workflows::orc_run_key`].
+    run_id: Option<&'a str>,
     root: Option<&'a (String, String)>,
     /// Tamma AI planning may receive `text` as the request (only for a person's message).
     allow_cloud: bool,

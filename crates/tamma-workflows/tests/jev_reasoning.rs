@@ -65,6 +65,16 @@ fn open(h: &Harness, jev: Arc<FakeJev>, enabled: bool) -> Workflows {
 
 /// One orc turn in which the model calls `jev.decide` with `args`, then answers.
 fn ask(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value) -> Value {
+    ask_in(
+        h,
+        repo,
+        wf,
+        args,
+        json!({"project_id": "shop", "text": "Keep going."}),
+    )
+}
+
+fn ask_in(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value, chat: Value) -> Value {
     h.chat.push(ChatReply {
         text: String::new(),
         tool_calls: vec![ToolCall {
@@ -81,13 +91,7 @@ fn ask(h: &Harness, repo: &std::path::Path, wf: &Workflows, args: Value) -> Valu
         output_tokens: 1,
     });
     let root = ("shop".to_owned(), repo.to_string_lossy().into_owned());
-    let reply = wf
-        .orc_project_chat(
-            json!({"project_id": "shop", "text": "Keep going."}),
-            "local:test",
-            Some(root),
-        )
-        .unwrap();
+    let reply = wf.orc_project_chat(chat, "local:test", Some(root)).unwrap();
     assert_eq!(reply["reply"], "Done.", "the turn carries on: {reply}");
     reply["tool_results"][0].clone()
 }
@@ -147,6 +151,47 @@ fn concrete_requests_never_reach_jev_and_abstract_ones_are_answered() {
     let asked = jev.asked.lock().unwrap();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].1.project_id.as_deref(), Some("shop"));
+    // The `jev` row and the orchestrator's own rows share this turn's run key.
+    let run = asked[0].1.run_id.clone().unwrap();
+    assert!(run.starts_with("orc-turn-"), "{run}");
+    assert_eq!(
+        h.chat.calls().last().unwrap().run_id.as_deref(),
+        Some(run.as_str())
+    );
+}
+
+#[test]
+fn a_benchmark_run_id_spans_turns_for_both_usage_rows() {
+    let (h, repo) = Harness::new().with_git();
+    let jev = Arc::new(FakeJev::default());
+    let wf = open(&h, jev.clone(), true);
+    let chat = |n: u32| json!({"project_id": "shop", "text": format!("Step {n}."), "run_id": "bench-4-run-1"});
+    for n in 0..2 {
+        let r = ask_in(
+            &h,
+            &repo,
+            &wf,
+            json!({"question": "Retry once more?"}),
+            chat(n),
+        );
+        assert_eq!(r["status"], "completed", "{r}");
+    }
+    let asked = jev.asked.lock().unwrap();
+    assert!(asked
+        .iter()
+        .all(|(_, u)| u.run_id.as_deref() == Some("bench-4-run-1")));
+    assert!(h
+        .chat
+        .calls()
+        .iter()
+        .all(|c| c.run_id.as_deref() == Some("bench-4-run-1")));
+    // A run id must be a stable identifier.
+    let bad = wf.orc_project_chat(
+        json!({"project_id": "shop", "text": "Go.", "run_id": "../x y"}),
+        "local:test",
+        None,
+    );
+    assert!(bad.is_err());
 }
 
 #[test]
