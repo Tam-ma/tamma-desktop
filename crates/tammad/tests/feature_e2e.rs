@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::{client, Home};
+use common::{client, confirm_test_command, Home};
 use serde_json::{json, Value};
 use tamma_workflows::documents::{examples::valid_example, DocumentTypeKey};
 use tammad::Client;
@@ -173,6 +173,7 @@ async fn reviewer_sees_user_messages_sent_after_plan_approval() {
     // Dial 44: findings/ambiguity (35), test_spec (40), implement (25) auto-run;
     // plan (45), diff review (45), and merge (95) pause for human approval.
     call(&mut c, "governance.dial.set", json!({"value": 44})).await;
+    confirm_test_command(&mut c, &repo, &["node", "test.js"]).await;
     let started = call(
         &mut c,
         "workflow.start",
@@ -449,6 +450,7 @@ async fn cloud_issue_to_pr_merges_verified_change_without_uploading_content() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
         "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
@@ -550,6 +552,7 @@ async fn cloud_delivery_runs_the_done_checks_first_and_delivers_nothing_when_the
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
         "wait":false, "base_ref":"main", "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
@@ -643,6 +646,7 @@ async fn cloud_run_approved_with(issue: Value) -> (Value, Vec<Value>) {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
     let started = call(&mut c, "workflow.start", json!({
         "definition_id":"tamma-ai.issue-to-pr", "project_id":id, "brief":"Update the project",
         "wait":false, "test_command":["node","verify.js"], "lint_command":["git","diff","--check"]
@@ -863,6 +867,7 @@ async fn cloud_sync_moves_head_reruns_verify_and_reports_changed_bool() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
         &mut c,
@@ -964,6 +969,7 @@ async fn cloud_sync_already_up_to_date_sends_changed_false_and_continues() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
         &mut c,
@@ -1046,6 +1052,7 @@ async fn cloud_sync_conflict_aborts_merge_leaves_worktree_clean_and_reports_bloc
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
         &mut c,
@@ -1167,6 +1174,7 @@ async fn cloud_sync_then_repair_review_diff_covers_only_run_changes() {
     )
     .await;
     call(&mut c, "governance.dial.set", json!({"value":94})).await;
+    confirm_test_command(&mut c, &repo, &["node", "verify.js"]).await;
 
     let started = call(
         &mut c,

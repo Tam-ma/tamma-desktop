@@ -91,7 +91,7 @@ pub(crate) fn record_message(conn: &Connection, m: &OrcMessage<'_>, now: &str) -
 }
 
 /// The project used when a caller names none.
-pub(crate) const DEFAULT_PROJECT: &str = "default";
+pub const DEFAULT_PROJECT: &str = "default";
 
 /// Starts a daemon boot: bumps `meta.boot_seq`. Runs when the runtime opens, before any
 /// request or recovery, so every agent created or restored during this run sees the same

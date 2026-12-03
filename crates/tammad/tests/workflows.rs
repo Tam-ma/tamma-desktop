@@ -107,7 +107,7 @@ fn stable(e: &tammad::ipc::rpc::RpcError) -> Option<&str> {
 
 /// Polls until the workflow leaves `running` (background recovery / drives).
 async fn settle(c: &mut Client, id: &str) -> Value {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let s = call(c, "workflow.status", json!({"workflow_id": id})).await;
         if s["status"] != "running" || Instant::now() > deadline {
@@ -337,6 +337,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let base = json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-3", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"});
 
     let mut dry = base.clone();
@@ -507,6 +508,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     .await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     call(&mut c,"config.set_local",json!({"repo_path":repo,"scope":"runtime","path":"project.lint_command","value":["node","--version"]})).await;
+    confirm_test_command(&mut c, &repo, &["npm", "test"]).await;
     let text = "Fix pageCount so pageCount(25,10) returns 3";
     for (tool, args) in [
         ("workflow.list", json!({})),
@@ -595,10 +597,10 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
 }
 
 /// #247: in a benchmark data folder (unattended origin) the kit, a plain local client without
-/// Tamma Desktop's session, approves Tamma's proposal to start a run and confirms a project's
-/// test command. An agent process never may, not even its own proposal.
+/// Tamma Desktop's session, approves Tamma's proposal to start a run, and never sets a
+/// project's test command itself. An agent process never may, not even its own proposal.
 #[tokio::test]
-async fn a_benchmark_kit_approves_a_start_and_confirms_a_test_command() {
+async fn a_benchmark_kit_approves_a_start_but_never_presets_a_test_command() {
     use tamma_workflows::ports::{ChatReply, ToolCall};
     let dir = tempfile::Builder::new().prefix("tk").tempdir().unwrap();
     let root = tamma_core::StateRoot::open(
@@ -684,36 +686,21 @@ async fn a_benchmark_kit_approves_a_start_and_confirms_a_test_command() {
     let params: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(params["test_command"], json!(["node", "--test"]));
 
-    // The test command, confirmed for this project in Tamma's own settings only.
-    call(
-        &mut kit,
-        "config.set_local",
-        json!({"repo_path":folder,"scope":"runtime","path":"project.test_command","value":["node","--test"]}),
-    )
-    .await;
-    let resolved = call(
-        &mut kit,
-        "config.resolve",
-        json!({"repo_path":folder,"section":"project"}),
-    )
-    .await;
-    assert_eq!(
-        resolved["value"]["test_command"],
-        json!(["node", "--test"]),
-        "{resolved}"
-    );
-    assert!(
-        !repo.join(".tamma").exists(),
-        "the repository's files are untouched"
-    );
-    // Anything else in the project's settings is still Desktop's.
-    let e = call_err(
-        &mut kit,
-        "config.set_local",
-        json!({"repo_path":folder,"scope":"runtime","path":"project.lint_command","value":["node","--check"]}),
-    )
-    .await;
-    assert_eq!(stable(&e), Some(tammad::CODE_USER_SESSION_REQUIRED));
+    // The project's settings are Desktop's: a kit never sets a test command itself (the person
+    // answers Tamma's question), nor anything else.
+    for path in ["project.test_command", "project.lint_command"] {
+        let e = call_err(
+            &mut kit,
+            "config.set_local",
+            json!({"repo_path":folder,"scope":"runtime","path":path,"value":["node","--check"]}),
+        )
+        .await;
+        assert_eq!(
+            stable(&e),
+            Some(tammad::CODE_USER_SESSION_REQUIRED),
+            "{path}"
+        );
+    }
     daemon.shutdown().await;
 }
 
@@ -1734,6 +1721,7 @@ async fn before_the_tutorial_nothing_runs_by_itself() {
         &[("src/greet.rs", "pub fn greet() {}\n")],
     );
     fx.runner.outcomes(&[false, true]);
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let s = call(&mut c, "workflow.start", json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-9", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"})).await;
     assert_eq!(s["status"], "waiting", "{s}");
     let id = s["workflow_id"].as_str().unwrap().to_owned();

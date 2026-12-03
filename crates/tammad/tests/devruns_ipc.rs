@@ -8,7 +8,7 @@ mod common;
 use std::process::Command;
 use std::time::Duration;
 
-use common::{client, Home};
+use common::{client, confirm_test_command, Home};
 use serde_json::{json, Value};
 use tamma_workflows::devruns::stages::ScriptedDevAgent;
 use tamma_workflows::devruns::{debug, Kind};
@@ -91,6 +91,7 @@ async fn desktop_answers_debug_questions_and_other_clients_cannot() {
     c.call("governance.dial.set", json!({"value": 90}))
         .await
         .unwrap();
+    confirm_test_command(&mut c, &repo, &["cargo", "test"]).await;
     c.call(
         "workflow.start",
         json!({"definition_id": "adl.issue-to-pr", "project_id": "shop", "issue_id": "ISSUE-1",

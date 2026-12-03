@@ -1184,6 +1184,10 @@ export const en = {
   "decision.clarifyPlaceholder": "Your answer",
   "decision.clarifySubmit": "Send answers",
   "decision.clarifyReply": "Reply in your own words",
+  "decision.testCommandAsk": "Run this command to check work? Confirm or edit it.",
+  "decision.testCommandNone": "Tamma found no test command in this project's files. Type the command that runs its tests, or decline.",
+  "decision.testCommandPlaceholder": "For example: npm test",
+  "decision.testCommandConfirm": "Confirm",
   "review.reviewerFallback": "Reviewer",
 
   "stamp.done": "Done",

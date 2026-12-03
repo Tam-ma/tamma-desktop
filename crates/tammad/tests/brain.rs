@@ -19,7 +19,27 @@ use tammad::{Client, ClientError, RunningDaemon};
 
 const MARKER: &str = "SENTINEL-daemon-5b2e-BRIEF";
 
+/// A daemon whose workspace folder has a confirmed test command (it fails there: the folder
+/// is no repository, so standalone runs still end not done by Tamma's own check).
 async fn daemon(home: &Home) -> RunningDaemon {
+    let d = daemon_unconfirmed(home).await;
+    let mut c = client(&d).await;
+    confirm_test_command(&mut c, &home.dir.path().join("workspace")).await;
+    d
+}
+
+/// The person confirmed a test command for the project at `folder`, as Tamma Desktop stores it.
+async fn confirm_test_command(c: &mut Client, folder: &std::path::Path) {
+    c.call(
+        "config.set_local",
+        json!({"repo_path": folder, "scope": "runtime", "path": "project.test_command", "value": ["git", "diff", "--check"]}),
+    )
+    .await
+    .unwrap();
+}
+
+/// A daemon with a workspace folder and no confirmed test command.
+async fn daemon_unconfirmed(home: &Home) -> RunningDaemon {
     let mut cfg = home.config();
     let ws = home.dir.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
@@ -490,6 +510,7 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
     let mut c = client(&d).await;
     let repo = init_git_repo(&home.dir.path().join("project"));
     c.call("project.add", json!({"path": repo})).await.unwrap();
+    confirm_test_command(&mut c, &repo).await;
 
     for id in ["lax", "strict"] {
         c.call(
@@ -549,7 +570,10 @@ async fn paid_run_executes_restricted_provider_turn_through_an_enforcing_driver(
         )
         .await
         .unwrap();
-    assert_not_done_locally(&run);
+    // The project's confirmed test command passes on the run's work: Tamma's own check
+    // finds it done.
+    assert_eq!(run["status"], "completed", "{run}");
+    assert_eq!(run["completion_check"]["verdict"], "all_done", "{run}");
 
     // The non-enforcing account was skipped; the enforcing one ran with the exact restrictions.
     assert!(factory.account("lax").requests().is_empty());
@@ -643,7 +667,7 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     let ws = home.dir.path().join("workspace");
     std::fs::create_dir_all(&ws).unwrap();
     let mut cfg = home.config();
-    cfg.workspace_roots = vec![ws];
+    cfg.workspace_roots = vec![ws.clone()];
     cfg.brain.url_override = None;
     cfg.brain.auth_url_override = Some(auth.url());
     cfg.brain.login_poll_unit = Duration::from_millis(10);
@@ -654,6 +678,7 @@ async fn browser_sign_in_over_ipc_registers_refreshes_and_signs_out() {
     };
     let d = tammad::start(cfg).await.unwrap();
     let mut c = client(&d).await;
+    confirm_test_command(&mut c, &ws).await;
     let mut responses = Vec::new();
 
     let st = c.call("brain.status", json!({})).await.unwrap();
@@ -874,6 +899,7 @@ async fn chat_fixture(
     )
     .await
     .unwrap();
+    confirm_test_command(&mut c, &repo).await;
     c.call("brain.configure", json!({"tamma_ai_enabled":true}))
         .await
         .unwrap();
@@ -1207,6 +1233,23 @@ async fn provider_turn_without_project_folder_refuses_before_running_provider() 
     assert_eq!(run["status"], "failed", "{run}");
     assert_eq!(run["last_error_code"], "BRAIN.NO_WORKSPACE", "{run}");
     assert_eq!(factory.account("claude-ok").counters().turns, 0);
+    // Unattended with no folder to confirm a test command for: not done, nothing sent.
+    let sent = mock.request_count();
+    let run = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "provider_turn.v1",
+                "issue": {"title": "Plan unattended", "summary": "Should end not done"},
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "not_done", "{run}");
+    assert_eq!(run["failed_checks"], json!(["test_command"]), "{run}");
+    assert_eq!(mock.request_count(), sent);
 
     // Case 3: `tamma-ai.*` workflow on a project with no registered folder (`repo_path` absent).
     c.call("governance.dial.set", json!({"value": 100}))
@@ -1271,6 +1314,7 @@ async fn non_enforcing_ranked_account_surfaces_restrictions_unenforced() {
     };
     let d = tammad::start(cfg).await.unwrap();
     let mut c = client(&d).await;
+    confirm_test_command(&mut c, &repo).await;
 
     // Register only a non-enforcing Codex account, ranked for every kind of work.
     c.call(
@@ -1442,5 +1486,275 @@ async fn tamma_ai_work_needs_the_roles_its_steps_run_as() {
     c.call("brain.run.start", start_params(false))
         .await
         .unwrap();
+    d.shutdown().await;
+}
+
+// ── The test command stage before a standalone run ──────────────────────────────────────
+
+/// A signed-in paid seat with a workspace folder whose files suggest `npm run test`, and no
+/// confirmed test command yet.
+async fn paid_without_test_command(
+    home: &Home,
+) -> (MockBrain, RunningDaemon, Client, std::path::PathBuf) {
+    let claims = tamma_brain_client::device::b64e(br#"{"seat_tier":"pro"}"#);
+    let fixture = ["h.", claims.as_str(), ".s"].concat();
+    let mock = MockBrain::start(&fixture, MARKER).await.unwrap();
+    let ws = home.dir.path().join("workspace");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("package.json"),
+        r#"{"scripts": {"test": "node --test"}}"#,
+    )
+    .unwrap();
+    let d = daemon_unconfirmed(home).await;
+    let mut c = client(&d).await;
+    c.call(
+        "brain.configure",
+        json!({"brain_url": mock.url(), "tamma_ai_enabled": true}),
+    )
+    .await
+    .unwrap();
+    c.call("brain.workflow_consent", json!({})).await.unwrap();
+    c.call(
+        "brain.auth.set_session",
+        json!({"seat_jwt": fixture, "auto_register_device": true}),
+    )
+    .await
+    .unwrap();
+    rank_an_account(&mut c).await;
+    (mock, d, c, std::fs::canonicalize(ws).unwrap())
+}
+
+fn with(mut params: Value, key: &str, value: Value) -> Value {
+    params[key] = value;
+    params
+}
+
+/// The pending test command cards.
+async fn test_command_cards(c: &mut Client) -> Vec<Value> {
+    let inbox = c.call("task.inbox", json!({})).await.unwrap();
+    inbox["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|t| t["kind"] == "test_command" && t["state"] == "pending")
+        .cloned()
+        .collect()
+}
+
+async fn respond(c: &mut Client, task: &Value, response: &str, extra: Value) -> Value {
+    let mut p = json!({
+        "task_id": task["task_id"],
+        "expected_revision": task["revision"],
+        "command_id": tamma_core::CommandId::generate().to_string(),
+        "response": response,
+    });
+    if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    c.call("task.respond", p).await.unwrap()
+}
+
+fn starts(mock: &MockBrain) -> usize {
+    mock.count("/v1/workflows/start") + mock.count("/v1/lite/workflows/start")
+}
+
+/// Events never carry the command, a file name or the folder.
+async fn no_command_in_events(c: &mut Client, ws: &std::path::Path) {
+    let events = all_events(c).await;
+    for banned in ["node --test", "\"npm", "package.json", ws.to_str().unwrap()] {
+        assert!(!events.contains(banned), "{banned} in events");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_person_confirms() {
+    let home = Home::new();
+    let (mock, d, mut c, ws) = paid_without_test_command(&home).await;
+
+    let first = c
+        .call("brain.run.start", start_params(false))
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "awaiting_test_command", "{first}");
+    let task_id = first["test_command"]["task_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Asked once: a second start waits on the same card.
+    let second = c
+        .call("brain.run.start", start_params(false))
+        .await
+        .unwrap();
+    assert_eq!(second["test_command"]["task_id"], task_id.as_str());
+    let cards = test_command_cards(&mut c).await;
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    let candidates = cards[0]["subject"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates[0][1], "run", "{cards:?}");
+    assert_eq!(candidates[0][2], "test", "{cards:?}");
+    assert_eq!(starts(&mock), 0, "nothing starts before the person answers");
+
+    // The person confirms the found command: it is stored for the project and the waiting
+    // runs start.
+    // The person confirms the command shown (a confirm always sends it).
+    let shown = candidates[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let r = respond(&mut c, &cards[0], "accept", json!({"feedback": shown})).await;
+    assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
+    let project = c
+        .call(
+            "config.resolve",
+            json!({"repo_path": ws, "section": "project"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(project["value"]["test_command"], candidates[0], "{project}");
+    tokio::time::timeout(WAIT, async {
+        while starts(&mock) < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the waiting runs never started");
+
+    // Never asked again: the next run starts at once.
+    let run = c.call("brain.run.start", start_params(true)).await.unwrap();
+    assert!(run["run_id"].is_string(), "{run}");
+    assert!(test_command_cards(&mut c).await.is_empty());
+    wait_for_events(&mut c, "TEST_COMMAND.CARD.ANSWERED").await;
+    let events = all_events(&mut c).await;
+    assert_eq!(events.matches("TEST_COMMAND.CARD.ASKED").count(), 1);
+    no_command_in_events(&mut c, &ws).await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_edited_test_command_is_stored_and_a_waiting_run_goes_on() {
+    let home = Home::new();
+    let (mock, d, mut c, ws) = paid_without_test_command(&home).await;
+    let mut caller = client(&d).await;
+    let waiting = tokio::spawn(async move {
+        caller
+            .call("brain.run.start", start_params(true))
+            .await
+            .unwrap()
+    });
+    let card = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Some(card) = test_command_cards(&mut c).await.pop() {
+                break card;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(starts(&mock), 0);
+    let r = respond(
+        &mut c,
+        &card,
+        "request_revision",
+        json!({"feedback": "git diff --check"}),
+    )
+    .await;
+    assert_eq!(r["test_command"]["answer"], "edited", "{r}");
+    let run = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(run["run_id"].is_string(), "{run}");
+    let project = c
+        .call(
+            "config.resolve",
+            json!({"repo_path": ws, "section": "project"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        project["value"]["test_command"],
+        json!(["git", "diff", "--check"])
+    );
+    no_command_in_events(&mut c, &ws).await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_declined_test_command_ends_runs_not_done_without_asking_again() {
+    let home = Home::new();
+    let (mock, d, mut c, ws) = paid_without_test_command(&home).await;
+    let first = c
+        .call("brain.run.start", start_params(false))
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "awaiting_test_command");
+    let card = test_command_cards(&mut c).await.pop().unwrap();
+    let r = respond(&mut c, &card, "reject", json!({})).await;
+    assert_eq!(r["test_command"]["answer"], "declined", "{r}");
+
+    let run = c.call("brain.run.start", start_params(true)).await.unwrap();
+    assert_eq!(run["status"], "not_done", "{run}");
+    assert_eq!(run["failed_checks"], json!(["test_command"]));
+    assert!(test_command_cards(&mut c).await.is_empty());
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(starts(&mock), 0, "a declined project starts nothing");
+    wait_for_events(&mut c, "TEST_COMMAND.RUN.NOT_DONE").await;
+    let events = all_events(&mut c).await;
+    assert_eq!(events.matches("TEST_COMMAND.CARD.ASKED").count(), 1);
+    assert!(events.contains("TEST_COMMAND.CARD.ANSWERED"));
+    no_command_in_events(&mut c, &ws).await;
+    d.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn with_nobody_to_answer_a_run_without_a_test_command_ends_not_done() {
+    let home = Home::new();
+    let (mock, d, mut c, _ws) = paid_without_test_command(&home).await;
+    // Unattended (`person: false`): no card, not done.
+    let run = c
+        .call(
+            "brain.run.start",
+            with(start_params(true), "person", json!(false)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "not_done", "{run}");
+    assert_eq!(run["failed_checks"], json!(["test_command"]));
+    assert!(test_command_cards(&mut c).await.is_empty());
+
+    // An agent's run: the card is opened for the person, the run ends not done, and the
+    // agent cannot answer the card.
+    let agent = d.agent_pids().register(std::process::id());
+    let run = c.call("brain.run.start", start_params(true)).await.unwrap();
+    assert_eq!(run["status"], "not_done", "{run}");
+    let card = test_command_cards(&mut c)
+        .await
+        .pop()
+        .expect("the person's card");
+    assert_eq!(run["test_command"]["task_id"], card["task_id"]);
+    let e = c
+        .call(
+            "task.respond",
+            json!({
+                "task_id": card["task_id"],
+                "expected_revision": card["revision"],
+                "command_id": tamma_core::CommandId::generate().to_string(),
+                "response": "accept",
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(code_of(&e).contains("AGENT_FORBIDDEN"), "{e:?}");
+    drop(agent);
+    assert_eq!(
+        test_command_cards(&mut c).await.len(),
+        1,
+        "still the person's"
+    );
+    assert_eq!(starts(&mock), 0);
     d.shutdown().await;
 }

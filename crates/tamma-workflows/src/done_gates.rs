@@ -695,9 +695,9 @@ pub(crate) fn package_scripts(package_json: Option<&str>) -> BTreeMap<String, St
 
 /// Whether running `argv` on the landed commit runs code this change edited: a package script
 /// (or its `pre`/`post` hook) that differs from the base, a script or argument naming a file
-/// the change touched, or the package manager's own settings. A command that is neither a
-/// package script nor names a changed file (`cargo test`, `pytest`) is not changed here; the
-/// pinned checks judge those.
+/// the change touched, the package manager's own settings, or a file that defines what the
+/// command runs (a Makefile, `Cargo.toml`/`build.rs`, `tox.ini`, `conftest.py`, a Gradle or
+/// Maven build, …). Launchers count as their program (`npm.cmd` is `npm`).
 pub(crate) fn command_changed(
     argv: &[String],
     base: &BTreeMap<String, String>,
@@ -712,21 +712,23 @@ pub(crate) fn command_changed(
     if argv.iter().any(|a| touched(a)) {
         return true;
     }
-    let Some(pm) = argv.first().map(String::as_str) else {
+    use tamma_core::check_definitions as defs;
+    let Some(pm) = argv.first().map(|p| defs::program_name(p)) else {
         return false;
     };
-    if !["npm", "pnpm", "yarn", "bun"].contains(&pm) {
-        return false;
-    }
-    const SETTINGS: &[&str] = &[
-        ".npmrc",
-        ".yarnrc",
-        ".yarnrc.yml",
-        ".pnpmfile.cjs",
-        "bunfig.toml",
-    ];
-    if changed.iter().any(|f| SETTINGS.contains(&f.as_str())) {
+    // The files that define what the command runs (a Makefile, `Cargo.toml` and `build.rs`,
+    // `tox.ini`, a `conftest.py`, the package manager's settings, …). For a package manager,
+    // `package.json` itself is judged by its scripts below.
+    let definitions: Vec<&str> = defs::definition_files(argv)
+        .iter()
+        .copied()
+        .filter(|d| *d != "package.json")
+        .collect();
+    if changed.iter().any(|f| defs::is_definition(f, &definitions)) {
         return true;
+    }
+    if !defs::PACKAGE_MANAGERS.contains(&pm.as_str()) {
+        return false;
     }
     let name = match argv.get(1).map(String::as_str) {
         Some("run" | "run-script") => argv.get(2).map(String::as_str),
@@ -1698,6 +1700,35 @@ mod tests {
             &base,
             &edited,
             none
+        ));
+        // Windows launchers and the other ecosystems' definition files.
+        assert!(command_changed(&argv("npm.cmd test"), &base, &edited, none));
+        for (cmd, file) in [
+            ("make test", "Makefile"),
+            ("cargo test", "build.rs"),
+            ("cargo test", "Cargo.toml"),
+            ("tox", "tox.ini"),
+            ("pytest", "tests/conftest.py"),
+            ("python -m pytest", "pyproject.toml"),
+            ("gradle test", "build.gradle.kts"),
+            ("mvn test", "pom.xml"),
+            ("swift test", "Package.swift"),
+            ("bundle exec rake test", "Rakefile"),
+            ("deno test", "deno.json"),
+            ("mix test", "mix.exs"),
+            ("bun test", "bunfig.toml"),
+            ("pnpm.cmd test", ".npmrc"),
+        ] {
+            assert!(
+                command_changed(&argv(cmd), &base, &base, &[file.to_owned()]),
+                "{cmd} after {file} changed"
+            );
+        }
+        assert!(!command_changed(
+            &argv("cargo test"),
+            &base,
+            &base,
+            &["src/lib.rs".to_owned()]
         ));
         assert!(command_changed(&argv("npm test"), &base, &edited, none));
         assert!(!command_changed(&argv("npm test"), &base, &base, none));

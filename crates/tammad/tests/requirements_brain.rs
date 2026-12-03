@@ -103,6 +103,7 @@ async fn sign_in(c: &mut Client, home: &Home) {
     )
     .await
     .unwrap();
+    confirm_test_command(c, &repo, &["cargo", "test"]).await;
     c.call("brain.configure", json!({"tamma_ai_enabled": true}))
         .await
         .unwrap();

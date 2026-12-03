@@ -1282,6 +1282,30 @@ pub fn validate(v: &Value) -> Vec<Diagnostic> {
         ));
     }
     if v["project"]
+        .get("test_command_declined")
+        .is_some_and(|on| !on.is_boolean())
+    {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.test_command_declined",
+            "expected a boolean",
+        ));
+    }
+    if v["project"]
+        .get("test_command_fingerprint")
+        .is_some_and(|f| {
+            !f.as_str().is_some_and(|f| {
+                f.is_empty() || (f.len() == 64 && f.bytes().all(|b| b.is_ascii_hexdigit()))
+            })
+        })
+    {
+        out.push(Diagnostic::error(
+            "CONFIG.INVALID_VALUE",
+            "project.test_command_fingerprint",
+            "expected a SHA-256 hex digest",
+        ));
+    }
+    if v["project"]
         .get("jev_reasoning")
         .is_some_and(|on| !on.is_boolean())
     {
