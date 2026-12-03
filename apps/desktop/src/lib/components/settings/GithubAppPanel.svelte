@@ -4,11 +4,19 @@
   result on this computer (or the person types the code GitHub shows). The panel shows which
   repositories send updates, when the last one arrived, and any problem, in plain words.
   Disconnect stops updates, unbinds the repositories and forgets the local state.
+
+  Connect GitHub works only once Tamma AI is on, this computer is linked and the data notice is
+  accepted. Until then the button is disabled with the reason from `tammaAi.account` (the same
+  state the Tamma AI section shows), next to one button that does what is missing first.
 -->
 <script lang="ts">
   import { untrack } from "svelte";
   import { ago, normalizeGithubStatus, updatesLabel, type GithubAppStatus } from "../../brain/github-app";
   import { tammaAi } from "../../brain/brain.svelte";
+  import { githubFixKey } from "../../brain/account-state";
+  import type { MessageKey } from "../../i18n/catalog.en";
+  import { i18n } from "../../i18n/i18n.svelte";
+  import TammaAiSentNotice from "../legal/TammaAiSentNotice.svelte";
   import { openExternal } from "../../shell/open-external";
   import { daemon } from "../../stores/daemon.svelte";
   import Icon from "../primitives/Icon.svelte";
@@ -31,10 +39,23 @@
 
   const connect = $derived(status?.connect ?? null);
   const connecting = $derived(connect?.status === "waiting" || connect?.status === "confirming");
+  const account = $derived(tammaAi.account);
+  const blocker = $derived(account.githubBlocker);
+  /** A connect attempt that ended before the account last changed; its message is out of date. */
+  let staleConnectId = $state<string | null>(null);
+
+  // Replies can arrive out of order (a poll that started before an action): an older one never
+  // replaces a newer one that was already shown.
+  let issued = 0;
+  let shown = 0;
 
   async function call(op: Parameters<typeof daemon.call>[0]): Promise<void> {
+    const seq = ++issued;
     try {
-      status = normalizeGithubStatus(await daemon.call(op));
+      const next = normalizeGithubStatus(await daemon.call(op));
+      if (seq < shown) return;
+      shown = seq;
+      status = next;
       loadError = null;
     } catch {
       loadError = "Couldn't check GitHub updates. Make sure Tamma is running, then try again.";
@@ -63,7 +84,7 @@
 
   async function openInstall(): Promise<void> {
     const url = connect?.installUrl;
-    if (!url) return;
+    if (!url || blocker !== null) return;
     try {
       await openExternal(url);
     } catch {
@@ -83,7 +104,7 @@
   async function submitCode(e: SubmitEvent): Promise<void> {
     e.preventDefault();
     const value = code.trim();
-    if (!value) return;
+    if (!value || blocker !== null) return;
     await act({ op: "brain_github_connect_code", code: value });
     if (status?.connected) code = "";
   }
@@ -97,6 +118,12 @@
     }
   }
 
+  /** Turns Tamma AI on, accepts the notice shown here and links this computer, then connects. */
+  async function fixAndConnect(): Promise<void> {
+    await tammaAi.link(!account.notice);
+    if (tammaAi.account.githubBlocker === null) await startConnect();
+  }
+
   async function disconnect(): Promise<void> {
     confirmingDisconnect = false;
     await act({ op: "brain_github_disconnect" });
@@ -105,19 +132,24 @@
   $effect(() => {
     untrack(() => {
       void call({ op: "brain_github_status" }).then(schedule);
+      if (!tammaAi.status) void tammaAi.refresh();
     });
     return () => {
       if (timer !== null) clearTimeout(timer);
     };
   });
 
-  // Signing in or out of Tamma AI (or turning it off) resets GitHub updates: look again.
-  let seenAccount: string | null | undefined;
+  // Signing in or out of Tamma AI, linking, or turning it off resets GitHub updates: look again,
+  // and stop showing the message of an attempt made before the change.
+  let seenAccount: string | undefined;
   $effect(() => {
-    const account = tammaAi.status ? `${tammaAi.status.signedIn}:${tammaAi.status.enabled}:${tammaAi.status.email ?? ""}` : null;
+    const key = `${account.phase}:${account.tammaAiOn}:${account.notice}:${tammaAi.status?.email ?? ""}`;
     untrack(() => {
-      if (seenAccount !== undefined && account !== seenAccount) void call({ op: "brain_github_status" });
-      seenAccount = account;
+      if (seenAccount !== undefined && key !== seenAccount) {
+        staleConnectId = status?.connect?.id ?? null;
+        void call({ op: "brain_github_status" });
+      }
+      seenAccount = key;
     });
   });
 </script>
@@ -154,6 +186,10 @@
 
     {#if connecting && connect}
       <div class="flex flex-col gap-2 rounded-md border border-line p-3" data-testid="github-app-connecting" aria-live="polite">
+        {#if blocker !== null}
+          <!-- The account changed under a waiting attempt: say why it can't finish; only Cancel. -->
+          <p class="text-warn" role="status" data-testid="github-app-blocked" data-blocker={blocker}>{i18n.t(`tammaAi.github.blocked.${blocker}` as MessageKey)}</p>
+        {:else}
         {#if connect.message && connect.status === "waiting"}
           <p class="text-warn" role="status" data-testid="github-app-connect-note">{connect.message}</p>
         {/if}
@@ -181,14 +217,15 @@
           <p class="font-medium">Install Tamma Desktop on GitHub in your browser.</p>
           <p class="text-muted">Choose the repositories Tamma should hear about. Tamma finishes on its own when GitHub sends you back.</p>
         {/if}
+        {/if}
         <div class="flex flex-wrap gap-2">
-          {#if connect.installUrl}
+          {#if connect.installUrl && blocker === null}
             <button type="button" class="btn btn-sm" onclick={openInstall} data-testid="github-app-open"><Icon name="external" size={13} />Open GitHub again</button>
           {/if}
           <button type="button" class="btn btn-sm" disabled={busy} onclick={() => act({ op: "brain_github_connect_cancel" })} data-testid="github-app-cancel"><Icon name="x" size={13} />Cancel</button>
         </div>
       </div>
-    {:else if connect && connect.message && !status.connected}
+    {:else if connect && connect.message && !status.connected && blocker === null && connect.id !== staleConnectId}
       <p class="text-warn" role="status" data-testid="github-app-connect-result" data-status={connect.status}>{connect.message}</p>
     {/if}
 
@@ -253,7 +290,20 @@
         </div>
       {/if}
     {:else if !connecting}
-      <button type="button" class="btn btn-sm btn-primary self-start" disabled={busy} onclick={startConnect} data-testid="github-app-connect"><Icon name="external" size={13} />Connect GitHub</button>
+      {#if blocker}
+        <p class="text-warn" role="status" data-testid="github-app-blocked" data-blocker={blocker}>{i18n.t(`tammaAi.github.blocked.${blocker}` as MessageKey)}</p>
+        {#if account.linkError}
+          <!-- The one-click fix failed: which step, in fixed words (never the server's). -->
+          <p class="text-warn" role="alert" data-testid="github-app-fix-error" data-code={account.linkErrorCode}>{i18n.t(account.linkError, { code: account.linkErrorCode ?? "" })}</p>
+        {/if}
+        {#if account.githubFixable}
+          {#if !account.notice}
+            <div data-testid="github-app-notice"><TammaAiSentNotice place="github" /></div>
+          {/if}
+          <button type="button" class="btn btn-sm btn-primary self-start" disabled={busy || tammaAi.busy} onclick={fixAndConnect} data-testid="github-app-fix"><Icon name="key" size={13} />{i18n.t(githubFixKey(account))}</button>
+        {/if}
+      {/if}
+      <button type="button" class="btn btn-sm self-start {blocker ? '' : 'btn-primary'}" disabled={busy || blocker !== null} aria-disabled={blocker !== null} onclick={startConnect} data-testid="github-app-connect"><Icon name="external" size={13} />Connect GitHub</button>
     {/if}
   {/if}
 </section>
