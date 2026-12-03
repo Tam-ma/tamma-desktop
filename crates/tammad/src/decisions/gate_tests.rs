@@ -6,7 +6,8 @@ use std::sync::OnceLock;
 use tamma_connectors::{testing::Scripted, vault::MemoryVault};
 use tamma_core::{Seq, StateRoot};
 use tamma_decide::{
-    ModelSizeState, Question, RoleKind, SizeBucket, DECISION_EVENT_TYPE, POINT_IDS,
+    point_context::PointContext, ChatIntentState, ClarityState, ContextMode, ModelSizeState,
+    Question, RoleKind, SizeBucket, DECISION_EVENT_TYPE, POINT_IDS,
 };
 use tamma_workflows::ports::{
     Agent, AgentOutput, AgentRequest, ChatModel, ChatReply, ChatRequest, PortError, ScriptedAgent,
@@ -20,14 +21,26 @@ struct Turns {
     chat: ScriptedChat,
 }
 impl Turns {
+    /// Calls each point the way its real caller does: P1 and P2 carry their text as
+    /// context (they are never sent without it), the others a model-size state.
     fn probe(&self, ids: &[&str], request: &str) {
-        let state = DecisionState::ModelSize(ModelSizeState {
-            role: RoleKind::Implementer,
-            task_size: SizeBucket::from_chars(request.chars().count()),
-            line_count_bucket: SizeBucket::from_lines(request.lines().count()),
-        });
         for id in ids {
             let mut point = DecisionPoint::new(*id);
+            let state = match *id {
+                "P1" => {
+                    point.context = PointContext::p1(ContextMode::Full, request);
+                    DecisionState::ChatIntent(ChatIntentState::of(request))
+                }
+                "P2" => {
+                    point.context = PointContext::p2(ContextMode::Full, request);
+                    DecisionState::Clarity(ClarityState::of(request, false))
+                }
+                _ => DecisionState::ModelSize(ModelSizeState {
+                    role: RoleKind::Implementer,
+                    task_size: SizeBucket::from_chars(request.chars().count()),
+                    line_count_bucket: SizeBucket::from_lines(request.lines().count()),
+                }),
+            };
             point.mode = DecisionMode::Act;
             point.questions.insert(
                 "ready".into(),
@@ -231,12 +244,11 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
         .unwrap();
     drop(client);
     daemon.shutdown().await;
-    let expected = turns.agent.calls().len() * (POINT_IDS.len() - 1) + turns.chat.calls().len();
-    assert!(expected >= POINT_IDS.len());
-    assert_eq!(wire.requests().len(), expected);
+    // The real P1 and P2 callers run too, so count what reached Jev from the records.
     let store = Store::open(&root, Default::default()).unwrap();
     let mut query = tamma_store::EventQuery::after(Seq::ZERO);
     let mut seen = std::collections::BTreeSet::new();
+    let mut sent = 0;
     loop {
         let page = store.read_page(&query).unwrap();
         for event in page
@@ -244,13 +256,21 @@ async fn workflow_and_chat_can_call_typesafe_with_consent_and_key_without_flag()
             .into_iter()
             .filter(|e| e.event_type.as_str() == DECISION_EVENT_TYPE)
         {
-            assert_eq!(event.payload["engine"], "jev");
-            seen.insert(event.payload["point_id"].as_str().unwrap().to_owned());
+            let reason = event.payload["fallback_reason"].as_str();
+            assert_ne!(reason, Some("context_required"));
+            if reason.is_none() {
+                assert_eq!(event.payload["engine"], "jev");
+            }
+            if !reason.is_some_and(|r| NOT_SENT.contains(&r)) {
+                sent += 1;
+                seen.insert(event.payload["point_id"].as_str().unwrap().to_owned());
+            }
         }
         if !page.has_more {
             break;
         }
         query.after_seq = page.next_after_seq;
     }
+    assert_eq!(wire.requests().len(), sent);
     assert_eq!(seen, POINT_IDS.into_iter().map(str::to_owned).collect());
 }

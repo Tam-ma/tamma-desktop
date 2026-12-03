@@ -1,9 +1,10 @@
 //! The question each point asks Jev, with code-built option text.
 //!
 //! Option text is written here, in code, and never taken from a case: outside text can't reach
-//! the option channel. The shipped points (P3–P7) copy their production wording, so a change
-//! there should be mirrored here (see `source`). P1/P2, the #204 workflow forks and the #205
-//! borderline check have no production question yet; theirs are placeholders until they land.
+//! the option channel. The shipped points (P1–P7) copy their production wording
+//! (`tamma_decide::point_text`), so a change there should be mirrored here (see `source`; a
+//! test checks they match). The #204 workflow forks and the #205 borderline check have no
+//! production question yet; theirs are placeholders until they land.
 
 use std::collections::BTreeMap;
 
@@ -153,9 +154,10 @@ pub static POINTS: &[PointSpec] = &[
             opt("settings", "settings", "Settings: it asks to change a Tamma setting, account or preference"),
         ],
         tighten_only: None,
+        // Production asks P1 only in full mode; in abstract mode it stays local.
         full_only: true,
-        status: Status::Placeholder,
-        source: "none yet (P1 chat intent stays local in production)",
+        status: Status::Shipped,
+        source: "crates/tamma-workflows/src/orc/intent.rs",
     },
     PointSpec {
         id: "P2",
@@ -168,9 +170,10 @@ pub static POINTS: &[PointSpec] = &[
             opt("escalate", "escalate", "Escalate: it conflicts with policy or needs a person's decision beyond one clarifying question"),
         ],
         tighten_only: None,
+        // Production asks P2 only in full mode; in abstract mode it stays local.
         full_only: true,
-        status: Status::Placeholder,
-        source: "none yet (P2 clarity check stays local in production)",
+        status: Status::Shipped,
+        source: "crates/tamma-workflows/src/lifecycle/clarity.rs",
     },
     PointSpec {
         id: "P3",
@@ -327,8 +330,8 @@ pub fn spec(id: &str) -> Option<&'static PointSpec> {
     POINTS.iter().find(|p| p.id == id)
 }
 
-/// Points whose thresholds #206's benchmark mode accepts (`RunJev`, `BENCHMARK_POINTS`).
-pub const BENCHMARK_POINTS: [&str; 5] = ["P3", "P4", "P5", "P6", "P7"];
+/// Points whose thresholds #206's benchmark mode accepts (`RunJev`): production's own list.
+pub use tamma_decide::BENCHMARK_POINTS;
 
 /// Points ordered for reports.
 pub fn order() -> BTreeMap<&'static str, usize> {

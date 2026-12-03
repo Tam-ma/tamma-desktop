@@ -35,14 +35,12 @@ async fn decisions_defaults_validation_fencing_and_restart_round_trip() {
     let daemon = tammad::start(cfg.clone()).await.unwrap();
     let mut c = client(&daemon).await;
 
-    // 1. Builtin defaults: consent=false, act_enabled=false, P3..P7 all off with deadline 1500ms & retry_budget 1 (P1/P2 disabled).
+    // 1. Builtin defaults: consent=false, act_enabled=false, P1..P7 all off with deadline 1500ms & retry_budget 1.
     let resolved = c.call("config.resolve", json!({})).await.unwrap();
     let decisions = &resolved["value"]["decisions"];
     assert_eq!(decisions["consent"], json!(false));
     assert_eq!(decisions["act_enabled"], json!(false));
-    assert!(decisions.get("P1").is_none());
-    assert!(decisions.get("P2").is_none());
-    for id in ["P3", "P4", "P5", "P6", "P7"] {
+    for id in tamma_decide::POINT_IDS {
         assert_eq!(decisions[id]["mode"], json!("off"), "{id} default mode");
         assert_eq!(decisions[id]["thresholds"], json!({}), "{id} thresholds");
         assert_eq!(decisions[id]["deadline_ms"], json!(1500), "{id} deadline");
@@ -122,10 +120,8 @@ async fn decisions_defaults_validation_fencing_and_restart_round_trip() {
     .await
     .unwrap();
 
-    // 3. Invalid updates (including permanently disabled P1 and P2) are rejected and do not corrupt stored config.
+    // 3. Invalid updates are rejected and do not corrupt stored config.
     for invalid in [
-        json!({"path": "decisions.P1", "value": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}}),
-        json!({"path": "decisions.P2", "value": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}}),
         json!({"path": "decisions.P4", "value": {"mode": "bogus", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}}),
         json!({"path": "decisions.P9", "value": {"mode": "observe", "thresholds": {}, "deadline_ms": 1500, "retry_budget": 1}}),
         json!({"path": "decisions.P5", "value": {"mode": "act", "thresholds": {"review_again": 1.5}, "deadline_ms": 1500, "retry_budget": 1}}),
@@ -322,7 +318,7 @@ async fn decision_key_rpc_never_echoes_secret_and_respects_gates() {
 }
 
 #[tokio::test]
-async fn v0_1_11_upgrade_keeps_p3_p7_and_consent_and_drops_p1_p2_on_save() {
+async fn v0_1_11_upgrade_keeps_p1_p7_and_consent_across_saves() {
     let home = Home::new();
     let wire = Arc::new(Scripted::new());
     let mut cfg = home.config();
@@ -435,15 +431,17 @@ retry_budget = 1
     )
     .unwrap();
 
-    // 2. Boot upgraded daemon: `config.resolve` must be valid with P1/P2 stripped and consent + P3–P7 intact.
+    // 2. Boot upgraded daemon: `config.resolve` must be valid with consent and P1–P7 intact
+    //    (P1 and P2 are active points again, so their saved rows load as saved).
     let daemon = tammad::start(cfg.clone()).await.unwrap();
     let mut c = client(&daemon).await;
     let resolved = c.call("config.resolve", json!({})).await.unwrap();
     assert_eq!(resolved["valid"], json!(true));
     let d = &resolved["value"]["decisions"];
     assert_eq!(d["consent"], json!(true));
-    assert!(d.get("P1").is_none());
-    assert!(d.get("P2").is_none());
+    assert_eq!(d["P1"]["mode"], json!("act"));
+    assert_eq!(d["P1"]["thresholds"]["propose_work"], json!(0.8));
+    assert_eq!(d["P2"]["mode"], json!("observe"));
     assert_eq!(d["P3"]["mode"], json!("recommend"));
     assert_eq!(d["P3"]["deadline_ms"], json!(1200));
     assert_eq!(
@@ -458,7 +456,7 @@ retry_budget = 1
     assert_eq!(d["P7"]["mode"], json!("recommend"));
     assert_eq!(d["P7"]["deadline_ms"], json!(1300));
 
-    // 3. On the next save to any decisions setting, retired P1/P2 rows are dropped from `config_runtime`.
+    // 3. A save to another decisions setting keeps the P1/P2 rows in `config_runtime`.
     c.call(
         "config.set_local",
         json!({
@@ -469,7 +467,7 @@ retry_budget = 1
     .await
     .unwrap();
 
-    // Also check local.toml drops P1/P2 on next save.
+    // And keeps them in local.toml.
     let repo_dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(repo_dir.path().join(".tamma")).unwrap();
     std::fs::write(
@@ -503,20 +501,14 @@ retry_budget = 1
     .await
     .unwrap();
     let local_toml = std::fs::read_to_string(repo_dir.path().join(".tamma/local.toml")).unwrap();
-    assert!(
-        !local_toml.contains("P1"),
-        "local.toml must drop P1 on save"
-    );
-    assert!(
-        !local_toml.contains("P2"),
-        "local.toml must drop P2 on save"
-    );
+    assert!(local_toml.contains("P1"), "local.toml must keep P1");
+    assert!(local_toml.contains("P2"), "local.toml must keep P2");
     assert!(local_toml.contains("P5"), "local.toml must keep P5");
 
     drop(c);
     daemon.shutdown().await;
 
-    // Verify P1/P2 rows were removed from SQLite `config_runtime` while consent + P3–P7 stayed intact.
+    // Verify consent and P1–P7 rows stayed in SQLite `config_runtime`.
     let conn = rusqlite::Connection::open(&threads_db).unwrap();
     let mut stmt = conn
         .prepare("SELECT path FROM config_runtime WHERE project_key = 'global' ORDER BY path")
@@ -526,17 +518,13 @@ retry_budget = 1
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
-    assert!(!paths
-        .iter()
-        .any(|p| p == "decisions.P1" || p.starts_with("decisions.P1.")));
-    assert!(!paths
-        .iter()
-        .any(|p| p == "decisions.P2" || p.starts_with("decisions.P2.")));
+    assert!(paths.iter().any(|p| p == "decisions.P1"));
+    assert!(paths.iter().any(|p| p == "decisions.P2"));
     assert!(paths.iter().any(|p| p == "decisions.consent"));
     assert!(paths.iter().any(|p| p == "decisions.P3"));
     assert!(paths.iter().any(|p| p == "decisions.P6"));
 
-    // Verify `Threads::decision_settings()` returns `Some` with consent=true and all P3–P7 intact.
+    // Verify `Threads::decision_settings()` returns `Some` with consent=true and all P1–P7 intact.
     let threads =
         tamma_threads::Threads::open(cfg.threads.clone(), tamma_threads::null_sink()).unwrap();
     let settings = threads
@@ -559,6 +547,9 @@ retry_budget = 1
         settings.points["P7"].mode,
         tamma_decide::DecisionMode::Recommend
     );
-    assert!(!settings.points.contains_key("P1"));
-    assert!(!settings.points.contains_key("P2"));
+    assert_eq!(settings.points["P1"].mode, tamma_decide::DecisionMode::Act);
+    assert_eq!(
+        settings.points["P2"].mode,
+        tamma_decide::DecisionMode::Observe
+    );
 }

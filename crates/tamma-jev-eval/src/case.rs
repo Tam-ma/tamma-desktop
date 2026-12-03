@@ -177,6 +177,17 @@ pub fn validate(case: &Case) -> Result<(), String> {
             return err("baseline is not an action of the point");
         }
     }
+    // P1 and P2 send one text, under the name production gives it.
+    let text_field = match case.point.as_str() {
+        "P1" => Some("message"),
+        "P2" => Some("issue"),
+        _ => None,
+    };
+    if let Some(field) = text_field {
+        if !case.context.get(field).is_some_and(Value::is_string) {
+            return err("this point needs its text in context");
+        }
+    }
     if spec.tighten_only.is_some() && case.baseline.is_none() {
         return err("a tighten-only point needs a baseline");
     }

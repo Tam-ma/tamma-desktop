@@ -689,6 +689,11 @@
                 disabled={!settings.consent || busy}
                 onchange={(v) => togglePoint(point.id, v)}
               />
+              {#if point.fullOnly}
+                <p class="mt-0.5 text-2xs text-muted" data-testid="fast-decision-full-only-{point.id}">
+                  {i18n.t("fastDecisions.points.fullOnly")}
+                </p>
+              {/if}
             </div>
             <div class="flex shrink-0 items-center gap-1.5">
               {#if point.id === "P3"}

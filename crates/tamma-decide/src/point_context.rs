@@ -16,7 +16,8 @@
 //! | `jev.decide` | `context` |
 //!
 //! Every builder follows the same rules:
-//! - In `abstract` mode it builds nothing: the request carries the typed state only.
+//! - In `abstract` mode it builds nothing: the request carries the typed state only. P1 and
+//!   P2 ([`crate::CONTEXT_POINTS`]) decide from real text alone, so they are not sent at all.
 //! - Each piece of text runs through `redact_known_tokens` first.
 //! - A piece that names or quotes a secret file (what `fs.read.secrets` covers, checked with
 //!   `tamma_sensitive_paths::is_secret_path`) or carries a credential value is dropped whole,
@@ -179,9 +180,8 @@ impl PointContext {
         self.fields.is_empty()
     }
 
-    /// The JSON object the Jev engine sends under [`UNTRUSTED_FIELD`]. Nothing else may
-    /// serialize it.
-    pub(crate) fn wire(&self) -> Value {
+    /// The JSON object sent under [`UNTRUSTED_FIELD`] (see [`wire_state`]).
+    fn wire(&self) -> Value {
         Value::Object(
             self.fields
                 .iter()
@@ -233,6 +233,17 @@ impl PointContext {
             self.fields.insert(field, out);
         }
     }
+}
+
+/// The request state Jev receives: the typed state, plus the point's real context (when there
+/// is any) as untrusted data under [`UNTRUSTED_FIELD`]. The Jev engine and the eval harness
+/// both build their requests with it, so the two send the same shape.
+pub fn wire_state(state: &crate::DecisionState, context: Option<&PointContext>) -> Value {
+    let mut wire = serde_json::to_value(state).expect("serializable state");
+    if let (Some(context), Value::Object(fields)) = (context.filter(|c| !c.is_empty()), &mut wire) {
+        fields.insert(UNTRUSTED_FIELD.into(), context.wire());
+    }
+    wire
 }
 
 /// Whether any raw string in `value` (keys included) names or quotes a secret, checked the

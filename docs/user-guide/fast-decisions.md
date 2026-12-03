@@ -1,8 +1,8 @@
 # Fast decisions
 
-Fast decisions is an optional, experimental feature. It uses TypeSafe Jev for small structured choices — such as which configured model size fits a task, tool safety hints, review triage, failure recovery, and notification priority.
+Fast decisions is an optional, experimental feature. It uses TypeSafe Jev for small structured choices — such as what a chat message asks for, whether an issue is clear enough to plan, which configured model size fits a task, tool safety hints, review triage, failure recovery, and notification priority.
 
-It does not write code or run tools. Tamma and your coding tools keep control of the work and its permissions. Chat intent/flow selection and clarity checks stay permanently local on your own tools and are never sent to TypeSafe.
+It does not write code or run tools. Tamma and your coding tools keep control of the work and its permissions. Chat intent and clarity checks are asked only in **full** context: in privacy mode (**abstract**) they stay local on your own tools and nothing is sent.
 
 ## What is sent
 

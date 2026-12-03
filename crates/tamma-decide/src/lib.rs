@@ -20,9 +20,11 @@ pub const NONE_FITS: &str = "none_fits";
 pub const CONFIDENCE_TOLERANCE: f64 = 0.02;
 /// Longest server-requested wait (`retry-after-ms` / `Retry-After`) honoured before one retry.
 pub const RETRY_AFTER_CAP: Duration = Duration::from_secs(2);
-/// Active TypeSafe Jev decision points. P1 (chat intent/flow) and P2 (clarity check)
-/// stay permanently local so user messages and issue text never leave the device.
-pub const POINT_IDS: [&str; 5] = ["P3", "P4", "P5", "P6", "P7"];
+/// Active TypeSafe Jev decision points.
+pub const POINT_IDS: [&str; 7] = ["P1", "P2", "P3", "P4", "P5", "P6", "P7"];
+/// Points that decide from real text alone: P1 (chat intent) and P2 (clarity check). They are
+/// never sent without their real context, so in `abstract` mode they stay local.
+pub const CONTEXT_POINTS: [&str; 2] = ["P1", "P2"];
 /// Internal TypeSafe Jev point ID for the shared decision module (`JevDecider`).
 pub const DECISION_MODULE_POINT_ID: &str = "decision_module";
 /// Version of the Fast-decisions consent text. A consent given under an older text does not
@@ -155,10 +157,11 @@ impl DecisionPoint {
 
 mod state;
 pub use state::{
-    ApprovalState, DecisionState, DurationBucket, FailureClass, FailureTriageState, FileKind,
-    IssueCategory, IssueSeverity, ModelSizeState, ModuleDecisionState, NotificationClass,
-    NotificationState, PolicyDisposition, ReviewIssueTag, ReviewTriageState, ReviewVerdict,
-    ReviewerKind, RoleKind, SizeBucket, StageKind, ToolKind, ToolOperation,
+    ApprovalState, ChatIntentState, ClarityState, DecisionState, DurationBucket, FailureClass,
+    FailureTriageState, FileKind, IssueCategory, IssueSeverity, ModelSizeState,
+    ModuleDecisionState, NotificationClass, NotificationState, PolicyDisposition, ReviewIssueTag,
+    ReviewTriageState, ReviewVerdict, ReviewerKind, RoleKind, SizeBucket, StageKind, ToolKind,
+    ToolOperation,
 };
 /// Ledger-safe evaluation. The baseline action delegates to the existing deterministic or generative path.
 #[derive(Clone, Debug, Serialize, Deserialize)]

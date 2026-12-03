@@ -52,6 +52,8 @@ Every decision sends its typed state. In `full` mode it also sends its own real 
 
 | Point | Typed state (both modes) | Real context (`full` mode only) |
 |---|---|---|
+| Chat intent (P1) | `message_size` and `line_count_bucket` buckets | your chat message |
+| Clarity check (P2) | `brief_size` and `line_count_bucket` buckets, `has_findings` | the issue brief |
 | Model size per task (P3) | `role` category, coarse `task_size` bucket, `line_count_bucket` | the task text |
 | Tool safety hints (P4) | `tool_kind` (all MCP tools collapse to `external_tool`), `operation` category, local `baseline` disposition, `autonomy_level` | the tool name, and its command or arguments |
 | Review feedback (P5) | `verdict`, `reviewer_kind` (`agent` / `human`), issue severity & category tags, counts, `file_kinds_touched` (`src` / `test` / `config` / `ci` / `docs` / `other`) | the review summary, each issue's text, and the earlier blockers |
@@ -62,9 +64,9 @@ Each piece of real context is kept short (every field has its own size cap), and
 
 - known credential shapes are replaced with `[REDACTED]` first;
 - a piece that names or quotes a secret file, or carries a credential value, is left out whole;
-- outside text (issue, review, comment and log text) can never unlock anything. The options Jev chooses from are written by Tamma, Tool safety hints still only tighten, and hard caps and the matrix floor always apply.
+- outside text (chat message, issue, review, comment and log text) can never unlock anything. The options Jev chooses from are written by Tamma, Tool safety hints still only tighten, and hard caps and the matrix floor always apply.
 
-In `abstract` mode, and in a benchmark run started with `"context_mode": "abstract"`, no real context is sent.
+In `abstract` mode, and in a benchmark run started with `"context_mode": "abstract"`, no real context is sent. P1 and P2 are asked only with their text, so in `abstract` mode they make no request and stay local.
 
 ### Jev as a reasoning step (`jev.decide`)
 
@@ -72,17 +74,19 @@ When a project turns on `project.jev_reasoning` (runtime settings only), the orc
 
 ### What is never sent or stored
 
-- **Chat intent (P1) and clarity checks (P2) are permanently local.**
+- **Chat intent (P1) and clarity checks (P2) send nothing in `abstract` mode.** They are asked only in `full` mode, with their text as untrusted data.
 - **Secrets:** API keys, tokens, credentials and the content of secret files are never sent.
 - **Your TypeSafe key** is never written to configuration, logs or decision events.
 - **No question, context or option text is written to Tamma's events or records.** Records keep ids, probabilities, tokens and cost only.
 
 ## Decision points and modes
 
-You control each of the five active decision points independently in **Settings → Agents → Fast decisions (TypeSafe Jev) → Decision points**:
+You control each of the seven decision points independently in **Settings → Agents → Fast decisions (TypeSafe Jev) → Decision points**:
 
 | Point | Plain-English label | What it evaluates |
 |---|---|---|
+| P1 | Chat intent | In `full` mode only: whether your chat message asks a question, asks for work, or asks for a settings change. Acting, it adds one line, written by Tamma, to the chat's instructions; starting work still needs your approval |
+| P2 | Clarity check | In `full` mode only: whether an issue is clear enough to plan, needs one question to its author, or needs a person's decision. Acting, it writes the ambiguity assessment in place of the analyst's turn |
 | P3 | Model size per task | Role category and coarse size buckets (and, in `full` mode, the task text) to choose between your configured smaller and larger models per role |
 | P4 | Tool safety hints | Risk hints on tool action categories (run / ask / refuse) (and, in `full` mode, the tool and its command) |
 | P5 | Review feedback | Severity/category tags, counts, and touched file kinds (and, in `full` mode, the review text) |
@@ -109,7 +113,7 @@ In a benchmark data folder (one marked with `tamma unattended init`; decided onc
  "jev": {"context_mode": "full", "thresholds": {"P3": {"small": 0.8, "large": 0.8}, "P4": {"ask": 0.7}, "jev": {"answer": 0.75}}}}
 ```
 
-- Every point (P3–P7 and `jev.decide`) then runs in **act mode** with the run's thresholds. A point without a threshold does not act.
+- Every point (P1–P7 and `jev.decide`) then runs in **act mode** with the run's thresholds. A point without a threshold does not act.
 - **Safety stays:** P4 can only make decisions stricter; hard caps and the matrix floor always apply; a timeout, low confidence or a failed response check falls back to the normal rule.
 - The settings are recorded on the run. Only Tamma Desktop or a plain local client in a benchmark folder may set them, never an agent.
 - Normal folders keep the configured modes.

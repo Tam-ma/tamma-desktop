@@ -10,6 +10,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import App from "../../../App.svelte";
 import { DemoTransport } from "../../../test/fixtures/demo-transport";
 import {
+  DECISION_POINT_IDS,
   FAST_DECISIONS_CONSENT_TEXT,
   FAST_DECISIONS_CONSENT_VERSION,
   defaultFastDecisionSettings,
@@ -130,7 +131,7 @@ class DecisionsTestTransport implements Transport {
           context_mode: this.persistedLocal.get("decisions.context_mode") ?? "full",
           act_enabled: this.persistedLocal.get("decisions.act_enabled") ?? false,
         };
-        for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
+        for (const id of DECISION_POINT_IDS) {
           decisions[id] = this.persistedLocal.get(`decisions.${id}`) ?? defaultPoint();
         }
         return {
@@ -259,12 +260,16 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     const acceptBtn = screen.getByTestId("fast-decisions-consent-accept");
     expect(acceptBtn).toBeDisabled();
 
-    // Points tab disables all 5 active switches while consent is false; P1 and P2 are permanently hidden.
+    // Points tab disables all 7 switches while consent is false; P1 and P2 say they need full context.
     await userEvent.click(screen.getByTestId("fast-decisions-tab-points"));
     expect(screen.getByTestId("fast-decisions-consent-gate-notice")).toBeInTheDocument();
-    expect(screen.queryByTestId("fast-decision-point-P1")).toBeNull();
-    expect(screen.queryByTestId("fast-decision-point-P2")).toBeNull();
-    for (const id of ["P3", "P4", "P5", "P6", "P7"]) {
+    for (const id of ["P1", "P2"]) {
+      expect(screen.getByTestId(`fast-decision-full-only-${id}`)).toHaveTextContent(
+        "Asked only with full context. In privacy mode it stays on your device and sends nothing.",
+      );
+    }
+    expect(screen.queryByTestId("fast-decision-full-only-P3")).toBeNull();
+    for (const id of DECISION_POINT_IDS) {
       const row = screen.getByTestId(`fast-decision-point-${id}`);
       expect(within(row).getByRole("switch")).toBeDisabled();
       expect(screen.getByTestId(`fast-decision-mode-${id}`)).toBeDisabled();
@@ -568,7 +573,7 @@ describe("D12-8: Consent gating, masked keychain entry, and per-point toggles", 
     const parsed = extractFastDecisionSettings({ value: { agents: { messaging: { enabled: true } } } });
     expect(parsed.consent).toBe(false);
     expect(parsed.actEnabled).toBe(false);
-    for (const id of ["P3", "P4", "P5", "P6", "P7"] as const) {
+    for (const id of DECISION_POINT_IDS) {
       expect(parsed.points[id]).toEqual({
         mode: "off",
         thresholds: {},

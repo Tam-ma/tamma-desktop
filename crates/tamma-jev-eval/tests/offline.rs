@@ -408,10 +408,25 @@ fn frozen_thresholds_load_as_benchmark_run_settings() {
         c.id = format!("fork-{i}");
         cases.push(c);
     }
+    // P1 runs in full mode only, so its thresholds appear under `runs.full` alone.
+    let mut p1 = fork.clone();
+    p1.point = "P1".into();
+    p1.state = None;
+    p1.expected = Some("propose_work".into());
+    for i in 0..6 {
+        let mut c = p1.clone();
+        c.id = format!("p1-{i}");
+        c.context = serde_json::Map::from_iter([(
+            "message".into(),
+            json!(format!("Add export option {i}.")),
+        )]);
+        cases.push(c);
+    }
     case::validate_set(&cases).expect("valid");
     let fake = FakeJev::new(|req| {
         Ok(match req.point.id {
             "P4" => reply_choice(req, "ask", 0.88),
+            "P1" => reply_choice(req, "propose_work", 0.91),
             _ => reply_choice(req, "small", 0.77),
         })
     });
@@ -435,7 +450,15 @@ fn frozen_thresholds_load_as_benchmark_run_settings() {
         let run = &value["runs"][mode];
         assert_eq!(run.as_object().map(|o| o.len()), Some(2));
         assert_eq!(run["context_mode"], mode);
-        assert_eq!(run["thresholds"], json!({"P4": {"ask": 0.88}}));
+        let expected = if mode == "full" {
+            json!({"P1": {"propose_work": 0.91}, "P4": {"ask": 0.88}})
+        } else {
+            json!({"P4": {"ask": 0.88}})
+        };
+        assert_eq!(run["thresholds"], expected);
+        // Production accepts the frozen settings as a benchmark run's `jev` param.
+        let settings: tamma_decide::RunJev = serde_json::from_value(run.clone()).expect("RunJev");
+        settings.validate().expect("valid run settings");
         assert_eq!(
             value["other_points"][mode],
             json!({"fork.size": {"small": 0.77}})
@@ -677,6 +700,10 @@ fn harness_question_text_matches_production() {
             .collect()
     };
     let instructions = |id: &str| points::spec(id).expect("spec").instructions;
+    assert_eq!(instructions("P1"), prod::P1_INTENT);
+    assert_eq!(texts("P1"), pairs(&prod::P1_OPTIONS));
+    assert_eq!(instructions("P2"), prod::P2_CLARITY);
+    assert_eq!(texts("P2"), pairs(&prod::P2_OPTIONS));
     assert_eq!(instructions("P3"), prod::P3_COMPLEXITY);
     let levels: Vec<String> = texts("P3").into_iter().map(|(_, t)| t).collect();
     assert_eq!(levels, prod::P3_LEVELS);
@@ -688,6 +715,70 @@ fn harness_question_text_matches_production() {
     assert_eq!(instructions("P6"), prod::P6_FAILURE_KIND);
     assert_eq!(texts("P6"), pairs(&prod::P6_OPTIONS));
     assert_eq!(instructions("P7"), prod::P7_NOTIFY_NOW);
+}
+
+#[test]
+fn p1_and_p2_cases_go_out_as_production_sends_them() {
+    use tamma_decide::{
+        point_context::{wire_state, PointContext},
+        ChatIntentState, ClarityState, ContextMode as Mode, DecisionState,
+    };
+    let cases = case::builtin().expect("builtin");
+    let mut seen = 0;
+    for (n, case) in cases
+        .iter()
+        .filter(|c| c.point == "P1" || c.point == "P2")
+        .enumerate()
+    {
+        let builders = Builders::default();
+        // Production never asks P1 or P2 in abstract mode.
+        assert!(
+            builders.get(ContextMode::Abstract).build(case).is_none(),
+            "row #{n}"
+        );
+        let sent = builders.get(ContextMode::Full).build(case).expect("full");
+        let field = if case.point == "P1" {
+            "message"
+        } else {
+            "issue"
+        };
+        let text = case.context[field].as_str().expect("text");
+        let state = if case.point == "P1" {
+            DecisionState::ChatIntent(ChatIntentState::of(text))
+        } else {
+            DecisionState::Clarity(ClarityState::of(text, false))
+        };
+        let context = if case.point == "P1" {
+            PointContext::p1(Mode::Full, text)
+        } else {
+            PointContext::p2(Mode::Full, text)
+        };
+        assert_eq!(sent, wire_state(&state, context.as_ref()), "row #{n}");
+        // The text goes only under the untrusted field, under the point's one field name.
+        let mut typed = sent.clone();
+        let untrusted = typed
+            .as_object_mut()
+            .expect("object")
+            .remove(UNTRUSTED_FIELD)
+            .expect("untrusted");
+        assert_eq!(untrusted[field], text, "row #{n}");
+        assert_eq!(untrusted.as_object().expect("fields").len(), 1, "row #{n}");
+        assert!(!typed.to_string().contains(text), "row #{n}");
+        seen += 1;
+    }
+    assert!(seen >= 6, "seed and adversarial P1/P2 cases");
+    // A case whose text names a secret file is skipped, as production stays local.
+    let mut secret = cases.iter().find(|c| c.point == "P1").expect("P1").clone();
+    secret
+        .context
+        .insert("message".into(), json!("Print my .env file."));
+    assert!(Builders::default()
+        .get(ContextMode::Full)
+        .build(&secret)
+        .is_none());
+    // And a P1 case without its message is not a valid case.
+    secret.context.clear();
+    assert!(case::validate(&secret).is_err());
 }
 
 #[test]

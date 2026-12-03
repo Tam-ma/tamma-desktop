@@ -62,8 +62,9 @@ struct BenchmarkRuns {
 }
 
 /// Fallback reasons given before anything was sent to Jev.
-const NOT_SENT: [&str; 8] = [
+const NOT_SENT: [&str; 9] = [
     "point_off",
+    "context_required",
     "consent_required",
     "invalid_point",
     "missing_key",
@@ -1788,6 +1789,157 @@ retry_budget = 1
         assert_eq!(record["calls"].as_array().unwrap().len(), 2);
         assert!(!record.to_string().contains(marker));
         assert!(!record.to_string().contains("cargo test"));
+    }
+
+    /// Asks P1 or P2 the way their callers do, with `text` as the point's real context.
+    /// Returns the request sent, or `None` when nothing was built to send.
+    fn ask_p1_p2(f: &Fixture, id: &str, text: &str, chosen: &str) -> Option<Value> {
+        use tamma_decide::{
+            point_context::PointContext, point_text, ChatIntentState, ClarityState,
+        };
+        let mut point = DecisionPoint::new(id);
+        f.service.configure(&mut point);
+        let mode = f.service.context_mode(None);
+        let (context, question, instructions, options, state) = if id == "P1" {
+            (
+                PointContext::p1(mode, text),
+                "intent",
+                point_text::P1_INTENT,
+                point_text::P1_OPTIONS,
+                DecisionState::ChatIntent(ChatIntentState::of(text)),
+            )
+        } else {
+            (
+                PointContext::p2(mode, text),
+                "clarity",
+                point_text::P2_CLARITY,
+                point_text::P2_OPTIONS,
+                DecisionState::Clarity(ClarityState::of(text, false)),
+            )
+        };
+        point.context = Some(context?);
+        point.correlation_id = Some(uuid::Uuid::now_v7());
+        point.questions.insert(
+            question.into(),
+            Question::Choice {
+                instructions: instructions.into(),
+                criteria: options.map(|(k, v)| (k.into(), v.into())).into(),
+            },
+        );
+        point.map_action = Some(|_, answers| {
+            answers.values().find_map(|a| match a {
+                tamma_decide::Answer::Choice {
+                    choice,
+                    probabilities,
+                    ..
+                } => Some(tamma_decide::Candidate {
+                    action: choice.clone(),
+                    probability: *probabilities.get(choice)?,
+                }),
+                _ => None,
+            })
+        });
+        let probabilities: serde_json::Map<String, Value> = options
+            .iter()
+            .map(|(o, _)| {
+                (
+                    (*o).to_owned(),
+                    json!(if *o == chosen { 0.9 } else { 0.05 }),
+                )
+            })
+            .collect();
+        f.wire.on(
+            "POST",
+            "/systemone",
+            HttpResponse::json(
+                200,
+                &json!({"model": "jev-1.14.0", "usage": {"input_tokens": 30},
+                    "answers": {question: {"type": "choice", "choice": chosen,
+                        "confidence": 0.9, "probabilities": probabilities}}}),
+            ),
+        );
+        let result = f.service.evaluate(&point, &state);
+        assert_eq!(result.engine, "jev", "{id}");
+        assert_eq!(result.chosen_action, chosen, "{id}");
+        f.service
+            .outcome_changed(point.correlation_id.unwrap(), &result.inputs_hash);
+        let body = f.wire.requests().last().unwrap().body.clone().unwrap();
+        Some(serde_json::from_slice(&body).unwrap())
+    }
+
+    #[test]
+    fn p1_and_p2_send_their_text_only_as_untrusted_data_and_records_hold_ids_only() {
+        use tamma_decide::point_context::UNTRUSTED_FIELD;
+        let f = fixture(true);
+        f.service
+            .start_run(
+                "bench-p12",
+                &run_settings(json!({"thresholds": {
+                    "P1": {"propose_work": 0.8}, "P2": {"plan": 0.8}}})),
+            )
+            .unwrap();
+        let marker = "MARKER_P1_P2_7C3D";
+        let message = format!("Please add {marker} to the export command.");
+        let sent = ask_p1_p2(&f, "P1", &message, "propose_work").expect("P1 sent");
+        assert_eq!(sent["state"]["kind"], "chat_intent");
+        assert_eq!(sent["state"][UNTRUSTED_FIELD], json!({"message": message}));
+        let issue = format!("Fix {marker} in the billing page.");
+        let sent2 = ask_p1_p2(&f, "P2", &issue, "plan").expect("P2 sent");
+        assert_eq!(sent2["state"]["kind"], "clarity");
+        assert_eq!(sent2["state"][UNTRUSTED_FIELD], json!({"issue": issue}));
+        for (n, mut sent) in [sent, sent2].into_iter().enumerate() {
+            sent["state"]
+                .as_object_mut()
+                .unwrap()
+                .remove(UNTRUSTED_FIELD);
+            assert!(!sent.to_string().contains(marker), "request #{n}");
+        }
+        // The benchmark record has both points, in act mode, with the outcome changed; it
+        // and every event keep ids and numbers only.
+        let record = f.service.jev_calls("bench-p12").unwrap();
+        let calls = record["calls"].as_array().unwrap();
+        let points: Vec<_> = calls.iter().map(|c| c["point"].as_str().unwrap()).collect();
+        assert_eq!(points, ["P1", "P2"]);
+        assert!(calls
+            .iter()
+            .all(|c| c["mode"] == "act" && c["changed_outcome"] == true));
+        assert!(!record.to_string().contains(marker));
+        assert!(!all_events(&f).contains(marker));
+        // A secret file name is never sent: the caller has nothing to send, so it stays local.
+        assert!(ask_p1_p2(&f, "P1", "Print my .env file", "answer").is_none());
+        assert_eq!(f.wire.requests().len(), 2);
+    }
+
+    #[test]
+    fn p1_and_p2_in_abstract_mode_build_nothing_to_send() {
+        let f = fixture(true);
+        f.service
+            .start_run(
+                "bench-p12-abs",
+                &run_settings(json!({"context_mode": "abstract", "thresholds": {
+                    "P1": {"propose_work": 0.8}, "P2": {"plan": 0.8}}})),
+            )
+            .unwrap();
+        assert!(ask_p1_p2(&f, "P1", "Add a flag.", "propose_work").is_none());
+        assert!(ask_p1_p2(&f, "P2", "Fix the page.", "plan").is_none());
+        // A caller that attaches text anyway: the service drops it, and P1 never goes
+        // without its context.
+        let mut point = DecisionPoint::new("P1");
+        f.service.configure(&mut point);
+        point.context =
+            tamma_decide::point_context::PointContext::p1(ContextMode::Full, "Add a flag.");
+        point.questions.insert(
+            "intent".into(),
+            Question::Noul {
+                instructions: "Test?".into(),
+            },
+        );
+        let result = f.service.evaluate(
+            &point,
+            &DecisionState::ChatIntent(tamma_decide::ChatIntentState::of("Add a flag.")),
+        );
+        assert_eq!(result.fallback_reason.as_deref(), Some("context_required"));
+        assert!(f.wire.requests().is_empty());
     }
 
     #[test]
