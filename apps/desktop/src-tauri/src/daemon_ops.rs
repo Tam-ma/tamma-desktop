@@ -4048,7 +4048,9 @@ where
 
 /// Daemon error families surfaced to the UI for account, connector, governance, pairing and
 /// role-ranking guidance.
-const SURFACED_CODE_FAMILIES: [&str; 11] = [
+const SURFACED_CODE_FAMILIES: [&str; 12] = [
+    // A folder's refusal (inside a repository, a hidden folder, …), shown in the UI's language.
+    "PROJECT.",
     "ROLES.",
     "ENTITLEMENT.",
     "WORKFLOW.",
@@ -4076,6 +4078,11 @@ fn surfaced_code(e: &ClientError) -> Option<String> {
             .all(|c| c.is_ascii_uppercase() || c == '.' || c == '_');
     (well_formed && SURFACED_CODE_FAMILIES.iter().any(|f| code.starts_with(f)))
         .then(|| code.to_owned())
+}
+
+#[cfg(test)]
+pub(crate) fn client_error_for_test(e: ClientError) -> CommandError {
+    client_error(e)
 }
 
 fn client_error(e: ClientError) -> CommandError {

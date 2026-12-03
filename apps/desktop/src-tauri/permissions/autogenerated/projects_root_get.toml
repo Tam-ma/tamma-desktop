@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-projects-root-get"
+description = "Enables the projects_root_get command without any pre-configured scope."
+commands.allow = ["projects_root_get"]
+
+[[permission]]
+identifier = "deny-projects-root-get"
+description = "Denies the projects_root_get command without any pre-configured scope."
+commands.deny = ["projects_root_get"]

@@ -4,7 +4,7 @@
   separate pages); without it both render.
 -->
 <script lang="ts">
-  import { addProject } from "../../shell/add-project";
+  import { thisComputer } from "../../shell/add-project-target.svelte";
   import { openExternal } from "../../shell/open-external";
   import { i18n } from "../../i18n/i18n.svelte";
   import { formatWorktreeSize, groupWorktreesByProject, normalizeWorktrees, shortWorktreeBranch } from "../../inspect/pr";
@@ -13,6 +13,7 @@
   import { modelChoices, type ModelChoice } from "../../config/settings-routing";
   import type { MessageKey } from "../../i18n/catalog.en";
   import RepoHygieneChanges from "./RepoHygieneChanges.svelte";
+  import ProjectsRootSetting from "./ProjectsRootSetting.svelte";
 
   let { show = undefined }: { show?: "projects" | "worktrees" } = $props();
 
@@ -29,7 +30,7 @@
   }
 
   async function pickProject() {
-    const notice = await addProject();
+    const { notice } = await thisComputer.pickFolder();
     warning = notice?.level === "info" ? notice.message : "";
     error = notice?.level === "error" ? notice.message : "";
   }
@@ -140,6 +141,7 @@
   {#if show !== "worktrees"}
     {#if show === undefined}<h3 class="text-[13px] font-semibold">Projects</h3>{/if}
     <button type="button" class="btn self-start" disabled={!daemon.isLive} onclick={() => void pickProject()} data-testid="projects-add">{i18n.t("project.add")}</button>
+    <ProjectsRootSetting />
     {#if warning}<p role="status" class="text-[13px]">{warning}</p>{/if}
     {#if error}<p role="alert" class="text-danger">{error}</p>{/if}
     <ul class="card max-h-[32rem] divide-y divide-line overflow-y-auto text-[13px]" aria-label="Projects" data-testid="projects-list">

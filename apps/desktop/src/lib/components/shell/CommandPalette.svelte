@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { addProjectFromWindow } from "../../shell/add-project";
+  import { openAddProject, startWithoutProject } from "../../shell/new-project.svelte";
   import { updates } from "../../stores/updates.svelte";
   import { Command, Dialog } from "bits-ui";
   import { isMacPlatform, type ShortcutAction } from "../../keybindings";
@@ -32,7 +32,14 @@
 
   const items = $derived.by((): PaletteItem[] => {
     const out: PaletteItem[] = [
-      ...(daemon.isLive ? [{ id: "add-project", group: "App", label: i18n.t("project.add"), hint: key("addProject"), run: () => void addProjectFromWindow() }] : []),
+      ...(daemon.isLive
+        ? [
+            { id: "add-project", group: "App", label: i18n.t("project.add"), keywords: "add project folder directory open clone repository repo git url github gitlab", run: () => openAddProject("folder") },
+            { id: "new-project", group: "App", label: i18n.t("palette.newProject"), keywords: "new project create empty folder", run: () => openAddProject("new") },
+            { id: "clone-project", group: "App", label: i18n.t("palette.cloneProject"), keywords: "clone git url remote repository repo github gitlab", run: () => openAddProject("url") },
+          ]
+        : []),
+      ...(daemon.scratch ? [{ id: "no-project", group: "App", label: i18n.t("palette.noProject"), keywords: "scratch without no project thread chat", run: () => void startWithoutProject() }] : []),
       { id: "check-updates", group: "Settings", label: i18n.t("updates.check"), run: () => { ui.showSettings("updates"); void updates.check(); } },
       // Every Settings page is reachable by name; the list comes from the same map as the Settings sidebar.
       ...settingsSections(i18n.experimental).flatMap((s) => s.pages.map((p) => ({

@@ -979,7 +979,7 @@ Phases 4 and 5 are independent and can swap order.
 **Phase 3 steps** (after #287 merges unchanged):
 
 1. **Shared project-create crate.**
-   - Move #287's rules, git hardening, `git init`, clone with its `ClonePhase` progress (`connecting`, `counting`, `compressing`, `receiving`, `resolving`, `checkout`), preview (`previewClone`), cancel and error codes out of `project_create.rs` into a shared crate that `tammad` runs and the shell calls.
+   - Move #287's rules, git hardening, New project's plain folder, clone with its `ClonePhase` progress (`connecting`, `counting`, `compressing`, `receiving`, `resolving`, `checkout`), preview (`previewClone`), cancel and error codes out of `project_create.rs` into a shared crate that `tammad` runs and the shell calls.
    - Move the projects root into `tammad`'s config.
    - Tests: #287's tests move with the code and pass unchanged; the shell still works.
 2. **Browse roots and `project.browse`.**

@@ -5179,6 +5179,7 @@ name = "tamma-desktop"
 version = "0.1.27"
 dependencies = [
  "command-group",
+ "dunce",
  "libc",
  "notify-rust",
  "objc2",
@@ -5186,6 +5187,7 @@ dependencies = [
  "objc2-foundation",
  "open",
  "rustix",
+ "same-file",
  "serde",
  "serde_json",
  "sha2 0.10.9",
