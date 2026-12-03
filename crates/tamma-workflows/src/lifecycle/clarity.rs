@@ -53,7 +53,7 @@ fn body(action: &str) -> Option<Value> {
 
 /// The ambiguity assessment from Jev, when it acts confidently. `None` runs the analyst.
 pub(super) fn assess(engine: &dyn DecisionEngine, ctx: &StageCtx) -> Option<AgentOutput> {
-    let brief = ctx.brief_extra.first()?.strip_prefix("Issue brief: ")?;
+    let brief = crate::engine::brief_of(ctx.brief_extra.first()?)?;
     let has_findings = ctx
         .inputs
         .iter()

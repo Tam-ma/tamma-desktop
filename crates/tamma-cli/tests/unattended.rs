@@ -51,6 +51,7 @@ const ANSWERING: [&[&str]; 3] = [
 /// throwaway folder) and `--home` only when given.
 fn cmd(fake_home: &Path, home: Option<&Path>, args: &[&str]) -> Command {
     let mut c = Command::new(env!("CARGO_BIN_EXE_tamma"));
+    c.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
     if let Some(home) = home {
         c.arg("--home").arg(home);
     }
@@ -1426,7 +1427,7 @@ async fn a_quiet_check_cannot_approve_a_start() {
     let out = tmp.path().join("out");
     std::fs::create_dir(&out).unwrap();
     let approve = format!(
-        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 '{tamma}' --home '{home}' --json \
+        "HOME='{fake}' USERPROFILE='{fake}' TAMMA_NO_BOOTSTRAP=1 TAMMA_TEST_NO_OS_KEYCHAIN=1 '{tamma}' --home '{home}' --json \
          unattended approve-start --project p-missing m-missing",
         fake = fake_home.display(),
         tamma = env!("CARGO_BIN_EXE_tamma"),

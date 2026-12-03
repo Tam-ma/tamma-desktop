@@ -5,6 +5,7 @@
 //! * [`command`] — idempotent command identity (UUIDv7), principals, request digests and
 //!   Dynamic Consistency Boundary selectors.
 //! * [`protocol`] — IPC protocol version and capability negotiation (fail-closed on major drift).
+//! * [`os_keychain`] — keeps test binaries out of the real OS keychain.
 //! * [`paths`] — canonical `TAMMA_HOME` state-root resolution.
 //! * [`redact`] — secret scrubbing and byte budgets applied before any diagnostic is serialized.
 //! * [`error`] — shared error type and stable JSON-RPC application error codes.
@@ -16,6 +17,7 @@ pub mod error;
 pub mod event;
 pub mod homes;
 pub mod origin;
+pub mod os_keychain;
 pub mod paths;
 pub mod protocol;
 pub mod redact;

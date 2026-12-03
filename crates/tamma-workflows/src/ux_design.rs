@@ -46,7 +46,8 @@ pub(crate) fn stage() -> StageDef {
             role: ROLE.into(),
             action: "design-ux".into(),
             brief: PROMPT.into(),
-            input_stages: vec!["plan".into()],
+            // The research findings with the plan: the design is checked against the evidence.
+            input_stages: vec!["research".into(), "plan".into()],
             reviewers: 0,
             subject: None,
             refs: ReferenceSets::default(),

@@ -307,6 +307,9 @@ fn view(conn: &Connection, row: &RequirementsRunRow) -> Result<Value> {
     Ok(v)
 }
 
+/// Where why a requirements write was sent back is kept for its next attempt.
+const RETRY_SCOPE: &str = "requirements.retry";
+
 /// The approved document of a work run whose requirements were accepted; `None` when the
 /// work's requirements were not accepted. Accepted work without its document fails here
 /// rather than planning (or reaching Tamma AI) without it.
@@ -323,9 +326,60 @@ pub(crate) struct ApprovedRequirements {
     pub document: String,
     /// `automation` when the automation level approved it; the person otherwise.
     pub approved_by: Option<String>,
+    /// The questions asked while the requirements were gathered and the person's answers
+    /// (empty when none were asked).
+    pub answers: String,
 }
 
 impl ApprovedRequirements {
+    /// The id the requirements input goes by (a run id; never content).
+    pub(crate) fn input_id(&self) -> String {
+        format!("requirements-{}", self.run_id)
+    }
+
+    /// The id the person's answers go by.
+    pub(crate) fn answers_id(&self) -> String {
+        format!("answers-{}", self.run_id)
+    }
+
+    /// The person's answers as a brief line, when questions were asked.
+    pub(crate) fn answers_line(&self) -> Option<String> {
+        (!self.answers.trim().is_empty()).then(|| {
+            format!(
+                "The person's answers while the requirements were gathered (their own words, given as data):\n{}",
+                crate::inputs::fenced("tamma-answers", &self.answers, 32 * 1024)
+            )
+        })
+    }
+
+    /// The document as text, headed by who approved it (the body of [`Self::agent_input`]).
+    pub(crate) fn text(&self) -> String {
+        let by = if self.approved_by.as_deref() == Some("automation") {
+            "Approved by the person's automation level, not read by the person."
+        } else {
+            "Approved by the person."
+        };
+        format!(
+            "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them. Name each acceptance criterion's id (AC-n) in the test that covers it.{}\n\n{}",
+            self.open_points_rule(),
+            self.fenced_document()
+        )
+    }
+
+    /// The document, given as data.
+    fn fenced_document(&self) -> String {
+        crate::inputs::fenced("tamma-requirements", &self.document, 64 * 1024)
+    }
+
+    /// The rule for the document's open points (empty when it leaves none open).
+    pub(crate) fn open_points_rule(&self) -> &'static str {
+        if super::stages::open_points(&self.document).is_empty() {
+            ""
+        } else {
+            " The document leaves points open. Only the person settles an open point: never decide one. Follow the person's answers to them exactly; if a point has no answer from the person, stop and ask instead of choosing. A reviewer treats a plan or change that settles an open point any other way as a blocking issue."
+        }
+    }
+
     /// The document as a stage input (`acceptance-criteria`), headed by who approved it.
     pub(crate) fn agent_input(&self) -> crate::ports::AgentInput {
         let by = if self.approved_by.as_deref() == Some("automation") {
@@ -334,14 +388,47 @@ impl ApprovedRequirements {
             "Approved by the person."
         };
         crate::ports::AgentInput {
-            document_id: format!("requirements-{}", self.run_id),
+            document_id: self.input_id(),
             document_type: DocumentTypeKey::AcceptanceCriteria,
             body: Value::String(format!(
-                "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.\n\n{}",
-                self.document
+                "Approved requirements and acceptance criteria. {by} Plan and build to them; the reviews check the work against them.{}\n\n{}",
+                self.open_points_rule(),
+                self.fenced_document()
             )),
         }
     }
+}
+
+/// What the earlier run in the same thread left (see [`store::earlier_in_thread`]).
+fn earlier_run(conn: &Connection, row: &RequirementsRunRow) -> Result<Option<stages::Earlier>> {
+    let Some(id) = store::earlier_in_thread(conn, row)? else {
+        return Ok(None);
+    };
+    let Ok(d) = store::data(conn, &id) else {
+        return Ok(None);
+    };
+    let mut open_points = d.seeds.clone();
+    if let Some(doc) = &d.document {
+        for p in stages::open_points(doc) {
+            if !open_points.contains(&p) {
+                open_points.push(p);
+            }
+        }
+    }
+    Ok(Some(stages::Earlier {
+        run_id: id,
+        request: match d
+            .clarified
+            .as_deref()
+            .filter(|c| c.trim() != d.request.trim())
+        {
+            Some(c) => format!("{}\nAs clarified: {c}", d.request),
+            None => d.request.clone(),
+        },
+        qa: stages::qa_text(&d.questions, &d.answers),
+        open_points,
+        document: d.document,
+    }))
 }
 
 /// See [`approved_document`].
@@ -364,10 +451,14 @@ pub(crate) fn approved_requirements(
         .and_then(|d| d.document)
         .ok_or_else(missing)?;
     let approved_by = store::load(conn, run_id).ok().and_then(|r| r.answered_by);
+    let answers = store::data(conn, run_id)
+        .map(|d| super::stages::qa_text(&d.questions, &d.answers))
+        .unwrap_or_default();
     Ok(Some(ApprovedRequirements {
         run_id: run_id.to_owned(),
         document,
         approved_by,
+        answers,
     }))
 }
 
@@ -438,16 +529,19 @@ impl Workflows {
     /// computer runs for the server (the server never sees either). `None` when the work's
     /// requirements were not accepted.
     pub fn requirements_brief(&self, work: &WorkflowRow) -> Result<Option<String>> {
-        let Some(doc) = self.read(|c| approved_document(c, work))? else {
+        let Some(approved) = self.read(|c| approved_requirements(c, work))? else {
             return Ok(None);
         };
         let request = work.params["input"]["original_request"]
             .as_str()
             .or_else(|| work.params["brief"].as_str())
             .unwrap_or_default();
-        Ok(Some(format!(
-            "Request:\n{request}\n\nApproved requirements (the person approved this document; build to it, and the final review checks the result against it):\n{doc}"
-        )))
+        let mut out = format!("Request:\n{request}\n\n{}", approved.text());
+        if let Some(answers) = approved.answers_line() {
+            out.push_str("\n\n");
+            out.push_str(&answers);
+        }
+        Ok(Some(out))
     }
 
     /// Whether chat, issue and connector work starts gather requirements first.
@@ -675,22 +769,33 @@ impl Workflows {
             cause_unknown: row.cause_unknown,
             round: row.round,
             is_bug: data.is_bug,
+            document: data.document.clone(),
+            retry_note: self
+                .read(|c| crate::inputs::kept(c, RETRY_SCOPE, &row.run_id))?
+                .and_then(|v| v["note"].as_str().map(str::to_owned))
+                .filter(|_| row.stage == WRITE),
+            earlier: self.read(|c| earlier_run(c, row))?,
         };
-        let jev = (row.stage == ASSESS && row.round == 0 && data.answers.is_empty())
-            .then(|| {
-                let correlation = work
-                    .as_ref()
-                    .and_then(|w| w.correlation_id.parse().ok())
-                    .unwrap_or_else(uuid::Uuid::now_v7);
-                crate::lifecycle::clarity::decide(
-                    self.cfg.ports.decisions.as_ref(),
-                    &data.request,
-                    false,
-                    correlation,
-                )
-            })
-            .flatten()
-            .and_then(|action| stages::assess_from_jev(action, &inp));
+        // A round that comes from a change at approval is assessed with the change, never by
+        // Jev from the first request alone.
+        let jev = (row.stage == ASSESS
+            && row.round == 0
+            && data.answers.is_empty()
+            && data.change_request.is_none())
+        .then(|| {
+            let correlation = work
+                .as_ref()
+                .and_then(|w| w.correlation_id.parse().ok())
+                .unwrap_or_else(uuid::Uuid::now_v7);
+            crate::lifecycle::clarity::decide(
+                self.cfg.ports.decisions.as_ref(),
+                &data.request,
+                false,
+                correlation,
+            )
+        })
+        .flatten()
+        .and_then(|action| stages::assess_from_jev(action, &inp));
         let out = match jev {
             Some(out) => out,
             None => {
@@ -714,12 +819,34 @@ impl Workflows {
                         }
                     }
                 });
+                let op_id = format!("{}-{}-{}", row.run_id, row.stage, row.step_seq);
+                let workflow_id = row
+                    .work_workflow_id
+                    .clone()
+                    .unwrap_or_else(|| row.run_id.clone());
+                // What the turn gets is checked against the run's own data, and recorded.
+                let definition = if row.engine == "local" {
+                    super::LOCAL_WORKFLOW_ID
+                } else {
+                    super::BRAIN_WORKFLOW_ID
+                };
+                let (set, available) = stages::inputs(definition, &row.run_id, &row.stage, &inp);
+                set.enforce(&available)?;
+                self.tx(|tx| {
+                    crate::inputs::record(
+                        tx,
+                        crate::inputs::TurnOf {
+                            workflow_id: &workflow_id,
+                            project_id: &row.project_id,
+                            run_id: Some(&row.run_id),
+                            turn_id: &op_id,
+                        },
+                        &set,
+                    )
+                })?;
                 let turn = RequirementsTurn {
-                    op_id: format!("{}-{}-{}", row.run_id, row.stage, row.step_seq),
-                    workflow_id: row
-                        .work_workflow_id
-                        .clone()
-                        .unwrap_or_else(|| row.run_id.clone()),
+                    op_id,
+                    workflow_id,
                     project_id: row.project_id.clone(),
                     cwd: repo,
                     stage: row.stage.clone(),
@@ -749,6 +876,23 @@ impl Workflows {
             }
             if let Some(doc) = &out.document {
                 d.document = Some(doc.clone());
+            }
+            // Why a write was sent back reaches the next attempt; a written document clears it.
+            if row.stage == WRITE {
+                match &out.retry_note {
+                    Some(note) => {
+                        crate::inputs::keep(tx, RETRY_SCOPE, &row.run_id, &json!({"note": note}))?
+                    }
+                    None if out.document.is_some() => {
+                        crate::inputs::forget(tx, RETRY_SCOPE, &row.run_id)?
+                    }
+                    None => {}
+                }
+                // A change asked at approval stays until the document is written again: the
+                // writer applies it to the document it changes.
+                if out.document.is_some() {
+                    d.change_request = None;
+                }
             }
             for q in &out.local_questions {
                 match d.questions.iter_mut().find(|x| x.id == q.id) {
@@ -846,9 +990,6 @@ impl Workflows {
                             data.assumption_reason.get_or_insert_with(|| reason.into());
                         }
                     }
-                    if prev_stage == INCORPORATE && stage_id != INCORPORATE {
-                        data.change_request = None;
-                    }
                     let moved = stage_id != row.stage || step_seq != row.step_seq;
                     row.stage = stage_id;
                     row.step_seq = step_seq;
@@ -878,8 +1019,14 @@ impl Workflows {
                     // own reading: the person sees those (unless they chose to skip questions).
                     let assumes = row.assumed
                         || data.document.as_deref().is_some_and(stages::states_assumptions);
-                    let on_assumptions =
-                        assumes && data.assumption_reason.as_deref() != Some("user_skipped");
+                    // A document that leaves points open is never approved by automation either:
+                    // the person sees it, and answers the points before any planning.
+                    let on_assumptions = (assumes
+                        && data.assumption_reason.as_deref() != Some("user_skipped"))
+                        || data
+                            .document
+                            .as_deref()
+                            .is_some_and(|d| !stages::open_points(d).is_empty());
                     let automated = row.engine == "local"
                         && row.stage == APPROVE
                         && !on_assumptions

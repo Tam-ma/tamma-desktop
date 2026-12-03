@@ -60,7 +60,8 @@ impl CommandRunner for TextRunner {
 }
 
 const PASS4: &str = "test result: ok. 4 passed; 0 failed; 0 ignored";
-const RED2: &str = "test result: FAILED. 4 passed; 2 failed; 0 ignored";
+/// Red's run names its failing tests: only the two red added.
+const RED2: &str = "failures:\n    greet_test::greets\n    greet_test::greets_twice\n\ntest result: FAILED. 4 passed; 2 failed; 0 ignored";
 const GREEN_FAIL: &str = "test result: FAILED. 5 passed; 1 failed; 0 ignored";
 
 const RED_TEST: &str = "#[test]\nfn greets() { assert_eq!(greet(), \"hi\"); }\n#[test]\nfn greets_twice() { assert_eq!(greet(), greet()); }\n";
@@ -262,6 +263,27 @@ fn assert_no_leaks(h: &Harness, forbidden: &[&str]) {
 
 // ---------------------------------------------------------------------------------------
 
+/// Every recorded turn of `stage` had at least `want` (ids and kinds only in the event).
+fn assert_stage_inputs(h: &Harness, stage: &str, want: &[&str]) {
+    let turns: Vec<Value> = h
+        .events_of(tamma_workflows::inputs::EVENT)
+        .into_iter()
+        .filter(|e| e["stage_key"] == stage)
+        .collect();
+    assert!(!turns.is_empty(), "no {stage} turn recorded");
+    for t in &turns {
+        let kinds: Vec<&str> = t["inputs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|i| i["kind"].as_str().unwrap())
+            .collect();
+        for w in want {
+            assert!(kinds.contains(w), "{stage} ran without {w}: {t}");
+        }
+    }
+}
+
 #[test]
 fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
     let f = fx();
@@ -303,6 +325,17 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
         (red.role.as_str(), red.action.as_str()),
         ("tester", "write-tests")
     );
+    // The design notes are kept on this computer and given to red, green and refactor.
+    for call in &f.agent.calls()[1..4] {
+        assert!(
+            call.prompt
+                .contains("Design: greet() returns hi; errors are logged once."),
+            "{} has no design notes:\n{}",
+            call.stage,
+            call.prompt
+        );
+    }
+    assert!(!f.agent.calls()[0].prompt.contains("run folder"));
     assert!(red.approval_policy.worktree_edits);
     assert!(!f.agent.calls()[0].approval_policy.worktree_edits);
     // The work run moved past implement with the run's change.
@@ -322,6 +355,27 @@ fn coding_runs_test_first_and_trusts_the_runner_not_the_model() {
             "Design: greet",
             "/home/",
         ],
+    );
+    // What each stage was given.
+    assert_stage_inputs(&f.h, "design", &["request", "plan", "test_spec"]);
+    assert_stage_inputs(
+        &f.h,
+        "red",
+        &["request", "plan", "test_spec", "design_notes"],
+    );
+    assert_stage_inputs(
+        &f.h,
+        "green",
+        &["request", "plan", "test_spec", "design_notes", "checks"],
+    );
+    assert_stage_inputs(&f.h, "refactor", &["request", "design_notes", "checks"]);
+    assert_stage_inputs(&f.h, "verify", &["request", "design_notes"]);
+    // The run's own test and lint output reach the work run's diff review.
+    assert_stage_inputs(&f.h, "diff_review", &["diff", "checks", "stage_result"]);
+    assert_stage_inputs(
+        &f.h,
+        "self_review",
+        &["request", "plan", "design_notes", "diff", "checks"],
     );
 }
 
@@ -687,6 +741,28 @@ fn an_unknown_cause_bug_is_debugged_with_evidence_and_a_masking_fix_is_rejected(
             "export.rs",
             "Which export format",
         ],
+    );
+    // What each stage was given.
+    assert_stage_inputs(&f.h, "intake", &["request"]);
+    assert_stage_inputs(&f.h, "gather", &["request", "findings", "answers"]);
+    assert_stage_inputs(&f.h, "reproduce", &["request", "findings", "evidence"]);
+    assert_stage_inputs(&f.h, "hypothesize", &["request", "findings", "evidence"]);
+    assert_stage_inputs(&f.h, "root_cause", &["request", "findings", "evidence"]);
+    assert_stage_inputs(
+        &f.h,
+        "root_cause_review",
+        &["request", "findings", "evidence"],
+    );
+    assert_stage_inputs(&f.h, "fix", &["request", "findings", "evidence"]);
+    assert_stage_inputs(
+        &f.h,
+        "verify",
+        &["request", "findings", "evidence", "stage_result", "diff"],
+    );
+    assert_stage_inputs(
+        &f.h,
+        "review",
+        &["request", "findings", "evidence", "stage_result", "diff"],
     );
 }
 
@@ -1713,4 +1789,33 @@ fn a_child_spawned_at_an_unknown_stage_or_after_its_cycle_stopped_never_starts()
         .unwrap()
         .iter()
         .any(|e| e.event_type.starts_with("DEVRUN.")));
+}
+
+/// A design reply with no notes in `document` does not move on: the design step runs again
+/// with a note, and red starts only with the notes in hand.
+#[test]
+fn design_notes_are_required_before_red() {
+    let f = fx();
+    let wf = f.open();
+    f.agent.on(
+        Kind::Coding,
+        coding::DESIGN,
+        json!({"status": "succeeded", "checks": ok_checks_coding(coding::DESIGN)}),
+    );
+    script_coding_design_red(&f.agent);
+    script_coding_rest(&f.agent, 1);
+    f.runner.push(0, PASS4); // before red
+    f.runner.push(101, RED2); // after red
+    f.start(&wf, "Add greeting", json!({"labels": ["tamma:feature"]}));
+    let run = run_of(&wf, "coding");
+    assert_eq!(run["status"], "completed", "{run}");
+    let calls = f.agent.calls();
+    let stages: Vec<&str> = calls.iter().map(|c| c.stage.as_str()).collect();
+    assert_eq!(&stages[..3], ["design", "design", "red"], "{stages:?}");
+    assert!(
+        calls[1].prompt.contains("The reply had no design notes."),
+        "{}",
+        calls[1].prompt
+    );
+    assert!(calls[2].prompt.contains("Design: greet() returns hi"));
 }

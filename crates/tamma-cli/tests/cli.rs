@@ -121,6 +121,7 @@ fn interactive_mode_refuses_redirected_io() {
 #[test]
 fn relative_home_is_a_config_error() {
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_tamma"))
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1")
         .args(["--home", "relative/dir", "status", "--json"])
         .env("TAMMA_NO_BOOTSTRAP", "1")
         .output()

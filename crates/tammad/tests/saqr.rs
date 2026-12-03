@@ -571,7 +571,15 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
         json!({"storeId":cursor["storeId"],"after_seq":cursor["seq"],"subscribe":true})
     );
     assert_eq!(initial["snapshot"], false);
-    call(&mut ipc, "device.pair.start", json!({})).await;
+    call(
+        &mut ipc,
+        "command.submit",
+        submit_params(
+            CommandId::generate(),
+            json!([task_event("t-push", "wf-push")]),
+        ),
+    )
+    .await;
     let push = tokio::time::timeout(WAIT, ws.next())
         .await
         .unwrap()
@@ -584,7 +592,8 @@ async fn lan_phone_pairs_executes_and_resumes_events() {
         .as_array()
         .unwrap()
         .iter()
-        .any(|e| e["type"] == "REMOTE.INVITATION.CREATED"));
+        .any(|e| e["type"] == "TASK.CREATE.COMPLETED"
+            && e["subject"] == json!({"kind": "workflow", "id": "wf-push"})));
     call(&mut ipc, "remote.config.set", json!({})).await;
     tokio::time::timeout(WAIT, ws.next()).await.unwrap();
     assert!(connect_async(&url).await.is_err());

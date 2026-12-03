@@ -242,6 +242,24 @@ fn clip(text: &str, max: usize) -> String {
     text.trim().chars().take(max).collect()
 }
 
+/// The most of a diff a stage prompt carries.
+const MAX_DIFF: usize = 48 * 1024;
+
+/// The start of `text`, at most `max` bytes (a diff is read from its start).
+fn head(text: &str, max: usize) -> String {
+    if text.len() <= max {
+        return text.to_owned();
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n…[the rest of the diff is cut; run git diff to see it]",
+        &text[..end]
+    )
+}
+
 fn tail(text: &str) -> String {
     if text.len() <= MAX_OUTPUT {
         return text.to_owned();
@@ -861,11 +879,31 @@ impl Workflows {
         })?;
         let Some(child) = child else {
             let data = self.read(|c| store::data(c, &row.run_id))?;
+            let design = self.read(|c| store::latest_doc(c, &row.run_id, coding::DESIGN, None))?;
             let failing = data.facts.last_test_output.clone().unwrap_or_default();
-            let request = format!(
+            let mut request = format!(
                 "{}\n\nThe implementation of this task failed its tests at every attempt. Find the root cause of the failure and fix it. The last test output:\n{failing}",
                 data.request
             );
+            // What the coding run settled: the design, the red tests it froze (the fix must
+            // not edit them) and its last lint run.
+            if !data.facts.red_files.is_empty() {
+                request.push_str(&format!(
+                    "\n\nThe failing tests written first are frozen: fix the code, never these files:\n{}",
+                    data.facts.red_files.join("\n")
+                ));
+            }
+            if let Some(lint) = data
+                .facts
+                .last_lint_output
+                .as_deref()
+                .filter(|l| !l.trim().is_empty())
+            {
+                request.push_str(&format!("\n\nThe last lint output:\n{lint}"));
+            }
+            if let Some(d) = design.filter(|d| d.kind != DocKind::Patch.as_str()) {
+                request.push_str(&format!("\n\nThe coding run's design notes:\n{}", d.body));
+            }
             let start = DevStart {
                 kind: Kind::Debug,
                 project_id: row.project_id.clone(),
@@ -911,6 +949,27 @@ impl Workflows {
         } else {
             None
         };
+        // What the debug run changed, how it verified it, and its last test run: green reads
+        // these next to the root cause (they stay here too).
+        let (debug_fix, child_tests) = if root_cause.is_some() {
+            self.read(|c| {
+                let patch =
+                    store::latest_doc(c, &child.run_id, debug::FIX, Some(DocKind::Patch.as_str()))?;
+                let verify = store::latest_doc(c, &child.run_id, debug::VERIFY, None)?
+                    .filter(|d| d.kind != DocKind::Patch.as_str());
+                let mut text = String::new();
+                if let Some(p) = patch {
+                    text.push_str(&format!("The fix (diff):\n{}\n", head(&p.body, MAX_DIFF)));
+                }
+                if let Some(v) = verify {
+                    text.push_str(&format!("\nThe verification:\n{}\n", v.body));
+                }
+                let tests = store::data(c, &child.run_id)?.facts.last_test_output;
+                Ok(((!text.is_empty()).then_some(text), tests))
+            })?
+        } else {
+            (None, None)
+        };
         self.tx(|tx| {
             let mut r = store::load(tx, &row.run_id)?;
             if r.phase != phase::HUMAN || r.wait.as_ref().map(|w| w.wait_id.as_str()) != Some(wait.wait_id.as_str()) {
@@ -920,6 +979,10 @@ impl Workflows {
             if let Some(doc) = &root_cause {
                 let mut d = store::data(tx, &r.run_id)?;
                 d.facts.root_cause = Some(doc.body.clone());
+                d.facts.debug_fix.clone_from(&debug_fix);
+                if child_tests.is_some() {
+                    d.facts.last_test_output.clone_from(&child_tests);
+                }
                 store::save_facts(tx, &r.run_id, &d.facts)?;
                 r.pending_answer = Some(format!("root cause document sha256:{}", doc.sha256));
             }
@@ -1027,88 +1090,203 @@ impl Workflows {
             Some(src) => Some(src(repo.as_deref(), &role, &action)?),
             None => None,
         };
-        let documents = self.read(|c| {
-            let wanted: &[(&str, &str)] = match (kind, stage.as_str()) {
-                (Kind::Debug, debug::INTAKE | debug::GATHER) => &[(debug::INTAKE, "Bug report")],
-                (Kind::Debug, debug::INSTRUMENT | debug::REPRODUCE) => {
-                    &[(debug::INTAKE, "Bug report"), (debug::GATHER, "Evidence")]
-                }
-                (Kind::Debug, debug::HYPOTHESIZE | debug::EXPERIMENT) => &[
-                    (debug::INTAKE, "Bug report"),
-                    (debug::GATHER, "Evidence"),
-                    (debug::REPRODUCE, "Reproduction"),
-                    (debug::EXPERIMENT, "Last experiment log"),
-                    (debug::ROOT_CAUSE_REVIEW, "Review of the last root cause"),
-                ],
-                (Kind::Debug, debug::ROOT_CAUSE) => &[
-                    (debug::INTAKE, "Bug report"),
-                    (debug::REPRODUCE, "Reproduction"),
-                    (debug::HYPOTHESIZE, "Hypotheses"),
-                    (debug::EXPERIMENT, "Experiment log"),
-                ],
-                (Kind::Debug, debug::ROOT_CAUSE_REVIEW) => &[
-                    (debug::INTAKE, "Bug report"),
-                    (debug::EXPERIMENT, "Experiment log"),
-                    (debug::ROOT_CAUSE, "Root-cause document"),
-                ],
-                (Kind::Debug, debug::FIX) => &[
-                    (debug::ROOT_CAUSE, "Root-cause document"),
-                    (debug::REPRODUCE, "Reproduction"),
-                    (debug::VERIFY, "Last verification"),
-                    (debug::REVIEW, "Last review"),
-                ],
-                (Kind::Debug, _) => &[
-                    (debug::ROOT_CAUSE, "Root-cause document"),
-                    (debug::REPRODUCE, "Reproduction"),
-                    (debug::FIX, "Fix evidence"),
-                ],
-                (Kind::Coding, coding::DESIGN) => &[],
-                (Kind::Coding, _) => &[(coding::DESIGN, "Design notes")],
-            };
+        use crate::inputs::InputKind;
+        let definition = match (kind, row.engine == "local") {
+            (Kind::Debug, true) => debug::LOCAL_WORKFLOW_ID,
+            (Kind::Debug, false) => debug::WORKFLOW_ID,
+            (Kind::Coding, true) => coding::LOCAL_WORKFLOW_ID,
+            (Kind::Coding, false) => coding::WORKFLOW_ID,
+        };
+        let mut set =
+            crate::inputs::InputSet::new(definition, &stage, stages::routing_role(kind, &stage));
+        let mut available = std::collections::BTreeSet::from([InputKind::Request]);
+        set.add(InputKind::Request, &format!("request-{}", row.run_id));
+        // Every coding step after design builds on the design notes: a step that needs them
+        // never runs without them.
+        if kind == Kind::Coding && stage != coding::DESIGN {
+            available.insert(InputKind::DesignNotes);
+        }
+        // The newest document of each earlier stage this stage reads (see
+        // `stages::stage_documents`), and the change itself for the stages that review it.
+        let wanted = stages::stage_documents(kind, &stage);
+        let (documents, patch) = self.read(|c| {
+            let all = store::docs(c, &row.run_id)?;
             let mut out = Vec::new();
-            for (st, label) in wanted {
-                let doc = store::docs(c, &row.run_id)?
-                    .into_iter()
+            for (st, label, input) in wanted {
+                let doc = all
+                    .iter()
                     .rev()
                     .find(|d| d.stage == *st && d.kind != DocKind::Patch.as_str());
                 if let Some(d) = doc {
-                    out.push(((*label).to_owned(), d.body));
+                    available.insert(*input);
+                    set.add(
+                        *input,
+                        &format!("{st}:{}", &d.sha256[..d.sha256.len().min(16)]),
+                    );
+                    out.push(((*label).to_owned(), d.body.clone()));
                 }
             }
-            if kind == Kind::Debug && matches!(stage.as_str(), debug::VERIFY | debug::REVIEW) {
-                if let Some(p) =
-                    store::latest_doc(c, &row.run_id, debug::FIX, Some(DocKind::Patch.as_str()))?
-                {
-                    out.push(("The fix (diff)".into(), p.body));
-                }
-            }
-            Ok(out)
+            let patch = all
+                .iter()
+                .rev()
+                .find(|d| d.stage == debug::FIX && d.kind == DocKind::Patch.as_str())
+                .cloned();
+            Ok((out, patch))
         })?;
+        // The change: the debug fix's diff, the red tests' diff, or the whole change against
+        // the base (uncommitted edits included) for a self-review.
+        let base = facts.base_oid.clone();
+        let diff = if stages::reads_diff(kind, &stage) {
+            match (kind, stage.as_str()) {
+                (Kind::Debug, _) => patch.map(|p| {
+                    let label = if stage == debug::FIX {
+                        "Your last fix (diff)"
+                    } else {
+                        "The fix (diff)"
+                    };
+                    (label.to_owned(), p.body)
+                }),
+                (Kind::Coding, coding::RED_REVIEW) if !facts.red_files.is_empty() => {
+                    git.as_ref().map(|g| {
+                        let mut args: Vec<&str> = vec!["diff", "--no-color", "--no-ext-diff"];
+                        args.push(base.as_deref().unwrap_or("HEAD"));
+                        args.push("--");
+                        args.extend(facts.red_files.iter().map(String::as_str));
+                        let out = g
+                            .cmd(&root)
+                            .args(args)
+                            .run()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                            .unwrap_or_default();
+                        ("The red tests (diff against the base)".to_owned(), out)
+                    })
+                }
+                (Kind::Coding, coding::SELF_REVIEW) => git.as_ref().map(|g| {
+                    let against = base.as_deref().unwrap_or("HEAD");
+                    (
+                        "The whole change (diff against the base, uncommitted edits included)"
+                            .to_owned(),
+                        trusted::diff_against(g, &root, against),
+                    )
+                }),
+                _ => None,
+            }
+        } else {
+            None
+        }
+        .filter(|(_, d)| !d.trim().is_empty())
+        .map(|(l, d)| (l, head(&d, MAX_DIFF)));
+        if let Some((_, d)) = &diff {
+            available.insert(InputKind::Diff);
+            set.add(
+                InputKind::Diff,
+                &format!(
+                    "diff:{}",
+                    &crate::requirements::stages::sha256_hex(d.as_bytes())[..16]
+                ),
+            );
+        }
         let open_hypotheses = facts
             .hypotheses
             .iter()
             .filter(|h| h.status == "untested")
             .cloned()
             .collect();
-        let test_output = (kind == Kind::Coding
-            && row.step_seq > 1
-            && matches!(stage.as_str(), coding::GREEN | coding::REFACTOR))
-        .then(|| facts.last_test_output.clone())
-        .flatten();
+        // Tamma's own test and lint output, for every stage that reads it.
+        let reads_checks = stages::reads_checks(kind, &stage);
+        let test_output = facts
+            .last_test_output
+            .clone()
+            .filter(|t| reads_checks && !t.trim().is_empty());
+        let lint_output = facts
+            .last_lint_output
+            .clone()
+            .filter(|t| reads_checks && !t.trim().is_empty());
+        if reads_checks
+            && (facts
+                .last_test_output
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty())
+                || facts
+                    .last_lint_output
+                    .as_deref()
+                    .is_some_and(|t| !t.trim().is_empty()))
+        {
+            available.insert(InputKind::Checks);
+        }
+        if test_output.is_some() || lint_output.is_some() {
+            set.add(
+                InputKind::Checks,
+                &format!("checks-{}-{}", row.run_id, row.step_seq),
+            );
+        }
+        if kind == Kind::Debug && !facts.answers.is_empty() {
+            available.insert(InputKind::Answers);
+            set.add(InputKind::Answers, &format!("answers-{}", row.run_id));
+        }
+        if kind == Kind::Debug
+            && !facts.experiments.is_empty()
+            && matches!(
+                stage.as_str(),
+                debug::HYPOTHESIZE
+                    | debug::EXPERIMENT
+                    | debug::ROOT_CAUSE
+                    | debug::ROOT_CAUSE_REVIEW
+            )
+        {
+            set.add(InputKind::Evidence, &format!("experiments-{}", row.run_id));
+        }
+        if kind == Kind::Coding && (facts.root_cause.is_some() || facts.debug_fix.is_some()) {
+            available.insert(InputKind::StageResult);
+            set.add(InputKind::StageResult, &format!("handoff-{}", row.run_id));
+        }
+        if kind == Kind::Coding && facts.notes.is_some() {
+            set.add(InputKind::ReviewHistory, &format!("notes-{}", row.run_id));
+        }
+        // What the work run settled, read from it at every turn.
+        let work_inputs = match &work {
+            Some(w) => self.work_inputs(w, row.work_stage.as_deref())?,
+            None => Vec::new(),
+        };
+        let mut work_text = Vec::new();
+        for (input, id, label, text) in work_inputs {
+            available.insert(input);
+            set.add(input, &id);
+            work_text.push((label, text));
+        }
+        set.enforce(&available)?;
+        let op_id = format!("{}-{}-{}", row.run_id, stage, row.step_seq);
+        let work_id = row
+            .work_workflow_id
+            .clone()
+            .unwrap_or_else(|| row.run_id.clone());
+        self.tx(|tx| {
+            crate::inputs::record(
+                tx,
+                crate::inputs::TurnOf {
+                    workflow_id: &work_id,
+                    project_id: &row.project_id,
+                    run_id: Some(&row.run_id),
+                    turn_id: &op_id,
+                },
+                &set,
+            )
+        })?;
         let inp = PromptInputs {
             request: data.request.clone(),
             documents,
             facts: facts.clone(),
             open_hypotheses,
             test_output,
+            lint_output,
+            diff,
+            base_oid: base,
+            work: work_text,
         };
         let edits = stages::edits(kind, &stage);
         let turn = DevTurn {
-            op_id: format!("{}-{}-{}", row.run_id, stage, row.step_seq),
-            workflow_id: row
-                .work_workflow_id
-                .clone()
-                .unwrap_or_else(|| row.run_id.clone()),
+            op_id,
+            workflow_id: work_id,
             project_id: row.project_id.clone(),
             cwd: Some(root.clone()),
             kind,
@@ -1317,7 +1495,15 @@ impl Workflows {
                 let c = receipt.coding.get_or_insert_with(Default::default);
                 c.tests_written = rc.tests_written;
                 c.tests_failed = rc.tests_failed;
-                c.fail_reason = Some(rc.fail_reason.into());
+                // The receipt's reasons are a closed set; the specific one reaches the next
+                // attempt as a note.
+                match trusted::refusal_note(rc.fail_reason) {
+                    Some(note) => {
+                        c.fail_reason = Some("test_error".into());
+                        facts.notes = Some(note.to_owned());
+                    }
+                    None => c.fail_reason = Some(rc.fail_reason.into()),
+                }
                 c.red_tests_sha256 = red_hash(facts);
                 facts.red_tests_sha256.clone_from(&c.red_tests_sha256);
                 facts.tests_written = rc.tests_written;
@@ -1358,6 +1544,7 @@ impl Workflows {
                         stages::set_check(receipt, facts, stage, "tests", passed, &output);
                         if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
                             let ok = lint.passed();
+                            facts.last_lint_output = Some(tail(&lint.output_tail));
                             facts.lint_passed = Some(ok);
                             receipt.lint_passed = Some(ok);
                             stages::set_check(receipt, facts, stage, "lint", ok, &lint.output_tail);
@@ -1409,6 +1596,7 @@ impl Workflows {
             }
         } else {
             if let Some(lint) = self.run_tests(root, facts.lint_command.as_ref()) {
+                facts.last_lint_output = Some(tail(&lint.output_tail));
                 receipt.lint_passed = Some(lint.passed());
             }
             let d = receipt.debug.get_or_insert_with(Default::default);

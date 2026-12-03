@@ -482,7 +482,7 @@ pub(crate) fn create_task(
         "taskKind": t.kind,
         "revision": 1,
         "workflowId": t.workflow_id,
-        "subject": t.subject,
+        "subject": event_subject(&t.subject),
     });
     if is_escalated {
         decision_payload["escalated"] = json!(true);
@@ -500,6 +500,24 @@ pub(crate) fn create_task(
         .tag("projectId", &t.project_id)
         .emit(conn)?;
     get_task(conn, &task_id)?.ok_or_else(|| WorkflowError::internal("task vanished"))
+}
+
+/// A task's subject as an event carries it. Requirements content stays on this computer:
+/// the open points of a requirements card go by id only (the card reads them from the task
+/// inbox).
+fn event_subject(subject: &Value) -> Value {
+    if subject["kind"] != "requirements" {
+        return subject.clone();
+    }
+    let mut out = subject.clone();
+    if let Some(questions) = out["questions"].as_array_mut() {
+        for q in questions {
+            if let Some(o) = q.as_object_mut() {
+                o.remove("question");
+            }
+        }
+    }
+    out
 }
 
 /// Cancels the pending task of one bookmark, if any (its question no longer needs an answer).
@@ -699,6 +717,9 @@ impl Workflows {
                 receipt_store(tx, "task.respond", &p.command_id, &digest, &response)?;
                 return Ok((response, None, false));
             }
+            // An open point in the requirements is the person's to settle: never an agent's,
+            // Tamma's or a schedule's.
+            crate::open_points::check_answer(tx, &task.bookmark_id, principal)?;
             match p.response {
                 TaskResponse::RequestRevision if task.kind == "governance_change" => {
                     return Err(WorkflowError::invalid("governance change requests can only be allowed (accept) or denied (reject)"));

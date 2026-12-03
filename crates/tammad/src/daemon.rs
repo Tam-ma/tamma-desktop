@@ -60,6 +60,9 @@ pub struct DaemonConfig {
     /// uses HTTPS unless TAMMA_CONNECTORS_OFFLINE=1; effects are governed by the D4 Action Catalog whenever the
     /// workflow runtime is open.
     pub connectors: tamma_connectors::ConnectorsConfig,
+    /// Where the Fast-decisions (Jev) key is kept when no connectors vault is set; `None` with
+    /// neither: the OS keychain. A test binary gets an in-memory store from [`DaemonConfig::new`].
+    pub decision_vault: Option<Arc<dyn tamma_connectors::vault::SecretVault>>,
     /// Thread runtime settings (default `TAMMA_HOME/threads`, global catalog layer
     /// `TAMMA_HOME`, trusted import keys from `TAMMA_HOME/import-trust.toml`). The daemon
     /// binds its provider hub, Git workspace and D4 governance when they are open.
@@ -195,6 +198,26 @@ impl DaemonConfig {
         if std::env::var("TAMMA_CONNECTORS_OFFLINE").as_deref() != Ok("1") {
             connectors.transport = Arc::new(tamma_connectors::http::HttpsTransport::default());
         }
+        // A test binary never reaches the real keychain: its secrets stay in memory.
+        let test_harness = tamma_core::os_keychain::is_test_harness();
+        let env_secrets: Arc<dyn tamma_providers::env_secrets::EnvSecretStore> = if test_harness {
+            Arc::new(tamma_providers::env_secrets::MemoryEnvSecrets::default())
+        } else {
+            // Accounts' secret variables live in the OS keychain, never in a file.
+            Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
+                state_root.path(),
+            ))
+        };
+        let sign_in_keychain: Arc<dyn tamma_providers::sign_ins::KeychainItems> = if test_harness {
+            Arc::new(tamma_providers::sign_ins::NoKeychainItems)
+        } else {
+            // Detecting existing sign-ins only checks that a keychain item exists.
+            Arc::new(tamma_providers::sign_ins::SystemKeychainItems)
+        };
+        let decision_vault = test_harness.then(|| {
+            Arc::new(tamma_connectors::vault::MemoryVault::new())
+                as Arc<dyn tamma_connectors::vault::SecretVault>
+        });
         DaemonConfig {
             decision_engine: None,
             store: StoreConfig::default(),
@@ -205,12 +228,8 @@ impl DaemonConfig {
             workspace_roots: Vec::new(),
             pty: tamma_pty::SupervisorConfig::default(),
             providers: tamma_providers::HubConfig {
-                // Accounts' secret variables live in the OS keychain, never in a file.
-                env_secrets: Arc::new(crate::provider_keychain::ProviderKeychain::for_state_root(
-                    state_root.path(),
-                )),
-                // Detecting existing sign-ins only checks that a keychain item exists.
-                sign_in_keychain: Arc::new(tamma_providers::sign_ins::SystemKeychainItems),
+                env_secrets,
+                sign_in_keychain,
                 ..tamma_providers::HubConfig::for_state_root(&state_root)
             },
             // Placeholder registry on the config template; `tammad::start` always binds
@@ -222,6 +241,7 @@ impl DaemonConfig {
             workflow_ports_injected: false,
             schedule_tick: Some(Duration::from_secs(30)),
             connectors,
+            decision_vault,
             threads: tamma_threads::ThreadsConfig::for_state_root(&state_root),
             lawh: tamma_lawh::LawhConfig::new(state_root.path().join("lawh")),
             saqr: tamma_saqr::SaqrConfig::new(state_root.path().join("saqr")),
@@ -238,6 +258,57 @@ impl DaemonConfig {
             state_root,
         }
     }
+}
+
+/// Starts the macOS check of this daemon's own keychain items ([`crate::keychain_acl`]) on its
+/// own thread, when they are in the keychain; then loads the Fast-decisions key when `load`.
+/// Tamma's keychain reads wait for the check (bounded, and not past shutdown). Returns whether
+/// the thread started (and so took over the key load).
+#[cfg(target_os = "macos")]
+fn start_keychain_check(
+    config: &DaemonConfig,
+    decisions: Option<Arc<crate::decisions::DecisionService>>,
+    consent: bool,
+    load: bool,
+    unattended: bool,
+) -> bool {
+    let jev = config.connectors.vault.is_none() && config.decision_vault.is_none();
+    let env = config.providers.env_secrets.backend() == "os-keychain";
+    if !(jev || env) {
+        return false;
+    }
+    let scope = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(
+            config.state_root.path().as_os_str().as_encoded_bytes(),
+        ))
+    };
+    let check = move || {
+        crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), env, unattended);
+    };
+    let then = move || {
+        if let (true, Some(service)) = (load, decisions) {
+            service.initialize();
+        }
+    };
+    match crate::keychain_acl::spawn_check(check, then) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "keychain check not started");
+            false
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn start_keychain_check(
+    _config: &DaemonConfig,
+    _decisions: Option<Arc<crate::decisions::DecisionService>>,
+    _consent: bool,
+    _load: bool,
+    _unattended: bool,
+) -> bool {
+    false
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -368,6 +439,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
 
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
+    #[cfg(target_os = "macos")]
+    {
+        // On shutdown, keychain reads waiting for the start-up check give up at once.
+        let stopping = shutdown.clone();
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            crate::keychain_acl::release_waiters();
+        });
+    }
     let mut server_state =
         ServerState::new(store.clone(), root, shutdown.clone(), config.hello_timeout);
     let user_session_secret = config
@@ -475,16 +555,30 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
         install_worktree_setup(ws, threads, &store);
     }
-    if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
-        service.attach_catalog(catalog);
-        if config.decision_engine.is_none() && service.has_consent() {
-            let svc = service.clone();
-            if tokio::task::spawn_blocking(move || svc.initialize())
-                .await
-                .is_err()
-            {
-                tracing::warn!("decision key unavailable");
-            }
+    let consent = match (&server_state.decisions, &server_state.threads) {
+        (Some(service), Some(catalog)) => {
+            service.attach_catalog(catalog);
+            service.has_consent()
+        }
+        _ => false,
+    };
+    let load = config.decision_engine.is_none() && consent;
+    // macOS: the keychain check runs on its own thread (a prompt never holds up start-up),
+    // then loads the key; elsewhere the key loads here.
+    let checking = start_keychain_check(
+        &config,
+        server_state.decisions.clone(),
+        consent,
+        load,
+        server_state.unattended_origin,
+    );
+    if let (false, true, Some(service)) = (checking, load, &server_state.decisions) {
+        let svc = service.clone();
+        if tokio::task::spawn_blocking(move || svc.initialize())
+            .await
+            .is_err()
+        {
+            tracing::warn!("decision key unavailable");
         }
     }
     if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {

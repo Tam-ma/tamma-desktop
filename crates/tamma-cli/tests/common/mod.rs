@@ -44,7 +44,8 @@ pub fn tamma_cmd(home: &Path, args: &[&str]) -> Command {
         .env_remove("TAMMA_HOME")
         .env_remove("TAMMA_DAEMON_BIN")
         .env_remove(tamma_core::AGENT_SESSION_ENV)
-        .env("TAMMA_NO_BOOTSTRAP", "1");
+        .env("TAMMA_NO_BOOTSTRAP", "1")
+        .env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
     cmd
 }
 
@@ -123,6 +124,7 @@ pub async fn tamma_pty_async(
             })
             .unwrap();
         let mut cmd = CommandBuilder::new(env!("CARGO_BIN_EXE_tamma"));
+        cmd.env(tamma_core::os_keychain::TEST_NO_OS_KEYCHAIN_ENV, "1");
         cmd.arg("--home");
         cmd.arg(&home);
         for a in &args {
