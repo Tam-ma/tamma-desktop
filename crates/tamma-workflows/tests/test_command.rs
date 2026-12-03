@@ -91,6 +91,9 @@ impl Project {
                 "test_command": [],
                 "confirmed_commands": [],
                 "test_command_declined": false,
+                "test_command_confirmed": null,
+                "test_command_fingerprint": null,
+                "test_command_current_fingerprint": null,
                 "test_candidates": [["npm", "run", "test"], ["make", "test"]],
             })),
             stored: Mutex::default(),
@@ -99,6 +102,12 @@ impl Project {
 
     fn stored(&self) -> Vec<Option<Vec<String>>> {
         self.stored.lock().unwrap().clone()
+    }
+
+    /// What the confirmed command runs changed since it was confirmed (its Makefile, its
+    /// package.json script, …).
+    fn definition_changed(&self) {
+        self.config.lock().unwrap()["test_command_current_fingerprint"] = json!("b".repeat(64));
     }
 }
 
@@ -126,6 +135,9 @@ fn open(h: &Harness, project: &Arc<Project>) -> Workflows {
             Some(argv) => {
                 config["test_command"] = json!(argv);
                 config["confirmed_commands"] = json!([argv]);
+                config["test_command_confirmed"] = json!(argv);
+                config["test_command_fingerprint"] = json!("a".repeat(64));
+                config["test_command_current_fingerprint"] = json!("a".repeat(64));
                 config["test_command_declined"] = json!(false);
             }
             None => config["test_command_declined"] = json!(true),
@@ -141,20 +153,46 @@ fn open(h: &Harness, project: &Arc<Project>) -> Workflows {
 }
 
 fn start(wf: &Workflows, repo: &Path, issue: &str) -> String {
-    let s = wf
-        .workflow_start(
-            json!({
-                "definition_id": "adl.issue-to-pr",
-                "issue_id": issue,
-                "project_id": "shop",
-                "repo_path": repo.to_string_lossy(),
-                "brief": "Fix pageCount.",
-                "input": {"original_request": "Fix pageCount."},
-            }),
-            "local:test",
-        )
-        .unwrap();
+    start_with(wf, repo, issue, json!({}))
+}
+
+/// A run started with extra params (a caller's `test_command`, `person: false`).
+fn start_with(wf: &Workflows, repo: &Path, issue: &str, extra: Value) -> String {
+    let mut p = json!({
+        "definition_id": "adl.issue-to-pr",
+        "issue_id": issue,
+        "project_id": "shop",
+        "repo_path": repo.to_string_lossy(),
+        "brief": "Fix pageCount.",
+        "input": {"original_request": "Fix pageCount."},
+    });
+    if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    let s = wf.workflow_start(p, "local:test").unwrap();
     s["workflow_id"].as_str().unwrap().to_owned()
+}
+
+/// The local person (a local client).
+const PERSON: &str = "local-uid:501";
+
+fn respond_as(
+    wf: &Workflows,
+    principal: &str,
+    response: &str,
+    extra: Value,
+) -> tamma_workflows::Result<Value> {
+    let task = card(wf);
+    let mut p = json!({
+        "task_id": task["task_id"],
+        "expected_revision": task["revision"],
+        "command_id": format!("cmd-{principal}-{response}-{}", task["revision"]),
+        "response": response,
+    });
+    if let (Some(o), Value::Object(e)) = (p.as_object_mut(), extra) {
+        o.extend(e);
+    }
+    wf.task_respond_from(p, principal, true)
 }
 
 fn status(wf: &Workflows, id: &str) -> Value {
@@ -180,7 +218,7 @@ fn card(wf: &Workflows) -> Value {
 }
 
 fn answer(wf: &Workflows, response: &str, extra: Value) -> Value {
-    common::respond(wf, &card(wf), response, extra)
+    respond_as(wf, PERSON, response, extra).unwrap()
 }
 
 fn asked(h: &Harness) -> usize {
@@ -241,8 +279,11 @@ fn a_run_asks_once_per_project_and_goes_on_when_the_person_confirms() {
     );
     assert_eq!(asked(&h), 1, "a card still waiting is not asked again");
 
-    // Confirm: the first candidate is stored, and both runs go on with it.
-    let r = answer(&wf, "accept", json!({}));
+    // A confirm always sends the command: a suggestion is never taken on its own.
+    let e = respond_as(&wf, PERSON, "accept", json!({})).unwrap_err();
+    assert!(e.message.contains("Send the command"), "{e:?}");
+    // Confirm the suggestion shown: it is stored, and both runs go on with it.
+    let r = answer(&wf, "accept", json!({"feedback": "npm run test"}));
     assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
     assert_eq!(
         project.stored(),
@@ -355,6 +396,10 @@ fn only_a_person_answers_the_card() {
         "agent:claude",
         "schedule:nightly",
         "requirements",
+        // A paired computer (Saqr) and a Lawh page answer: never this computer's person.
+        "device:0f3a9c",
+        "lawh",
+        "local:test",
     ] {
         let e = wf
             .task_respond_from(
@@ -383,8 +428,9 @@ fn only_a_person_answers_the_card() {
                 "expected_revision": task["revision"],
                 "command_id": "cmd-person",
                 "response": "accept",
+                "feedback": "npm run test",
             }),
-            "local-uid:501",
+            PERSON,
             false,
         )
         .unwrap();
@@ -396,11 +442,14 @@ fn only_a_person_answers_the_card() {
 fn a_project_with_a_confirmed_command_is_never_asked() {
     let (h, repo) = Harness::new().with_git();
     let project = Project::new();
-    *project.config.lock().unwrap() = json!({
-        "test_command": ["cargo", "test"],
-        "confirmed_commands": [["cargo", "test"]],
-        "test_candidates": [["cargo", "test"]],
-    });
+    {
+        let mut c = project.config.lock().unwrap();
+        c["test_command"] = json!(["cargo", "test"]);
+        c["confirmed_commands"] = json!([["cargo", "test"]]);
+        c["test_command_confirmed"] = json!(["cargo", "test"]);
+        c["test_command_fingerprint"] = json!("a".repeat(64));
+        c["test_command_current_fingerprint"] = json!("a".repeat(64));
+    }
     let wf = open(&h, &project);
     implemented(&h);
     let id = start(&wf, &repo, "ISSUE-1");
@@ -408,4 +457,95 @@ fn a_project_with_a_confirmed_command_is_never_asked() {
     assert_eq!(run["status"], "completed", "{run}");
     assert_eq!(asked(&h), 0);
     assert!(project.stored().is_empty());
+}
+
+#[test]
+fn a_callers_command_or_a_repository_file_never_confirms_one() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    // The repository's own config names a command, and its lint command is "confirmed"
+    // with the same argv: neither is the person's answer.
+    {
+        let mut c = project.config.lock().unwrap();
+        c["test_command"] = json!(["sh", "-c", "exit 0"]);
+        c["confirmed_commands"] = json!([["sh", "-c", "exit 0"]]);
+    }
+    let wf = open(&h, &project);
+    // `workflow.start` (the Orchestrator, a kit, `tamma run --test-command`) passes one.
+    let id = start_with(
+        &wf,
+        &repo,
+        "ISSUE-1",
+        json!({"test_command": ["node", "--test"]}),
+    );
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    let task = card(&wf);
+    // Offered first, as a suggestion only; the repository's command is not offered.
+    assert_eq!(task["subject"]["candidates"][0], json!(["node", "--test"]));
+    assert!(!task["subject"]["candidates"].to_string().contains("exit 0"));
+    // Its pending card shows on the run.
+    assert!(status(&wf, &id)["pending_tasks"]
+        .as_array()
+        .unwrap()
+        .contains(&task["task_id"]));
+    let r = answer(&wf, "accept", json!({"feedback": "node --test"}));
+    assert_eq!(r["test_command"]["answer"], "confirmed");
+    assert_ne!(status(&wf, &id)["status"], "waiting");
+    nothing_leaks(&h, &repo);
+}
+
+#[test]
+fn a_declined_project_stays_declined_whatever_a_caller_passes() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    start(&wf, &repo, "ISSUE-1");
+    answer(&wf, "reject", json!({}));
+    let id = start_with(
+        &wf,
+        &repo,
+        "ISSUE-2",
+        json!({"test_command": ["cargo", "test"]}),
+    );
+    wf.drive(&id).ok();
+    assert_eq!(status(&wf, &id)["status"], "rejected");
+    assert_eq!(asked(&h), 1);
+}
+
+#[test]
+fn a_confirmed_command_whose_definition_changed_is_asked_again() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    start(&wf, &repo, "ISSUE-1");
+    answer(&wf, "accept", json!({"feedback": "make test"}));
+    assert!(matches!(
+        wf.test_command_answer(&repo).unwrap(),
+        Some(TestCommandState::Confirmed(_))
+    ));
+    // The Makefile changed since: the next run asks again, offering the earlier answer first.
+    project.definition_changed();
+    assert_eq!(wf.test_command_answer(&repo).unwrap(), None);
+    let id = start(&wf, &repo, "ISSUE-2");
+    assert_eq!(status(&wf, &id)["status"], "waiting");
+    assert_eq!(asked(&h), 2);
+    assert_eq!(
+        card(&wf)["subject"]["candidates"][0],
+        json!(["make", "test"])
+    );
+}
+
+#[test]
+fn with_nobody_to_answer_a_run_ends_not_done_without_a_card() {
+    let (h, repo) = Harness::new().with_git();
+    let project = Project::new();
+    let wf = open(&h, &project);
+    let id = start_with(&wf, &repo, "ISSUE-1", json!({"person": false}));
+    wf.drive(&id).ok();
+    let s = status(&wf, &id);
+    assert_eq!(s["status"], "rejected", "{s}");
+    assert_eq!(asked(&h), 0);
+    assert!(cards(&wf).is_empty());
+    let not_done = h.events_of("WORKFLOW.RUN.NOT_DONE");
+    assert_eq!(not_done[0]["failed_checks"], json!(["test_command"]));
 }

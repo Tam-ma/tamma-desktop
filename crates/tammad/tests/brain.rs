@@ -899,6 +899,7 @@ async fn chat_fixture(
     )
     .await
     .unwrap();
+    confirm_test_command(&mut c, &repo).await;
     c.call("brain.configure", json!({"tamma_ai_enabled":true}))
         .await
         .unwrap();
@@ -1232,6 +1233,23 @@ async fn provider_turn_without_project_folder_refuses_before_running_provider() 
     assert_eq!(run["status"], "failed", "{run}");
     assert_eq!(run["last_error_code"], "BRAIN.NO_WORKSPACE", "{run}");
     assert_eq!(factory.account("claude-ok").counters().turns, 0);
+    // Unattended with no folder to confirm a test command for: not done, nothing sent.
+    let sent = mock.request_count();
+    let run = c
+        .call(
+            "brain.run.start",
+            json!({
+                "workflow_id": "provider_turn.v1",
+                "issue": {"title": "Plan unattended", "summary": "Should end not done"},
+                "wait": true,
+                "person": false,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(run["status"], "not_done", "{run}");
+    assert_eq!(run["failed_checks"], json!(["test_command"]), "{run}");
+    assert_eq!(mock.request_count(), sent);
 
     // Case 3: `tamma-ai.*` workflow on a project with no registered folder (`repo_path` absent).
     c.call("governance.dial.set", json!({"value": 100}))
@@ -1578,7 +1596,15 @@ async fn a_standalone_run_asks_for_the_test_command_once_and_starts_once_the_per
 
     // The person confirms the found command: it is stored for the project and the waiting
     // runs start.
-    let r = respond(&mut c, &cards[0], "accept", json!({})).await;
+    // The person confirms the command shown (a confirm always sends it).
+    let shown = candidates[0]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|a| a.as_str().unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let r = respond(&mut c, &cards[0], "accept", json!({"feedback": shown})).await;
     assert_eq!(r["test_command"]["answer"], "confirmed", "{r}");
     let project = c
         .call(

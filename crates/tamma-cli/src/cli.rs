@@ -311,7 +311,8 @@ pub enum UnattendedApprovalsAction {
         id: String,
         #[arg(value_enum)]
         decision: AllowDeny,
-        /// Why (recorded with a denial).
+        /// Why (recorded with a denial). For a test command card, the command to confirm
+        /// with `allow` (one `list` suggested, or another): it is never taken without it.
         #[arg(long, short = 'm')]
         reason: Option<String>,
     },
@@ -616,7 +617,8 @@ pub struct RunArgs {
     /// Repository path the workflow operates on.
     #[arg(long, value_name = "DIR")]
     pub repo: Option<PathBuf>,
-    /// Test command and arguments, e.g. --test-command "node --test".
+    /// A test command to suggest, e.g. --test-command "node --test". It is only offered on
+    /// the project's test command card: the person confirms the command in Tamma Desktop.
     #[arg(long, num_args=1.., value_name="ARG")]
     pub test_command: Vec<String>,
     /// Lint command and arguments, e.g. --lint-command "cargo clippy --all-targets".
@@ -628,6 +630,10 @@ pub struct RunArgs {
     /// Validate and plan without executing.
     #[arg(long)]
     pub dry_run: bool,
+    /// Nobody can answer a card for this run (unattended): without a confirmed test command
+    /// it ends not done (exit 8) instead of waiting on the person's card.
+    #[arg(long)]
+    pub no_person: bool,
 }
 
 #[derive(Debug, Args)]

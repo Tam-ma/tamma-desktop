@@ -5383,6 +5383,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "shlex",
  "tamma-computer-use",
  "tamma-core",
  "tamma-decide",

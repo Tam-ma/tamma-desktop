@@ -1082,6 +1082,83 @@ impl CommandRunner for ProcessRunner {
     }
 }
 
+/// Where a check command's program is found: by name, in the folders of a sanitized `PATH`
+/// ([`tamma_core::tool_path::sanitize`]), or as an absolute path. Never a relative path, and
+/// never a program in the folder the command runs in (the project or its worktree), Tamma's
+/// own data folder (`~/.tamma`, worktrees included) or a folder anyone can write to: a project
+/// could otherwise plant the program its own check runs.
+pub fn resolve_program(program: &str, cwd: &Path, path: &str) -> Result<PathBuf, String> {
+    use tamma_core::tool_path;
+    let as_path = Path::new(program);
+    let mut roots: Vec<PathBuf> = vec![cwd.to_path_buf()];
+    roots.extend(tool_path::excluded_roots());
+    if let Some(home) = tool_path::var_os("HOME").or_else(|| tool_path::var_os("USERPROFILE")) {
+        roots.push(PathBuf::from(home).join(".tamma"));
+    }
+    let allowed = |candidate: &Path| -> Result<PathBuf, String> {
+        if tool_path::inside_any(candidate, &roots) {
+            return Err(format!(
+                "refused: `{program}` is inside the project, a worktree or Tamma's data folder"
+            ));
+        }
+        if candidate
+            .parent()
+            .is_some_and(tool_path::writable_by_others)
+        {
+            return Err(format!(
+                "refused: `{program}` is in a folder anyone can write to"
+            ));
+        }
+        Ok(candidate.to_path_buf())
+    };
+    if as_path.components().count() > 1 || as_path.is_absolute() {
+        if !as_path.is_absolute() {
+            return Err(format!(
+                "refused: `{program}` is a relative path; name the program or give its full path"
+            ));
+        }
+        return allowed(as_path);
+    }
+    #[cfg(windows)]
+    let exts: Vec<String> = {
+        let mut e = vec![String::new()];
+        e.extend(tool_path::launchable_pathext(
+            tool_path::var_os("PATHEXT")
+                .as_deref()
+                .and_then(std::ffi::OsStr::to_str),
+        ));
+        e
+    };
+    #[cfg(not(windows))]
+    let exts: Vec<String> = vec![String::new()];
+    // A folder of the path that holds a program it may not run is skipped, and the search goes
+    // on; that refusal is reported only when no other folder has the program.
+    let mut refused = None;
+    for dir in tool_path::split(path) {
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{ext}"));
+            if is_program(&candidate) {
+                match allowed(&candidate) {
+                    Ok(found) => return Ok(found),
+                    Err(e) => refused = refused.or(Some(e)),
+                }
+            }
+        }
+    }
+    Err(refused.unwrap_or_else(|| format!("`{program}` was not found on the system path")))
+}
+
+#[cfg(unix)]
+fn is_program(p: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_program(p: &Path) -> bool {
+    std::fs::metadata(p).is_ok_and(|m| m.is_file())
+}
+
 impl ProcessRunner {
     pub fn run_cancellable(
         &self,
@@ -1097,15 +1174,34 @@ impl ProcessRunner {
                 output_tail: "empty command".into(),
             };
         };
-        let mut cmd = Command::new(program);
+        // The program comes from a sanitized system path, never the project or a worktree.
+        let path = tamma_core::tool_path::sanitize(
+            &tamma_core::tool_path::var_os("PATH")
+                .and_then(|p| p.into_string().ok())
+                .unwrap_or_default(),
+        );
+        let program = match resolve_program(program, cwd, &path) {
+            Ok(p) => p,
+            Err(e) => {
+                return CommandOutcome {
+                    exit_code: None,
+                    timed_out: false,
+                    output_tail: e,
+                }
+            }
+        };
+        let mut cmd = Command::new(&program);
         cmd.args(args)
             .current_dir(tamma_core::paths::simplified(cwd))
             .env_clear()
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        cmd.env("PATH", &path);
+        // `cmd.exe` and `CreateProcess` never look in the working folder for a program.
+        #[cfg(windows)]
+        cmd.env(tamma_core::tool_path::NO_CWD_EXE_SEARCH, "1");
         for key in [
-            "PATH",
             "HOME",
             "USERPROFILE",
             "SystemRoot",
@@ -1774,5 +1870,50 @@ mod tests {
             Duration::from_millis(100),
         );
         assert!(slow.timed_out && !slow.passed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_check_never_runs_a_program_the_project_could_plant() {
+        use std::os::unix::fs::PermissionsExt;
+        let project = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(project.path()).unwrap();
+        let planted = root.join("bin/true");
+        std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
+        std::fs::write(&planted, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&planted, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = ProcessRunner::new(tamma_core::agent_pids::AgentPidRegistry::new());
+        for argv in [
+            vec!["./bin/true".to_owned()],
+            vec!["bin/true".to_owned()],
+            vec![planted.to_string_lossy().into_owned()],
+        ] {
+            let out = runner.run(&root, &argv, Duration::from_secs(5));
+            assert!(!out.passed(), "{argv:?}");
+            assert!(
+                out.output_tail.starts_with("refused"),
+                "{argv:?}: {}",
+                out.output_tail
+            );
+        }
+        // A PATH folder inside the project is skipped: the system's program runs instead.
+        let path = format!("{}:/usr/bin:/bin", root.join("bin").display());
+        let found = resolve_program("true", &root, &path).unwrap();
+        assert!(!found.starts_with(&root), "{}", found.display());
+        let only_planted = root.join("bin").display().to_string();
+        assert!(
+            resolve_program("true", &root, &only_planted).is_err_and(|e| e.starts_with("refused"))
+        );
+        // A world-writable folder is refused.
+        let open = root.join("open");
+        std::fs::create_dir_all(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let elsewhere = tempfile::tempdir().unwrap();
+        let other = std::fs::canonicalize(elsewhere.path()).unwrap();
+        let tool = open.join("tool");
+        std::fs::write(&tool, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(resolve_program(tool.to_str().unwrap(), &other, "")
+            .is_err_and(|e| e.contains("anyone can write")));
     }
 }

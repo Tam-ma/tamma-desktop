@@ -245,13 +245,17 @@ impl StoreExecutor {
                         .ok_or_else(|| failed("object expected".into()))?;
                     obj.insert("command_id".into(), json!(c.command_id));
                 }
-                super::workflows::call(
+                let mut out = super::workflows::call(
                     state.workflows.as_ref().ok_or_else(unavailable)?,
                     principal,
                     method,
                     p,
                 )
-                .map_err(|e| failed(e.message))
+                .map_err(|e| failed(e.message))?;
+                if method == "task.inbox" {
+                    without_local_commands(&mut out);
+                }
+                Ok(out)
             }
             "peer.message.deliver" | "peer.message.reply" | "peer.message.ack" => {
                 // `Saqr::commit` already verified active admission, `device_kind == "desktop"`,
@@ -281,6 +285,16 @@ impl StoreExecutor {
                 tamma_saqr::codes::METHOD_FORBIDDEN,
                 "unknown remote method",
             )),
+        }
+    }
+}
+
+/// A paired computer's inbox never carries a command this computer would run: a test command
+/// card's suggestions stay on this computer (it is answered here).
+fn without_local_commands(inbox: &mut Value) {
+    for task in inbox["tasks"].as_array_mut().into_iter().flatten() {
+        if let Some(subject) = task.get_mut("subject").and_then(Value::as_object_mut) {
+            subject.remove("candidates");
         }
     }
 }
@@ -1268,5 +1282,19 @@ mod peer_tests {
             "revoked",
         ));
         assert!(matches!(wire, PeerWire::NeedsUser(c) if c == tamma_saqr::codes::DEVICE_REVOKED));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_paired_computers_inbox_carries_no_command_suggestions() {
+        let mut inbox = serde_json::json!({"tasks": [
+            {"kind": "test_command", "subject": {"kind": "test_command", "candidates": [["npm", "test"]]}},
+            {"kind": "acceptance", "subject": {"kind": "document"}}
+        ]});
+        super::without_local_commands(&mut inbox);
+        assert!(!inbox.to_string().contains("npm"), "{inbox}");
+        assert_eq!(inbox["tasks"][0]["subject"]["kind"], "test_command");
     }
 }

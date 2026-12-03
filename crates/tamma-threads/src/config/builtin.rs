@@ -263,6 +263,7 @@ pub fn document() -> Value {
         "project": {
             "test_command": [],
             "test_command_declined": false,
+            "test_command_fingerprint": "",
             "lint_command": [],
             "build_command": [],
             "preview_command": [],

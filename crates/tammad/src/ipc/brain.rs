@@ -254,6 +254,14 @@ async fn test_command_stage(
         return Ok(None);
     }
     let Some((project, folder)) = standalone_project(state) else {
+        // No folder to ask about (several projects, none chosen): the run reports that itself,
+        // unless nobody could ever confirm a command for it, when it ends not done here.
+        if !person || super::governance::peer_is_agent(state, peer).await {
+            return workflows
+                .test_command_not_done(tamma_workflows::orc::DEFAULT_PROJECT, None)
+                .map(Some)
+                .map_err(wf_error);
+        }
         return Ok(None);
     };
     match workflows.test_command_answer(&folder).map_err(wf_error)? {

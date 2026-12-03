@@ -162,6 +162,54 @@ pub fn test_candidates(repo: &Path) -> Vec<Vec<String>> {
     out
 }
 
+/// A digest of what `argv` runs in `repo`: the files that define it (its `package.json`
+/// scripts for a package manager, a Makefile, `Cargo.toml`, …) and the project files its
+/// arguments name. Stored when the person confirms the command; a different digest later
+/// means the command now runs different code, so it is confirmed again. Reads only those
+/// files inside `repo`; never runs anything.
+pub fn definition_fingerprint(repo: &Path, argv: &[String]) -> String {
+    use sha2::{Digest, Sha256};
+    use tamma_core::check_definitions as defs;
+    let mut h = Sha256::new();
+    h.update(serde_json::to_vec(argv).unwrap_or_default());
+    let mut add = |name: &str, body: &[u8]| {
+        h.update(name.as_bytes());
+        h.update([0]);
+        h.update(u64::try_from(body.len()).unwrap_or(u64::MAX).to_le_bytes());
+        h.update(body);
+    };
+    let read = |rel: &str| -> Option<Vec<u8>> {
+        let path = repo.join(rel);
+        let meta = std::fs::symlink_metadata(&path).ok()?;
+        (meta.is_file() && meta.len() <= 4 * 1024 * 1024)
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+    };
+    for def in defs::definition_files(argv) {
+        // `conftest.py/`: the project's top-level one (others change with the tests).
+        let rel = def.trim_end_matches('/');
+        let Some(body) = read(rel) else {
+            continue;
+        };
+        if rel == "package.json" {
+            // Only the scripts: a dependency bump doesn't change what a script runs.
+            let scripts = serde_json::from_slice::<Value>(&body)
+                .ok()
+                .map(|v| v["scripts"].clone())
+                .unwrap_or(Value::Null);
+            add(rel, &serde_json::to_vec(&scripts).unwrap_or_default());
+        } else {
+            add(rel, &body);
+        }
+    }
+    for rel in defs::named_files(repo, argv) {
+        if let Some(body) = read(&rel) {
+            add(&rel, &body);
+        }
+    }
+    hex::encode(h.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

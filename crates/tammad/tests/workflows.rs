@@ -337,6 +337,7 @@ async fn ac3_adl_dry_run_and_isolated_worktree_cycle() {
     let daemon = fx.start().await;
     let mut c = client(&daemon).await;
     call(&mut c, "governance.dial.set", json!({"value": 100})).await;
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let base = json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-3", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"});
 
     let mut dry = base.clone();
@@ -507,6 +508,7 @@ async fn chat_lists_flows_and_starts_work_in_the_active_project() {
     .await;
     call(&mut c, "governance.dial.set", json!({"value":100})).await;
     call(&mut c,"config.set_local",json!({"repo_path":repo,"scope":"runtime","path":"project.lint_command","value":["node","--version"]})).await;
+    confirm_test_command(&mut c, &repo, &["npm", "test"]).await;
     let text = "Fix pageCount so pageCount(25,10) returns 3";
     for (tool, args) in [
         ("workflow.list", json!({})),
@@ -1719,6 +1721,7 @@ async fn before_the_tutorial_nothing_runs_by_itself() {
         &[("src/greet.rs", "pub fn greet() {}\n")],
     );
     fx.runner.outcomes(&[false, true]);
+    confirm_test_command(&mut c, &repo, &["make", "test"]).await;
     let s = call(&mut c, "workflow.start", json!({"definition_id": "adl.issue-to-pr", "issue_id": "ISSUE-9", "project_id": "proj", "repo_path": repo.to_string_lossy(), "test_command": ["make", "test"], "title": "Greeting"})).await;
     assert_eq!(s["status"], "waiting", "{s}");
     let id = s["workflow_id"].as_str().unwrap().to_owned();

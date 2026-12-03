@@ -122,10 +122,12 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
             params[key] = json!(parsed);
         }
     }
+    // The test command is never confirmed here: the run asks the person with the project's
+    // card (`--test-command` only suggests one). The lint command is still confirmed here.
     if args.definition == "adl.issue-to-pr"
         && args.repo.is_some()
         && !args.dry_run
-        && (args.test_command.is_empty() || args.lint_command.is_empty())
+        && args.lint_command.is_empty()
     {
         let config = s
             .client
@@ -134,28 +136,21 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
                 json!({"repo_path": params["repo_path"], "section": "project"}),
             )
             .await?;
-        for key in ["test_command", "lint_command"] {
-            // Let workflow.start report its typed preflight error before asking about checks.
-            if config["git_identity_warning"].is_string() {
-                break;
-            }
-            if params[key].is_null()
-                && !config["value"][key]
-                    .as_array()
-                    .is_some_and(|a| !a.is_empty())
-            {
-                if let Some(argv) = config["suggested"][key].as_array() {
-                    if std::io::stdin().is_terminal() {
-                        if confirm(&format!("Use detected {key} {} for this run?", json!(argv)))? {
-                            params[key] = json!(argv);
-                        } else if key == "test_command" {
-                            return Err(CliError::usage(
-                                "supply --test-command to run this workflow",
-                            ));
-                        }
-                    } else if key == "test_command" {
-                        return Err(CliError::usage(format!("Detected test command {}. Confirm it with --test-command or project.test_command.", json!(argv))));
-                    }
+        // Let workflow.start report its typed preflight error before asking about checks.
+        if !config["git_identity_warning"].is_string()
+            && params["lint_command"].is_null()
+            && !config["value"]["lint_command"]
+                .as_array()
+                .is_some_and(|a| !a.is_empty())
+        {
+            if let Some(argv) = config["suggested"]["lint_command"].as_array() {
+                if std::io::stdin().is_terminal()
+                    && confirm(&format!(
+                        "Use detected lint_command {} for this run?",
+                        json!(argv)
+                    ))?
+                {
+                    params["lint_command"] = json!(argv);
                 }
             }
         }
@@ -165,6 +160,9 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     }
     if args.dry_run {
         params["dry_run"] = json!(true);
+    }
+    if args.no_person {
+        params["person"] = json!(false);
     }
     let status = s.client.call("workflow.start", params).await?;
     let wf = cell(&status, &["workflow_id"]);
@@ -190,7 +188,9 @@ pub async fn run(ctx: &Ctx, args: &RunArgs) -> Result<Outcome, CliError> {
     // A workflow legitimately waiting on a human exits 9 so CI can tell it from success.
     let exit = if state == "waiting" && !pending.is_empty() {
         Exit::Governance
-    } else if state == "failed" {
+    } else if state == "failed" || state == "rejected" {
+        // Not done: a failed run, or one that ended not done (such as a project with no
+        // confirmed test command and nobody to confirm one).
         Exit::ExecutionFailed
     } else {
         Exit::Ok
@@ -1503,7 +1503,7 @@ pub async fn ai(ctx: &Ctx, action: &AiAction) -> Result<Outcome, CliError> {
                 let mut human = match st.as_str() {
                     "awaiting_test_command" => format!(
                         "waiting for the test command · task {}\nConfirm, edit or decline the command that checks work in this project in Tamma Desktop. The run starts once it is confirmed.",
-                        cell(&v, &["test_command", "task_id"])
+                        cell(&v["test_command"], &["task_id"])
                     ),
                     _ => format!("run {} · {st}", cell(&v, &["run_id"])),
                 };

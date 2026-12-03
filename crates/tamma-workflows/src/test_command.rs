@@ -55,13 +55,23 @@ pub fn card_owner(project_id: &str) -> String {
     format!("test-command:{project_id}")
 }
 
-/// The confirmed test command in a project config (`test_command` listed in
-/// `confirmed_commands`).
+/// The confirmed test command in a project config: the person's answer, read from Tamma's
+/// own runtime config only (`test_command_confirmed`, never a repository file and never
+/// another command's confirmation), and only while what it runs is what it ran when it was
+/// confirmed (the definition digests match).
 pub(crate) fn confirmed_in(config: &Value) -> Option<Vec<String>> {
-    let argv: Vec<String> = serde_json::from_value(config["test_command"].clone()).ok()?;
-    let confirmed: Vec<Vec<String>> =
-        serde_json::from_value(config["confirmed_commands"].clone()).unwrap_or_default();
-    (!argv.is_empty() && confirmed.contains(&argv)).then_some(argv)
+    let argv: Vec<String> =
+        serde_json::from_value(config["test_command_confirmed"].clone()).ok()?;
+    let stored = config["test_command_fingerprint"].as_str()?;
+    let current = config["test_command_current_fingerprint"].as_str()?;
+    (!argv.is_empty() && !stored.is_empty() && stored == current).then_some(argv)
+}
+
+/// Only the local person answers: a local client (`local-uid:`), never Tamma, an agent, a
+/// schedule, a paired computer (`device:`) or a page answer relayed by Lawh.
+fn is_local_person(principal: &str) -> bool {
+    principal.starts_with("local-uid:")
+        && !crate::requirements::driver::is_agent_principal(principal)
 }
 
 /// A command the person typed, as arguments (quotes group words; nothing is expanded).
@@ -154,12 +164,16 @@ fn open_card(
     Ok((task.task_id, bm.bookmark_id))
 }
 
-/// The candidates the card offers: an unconfirmed configured command first, then the
-/// detected ones.
-fn candidates_of(config: &Value) -> Vec<Vec<String>> {
+/// The suggestions the card offers, never confirmed by being offered: the command the
+/// person confirmed before (when what it runs has changed since), a run's suggestion, then
+/// the ones found in the project's manifests. Never a command from a repository's config file.
+fn candidates_of(config: &Value, suggested: Option<&[String]>) -> Vec<Vec<String>> {
     let mut out: Vec<Vec<String>> = Vec::new();
-    if let Ok(argv) = serde_json::from_value::<Vec<String>>(config["test_command"].clone()) {
-        if !argv.is_empty() {
+    let earlier = serde_json::from_value::<Vec<String>>(config["test_command_confirmed"].clone())
+        .ok()
+        .filter(|a| !a.is_empty());
+    for argv in earlier.into_iter().chain(suggested.map(<[String]>::to_vec)) {
+        if !argv.is_empty() && !out.contains(&argv) {
             out.push(argv);
         }
     }
@@ -173,9 +187,10 @@ fn candidates_of(config: &Value) -> Vec<Vec<String>> {
     out
 }
 
-/// The person's answer to the card, in its `task.respond` transaction. Only a person may
-/// answer: confirm (`accept`, optionally with an edited command as `feedback`), edit
-/// (`request_revision` with the command as `feedback`) or decline (`reject`).
+/// The person's answer to the card, in its `task.respond` transaction. Only the local person
+/// may answer: confirm (`accept` with the command, as shown or edited, as `feedback`), edit
+/// (`request_revision` with the command as `feedback`) or decline (`reject`). A confirm always
+/// names its command: a suggestion is never taken without the person sending it.
 pub(crate) fn answer(
     workflows: &Workflows,
     tx: &Connection,
@@ -184,7 +199,7 @@ pub(crate) fn answer(
     principal: &str,
     now: &str,
 ) -> Result<Value> {
-    if crate::requirements::driver::is_agent_principal(principal) {
+    if !is_local_person(principal) {
         return Err(WorkflowError::coded(
             tamma_core::ErrorCode::InvalidRequest,
             "TEST_COMMAND.PERSON_ONLY",
@@ -214,13 +229,12 @@ pub(crate) fn answer(
             };
             (Some(argv), kind)
         }
-        (TaskResponse::Accept, None) => (
-            Some(candidates.first().cloned().ok_or_else(|| {
-                WorkflowError::invalid("Type the command that checks work in this project.")
-            })?),
-            "confirmed",
-        ),
         (TaskResponse::Reject, _) => (None, "declined"),
+        (TaskResponse::Accept | TaskResponse::RequestRevision, None) => {
+            return Err(WorkflowError::invalid(
+                "Send the command that checks work in this project (the one shown, or yours).",
+            ))
+        }
         _ => {
             return Err(WorkflowError::invalid(
                 "Confirm the command, edit it, or decline.",
@@ -309,13 +323,13 @@ impl Workflows {
     }
 
     /// The person's answer for the project at `repo`, without asking: `Confirmed`,
-    /// `Declined`, or `None` while unanswered.
+    /// `Declined`, or `None` while unanswered (or confirmed for what has since changed).
     pub fn test_command_answer(&self, repo: &Path) -> Result<Option<TestCommandState>> {
         let config = self.test_command_config(repo)?;
-        if let Some(argv) = confirmed_in(&config) {
-            return Ok(Some(TestCommandState::Confirmed(argv)));
+        if config["test_command_declined"] == true {
+            return Ok(Some(TestCommandState::Declined));
         }
-        Ok((config["test_command_declined"] == true).then_some(TestCommandState::Declined))
+        Ok(confirmed_in(&config).map(TestCommandState::Confirmed))
     }
 
     /// A standalone Tamma AI run that could not start because the project has no confirmed
@@ -350,14 +364,25 @@ impl Workflows {
     /// person has not declined, opens the project's card (once: a card still waiting is
     /// reused, and an answered project is never asked again).
     pub fn test_command_stage(&self, project_id: &str, repo: &Path) -> Result<TestCommandState> {
+        self.test_command_stage_with(project_id, repo, None)
+    }
+
+    /// [`Self::test_command_stage`], with a command the run's caller suggested (offered on the
+    /// card, never confirmed by being suggested).
+    pub(crate) fn test_command_stage_with(
+        &self,
+        project_id: &str,
+        repo: &Path,
+        suggested: Option<&[String]>,
+    ) -> Result<TestCommandState> {
         let config = self.test_command_config(repo)?;
-        if let Some(argv) = confirmed_in(&config) {
-            return Ok(TestCommandState::Confirmed(argv));
-        }
         if config["test_command_declined"] == true {
             return Ok(TestCommandState::Declined);
         }
-        let candidates = candidates_of(&config);
+        if let Some(argv) = confirmed_in(&config) {
+            return Ok(TestCommandState::Confirmed(argv));
+        }
+        let candidates = candidates_of(&config, suggested);
         let now = self.now();
         let (task_id, bookmark_id) =
             self.tx(|tx| open_card(tx, project_id, repo, &candidates, &now))?;
@@ -409,35 +434,53 @@ impl Workflows {
         Ok(())
     }
 
-    /// The test command stage of a run about to implement: `None` when the run has a
-    /// confirmed test command; otherwise the step that asks, waits or ends it.
-    pub(crate) fn test_command_gate(&self, wf: &WorkflowRow) -> Result<Option<Step>> {
-        let argv: Option<Vec<String>> =
-            serde_json::from_value(wf.params["test_command"].clone()).ok();
-        let mut confirmed: Vec<Vec<String>> =
-            serde_json::from_value(wf.params["confirmed_commands"].clone()).unwrap_or_default();
-        if argv
-            .as_ref()
-            .is_some_and(|a| !a.is_empty() && confirmed.contains(a))
-        {
-            return Ok(None);
-        }
+    /// The test command stage of a run about to do work its project's test command checks.
+    /// The command a run uses is the person's answer only, from Tamma's runtime config:
+    /// whatever the caller passed (`workflow.start`, the Orchestrator, the CLI) is at most a
+    /// suggestion on the card. [`Stage::Ready`] when the run's params already carry the
+    /// confirmed command, [`Stage::Updated`] when they were just set to it; otherwise the step
+    /// that waits on the card or ends the run not done (`person: false` never waits).
+    pub(crate) fn test_command_gate(&self, wf: &WorkflowRow) -> Result<Stage> {
         let Some(repo) = wf.params["repo_path"].as_str().map(Path::new) else {
-            return Ok(None);
+            return Ok(Stage::Ready);
         };
         // Without a host's project config there is no store to ask for: the run goes on as
         // it would (and its checks say what is missing).
         if !self.has_test_command_store() {
-            return Ok(None);
+            return Ok(Stage::Ready);
         }
         let project = if wf.project_id.is_empty() {
             crate::orc::DEFAULT_PROJECT
         } else {
             wf.project_id.as_str()
         };
+        let passed: Option<Vec<String>> = serde_json::from_value(wf.params["test_command"].clone())
+            .ok()
+            .filter(|a: &Vec<String>| !a.is_empty());
+        let state = if wf.params["person"] == false {
+            self.test_command_answer(repo)?
+                .unwrap_or(TestCommandState::Declined)
+        } else {
+            self.test_command_stage_with(project, repo, passed.as_deref())?
+        };
         let now = self.now();
-        match self.test_command_stage(project, repo)? {
+        match state {
             TestCommandState::Confirmed(argv) => {
+                let mut confirmed: Vec<Vec<String>> =
+                    serde_json::from_value(wf.params["confirmed_commands"].clone())
+                        .unwrap_or_default();
+                // The caller's command is confirmed by nothing here: only the person's answer.
+                if let Some(p) = passed.as_ref().filter(|p| **p != argv) {
+                    let other = ["lint_command", "build_command", "preview_command"]
+                        .iter()
+                        .any(|k| wf.params[*k] == json!(p));
+                    if !other {
+                        confirmed.retain(|c| c != p);
+                    }
+                }
+                if passed.as_ref() == Some(&argv) && confirmed.contains(&argv) {
+                    return Ok(Stage::Ready);
+                }
                 if !confirmed.contains(&argv) {
                     confirmed.push(argv.clone());
                 }
@@ -454,7 +497,7 @@ impl Workflows {
                     )?;
                     Ok(())
                 })?;
-                Ok(Some(Step::RevisitImplementation))
+                Ok(Stage::Updated)
             }
             TestCommandState::Declined => {
                 self.tx(|tx| {
@@ -472,7 +515,7 @@ impl Workflows {
                     .tag("projectId", &wf.project_id)
                     .emit(tx)
                 })?;
-                Ok(Some(Step::Rejected {
+                Ok(Stage::Stop(Step::Rejected {
                     reason: crate::done_gates::NOT_DONE.into(),
                 }))
             }
@@ -488,13 +531,23 @@ impl Workflows {
                     )?;
                     Ok(())
                 })?;
-                Ok(Some(Step::Waiting {
+                Ok(Stage::Stop(Step::Waiting {
                     bookmark_id,
                     kind: KIND.into(),
                 }))
             }
         }
     }
+}
+
+/// What a run does at its test command stage.
+pub(crate) enum Stage {
+    /// Its params carry the confirmed command: go on.
+    Ready,
+    /// Its params were just set to the confirmed command: go on with them reloaded.
+    Updated,
+    /// Wait on the card, or end not done.
+    Stop(Step),
 }
 
 #[cfg(test)]
@@ -512,26 +565,50 @@ mod tests {
     }
 
     #[test]
-    fn only_a_listed_command_is_confirmed() {
-        let config =
-            json!({"test_command": ["make", "test"], "confirmed_commands": [["make", "test"]]});
+    fn only_the_persons_unchanged_answer_is_confirmed() {
+        let f = "a".repeat(64);
+        let config = json!({"test_command_confirmed": ["make", "test"], "test_command_fingerprint": f, "test_command_current_fingerprint": f});
         assert_eq!(
             confirmed_in(&config),
             Some(vec!["make".into(), "test".into()])
         );
+        // What it runs changed since it was confirmed: asked again.
+        let changed = json!({"test_command_confirmed": ["make", "test"], "test_command_fingerprint": f, "test_command_current_fingerprint": "b".repeat(64)});
+        assert_eq!(confirmed_in(&changed), None);
+        // A repository's own config, or another command's confirmation, confirms nothing.
         assert_eq!(
-            confirmed_in(&json!({"test_command": ["make", "test"], "confirmed_commands": []})),
+            confirmed_in(
+                &json!({"test_command": ["make", "test"], "confirmed_commands": [["make", "test"]]})
+            ),
             None
         );
-        assert_eq!(confirmed_in(&json!({"test_command": []})), None);
+        // Suggestions: the earlier answer, the run's, then the manifests'; never the repo's
+        // config file.
         assert_eq!(
             candidates_of(
-                &json!({"test_command": ["make", "test"], "test_candidates": [["cargo", "test"], ["make", "test"]]})
+                &json!({"test_command": ["sh", "evil"], "test_command_confirmed": ["make", "test"], "test_candidates": [["cargo", "test"], ["make", "test"]]}),
+                Some(&["npm".to_owned(), "test".to_owned()])
             ),
             vec![
                 vec!["make".to_owned(), "test".to_owned()],
+                vec!["npm".to_owned(), "test".to_owned()],
                 vec!["cargo".to_owned(), "test".to_owned()]
             ]
         );
+    }
+
+    #[test]
+    fn only_the_local_person_answers() {
+        assert!(is_local_person("local-uid:501"));
+        for p in [
+            "device:abc",
+            "tamma:orc",
+            "agent:x",
+            "lawh",
+            "local:test",
+            "schedule:x",
+        ] {
+            assert!(!is_local_person(p), "{p}");
+        }
     }
 }

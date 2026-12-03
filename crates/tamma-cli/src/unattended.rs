@@ -392,14 +392,28 @@ async fn pending(s: &mut crate::session::Session) -> Result<Vec<Value>, CliError
         if !tamma_workflows::tasks::ANSWERABLE_WITHOUT_DESKTOP.contains(&kind) {
             continue;
         }
-        out.push(json!({
+        let mut row = json!({
             "id": t["task_id"],
             "type": "task",
             "kind": t["kind"],
             "action": t["action_key"],
             "title": t["title"],
             "revision": t["revision"],
-        }));
+        });
+        // A test command card: the commands found in the project, as text to answer with
+        // (`answer <id> allow -m "<command>"`). Shown on this computer only.
+        if kind == tamma_workflows::test_command::KIND {
+            let suggested: Vec<String> = t["subject"]["candidates"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|c| serde_json::from_value::<Vec<String>>(c.clone()).ok())
+                .map(shell_words::join)
+                .collect();
+            row["suggestion"] = json!(suggested.first());
+            row["suggested"] = json!(suggested);
+        }
+        out.push(row);
     }
     if crate::ops::features(s).iter().any(|f| f == "providers") {
         let turns = s
@@ -454,6 +468,7 @@ async fn approvals(ctx: &Ctx, action: &UnattendedApprovalsAction) -> Result<Outc
                     ("TYPE", &["type"]),
                     ("WHAT", &["tool", "action", "kind"]),
                     ("TITLE", &["title"]),
+                    ("SUGGESTED", &["suggestion"]),
                 ],
                 "nothing is waiting for an answer",
             );
