@@ -268,6 +268,12 @@ pub fn on_window_event<R: Runtime>(window: &Window<R>, event: &WindowEvent) {
         api.prevent_close();
         if state.background_on_close() {
             let _ = state.apply(app, LifecycleEvent::WindowCloseRequested);
+            // Closing to the background is not quitting: a quit prompt left open would hold
+            // automatic restarts forever.
+            if let Some(link) = app.try_state::<std::sync::Arc<crate::daemon_link::DaemonLink>>() {
+                link.quit_dismissed();
+            }
+            ipc::emit(app, &ShellEvent::QuitPromptClosed);
             let _ = window.hide();
         } else {
             tauri::async_runtime::spawn(ipc::request_quit(app.clone(), None));

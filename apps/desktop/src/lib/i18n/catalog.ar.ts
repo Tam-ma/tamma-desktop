@@ -557,6 +557,8 @@ export const ar: Record<MessageKey, string> = {
   "startError.stopping.next": "انتظر حتى يتوقف، ثم اختر «إعادة المحاولة».",
   "startError.desktopOnly.reason": "يعمل هذا في تطبيق Tamma لسطح المكتب فقط.",
   "startError.desktopOnly.next": "افتح تطبيق Tamma بدلًا من تبويب المتصفح هذا.",
+  "startError.stopped.reason": "توقف Tamma عدة مرات خلال دقائق، فلم يُشغَّل مجددًا تلقائيًا.",
+  "startError.stopped.next": "اختر «إعادة الاتصال» أو «إعادة المحاولة» لتشغيله مجددًا.",
   "startError.unknown.reason": "منع شيء ما Tamma من البدء.",
   "startError.unknown.next": "اختر «إعادة المحاولة». إن تكرر ذلك، أعد تشغيل جهازك.",
   "welcome.reposBody": "المستودعات ونسخ العمل التي يعرفها Tamma مسبقًا.",
