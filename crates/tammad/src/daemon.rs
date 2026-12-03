@@ -249,18 +249,22 @@ impl DaemonConfig {
     }
 }
 
-/// The macOS start-up check of this daemon's own keychain items ([`crate::keychain_acl`]), when
-/// they are in the keychain. Holds Tamma's keychain reads from now until it has run.
+/// Starts the macOS check of this daemon's own keychain items ([`crate::keychain_acl`]) on its
+/// own thread, when they are in the keychain; then loads the Fast-decisions key when `load`.
+/// Tamma's keychain reads wait for the check (bounded, and not past shutdown). Returns whether
+/// the thread started (and so took over the key load).
 #[cfg(target_os = "macos")]
-fn keychain_check(
+fn start_keychain_check(
     config: &DaemonConfig,
+    decisions: Option<Arc<crate::decisions::DecisionService>>,
     consent: bool,
+    load: bool,
     unattended: bool,
-) -> Option<Box<dyn FnOnce() + Send>> {
+) -> bool {
     let jev = config.connectors.vault.is_none() && config.decision_vault.is_none();
     let env = config.providers.env_secrets.backend() == "os-keychain";
     if !(jev || env) {
-        return None;
+        return false;
     }
     let scope = {
         use sha2::{Digest, Sha256};
@@ -268,20 +272,32 @@ fn keychain_check(
             config.state_root.path().as_os_str().as_encoded_bytes(),
         ))
     };
-    let hold = crate::keychain_acl::hold();
-    Some(Box::new(move || {
+    let check = move || {
         crate::keychain_acl::sweep_login(&scope, jev.then_some(consent), env, unattended);
-        drop(hold);
-    }))
+    };
+    let then = move || {
+        if let (true, Some(service)) = (load, decisions) {
+            service.initialize();
+        }
+    };
+    match crate::keychain_acl::spawn_check(check, then) {
+        Ok(()) => true,
+        Err(e) => {
+            tracing::warn!(error = %e, "keychain check not started");
+            false
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
-fn keychain_check(
+fn start_keychain_check(
     _config: &DaemonConfig,
+    _decisions: Option<Arc<crate::decisions::DecisionService>>,
     _consent: bool,
+    _load: bool,
     _unattended: bool,
-) -> Option<Box<dyn FnOnce() + Send>> {
-    None
+) -> bool {
+    false
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -396,6 +412,15 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
 
     let workspace = open_workspace(&store, config.workspace.clone()).await;
     let shutdown = CancellationToken::new();
+    #[cfg(target_os = "macos")]
+    {
+        // On shutdown, keychain reads waiting for the start-up check give up at once.
+        let stopping = shutdown.clone();
+        tokio::spawn(async move {
+            stopping.cancelled().await;
+            crate::keychain_acl::release_waiters();
+        });
+    }
     let mut server_state =
         ServerState::new(store.clone(), root, shutdown.clone(), config.hello_timeout);
     let user_session_secret = config
@@ -503,36 +528,30 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
     if let (Some(ws), Some(threads)) = (&server_state.workspace, &server_state.threads) {
         install_worktree_setup(ws, threads, &store);
     }
-    // Runs once the daemon accepts connections (macOS keychain check, then the key load).
-    let mut after_ready: Option<Box<dyn FnOnce() + Send>> = None;
-    if let (Some(service), Some(catalog)) = (&server_state.decisions, &server_state.threads) {
-        service.attach_catalog(catalog);
-        let load = config.decision_engine.is_none() && service.has_consent();
-        match keychain_check(
-            &config,
-            service.has_consent(),
-            server_state.unattended_origin,
-        ) {
-            // Tamma's keychain reads wait for the check, so the key loads after it.
-            Some(check) => {
-                let svc = service.clone();
-                after_ready = Some(Box::new(move || {
-                    check();
-                    if load {
-                        svc.initialize();
-                    }
-                }));
-            }
-            None if load => {
-                let svc = service.clone();
-                if tokio::task::spawn_blocking(move || svc.initialize())
-                    .await
-                    .is_err()
-                {
-                    tracing::warn!("decision key unavailable");
-                }
-            }
-            None => {}
+    let consent = match (&server_state.decisions, &server_state.threads) {
+        (Some(service), Some(catalog)) => {
+            service.attach_catalog(catalog);
+            service.has_consent()
+        }
+        _ => false,
+    };
+    let load = config.decision_engine.is_none() && consent;
+    // macOS: the keychain check runs on its own thread (a prompt never holds up start-up),
+    // then loads the key; elsewhere the key loads here.
+    let checking = start_keychain_check(
+        &config,
+        server_state.decisions.clone(),
+        consent,
+        load,
+        server_state.unattended_origin,
+    );
+    if let (false, true, Some(service)) = (checking, load, &server_state.decisions) {
+        let svc = service.clone();
+        if tokio::task::spawn_blocking(move || svc.initialize())
+            .await
+            .is_err()
+        {
+            tracing::warn!("decision key unavailable");
         }
     }
     if let (Some(wf), Some(threads)) = (&server_state.workflows, &server_state.threads) {
@@ -698,15 +717,6 @@ pub async fn start(config: DaemonConfig) -> Result<RunningDaemon, StartError> {
         crate::parent_watch::spawn(shutdown.clone(), config.expected_parent);
     }
     let task = tokio::spawn(serve(state, listener, lock, config));
-    if let Some(work) = after_ready {
-        // Its own thread: a keychain prompt never holds up start-up or shutdown.
-        if let Err(e) = std::thread::Builder::new()
-            .name("tammad-keychain-check".into())
-            .spawn(work)
-        {
-            tracing::warn!(error = %e, "keychain check not started");
-        }
-    }
     Ok(RunningDaemon {
         #[cfg(test)]
         decision_port,

@@ -41,8 +41,10 @@ mod imp {
     use crate::keychain_acl as acl;
     use zeroize::Zeroizing;
 
+    /// The login keychain, once the start-up check is done (at most [`acl::WAIT_LIMIT`]; a
+    /// read during shutdown gives up at once).
     fn keychain() -> Result<security_framework::os::macos::keychain::SecKeychain, StoreError> {
-        acl::wait_ready();
+        acl::wait_ready(acl::WAIT_LIMIT).map_err(|_| StoreError::Unavailable)?;
         acl::login().map_err(|_| StoreError::Unavailable)
     }
 
