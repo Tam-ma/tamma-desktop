@@ -807,10 +807,12 @@ pub fn login_shell_path(
             .spawn(move || {
                 let mut buf = Vec::new();
                 let _ = stdout.take(SHELL_OUTPUT_LIMIT).read_to_end(&mut buf);
-                let _ = send.send(buf);
+                // Done before the output is handed over: the caller, woken by it, must not
+                // count this reader as left behind.
                 if state.swap(DONE, Ordering::SeqCst) == LEFT {
                     LEFT_READERS.fetch_sub(1, Ordering::SeqCst);
                 }
+                let _ = send.send(buf);
             });
         if spawned.is_err() {
             reader.store(DONE, Ordering::SeqCst);
@@ -1244,7 +1246,9 @@ mod tests {
         let turn = TURN
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        // Well under the hanging test's `sleep 30`: a reader that waits for that sleep means
+        // the shell's group was not stopped.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while LEFT_READERS.load(Ordering::SeqCst) > 0 {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -1406,6 +1410,15 @@ mod tests {
         let got = login_shell_path(&shell, tmp.path(), &[], Duration::from_millis(300));
         assert_eq!(got, LoginShell::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(5));
+        // Stopping the group closed the pipe: no reader is left waiting for the `sleep 30`.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while LEFT_READERS.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "a reader was left behind"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
