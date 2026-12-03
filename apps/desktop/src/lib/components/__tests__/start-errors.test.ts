@@ -4,6 +4,7 @@
  * and Retry / Reconnect show progress, then a visible result.
  */
 import { cleanup, render, screen, waitFor, within } from "@testing-library/svelte";
+import { announcer } from "../../a11y/announcer.svelte";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "../../../App.svelte";
@@ -13,8 +14,9 @@ import { en } from "../../i18n/catalog.en";
 import { i18n } from "../../i18n/i18n.svelte";
 import type { Transport } from "../../ipc/transport";
 import { daemon } from "../../stores/daemon.svelte";
+import { applyBatch, initialDaemonState } from "../../stores/reducer";
 import { ui } from "../../stores/ui.svelte";
-import { START_ERROR_CODES, safeDetail, startErrorCode, startErrorCopy } from "../../welcome/start-error";
+import { START_ERROR_CODES, connectionReason, safeDetail, startErrorCode, startErrorCopy } from "../../welcome/start-error";
 
 const next = vi.hoisted(() => ({ transport: null as Transport | null }));
 vi.mock("../../ipc/select", async (load) => ({
@@ -25,6 +27,7 @@ vi.mock("../../ipc/select", async (load) => ({
 // Built at runtime so the secret guard never sees a literal home path or address.
 const HOME = ["", "Users", "someone"].join("/");
 const EMAIL = ["someone", "example.com"].join("@");
+const FAIL_TIMEOUT = { ok: false as const, code: "START.TIMEOUT", reason: "timed out" };
 const RAW = `failed to start ${HOME}/Applications/Tamma.app/tammad for ${EMAIL}: permission denied`;
 
 async function renderStart(transport: StartTransport) {
@@ -62,6 +65,47 @@ describe("start error model", () => {
     expect(shown).not.toContain(EMAIL);
     expect(shown).toContain("permission denied");
   });
+
+  // Secret-looking values are built at runtime so the CI secret guard never sees a literal one.
+  const SECRET = ["s3cr3t", "Value", "123"].join("");
+  it.each([
+    ["key=value credentials", `token=${SECRET} api_key=${SECRET} password: ${SECRET} client_secret="${SECRET}"`, [SECRET]],
+    ["a JWT", `bad token ${["eyJhbGciOiJIUzI1NiJ9", "eyJzdWIiOiIxIn0", "c2lnbmF0dXJl"].join(".")}`, ["eyJhbGci", "c2lnbmF0dXJl"]],
+    ["Basic and Bearer values", `Authorization: Basic ${SECRET} then Bearer ${SECRET}x`, [SECRET]],
+    ["other sk- keys", `key ${["sk", "live", SECRET].join("-")} rejected`, [SECRET]],
+    ["a dotless address", `ssh ${["deploy", "buildhost"].join("@")} failed`, ["deploy", "buildhost"]],
+    ["key=/ and key=~/ paths", `config=${HOME}/tamma.toml cache=${["~", "cache", "tamma"].join("/")}`, [HOME, "tamma.toml", "cache/tamma"]],
+    ["a path with spaces", `can't open ${HOME}/Library/Application Support/Tamma/state.db, giving up`, [HOME, "Application Support", "state.db"]],
+  ])("scrubs %s", (_name, raw, leaks) => {
+    const shown = safeDetail(raw);
+    for (const leak of leaks) expect(shown).not.toContain(leak);
+  });
+
+  it("keeps the readable part of a message", () => {
+    expect(safeDetail(`can't open ${HOME}/Library/Application Support/Tamma/state.db, giving up`)).toBe("can't open [path], giving up");
+    expect(safeDetail("token=[redacted] retries=3")).toContain("retries=3");
+  });
+
+  it("stands in for a raw reason with catalogue text or the scrubbed detail", () => {
+    expect(connectionReason("START.REFUSED", RAW)).toBe(en["startError.refused.reason"]);
+    const scrubbed = connectionReason("DAEMON.IO", RAW);
+    expect(scrubbed).not.toContain(HOME);
+    expect(scrubbed).not.toContain(EMAIL);
+    expect(connectionReason(null, null)).toBe("");
+  });
+
+  it("the lost-connection notice never carries the raw reason", () => {
+    const state = initialDaemonState();
+    applyBatch(state, [{ kind: "tammad.connection", state: "connected" }]);
+    const effects = applyBatch(state, [{ kind: "tammad.connection", state: "disconnected", reason: RAW }]);
+    const notice = effects.find((e) => e.type === "notice");
+    expect(notice).toBeTruthy();
+    const text = JSON.stringify(notice);
+    expect(text).not.toContain(HOME);
+    expect(text).not.toContain(EMAIL);
+    const coded = applyBatch(state, [{ kind: "tammad.connection", state: "connected" }, { kind: "tammad.connection", state: "disconnected", reason: RAW, code: "START.CONNECTION_LOST" }]);
+    expect(JSON.stringify(coded.find((e) => e.type === "notice"))).toContain(en["startError.connectionLost.reason"]);
+  });
 });
 
 describe("Welcome → Start when Tamma couldn't start", () => {
@@ -98,6 +142,18 @@ describe("Welcome → Start when Tamma couldn't start", () => {
     expect(body).toHaveTextContent("START.LAUNCH_FAILED");
     expect(body.textContent).not.toContain(HOME);
     expect(body.textContent).not.toContain(EMAIL);
+  });
+
+  it("tooltips show catalogue text, never the raw reason", async () => {
+    await renderStart(new StartTransport([{ ok: false, code: "START.LAUNCH_FAILED", reason: RAW }]));
+    const badge = await screen.findByTestId("live-badge");
+    expect(badge.getAttribute("title")).toBe(en["startError.launchFailed.reason"]);
+    for (const el of document.querySelectorAll("[title]")) {
+      expect(el.getAttribute("title")).not.toContain(HOME);
+      expect(el.getAttribute("title")).not.toContain(EMAIL);
+    }
+    const health = screen.queryByTestId("status-health");
+    if (health) expect(health.getAttribute("title")).toBe(en["startError.launchFailed.reason"]);
   });
 
   it("names the refused folder only in the folder-access message, with the next step", async () => {
@@ -167,6 +223,72 @@ describe("Welcome → Start when Tamma couldn't start", () => {
     expect(result).toHaveAttribute("data-result", "connected");
     expect(result).toHaveTextContent(en["welcome.retryConnected"]);
     expect(within(welcome).queryByTestId("welcome-start-reason")).toBeNull();
+  });
+
+  it("Retry is offered when connect() failed before Tamma said it was native", async () => {
+    const transport = new StartTransport([
+      { ok: false, code: "START.CONNECT_FAILED", reason: "socket", throws: true },
+      { ok: false, code: "START.REFUSED", reason: "refused" },
+    ]);
+    // A fresh launch: nothing has said the host is native yet.
+    daemon.connection.native = false;
+    const welcome = await renderStart(transport);
+    expect(await within(welcome).findByTestId("welcome-start-reason")).toHaveAttribute("data-code", "START.CONNECT_FAILED");
+    expect(daemon.connection.native).toBe(false);
+    const retry = within(welcome).getByTestId("welcome-retry");
+    expect(retry).toHaveAccessibleName(en["welcome.retry"]);
+    await userEvent.click(retry);
+    expect(await within(welcome).findByTestId("welcome-retry-result")).toHaveAttribute("data-result", "failed");
+    expect(transport.connects).toBe(2);
+  });
+
+  it("Retry stays mounted and focused while it runs, busy rather than removed", async () => {
+    const transport = new StartTransport([FAIL_TIMEOUT, { ok: false, code: "START.REFUSED", reason: "refused" }]);
+    const welcome = await renderStart(transport);
+    const retry = await within(welcome).findByTestId("welcome-retry");
+    transport.hold();
+    await userEvent.click(retry);
+    await within(welcome).findByTestId("welcome-retry-progress");
+    // Same element, still focused, marked busy and disabled for assistive tech.
+    expect(within(welcome).getByTestId("welcome-retry")).toBe(retry);
+    expect(retry).toHaveFocus();
+    expect(retry).toHaveAttribute("aria-busy", "true");
+    expect(retry).toHaveAttribute("aria-disabled", "true");
+    expect(retry).toHaveAccessibleName(en["welcome.retrying"]);
+    // A second press while busy does nothing.
+    await userEvent.click(retry);
+    transport.release();
+    await within(welcome).findByTestId("welcome-retry-result");
+    expect(transport.connects).toBe(2);
+    expect(retry).toHaveAttribute("aria-busy", "false");
+    expect(retry.isConnected).toBe(true);
+  });
+
+  it("the title bar and the Start step show the same retry result; a busy press announces nothing", async () => {
+    const transport = new StartTransport([FAIL_TIMEOUT, { ok: false, code: "START.REFUSED", reason: "refused" }]);
+    const welcome = await renderStart(transport);
+    const announce = vi.spyOn(announcer, "announce");
+    /** Announcements about a retry's outcome (they carry its code), not unrelated errors. */
+    const retryAnnouncements = () => announce.mock.calls.filter(([kind, arg]) => kind === "transport" || JSON.stringify(arg).includes("START."));
+    try {
+      transport.hold();
+      await userEvent.click(await within(welcome).findByTestId("welcome-retry"));
+      await within(welcome).findByTestId("welcome-retry-progress");
+      // The title bar's Reconnect shows the same running retry; pressing it is busy.
+      const bar = screen.getByTestId("title-bar");
+      expect(await daemon.retryConnection(transport)).toBe("busy");
+      expect(retryAnnouncements()).toEqual([]);
+      transport.release();
+      const result = await within(welcome).findByTestId("welcome-retry-result");
+      expect(result).toHaveAttribute("data-result", "failed");
+      const barResult = await within(bar).findByTestId("titlebar-reconnect-result");
+      expect(barResult).toHaveAttribute("data-result", "failed");
+      expect(barResult).toHaveTextContent("START.REFUSED");
+      // One failure, announced once.
+      expect(retryAnnouncements()).toHaveLength(1);
+    } finally {
+      announce.mockRestore();
+    }
   });
 
   it("title bar Reconnect shows progress, then the new error", async () => {

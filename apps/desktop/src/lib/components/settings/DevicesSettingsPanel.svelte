@@ -27,6 +27,7 @@
   import { ui } from "../../stores/ui.svelte";
   import Icon from "../primitives/Icon.svelte";
   import Toggle from "../primitives/Toggle.svelte";
+  import { connectionReason } from "../../welcome/start-error";
   import QrCodeSvg from "./devices/QrCodeSvg.svelte";
   import RevokeDeviceDialog from "./devices/RevokeDeviceDialog.svelte";
 
@@ -380,7 +381,7 @@
       <div class="min-w-0 flex-1">
         <p class="font-semibold text-fg">{i18n.t("devices.daemonOfflineTitle")}</p>
         <p class="text-muted">
-          {daemon.state.live?.reason ?? i18n.t("devices.daemonOfflineBody")}
+          {connectionReason(daemon.state.live?.code, daemon.state.live?.reason) || i18n.t("devices.daemonOfflineBody")}
         </p>
       </div>
       <button data-testid="devices-reconnect"

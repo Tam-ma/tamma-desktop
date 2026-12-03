@@ -6,6 +6,8 @@
  * paths, account names or tool output.
  */
 import type { MessageKey } from "../i18n/catalog.en";
+import { i18n } from "../i18n/i18n.svelte";
+import { redactSecrets } from "../redact";
 import type { ConnectionState } from "../stores/daemon.svelte";
 import type { LiveConnectionState } from "../ipc/types";
 
@@ -73,19 +75,55 @@ export function startErrorCopy(code: StartErrorCode, folder?: string | null): { 
   return { reason: reason as MessageKey, next: `startError.${slug}.next` as MessageKey };
 }
 
+const REDACTED = "[redacted]";
+/** Key names whose `key=value` / `key: value` values are credentials. */
+const SECRET_KEY = /token|api[_-]?key|apikey|password|passwd|secret|credential|auth|cookie|session/i;
+
 /**
- * Keep a technical detail safe to show: drop anything path-like, email-like or
- * credential-like, word by word (linear, no backtracking regex).
+ * Keep a technical detail safe to show (#241): credentials, paths and
+ * addresses are removed before anything is split on whitespace, so a path
+ * with spaces can't leak its tail. Each pattern is a single linear pass
+ * (simple character classes, no nested quantifiers).
+ *
+ * The configured folder of `START.FOLDER_ACCESS` is never read from here: it
+ * comes from the host separately (`errorFolder`) and appears in that message only.
  */
 export function safeDetail(text: string): string {
-  const words = text.split(/\s+/).filter(Boolean);
-  return words
-    .map((w) => {
-      const bare = w.replace(/^[("'`[]+|[)"'`\],.;:]+$/g, "");
-      if (!bare) return w;
-      if (bare.includes("@") && bare.indexOf("@") > 0 && bare.lastIndexOf(".") > bare.indexOf("@")) return "[email]";
-      if (bare.startsWith("/") || bare.startsWith("~") || bare.startsWith("\\\\") || /^[A-Za-z]:[\\/]/.test(bare) || (bare.includes("/") && bare.split("/").length > 2) || bare.includes("\\")) return "[path]";
-      return w;
-    })
+  let s = redactSecrets(text);
+  // JSON Web Tokens: three base64url parts, header starting `eyJ`.
+  s = s.replace(/\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]*)?/g, REDACTED);
+  // HTTP auth values.
+  s = s.replace(/\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/=-]+/gi, (_m, scheme: string) => `${scheme} ${REDACTED}`);
+  // Any `sk-…` style key, beyond the known prefixes.
+  s = s.replace(/\bsk-[A-Za-z0-9_-]{6,}/g, REDACTED);
+  // Addresses, with or without a dot in the host (`alice@localhost`).
+  s = s.replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+/g, "[email]");
+  // Path runs, spaces included, up to punctuation that ends a path in a message.
+  s = s.replace(/(^|[\s=("'[])(?:~[\\/]|\/|\\\\|[A-Za-z]:[\\/])[^\n"'()[\],;:]*/g, (_m, lead: string) => `${lead}[path]`);
+  // Credentials as `key=value` / `key: value`.
+  s = s.replace(/\b([A-Za-z0-9_.-]+)(\s*[=:]\s*)("[^"]*"|'[^']*'|[^\s,;&)]+)/g, (m, key: string, sep: string) =>
+    SECRET_KEY.test(key) ? `${key}${sep}${REDACTED}` : m,
+  );
+  // Whatever is left that still looks like a relative path.
+  return s
+    .split(/\s+/)
+    .filter(Boolean)
+    .map((w) => (w.includes("\\") || w.split("/").length > 2 ? "[path]" : w))
     .join(" ");
+}
+
+/**
+ * Text that may stand in for a raw connection reason (tooltips, notices,
+ * panels): the catalogue's reason when the code is known, else the scrubbed
+ * detail. Never the raw reason.
+ */
+export function connectionReason(code: string | null | undefined, reason: string | null | undefined): string {
+  if (isStartErrorCode(code)) return i18n.t(startErrorCopy(code).reason);
+  return reason ? safeDetail(reason) : "";
+}
+
+/** A connection tooltip: the current failure's catalogue reason, else the scrubbed note. */
+export function connectionTitle(conn: Pick<ConnectionState, "phase" | "native" | "errorCode" | "note">, live: Live): string {
+  const code = startErrorCode(conn, live);
+  return code ? i18n.t(startErrorCopy(code).reason) : safeDetail(conn.note);
 }

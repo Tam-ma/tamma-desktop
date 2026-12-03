@@ -53,15 +53,24 @@ function snippet(el: Element): string {
   return `<${el.tagName.toLowerCase()}${attrs ? ` ${attrs}` : ""}>${text}`;
 }
 
-/** Every reachable interactive element under `root` that lacks a name or a test id. */
-export function auditControls(root: ParentNode = document.body, opts: { testIds?: boolean } = {}): UnnamedControl[] {
-  const out: UnnamedControl[] = [];
+export interface AuditResult {
+  /** Reachable interactive elements looked at; an audit that saw none proves nothing. */
+  inspected: number;
+  /** Those that lack a name or a test id. */
+  problems: UnnamedControl[];
+}
+
+/** Audit every reachable interactive element under `root` for a name and a test id. */
+export function auditControls(root: ParentNode = document.body, opts: { testIds?: boolean } = {}): AuditResult {
+  const problems: UnnamedControl[] = [];
+  let inspected = 0;
   for (const el of root.querySelectorAll(INTERACTIVE)) {
     if (isInaccessible(el)) continue;
+    inspected += 1;
     const missing: UnnamedControl["missing"] = [];
     if (!hasName(el) || (el.tagName === "SUMMARY" && !el.getAttribute("aria-label")?.trim() && !el.hasAttribute("aria-labelledby"))) missing.push("name");
     if (opts.testIds !== false && !hasTestId(el)) missing.push("testid");
-    if (missing.length) out.push({ html: snippet(el), missing });
+    if (missing.length) problems.push({ html: snippet(el), missing });
   }
-  return out;
+  return { inspected, problems };
 }

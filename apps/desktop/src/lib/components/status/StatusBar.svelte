@@ -14,6 +14,7 @@
   import { ui } from "../../stores/ui.svelte";
   import { tammaAi } from "../../brain/brain.svelte";
   import { isCrossCompanyRecovery } from "../../usage/handoff";
+  import { connectionTitle } from "../../welcome/start-error";
   import AutonomyDial from "../canvas/AutonomyDial.svelte";
   import Icon from "../primitives/Icon.svelte";
 
@@ -102,7 +103,7 @@
 </script>
 
 <footer class="flex h-7 shrink-0 items-center gap-0.5 border-t border-line bg-chrome px-2 text-xs text-muted" aria-label={i18n.t("status.region")} data-testid="status-bar" data-focus-region="status" tabindex="-1">
-  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-muted' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={daemon.connection.note}>
+  <span class="flex items-center gap-1.5 px-1.5 {health === 'ok' ? 'text-muted' : health === 'offline' ? 'text-danger' : 'text-warn'}" data-testid="status-health" title={connectionTitle(daemon.connection, daemon.state.live)}>
     <span class="size-1.5 rounded-full {health === 'ok' ? 'bg-ok' : 'bg-current'}" aria-hidden="true"></span>
     {i18n.t(`status.health.${health}`)}
   </span>

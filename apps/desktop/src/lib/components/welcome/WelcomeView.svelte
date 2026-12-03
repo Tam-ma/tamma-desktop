@@ -97,11 +97,14 @@
     persist();
     ui.closeView();
   }
+  /** Retry is offered for any failure the host could act on, even when `connect()` failed before it said it was native. */
+  const canRetry = $derived(retrying || (startCode !== null && startCode !== "START.DESKTOP_ONLY"));
   async function retryDaemon(): Promise<void> {
-    const ok = await daemon.retryConnection(selectTransport());
-    const code = daemon.retry?.code;
-    if (ok) announcer.announce("transport", { state: "connected" });
-    else if (code) announcer.announce("error", { message: i18n.t("welcome.retryFailed", { code }) });
+    // The button stays focusable while busy (aria-disabled), so a second press lands here.
+    if (retrying) return;
+    const outcome = await daemon.retryConnection(selectTransport());
+    if (outcome === "connected") announcer.announce("transport", { state: "connected" });
+    else if (outcome === "failed") announcer.announce("error", { message: i18n.t("welcome.retryFailed", { code: daemon.retry?.code ?? "START.UNKNOWN" }) });
   }
   async function confirmDial(): Promise<void> {
     dialReceipt = null;
@@ -171,7 +174,6 @@
             </p>
             <p class="text-xs text-muted" data-testid="welcome-start-next">{i18n.t("welcome.nextStep", { step: i18n.t(startCopy.next) })}</p>
           {/if}
-          {#if daemon.connection.native}<button type="button" class="btn btn-sm btn-primary self-start" disabled={retrying} aria-busy={retrying} onclick={() => void retryDaemon()} data-testid="welcome-retry"><Icon name="refresh" size={13} />{retrying ? i18n.t("welcome.retrying") : i18n.t("welcome.retry")}</button>{/if}
           {#if daemonState.detail}
             <!-- A real button, not <details>: WebKit's accessibility tree gives the native disclosure no name (#240). -->
             <div class="text-xs text-muted">
@@ -185,6 +187,13 @@
           {/if}
         {:else}
           <p class="flex items-center gap-2 text-[13px]"><Icon name="checkCircle" size={14} class="shrink-0 text-ok" />{i18n.t("welcome.daemonReady")}</p>
+        {/if}
+        <!--
+          One button for the whole retry: it stays mounted while retrying (aria-disabled,
+          not disabled, so focus stays on it) and is gated on the failure, not on `native`.
+        -->
+        {#if canRetry}
+          <button type="button" class="btn btn-sm btn-primary self-start aria-disabled:opacity-60" aria-disabled={retrying} aria-busy={retrying} onclick={() => void retryDaemon()} data-testid="welcome-retry"><Icon name="refresh" size={13} class={retrying ? "animate-spin" : ""} />{retrying ? i18n.t("welcome.retrying") : i18n.t("welcome.retry")}</button>
         {/if}
         <!-- The last result, while it still matches what is on screen. -->
         {#if !retrying && retry && (retry.phase === "connected" ? daemonState.state === "ready" : daemonState.state === "unavailable")}

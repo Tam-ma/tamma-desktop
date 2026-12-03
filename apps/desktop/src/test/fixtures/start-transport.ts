@@ -9,7 +9,8 @@ import type { ConnectionInfo, EventSink, Transport, Unsubscribe } from "../../li
 import { TransportError } from "../../lib/ipc/transport";
 import type { CommandArgs, CommandName, CommandResult, DaemonInfo } from "../../lib/ipc/types";
 
-export type StartOutcome = { ok: true } | { ok: false; code: string; reason: string; folder?: string };
+/** `throws`: `connect()` itself fails, before the host could say it is native. */
+export type StartOutcome = { ok: true } | { ok: false; code: string; reason: string; folder?: string; throws?: boolean };
 
 const DAEMON: DaemonInfo = {
   name: "tammad",
@@ -26,6 +27,13 @@ const DAEMON: DaemonInfo = {
 export class StartTransport implements Transport {
   readonly name = "start-test";
   connects = 0;
+  /** Subscriptions taken, undone and closes, for the start-race checks. */
+  subscribes = 0;
+  unsubscribes = 0;
+  closes = 0;
+  /** When set, `subscribe()` waits for `releaseSubscribe()`. */
+  subscribeGate: Promise<void> | null = null;
+  private openSubscribe: (() => void) | null = null;
   /** When set, the next `connect()` waits for `release()`. */
   gate: Promise<void> | null = null;
   private open: (() => void) | null = null;
@@ -42,10 +50,26 @@ export class StartTransport implements Transport {
     this.open = null;
   }
 
+  holdSubscribe(): void {
+    this.subscribeGate = new Promise((resolve) => (this.openSubscribe = resolve));
+  }
+
+  releaseSubscribe(): void {
+    this.openSubscribe?.();
+    this.subscribeGate = null;
+    this.openSubscribe = null;
+  }
+
+  /** Subscriptions still in force. */
+  get liveSubscriptions(): number {
+    return this.subscribes - this.unsubscribes;
+  }
+
   async connect(): Promise<ConnectionInfo> {
     const outcome = this.outcomes[Math.min(this.connects, this.outcomes.length - 1)] ?? { ok: true };
     this.connects += 1;
     if (this.gate) await this.gate;
+    if (!outcome.ok && outcome.throws) throw new TransportError(outcome.code, outcome.reason);
     if (outcome.ok) {
       return {
         source: "tammad",
@@ -71,13 +95,26 @@ export class StartTransport implements Transport {
     };
   }
 
-  async subscribe(_sink: EventSink): Promise<Unsubscribe> {
-    return () => {};
+  /** The last subscriber, for pushing host events in a test. */
+  sink: EventSink | null = null;
+
+  async subscribe(sink: EventSink): Promise<Unsubscribe> {
+    if (this.subscribeGate) await this.subscribeGate;
+    this.subscribes += 1;
+    this.sink = sink;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.unsubscribes += 1;
+    };
   }
 
   async request<K extends CommandName>(command: K, _args: CommandArgs<K>): Promise<CommandResult<K>> {
     throw new TransportError("DAEMON.NOT_CONNECTED", `'${command}' is not available in this test`);
   }
 
-  close(): void {}
+  close(): void {
+    this.closes += 1;
+  }
 }

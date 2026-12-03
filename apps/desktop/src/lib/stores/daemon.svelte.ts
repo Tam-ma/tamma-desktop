@@ -97,6 +97,9 @@ export interface RetryState {
   at: number;
 }
 
+/** What a Retry / Reconnect press came to; `busy` means one was already running and nothing was done. */
+export type RetryOutcome = "connected" | "failed" | "busy";
+
 export type EffectListener = (effect: Effect) => void;
 
 export interface DecisionAnswerResult {
@@ -182,6 +185,16 @@ export class DaemonStore {
   private transport: Transport | null = null;
   private unsubscribe: Unsubscribe | null = null;
   private starting: Promise<void> | null = null;
+  /**
+   * Bumped by every `start()` and `stop()`. A start that finds the epoch moved
+   * after an await was superseded: it drops what it got (closing its
+   * transport, undoing its subscription) and writes nothing, so the newer
+   * transport wins and there is never a second subscription.
+   */
+  private epoch = 0;
+  /** Set while `retryConnection` tears down and restarts, so its own `stop()` keeps the running state. */
+  private retryingNow = false;
+  private retrySeq = 0;
   private fastDecisionWriteQueue: Promise<unknown> = Promise.resolve();
   private batcher: EventBatcher<DaemonEvent>;
   private listeners = new Set<EffectListener>();
@@ -199,11 +212,18 @@ export class DaemonStore {
   /** Idempotent: repeated calls share one connection and one subscription. */
   start(transport: Transport): Promise<void> {
     if (this.starting) return this.starting;
+    const epoch = ++this.epoch;
+    const stale = () => epoch !== this.epoch;
+    /** Close a superseded transport unless the newer start reuses the same one. */
+    const drop = () => {
+      if (this.transport !== transport) transport.close();
+    };
     this.transport = transport;
     this.connection.phase = "connecting";
     this.starting = (async () => {
       try {
         const info = await transport.connect();
+        if (stale()) return drop();
         if (info.experimental) i18n.setExperimental(info.experimental);
         this.connection.source = info.source;
         this.connection.native = info.native;
@@ -221,18 +241,25 @@ export class DaemonStore {
           this.connection.daemonVersion = info.handshake.daemon.version;
           this.connection.capabilities = info.handshake.capabilities;
         }
-        this.unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
+        const unsubscribe = await transport.subscribe((e) => this.batcher.push(e));
+        if (stale()) {
+          unsubscribe();
+          return drop();
+        }
+        this.unsubscribe = unsubscribe;
         this.subscriptionCount += 1;
         this.connection.phase = "connected";
         const features = info.daemonStatus?.connected ? (info.daemonStatus.daemon?.features ?? []) : [];
         if (features.includes("workflows")) {
           await this.readAutonomy().catch(e => { this.policyReadError = toTransportError(e).message; });
+          if (stale()) return;
           void this.refreshTasks().catch(() => {});
         }
         if (features.includes("providers")) {
           void this.loadChatProvider().catch(() => {});
         }
       } catch (e) {
+        if (stale()) return drop();
         const err = toTransportError(e);
         this.connection.phase = "error";
         this.connection.error = err.message;
@@ -252,21 +279,36 @@ export class DaemonStore {
   }
 
   /**
-   * Retry / Reconnect as the person sees it: records progress, reconnects,
-   * then records the result (connected, or the new failure's code). A second
-   * press while one is running is ignored. Resolves true when connected.
+   * Retry / Reconnect as the person sees it, for every surface at once
+   * (`retry` is the one result the Start step and the title bar both show):
+   * records progress, reconnects, then records the result (connected, or the
+   * new failure's code). A press while one is running does nothing and
+   * resolves `busy`, so the caller announces nothing. A result that was
+   * cleared meanwhile (stop, restart) is not written back.
    */
-  async retryConnection(transport: Transport): Promise<boolean> {
-    if (this.retry?.phase === "running") return false;
+  async retryConnection(transport: Transport): Promise<RetryOutcome> {
+    if (this.retry?.phase === "running") return "busy";
+    // `retry` is reactive state (a proxy), so the press is told apart by number, not identity.
+    const seq = ++this.retrySeq;
     this.retry = { phase: "running", code: null, at: Date.now() };
+    // Only the synchronous `stop()` at the head of `reconnect` keeps the running
+    // state; a `stop()` from elsewhere while connecting still clears it.
+    this.retryingNow = true;
+    let pending: Promise<void>;
     try {
-      await this.reconnect(transport);
+      pending = this.reconnect(transport);
+    } finally {
+      this.retryingNow = false;
+    }
+    try {
+      await pending;
     } catch {
       // `start` records its own failure; the result below reads it.
     }
     const ok = this.isLive;
-    this.retry = { phase: ok ? "connected" : "failed", code: ok ? null : (startErrorCode(this.connection, this.state.live) ?? "START.UNKNOWN"), at: Date.now() };
-    return ok;
+    const code = ok ? null : (startErrorCode(this.connection, this.state.live) ?? "START.UNKNOWN");
+    if (this.retrySeq === seq && this.retry?.phase === "running") this.retry = { phase: ok ? "connected" : "failed", code, at: Date.now() };
+    return ok ? "connected" : "failed";
   }
 
   /**
@@ -277,6 +319,7 @@ export class DaemonStore {
     if (this.restartingDaemon) return false;
     this.restartingDaemon = true;
     this.restartError = null;
+    this.retry = null;
     try {
       const res = await this.request("daemon_restart", { confirmed });
       if (res.outcome === "needs_confirm") {
@@ -305,6 +348,8 @@ export class DaemonStore {
   }
 
   stop(): void {
+    this.epoch += 1;
+    if (!this.retryingNow) this.retry = null;
     this.batcher.drain();
     if (this.unsubscribe) {
       this.unsubscribe();
@@ -322,6 +367,23 @@ export class DaemonStore {
     this.connection.phase = "idle";
   }
 
+  /**
+   * A connection change after a Retry finished makes its result stale: a
+   * failure once the connection is back, a success once it is lost again.
+   * A running retry is left alone; it writes its own result.
+   */
+  private settleRetry(batch: DaemonEvent[]): void {
+    const retry = this.retry;
+    if (!retry || retry.phase === "running") return;
+    for (const item of batch) {
+      if (item.kind !== "tammad.connection") continue;
+      if (retry.phase === "failed" ? item.state === "connected" : item.state !== "connected") {
+        this.retry = null;
+        return;
+      }
+    }
+  }
+
   /** Apply everything queued immediately (tests, teardown). */
   flushNow(): void {
     this.batcher.drain();
@@ -334,6 +396,7 @@ export class DaemonStore {
 
   private flush(batch: DaemonEvent[]): void {
     const effects = applyBatch(this.state, batch);
+    this.settleRetry(batch);
     for (const item of batch) {
       if (item.kind !== "tammad.events") continue;
       for (const ev of item.events) {

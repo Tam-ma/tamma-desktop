@@ -13,7 +13,7 @@
   import { SHORTCUT_LABELS } from "../../keybindings";
   import { i18n } from "../../i18n/i18n.svelte";
   import { announcer } from "../../a11y/announcer.svelte";
-  import { startErrorCopy, type StartErrorCode } from "../../welcome/start-error";
+  import { connectionTitle, startErrorCopy, type StartErrorCode } from "../../welcome/start-error";
   import { daemon } from "../../stores/daemon.svelte";
   import { ui } from "../../stores/ui.svelte";
   import { attachCommand, isHandoffId } from "../../shell/handoff";
@@ -35,10 +35,22 @@
   const cursor = $derived(ui.handoff?.workflowId === project?.id ? (ui.handoff?.cursor ?? undefined) : undefined);
   const attachTitle = $derived(project && isHandoffId(project.id) ? `Copy "${attachCommand(project.id, cursor)}" to continue this work in a terminal` : "");
   const reconnecting = $derived(daemon.retry?.phase === "running");
-  /** The result of the Reconnect pressed here, shown until the next press or for a few seconds after success. */
-  let result = $state<{ ok: boolean; code: StartErrorCode | null } | null>(null);
-  let resultTimer: ReturnType<typeof setTimeout> | undefined;
-  $effect(() => () => clearTimeout(resultTimer));
+  /**
+   * The one retry result (`daemon.retry`), whichever surface pressed it; the
+   * store clears it when it goes stale. A success hides itself here after a few seconds.
+   */
+  let hiddenAt = $state<number | null>(null);
+  const result = $derived.by((): { ok: boolean; code: StartErrorCode | null } | null => {
+    const r = daemon.retry;
+    if (!r || r.phase === "running" || r.at === hiddenAt) return null;
+    return { ok: r.phase === "connected", code: r.code };
+  });
+  $effect(() => {
+    const r = daemon.retry;
+    if (r?.phase !== "connected") return;
+    const timer = setTimeout(() => (hiddenAt = r.at), 4000);
+    return () => clearTimeout(timer);
+  });
   // The traffic lights are always at the window's physical top-left. Left-to-right
   // that is the sidebar header (or this bar's start when the sidebar is hidden);
   // right-to-left the sidebar moves to the right, so it is this bar's end.
@@ -46,17 +58,10 @@
   const insetAtEnd = $derived(windowChrome.trafficLights && i18n.dir === "rtl");
 
   async function reconnect(): Promise<void> {
-    clearTimeout(resultTimer);
-    result = null;
-    const ok = await daemon.retryConnection(selectTransport());
-    const code = daemon.retry?.code ?? null;
-    result = { ok, code };
-    if (ok) {
-      announcer.announce("transport", { state: "connected" });
-      resultTimer = setTimeout(() => (result = null), 4000);
-    } else {
-      announcer.announce("error", { message: i18n.t("titlebar.reconnectFailed", { code: code ?? "START.UNKNOWN" }) });
-    }
+    const outcome = await daemon.retryConnection(selectTransport());
+    // `busy`: a retry was already running; it announces its own result.
+    if (outcome === "connected") announcer.announce("transport", { state: "connected" });
+    else if (outcome === "failed") announcer.announce("error", { message: i18n.t("titlebar.reconnectFailed", { code: daemon.retry?.code ?? "START.UNKNOWN" }) });
   }
 </script>
 
@@ -93,7 +98,7 @@
     {#if live && live.state !== "connected"}
       <span
         class="flex shrink-0 items-center gap-1.5 whitespace-nowrap text-xs font-medium {live.state === 'draining' ? 'text-warn' : 'text-danger'}"
-        title={daemon.connection.note}
+        title={connectionTitle(daemon.connection, live)}
         data-testid="live-badge"
         data-tauri-drag-region
       >

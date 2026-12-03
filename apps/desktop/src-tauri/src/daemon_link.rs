@@ -186,8 +186,21 @@ impl std::fmt::Display for SpawnError {
     }
 }
 
+/// Classify a failed connect attempt, given whether this app owns a service
+/// that is still starting: launched by this attempt, or by an earlier one and
+/// still alive (a Retry after a timeout must say "timed out" again, not "not
+/// running").
+pub(crate) fn connect_failure_code(
+    spawn: Option<&SpawnError>,
+    spawned_now: bool,
+    owned_child_alive: bool,
+    error: &ClientError,
+) -> &'static str {
+    start_failure_code(spawn, spawned_now || owned_child_alive, error)
+}
+
 /// Classify a failed connect attempt. `spawn` is the launch failure, if any;
-/// `spawned` is true when this attempt launched the service itself.
+/// `spawned` is true when an owned service is starting.
 pub(crate) fn start_failure_code(
     spawn: Option<&SpawnError>,
     spawned: bool,
@@ -712,7 +725,13 @@ impl DaemonLink {
                         .folder
                         .map(|f| ipc::redact_home(&f, home.as_deref()));
                 } else {
-                    g.last_error_code = Some(start_failure_code(spawn_err.as_ref(), spawned, &e));
+                    let child_alive = g.child.is_some();
+                    g.last_error_code = Some(connect_failure_code(
+                        spawn_err.as_ref(),
+                        spawned,
+                        child_alive,
+                        &e,
+                    ));
                     g.last_error_folder = None;
                     g.last_error = Some(match spawn_err {
                         Some(se) => format!("Tamma isn't running ({se})"),
@@ -1522,6 +1541,22 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(tail.text().len(), STDERR_TAIL_BYTES);
+    }
+
+    #[test]
+    fn retry_while_owned_child_still_starts_is_a_timeout() {
+        let refused =
+            || ClientError::Io(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+        // Retry after an autospawn timeout: nothing new launched, the earlier child is alive.
+        assert_eq!(
+            connect_failure_code(None, false, true, &refused()),
+            start_code::TIMEOUT
+        );
+        // No owned child and nothing launched (autospawn off): not running.
+        assert_eq!(
+            connect_failure_code(None, false, false, &refused()),
+            start_code::NOT_RUNNING
+        );
     }
 
     #[test]
