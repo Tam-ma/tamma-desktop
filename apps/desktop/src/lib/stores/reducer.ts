@@ -88,7 +88,9 @@ export type Effect =
   /** A Lawh Reading Room decision changed in the daemon; refresh from `lawh.decisions`. */
   | { type: "lawh.refresh" }
   /** A metadata-only peer event arrived; hydrate message text via `orc_peer_messages`. */
-  | { type: "peer.hydrate"; projectId: string };
+  | { type: "peer.hydrate"; projectId: string }
+  /** A signed-in account was appended as the last fallback of saved roles: say so once, refresh Roles. */
+  | { type: "roles.appended" };
 
 export interface DaemonState {
   lifecycle: LifecycleState;

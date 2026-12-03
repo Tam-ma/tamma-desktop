@@ -258,6 +258,8 @@ fn a_saved_ranking_is_never_changed_by_a_suggestion() {
     add(&factory, &hub, "claude", "claude", &["opus", "sonnet"]);
     add(&factory, &hub, "codex", "codex", &["gpt-6.2-sol"]);
     let saved = json!([{"instance_id": "codex", "model": "gpt-6.2-sol"}]);
+    // As on the Roles page: the view first (it checks who is signed in), then the save.
+    let _ = view(&hub);
     hub.set_roles(spec(
         json!({"roles": [{"role": "developer", "entries": saved}]}),
     ))

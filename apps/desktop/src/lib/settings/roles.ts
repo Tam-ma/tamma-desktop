@@ -55,6 +55,8 @@ export interface RolesView {
   setupNotice: WorkRoleId[];
   /** Projects whose own order without a role the upgrade left unused (the roles decide), until they save. */
   unusedProjectOrders: string[];
+  /** Signed-in accounts recently appended as the last fallback of saved roles (newest last). */
+  appended: { instanceId: string; account: string; workRoles: WorkRoleId[]; revision: number }[];
 }
 
 const entry = (v: unknown): SettingsEntry | null => {
@@ -94,6 +96,12 @@ export function parseRolesView(raw: unknown): RolesView {
     needsRanking: o["needs_ranking"] === true || roles.some((r) => !r.saved),
     setupNotice: arr(o["setup_notice"]).filter(isWorkRole),
     unusedProjectOrders: strings(o["setup_unused_projects"]),
+    appended: arr(o["appended"]).flatMap((raw) => {
+      const a = obj(raw);
+      if (typeof a["instance_id"] !== "string" || typeof a["revision"] !== "number") return [];
+      const account = typeof a["account"] === "string" && a["account"] ? a["account"] : a["instance_id"];
+      return [{ instanceId: a["instance_id"], account, workRoles: arr(a["work_roles"]).filter(isWorkRole), revision: a["revision"] }];
+    }),
   };
 }
 

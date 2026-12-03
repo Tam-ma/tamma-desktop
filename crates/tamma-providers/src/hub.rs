@@ -254,6 +254,11 @@ struct Inner {
     attempts: AttemptCoordinator,
     catalog_locks: BTreeMap<String, Arc<Mutex<()>>>,
     observed_cli_auth: BTreeMap<String, (u64, crate::setup::AuthState)>,
+    /// Accounts last found signed in (by any check this process ran), with the credentials
+    /// checked (`credential_generation`, `instance_nonce`). Any later check that does not find
+    /// them signed in clears the entry. The only source of [`ProviderHub::known_signed_in`],
+    /// read by the Roles append, which never runs a vendor's CLI itself.
+    seen_signed_in: BTreeMap<String, (u64, String)>,
     pending_model_hints: BTreeMap<String, model_size::Hint>,
 }
 
@@ -1217,6 +1222,11 @@ impl HubState {
             rules.allow.retain(|r| !names_it(r));
             rules.deny.retain(|r| !names_it(r));
         }
+        // An account added again later under this id is a new account: offer it again.
+        for offered in self.chains.role_offers.values_mut() {
+            offered.remove(&fold);
+        }
+        self.chains.roles_appended.retain(|a| !is(&a.instance_id));
         for (chain_id, chain) in &mut changed {
             if chain.as_ref().is_some_and(|c| c.entries.is_empty()) {
                 self.chains.chains.remove(chain_id.as_str());
@@ -2224,6 +2234,7 @@ impl ProviderHub {
                 attempts: AttemptCoordinator::default(),
                 catalog_locks: BTreeMap::new(),
                 observed_cli_auth: BTreeMap::new(),
+                seen_signed_in: BTreeMap::new(),
                 pending_model_hints: BTreeMap::new(),
             }),
             layout,
@@ -2264,6 +2275,9 @@ impl ProviderHub {
             hub.retry_secret_deletes(&mut inner);
             let mut setup = migrated;
             setup.extend(Self::set_up_roles(&mut inner.state.chains));
+            // Once: what each saved role was already offered, so only accounts in no role yet
+            // (and accounts added from now on) are appended to the saved rankings.
+            crate::roles::seed_role_offers(&mut inner.state.chains);
             hub.save(&inner)?;
             drop(inner);
             hub.emit(setup);
@@ -2786,6 +2800,9 @@ impl ProviderHub {
     /// check says the folder is signed out). Ignored when the credentials changed meanwhile.
     fn record_identity(&self, inst: &ProviderInstance, auth: &crate::setup::AuthStatus) {
         use crate::setup::AuthState;
+        if auth.state != AuthState::Authenticated {
+            self.note_signed_in(inst, false);
+        }
         let next = match (auth.state, &auth.identity) {
             (AuthState::Authenticated, Some(key)) => Some(crate::registry::AuthIdentity {
                 hash: key.salted_hash(&self.identity_salt),
@@ -2936,6 +2953,7 @@ impl ProviderHub {
         Self::fence_instance(&mut inner, inst.instance_id.as_str());
         let mut events = inner.state.forget_account(&inst);
         inner.observed_cli_auth.remove(&fold);
+        inner.seen_signed_in.remove(&fold);
         inner.probing.remove(&fold);
         inner.catalog_locks.remove(&fold);
         inner.state.history.record_removed(&inst, now);
@@ -3974,6 +3992,7 @@ impl ProviderHub {
                     );
                 }
                 ErrorKind::AuthExpired => {
+                    inner.seen_signed_in.remove(&current.instance_id.fold_key());
                     inner.state.usage_mut(&current).last_checked_ms = Some(now);
                     inner.state.usage_mut(&current).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(id) {
@@ -4390,22 +4409,157 @@ impl ProviderHub {
         };
         accounts
             .into_iter()
-            .filter_map(|inst| {
-                let ctx = self.context(&inst).ok()?;
-                let auth = if self.acp_verified(&ctx) {
-                    None
-                } else {
-                    Some(self.factory.driver(&inst).auth_status(&ctx))
-                };
-                if let Some(auth) = &auth {
-                    self.record_identity(&inst, auth);
-                    if auth.state != crate::setup::AuthState::Authenticated {
-                        return None;
-                    }
-                }
-                Some(inst)
-            })
+            .filter(|inst| self.is_signed_in(inst))
             .collect()
+    }
+
+    /// Whether a subscription account is signed in (its tool says so, or its registry agent
+    /// sign-in was verified). Probes without holding the hub lock.
+    fn is_signed_in(&self, inst: &ProviderInstance) -> bool {
+        if !inst.admissible() || inst.billing != Billing::Subscription {
+            return false;
+        }
+        let Ok(ctx) = self.context(inst) else {
+            return false;
+        };
+        let signed_in = self.acp_verified(&ctx) || {
+            let auth = self.factory.driver(inst).auth_status(&ctx);
+            self.record_identity(inst, &auth);
+            auth.state == crate::setup::AuthState::Authenticated
+        };
+        self.note_signed_in(inst, signed_in);
+        signed_in
+    }
+
+    /// Remembers what a sign-in check found for `inst`'s credentials. Signed in is kept only
+    /// while they are still the account's (same generation and nonce); anything else forgets.
+    fn note_signed_in(&self, inst: &ProviderInstance, signed_in: bool) {
+        let mut inner = self.lock();
+        Self::note_signed_in_locked(&mut inner, inst, signed_in);
+    }
+
+    fn note_signed_in_locked(inner: &mut Inner, inst: &ProviderInstance, signed_in: bool) {
+        let key = inst.instance_id.fold_key();
+        let current = inner.state.same_account(
+            inst.instance_id.as_str(),
+            inst.credential_generation,
+            &inst.instance_nonce,
+        );
+        if signed_in && current {
+            inner.seen_signed_in.insert(
+                key,
+                (inst.credential_generation, inst.instance_nonce.clone()),
+            );
+        } else {
+            inner.seen_signed_in.remove(&key);
+        }
+    }
+
+    /// Whether `inst` is known to be signed in without asking its CLI or touching its folder:
+    /// the last sign-in check this process ran on these credentials found it signed in.
+    fn known_signed_in(inner: &Inner, inst: &ProviderInstance) -> bool {
+        inner.seen_signed_in.get(&inst.instance_id.fold_key())
+            == Some(&(inst.credential_generation, inst.instance_nonce.clone()))
+    }
+
+    /// Appends signed-in accounts to the end of the saved role rankings that were never
+    /// offered them ([`crate::roles::offer_accounts`]), saves, and tells the app. Nothing else
+    /// in a saved ranking changes.
+    fn offer_accounts(&self, signed_in: &[ProviderInstance]) {
+        if signed_in.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let known: Vec<ProviderInstance> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .cloned()
+            .collect();
+        // Only accounts still here with the credentials that were checked.
+        let live: Vec<ProviderInstance> = signed_in
+            .iter()
+            .filter(|i| {
+                known.iter().any(|k| {
+                    k.instance_id == i.instance_id
+                        && k.credential_generation == i.credential_generation
+                })
+            })
+            .cloned()
+            .collect();
+        let before = inner.state.chains.clone();
+        let appended = crate::roles::offer_accounts(
+            &mut inner.state.chains,
+            &known,
+            &live,
+            &self.pricing,
+            |i| {
+                if i.account_label.is_empty() {
+                    i.display_name.clone()
+                } else {
+                    i.account_label.clone()
+                }
+            },
+        );
+        if inner.state.chains == before {
+            return;
+        }
+        if self.save(&inner).is_err() {
+            tracing::warn!("could not save the roles an account was added to");
+            inner.state.chains = before;
+            return;
+        }
+        let chains = &inner.state.chains;
+        let mut events: Vec<ProviderEvent> = chains
+            .chains
+            .iter()
+            .filter(|(id, c)| before.chains.get(*id) != Some(*c))
+            .map(|(id, c)| {
+                ProviderEvent::new(
+                    ev::CHAIN_UPDATED,
+                    json!({"chainId": id, "revision": chains.revision, "chain": c, "tiers": chains.tiers}),
+                )
+            })
+            .collect();
+        events.extend(appended.iter().map(|a| {
+            ProviderEvent::new(
+                ev::ROLES_ACCOUNT_APPENDED,
+                json!({"accountId": a.instance_id, "workRoles": a.work_roles, "revision": a.revision}),
+            )
+            .tag(ev::TAG_INSTANCE, a.instance_id.as_str())
+        }));
+        drop(inner);
+        self.emit(events);
+    }
+
+    /// After an account is added or signs in: when it is signed in, offers it to the saved
+    /// role rankings (see [`Self::offer_accounts`]).
+    ///
+    /// Only what is already known counts ([`Self::known_signed_in`]: the last sign-in check of
+    /// these credentials, or a sign-in Tamma verified): this never runs the vendor's CLI, which
+    /// may write into the person's sign-in folder. An account not known yet is offered when the
+    /// Roles page next reads the view.
+    ///
+    /// Only for the credentials `(generation, nonce)` the caller worked on: an account changed
+    /// or replaced meanwhile is left for its own check.
+    fn offer_account(&self, id: &str, generation: u64, nonce: &str) {
+        let inst = {
+            let inner = self.lock();
+            let Ok(inst) = inner.state.registry.live(id) else {
+                return;
+            };
+            if inst.credential_generation != generation
+                || inst.instance_nonce != nonce
+                || !inst.admissible()
+                || inst.billing != Billing::Subscription
+                || !Self::known_signed_in(&inner, inst)
+            {
+                return;
+            }
+            inst.clone()
+        };
+        self.offer_accounts(std::slice::from_ref(&inst));
     }
 
     /// `provider.roles.get`: each kind of work with its saved ranking (or none), its allow /
@@ -4420,6 +4574,9 @@ impl ProviderHub {
             ..RoutingRequest::default()
         };
         let accounts = self.signed_in_accounts(&base);
+        // A signed-in account no saved ranking was offered yet (added while the app was
+        // closed, or before this version) becomes their last fallback.
+        self.offer_accounts(&accounts);
         let suggested: Vec<crate::chains::ChainEntry> = accounts
             .iter()
             .map(|inst| crate::chains::ChainEntry {
@@ -4531,6 +4688,8 @@ impl ProviderHub {
             // Set up from the person's existing choices on upgrade: say so until they save.
             "setup_notice": chains.roles_setup_notice,
             "setup_unused_projects": chains.roles_setup_unused_projects,
+            // Accounts recently appended as the last fallback of saved roles (the app says so once).
+            "appended": chains.roles_appended,
         })
     }
 
@@ -4692,14 +4851,39 @@ impl ProviderHub {
             tiers: None,
             expected_revision: spec.expected_revision,
         })?;
-        // The person has now chosen their roles: the setup notice has done its job.
+        // The person has now chosen their roles: the setup notice has done its job, and every
+        // account they could choose from counts as offered (left out on purpose stays out).
+        // One they could not choose yet (not signed in, disabled, set aside for its sign-in)
+        // is offered once it can be: it was never left out.
         let mut inner = self.lock();
+        let choosable: Vec<String> = inner
+            .state
+            .registry
+            .list(false)
+            .into_iter()
+            .filter(|i| {
+                i.admissible()
+                    && (i.billing != Billing::Subscription || Self::known_signed_in(&inner, i))
+            })
+            .map(|i| i.instance_id.fold_key())
+            .collect();
+        let inner = &mut *inner;
         let chains = &mut inner.state.chains;
-        if !chains.roles_setup_notice.is_empty() || !chains.roles_setup_unused_projects.is_empty() {
-            chains.roles_setup_notice.clear();
-            chains.roles_setup_unused_projects.clear();
-            self.save(&inner)?;
+        chains.roles_setup_notice.clear();
+        chains.roles_setup_unused_projects.clear();
+        for ranking in &spec.roles {
+            let chosen = ranking.entries.iter().filter_map(|e| {
+                ProviderInstanceId::parse(&e.instance_id)
+                    .ok()
+                    .map(|id| id.fold_key())
+            });
+            chains
+                .role_offers
+                .entry(ranking.role.clone())
+                .or_default()
+                .extend(choosable.iter().cloned().chain(chosen));
         }
+        self.save(inner)?;
         Ok(saved)
     }
 
@@ -5903,6 +6087,7 @@ impl ProviderHub {
                     )
                 }
                 ErrorKind::AuthExpired => {
+                    inner.seen_signed_in.remove(&inst.instance_id.fold_key());
                     inner.state.usage_mut(&inst).auth_required();
                     if let Ok(i) = inner.state.registry.live_mut(inst.instance_id.as_str()) {
                         i.state = InstanceState::AuthRequired;
@@ -6106,6 +6291,7 @@ impl ProviderHub {
             }
             Err(e) => {
                 inner.state.verified_acp_logins.remove(&key);
+                inner.seen_signed_in.remove(&key);
                 self.save(&inner)?;
                 Err(HubError::invalid(e.message))
             }
@@ -6121,6 +6307,7 @@ impl ProviderHub {
         let auth = if let Some(mut status) = crate::setup::own_sign_in_file_status(&ctx) {
             // The file being there is not enough after a stop or a refused sign-in.
             if self.own_sign_in_blocked(&inst) {
+                self.note_signed_in(&inst, false);
                 status = crate::setup::AuthStatus::new(
                     crate::setup::AuthState::Required,
                     "Sign in to this account again.",
@@ -6318,6 +6505,8 @@ impl ProviderHub {
                 .verified_acp_logins
                 .insert(inst.instance_id.fold_key(), identity);
         }
+        // Verified for exactly these credentials (checked above, under this lock).
+        Self::note_signed_in_locked(inner, &inst, true);
         self.save(inner)?;
         let status = inner.state.account_status(&inst, now);
         self.emit(vec![
@@ -6472,7 +6661,11 @@ impl ProviderHub {
         let Some((generation, nonce)) = started_for else {
             return;
         };
-        if let Err(error) = self.models_refresh(id) {
+        let refreshed = self.models_refresh(id);
+        // Signed in (newly added or signed in again): it joins the saved rankings as their
+        // last fallback, on the models it now lists.
+        self.offer_account(id, generation, &nonce);
+        if let Err(error) = refreshed {
             tracing::warn!(code = ?error.code, "could not complete account model discovery");
             self.note_discovery_failure(id, generation, &nonce);
         }
@@ -6769,10 +6962,18 @@ impl ProviderHub {
                 || (previous.is_none() && observed.discovery_error.is_some())
                 || observed.state == InstanceState::AuthRequired
         };
+        self.note_signed_in(observed, auth == AuthState::Authenticated);
         if auth == AuthState::Authenticated {
             self.recover_cli_login(observed)?;
             if changed {
                 self.schedule_catalog_refresh(observed.instance_id.clone());
+            } else {
+                // Checked and signed in: it joins the saved rankings it was never offered.
+                self.offer_account(
+                    observed.instance_id.as_str(),
+                    observed.credential_generation,
+                    &observed.instance_nonce,
+                );
             }
         }
         Ok(())
@@ -6865,6 +7066,7 @@ impl ProviderHub {
             // or a refused sign-in: only a completed sign-in does.
             let code_flow = result.login_flow.as_deref() == Some("code");
             if code_flow && self.own_sign_in_blocked(&inst) {
+                self.note_signed_in(&inst, false);
                 result.auth_state = crate::setup::AuthState::Required;
                 result.auth_reason =
                     Some(crate::drivers::antigravity_layout::SIGN_IN_UNCONFIRMED_CODE.to_owned());
@@ -7013,10 +7215,15 @@ impl ProviderHub {
             argv.push(resolved.to_string_lossy().into_owned());
         }
         argv.extend(login_args);
-        self.lock().observed_cli_auth.insert(
-            inst.instance_id.fold_key(),
-            (inst.credential_generation, crate::setup::AuthState::Unknown),
-        );
+        {
+            let mut inner = self.lock();
+            inner.observed_cli_auth.insert(
+                inst.instance_id.fold_key(),
+                (inst.credential_generation, crate::setup::AuthState::Unknown),
+            );
+            // Signing in again: not known to be signed in until it is checked.
+            inner.seen_signed_in.remove(&inst.instance_id.fold_key());
+        }
         Ok(Some(LoginTerminalLaunch {
             instance_id: inst.instance_id.to_string(),
             cwd: ctx.profile_root,
@@ -7272,6 +7479,43 @@ mod account_reuse_tests {
         let mut status = AuthStatus::new(AuthState::Authenticated, "signed in");
         status.identity = crate::setup::identity_key(Some(email), None);
         status
+    }
+
+    /// A sign-in found for a replaced account is never the new account's, and an offer made
+    /// for the old credentials is dropped: only the new account's own check lets it join.
+    #[test]
+    fn a_replaced_account_is_not_offered_on_the_old_ones_sign_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(dir.path());
+        add(&hub, "first");
+        add(&hub, "claude");
+        hub.set_roles(
+            serde_json::from_value(json!({"roles": [
+                {"role": "chat", "entries": [{"instance_id": "first", "model": ""}]}
+            ]}))
+            .unwrap(),
+        )
+        .unwrap();
+        let stale = hub.lock().state.registry.live("claude").unwrap().clone();
+        hub.remove("claude", None).unwrap();
+        add(&hub, "claude");
+        let fresh = hub.lock().state.registry.live("claude").unwrap().clone();
+        let chat = |hub: &ProviderHub| {
+            hub.lock().state.chains.chains["desktop-orchestrator"]
+                .entries
+                .iter()
+                .map(|e| e.instance_id.clone())
+                .collect::<Vec<_>>()
+        };
+        // The old account's sign-in, finishing late, is not recorded for the new one.
+        hub.note_signed_in(&stale, true);
+        assert!(!ProviderHub::known_signed_in(&hub.lock(), &fresh));
+        // Even once the new one is signed in, an offer for the old credentials does nothing.
+        hub.note_signed_in(&fresh, true);
+        hub.offer_account("claude", stale.credential_generation, &stale.instance_nonce);
+        assert_eq!(chat(&hub), ["first"]);
+        hub.offer_account("claude", fresh.credential_generation, &fresh.instance_nonce);
+        assert_eq!(chat(&hub), ["first", "claude"]);
     }
 
     /// Work started for a removed account (here: a sign-in check that finishes late) never

@@ -268,7 +268,7 @@ pub struct Developer<'a> {
 
 /// `model` as the price table names it (aliases resolved), the account's default for an
 /// empty model, else its normalized id: two spellings of one model compare equal.
-fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &str) -> String {
+pub(crate) fn canonical(pricing: &Pricing, account: &ProviderInstance, model: &str) -> String {
     let model = if model.trim().is_empty() {
         account.default_model.as_deref().unwrap_or_default()
     } else {

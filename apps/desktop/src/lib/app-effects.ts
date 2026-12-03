@@ -14,6 +14,7 @@ import type { UiStore } from "./stores/ui.svelte";
 import { applyWorkflowRoute, openInTerminal } from "./shell/actions";
 import { announcer } from "./a11y/announcer.svelte";
 import { affectedWorkflows } from "./policy/dial";
+import { rolesPrompt } from "./stores/rolesPrompt.svelte";
 
 export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): void {
   switch (effect.type) {
@@ -22,6 +23,11 @@ export function handleEffect(effect: Effect, daemon: DaemonStore, ui: UiStore): 
       return;
     case "limits.read":
       void usage.refresh({force: true});
+      return;
+    case "roles.appended":
+      // The Roles page reloads (it keeps unsaved edits), and the change is said once.
+      ui.rolesRevision += 1;
+      void rolesPrompt.announceSetup();
       return;
     case "attention":
       ui.attention(effect.tab);

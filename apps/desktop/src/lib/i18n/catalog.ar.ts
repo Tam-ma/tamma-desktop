@@ -1193,6 +1193,9 @@ export const ar: Record<MessageKey, string> = {
   "roles.suggestedUsed": "وُضع الاقتراح لـ{role} في قائمته. احفظ لإبقائه.",
   "roles.noSpecificSuggestion": "لا اقتراح محدد",
   "roles.useAllSuggestions": "استخدام كل الاقتراحات",
+  "roles.appendedOne": "أُضيف {account} كآخر بديل في دور واحد.",
+  "roles.appendedMany": "أُضيف {account} كآخر بديل في {count} أدوار.",
+  "roles.openRoles": "فتح الأدوار",
   // The automation tutorial. English for now in every language.
   "view.tutorial.title": "Automation tutorial",
   "view.tutorial.subtitle": "What Tamma can do by itself, and how you stay in control.",
