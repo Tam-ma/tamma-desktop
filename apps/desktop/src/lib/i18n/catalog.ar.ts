@@ -129,7 +129,6 @@ export const ar: Record<MessageKey, string> = {
   "project.root.error.invalid": "اختر مجلدًا تملكه، لا مجلدًا مخفيًا ولا جذر قرص.",
   "project.root.error.unavailable": "تعذّر على Tamma إنشاء مجلد مشاريعك أو فتحه.",
   "project.git.error.notFound": "تعذّر العثور على git في هذا الجهاز. ثبّت git ثم حاول مجددًا.",
-  "project.git.error.init": "تعذّر على git بدء مستودع في المجلد الجديد.",
   "project.git.error.auth": "تعذّر على git تسجيل الدخول إلى هذا المضيف. سجّل الدخول عبر git أو ssh في هذا الجهاز ثم حاول مجددًا.",
   "project.git.error.repoNotFound": "لم يُعثر على هذا المستودع، أو لا يراه حساب git لديك.",
   "project.git.error.network": "تعذّر الوصول إلى هذا المضيف. تحقّق من اتصالك ثم حاول مجددًا.",

@@ -35,7 +35,7 @@
       ...(daemon.isLive
         ? [
             { id: "add-project", group: "App", label: i18n.t("project.add"), keywords: "add project folder directory open clone repository repo git url github gitlab", run: () => openAddProject("folder") },
-            { id: "new-project", group: "App", label: i18n.t("palette.newProject"), keywords: "new project create empty repository repo git init", run: () => openAddProject("new") },
+            { id: "new-project", group: "App", label: i18n.t("palette.newProject"), keywords: "new project create empty folder", run: () => openAddProject("new") },
             { id: "clone-project", group: "App", label: i18n.t("palette.cloneProject"), keywords: "clone git url remote repository repo github gitlab", run: () => openAddProject("url") },
           ]
         : []),

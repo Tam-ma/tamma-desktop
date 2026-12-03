@@ -2,7 +2,9 @@
 //!
 //! Both make a folder under the projects root, a Settings value kept in Tamma Desktop's own
 //! config folder, and hand the folder's path back to the UI, which then adds it exactly like a
-//! typed path (`project_add`), so every option ends in the same checks.
+//! typed path (`project_add`), so every option ends in the same checks. New project makes a
+//! plain empty folder: Tamma never makes a Git repository on its own. Clone, which the person
+//! chose as a Git action, is the only one that runs git.
 //!
 //! - A project name is one folder name: no separators, no `..`, no hidden or option-like name,
 //!   no reserved Windows name, and no folder that already exists. The folder is made with
@@ -892,42 +894,24 @@ fn find_git(root: &Path, env: &[(String, String)]) -> Result<PathBuf, CommandErr
     })
 }
 
-/// Makes `root/name` and runs `git init` in it. The folder is removed again if git fails.
+/// Makes the empty folder `root/name`: a plain folder with no Git repository (Tamma never
+/// makes one on its own), added like any folder without Git. A folder made through a root
+/// that changed underneath is removed again (see [`reserve`]); one that is no longer ours is
+/// left alone.
 pub fn create_project(
-    git: &Path,
-    env: &[(String, String)],
     root: &Path,
     tamma_home: Option<&Path>,
     name: &str,
 ) -> Result<PathBuf, CommandError> {
     let name = validate_name(name)?;
     let made = reserve(root, &name, tamma_home)?;
-    let mut cmd = git_command(
-        git,
-        env,
-        &["init".into(), "--quiet".into(), "--template=".into()],
-    );
-    cmd.current_dir(&made.path);
-    if !made.intact() {
-        return Err(root_invalid());
-    }
-    let ok =
-        crate::connectors::run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(30))
-            .is_ok_and(|out| out.status.success());
-    if !ok {
-        made.remove();
-        return Err(err(
-            "GIT.INIT_FAILED",
-            "git couldn't start a repository in the new folder",
-        ));
-    }
     if !made.intact() {
         return Err(root_invalid());
     }
     Ok(made.path.clone())
 }
 
-/// New project: makes the folder under the projects root and runs `git init`.
+/// New project: makes a plain empty folder under the projects root.
 #[tauri::command]
 pub async fn project_create(
     app: tauri::AppHandle,
@@ -936,12 +920,15 @@ pub async fn project_create(
     let root = current_root(&app)?.path;
     let data = data_folder(&user_home(&app)?);
     tokio::task::spawn_blocking(move || {
-        let env = git_env();
-        let git = find_git(&root, &env)?;
-        create_project(&git, &env, &root, data.as_deref(), &name).map(|path| ProjectTarget { path })
+        create_project(&root, data.as_deref(), &name).map(|path| ProjectTarget { path })
     })
     .await
-    .map_err(|_| err("GIT.INIT_FAILED", "Tamma couldn't start the project"))?
+    .map_err(|_| {
+        err(
+            "PROJECT.ROOT_UNAVAILABLE",
+            "Tamma couldn't make the project's folder",
+        )
+    })?
 }
 
 // ---------------------------------------------------------------------------
@@ -1809,6 +1796,27 @@ mod tests {
         assert!(!path.exists());
     }
 
+    /// New project makes a plain empty folder: no Git repository, nothing inside it.
+    #[test]
+    fn new_project_makes_a_plain_empty_folder_and_refuses_an_existing_one() {
+        let dir = tmp();
+        let root = dir.path().join("Projects");
+        let path = create_project(&root, None, "shop").unwrap();
+        assert_eq!(path, dunce::canonicalize(&root).unwrap().join("shop"));
+        assert!(path.is_dir());
+        assert!(!path.join(".git").exists());
+        assert_eq!(std::fs::read_dir(&path).unwrap().count(), 0);
+        assert_eq!(
+            create_project(&root, None, "shop").unwrap_err().code,
+            "PROJECT.EXISTS"
+        );
+        assert_eq!(
+            create_project(&root, None, "../x").unwrap_err().code,
+            "PROJECT.NAME_SEPARATOR"
+        );
+        assert!(!root.join("x").exists());
+    }
+
     #[test]
     fn an_existing_folder_or_file_is_never_reused() {
         let dir = tmp();
@@ -2074,26 +2082,6 @@ mod tests {
         }
 
         #[test]
-        fn new_project_makes_a_repository_and_refuses_an_existing_folder() {
-            let Some((git, env)) = real_git() else { return };
-            let dir = tmp();
-            let root = dir.path().join("Projects");
-            let path = create_project(&git, &env, &root, None, "shop").unwrap();
-            assert_eq!(path, dunce::canonicalize(&root).unwrap().join("shop"));
-            assert!(path.join(".git").is_dir());
-            // No hooks were copied from a template.
-            assert!(!path.join(".git").join("hooks").exists());
-            let e = create_project(&git, &env, &root, None, "shop").unwrap_err();
-            assert_eq!(e.code, "PROJECT.EXISTS");
-            assert_eq!(
-                create_project(&git, &env, &root, None, "../x")
-                    .unwrap_err()
-                    .code,
-                "PROJECT.NAME_SEPARATOR"
-            );
-        }
-
-        #[test]
         fn a_failed_clone_leaves_nothing_behind() {
             let Some((git, env)) = real_git() else { return };
             let dir = tmp();
@@ -2188,14 +2176,13 @@ mod tests {
         }
 
         #[test]
-        fn git_init_never_runs_inside_a_root_swapped_for_a_link() {
-            let Some((git, env)) = real_git() else { return };
+        fn new_project_never_makes_a_folder_inside_a_root_swapped_for_a_link() {
             let dir = tmp();
             let ssh = dir.path().join(".ssh");
             std::fs::create_dir_all(&ssh).unwrap();
             let root = dir.path().join("Projects");
             std::os::unix::fs::symlink(&ssh, &root).unwrap();
-            let e = create_project(&git, &env, &root, None, "app").unwrap_err();
+            let e = create_project(&root, None, "app").unwrap_err();
             assert_eq!(e.code, "PROJECT.ROOT_INVALID");
             assert_eq!(std::fs::read_dir(&ssh).unwrap().count(), 0);
         }

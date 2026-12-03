@@ -1,8 +1,8 @@
 /**
  * The computer Add project works on. Every option (local folder, new project, clone from a
  * connected host, Git URL) runs its steps through one `AddProjectTarget`: browsing for a
- * folder, the projects root, previews, `git init`, the clone, and the final registration
- * (`addProjectFromPath`, the same checks as a typed path).
+ * folder, the projects root, previews, making a new project's (plain, Git-free) folder, the
+ * clone, and the final registration (`addProjectFromPath`, the same checks as a typed path).
  *
  * Today there is one target, this computer. A paired computer (multi-device sync, #284) can
  * later register its own target that runs the same steps on that machine, with that
@@ -42,7 +42,7 @@ export interface AddProjectTarget {
   previewNew(name: string): Promise<ProjectTarget>;
   /** The folder a clone of `url` would make, or the refusal. */
   previewClone(url: string): Promise<ProjectTarget>;
-  /** Makes `<root>/<name>` and runs `git init`. */
+  /** Makes the plain empty folder `<root>/<name>` (no Git: Tamma never makes a repository on its own). */
   create(name: string): Promise<ProjectTarget>;
   /** Clones `url` into `<root>/<name>`; progress comes as `shell.clone_progress` for `requestId`. */
   clone(url: string, requestId: string): Promise<ProjectTarget>;

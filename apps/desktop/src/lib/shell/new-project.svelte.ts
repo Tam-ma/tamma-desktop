@@ -40,7 +40,6 @@ const ERROR_KEYS: Record<string, MessageKey> = {
   "PROJECT.PATH_INVALID": "project.path.invalid",
   "GIT.CLONE_TIMEOUT": "project.git.error.timeout",
   "GIT.NOT_FOUND": "project.git.error.notFound",
-  "GIT.INIT_FAILED": "project.git.error.init",
   "GIT.AUTH": "project.git.error.auth",
   "GIT.REPO_NOT_FOUND": "project.git.error.repoNotFound",
   "GIT.NETWORK": "project.git.error.network",
@@ -182,7 +181,7 @@ async function addMade(target: AddProjectTarget, path: string): Promise<AddOutco
   return { kind: "error", message: i18n.t("project.add.madeNotAdded", { path, reason }) };
 }
 
-/** Makes `<root>/<name>` and runs `git init` on the target, then adds it like a typed folder. */
+/** Makes the plain empty folder `<root>/<name>` on the target (no Git), then adds it like a typed folder. */
 export async function createNewProject(name: string, target: AddProjectTarget = thisComputer): Promise<AddOutcome> {
   let path: string;
   try {

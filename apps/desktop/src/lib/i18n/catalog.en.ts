@@ -128,7 +128,6 @@ export const en = {
   "project.root.error.invalid": "Choose a folder you own, not a hidden folder or the top of a drive.",
   "project.root.error.unavailable": "Tamma couldn't make or open your projects folder.",
   "project.git.error.notFound": "Tamma couldn't find git on this computer. Install git and try again.",
-  "project.git.error.init": "git couldn't start a repository in the new folder.",
   "project.git.error.auth": "git couldn't sign in to that host. Sign in with git or ssh on this computer, then try again.",
   "project.git.error.repoNotFound": "That repository wasn't found, or your git sign-in can't see it.",
   "project.git.error.network": "Tamma couldn't reach that host. Check your connection and try again.",
