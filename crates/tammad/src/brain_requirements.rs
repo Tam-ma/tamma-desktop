@@ -38,6 +38,22 @@ pub(crate) fn remote_error(e: BrainClientError) -> WorkflowError {
     WorkflowError::coded(tamma_core::ErrorCode::InvalidRequest, &code, message)
 }
 
+/// A cancel's answer that is an end: `complete`, `escalate` or `halt` (this cancel's own, or
+/// how the run had already ended). Any other answer leaves the run going on Tamma AI: it is an
+/// error, so the runtime keeps the token and sends the cancel again on resume.
+pub(crate) fn cancel_answer(d: Decision) -> Result<Decision> {
+    match d {
+        Decision::Complete(_) | Decision::Escalate(_) | Decision::Halt(_) => Ok(d),
+        Decision::Execute(_) | Decision::AwaitHuman(_) | Decision::SpawnSubWorkflows(_) => {
+            Err(WorkflowError::coded(
+                tamma_core::ErrorCode::Conflict,
+                "TAMMA_AI.CANCEL.NOT_ENDED",
+                "Tamma AI did not end the run. Tamma tries again.",
+            ))
+        }
+    }
+}
+
 /// `desktop-requirements` through the signed-in seat.
 pub(crate) struct BrainRequirements {
     pub service: Arc<BrainService>,
@@ -323,8 +339,10 @@ impl RequirementsBackend for BrainRequirements {
 
     fn cancel(&self, token: &str) -> Result<Advance> {
         match self.block(self.service.requirements_cancel(token)) {
-            Ok(r) => Ok(advance(r)),
-            // Already finished on the server: nothing left to end there.
+            Ok(mut r) => {
+                r.decision = cancel_answer(r.decision)?;
+                Ok(advance(r))
+            }
             // Already finished on the server, or a child run its root ends: nothing left to
             // end from here.
             Err(e)

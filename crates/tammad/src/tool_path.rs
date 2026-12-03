@@ -1,14 +1,15 @@
 //! The daemon's tool `PATH` ([`tamma_core::tool_path`]): built once at start, read again when
-//! Settings asks, and when a tool appears in (or leaves) one of the install folders.
+//! Settings asks, when a tool appears in (or leaves) one of the install folders, and on
+//! Windows when the environment changes (`WM_SETTINGCHANGE`, [`crate::win_env`]).
 //!
 //! Started from the Dock or Finder, macOS gives Tamma launchd's bare `PATH`; this is what lets
 //! it find `claude` in `~/.local/bin` or `node` from nvm, and what the processes it starts get.
-//! Each tool's result is logged when it changes: its path, or "not found" with every folder
-//! looked in. Nothing else from the environment is logged.
+//! On Windows the `PATH` Tamma inherits is Explorer's from sign-in; the live one is read from
+//! the registry instead. Each tool's result is logged when it changes: its path, or "not found"
+//! with every folder looked in. Nothing else from the environment is logged.
 
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -19,14 +20,18 @@ use tamma_core::tool_path::{self, Refreshed, Resolver, ToolPathCache};
 pub const WATCH_DEBOUNCE: Duration = Duration::from_secs(1);
 
 /// How often the watcher looks for an install folder created since (nothing reports that).
-#[cfg(unix)]
 const RESCAN: Duration = Duration::from_secs(60);
 
 /// Builds the tool `PATH` for this process and makes it the one every process Tamma starts
 /// gets. Called once from `main`, before any other thread starts (it sets this process's own
-/// `PATH`, for programs started without Tamma's environment). `None` off macOS.
+/// `PATH`, for programs started without Tamma's environment). `None` on Linux.
 pub fn init(state_root: &Path) -> Option<&'static ToolPathCache> {
-    let resolver = Resolver::from_process(&[state_root.to_path_buf()])?;
+    #[cfg(windows)]
+    let registry: Option<std::sync::Arc<dyn tamma_core::tool_path::EnvRegistry>> =
+        Some(std::sync::Arc::new(crate::win_env::SystemRegistry));
+    #[cfg(not(windows))]
+    let registry = None;
+    let resolver = Resolver::from_process(&[state_root.to_path_buf()], registry)?;
     let cache = ToolPathCache::new(resolver);
     let first = cache.refresh(Duration::ZERO);
     if let Some(joined) = first.path.joined() {
@@ -47,8 +52,9 @@ fn lookup_env() -> Vec<(String, String)> {
     vars
 }
 
-/// Logs how the `PATH` was built (the login shell's outcome and the entries) and each tool's
-/// result. Called after logging starts, and again whenever the `PATH` changes.
+/// Logs how the `PATH` was built (where the person's own `PATH` came from, the outcome, and
+/// the entries: nothing else) and each tool's result. Called after logging starts, and again
+/// whenever the `PATH` changes.
 pub fn log_state(refreshed: Option<&Refreshed>) {
     if let Some(r) = refreshed {
         let entries: Vec<String> = r
@@ -57,9 +63,11 @@ pub fn log_state(refreshed: Option<&Refreshed>) {
             .iter()
             .map(|e| e.display().to_string())
             .collect();
+        let source = tool_path::global().map_or("none", |c| c.resolver().source());
         tracing::info!(
+            source,
             login_shell = r.path.login_shell.outcome(),
-            path = %entries.join(":"),
+            path = %entries.join(if cfg!(windows) { ";" } else { ":" }),
             "tool PATH resolved"
         );
     }
@@ -76,7 +84,7 @@ pub fn refresh(force: bool) -> Value {
         tool_path::CACHE_AGE
     };
     let Some(r) = tool_path::refresh(max_age) else {
-        // Off macOS: the PATH Tamma started with; tools are still looked up again.
+        // On Linux: the PATH Tamma started with; tools are still looked up again.
         log_state(None);
         return json!({ "refreshed": false, "changed": false });
     };
@@ -88,17 +96,27 @@ pub fn refresh(force: bool) -> Value {
     })
 }
 
+/// A running watcher ([`watch`]).
+#[derive(Debug)]
+pub struct Watching {
+    pub thread: std::thread::JoinHandle<()>,
+    /// Reports a change the folders can't show (the environment changed): the `PATH` is read
+    /// again after the same quiet time.
+    pub nudge: Sender<()>,
+}
+
 /// Watches the install folders that exist ([`ToolPathCache::watched_dirs`]), not recursively.
-/// After a change and [`WATCH_DEBOUNCE`] of quiet, reads the `PATH` again, calls `on_change`,
-/// and watches the folders that exist then. Runs for the life of the process.
-#[cfg(unix)]
+/// After a change (or a [`Watching::nudge`]) and [`WATCH_DEBOUNCE`] of quiet, reads the `PATH`
+/// again, calls `on_change`, and watches the folders that exist then. Runs for the life of the
+/// process.
 pub fn watch(
     cache: &'static ToolPathCache,
     debounce: Duration,
     on_change: impl Fn(&Refreshed) + Send + 'static,
-) -> std::io::Result<std::thread::JoinHandle<()>> {
+) -> std::io::Result<Watching> {
     use notify::{RecursiveMode, Watcher};
     let (send, recv) = std::sync::mpsc::channel::<()>();
+    let nudge = send.clone();
     let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
         if res.is_ok() {
             let _ = send.send(());
@@ -117,7 +135,7 @@ pub fn watch(
         *watched = now;
     };
     rewatch(&mut watcher, &mut watched);
-    std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("tool-path-watch".into())
         .spawn(move || {
             use std::sync::mpsc::RecvTimeoutError;
@@ -132,21 +150,39 @@ pub fn watch(
                     Err(RecvTimeoutError::Timeout) => continue,
                     Err(RecvTimeoutError::Disconnected) => break,
                 }
-                let r = cache.refresh(Duration::ZERO);
+                let mut r = cache.refresh(Duration::ZERO);
+                if !r.fresh {
+                    // Read within the last second (the floor between two reads): once more,
+                    // after it, so this change is never missed.
+                    std::thread::sleep(Duration::from_millis(1100));
+                    r = cache.refresh(Duration::ZERO);
+                }
                 rewatch(&mut watcher, &mut watched);
                 on_change(&r);
             }
-        })
+        })?;
+    Ok(Watching { thread, nudge })
 }
 
-/// Starts the watcher for the installed cache, logging each change. Nothing off macOS.
+/// Starts the watcher for the installed cache, logging each change; on Windows, also hears
+/// `WM_SETTINGCHANGE` for the environment (an installer changed `Path`). Nothing on Linux.
 pub fn start_watching() {
-    #[cfg(unix)]
-    if let Some(cache) = tool_path::global() {
-        if let Err(e) = watch(cache, WATCH_DEBOUNCE, |r| log_state(r.changed.then_some(r))) {
+    let Some(cache) = tool_path::global() else {
+        return;
+    };
+    let watching = match watch(cache, WATCH_DEBOUNCE, |r| log_state(r.changed.then_some(r))) {
+        Ok(w) => w,
+        Err(e) => {
             tracing::warn!(error = %e, "could not watch the tool install folders");
+            return;
         }
+    };
+    #[cfg(windows)]
+    if let Err(e) = crate::win_env::listen_for_environment_changes(watching.nudge.clone()) {
+        tracing::warn!(error = %e, "could not listen for environment changes");
     }
+    // Runs for the life of the process.
+    std::mem::forget(watching);
 }
 
 #[cfg(all(test, unix))]
@@ -169,6 +205,8 @@ mod tests {
             excluded: vec![],
             shell_env: vec![],
             timeout: Duration::from_secs(3),
+            registry: None,
+            windows: None,
         })));
         cache.refresh(Duration::ZERO);
         let lookup = |cache: &ToolPathCache| {
@@ -193,5 +231,90 @@ mod tests {
             .recv_timeout(Duration::from_secs(15))
             .expect("the install folder change was seen");
         assert_eq!(lookup(cache), Some(claude));
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+    use std::sync::{mpsc, Arc};
+    use tamma_core::tool_path::{EnvScope, MemoryRegistry, WindowsFolders};
+
+    fn cache(root: &Path, registry: Arc<MemoryRegistry>) -> &'static ToolPathCache {
+        Box::leak(Box::new(ToolPathCache::new(Resolver {
+            inherited: Some(r"C:\Windows\System32".into()),
+            home: None,
+            shell: None,
+            npm_prefix: None,
+            excluded: vec![],
+            shell_env: vec![],
+            timeout: Duration::from_secs(3),
+            registry: Some(registry),
+            windows: Some(WindowsFolders {
+                user_profile: Some(root.join("home")),
+                ..WindowsFolders::default()
+            }),
+        })))
+    }
+
+    fn lookup(cache: &ToolPathCache, name: &str) -> Option<PathBuf> {
+        // Only the cached PATH: no home folder for the standard folders to come from.
+        let env = vec![("PATH".to_owned(), cache.current().expect("a resolved PATH"))];
+        tamma_providers::detect::resolve_executable_in_env(name, &env, true)
+    }
+
+    /// An installer adds its folder to the user `Path` and broadcasts `WM_SETTINGCHANGE`: the
+    /// tool is found without a restart (the registry here is in memory).
+    #[test]
+    fn windows_a_path_changed_by_an_installer_is_picked_up_on_setting_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let tools = root.join(r"Programs\Tool\bin");
+        std::fs::create_dir_all(&tools).unwrap();
+        std::fs::write(tools.join("agy.exe"), b"MZ").unwrap();
+        let reg = Arc::new(MemoryRegistry::default());
+        reg.set(EnvScope::System, "Path", r"%SystemRoot%\system32", true);
+        let cache = cache(&root, reg.clone());
+        cache.refresh(Duration::ZERO);
+        assert_eq!(lookup(cache, "agy"), None);
+
+        let (seen, changes) = mpsc::channel();
+        let watching = watch(cache, Duration::from_millis(200), move |r| {
+            let _ = seen.send(r.changed);
+        })
+        .unwrap();
+        let hwnd = crate::win_env::listen_for_environment_changes(watching.nudge.clone()).unwrap();
+        reg.set(EnvScope::User, "Path", &tools.display().to_string(), false);
+        crate::win_env::send_setting_change(hwnd, "Environment");
+        let changed = changes
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the environment change was seen");
+        assert!(changed);
+        assert_eq!(lookup(cache, "agy"), Some(tools.join("agy.exe")));
+    }
+
+    /// Claude Code's native installer puts `claude.exe` in `%USERPROFILE%\.local\bin` without
+    /// touching `PATH`: the folder watcher finds it.
+    #[test]
+    fn windows_a_tool_installed_after_start_is_found_without_a_restart() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let local_bin = root.join(r"home\.local\bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let cache = cache(&root, Arc::default());
+        cache.refresh(Duration::ZERO);
+        assert!(cache.watched_dirs().contains(&local_bin));
+        assert_eq!(lookup(cache, "claude"), None);
+        let (seen, changes) = mpsc::channel();
+        let _watching = watch(cache, Duration::from_millis(200), move |_| {
+            let _ = seen.send(());
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        std::fs::write(local_bin.join("claude.exe"), b"MZ").unwrap();
+        changes
+            .recv_timeout(Duration::from_secs(15))
+            .expect("the install folder change was seen");
+        assert_eq!(lookup(cache, "claude"), Some(local_bin.join("claude.exe")));
     }
 }

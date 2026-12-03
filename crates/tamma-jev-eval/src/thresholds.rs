@@ -3,7 +3,7 @@
 //! `runs.<mode>` has the shape of #206's per-run benchmark settings (`RunJev`:
 //! `{context_mode, thresholds: {point: {action: p}}}`), so it can be passed as the `jev` run
 //! parameter as it is; it holds P1–P7 and `jev.decide` (key `jev`, action `answer`, on the
-//! confidence production compares). Points benchmark mode doesn't take yet (the #204 forks,
+//! chosen option's probability production compares). Points benchmark mode doesn't take yet (the #204 forks,
 //! the #205 borderline check) go under `other_points`.
 
 use std::collections::BTreeMap;

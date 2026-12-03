@@ -79,6 +79,10 @@ struct RunArgs {
     /// Write every call as JSON lines (ids, actions and numbers only).
     #[arg(long)]
     records: Option<PathBuf>,
+    /// Also keep each reply's raw answers on its record (`confidence`, `probabilities`,
+    /// `none_fits`, ...), rejected replies included. Option ids and numbers only.
+    #[arg(long, requires = "records")]
+    record_answers: bool,
     /// Freeze per-point thresholds to this file (live runs only).
     #[arg(long, requires = "live")]
     thresholds_out: Option<PathBuf>,
@@ -121,6 +125,7 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
         modes: modes.clone(),
         points: (!args.points.is_empty()).then(|| args.points.iter().cloned().collect()),
         max_cost: args.max_cost,
+        record_answers: args.record_answers,
     };
     let jev: Box<dyn Jev> = if args.live {
         let (secret, source) = key::load(args.key_file.as_deref(), args.state_root.clone())?;
