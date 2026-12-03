@@ -12,7 +12,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, RwLock};
 
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
@@ -267,6 +267,50 @@ pub struct Saqr {
     sink: EventSink,
     executor: RwLock<Option<Arc<dyn CommandExecutor>>>,
     owner_subject: RwLock<Option<String>>,
+    /// Commands executing right now, by `(device_id, command_id)`. A duplicate that arrives
+    /// meanwhile waits for the first to finish instead of running twice.
+    in_flight: Mutex<HashMap<(String, String), Arc<InFlight>>>,
+}
+
+/// One executing command. Set to done (and waiters woken) when its claim is dropped.
+#[derive(Default)]
+struct InFlight {
+    done: Mutex<bool>,
+    finished: Condvar,
+}
+
+impl InFlight {
+    fn wait(&self) {
+        let Ok(mut done) = self.done.lock() else {
+            return;
+        };
+        while !*done {
+            done = match self.finished.wait(done) {
+                Ok(d) => d,
+                Err(_) => return,
+            };
+        }
+    }
+}
+
+/// A claim on a `(device_id, command_id)`. Dropping it, on success, error or panic, removes the
+/// entry and wakes any duplicate waiting on it.
+struct InFlightClaim<'a> {
+    saqr: &'a Saqr,
+    key: (String, String),
+    flight: Arc<InFlight>,
+}
+
+impl Drop for InFlightClaim<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut table) = self.saqr.in_flight.lock() {
+            table.remove(&self.key);
+        }
+        if let Ok(mut done) = self.flight.done.lock() {
+            *done = true;
+        }
+        self.flight.finished.notify_all();
+    }
 }
 
 impl std::fmt::Debug for Saqr {
@@ -511,6 +555,7 @@ impl Saqr {
             sink,
             executor: RwLock::new(None),
             owner_subject: RwLock::new(None),
+            in_flight: Mutex::new(HashMap::new()),
         };
         saqr.expire_pending()?;
         let _ = saqr.flush();
@@ -2202,120 +2247,153 @@ impl Saqr {
     }
 
     /// Generation fence, durable dedup and execution (shared by live and held commands).
+    ///
+    /// The checks and the receipt lookup run under the `saqr.sqlite` lock, which is released
+    /// before the command executes, so a slow command never blocks revoke, pairing, other
+    /// sessions or a re-entrant Saqr call. An in-flight claim keeps a concurrent duplicate from
+    /// running twice: it waits, then sees the first command's receipt.
     fn commit(&self, command: &RemoteCommand, now: u64) -> Result<Value> {
-        let conn = self.db()?;
-        let device = load_device(&conn, &command.device_id)?.ok_or_else(|| {
-            SaqrError::forbidden(
-                codes::DEVICE_UNKNOWN,
-                "this device is not paired with the host",
-            )
-        })?;
-        check_admission(&device)?;
-        if device.generation != command.generation {
-            return Err(SaqrError::forbidden(
-                codes::DEVICE_FENCED,
-                "the command targets a fenced device generation",
-            ));
-        }
-        if device.device_kind == "desktop" && !command.method.starts_with("peer.") {
-            return Err(SaqrError::forbidden(
-                codes::METHOD_FORBIDDEN,
-                "paired computers may only exchange project peer messages",
-            ));
-        }
-        if command.method.starts_with("peer.") {
-            check_desktop_peer(&device)?;
-            let owner = self.owner_subject();
-            let Some(expected) = owner.as_deref().filter(|s| !s.trim().is_empty()) else {
-                return Err(SaqrError::unauthenticated(
-                    codes::SIGN_IN_REQUIRED,
-                    "sign in to receive peer messages from your other computers",
-                ));
-            };
-            if device.account_subject.as_deref() != Some(expected) {
-                return Err(SaqrError::forbidden(
-                    codes::PEER_OWNER_MISMATCH,
-                    "refused peer message from a computer not belonging to your signed-in account",
-                ));
-            }
-        }
-        let read_result = match command.method.as_str() {
-            "device.list" => Some(self.device_list_locked(&conn)?),
-            "command.status" => {
-                let id = str_param(&command.params, "commandId")?;
-                let stored: Option<String> = conn
+        loop {
+            let (device_label, claim) = {
+                let conn = self.db()?;
+                let device = load_device(&conn, &command.device_id)?.ok_or_else(|| {
+                    SaqrError::forbidden(
+                        codes::DEVICE_UNKNOWN,
+                        "this device is not paired with the host",
+                    )
+                })?;
+                check_admission(&device)?;
+                if device.generation != command.generation {
+                    return Err(SaqrError::forbidden(
+                        codes::DEVICE_FENCED,
+                        "the command targets a fenced device generation",
+                    ));
+                }
+                if device.device_kind == "desktop" && !command.method.starts_with("peer.") {
+                    return Err(SaqrError::forbidden(
+                        codes::METHOD_FORBIDDEN,
+                        "paired computers may only exchange project peer messages",
+                    ));
+                }
+                if command.method.starts_with("peer.") {
+                    check_desktop_peer(&device)?;
+                    let owner = self.owner_subject();
+                    let Some(expected) = owner.as_deref().filter(|s| !s.trim().is_empty()) else {
+                        return Err(SaqrError::unauthenticated(
+                            codes::SIGN_IN_REQUIRED,
+                            "sign in to receive peer messages from your other computers",
+                        ));
+                    };
+                    if device.account_subject.as_deref() != Some(expected) {
+                        return Err(SaqrError::forbidden(
+                            codes::PEER_OWNER_MISMATCH,
+                            "refused peer message from a computer not belonging to your signed-in account",
+                        ));
+                    }
+                }
+                let read_result = match command.method.as_str() {
+                    "device.list" => Some(self.device_list_locked(&conn)?),
+                    "command.status" => {
+                        let id = str_param(&command.params, "commandId")?;
+                        let stored: Option<String> = conn
+                            .query_row(
+                                "SELECT receipt FROM receipts WHERE device_id=?1 AND command_id=?2",
+                                params![command.device_id, id],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        let result = stored
+                            .map(|text| serde_json::from_str::<Value>(&text))
+                            .transpose()
+                            .map_err(|_| SaqrError::internal("invalid stored receipt"))?;
+                        Some(json!({"receipt":result}))
+                    }
+                    _ => None,
+                };
+                if let Some(result) = read_result {
+                    return Ok(
+                        json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
+                    );
+                }
+                let existing: Option<String> = conn
                     .query_row(
-                        "SELECT receipt FROM receipts WHERE device_id=?1 AND command_id=?2",
-                        params![command.device_id, id],
-                        |row| row.get(0),
+                        "SELECT receipt FROM receipts WHERE device_id = ?1 AND command_id = ?2",
+                        params![command.device_id, command.command_id],
+                        |r| r.get(0),
                     )
                     .optional()?;
-                let result = stored
-                    .map(|text| serde_json::from_str::<Value>(&text))
-                    .transpose()
-                    .map_err(|_| SaqrError::internal("invalid stored receipt"))?;
-                Some(json!({"receipt":result}))
+                if let Some(stored) = existing {
+                    let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
+                    receipt["duplicate"] = json!(true);
+                    return Ok(receipt);
+                }
+                let key = (command.device_id.clone(), command.command_id.clone());
+                let mut table = self.in_flight.lock().map_err(|_| poisoned())?;
+                if let Some(running) = table.get(&key).cloned() {
+                    drop(table);
+                    drop(conn);
+                    running.wait();
+                    // Check again from the top: the first run's receipt, or a revoke.
+                    continue;
+                }
+                let flight = Arc::new(InFlight::default());
+                table.insert(key.clone(), flight.clone());
+                (
+                    device.label.clone(),
+                    InFlightClaim {
+                        saqr: self,
+                        key,
+                        flight,
+                    },
+                )
+            };
+            let executor = self
+                .executor
+                .read()
+                .map_err(|_| poisoned())?
+                .clone()
+                .ok_or_else(|| SaqrError::internal("no command executor is installed"))?;
+            let mut verified_command = command.clone();
+            verified_command.device_label = device_label;
+            let result = executor.execute(&verified_command)?;
+            let receipt = json!({
+                "commandId": command.command_id,
+                "deviceId": command.device_id,
+                "status": "committed",
+                "origin": command.origin,
+                "committedAt": now,
+                "result": result,
+                "duplicate": false,
+            });
+            if matches!(
+                command.method.as_str(),
+                "events.resume"
+                    | "quota.read"
+                    | "remote.ping"
+                    | "thread.list"
+                    | "thread.read"
+                    | "workflow.list"
+                    | "workflow.read"
+                    | "inbox.list"
+                    | "diff.read"
+            ) {
+                return Ok(receipt);
             }
-            _ => None,
-        };
-        if let Some(result) = read_result {
-            return Ok(
-                json!({"commandId":command.command_id,"deviceId":command.device_id,"status":"committed","committedAt":now,"duplicate":false,"origin":command.origin,"result":result}),
-            );
-        }
-        let existing: Option<String> = conn
-            .query_row(
-                "SELECT receipt FROM receipts WHERE device_id = ?1 AND command_id = ?2",
-                params![command.device_id, command.command_id],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if let Some(stored) = existing {
-            let mut receipt: Value = serde_json::from_str(&stored).unwrap_or(Value::Null);
-            receipt["duplicate"] = json!(true);
+            {
+                let conn = self.db()?;
+                conn.execute(
+                    "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now)],
+                )?;
+                conn.execute(
+                    "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
+                    params![command.device_id, i64_of(now)],
+                )?;
+            }
+            // The receipt is stored before the claim is released, so a waiting duplicate finds it.
+            drop(claim);
             return Ok(receipt);
         }
-        let executor = self
-            .executor
-            .read()
-            .map_err(|_| poisoned())?
-            .clone()
-            .ok_or_else(|| SaqrError::internal("no command executor is installed"))?;
-        let mut verified_command = command.clone();
-        verified_command.device_label = device.label.clone();
-        let result = executor.execute(&verified_command)?;
-        let receipt = json!({
-            "commandId": command.command_id,
-            "deviceId": command.device_id,
-            "status": "committed",
-            "origin": command.origin,
-            "committedAt": now,
-            "result": result,
-            "duplicate": false,
-        });
-        if matches!(
-            command.method.as_str(),
-            "events.resume"
-                | "quota.read"
-                | "remote.ping"
-                | "thread.list"
-                | "thread.read"
-                | "workflow.list"
-                | "workflow.read"
-                | "inbox.list"
-                | "diff.read"
-        ) {
-            return Ok(receipt);
-        }
-        conn.execute(
-            "INSERT INTO receipts (device_id, command_id, generation, receipt, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![command.device_id, command.command_id, i64_of(command.generation), receipt.to_string(), i64_of(now)],
-        )?;
-        conn.execute(
-            "UPDATE devices SET last_seen_at = ?2 WHERE device_id = ?1",
-            params![command.device_id, i64_of(now)],
-        )?;
-        Ok(receipt)
     }
 
     /// An offline envelope (held by the relay or retried directly by the phone).
